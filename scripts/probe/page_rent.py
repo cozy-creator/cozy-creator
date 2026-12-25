@@ -65,7 +65,7 @@ tool = { label = "Asks" }
 fields = [
   { name = "prompt", type = { prompt = ["image"] }, wire = "required" },
   { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }] } }, default = [], wire = "optional" },
-  { name = "tools", type = "json", default = {}, wire = "optional" },
+  { name = "tools", type = { map = { key = "str", value = "any" } }, default = {}, wire = "optional", hidden = true },
 ]
 [functions.result]
 fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "items", type = { list = "json" } }]
@@ -78,10 +78,14 @@ SHOTS = T / "damaged"; SHOTS.mkdir(exist_ok=True)
 class Page:
     """The real page, with a real mouse and keyboard: every step is a screenshot, and everything it says is wrong is kept."""
     def __init__(s, pw, home, tag):
-        s.home, s.tag, s.bad, s.shots = home, tag, [], 0
+        s.home, s.tag, s.bad, s.shots, s.here = home, tag, [], 0, True
         s.b = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = page = s.b.new_page(viewport=dict(width=1440, height=1000)); page.set_default_timeout(20000)
-        page.on("console", lambda m: m.type == "error" and s.bad.append(f"console: {m.text[:300]} {(m.location or {}).get('url', '')}"))
+        page.route("**/v1/status", s.status); page.on("console", lambda m: m.type == "error" and s.bad.append(f"console: {m.text[:300]} {(m.location or {}).get('url', '')}"))
         page.on("pageerror", lambda e: s.bad.append(f"page: {e}"[:400])); page.on("response", lambda r: r.status >= 400 and s.bad.append(f"{r.status} {r.request.method} {r.url} {(r.request.post_data or '')[:200]}"))
+    def status(s, route):
+        """`here` False: the page is told what Calcifer says on a Mac or in Windows, that this computer renders nothing itself. All else is this Calcifer's own."""
+        answer = route.fetch(); body = answer.json(); body["local_usable"] = s.here and body["local_usable"]; route.fulfill(response=answer, json=body)
+    def renders_here(s, here): s.here = here; s.page.goto(s.url); s.page.locator(".canvas-root").wait_for(timeout=30000); s.ready()
     def open(s, p, at=""):
         url = p.cozy("open", "--json").json()["url"]; s.page.goto(url); s.page.locator(".canvas-root").wait_for(timeout=30000); s.ready(); s.url = s.page.url.split("?")[0].rstrip("/")
     def ready(s):
@@ -121,15 +125,16 @@ def rents(g, where, group, name):
     check(f"{where}: and the price of {MORE} of them", quotes()[had:][-1:] == [(CARD, MORE)], quotes()[had:])
 
 def focused(g, p):
-    where = "a box waiting for a machine"; g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.shot("the-box"); g.click(f.get_by_role("button", name="Render", exact=True).first)
+    where = "a box waiting for a machine"; g.renders_here(False); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.shot("the-box"); g.click(f.get_by_role("button", name="Render", exact=True).first)
     f.get_by_text("Waits for a machine").wait_for(); g.shot("waits"); opener = f.get_by_role("button", name="Render on a new rental"); g.click(opener); notice = f.get_by_role("group", name="Render on a new rental"); notice.wait_for()
     rents(g, where, notice, "waits"); said = g.page.locator("body").inner_text(); check(f"{where}: the page names no pick of the Hub's", not HUBS.search(said), said[-1500:])
     g.page.keyboard.press("Escape"); expect(notice).to_have_count(0); g.shot("backed-out"); check(f"{where}: backed out with Escape, nothing is ordered", not ordered(), ordered())
     g.click(opener); notice.wait_for(); check(f"{where}: opened again, no card is chosen", notice.get_by_label("New rental").evaluate("(e) => e.value") == ""); g.click(notice.get_by_role("button", name="Close")); expect(notice).to_have_count(0)
-    g.clean(where)
+    g.click(opener); notice.wait_for(); pick = notice.get_by_label("New rental"); g.choose(pick, "A new 8× rtx-4070 "); expect(notice.locator("button.primary")).to_have_text(f"Render on a new 8× RTX-4070 at {money('rtx-4070', 8)}"); g.shot("sold-by-eight"); check(f"{where}: a card sold only by eight is priced as eight", quotes()[-1] == ("rtx-4070", 8), quotes()[-1])
+    g.page.keyboard.press("Escape"); expect(notice).to_have_count(0); check(f"{where}: nothing is ordered", not ordered(), ordered()); g.clean(where)
 
 def formed(g, p):
-    where = "the run form"; g.page.goto(f"{g.url}/new"); field = g.page.get_by_label("Package or function"); field.click(); g.page.keyboard.type("qwen-image-2/image"); g.page.keyboard.press("Enter")
+    where = "the run form"; g.renders_here(True); g.page.goto(f"{g.url}/new"); field = g.page.get_by_label("Package or function"); field.click(); g.page.keyboard.type("qwen-image-2/image"); g.page.keyboard.press("Enter")
     pick = g.page.get_by_label("Machine", exact=True); pick.wait_for(); g.page.wait_for_function("() => document.querySelector('select[aria-label=\"Machine\"]').options.length > 5"); options = listed(pick)
     news = [o for o in options if o.startswith("A new ")]; check(f"{where}: its machines are Cozy's pick of those held, this computer, and the cards for rent", options[0] == "Cozy picks" and len(news) == len(SKUS) and not any(HUBS.search(o) for o in options), options); g.shot("form")
     had = len(quotes()); g.choose(pick, f"A new {CARD} "); price = g.page.get_by_role("button", name="Get the price"); g.shot("form-card"); check(f"{where}: a card chosen asks for its price first", price.count() == 1 and len(quotes()) == had, quotes()[had:])
@@ -138,11 +143,11 @@ def formed(g, p):
     g.choose(pick, "Cozy picks"); expect(run).to_have_text("Run"); g.shot("form-backed-out"); check(f"{where}: backed out, nothing is ordered", not ordered(), ordered()); g.clean(where)
 
 def listed_machines(g, p):
-    where = "Machines, a new one"; g.page.goto(f"{g.url}/machines/new"); g.page.locator("li.sku").first.wait_for(); n = g.page.locator("li.sku").count(); g.shot("machines-new"); check(f"{where}: every card for rent is there with its price, and none is chosen", n == len(SKUS) and g.page.locator("li.sku.chosen").count() == 0, n); g.clean(where)
+    where = "Machines, a new one"; g.page.goto(g.url); g.ready(); g.click(g.page.get_by_text("Rent", exact=True).first); g.page.locator("li.sku").first.wait_for(); n = g.page.locator("li.sku").count(); g.shot("machines-new"); check(f"{where}: every card for rent is there with its price, and none is chosen", n == len(SKUS) and g.page.locator("li.sku.chosen").count() == 0, n); g.clean(where)
 
 def chatted(g, p):
     where = "a chat that asks to render"; g.page.goto(g.url); g.ready(); g.focus("chat"); chat = g.page.locator("section.focus-viewport .chat"); box = chat.get_by_role("textbox", name="Message"); g.click(box); g.page.keyboard.type("Render shot_1", delay=5); g.page.keyboard.press("Enter")
-    asks = chat.get_by_role("group", name="It asks you"); asks.wait_for(timeout=90000); g.shot("chat-asks"); check(f"{where}: it says no machine is up", "No machine is up. You can rent one for it." in asks.inner_text(), asks.inner_text())
+    asks = chat.get_by_role("group", name="It asks you"); asks.wait_for(timeout=90000); g.shot("chat-asks-here"); g.renders_here(False); g.focus("chat"); asks.wait_for(); g.shot("chat-asks"); check(f"{where}: it says no machine is up", "No machine is up. You can rent one for it." in asks.inner_text(), asks.inner_text())
     rents(g, where, asks, "chat"); check(f"{where}: nothing is ordered", not ordered(), ordered()); g.clean(where)
 
 def installed(g):
@@ -154,7 +159,18 @@ def applied(p, text, home):
 SHOT = 'shot_1:\n  kind: image\n  qwen-image-2/image:\n    prompt: "A paper boat on a rainy street"\n'
 
 p = Project(h, "rents", plain=True)
-login = h.cozy("login", "scratch@example.test", stdin="123456\n"); check("the made-up account signs in to the stand-in Hub", login.code == 0, login)
+def typed(home, *args, words):
+    """The command in a terminal of its own, `words` typed once it asks."""
+    import pty, select
+    ours, theirs = pty.openpty(); run = subprocess.Popen([home.binary, *args], stdin=theirs, stdout=theirs, stderr=theirs, env=home.env(), close_fds=True, start_new_session=True); os.close(theirs); said, sent, until = b"", False, time.time() + 60
+    while time.time() < until:
+        if select.select([ours], [], [], 0.2)[0]:
+            try: said += os.read(ours, 4096)
+            except OSError: break
+        elif run.poll() is not None: break
+        if not sent and b"code" in said.lower() and not select.select([ours], [], [], 0.5)[0]: os.write(ours, words.encode() + b"\n"); sent = True
+    run.kill() if run.poll() is None else None; return run.wait(), said.decode(errors="replace")
+code, said = typed(h, "login", "scratch@example.test", words="123456"); check("the made-up account signs in to the stand-in Hub, in a terminal", code == 0, said)
 with sync_playwright() as pw:
     g = Page(pw, h, "signed-in"); applied(p, SHOT, h); g.open(p); installed(g); g.bad.clear()
     applied(p, 'chat:\n  kind: text\n  journeys/asks/chat:\n    prompt: ""\n    tools: {functions: [render]}\n', h); g.page.reload(); g.ready()
@@ -164,14 +180,22 @@ with sync_playwright() as pw:
     g.b.close()
     out = Home("home-out", os.environ["COZY_MINE"]); (out.dir / ".cozy").mkdir(exist_ok=True); (out.dir / ".cozy/config.toml").write_text(f'hub_url = "{HUB}"\n'); out.start(); q = Project(out, "signed-out", plain=True); applied(q, SHOT, out); g = Page(pw, out, "signed-out")
     try:
-        g.open(q); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.click(f.get_by_role("button", name="Render", exact=True).first); f.get_by_text("Waits for a machine").wait_for(); g.click(f.get_by_role("button", name="Render on a new rental")); notice = f.get_by_role("group", name="Render on a new rental"); pick = notice.get_by_label("New rental"); pick.wait_for(); g.page.wait_for_timeout(1500)
+        g.open(q); g.renders_here(False); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.click(f.get_by_role("button", name="Render", exact=True).first); f.get_by_text("Waits for a machine").wait_for(); g.click(f.get_by_role("button", name="Render on a new rental")); notice = f.get_by_role("group", name="Render on a new rental"); pick = notice.get_by_label("New rental"); pick.wait_for(); g.page.wait_for_timeout(1500)
         g.choose(pick, f"A new {CARD} "); notice.get_by_role("button", name="No price").wait_for(); g.shot("asks-to-sign-in"); say("  signed out, a card chosen says:", notice.inner_text().replace("\n", " | ")[-600:]); say("  the page's errors:", g.bad); check("signed out: a card has no price, its button can't be pressed, and it says to sign in", notice.locator("button.primary").is_disabled() and re.search("sign(ed)? in", notice.inner_text(), re.I), notice.inner_text())
     except Exception as e: g.shot("broke"); check("signed out: got to the end", False, f"{type(e).__name__}: {e}\n{g.page.inner_text('body')[:2000]}\n{g.bad}")
+    try:
+        g.renders_here(True); g.focus("shot_1"); f = g.page.locator("section.focus-viewport"); g.click(f.get_by_role("button", name="Render", exact=True).first); f.get_by_text("Waiting for a machine").wait_for(); g.shot("no-gpu-here"); say("  a computer without a GPU says:", f.inner_text().replace("\n", " | ")[:300])
+    except Exception as e: g.shot("broke"); check("without a GPU here: got to the end", False, f"{type(e).__name__}: {e}\n{g.page.inner_text('body')[:2000]}")
     g.b.close()
 
 for args in (("render", "shot_1", "--on", "new"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", "new"), ("render", "shot_1", "--on", "new", "--json")):
     o = p.cozy(*args); words = o.out + o.err; say(o); check(f"cozy {' '.join(args)}: refused, naming the form and where the cards are", o.code != 0 and "--on new:<card>" in words and "cozy machine rent" in words, o)
-for args in (("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json"), ("render", "shot_1", "--gpus", "2"), ("plan", "shot_1"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", f"new:{CARD}", "--gpus", "2", "--json")):
-    say(p.cozy(*args))
 say("the Hub was asked:", sorted({(m, path.rsplit("/", 1)[0] if path.count("/") > 3 else path) for m, path, _ in ASKED})); say("quotes:", quotes()); check("nothing was ordered, and nobody asked the Hub for a card", not ordered(), ordered())
+had = len(ASKED)
+for args in (("render", "shot_1", "--gpus", "2"), ("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", f"new:{CARD}", "--gpus", "2", "--json")):
+    say(p.cozy(*args))
+until = time.time() + 30
+while time.time() < until and len([a for a in ASKED[had:] if (a[0], a[1]) == ("POST", "/v1/rentals")]) < 2: time.sleep(1)
+orders = [a for m, path, a in ASKED[had:] if (m, path) == ("POST", "/v1/rentals")]; say("orders the stand-in Hub refused:", orders)
+check("a card named in the terminal is ordered as that card and count, with no other in reserve", orders and all((a["sku"], a.get("accelerator_count")) == (CARD, 2) and "fallbacks" not in a for a in orders), orders)
 finish()
