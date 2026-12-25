@@ -306,12 +306,11 @@ pub(super) async fn crop_asset(
 
     vault::require_path(&project.root).map_err(Refusal)?;
     let (response, stored_path) =
-        persist_cropped_staged(&project.folder, &canonical_name, &staged).map_err(Refusal)?;
+        persist_cropped_staged(&project.folder, &canonical_name, staged).map_err(Refusal)?;
 
     if let Some(path) = stored_path {
         thumbs::landed(path, &response.sha256, "image", 0.0, false);
     }
-    super::measure_soon(&api, &project);
     project
         .walker
         .lock()
@@ -329,6 +328,8 @@ struct StagedCrop {
     sha256: String,
     width: u32,
     height: u32,
+    /// The share of its pixels that are fully transparent.
+    transparent: f64,
 }
 
 fn map_media_error(err: MediaError) -> Error {
@@ -363,7 +364,9 @@ fn crop_image_to_temp(
             format!("Cozy couldn't encode the cropped image: {why}."),
         )
     })?;
-    stage_webp_bytes(files_dir, &encoded, px_w, px_h)
+    let clear = cropped.as_chunks::<4>().0.iter().filter(|px| px[3] == 0).count();
+    let transparent = clear as f64 / (f64::from(px_w) * f64::from(px_h));
+    stage_webp_bytes(files_dir, &encoded, px_w, px_h, transparent)
 }
 
 fn stage_webp_bytes(
@@ -371,6 +374,7 @@ fn stage_webp_bytes(
     bytes: &[u8],
     width: u32,
     height: u32,
+    transparent: f64,
 ) -> Result<StagedCrop, Error> {
     std::fs::create_dir_all(files_dir).map_err(|e| {
         Error::new(
@@ -410,6 +414,7 @@ fn stage_webp_bytes(
         sha256,
         width,
         height,
+        transparent,
     })
 }
 
@@ -420,10 +425,9 @@ fn stage_webp_bytes(
 fn persist_cropped_staged(
     folder: &folder::Folder,
     canonical_name: &str,
-    staged: &StagedCrop,
+    staged: StagedCrop,
 ) -> Result<(CropAssetResponse, Option<PathBuf>), Error> {
-    let mut kept = folder
-        .take_held(staged.temp.path(), &staged.sha256)
+    let mut kept = crate::store::blocking(|| folder.take_staged(staged.temp, staged.sha256))
         .map_err(|why| {
             Error::new(
                 Kind::Validation,
@@ -431,9 +435,10 @@ fn persist_cropped_staged(
                 format!("Cozy couldn't store the cropped image: {why}."),
             )
         })?;
+    // All there is to measure of a picture: nothing reads the file again, or writes to the project once more, to find it out.
     kept.file.width = u64::from(staged.width);
     kept.file.height = u64::from(staged.height);
-    kept.file.shape_only = true;
+    kept.file.alpha = staged.transparent;
 
     let response = folder.act(|| {
         let doc = Doc::load(folder)?;
@@ -877,10 +882,8 @@ mod tests {
         let files_dir = folder.dir.join(folder::FILES);
         let src_rgba = make_pattern_rgba(32, 24, true);
         let src_webp = encode_webp_rgba(&src_rgba, 32, 24).unwrap();
-        let v1_staged = stage_webp_bytes(&files_dir, &src_webp, 32, 24).unwrap();
-        let mut v1_kept = folder
-            .take_held(v1_staged.temp.path(), &v1_staged.sha256)
-            .unwrap();
+        let v1_staged = stage_webp_bytes(&files_dir, &src_webp, 32, 24, 0.0).unwrap();
+        let mut v1_kept = folder.take_staged(v1_staged.temp, v1_staged.sha256).unwrap();
         v1_kept.file.width = 32;
         v1_kept.file.height = 24;
         v1_kept.file.shape_only = true;
@@ -926,11 +929,12 @@ mod tests {
             None,
         )
         .unwrap();
-        let (v2_resp, _) = persist_cropped_staged(&folder, "hero", &v2_staged).unwrap();
+        let (v2_resp, _) = persist_cropped_staged(&folder, "hero", v2_staged).unwrap();
         assert_eq!(v2_resp.version, 2);
         assert_eq!(v2_resp.width, 16);
         assert_eq!(v2_resp.height, 12);
         assert_ne!(v2_resp.sha256, v1_kept.file.sha256);
+        assert!(!folder.lock().unwrap().files[&v2_resp.sha256].unmeasured());
 
         // Verify v1 is still intact and v2 is now selected/standing.
         let doc_after = Doc::load(&folder).unwrap();
@@ -981,7 +985,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (v3_resp, _) = persist_cropped_staged(&folder, "hero", &v3_staged).unwrap();
+        let (v3_resp, _) = persist_cropped_staged(&folder, "hero", v3_staged).unwrap();
         assert_eq!(v3_resp.version, 3);
         assert_eq!(v3_resp.width, 16);
         assert_eq!(v3_resp.height, 24);

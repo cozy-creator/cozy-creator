@@ -1348,3 +1348,27 @@ async fn a_copy_of_an_unlocked_project_leaves_it_open() {
     assert_eq!((status(&at).state.as_str(), at), ("locked", copy));
     assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "unlocked");
 }
+
+/// Locked, a project is listed by its folder under a stand-in id (`Store::project_locked`). Unlocked, it's still called what it was, with
+/// nothing written to its document, and another that has its name is still `film_2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unlocked_project_keeps_its_name() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let relocked = |vault: &TestVault| {
+        let at = vault.mount.view.join(db::DB);
+        let heads = || db::document(&db::open(&at).unwrap(), &at).unwrap().heads();
+        let before = heads();
+        api.calcifer.store().project_locked(&vault.id, &vault.root).unwrap();
+        let name = super::super::identify(&api, &vault.mount.view).unwrap().name;
+        assert_eq!(heads(), before, "{name}");
+        name
+    };
+    let film = open_test_vault(&api, temp.path(), "film", "one");
+    assert_eq!(relocked(&film), "film");
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let other = open_test_vault(&api, &elsewhere, "film", "two");
+    assert_eq!(relocked(&other), "film_2");
+}

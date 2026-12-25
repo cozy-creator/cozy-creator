@@ -97,21 +97,17 @@ fn fill(parts: &[(LoadedWeightBytes, usize)], stride: usize, all: UninitByteSlic
     })
 }
 
-/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read. Idle page-locked weights go first.
-pub(super) fn make_way_in_ram(bytes: usize) -> Result<(), ExecError> {
-    let budget = crate::raw_weights::global_pinned_host_budget();
-    let fits = || budget.try_reserve_live_for_alloc(bytes).is_some();
-    for short in [bytes.saturating_sub(budget.remaining_bytes()), bytes] {
-        if bytes == 0 || fits() {
-            return Ok(());
-        }
-        crate::raw_weights::evict_pinned_host_slabs_to_fit(short);
+/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read.
+pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
+    if bytes == 0 || varena::global_pinned_host_budget().try_reserve_live_for_alloc(bytes).is_some() {
+        Ok(())
+    } else {
+        Err(no_ram(bytes))
     }
-    if fits() { Ok(()) } else { Err(no_ram(bytes)) }
 }
 
 fn no_ram(bytes: usize) -> ExecError {
-    let budget = crate::raw_weights::global_pinned_host_budget();
+    let budget = varena::global_pinned_host_budget();
     let (used, limit) = (budget.used_bytes(), budget.limit_bytes());
     refused(format!("the experts need {bytes} bytes of page-locked RAM; {used} of {limit} are in use"))
 }
@@ -140,7 +136,7 @@ pub(super) fn load(
     }
     let stride = slots.stride as usize;
     let bytes = stride * experts;
-    let budget = crate::raw_weights::global_pinned_host_budget();
+    let budget = varena::global_pinned_host_budget();
     let mut ram = RamToLock::try_alloc(bytes, budget).ok_or_else(|| no_ram(bytes))?;
     let filled = fill(&parts, stride, ram.as_uninit())?;
     let buf = ram.lock(cuda.driver_arc(), filled).map_err(|e| map_strassen_err(name, bytes as u64, e))?;

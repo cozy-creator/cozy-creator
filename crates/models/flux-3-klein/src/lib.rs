@@ -2,7 +2,7 @@
 //! parallel blocks: 5×3 mode blocks + 28 single blocks, F32 AdaLN + gated residual, 4D
 //! interleaved `NdRope`, `Sampler` Euler flow-matching + `flow_map`, unified `AutoencoderKLFlux2`,
 //! and native `qwen_lm::qwen3_vl`) authored purely on `strassen::prelude::*` `#[entrypoint]`
-//! + `req.sample` with ZERO `ModelPlugin` / `ModelSession` boilerplate.
+//! + `req.sample`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

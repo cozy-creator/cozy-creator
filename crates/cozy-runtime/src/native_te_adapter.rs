@@ -1511,7 +1511,7 @@ pub struct NativeTeAdapter<'a> {
 }
 
 impl<'a> NativeTeAdapter<'a> {
-    /// Construct a production [`NativeTeAdapter`] for one `ModelPlugin` invoke.
+    /// Construct a production [`NativeTeAdapter`] for one invoke.
     pub fn new(
         engine: Arc<Engine>,
         binding: TeBinding,

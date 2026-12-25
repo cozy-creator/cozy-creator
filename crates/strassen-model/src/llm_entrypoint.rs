@@ -1497,9 +1497,6 @@ mod tests {
     const TEST_SPEC: ModelSpec = ModelSpec {
         id: "_/test-llm",
         aliases: &[],
-        release: "0.1.0",
-        revision: 1,
-        updated_at: "2026-12-23",
         title: "Test LLM",
         summary: "Model-agnostic LLM entrypoint test fixture",
         runtime: RuntimeKind::NativeLlm,

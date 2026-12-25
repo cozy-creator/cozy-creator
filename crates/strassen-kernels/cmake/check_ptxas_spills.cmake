@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.27)
+cmake_minimum_required(VERSION 3.26)
 
 # Enforceable per-kernel `ptxas` register-spill budget gate invoked via `RULE_LAUNCH_COMPILE`
 # (`cr-403` / `cr-414`):

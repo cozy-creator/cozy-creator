@@ -111,8 +111,6 @@ mod tests {
                 "duplicate application {}",
                 spec.application
             );
-            assert!(!spec.release.is_empty(), "{} missing release", spec.id);
-            assert!(spec.revision >= 1, "{} revision must be >= 1", spec.id);
             assert!(!spec.title.is_empty(), "{} missing title", spec.id);
             assert!(!spec.summary.is_empty(), "{} missing summary", spec.id);
             assert!(!spec.family.is_empty(), "{} missing family", spec.id);
@@ -193,7 +191,6 @@ mod tests {
         assert!(input.turbo);
         assert_eq!(spec.id, "_/flux.3-klein");
         assert_eq!(spec.entrypoints[3].name, "quantize");
-        assert_eq!(spec.release, "0.13.2");
         assert_eq!(spec.parallel_degrees, [1]);
         let canvas = spec.canvas.unwrap();
         assert_eq!(

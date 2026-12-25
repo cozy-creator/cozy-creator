@@ -41,7 +41,7 @@ fn package_plan_names_this_machines_cpu() {
         ca_der: None,
         capability: None,
     };
-    let catalog = Catalog::new(&source).unwrap();
+    let catalog = Catalog::new(&source, &crate::stop::Stop::default()).unwrap();
     assert_eq!(
         catalog
             .install_plan("author", "example", "1.0")
@@ -66,4 +66,32 @@ fn package_plan_names_this_machines_cpu() {
     );
     assert!(!query.contains_key("python_version"));
     assert_eq!(query.get("release").map(|v| v.as_ref()), Some("1.0"));
+}
+
+/// A signed-in run's reads wait for the Hub to grant its capability, for up to `GRANT_WAIT`.
+#[test]
+fn a_stop_ends_the_waits_for_a_grant() {
+    use base64::Engine as _;
+    let claims = serde_json::json!({"iat": 1, "cnf": {"jkt": super::workload_key().thumbprint()}});
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    let access = ::api::machine::HubAccess { origin: "https://hub.invalid".into(), capability: format!("_.{claims}._"), ..Default::default() };
+    let capability = super::Capability::offer("actor", &access).unwrap().unwrap();
+    capability.token.send_modify(|token| token.renewing = true);
+    let stop = crate::stop::Stop::default();
+    let (told, waited) = std::sync::mpsc::channel();
+    for account in [true, false] {
+        let (told, stop, capability) = (told.clone(), stop.clone(), capability.clone());
+        std::thread::spawn(move || {
+            match account {
+                true => assert_eq!(capability.account(&stop), None),
+                false => capability.granted(&stop, &|_| {}),
+            }
+            told.send(()).unwrap();
+        });
+    }
+    assert!(waited.recv_timeout(Duration::from_millis(200)).is_err());
+    stop.cancel();
+    for _ in 0..2 {
+        waited.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
 }

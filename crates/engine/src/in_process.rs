@@ -4,6 +4,7 @@
 //! so local work executes in the same persistent Rust process as Calcifer while remote/rental
 //! machines continue speaking pinned-TLS HTTP/2.
 use std::{
+    collections::HashSet,
     io::{self, Read as _},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -103,6 +104,8 @@ pub type InProcessStream<T> = Pin<Box<dyn Stream<Item = Result<T, InProcessError
 struct LiveHost {
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
+    /// The projects this engine has seen open: the runs one before it left preparing there are taken up once.
+    projects: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -138,10 +141,6 @@ pub struct InProcessMachine {
 const READ_CHUNK: usize = 64 << 10;
 /// Largest per-object size accepted by `put_objects` (matches `api::http::BATCHED_EACH`).
 const BATCHED_EACH: u64 = 64 << 20;
-/// Bounded post-stop drain grace for lingering in-process `Store`/`StoreWriter` clones in
-/// `InProcessHost::shutdown()` so a same-thread or stuck holder never deadlocks shutdown or
-/// Calcifer's store handover.
-const STORE_RELEASE_DRAIN: Duration = Duration::from_secs(5);
 
 /// Exit code used by `Updates` when an update swapped the `cozy` binary on disk and requires
 /// re-executing the host process (rather than reloading an in-process local host on the old binary).
@@ -269,6 +268,15 @@ impl Drop for AsyncBootGuard {
 impl InProcessHost {
     /// Boots a local engine instance in-process using the caller's current Tokio runtime.
     pub async fn boot_local(options: LocalBootOptions) -> io::Result<Arc<Self>> {
+        Self::boot_local_telling(options, Arc::new(|_| {})).await
+    }
+
+    /// The same. `downloads` is told, in words a person reads, what the machine downloads for its graphics card, at its start or
+    /// later, and how far that is; None once it's over.
+    pub async fn boot_local_telling(
+        options: LocalBootOptions,
+        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    ) -> io::Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::current();
         let LocalBootOptions {
             home,
@@ -464,7 +472,7 @@ impl InProcessHost {
                 dev,
                 false,
             );
-            let sidecar_env = if !gpus.is_empty() && broken.is_none() {
+            let sidecars = if !gpus.is_empty() && broken.is_none() {
                 crate::machine::local_sidecars::ensure_on_boot(
                     &paths,
                     &grant.home,
@@ -473,10 +481,15 @@ impl InProcessHost {
                     &runtime_for_sidecars,
                     false,
                     false,
+                    // This computer's machine starts because a run waits for it.
+                    false,
+                    &downloads,
                 )
             } else {
-                None
+                Ok(None)
             };
+            let refused = sidecars.as_ref().err().inspect(|why| tracing::error!("{why}")).cloned();
+            let sidecar_env = sidecars.ok().flatten();
 
             {
                 let devices: Vec<String> =
@@ -526,6 +539,8 @@ impl InProcessHost {
                             runtime_for_sidecars.clone(),
                             false,
                             false,
+                            downloads,
+                            refused,
                         ) {
                             pool.set_sidecar_healer(Arc::new(healer));
                         }
@@ -750,7 +765,7 @@ impl InProcessHost {
         };
 
         let (tasks, webrtc) = boot_guard.take();
-        let live = Arc::new(LiveHost { identity, runs });
+        let live = Arc::new(LiveHost { identity, runs, projects: Mutex::default() });
         let host = Arc::new(Self {
             live: Mutex::new(Some(live)),
             actor_public_key,
@@ -1024,7 +1039,8 @@ impl InProcessHost {
     /// Cleanly stops this in-process local engine instance: marks it stopped, wakes waiters,
     /// aborts auxiliary listeners, stops the execution service and executor pool, joins both
     /// `machine-dispatch` and `local-lifecycle`, and releases `agent.lock`, `owner.lock`, and the
-    /// TensorFS store claim. Idempotent; concurrent callers wait until teardown finishes.
+    /// TensorFS store claim. A run still preparing ends, to prepare again at the next start; whoever else has the
+    /// store is waited for, however long, so the calling thread can't have it. Idempotent; concurrent callers wait until teardown finishes.
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(live) = self.live() {
@@ -1057,6 +1073,7 @@ impl InProcessHost {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            live.runs.stop_preparing();
             if let Err(error) = live.runs.service.force_stop() {
                 tracing::warn!("stopping in-process local machine: {error}");
             }
@@ -1100,13 +1117,8 @@ impl InProcessHost {
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
         if let Some(release) = store_release {
             if !release.is_released() && !on_current_thread_runtime {
-                if !release.wait_timeout(STORE_RELEASE_DRAIN) {
-                    tracing::warn!(
-                        store = %release.root().display(),
-                        holders = release.active_holders(),
-                        "in-process shutdown continuing while in-process store handles remain alive; avoiding owner.lock deadlock"
-                    );
-                }
+                tracing::info!(store = %release.root().display(), holders = release.active_holders(), "the stop waits for the store's last holders");
+                release.wait();
             }
         }
         let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1179,7 +1191,7 @@ impl InProcessMachine {
         let identity_uri = format!("in-process://{}", identity.authority.worker_id);
         Self {
             identity_uri,
-            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs })),
+            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs, projects: Mutex::default() })),
             actor: VerifiedActor { public_key: actor_public_key, owner: true, owns_machine: true },
             private: None,
         }
@@ -1233,7 +1245,9 @@ impl InProcessMachine {
         .await
         .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
         .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
-        if fresh {
+        // A project an earlier engine in this process opened is not fresh, and is new to this one.
+        let first = live.projects.lock().unwrap_or_else(|e| e.into_inner()).insert(descriptor.project_id.clone());
+        if fresh || first {
             let runs = live.runs.clone();
             let scope = descriptor.clone();
             let vault_scope = crate::sealed_vault::current_scope();
@@ -2137,6 +2151,7 @@ pub struct VaultPeerServer {
     worker_id: String,
     cert_pin: [u8; 32],
     vaults_dir: PathBuf,
+    keybag_tag: Arc<std::sync::Mutex<Option<Option<&'static str>>>>,
     task: tokio::task::AbortHandle,
 }
 
@@ -2194,7 +2209,20 @@ impl VaultPeerServer {
             &vaults_dir,
             quota_bytes,
         )?);
-        let router = crate::api::vault::router_for_peer(authority, lifecycle, Some(store));
+        let keybag_tag = Arc::new(std::sync::Mutex::new(None::<Option<&'static str>>));
+        let given = Arc::clone(&keybag_tag);
+        let router = crate::api::vault::router_for_peer(authority, lifecycle, Some(store)).layer(
+            axum::middleware::map_response(move |mut response: axum::response::Response| {
+                if let Some(tag) = *given.lock().expect("keybag tag") {
+                    let headers = response.headers_mut();
+                    match (headers.remove(axum::http::header::ETAG), tag) {
+                        (Some(_), Some(tag)) => { headers.insert(axum::http::header::ETAG, axum::http::HeaderValue::from_static(tag)); }
+                        _ => {}
+                    }
+                }
+                std::future::ready(response)
+            }),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -2224,8 +2252,14 @@ impl VaultPeerServer {
             worker_id: fingerprint,
             cert_pin,
             vaults_dir,
+            keybag_tag,
             task,
         })
+    }
+
+    /// The `ETag` it gives keybags from now on: `Some(None)` for none, as an Engine too old to compare them.
+    pub fn give_keybag_tag(&self, tag: Option<Option<&'static str>>) {
+        *self.keybag_tag.lock().expect("keybag tag") = tag;
     }
 
     pub fn address(&self) -> &str {
@@ -2791,122 +2825,257 @@ mod tests {
         rebooted.shutdown();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_with_same_thread_shared_store_never_deadlocks_and_preserves_cross_process_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home::under(dir.path());
+    fn local_options(dir: &Path, seed: u8) -> LocalBootOptions {
+        let home = Home::under(dir);
         home.open().unwrap();
-        let root = dir.path().join("machine-root");
-        let store_dir = dir.path().join("tensorfs-store");
         let mut config = ::api::config::Config::default();
-        config.machine.root = Some(root.clone());
-        config.machine.store = Some(store_dir.clone());
+        config.machine.root = Some(dir.join("machine-root"));
+        config.machine.store = Some(dir.join("tensorfs-store"));
         config.machine.visible_devices = Some(String::new());
-        let actor_public_key = MlDsa65Keypair::from_seed(&[15_u8; 32])
-            .unwrap()
-            .verifying_key()
-            .actor_bytes();
-        let opts = |home, config| LocalBootOptions {
+        LocalBootOptions {
             home,
             config,
-            actor_public_key,
+            actor_public_key: MlDsa65Keypair::from_seed(&[seed; 32]).unwrap().verifying_key().actor_bytes(),
             enable_webrtc: false,
             enable_remote_listener: false,
             on_restart: None,
             on_idle_stop: None,
+        }
+    }
+
+    /// The holder takes longer than a stop would guess, as a big file's closing hash does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_waits_for_a_slow_holder_of_the_store_and_the_next_start_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = || local_options(dir.path(), 15);
+        let store = dir.path().join("tensorfs-store");
+        let locks = ["machine/agent.lock", "engine/owner.lock"].map(|lock| dir.path().join("machine-root/var/lib/cozy").join(lock));
+        let free = move || locks.iter().all(|lock| LockFile::new(lock).try_lock(LockKind::Exclusive).unwrap().is_some());
+
+        let host = InProcessMachine::boot_local(options()).await.unwrap();
+        let held = tensorfs::store::Store::shared(store.join(".")).unwrap();
+        let release = held.owner_release();
+        let holder = std::thread::spawn({
+            let (free, lock) = (free.clone(), store.join(tensorfs::store::OWNER_LOCK));
+            move || {
+                std::thread::sleep(Duration::from_secs(8));
+                assert!(!free(), "the stop let the machine go while its store was held");
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !std::process::Command::new("flock").arg("-n").arg(&lock).arg("true").status().unwrap().success(),
+                    "another process may not take a store held here"
+                );
+                drop((held, lock));
+            }
+        });
+        tokio::task::spawn_blocking(move || host.shutdown()).await.unwrap();
+        let next = InProcessMachine::boot_local(options()).await;
+        holder.join().unwrap();
+        next.expect("the next start").shutdown();
+        assert!(release.is_released());
+        assert!(free());
+
+        // A start that finds the store held is refused, and lets go of the machine.
+        let held = tensorfs::store::Store::shared(&store).unwrap();
+        let busy = InProcessMachine::boot_local(options()).await.err().expect("the store is held");
+        assert!(busy.to_string().contains("STORE_BUSY"), "{busy}");
+        assert!(free());
+        drop(held);
+        InProcessMachine::boot_local(options()).await.unwrap().shutdown();
+    }
+
+    /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
+    fn stop(host: Arc<InProcessHost>) {
+        let (stopped, stop) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            host.shutdown();
+            let _ = stopped.send(());
+        });
+        stop.recv_timeout(Duration::from_secs(20)).expect("the stop still waits");
+    }
+
+    /// The machine's list keeps an ended download until Status has shown it, and here nobody reads Status.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_download_that_ends_unseen_does_not_hold_up_the_stop() {
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [tensorfs::format::ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 17)).await.unwrap();
+        let machine = host.live().unwrap().runs.publisher.machine().clone();
+        let download = crate::activity::wait(crate::activity::Kind::Download, "author/unseen", "unseen");
+        let remote = crate::origin::Remote { origin: Arc::new(Nowhere), trust: None };
+        download.objects(&machine, &remote, &[tensorfs::format::ObjectRef::of(b"never here")]);
+        std::thread::spawn(move || {
+            while machine.ended().sleep(Duration::from_secs(1)) {}
+            drop(download);
+        });
+        stop(host);
+        InProcessMachine::boot_local(local_options(dir.path(), 17)).await.expect("the next start").shutdown();
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn a_stop_ends_runs_whose_hub_does_not_answer_and_the_next_start_prepares_them() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "in_process::tests::a_silent_hub", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by a_stop_ends_runs_whose_hub_does_not_answer_and_the_next_start_prepares_them"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_hub() {
+        // It says what it holds (by hash: its length) and never answers anything else.
+        let holds = Arc::new(Mutex::new(std::collections::HashMap::<String, u64>::new()));
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let (ask, asked) = std::sync::mpsc::channel();
+        let held = holds.clone();
+        std::thread::spawn(move || {
+            for socket in hub.incoming() {
+                let (mut socket, ask, held) = (socket.unwrap(), ask.clone(), held.clone());
+                std::thread::spawn(move || {
+                    let mut head = [0; 4096];
+                    while let Ok(read @ 1..) = socket.read(&mut head) {
+                        let head = String::from_utf8_lossy(&head[..read]).into_owned();
+                        let length = held.lock().unwrap().iter().find(|(hash, _)| head.starts_with("HEAD ") && head.contains(*hash)).map(|(_, length)| *length);
+                        if let Some(length) = length {
+                            std::io::Write::write_all(&mut socket, format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").as_bytes()).unwrap();
+                        }
+                        let _ = ask.send(head);
+                    }
+                });
+            }
+        });
+        let all_asked = |mut left: Vec<&str>| {
+            let mut heads = vec![];
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !left.is_empty() {
+                let head = asked.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap_or_else(|_| panic!("the Hub was never asked for {left:?}"));
+                left.retain(|name| !head.contains(name));
+                heads.push(head);
+            }
+            heads
         };
 
-        let host = InProcessMachine::boot_local(opts(home.clone(), config.clone()))
-            .await
-            .unwrap();
-        // Nested same-process store open (as Calcifer / embedded subsystems share the store).
-        let shared = tensorfs::store::Store::shared(&store_dir).unwrap();
-        let shared_alias = tensorfs::store::Store::shared(store_dir.join(".")).unwrap();
-        let release = shared.owner_release();
+        let dir = tempfile::tempdir().unwrap();
+        let options = || local_options(dir.path(), 16);
+        let view = dir.path().join("project");
+        std::fs::create_dir(&view).unwrap();
+        let project = v1::LocalPrivateStorage {
+            project_id: crate::uuid::simple().to_string(),
+            generation: 1,
+            view_root: platform::durable::canonical(&view).unwrap(),
+            ordinary: true,
+        };
+        let token = "a".repeat(64);
+        let marker = v1::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: token.clone() };
+        std::fs::write(view.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        let access = || Some(v1::HubAccess { origin: origin.clone(), ..Default::default() });
+        let call = |package: &str| v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: package.into(), ..Default::default() })),
+            entrypoint: "run".into(),
+            hub: access(),
+            ..Default::default()
+        };
+        let model = v1::RunSpec {
+            kind: v1::RunKind::Warm,
+            models: vec![v1::ModelChoice { model: "author/model".into(), ..Default::default() }],
+            hub: access(),
+            ..Default::default()
+        };
+        let batch = |runs: Vec<(&str, v1::RunSpec)>| v1::RunBatch {
+            runs: runs.into_iter().map(|(id, spec)| v1::RunRequest { id: id.into(), spec }).collect(),
+            ..Default::default()
+        };
 
-        // Calling `host.shutdown()` while the SAME thread holds `shared` previously deadlocked
-        // forever in `platform::lock::share(&file)` (`flock(LOCK_SH)` against our own `LOCK_EX`).
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let host_for_shutdown = Arc::clone(&host);
-        let thread = std::thread::spawn(move || {
-            let _held_on_same_thread = shared_alias;
-            host_for_shutdown.shutdown();
-            let _ = done_tx.send(());
-            drop(_held_on_same_thread);
+        let host = InProcessMachine::boot_local(options()).await.unwrap();
+        let machine = host.machine();
+        // An upload whose objects are all at the Hub: what's left is its commit.
+        let upload = {
+            let store = host.live().unwrap().runs.publisher.store().clone();
+            let weights = store.put_bytes(b"weights").unwrap();
+            let header = tensorfs::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let commit = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            let manifest = header.id();
+            holds.lock().unwrap().extend([weights, header, commit].map(|object| (object.sha256, object.length)));
+            v1::RunSpec {
+                kind: v1::RunKind::Warm,
+                models: vec![v1::ModelChoice { parameter: "model".into(), manifest, ..Default::default() }],
+                weights_destination: "author/upload".into(),
+                lane: "bf16".into(),
+                tensorfs: Some(v1::TensorFSOptions { endpoint: origin.clone(), ..Default::default() }),
+                ..Default::default()
+            }
+        };
+        // Signed in, with a capability this Hub never grants.
+        let claims = serde_json::json!({"iat": 1, "cnf": {"jkt": crate::hub::workload_key().thumbprint()}}).to_string();
+        let claims = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims);
+        let signed = v1::HubAccess { origin: origin.clone(), capability: format!("_.{claims}._"), ..Default::default() };
+        let signed_in = v1::RunSpec { hub: Some(signed.clone()), ..call("author/signed-in") };
+        let sent = [
+            machine.submit_batch(batch(vec![("signed-in", signed_in), ("package", call("author/package")), ("model", model), ("upload", upload), ("canceled", call("author/canceled"))])).await.unwrap().0,
+            machine.with_private(project.clone(), token.clone()).submit_batch(batch(vec![("in-project", call("author/in-project"))])).await.unwrap().0,
+        ];
+        sent.into_iter().flatten().for_each(|run| drop(run.unwrap()));
+        machine.cancel("canceled").await.unwrap();
+        // What a run's functions read, ahead of their calls, has no stop of its own: weights from a provider, and a model that waits
+        // for the Hub to grant the signed-in run's capability.
+        let runs = host.live().unwrap().runs.clone();
+        let interface = serde_json::json!({"application": "demo:app", "entrypoints": [{"name": "run", "models": [
+            {"path": "run.models.provided", "class": "Model"}, {"path": "run.models.signed_in", "class": "Model"}]}]});
+        let ahead = crate::published::Request {
+            run: "signed-in".into(),
+            source: Some(crate::hub::Source { origin: origin.clone(), ca_der: None, capability: crate::hub::Capability::offer(&actor_id(machine.actor), &signed).unwrap() }),
+            package: "author/ahead".into(),
+            release: String::new(),
+            digest: String::new(),
+            installed: Some(crate::journal::Installation { package: "author/ahead".into(), interface: serde_json::to_vec(&interface).unwrap(), ..Default::default() }),
+            owner: String::new(),
+            providers: Default::default(),
+            entrypoint: "run".into(),
+            choices: vec![
+                crate::stored::ModelChoice { parameter: "run.models.provided".into(), source: format!("{origin}/provider/weights.safetensors"), ..Default::default() },
+                crate::stored::ModelChoice { parameter: "run.models.signed_in".into(), model: "author/signed-in-model".into(), ..Default::default() },
+            ],
+            gpus: 0,
+            lane: String::new(),
+            order: 0,
+            card: None,
+            wasm_object: None,
+            input: serde_json::Value::Null,
+        };
+        std::thread::spawn(move || {
+            let _ = runs.publisher.predicted(&runs.service, &ahead, None, None);
         });
-        done_rx
-            .recv_timeout(Duration::from_secs(15))
-            .expect("DEADLOCK: InProcessHost::shutdown() hung on same-process owner.lock");
-        thread.join().unwrap();
+        let preparing = ["author/package", "author/model", "author/in-project", "/author/upload/checkpoints"];
+        let _ = all_asked([&preparing[..], &["/provider/weights.safetensors"]].concat());
+        stop(host);
+        while asked.try_recv().is_ok() {}
 
-        // Machine locks are released so Calcifer is not wedged, while cross-process exclusion on
-        // `<store>/owner.lock` stays intact as long as `shared` lives in this process.
-        let agent_lock = root.join("var/lib/cozy/machine/agent.lock");
-        let engine_owner_lock = root.join("var/lib/cozy/engine/owner.lock");
-        assert!(LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some());
-        assert!(LockFile::new(&engine_owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some());
-        assert!(!release.is_released());
-        #[cfg(target_os = "linux")]
-        {
-            let lock = store_dir.join(tensorfs::store::OWNER_LOCK);
-            let other_takes_it = std::process::Command::new("flock")
-                .arg("-n")
-                .arg(&lock)
-                .arg("true")
-                .status()
-                .unwrap()
-                .success();
-            assert!(
-                !other_takes_it,
-                "cross-process flock on owner.lock must stay held while in-process Store lives"
-            );
-        }
-
-        // An immediate reboot while `shared` is still live must fail closed with StoreBusy
-        // and clean up `agent.lock` / `engine/owner.lock`.
-        let busy = InProcessMachine::boot_local(opts(home.clone(), config.clone()))
-            .await
-            .err()
-            .expect("boot_local must fail closed with StoreBusy while in-process Store is still live");
-        assert_eq!(
-            busy.kind(),
-            io::ErrorKind::AlreadyExists,
-            "expected StoreBusy -> AlreadyExists, got: {busy}"
-        );
-        assert!(
-            busy.to_string().contains("STORE_BUSY"),
-            "expected STORE_BUSY detail, got: {busy}"
-        );
-        assert!(
-            LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
-            "failed boot_local must release agent.lock"
-        );
-        assert!(
-            LockFile::new(&engine_owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
-            "failed boot_local must release engine/owner.lock"
-        );
-
-        // Once the last in-process Store drops, `<store>/owner.lock` unlocks immediately and a
-        // fresh boot succeeds cleanly.
-        drop(shared);
-        assert!(release.is_released());
-        #[cfg(target_os = "linux")]
-        {
-            let lock = store_dir.join(tensorfs::store::OWNER_LOCK);
-            let other_takes_it = std::process::Command::new("flock")
-                .arg("-n")
-                .arg(&lock)
-                .arg("true")
-                .status()
-                .unwrap()
-                .success();
-            assert!(
-                other_takes_it,
-                "cross-process flock on owner.lock must succeed once last in-process Store drops"
-            );
-        }
-        let rebooted = InProcessMachine::boot_local(opts(home, config)).await.unwrap();
-        rebooted.shutdown();
+        let next = InProcessMachine::boot_local(options()).await.expect("the next start");
+        let machine = next.machine();
+        let in_project = machine.with_private(project, token);
+        // Its project is asked for several times at once, and each run is still taken up once; the canceled one isn't.
+        let listed = futures_util::future::join_all([&machine, &in_project, &in_project, &in_project].map(|of| of.runs(0, 10))).await;
+        let runs: Vec<_> = listed.into_iter().flat_map(|list| list.unwrap().runs).collect();
+        let states: std::collections::BTreeMap<_, _> = runs.iter().map(|run| (run.id.as_str(), run.state.as_str())).collect();
+        let expected = [("canceled", "canceled"), ("in-project", "preparing"), ("model", "preparing"), ("package", "preparing"), ("signed-in", "needs_access"), ("upload", "preparing")];
+        assert_eq!(states, expected.into());
+        let mut heads = all_asked(preparing.to_vec());
+        heads.extend(asked.try_iter());
+        assert_eq!(preparing.map(|name| heads.iter().filter(|head| head.contains(name)).count()), [1; 4], "{heads:?}");
+        assert!(!heads.iter().any(|head| head.contains("author/canceled")), "{heads:?}");
+        stop(next);
     }
 
     /// One weightless `.wasm` run ended and one still runs; neither may keep the store from the next boot.
@@ -3020,46 +3189,32 @@ mod tests {
         }
         assert!(ended);
 
-        let (sha2, wasm2, card2_digest, card2) = stage_pkg("acme/running", build_pkg("(loop $s (br $s))"));
-        let w2_path = dir.path().join("running.wasm");
-        let c2_path = dir.path().join("running.card.json");
-        std::fs::write(&w2_path, &wasm2).unwrap();
-        std::fs::write(&c2_path, &card2).unwrap();
-        machine
-            .put_objects(vec![
-                (sha2, wasm2.len() as u64, w2_path),
-                (card2_digest.clone(), card2.len() as u64, c2_path),
-            ])
-            .await
-            .unwrap();
-        machine
-            .submit_batch(v1::RunBatch {
-                runs: vec![v1::RunRequest {
-                    id: "pkg-running".into(),
-                    spec: v1::RunSpec {
-                        kind: v1::RunKind::Call,
-                        source: Some(v1::Source::Release(v1::Release {
-                            package: "acme/running".into(),
-                            release: "0.1.0".into(),
-                            card: card2_digest,
-                            ..Default::default()
-                        })),
-                        entrypoint: "run".into(),
-                        payload: Some(v1::Json::parse("{}").unwrap()),
-                        ..Default::default()
-                    },
-                }],
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
         // An open follower of its log, and another computer's connection that never signs in, don't keep it from stopping either.
         let _log = machine.follow_log("engine", 1, None).await.unwrap();
         host.create_pair_offer(v1::PairOfferRequest { tier: v1::PeerTier::Compute, ttl_secs: Some(300), machine_name: None }).unwrap();
         let port = host.reach().unwrap().rsplit(':').next().unwrap().parse().unwrap();
         let leaf = host.live().unwrap().identity.cert_der.to_vec();
         let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
+
+        // One that runs, and one the stop meets while it compiles.
+        let slow_to_compile = "(drop (i32.const 1))".repeat(200_000);
+        for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
+            let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
+            let (wasm_path, card_path) = (dir.path().join(format!("{id}.wasm")), dir.path().join(format!("{id}.card.json")));
+            std::fs::write(&wasm_path, &wasm).unwrap();
+            std::fs::write(&card_path, &card).unwrap();
+            machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Release(v1::Release { package: format!("acme/{id}"), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
+                entrypoint: "run".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                ..Default::default()
+            };
+            machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
+            let mut events = machine.events(id, 0).await.unwrap();
+            while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.state == "running") {}
+        }
 
         // Its own thread: a stop that never ends fails this test instead of hanging it.
         let (stopped, stop) = std::sync::mpsc::channel();
@@ -3068,7 +3223,17 @@ mod tests {
             let _ = stopped.send(());
         });
         assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
-        InProcessMachine::boot_local(opts()).await.unwrap().shutdown();
+        let next = InProcessMachine::boot_local(opts()).await.unwrap();
+        for id in ["running", "compiling"] {
+            let mut events = next.machine().events(id, 0).await.unwrap();
+            let ended = loop {
+                if let v1::Event::Outcome(ended) = events.next().await.unwrap().unwrap().event {
+                    break ended;
+                }
+            };
+            assert_eq!(ended.reason.unwrap().code, "machine_stopped", "{id} went on until its fuel was gone");
+        }
+        next.shutdown();
     }
 
     #[tokio::test]

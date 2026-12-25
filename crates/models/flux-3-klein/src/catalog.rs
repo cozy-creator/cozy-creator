@@ -265,9 +265,6 @@ const PROMPTING: PromptingSpec = PromptingSpec {
 pub(super) const MODEL: ModelSpec = ModelSpec {
     id: "_/flux.3-klein",
     aliases: &["_/flux-3-klein", "_/flux3-klein"],
-    release: "0.13.2",
-    revision: 2,
-    updated_at: "2026-12-18T11:00:00Z",
     title: "FLUX.3 Klein",
     summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base",
     runtime: RuntimeKind::Strassen,

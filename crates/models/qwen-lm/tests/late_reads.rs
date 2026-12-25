@@ -1,11 +1,11 @@
-//! cr-541: merged steps read some values later than the graph does. Plans Qwen4's own graph for passes of many lengths and
-//! looks at where the merged convolution reads and writes. No device; what a kernel needs beside its values is a formula here.
+//! cr-541: merged steps read some values later than the graph does. Plans Qwen4's and Qwen3.5 9B's own graphs for passes of
+//! many lengths and looks at where merged steps read and write. No device; what a kernel needs beside its values is a formula here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use qwen_lm::qwen4;
+use qwen_lm::{qwen3_5, qwen4};
 use strassen::author::facade::SessionRequestHost;
-use strassen::author::llm::recorded_step;
+use strassen::author::llm::{Lm, recorded_step};
 use strassen::author::net::MemoryWeightResolver;
 use strassen::author::{AuthorSession, OperationId, RequestSpec};
 use strassen::exec::graph::{DType, OpGraph, OpKind, OpNode, WeightEncoding};
@@ -133,16 +133,27 @@ fn workspace(g: &OpGraph, node: &OpNode) -> u64 {
     }
 }
 
+fn planned(weights: &MemoryWeightResolver, rows: usize, room: usize, in_place: bool) -> (OpGraph, CompiledPlan, CompiledPlan) {
+    planned_for(&qwen4::MODEL, weights, &config(), rows, room, in_place)
+}
+
 /// A pass over `rows` tokens with room for `room`: its graph, its plan, and the plan it would have without late reads.
 /// With `in_place` the state stays in its own buffers, as on a card, otherwise the arena has room for it too.
-fn planned(weights: &MemoryWeightResolver, rows: usize, room: usize, in_place: bool) -> (OpGraph, CompiledPlan, CompiledPlan) {
+fn planned_for(
+    model: &'static Lm,
+    weights: &MemoryWeightResolver,
+    config: &serde_json::Value,
+    rows: usize,
+    room: usize,
+    in_place: bool,
+) -> (OpGraph, CompiledPlan, CompiledPlan) {
     let spec = RequestSpec::new(1, OperationId::new("test", "late_reads"), budget());
     let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
     let mut host = SessionRequestHost::new(&mut session)
         .with_resolver(weights)
-        .with_slot_config("m", &config())
+        .with_slot_config("m", config)
         .unwrap();
-    let mut graph = recorded_step(&mut host, "m", &qwen4::MODEL, rows, room).unwrap();
+    let mut graph = recorded_step(&mut host, "m", model, rows, room).unwrap();
     assert!(!graph.in_place.is_empty());
     if !in_place {
         graph.in_place.clear();
@@ -284,6 +295,67 @@ fn short_steps_lose_no_merge_and_no_value() {
     }
     // Without the longer lives it does find some, with the state in place too.
     assert!(lost_before.iter().all(|&lost| lost > 0), "{lost_before:?}");
+}
+
+/// Qwen3.5 9B in Q8_0.
+fn weights_9b() -> MemoryWeightResolver {
+    use WeightEncoding::{Bf16, F32, GgmlQ8_0};
+    let mut r = MemoryWeightResolver::new();
+    let mut put = |key: String, encoding, shape: &[usize]| {
+        r.insert_shaped("m", key, shape.to_vec(), encoding).unwrap();
+    };
+    put("token_embd.weight".into(), GgmlQ8_0, &[248320, 4096]);
+    put("output.weight".into(), GgmlQ8_0, &[248320, 4096]);
+    put("output_norm.weight".into(), F32, &[4096]);
+    let every: &[(&str, WeightEncoding, &[usize])] = &[
+        ("attn_norm.weight", F32, &[4096]),
+        ("ffn_norm.weight", F32, &[4096]),
+        ("ffn_gate.weight", GgmlQ8_0, &[12288, 4096]),
+        ("ffn_up.weight", GgmlQ8_0, &[12288, 4096]),
+        ("ffn_down.weight", GgmlQ8_0, &[4096, 12288]),
+    ];
+    let attention: &[(&str, WeightEncoding, &[usize])] = &[
+        ("attn_q.weight", GgmlQ8_0, &[8192, 4096]),
+        ("attn_k.weight", GgmlQ8_0, &[1024, 4096]),
+        ("attn_v.weight", GgmlQ8_0, &[1024, 4096]),
+        ("attn_output.weight", GgmlQ8_0, &[4096, 4096]),
+        ("attn_q_norm.weight", F32, &[256]),
+        ("attn_k_norm.weight", F32, &[256]),
+    ];
+    let delta_net: &[(&str, WeightEncoding, &[usize])] = &[
+        ("attn_qkv.weight", GgmlQ8_0, &[8192, 4096]),
+        ("attn_gate.weight", GgmlQ8_0, &[4096, 4096]),
+        ("ssm_beta_alpha.weight", Bf16, &[64, 4096]),
+        ("ssm_conv1d.weight", F32, &[8192, 4]),
+        ("ssm_a", F32, &[32]),
+        ("ssm_dt.bias", F32, &[32]),
+        ("ssm_norm.weight", F32, &[128]),
+        ("ssm_out.weight", GgmlQ8_0, &[4096, 4096]),
+    ];
+    for layer in 0..32 {
+        let own = if layer % 4 == 3 { attention } else { delta_net };
+        for &(key, encoding, shape) in every.iter().chain(own) {
+            put(format!("blk.{layer}.{key}"), encoding, shape);
+        }
+    }
+    r
+}
+
+#[test]
+fn every_sum_of_the_9b_runs_with_its_norm() {
+    let config = serde_json::json!({
+        "vocab_size": 248320, "hidden_size": 4096, "trunk_layers": 32, "heads": 16, "kv_heads": 4, "head_dim": 256,
+        "partial_rotary_dim": 64, "intermediate_size": 12288, "delta_net_k_heads": 16, "delta_net_v_heads": 32,
+        "delta_net_head_dim": 128, "max_position_embeddings": 262144,
+    });
+    let weights = weights_9b();
+    for (rows, room) in [(1, 256), (2, 256), (3, 256), (45, 256), (327, 512), (2048, 2048)] {
+        let (_, kept, ended) = planned_for(&qwen3_5::MODEL, &weights, &config, rows, room, true);
+        let merged = |plan: &CompiledPlan| plan.segment_opts[0].plan.decode_fusions.fused_add_rmsnorm_bf16.len();
+        let arena = |plan: &CompiledPlan| plan.arena.total_arena_bytes;
+        println!("{rows} rows: {} merged in {}, without late reads {} in {}", merged(&kept), arena(&kept), merged(&ended), arena(&ended));
+        assert_eq!(merged(&kept), 64, "{rows} rows");
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import type { Machine, MachineList } from "../../api/calcifer"
-import { Failure, useAsk, useNow, useSignedIn } from "../common"
+import { Failure, useAsk, useCanRent, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { bytes, usd } from "../format"
 import { nearlyFull } from "./Disk"
@@ -123,11 +123,6 @@ export interface MachinesAsk {
   first?: string[]
 }
 
-/** Signed in at every Hub the machines list read: renting is open. */
-function useCanRent(data: MachineList | undefined) {
-  return useSignedIn() && !data?.signed_out?.length
-}
-
 /** The machines, live, and renting one. */
 export function Machines() {
   const { client, stream } = useConnection()
@@ -161,7 +156,7 @@ export function Machines() {
   const listed = [...machines].sort(byRelation(project ?? null, chosen)).sort(byTab)
   const rentals = listed.filter((machine) => machine.rental)
   const hourly = rentals.reduce((sum, machine) => sum + (machine.rental?.usd_micros_per_hour ?? 0), 0)
-  const signedIn = useCanRent(data)
+  const signedIn = useCanRent()
   const renting = !client.transport.channel
   // The project's machines that aren't up are listed too, so each can be taken off.
   const gone = chosen.filter((name) => !machines.some((machine) => machine.name === name))
@@ -217,9 +212,7 @@ export function Machines() {
 
 /** The header's +: the rent form alone, as Machines holds it. */
 export function NewMachine() {
-  const { client } = useConnection()
-  const { data } = useQuery(machinesQuery(client))
-  const signedIn = useCanRent(data)
+  const signedIn = useCanRent()
   return (
     <DrawerFrame title="New machine">
       <Rent signedIn={signedIn} />

@@ -15,8 +15,10 @@
 //!   scoring pipeline, including Tab 5 (`Kernel Matrix: Speed × Quality`) ([`report`]).
 //! - Pure-Rust Tokio HTTP/1.1 static report server with dynamic auto-discovery ([`serve`]).
 
+mod arms;
 pub mod cache;
 pub mod comfy;
+mod kept;
 pub mod report;
 pub mod runners;
 pub mod schema;
