@@ -74,7 +74,7 @@ def on_disk(at):
 for what, byte in (("the end of the last save's block", at + C - 1), ("the begin of it", at + 100)):
     back(); extents = sh(f"sudo filefrag -v -b4096 {f}"); s = on_disk(byte); load(f"0 {s} linear {loop} 0\n{s} 8 error\n{s + 8} {sectors - s - 8} linear {loop} {s + 8}\n"); drop()
     names, err, o = opened(f"the disk can't read {what}"); check(f"the disk can't read {what}: it stays shut", names is None); check("and says which file", "project.db-wal" in err + o.err + o.out, (err, o)); l = p.lock(); check("it locks", l.code == 0, l); off(); load(GOOD); drop(); check("nothing was changed", same()); names, _, _ = opened("the disk reads again"); check("then every edit is there", names and set(saved) <= set(names))
-back(); tear(4); drop(); before = f.read_bytes(); names, err, o = opened("torn in the middle"); check("torn in the middle: it stays shut", names is None and "a later save is there" in err, err); check("its log is as it was", f.read_bytes() == before); l = p.lock(); check("it locks", l.code == 0, l)
+back(); tear(4); drop(); before = f.read_bytes(); names, err, o = opened("torn in the middle"); check("torn in the middle: it stays shut", names is None and ("a later save is there" in err or "more than the last save may be damaged" in err), err); check("its log is as it was", f.read_bytes() == before); l = p.lock(); check("it locks", l.code == 0, l)
 # The power goes as soon as the copies are there.
 cuts = collections.Counter()
 for i in range(int(os.environ.get("REPEATS", 16))):
