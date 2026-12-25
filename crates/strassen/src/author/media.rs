@@ -3976,7 +3976,7 @@ mod tests {
             .append_host(huge)
             .expect_err("a frame past the budget");
         let short = err.out_of_memory().unwrap().short;
-        assert_eq!((short.memory, short.at, short.asked, short.share), (Memory::Ram, ShortAt::Frames, Some(1024), Some(256)));
+        assert_eq!((short.memory, short.at, short.asked, short.limit), (Memory::Ram, ShortAt::Frames, Some(1024), Some(256)));
         assert!(err.is_oom());
         drop(w_oom);
         assert_eq!((budget.used_bytes(), files()), (0, 0));

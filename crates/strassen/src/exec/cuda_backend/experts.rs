@@ -127,7 +127,7 @@ fn no_ram(bytes: usize) -> ExecError {
 fn refused_by(bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Shortage {
     let short = short_of_ram(ShortAt::Experts, bytes, budget);
     match u64::try_from(left).unwrap_or(0) {
-        left if left < bytes as u64 => Shortage { free: short.free.map(|free| free.min(left)), limit: None, share: None, ..short },
+        left if left < bytes as u64 => Shortage { free: short.free.map(|free| free.min(left)), limit: None, ..short },
         _ => short,
     }
 }

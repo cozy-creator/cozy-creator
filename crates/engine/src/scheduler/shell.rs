@@ -3039,6 +3039,7 @@ impl Reactor {
                             comm_generation,
                             nccl_bootstrap,
                             host_ram_credit_bytes,
+                            host_ram_most_bytes: self.core.host_budget_limit_bytes / u64::from(world_size.max(1)),
                             vram_budget_bytes,
                             resume_checkpoint,
                         });
@@ -3212,6 +3213,8 @@ struct DispatchedRank {
     comm_generation: Option<u64>,
     nccl_bootstrap: Option<NcclBootstrap>,
     host_ram_credit_bytes: u64,
+    /// What Cozy has of the RAM for each rank.
+    host_ram_most_bytes: u64,
     vram_budget_bytes: u64,
     resume_checkpoint: Option<PathBuf>,
 }
@@ -3354,6 +3357,7 @@ fn run_gang_ranks(
                     let mut res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
                     if let Ok(Frame { short: Some(short), .. }) = &mut res {
                         short.gpu = r.ordered_physical_ranks.get(r.rank as usize).copied().filter(|_| r.world_size > 1);
+                        short.tell_share(r.host_ram_credit_bytes, r.host_ram_most_bytes);
                         crate::private_io::out_of_memory(&payload.request_id, Some(&r.client.gpu), short);
                     }
                     let failed = match &res {
@@ -6294,6 +6298,14 @@ mod tests {
         let short = submit_c2_job(&sched, 6, 2, gang.clone(), make_gang_payload("r1-short-in-a-step", "minimax-h3"), true).expect("so is a failure");
         assert_eq!(short.short, Some(Shortage { gpu: Some(1), ..Shortage::of(Memory::Gpu, ShortAt::Step) }));
         assert_eq!(short.outcome.map(|o| (o.code, o.traceback)), Some(("device_out_of_memory".into(), "what step lacked".into())));
+
+        // Each rank was given 2 GiB of the 64 GiB of RAM that Cozy has for it. The machine may have had less by then.
+        for (id, limit, shared) in [(7, 2 * GIB, true), (8, GIB, false)] {
+            sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(0), ends("failed", Shortage { limit: Some(limit), ..Shortage::of(Memory::Ram, ShortAt::GpuFull) }, None));
+            sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(1));
+            let short = submit_c2_job(&sched, id, 2, gang.clone(), make_gang_payload("r0-short-of-ram", "minimax-h3"), true).unwrap().short.unwrap();
+            assert_eq!((short.share, short.limit), if shared { (Some(limit), None) } else { (None, Some(limit)) });
+        }
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
 
         // Rank 0 clean cancel + follower poisoned still surfaces the follower error and clears liveness synchronously.

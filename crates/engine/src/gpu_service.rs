@@ -5560,8 +5560,8 @@ impl Pool {
                 return Err(mapped);
             }
         };
-        // Of several GPUs the person reads which one was short.
-        if let (Some(short @ executor_api::Shortage { gpu: Some(_), .. }), Some(outcome)) = (&mut reply.short, &mut reply.outcome) {
+        // The worker didn't know which of several GPUs it had, nor whether its limit was all of Cozy's RAM.
+        if let (Some(short), Some(outcome)) = (&mut reply.short, &mut reply.outcome) {
             short.gpu = short.gpu.map(|ordinal| self.index(ordinal as usize));
             outcome.message = short.in_words();
         }
@@ -6497,9 +6497,13 @@ impl Pool {
         engine.set_liveness(id, None);
         drop(stoppable);
         engine.watch_previews(id, None);
-        let reply = reply?;
-        if let Some(short) = &reply.short {
+        let mut reply = reply?;
+        if let Some(short) = &mut reply.short {
+            short.tell_share(host_credit, self.host_budget.total_budget_bytes());
             crate::private_io::out_of_memory(id, self.gpu_ids.get(start).filter(|_| degree > 0), short);
+            if let Some(outcome) = &mut reply.outcome {
+                outcome.message = short.in_words();
+            }
         }
         dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {

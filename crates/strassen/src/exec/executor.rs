@@ -165,14 +165,11 @@ pub(crate) fn map_strassen_err(location: &str, requested_bytes: u64, err: crate:
 }
 
 pub(crate) fn short_of_ram(at: ShortAt, bytes: usize, budget: &varena::PinnedHostBudget) -> Shortage {
-    let most = varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None);
-    let limit = budget.limit_bytes();
     Shortage {
         asked: Some(bytes as u64),
         free: Some(budget.remaining_bytes() as u64),
         reserved: Some(budget.used_bytes() as u64),
-        limit: (limit >= most).then_some(limit as u64),
-        share: (limit < most).then_some(limit as u64),
+        limit: Some(budget.limit_bytes() as u64),
         ..Shortage::of(Memory::Ram, at)
     }
 }

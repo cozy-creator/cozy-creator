@@ -64,7 +64,7 @@ pub struct Shortage {
     /// The most that Cozy may hold of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
-    /// Instead of `limit`, if this run may hold less of the RAM than Cozy may.
+    /// Instead of `limit`, if this run may hold less of the RAM than Cozy may. The engine knows it, a worker doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<u64>,
     /// What the GPU had free when RAM was short.
@@ -88,6 +88,13 @@ impl Shortage {
         }
     }
 
+    /// The engine let the run hold `credit` of the `most` RAM that Cozy has for it. A lower limit is the machine's.
+    pub fn tell_share(&mut self, credit: u64, most: u64) {
+        if self.memory == Memory::Ram && self.limit == Some(credit) && credit < most {
+            self.share = self.limit.take();
+        }
+    }
+
     /// Whether more room on the GPU would have spared it: some of what the GPU has no room for goes to RAM.
     pub const fn spared_by_gpu_memory(&self) -> bool {
         matches!(self.memory, Memory::Gpu) || matches!(self.at, ShortAt::GpuFull | ShortAt::HostRamTier | ShortAt::Experts)
@@ -105,7 +112,11 @@ impl Shortage {
         };
         // Measured after the refusal, when what the step held may have left: free then says nothing of why.
         let free = self.free.filter(|&free| self.asked.is_none_or(|asked| free < asked));
-        let limit = if ram { "is Cozy's limit on this machine" } else { "is Cozy's limit" };
+        let limit = match self.gpu {
+            _ if !ram => "is Cozy's limit",
+            Some(_) => "is Cozy's limit for each GPU",
+            None => "is Cozy's limit on this machine",
+        };
         let numbers = [
             (self.asked, "asked for"),
             (free, "free"),
@@ -219,14 +230,21 @@ mod tests {
 
         // Closing programs only helps where the machine itself had no more, and more RAM not where a run has a share of it.
         let ram = Shortage { asked: Some(3 << 30), ..Shortage::of(Memory::Ram, ShortAt::GpuFull) };
+        let limited = |bytes, credit, most| {
+            let mut short = Shortage { limit: Some(bytes), ..ram };
+            short.tell_share(credit, most);
+            short
+        };
         assert_eq!(
-            Shortage { share: Some(25 << 29), ..ram }.in_words(),
+            limited(25 << 29, 25 << 29, 44 << 30).in_words(),
             "The run ran out of RAM (3.00 GiB asked for, 12.50 GiB is its share of the machine's): use a smaller size or a larger GPU."
         );
         assert_eq!(
-            Shortage { limit: Some(44 << 30), ..ram }.in_words(),
+            limited(44 << 30, 44 << 30, 44 << 30).in_words(),
             "The run ran out of RAM (3.00 GiB asked for, 44.00 GiB is Cozy's limit on this machine): use a smaller size, a larger GPU or a machine with more RAM."
         );
+        assert_eq!(limited(1 << 30, 25 << 29, 44 << 30).share, None, "the machine has less by now than the run was given");
+        assert!(Shortage { gpu: Some(1), limit: Some(1), ..ram }.in_words().contains("is Cozy's limit for each GPU): "));
         assert_eq!(
             Shortage { free: Some(2 << 30), at: ShortAt::Frames, ..ram }.in_words(),
             "The machine ran out of RAM (3.00 GiB asked for, 2.00 GiB free): close other programs, or use a smaller size or a machine with more RAM."

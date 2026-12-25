@@ -583,7 +583,7 @@ mod tests {
         let row = TensorDesc::contiguous([1, 16], DType::F32);
         let _state = be.import_tensor(row.clone(), &[1; 64]).unwrap();
         be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(8));
-        let ram = Shortage { asked: Some(64), free: Some(8), reserved: Some(0), share: Some(8), weights, ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
+        let ram = Shortage { asked: Some(64), free: Some(8), reserved: Some(0), limit: Some(8), weights, ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
         assert_eq!(lacked(&mut be), ram);
         // A new tensor goes there too if the GPU has no room for it.
         be.config.oom_limit_bytes = Some(32);

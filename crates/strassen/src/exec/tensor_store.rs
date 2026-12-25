@@ -2947,7 +2947,7 @@ mod tests {
         // Budget is now full (32/32 B) -> evicting `a` refuses honestly with OutOfMemory!
         let refused = store.evict_to_host_ram_cpu(&a).unwrap_err();
         assert!(matches!(refused, ExecError::OutOfMemory { .. }));
-        let numbers = Shortage { asked: Some(16), free: Some(0), reserved: Some(32), share: Some(32), ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
+        let numbers = Shortage { asked: Some(16), free: Some(0), reserved: Some(32), limit: Some(32), ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
         assert_eq!(refused.out_of_memory().unwrap().short, numbers);
 
         // Restoring `b` returns it to resident storage and immediately credits HostMemoryBudget!
