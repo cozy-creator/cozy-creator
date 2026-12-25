@@ -23,7 +23,7 @@ def index(p):
 def log(p): f = p.dir / "project.db-wal"; return f.stat().st_size / 1e6 if f.exists() else 0
 most = {}
 for h in HOMES.values(): h.start()
-for how, burst, pause in (("one after the other", 10, 0), ("bursts of ten", 10, .7), ("bursts of ten again", 10, .7)):
+for how, burst, pause in (("one after the other", 10, 0), ("bursts of ten", 10, .7), ("bursts of three", 3, .3)):
     PS = {side: Own(h, f"{side}-{how}".replace(" ", "-")) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; took = {side: [] for side in PS}; begun = {side: [] for side in PS}; n = 0
     while time.time() - began < 100:
         n += 1
