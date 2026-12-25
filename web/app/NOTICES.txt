@@ -8,6 +8,18 @@ Averia Serif Libre
 Copyright (c) 2011, Dan Sayers (i@iotic.com), with Reserved Font Name 'Averia' and 'Averia Libre'.
 Licensed under the SIL Open Font License 1.1, below.
 
+Tailwind CSS, in the styles of @openrails/auth-ui
+Copyright (c) Tailwind Labs, Inc.
+Licensed under the MIT License, below.
+
+tw-animate-css, in the styles of @openrails/auth-ui
+Copyright (c) 2025 Wombosvideo
+Licensed under the MIT License, below.
+
+shadcn/ui, the buttons, fields and menus of @openrails/auth-ui
+Copyright (c) 2023 shadcn
+Licensed under the MIT License, below.
+
 The paper and sky (@cozy-creator/paper)
 Copyright (c) 2026 Cozy Creator LLC, Paul Fidika, Rodrigo Luz and João Lucas Ribeiro
 Licensed under the MIT License, below.

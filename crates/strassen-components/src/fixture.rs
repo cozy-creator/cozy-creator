@@ -203,12 +203,9 @@ pub fn convert_bytes_to_bf16(dtype_name: &str, raw: &[u8]) -> Result<Vec<u8>> {
                     raw.len()
                 )));
             }
-            let mut out = Vec::with_capacity(raw.len() / 2);
-            for &[b0, b1, b2, b3] in raw.as_chunks::<4>().0 {
-                let f = f32::from_le_bytes([b0, b1, b2, b3]);
-                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
-            }
-            Ok(out)
+            let values = raw.as_chunks::<4>().0.iter();
+            let bf16 = values.map(|&b| f32_to_bf16_bits(f32::from_le_bytes(b)).to_le_bytes());
+            Ok(bf16.collect::<Vec<_>>().into_flattened())
         }
         other => Err(Error::Config(format!(
             "unsupported tensor dtype {other:?} for BF16 conversion"
