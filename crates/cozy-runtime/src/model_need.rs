@@ -8,11 +8,13 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 
 use executor_api::{Answer, write_frame};
+use platform::shm::SharedSlabRo;
 use serde_json::{Value, json};
 use tensorfs::store::{Error as StoreError, ObjectFetcher, Result as StoreResult};
 
@@ -110,17 +112,53 @@ impl<W: Write> Write for SharedWriter<W> {
     }
 }
 
-/// Routes incoming `{"event": "answer", "seq": N, ...}` frames from the IPC reader thread to
-/// waiting `ModelNeed` callers by `seq`, forwarding all other answers (e.g. `ChildCall`,
-/// `ChildPoll`, `CheckpointItem`) to the session's fallback channel.
+/// Wire `Answer` paired with any read-only `SharedSlabRo` (`memfd`/shm) slabs received
+/// immediately after the frame over `SCM_RIGHTS` / `DuplicateHandle` (`cl-1495`).
+pub(crate) struct DeliveredAnswer {
+    pub answer: Answer,
+    pub slabs: Vec<Arc<SharedSlabRo>>,
+}
+
+impl DeliveredAnswer {
+    pub(crate) fn new(answer: Answer, slabs: Vec<Arc<SharedSlabRo>>) -> Self {
+        Self { answer, slabs }
+    }
+
+    pub(crate) fn into_answer(self) -> Answer {
+        self.answer
+    }
+}
+
+impl From<Answer> for DeliveredAnswer {
+    fn from(answer: Answer) -> Self {
+        Self {
+            answer,
+            slabs: Vec::new(),
+        }
+    }
+}
+
+impl Deref for DeliveredAnswer {
+    type Target = Answer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.answer
+    }
+}
+
+/// Routes incoming `{"event": "answer", "seq": N, ...}` frames (plus any attached `SCM_RIGHTS`
+/// `SharedSlabRo` slabs) from the IPC reader thread to waiting callers by `seq` (keeping waiters
+/// registered across intermediate `state == "progress" | "pending"` pushes for single-hop
+/// `ChildCall` multiplexing, `cl-1495`), forwarding all other answers (e.g. `CheckpointItem`,
+/// Wasm `call_builtin`) to the session's fallback channel.
 pub(crate) struct AnswerDemux {
-    waiters: Mutex<BTreeMap<u64, mpsc::Sender<Answer>>>,
-    fallback: Mutex<Option<mpsc::Sender<Answer>>>,
+    waiters: Mutex<BTreeMap<u64, mpsc::Sender<DeliveredAnswer>>>,
+    fallback: Mutex<Option<mpsc::Sender<DeliveredAnswer>>>,
     closed: AtomicBool,
 }
 
 impl AnswerDemux {
-    pub(crate) fn new(fallback: Option<mpsc::Sender<Answer>>) -> Self {
+    pub(crate) fn new(fallback: Option<mpsc::Sender<DeliveredAnswer>>) -> Self {
         Self {
             waiters: Mutex::new(BTreeMap::new()),
             fallback: Mutex::new(fallback),
@@ -128,7 +166,7 @@ impl AnswerDemux {
         }
     }
 
-    pub(crate) fn register(&self, seq: u64) -> Option<mpsc::Receiver<Answer>> {
+    pub(crate) fn register(&self, seq: u64) -> Option<mpsc::Receiver<DeliveredAnswer>> {
         let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::Acquire) {
             return None;
@@ -145,15 +183,33 @@ impl AnswerDemux {
             .remove(&seq);
     }
 
-    /// Deliver one `Answer` frame from the reader thread. Never blocks.
-    pub(crate) fn deliver(&self, answer: Answer) {
-        let targeted = self
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&answer.seq);
+    /// Deliver one `Answer` frame (with optional `SCM_RIGHTS` shared-memory slabs) from the reader
+    /// thread. Never blocks.
+    ///
+    /// Intermediate `state == "progress"` or `"pending"` frames leave the waiter registered under
+    /// `answer.seq` so subsequent progress updates and the final completion push arrive on the
+    /// same channel with zero polling round-trips (`cl-1495`).
+    pub(crate) fn deliver(&self, delivered: impl Into<DeliveredAnswer>) {
+        let delivered = delivered.into();
+        let seq = delivered.answer.seq;
+        let is_intermediate =
+            delivered.answer.ok && matches!(delivered.answer.state.as_str(), "progress" | "pending");
+        let targeted = {
+            let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if is_intermediate {
+                waiters.get(&seq).cloned()
+            } else {
+                waiters.remove(&seq)
+            }
+        };
         if let Some(tx) = targeted {
-            let _ = tx.send(answer);
+            if tx.send(delivered).is_err() && is_intermediate {
+                // Receiver dropped early; prune dead waiter so map never grows unboundedly.
+                self.waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&seq);
+            }
             return;
         }
         let fallback = self
@@ -162,7 +218,7 @@ impl AnswerDemux {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(tx) = fallback {
-            let _ = tx.send(answer);
+            let _ = tx.send(delivered);
         }
     }
 

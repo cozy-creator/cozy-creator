@@ -3,14 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use serde::de::DeserializeOwned;
@@ -156,14 +158,46 @@ impl<I, O> fmt::Debug for Operation<I, O> {
     }
 }
 
-#[derive(Debug)]
 struct CancelNode {
     local: Arc<AtomicBool>,
     parent: Option<Arc<CancelNode>>,
+    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    children: Mutex<Vec<Weak<CancelNode>>>,
+}
+impl fmt::Debug for CancelNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelNode")
+            .field("local", &self.local.load(Ordering::Acquire))
+            .field("has_parent", &self.parent.is_some())
+            .finish()
+    }
 }
 impl CancelNode {
     fn is_cancelled(&self) -> bool {
         self.local.load(Ordering::Acquire) || self.parent.as_deref().is_some_and(Self::is_cancelled)
+    }
+
+    fn fire_listeners(&self) {
+        let hooks = std::mem::take(&mut *self.listeners.lock().unwrap_or_else(|e| e.into_inner()));
+        for hook in hooks {
+            hook();
+        }
+        let live_children: Vec<Arc<CancelNode>> = {
+            let mut kids = self.children.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(kids.len());
+            kids.retain(|w| {
+                if let Some(arc) = w.upgrade() {
+                    live.push(arc);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for child in live_children {
+            child.fire_listeners();
+        }
     }
 }
 
@@ -186,20 +220,40 @@ impl CancelToken {
             node: Arc::new(CancelNode {
                 local: flag,
                 parent: None,
+                listeners: Mutex::new(Vec::new()),
+                children: Mutex::new(Vec::new()),
             }),
         }
     }
     pub fn child(&self) -> Self {
-        Self {
-            node: Arc::new(CancelNode {
-                local: Arc::new(AtomicBool::new(false)),
-                parent: Some(Arc::clone(&self.node)),
-            }),
+        let node = Arc::new(CancelNode {
+            local: Arc::new(AtomicBool::new(false)),
+            parent: Some(Arc::clone(&self.node)),
+            listeners: Mutex::new(Vec::new()),
+            children: Mutex::new(Vec::new()),
+        });
+        {
+            let mut kids = self.node.children.lock().unwrap_or_else(|e| e.into_inner());
+            kids.retain(|w| w.strong_count() > 0);
+            kids.push(Arc::downgrade(&node));
         }
+        Self { node }
     }
     #[inline]
     pub fn cancel(&self) {
         self.node.local.store(true, Ordering::Release);
+        self.node.fire_listeners();
+    }
+    /// Register a one-shot callback invoked immediately when this token (or any ancestor token)
+    /// is cancelled. Fires synchronously if already cancelled (`cl-1495`).
+    pub fn on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut listeners = self.node.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            drop(listeners);
+            hook();
+            return;
+        }
+        listeners.push(Box::new(hook));
     }
     #[inline]
     pub fn is_cancelled(&self) -> bool {
@@ -402,6 +456,59 @@ impl ChildWaitPermit for SharedChildWaitPermit {
     }
 }
 
+/// Zero-copy shared or inline byte backing attached to a [`ChildByteGrant`] (`cl-1495`).
+///
+/// Wraps either decoded `< 4 MiB` inline bytes (`Arc<[u8]>`) or a read-only shared memory mapping
+/// (`platform::shm::SharedSlabRo` received over `SCM_RIGHTS`) without copying pixels or touching disk.
+#[derive(Clone)]
+pub struct ChildGrantBytes(Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl ChildGrantBytes {
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+
+    pub fn from_shared<T: AsRef<[u8]> + Send + Sync + 'static>(shared: T) -> Self {
+        Self(Arc::new(shared))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl AsRef<[u8]> for ChildGrantBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl fmt::Debug for ChildGrantBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChildGrantBytes({} bytes)", self.len())
+    }
+}
+
+impl PartialEq for ChildGrantBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ChildGrantBytes {}
+
 /// Artifact/byte grant returned alongside a settled child answer (`cr-444` Spec #5 / `review-5400-author` S9).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChildByteGrant {
@@ -412,6 +519,38 @@ pub struct ChildByteGrant {
     pub length: u64,
     pub content_bytes: u64,
     pub media_type: String,
+    /// Zero-copy `BlobStore` digest (`sha256:<hex>`) when delivered via Engine `BlobStore` (`cl-1495`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_id: String,
+    /// In-memory or `SCM_RIGHTS` shared-memory byte backing (`cl-1495`).
+    #[serde(skip)]
+    pub bytes: Option<ChildGrantBytes>,
+}
+
+impl ChildByteGrant {
+    /// Borrow zero-copy in-memory / `memfd`-mapped bytes if attached (`cl-1495`).
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.bytes.as_ref().map(ChildGrantBytes::as_slice)
+    }
+
+    /// Read the granted artifact bytes zero-copy from memory / `SharedSlabRo` when available,
+    /// falling back to `local` on disk only when a legacy spool path was provided (`cl-1495`).
+    pub fn read_bytes(&self) -> io::Result<Cow<'_, [u8]>> {
+        if let Some(bytes) = self.as_bytes() {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        if !self.local.is_empty() {
+            return std::fs::read(&self.local).map(Cow::Owned);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "child byte grant {} ({}) has neither attached bytes nor local path",
+                self.output_id, self.digest
+            ),
+        ))
+    }
 }
 
 /// Raw JSON outcome delivered on child settlement.

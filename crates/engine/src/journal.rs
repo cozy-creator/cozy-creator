@@ -1844,6 +1844,15 @@ impl Journal {
         let record = crate::project_objects::held(&self.connection, actor, computation)?;
         record.map(|body| private_journal::read_scoped(&format!("memo:{actor}:{computation}"), &body)).transpose()
     }
+    /// Run `f` without blocking on per-commit WAL fsyncs (`Journal` already uses
+    /// `PRAGMA synchronous = NORMAL`/`OFF` via `Durable`, and `project_objects::together`
+    /// coalesces project payload writes on the background writer thread, `cl-1495`).
+    pub(crate) fn with_normal_sync<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        crate::project_objects::together(|| f(self)).0
+    }
     /// Every held memo naming `sha256` goes with it (its file is no longer this machine's).
     pub(crate) fn drop_held_memos(&mut self, sha256: &str) -> io::Result<usize> {
         if let Some(scope) = crate::private_io::current() {
