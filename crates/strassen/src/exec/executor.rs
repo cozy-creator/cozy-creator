@@ -1445,9 +1445,13 @@ impl OomStepDownRunner {
             let mut outcome = attempt_releasing(backend, attempt, release);
             // A smaller plan begins with the weights that are there: most of them are its own too. All of them
             // leave only before the smallest gives up.
-            if last_try && matches!(outcome, Err(ExecError::OutOfMemory { .. })) {
+            if last_try && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
+                let lacked = err.to_string();
                 backend.drain_and_release_ephemeral();
                 outcome = attempt_releasing(backend, attempt, release);
+                if outcome.is_ok() {
+                    tracing::info!("a step finished only at the second try of the smallest plan: {lacked}");
+                }
             }
             let (location, requested_bytes, available_bytes, short) = match outcome {
                 Ok(output) => {

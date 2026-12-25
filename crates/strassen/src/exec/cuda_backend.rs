@@ -29872,6 +29872,22 @@ mod cr444_runtime_safety_tests {
         assert_eq!((next.step_downs, next.winning_tier_index, next.fit), (0, 3, receipt.fit));
     }
 
+    /// A step that begins with the smallest plan has had no larger one fail, after which the working memory of the step
+    /// before would have been given back.
+    #[test]
+    fn a_step_that_begins_with_the_smallest_plan_is_tried_twice() {
+        let (g, mut be, ladder, state) = twelve_blocks(1024);
+        let ins = BTreeMap::from([(g.inputs[0], ExecInput::Device(state.clone()))]);
+        be.config_mut().oom_limit_bytes = Some(ladder.peak(ladder.last()) + state.byte_len());
+        let mut run = |shortages: u32| {
+            be.inject_oom_above = Some((0, shortages, Memory::Gpu));
+            OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new())
+        };
+        let (_, receipt) = run(1).unwrap();
+        assert_eq!((receipt.winning_tier_index, receipt.step_downs), (ladder.last(), 0));
+        assert!(matches!(run(2), Err(ExecError::LadderExhausted { attempted: 1, .. })));
+    }
+
     /// The model stayed whole for its first step. Then what its weights round up to counted twice, and three blocks were
     /// copied at each further one.
     #[test]
