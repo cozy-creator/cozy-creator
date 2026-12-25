@@ -1259,6 +1259,7 @@ mod tests {
             cgroup_namespace: None,
             ephemeral_logs: false,
             sidecar_dir: None,
+            cuda_runtime: None,
         };
         let launcher = ChildLauncher::new().unwrap();
         let mut saw_birth = false;

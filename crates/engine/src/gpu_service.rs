@@ -867,9 +867,11 @@ struct SpawnerCtx {
 }
 
 impl SpawnerCtx {
-    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>)> {
+    /// With the folder of the kernels and the one of NVIDIA's package.
+    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>, Option<PathBuf>)> {
         let mut environment = self.config.environment.clone();
         let mut sidecar_dir = self.config.sidecar_dir.clone();
+        let mut cuda_runtime = None;
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
             match healer.ensure_ready() {
@@ -879,13 +881,14 @@ impl SpawnerCtx {
                         &provisioned,
                     );
                     sidecar_dir = Some(provisioned.lib_dir);
+                    cuda_runtime = provisioned.cuda_runtime;
                 }
                 None => {
                     sidecar_dir = None;
                 }
             }
         }
-        Ok((environment, sidecar_dir))
+        Ok((environment, sidecar_dir, cuda_runtime))
     }
 
     fn ephemeral_tmp(&self) -> io::Result<Option<PathBuf>> {
@@ -1010,7 +1013,7 @@ impl WorkerSpawner for PoolWorkerSpawner {
         seal.multi_gpu = multi_gpu;
         seal.tensorfs_home = Some(self.ctx.store.root().to_path_buf());
         seal.ephemeral_tmp = self.ctx.ephemeral_tmp()?;
-        let (environment, sidecar_dir) = self.ctx.executor_environment_with_sidecars()?;
+        let (environment, sidecar_dir, cuda_runtime) = self.ctx.executor_environment_with_sidecars()?;
         let config = ExecutorConfig {
             native: native.clone(),
             root: root.clone(),
@@ -1023,6 +1026,7 @@ impl WorkerSpawner for PoolWorkerSpawner {
             )),
             ephemeral_logs: self.ctx.config.zero_trace,
             sidecar_dir,
+            cuda_runtime,
         };
         let mut executor = DeviceExecutor::spawn_owned_with_incarnation(
             config,
@@ -3718,7 +3722,7 @@ impl Pool {
             seal.group = false;
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
             seal.ephemeral_tmp = self.ephemeral_tmp()?;
-            let (environment, sidecar_dir) = self.executor_environment_with_sidecars()?;
+            let (environment, sidecar_dir, cuda_runtime) = self.executor_environment_with_sidecars()?;
             let native = if multi_call {
                 crate::native_executor::NativeExecutor::StrassenMultiCall(canonical_path.clone())
             } else {
@@ -3736,6 +3740,7 @@ impl Pool {
                 )),
                 ephemeral_logs: self.config.zero_trace,
                 sidecar_dir,
+                cuda_runtime,
             };
             let executor = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
             let hello = executor.hello.clone();
@@ -5972,7 +5977,7 @@ impl Pool {
         seal.multi_gpu = self.devices.len() > 1 && degree > 0;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.spawner_ctx.ephemeral_tmp()?;
-        let (environment, sidecar_dir) = self.executor_environment_with_sidecars()?;
+        let (environment, sidecar_dir, cuda_runtime) = self.executor_environment_with_sidecars()?;
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -5992,6 +5997,7 @@ impl Pool {
             )),
             ephemeral_logs: self.config.zero_trace,
             sidecar_dir,
+            cuda_runtime,
         };
         let mut executor = DeviceExecutor::spawn_owned_with_incarnation(
             config,
@@ -7114,7 +7120,7 @@ impl Pool {
         self.spawner_ctx.ephemeral_tmp()
     }
 
-    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>)> {
+    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>, Option<PathBuf>)> {
         self.spawner_ctx.executor_environment_with_sidecars()
     }
 

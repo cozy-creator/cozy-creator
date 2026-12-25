@@ -46,6 +46,8 @@ pub(crate) struct ExecutorConfig {
     /// Verified provisioned sidecar directory passed to Strassen executors on argv (`--sidecar` /
     /// `--metallib`) instead of via `STRASSEN_SIDECAR_PATH` / `STRASSEN_METALLIB_PATH` (`cl-1379`).
     pub sidecar_dir: Option<PathBuf>,
+    /// Cozy's package of NVIDIA's libraries, on argv as `--cuda-runtime`.
+    pub cuda_runtime: Option<PathBuf>,
 }
 
 /// A refusal of one executor request, its detail bounded.
@@ -964,6 +966,10 @@ impl DeviceExecutor {
                 args.push("--sidecar".into());
             }
             args.push(sidecar_dir.as_os_str().to_os_string());
+        }
+        if let Some(package) = &config.cuda_runtime {
+            args.push("--cuda-runtime".into());
+            args.push(package.as_os_str().to_os_string());
         }
         if allow_unpinned {
             args.push("--allow-unpinned-kernels".into());
