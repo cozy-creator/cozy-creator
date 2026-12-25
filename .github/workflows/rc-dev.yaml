@@ -401,7 +401,6 @@ jobs:
             echo "rc.$newest is on $tag already: rc.$RC_NUMBER, an earlier push's, isn't published" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
           held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
           cd up
           files=(*)
@@ -523,6 +522,8 @@ jobs:
           last=$(asset SHA256SUMS); [ -z "$last" ] || rename_asset "$last" SHA256SUMS.old
           # A new one that won't take the name puts the last back: a reader is never left with only SHA256SUMS.old.
           rename_asset "$(asset SHA256SUMS.new)" SHA256SUMS || { [ -z "$last" ] || rename_asset "$last" SHA256SUMS; touch swapped; exit 1; }
+          # The tag names the commit of the newest build that can be had: it moves last.
+          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
           sleep 2
           touch swapped && wait "$watcher"
           read -r sums old neither < watched
