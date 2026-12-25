@@ -419,8 +419,8 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
     }
     out.notes.extend(unlocked.iter().map(|name| {
         format!(
-            "Cozy couldn't lock your open project on {name}, so it stays open there until {name} ends. Any computer signed in to this \
-             account can end it."
+            "Cozy couldn't reach {name} to lock your open project there. {name} locks it by itself once it notices that this \
+             computer is gone, and when nothing runs in it any more."
         )
     }));
     match outcome {

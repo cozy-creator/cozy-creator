@@ -84,6 +84,8 @@ export class Outbox {
   private wakes = new Set<() => void>()
   private slowly?: ReturnType<typeof setTimeout>
   private blocked = new Set<string>()
+  /** How many files each locked project never got. Nothing else is known of them any more. */
+  private missing = new Map<string, number>()
   private cancelled = new WeakSet<Action<any>>()
   private active = new Map<Action<any>, AbortController>()
 
@@ -105,13 +107,20 @@ export class Outbox {
     }
   }
 
-  allowProject(project: string) { this.blocked.delete(project) }
+  allowProject(project: string) {
+    this.blocked.delete(project)
+    const files = this.missing.get(project)
+    this.missing.delete(project)
+    if (files) this.missed?.(project, files)
+  }
 
   /** Cancel only this project's queued bodies and suppress late private callbacks. */
   discardProject(project: string) {
     this.blocked.add(project)
     const error = new ApiError(423, { kind: "conflict", code: "project_locked", message: "The project was locked before this change was saved" })
     const discarded = new Set([...this.queue, ...this.active.keys()].filter((action) => action.project === project))
+    const files = [...discarded].filter((action) => action.brings).length
+    if (files) this.missing.set(project, (this.missing.get(project) ?? 0) + files)
     this.queue = this.queue.filter((action) => !discarded.has(action))
     for (const action of discarded) {
       this.cancelled.add(action)
@@ -124,7 +133,8 @@ export class Outbox {
     this.tell({ slow: false, held: undefined })
   }
 
-  constructor() {
+  /** `missed` is told how many files a project never got, once it's unlocked again. */
+  constructor(private readonly missed?: (project: string, files: number) => void) {
     addEventListener("beforeunload", (event) => {
       if (this.unsent()) event.preventDefault()
     })

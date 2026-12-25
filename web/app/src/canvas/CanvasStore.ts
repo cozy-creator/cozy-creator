@@ -23,7 +23,7 @@ import type {
   JsonValue,
   MainFile,
   ModelDetail,
-  NoGpu,
+  NoMachine,
   NoRoom,
   Returned,
   Run,
@@ -2170,7 +2170,7 @@ export class CanvasStore {
       ...state.assets.filter((asset) => asset.takes?.some((take) => take.queued)).map((asset) => asset.name),
     ])
     const noRoom = new Map((state.queue ?? []).flatMap((item) => (item.no_room ? [[item.name, item.no_room] as const] : [])))
-    const noGpu = new Map((state.queue ?? []).flatMap((item) => (item.no_gpu ? [[item.name, item.no_gpu] as const] : [])))
+    const noMachine = new Map((state.queue ?? []).flatMap((item) => (item.no_machine ? [[item.name, item.no_machine] as const] : [])))
     const warnings = warningsOf(state).byElement
     const standing = new Map(state.assets.map((asset) => [asset.name, asset.failure ? ("failed" as const) : asset.standing]))
     const entityLinked = new Map(entities.map((entity) => [entity.name, worst(linksOf(entity).map((n) => standing.get(n)))]))
@@ -2182,7 +2182,7 @@ export class CanvasStore {
       presentNames,
       queued,
       noRoom,
-      noGpu,
+      noMachine,
       warnings,
       entityLinked,
       began: this.began,
@@ -2269,14 +2269,14 @@ export class CanvasStore {
     }
 
     // Spawn genuinely fresh server assets & entities.
-    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noGpu?: NoGpu; warnings?: string[] }> = [
+    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; warnings?: string[] }> = [
       // One whose file has just come from here is a box of this page's, whatever Calcifer called it: the answer says which.
       ...result.freshAssets.filter((asset) => !this.arriving.has(hexOf(asset.sha256 ?? ""))).map((asset) => ({
         name: asset.name,
         asset,
         queued: snapshot.queued.has(asset.name),
         noRoom: snapshot.noRoom.get(asset.name),
-        noGpu: snapshot.noGpu.get(asset.name),
+        noMachine: snapshot.noMachine.get(asset.name),
         warnings: snapshot.warnings.get(asset.name),
       })),
       ...result.freshEntities.map((entity) => ({
@@ -2372,6 +2372,7 @@ export class CanvasStore {
       prevAsset,
       prevRun: cur.run,
       latestRun,
+      makingRun: asset.making?.length ? this.runs.get(Math.min(...asset.making)) : undefined,
     })
 
     if (!this.hasRead) {
@@ -2466,7 +2467,7 @@ export class CanvasStore {
 
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
-    const nextNoGpu = snapshot.noGpu.get(asset.name)
+    const nextNoMachine = snapshot.noMachine.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
     let nextTakeSlots = cur.ui.takeSlots
@@ -2491,7 +2492,7 @@ export class CanvasStore {
     const uiChanged =
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
-      cur.ui.noGpu !== nextNoGpu ||
+      cur.ui.noMachine !== nextNoMachine ||
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
       cur.ui.hereWords !== nextHereWords ||
@@ -2513,7 +2514,7 @@ export class CanvasStore {
             ...cur.ui,
             queued: nextQueued,
             noRoom: nextNoRoom,
-            noGpu: nextNoGpu,
+            noMachine: nextNoMachine,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
             hereWords: nextHereWords,
@@ -2594,7 +2595,7 @@ export class CanvasStore {
       linked?: Standing | "failed"
       queued?: boolean
       noRoom?: NoRoom
-      noGpu?: NoGpu
+      noMachine?: NoMachine
       warnings?: string[]
     }>,
   ) {
@@ -2699,7 +2700,7 @@ export class CanvasStore {
         linked?: Standing | "failed"
         queued?: boolean
         noRoom?: NoRoom
-        noGpu?: NoGpu
+        noMachine?: NoMachine
         warnings?: string[]
       }
       row: Card
@@ -2746,7 +2747,7 @@ export class CanvasStore {
           linked: item.linked,
           queued: item.queued,
           noRoom: item.noRoom,
-          noGpu: item.noGpu,
+          noMachine: item.noMachine,
           warnings: item.warnings,
           landing: this.landings.delete(item.name) || undefined,
           attachedTo,

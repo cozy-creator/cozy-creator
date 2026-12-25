@@ -1138,7 +1138,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
             // has/needs words set here (cl-1230: they showed only once its downloads had landed, still saying what was to download).
             if on != said {
                 if let Some(words) = live.as_ref().and_then(|f| f.waiting_on()) {
-                    tracing::info!("run {id}: {WAITING_FOR_MODELS}: {words}");
+                    tracing::info!("run {id}: {WAITING_FOR_MODELS}{}", crate::private_io::openly(&engine, &id, format_args!(": {words}")));
                 }
                 said = on;
             }
@@ -1146,6 +1146,10 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
             if weights.is_none() && said.is_empty() {
                 if let (Some(Weights { models, total, .. }), true) = (last, live.is_some()) {
                     let waited = format!("mib={} seconds={:.1} run={id}", total >> 20, began.elapsed().as_secs_f64());
+                    let models = match crate::private_io::openly(&engine, &id, format_args!("{models}")) {
+                        none if none.is_empty() => "-".to_owned(),
+                        models => models,
+                    };
                     storage::transport(&store, "arrived", &models, &waited);
                     // Its time waiting on them is no part of its compute (`journal::Ran`).
                     if let Err(error) = engine.fetched(&id, began_ms, crate::machine::lifecycle::now_ms() as u64) {

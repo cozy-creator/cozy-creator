@@ -699,17 +699,18 @@ pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectW
 
 /// Records that the remote worker identified by TLS pin `pin` unlocked or served requests under
 /// `scope_id` for `scope`'s project, persisting the record into `<view>/.vault-calcifer/remote-scope.json`
-/// so lock targets only machines that actually held the scope (including across Calcifer restarts).
-pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], scope_id: &str) {
+/// so lock targets only machines that actually held the scope (including across Calcifer restarts). Answers whether the project is open
+/// here.
+pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], scope_id: &str) -> bool {
     let Some(root) = scope.project_root.as_ref() else {
-        return;
+        return true;
     };
     let Some(session) = held(root) else {
-        return;
+        return false;
     };
     let mut session = session.lock().expect("vault session");
     if session.unlocked_remote_scopes.get(&pin).is_some_and(|existing| existing == scope_id) {
-        return;
+        return true;
     }
     session.unlocked_remote_scopes.insert(pin, scope_id.to_owned());
     if let Some(ref worker_scope) = session.worker_scope
@@ -723,6 +724,7 @@ pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], 
             &session.unlocked_remote_scopes,
         );
     }
+    true
 }
 
 /// Computes `(machine_name, scope_id_W)` pairs ONLY for live own remote machines (`Trust::Own`)

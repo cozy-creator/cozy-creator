@@ -6,7 +6,7 @@
 //! while idle, which it ends (cl-1203). Legacy Python `cozy-runtime` / `tensorfs` wheel tracking
 //! is retired (`PR-CUTOVER-1`).
 use std::{
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -188,11 +188,13 @@ async fn verified_rc_sums(base: &str, rc: &str) -> Result<(String, bool), Error>
     Ok(resolved.map(|read| (read.sums, read.index == prerelease::RC_SUMS_OLD)).unwrap_or_default())
 }
 
+/// `held_cozy` fetches one build at a time.
+static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The RC's `cozy` for a machine, held here to stage with its update: fetched once, one fetch at a time,
 /// verified against its per-file Sigstore bundle (`<file>.sigstore.jsonl` signed by `rc-dev.yaml` on
 /// `refs/heads/rc/<rc>` at the build's `+g<sha8>` commit) and held to its sha256 (xs-248).
 pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevBuild, Error> {
-    static FETCHING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
     let refused = |why: String| Error::new(Kind::Unavailable, "rc_cozy_unfetched", format!("{url}: {why}"));
     let digest: Digest = format!("sha256:{}", build.sha256).parse().map_err(|e: &str| refused(e.into()))?;
     let held = DevBuild { sha256: digest, name: "cozy".into(), version: Some(build.version.clone()) };
@@ -916,13 +918,16 @@ mod tests {
         let Some(root) = std::env::var_os(RC_TEST_ROOT_ENV).map(std::path::PathBuf::from) else {
             return;
         };
-        let (calcifer, machines, _) = test_machines(&root, "dev", true).await;
+        let (calcifer, machines, rc_version) = test_machines(&root, "dev", true).await;
         let name = "pod-by-hand";
         insert_rental(&machines, name, "rent-hand-1", &root);
         machines.record_test_frame(name, ready_frame("0.29.0", "boot-1", "linux/x86_64"));
         let to = |version: &str| MachineUpdate { engine: Some(api::calcifer::Component::Version(version.into())), ..Default::default() };
 
         let earlier = Instant::now();
+        // A machine that doesn't answer holds up its own updates, no other's.
+        let silent = machines.hand("pod-silent");
+        let _turn = silent.turn.lock().await;
         // One that's refused doesn't stand in the way of an earlier one.
         assert!(machines.update("refused", name, to("no version")).await.is_err());
         machines.update_independent(earlier, "first", name, to("0.29.1")).await.unwrap();
@@ -934,6 +939,20 @@ mod tests {
         // A setting has nothing to do with the software.
         let limit = MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
         machines.update_independent(earlier, "limit", name, limit).await.unwrap();
+
+        // The download of one that's given up ends, however slow it is.
+        let _slow = FETCHING.lock().await;
+        let name = "pod-download";
+        insert_rental(&machines, name, "rent-hand-2", &root);
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-2", "linux/x86_64"));
+        machines.rc.seed_for_test(Sums { rc: open(), creator: format!("{}  cozy-{rc_version}-linux-x86_64\n", "b".repeat(64)), old: false }).await;
+        let given_up = tokio::spawn({
+            let (machines, ask) = (machines.clone(), to(&rc_version));
+            async move { machines.update_independent(earlier, "slow", name, ask).await.map(drop) }
+        });
+        machines.update("later", name, to("0.29.2")).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(30), given_up).await.expect("it goes on downloading").unwrap();
+        assert_eq!(ended.unwrap_err().code, "update_superseded");
         calcifer.close();
     }
 

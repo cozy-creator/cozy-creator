@@ -407,9 +407,9 @@ impl Plan {
     /// (`Runs::needs`).
     pub(crate) fn needs(&self, wants: &needs::Wants) -> crate::access::Needs {
         let own = format!("{}.models.", self.entrypoint);
-        let unresolved: Vec<&String> = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).collect();
-        if !unresolved.is_empty() {
-            tracing::warn!("plan {}: no checkpoint here for {unresolved:?}, which its request needs", self.id);
+        let unresolved = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).count();
+        if unresolved > 0 {
+            tracing::warn!("plan {}: no checkpoint here for {unresolved} models that its request needs", self.id);
         }
         crate::access::Needs::of(needs::resolved(wants, |slot| self.reads(slot)))
     }
@@ -2037,10 +2037,14 @@ impl Pool {
         self.scheduler.release_host_ram().map(|(_, models)| ("gpu", models))
     }
 
-    /// Whether files of `bytes` can ever be kept in memory here. At most half of the computer's RAM budget: a job's own share is at
-    /// most the other half (`plan_strassen_host_ram_bytes`).
+    /// The most a run's files may ever take in memory here. At most half of the computer's RAM budget: a job's own share is at most
+    /// the other half (`plan_strassen_host_ram_bytes`).
+    pub(crate) fn files_room(&self) -> u64 {
+        self.files_room.min(self.host_budget.total_budget_bytes() / 2)
+    }
+
     pub(crate) fn fits_in_memory(&self, bytes: u64) -> Result<(), String> {
-        let room = self.files_room.min(self.host_budget.total_budget_bytes() / 2);
+        let room = self.files_room();
         if room > 0 && bytes <= room { return Ok(()) }
         Err(format!(
             "An encrypted project's files are only ever kept in memory here. This machine has room for {} of them, and this run needs up to {}: run it on one with more memory.",
@@ -4844,7 +4848,7 @@ impl Pool {
                                 "worker_init_failed"
                             } else if reason.contains("no live GPU") {
                                 "gpu_lost"
-                            } else if reason == crate::output_capacity::NO_ROOM {
+                            } else if reason == api::output_capacity::NO_ROOM {
                                 "machine_memory_small"
                             } else if reason.contains("insufficient host RAM") {
                                 "insufficient_host_ram"
@@ -5260,7 +5264,7 @@ impl Pool {
             actor,
             operation,
             family: record.family().unwrap_or_default().into(),
-            max_output_bytes: crate::output_capacity::for_callable(
+            max_output_bytes: api::output_capacity::for_callable(
                 document,
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
@@ -6432,7 +6436,7 @@ impl Pool {
                 .unwrap_or_default(),
             operation,
             family: record.family().unwrap_or_default().into(),
-            max_output_bytes: crate::output_capacity::for_callable(
+            max_output_bytes: api::output_capacity::for_callable(
                 document,
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
@@ -7487,8 +7491,8 @@ fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
 
 /// Why a run ends whose folder in memory filled up, or that found no room there again after a pause, by what was `said`.
 fn filled_memory(engine: &Engine, said: &str) -> Option<Failure> {
-    let no_room = crate::output_capacity::NO_ROOM;
-    (engine.files_in_memory() && (said.contains("No space left on device") || said.contains(no_room)))
+    let no_room = api::output_capacity::NO_ROOM;
+    (said.contains(no_room) || engine.files_in_memory() && said.contains("No space left on device"))
         .then(|| Failure::machine("machine_memory_small", no_room))
 }
 
@@ -10490,7 +10494,7 @@ mod option_b_pool_tests {
         fn rental(takes: &[(&str, u64)]) -> Self {
             let functions = takes.iter().map(|&(name, percent)| {
                 let bytes = Self::ram(percent) / 2;
-                let files = bytes.div_ceil(crate::output_capacity::DEFAULT_BYTES);
+                let files = bytes.div_ceil(api::output_capacity::DEFAULT_BYTES);
                 let file = |n| serde_json::json!({"name": format!("file{n}"), "type": {"asset": "file"}, "asset_bound": {"max_bytes": bytes / files}});
                 serde_json::json!({"name": name, "models": [], "result": {"fields": (0..files).map(file).collect::<Vec<_>>()}})
             });
@@ -10825,7 +10829,7 @@ mod option_b_pool_tests {
             calls.begin_in_process_wait(engine.run_key(&runs[1]));
             machine.comes_to(&call, State::Failed);
             // Had it been the run itself.
-            let said = format!("paused run could not resume: {}", crate::output_capacity::NO_ROOM);
+            let said = format!("paused run could not resume: {}", api::output_capacity::NO_ROOM);
             assert_eq!(filled_memory(engine, &said).unwrap().code, "machine_memory_small");
         });
     }
@@ -10866,8 +10870,10 @@ mod option_b_pool_tests {
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
         let parent = engine.accept_runs("u", vec![crate::journal::Accepting { id: "caller", digest: "sha256:caller", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
         let run = engine.accept_child("u", "called", "sha256:called", crate::journal::Invocation { parent: parent.id.clone(), ..invocation }, &parent, None).unwrap().0.id;
+        // The scheduler has its worker's report too: a reading from before that doesn't count, and there's only one here.
+        let reported = || machine.service.pool().unwrap().scheduler().gpu_status_overlays()[&PhysicalGpuId::new("GPU-one")].nvml_free_bytes == GIB;
         let until = Instant::now() + std::time::Duration::from_secs(10);
-        while engine.get(&run).unwrap().needs_vram.is_none() {
+        while engine.get(&run).unwrap().needs_vram.is_none() || !reported() {
             assert!(Instant::now() < until, "{:?} {:?}", engine.get(&run).unwrap().state, engine.get(&run).unwrap().failure);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -11173,6 +11179,9 @@ mod option_b_pool_tests {
         let answer = answers.lock().unwrap();
         let run = machine.asks("ended", OneGpu::GENERATION);
         machine.comes_to(&run, State::Running);
+        // Its start is on disk before the log goes: what can't be flushed is its end.
+        let (disk, started) = machine.service.engine.with_journal(|journal| Ok(journal.committed())).unwrap();
+        disk.wait(started).unwrap();
         let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
         let away = log.with_extension("away");
         fs::rename(&log, &away).unwrap();
@@ -11443,6 +11452,66 @@ mod option_b_pool_tests {
         machine.comes_to(&refused, State::Failed);
         assert!(service.engine.public_terminal(&refused).unwrap().is_some());
         drop(answer);
+    }
+
+    /// A project's warm set comes back as the machine first opens it after a start. Opened again later, it leaves the set that was sent last.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_project_opened_again_leaves_the_warm_set_as_it_is() {
+        const SCOPE: &str = "project:beta";
+        const KEY: [u8; 32] = [0x78; 32];
+        let runs_of = |machine: &OneGpu| {
+            let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+            Arc::new(crate::runs::Runs {
+                objects: Arc::new(crate::objects::Objects::new(machine.service.engine.clone())), publisher: crate::published::Publisher::new(origin), service: machine.service.clone(),
+                own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
+            })
+        };
+        let opens = |machine: &OneGpu, runs: &Arc<crate::runs::Runs>| {
+            let vault = machine.service.engine.sealed_vault().unwrap();
+            assert!(vault.is_scope_locked(SCOPE));
+            runs.open_scope(vault, SCOPE, KEY, "u").unwrap();
+        };
+        let locks = |machine: &OneGpu, runs: &crate::runs::Runs| {
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            machine.service.engine.sealed_vault().unwrap().let_go(|_, _| true);
+            assert!(!runs.lock_unused(&lifecycle));
+        };
+        let levels = |machine: &OneGpu| machine.service.pool().unwrap().warm_set("u").iter().map(|member| member.level).collect::<Vec<_>>();
+
+        // A machine that kept a tool ready for the project, and what it has of it on its disk.
+        let before = OneGpu::rental(&[("most", 0)]);
+        let runs = runs_of(&before);
+        opens(&before, &runs);
+        let item = serde_json::to_vec(&api::machine::WarmItem { entrypoint: "most".into(), level: api::machine::WarmLevel::Imported, ..Default::default() }).unwrap();
+        let kept = KeptMember {
+            installation: "demo".into(), level: Level::Imported.name().into(), preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, item),
+        };
+        crate::sealed_vault::within_scope(SCOPE.into(), || {
+            let engine = &before.service.engine;
+            engine.bind_installation(crate::journal::Installation {
+                actor: "u".into(), alias: "demo".into(), generation: OneGpu::GENERATION.into(), package: "_/demo".into(), release: "0.30.0".into(),
+                interface: b"{}".to_vec(), hub: String::new(), manifest: String::new(),
+            }).unwrap();
+            engine.with_journal(|journal| journal.replace_warm_set("u", &[serde_json::to_string(&kept).unwrap()])).unwrap();
+        });
+        locks(&before, &runs);
+
+        let machine = OneGpu::rental(&[("most", 0)]);
+        let scopes = |machine: &OneGpu| machine.service.engine.sealed_vault().unwrap().vault_root().to_path_buf();
+        let names = |machine: &OneGpu| fs::read_dir(scopes(machine)).unwrap().map(|entry| entry.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let left: Vec<_> = names(&before).difference(&names(&machine)).cloned().collect();
+        assert_eq!(left.len(), 1);
+        assert!(std::process::Command::new("cp").arg("-R").arg(scopes(&before).join(&left[0])).arg(scopes(&machine)).status().unwrap().success());
+        let (runs, pool) = (runs_of(&machine), machine.service.pool().unwrap());
+        opens(&machine, &runs);
+        assert_eq!(levels(&machine), [Level::Imported]);
+
+        pool.set_members("u", vec![Member::new(machine.service.catalog.resolve(OneGpu::GENERATION).unwrap(), None, Level::Installed, None, None)]);
+        locks(&machine, &runs);
+        opens(&machine, &runs);
+        assert_eq!(levels(&machine), [Level::Installed]);
     }
 
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.
