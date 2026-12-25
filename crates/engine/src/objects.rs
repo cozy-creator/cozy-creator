@@ -23,6 +23,7 @@ use crate::{
     sealed_vault::{PendingScopeClientSealed, PendingScopeObject, ScopeEncryptedPartial},
     storage,
 };
+use platform::durable::create_dir_below;
 use project_vault::blob::{BLOB_CHUNK_BYTES, BLOB_MAGIC, MIN_SEALED_BYTES};
 use sha2::Digest as _;
 use std::{
@@ -790,9 +791,6 @@ impl Objects {
         let Some(stat) = self.stat(actor, digest)? else {
             return Ok(None);
         };
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let object = ObjectRef {
             sha256: stat.sha256.clone(),
             length: stat.length,
@@ -976,7 +974,8 @@ impl Objects {
             } else {
                 // Durable top-level run MUST materialize durable files in `results/<run>/`
                 // (never persisting ephemeral `blob:<hex>` references into SQLite!).
-                let custody = self.engine.custody_root(run)?.join("results").join(run);
+                let root = self.engine.custody_root(run)?;
+                let custody = root.join("results").join(run);
                 let blobs = self.engine.blobs();
                 let mut ok = true;
                 for (index, artifact) in cached.artifacts.iter_mut().enumerate() {
@@ -997,7 +996,7 @@ impl Objects {
                             ok = false;
                             break;
                         }
-                        fs::create_dir_all(&custody)?;
+                        create_dir_below(&root, &custody)?;
                         let tmp = custody.join(format!("{index}.memo.pending"));
                         let mut out = platform::durable::Mode::mode(
                             fs::OpenOptions::new().write(true).create_new(true),
@@ -1020,7 +1019,7 @@ impl Objects {
                             ok = false;
                             break;
                         }
-                        fs::create_dir_all(&custody)?;
+                        create_dir_below(&root, &custody)?;
                         if self
                             .materialize_to(actor, &digest, &dest)?
                             .is_none_or(|len| len != artifact.length)
@@ -1034,7 +1033,7 @@ impl Objects {
                 if ok {
                     if !self.engine.is_zero_trace() {
                         platform::durable::sync_dir(&custody)?;
-                        platform::durable::sync_dir(&self.engine.custody_root(run)?.join("results"))?;
+                        platform::durable::sync_dir(&root.join("results"))?;
                     }
                     return Ok(Some(cached));
                 }
@@ -1090,7 +1089,8 @@ impl Objects {
             }
             return Ok(Some(record));
         }
-        let custody = self.engine.custody_root(run)?.join("results").join(run);
+        let root = self.engine.custody_root(run)?;
+        let custody = root.join("results").join(run);
         for (index, artifact) in record.artifacts.iter_mut().enumerate() {
             let digest = format!("sha256:{}", artifact.sha256);
             if self
@@ -1101,7 +1101,7 @@ impl Objects {
                     .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
                 return Ok(None);
             }
-            fs::create_dir_all(&custody)?;
+            create_dir_below(&root, &custody)?;
             let name = format!("{index}-{}", artifact.sha256);
             if self
                 .materialize_to(actor, &digest, &custody.join(&name))?
@@ -1293,7 +1293,7 @@ impl Objects {
         } else if client_sealed {
             let store = self.store()?;
             let tmp_dir = store.root().join("tmp");
-            fs::create_dir_all(&tmp_dir)?;
+            create_dir_below(store.root(), &tmp_dir)?;
             let tmp_path = tmp_dir.join(format!("cs-{}-{}", &hex[..12], &crate::uuid::simple()[..12]));
             let file = platform::durable::Mode::mode(
                 OpenOptions::new().write(true).create_new(true),

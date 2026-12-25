@@ -1,5 +1,6 @@
 //! Acceptance, attempt supervision, cancellation, progress coalescing, output custody and
 //! reconcile. Scheduling policy remains with the machine owner (`service`).
+use platform::durable::create_dir_below;
 use platform::process::Birth;
 use crate::{
     journal::{
@@ -4050,15 +4051,17 @@ impl Engine {
         Ok(Some((triage, bytes)))
     }
     pub(crate) fn staging(&self, id: &str) -> io::Result<PathBuf> {
-        let root = self.custody_root(id)?.join("staging").join(id);
-        fs::create_dir_all(&root)?;
+        let custody = self.custody_root(id)?;
+        let root = custody.join("staging").join(id);
+        create_dir_below(&custody, &root)?;
         Ok(root)
     }
     /// Run `id`'s own folder inside its project (the machine's for a run of none): its call's temporary files, working
     /// directory, home and output (`Invoke.scratch`, cl-984), there until its call is done (`drop_scratch`).
     pub(crate) fn scratch(&self, id: &str) -> io::Result<PathBuf> {
-        let root = self.custody_root(id)?.join("scratch");
-        fs::create_dir_all(&root)?;
+        let custody = self.custody_root(id)?;
+        let root = custody.join("scratch");
+        create_dir_below(&custody, &root)?;
         platform::durable::set_mode(&root, 0o700)?;
         Ok(root.join(id))
     }
@@ -4365,7 +4368,7 @@ impl Engine {
         let storage_root = self.custody_root(id)?;
         let destination = storage_root.join("results").join(id);
         if !encrypt {
-            fs::create_dir_all(&destination)?;
+            create_dir_below(&storage_root, &destination)?;
         }
         let mut artifacts = Vec::new();
         for (index, name) in paths.into_iter().enumerate() {

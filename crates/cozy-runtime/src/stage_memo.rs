@@ -945,9 +945,7 @@ impl StageMemoClient {
             && !bytes.is_empty()
             && (bytes.len() as u64) <= self.entry_bytes
         {
-            if !spool_dir.exists() {
-                let _ = fs::create_dir_all(spool_dir);
-            }
+            let _ = platform::durable::create_dir_below(spool_dir.parent().unwrap_or(spool_dir), spool_dir);
             let file_seq = self.spool_file_seq.fetch_add(1, Ordering::Relaxed);
             let temp_path = spool_dir.join(format!(
                 "stage-memo-{}-{}-{file_seq}.bin",
