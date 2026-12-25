@@ -205,7 +205,7 @@ pub mod path {
     /// `GET`: owner-only deterministic replay report over `Engine::NodeScheduler`'s WAL (`cl-1443`).
     pub const SCHEDULER_REPLAY: &str = "/v1/scheduler/replay";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
-    /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
+    /// does, at once or as the last of its runs here ends: 204. 409 while a folder still holds it.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
     /// `POST` a [`super::ViewGone`] by this computer's controller: what a lock that couldn't reach this machine owes it (cl-1064).
     /// Every project it ran in that vault view has its runs cancelled and its records retired, as a lock's close would have. 204.

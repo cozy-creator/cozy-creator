@@ -2305,6 +2305,7 @@ export class CanvasStore {
       prevAsset,
       prevRun: cur.run,
       latestRun,
+      makingRun: asset.making?.length ? this.runs.get(Math.min(...asset.making)) : undefined,
     })
 
     if (!this.hasRead) {

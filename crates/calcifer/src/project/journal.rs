@@ -91,6 +91,8 @@ impl SealingStore<'_> {
         self.writable()?;
         self.project.folder.journal_write_held(write)
     }
+    /// What a person reads while the disk refuses what the project saves.
+    pub(super) fn refusal(&self) -> Option<Error> { self.project.folder.refusal() }
     fn writable(&self) -> store::Result<()> {
         if matches!(self.authority, Authority::Inspection(_)) { return Err(StoreError::Locked("project_inspection".into())); }
         self.authority.validate(&self.project).map_err(project_error)
