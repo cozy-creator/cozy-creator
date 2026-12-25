@@ -3,8 +3,20 @@ import type { AssetPatch } from "./calcifer"
 import { ApiError } from "./client"
 import { isProjectRetired, projectRetired } from "./transport"
 
+declare const inTurn: unique symbol
+/** The signal of a try behind every file before it. What starts a run takes no other (`WriteInTurn`), so none can be sent past the queue. */
+export type InTurn = AbortSignal & { readonly [inTurn]: true }
+
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
-export interface Action<T = unknown> {
+export type Action<T = unknown> = Doing<T> & (
+  /** One try. `once` ends it. `action` is made with the action and goes with every try (`Write.action`), so every try is the same ask. */
+  | { uses?: undefined; send: (once: AbortSignal, action: string) => Promise<T> }
+  /** It uses the project as it is now, a render or a question to a chat: all before it goes first, and all after it later. It's never sent without
+   *  what one before it was to bring. By these names it can be taken back (`giveUp`). */
+  | { uses: readonly string[]; send: (once: InTurn, action: string) => Promise<T> }
+)
+
+export interface Doing<T> {
   /** What it changes, by names of the page's own: it goes after what's queued before it that changes any of that. */
   changes?: readonly string[]
   /** What it only goes after: what changes that later may go before it. */
@@ -12,11 +24,8 @@ export interface Action<T = unknown> {
   /** What it can't be sent without: a file's bytes. Until they're there, only what changes or comes after the same waits behind it, and
    *  what `uses` the project. Asked again with a refusal, which may only mean that they're gone since; nothing to wait for, and it's refused. */
   until?(refusal?: unknown): Promise<unknown> | undefined
-  /** The box or take it brings, as a person calls it: refused, all that `uses` the project after it is too. */
-  brings?: string
-  /** It uses the project as it is now, a render or a question to a chat: all before it goes first, and all after it later. It's never sent without
-   *  what one before it was to bring. By these names it can be taken back (`giveUp`). */
-  uses?: readonly string[]
+  /** The box or take it brings, as a person calls it by now: refused, all that `uses` the project after it is too. */
+  brings?(): string
   /** It waits for nothing that waits: a cancel. */
   atOnce?: boolean
   /** A new name for what's still being made: it goes right after that, before all that says it. */
@@ -25,8 +34,6 @@ export interface Action<T = unknown> {
   edit?: string
   /** Local project privacy scope; never serialized or sent as authority. */
   project?: string | null
-  /** One try. `once` ends it. `action` is made with the action and goes with every try (`Write.action`), so every try is the same ask. */
-  send(once: AbortSignal, action: string): Promise<T>
   /** Calcifer has it. */
   done?(answer: T): void
   /** Calcifer said no: what the page showed goes, and a line says why. */
@@ -63,6 +70,8 @@ export const FILE_NOT_SAVED = "file_not_saved"
 export function lost(error: unknown): boolean {
   return (error instanceof ApiError && LOST.has(error.status)) || (error instanceof DOMException && error.name === "AbortError" && !isProjectRetired(error))
 }
+
+const isFile = (action: Action<any>) => Boolean(action.brings && action.until)
 
 /** What a canvas uses of the queue. */
 export type OutboxPort = Pick<Outbox, "add" | "back" | "wait" | "owed" | "edits"> & { giveUp(error: unknown, name?: string): boolean }
@@ -120,8 +129,7 @@ export class Outbox {
     this.blocked.add(project)
     const error = new ApiError(423, { kind: "conflict", code: "project_locked", message: "The project was locked before this change was saved" })
     const discarded = new Set([...this.queue, ...this.active.keys()].filter((action) => action.project === project))
-    const files = [...discarded].filter((action) => action.brings && action.until).length
-    if (files) this.missing.set(project, (this.missing.get(project) ?? 0) + files)
+    this.miss(project, [...discarded].filter(isFile).length)
     this.queue = this.queue.filter((action) => !discarded.has(action))
     for (const action of discarded) {
       this.cancelled.add(action)
@@ -132,6 +140,10 @@ export class Outbox {
     }
     for (const wake of [...this.wakes]) wake()
     this.tell({ slow: false, held: undefined })
+  }
+
+  private miss(project: string, files: number) {
+    if (files) this.missing.set(project, (this.missing.get(project) ?? 0) + files)
   }
 
   /** `missed` is told how many files a project never got, once it's unlocked again. */
@@ -227,10 +239,13 @@ export class Outbox {
 
   /** `action` is refused, and with what it was to bring, all that was to use the project after it. */
   private refuse(action: Action<any>, error: unknown) {
-    const uses = action.brings ? this.queue.slice(this.queue.indexOf(action)).filter((later) => later.uses && later.project === action.project) : []
+    // Locked before the page heard of it: this file is lost with the rest.
+    if (action.project && isFile(action) && error instanceof ApiError && error.body.code === "project_locked") this.miss(action.project, 1)
+    const brought = action.brings?.()
+    const uses = brought ? this.queue.slice(this.queue.indexOf(action)).filter((later) => later.uses && later.project === action.project) : []
     for (const one of [action, ...uses]) this.settle(one)
     action.refused?.(error)
-    for (const one of uses) one.refused?.(new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: `${action.brings} wasn't saved` }))
+    for (const one of uses) one.refused?.(new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: `${brought} wasn't saved` }))
   }
 
   /** `action` is answered. */
@@ -294,7 +309,7 @@ export class Outbox {
       this.trying = trying
       let answer: T
       try {
-        answer = await action.send(trying.signal, id)
+        answer = await action.send(trying.signal as InTurn, id)
       } catch (error) {
         if (this.cancelled.has(action)) return
         if (lost(error)) {

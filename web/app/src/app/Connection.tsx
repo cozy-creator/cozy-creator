@@ -650,7 +650,7 @@ export async function connect(): Promise<Boot> {
   })
   const stream = new EventStream(client)
   const outbox = new Outbox((project, files) =>
-    say(files === 1 ? "A file wasn't saved before this project was locked. Add it again." : `${files} files weren't saved before this project was locked. Add them again.`, undefined, { project }))
+    say(files === 1 ? "A file wasn't saved. Add it again." : `${files} files weren't saved. Add them again.`, undefined, { project }))
   const canvases = new Map<string, CanvasStore>()
   const keepCanvas = (id: string, store: CanvasStore) => {
     canvases.delete(id)
