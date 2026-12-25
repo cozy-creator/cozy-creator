@@ -1363,6 +1363,10 @@ pub trait RequestHost {
     fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
         None
     }
+    /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
+    fn may_have_room_now(&self) -> bool {
+        true
+    }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
@@ -1370,6 +1374,7 @@ pub trait RequestHost {
     }
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
+    /// With `keep_weights` it's refused as out of memory if weights would have to leave the device for it.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1378,6 +1383,7 @@ pub trait RequestHost {
         _first_to_host: bool,
         _allow_graph_capture: bool,
         _next: Option<usize>,
+        _keep_weights: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -6601,6 +6607,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             true,
             None,
+            false,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -6721,6 +6728,10 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.insert_recorded_lm_graph(key, graph);
     }
 
+    fn may_have_room_now(&self) -> bool {
+        self.session.may_have_room_now()
+    }
+
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -6729,6 +6740,7 @@ impl RequestHost for SessionRequestHost<'_> {
         first_to_host: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
+        keep_weights: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -6766,8 +6778,10 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             allow_graph_capture,
             next,
+            keep_weights,
             self.encoder_parent.as_deref_mut(),
         )?;
+        self.session.note_lm_step();
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;

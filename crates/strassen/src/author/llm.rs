@@ -6264,6 +6264,8 @@ struct Step<'a, 'r> {
     media: Option<&'a EncodedMediaDevice>,
     /// The target's hidden row of the token before each of these: the draft head reads them.
     carry: Option<&'a Tensor<'r>>,
+    /// Only a speed-up: refused if weights would have to leave the device for it.
+    keep_weights: bool,
 }
 
 impl Step<'_, '_> {
@@ -6746,7 +6748,10 @@ fn keep_step<'r>(
     }
     let (bytes, outs) = match replayed {
         Some(bytes) => (bytes, Vec::new()),
-        None => host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP, step.next)?,
+        None => {
+            let capture = n <= SHORT_STEP;
+            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, step.keep_weights)?
+        }
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
     let hidden = if recorded.has_hidden { outs.pop_front() } else { None };
@@ -6882,6 +6887,7 @@ fn head_reads<'r>(
     stay: usize,
     skip: usize,
     hidden: &Tensor<'r>,
+    keep_weights: bool,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<()> {
     if session.state.head.is_none() && step.cursor == 0 {
@@ -6911,6 +6917,7 @@ fn head_reads<'r>(
             next: step.next,
             media: step.media,
             carry: Some(&carry),
+            keep_weights,
             ..Step::default()
         };
         run_step(host, session, model, &read, wrap)?;
@@ -7111,6 +7118,7 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         return false;
     };
     headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
+        && host.may_have_room_now()
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
@@ -7620,9 +7628,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                     }
                     // The head reads on only from where the target is. Without that, `Auto` keeps a
-                    // long prefix and doesn't draft; else the prompt is read again from its start.
+                    // prefix that is long or has media, whose encoder may push out the weights, and
+                    // doesn't draft; else the prompt is read again from its start.
                     if drafting && read > 0 && state.head.is_none() {
-                        if auto_controller.is_some() && read > AUTO_DRAFT_MAX_REPREFILL_TOKENS {
+                        let costly = read > AUTO_DRAFT_MAX_REPREFILL_TOKENS
+                            || self.prompt.media_spans().iter().any(|span| span.start < read);
+                        if auto_controller.is_some() && costly {
                             active_draft_k = 0;
                             auto_controller = None;
                             drafting = false;
@@ -7731,7 +7742,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 let read = hidden.and_then(|hidden| {
                                     host.maybe_inject_speculative_repair_fault("draft_prefill")?;
                                     let n = step.ids.len();
-                                    head_reads(host, session, model, step, n, 0, hidden, &wrap_tensor)
+                                    head_reads(host, session, model, step, n, 0, hidden, is_auto_draft, &wrap_tensor)
                                 });
                                 match read {
                                     // Drafting is only a speed-up: `Auto` answers without it.
@@ -8174,6 +8185,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     argmax: draft_use_argmax,
                                     hidden: true,
                                     carry: Some(&cur_carry),
+                                    keep_weights: auto_controller.is_some(),
                                     ..Step::default()
                                 };
                                 let d_out = run_step(host, self.session, model, &step, &wrap_tensor)?;
@@ -8510,6 +8522,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             consumed_in_round,
                                             usize::from(read),
                                             &hidden,
+                                            auto_controller.is_some(),
                                             &wrap_tensor,
                                         )
                                     });
