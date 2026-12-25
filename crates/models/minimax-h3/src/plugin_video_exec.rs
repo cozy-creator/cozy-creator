@@ -1,6 +1,6 @@
 //! Live GPU/CPU execution engine for pure `#[entrypoint]` **MiniMax-H3** (`_/minimax-h3` +
 //! `_/orbit`) on ONE unified host & `CheckpointWeightStore` (`Request<'r>` + `Ops<'g>`):
-//! - ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO dual-host (`dit_host`/`aux_host`) split!
+//! - ZERO dual-host (`dit_host`/`aux_host`) split!
 //! - All networks (`model` DiT, `vae_encoder`, `vae_decoder`, `audio_vae`, `latent_upscaler`)
 //!   share ONE `CheckpointWeightStore` (0 bytes GPU VRAM at mount!).
 //! - `execute_minimax_h3_on_request`: `generate`, `edit`, `retake`, `fl2va_segment`,
@@ -2292,8 +2292,8 @@ impl MinimaxH3ExecOutput {
     }
 }
 
-/// Execute a standard MiniMax-H3 request on ONE unified [`Request<'_>`] (ZERO `ModelSession`,
-/// ZERO `dit_host`/`aux_host` split!).
+/// Execute a standard MiniMax-H3 request on ONE unified [`Request<'_>`] (ZERO
+/// `dit_host`/`aux_host` split!).
 struct RetakeExecutionPlan {
     plan: RetakePlan,
     /// The frames of the take around the redo, the first of them its frame `source_from`.

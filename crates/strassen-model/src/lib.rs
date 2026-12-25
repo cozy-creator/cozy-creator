@@ -6,8 +6,7 @@
 //!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
 //!   model-crate dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
-//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin`,
-//!   `ModelSession`, and `RunCtx` are hard-cut deleted.
+//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
