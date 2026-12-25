@@ -26,12 +26,19 @@ opens() {
     [ ! -x prepare ] || fit /opt/fit/prepare
     echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
 }
+# The rental's own models, linked, so that what it has isn't downloaded again. They have to be complete.
+links() {
+    local S=/var/lib/tensorfs T=/home/fit/.cache/tensorfs
+    [ -d $S/refs ] && [ ! -e $T ] || return 0
+    install -d -o fit -g fit /home/fit/.cache $T; cp -al $S/blobs $T/; cp -a $S/refs $S/uses $S/format $T/
+    find $T -type d -exec chown fit:fit {} +; find $T -type f -not -path "$T/blobs/*" -exec chown fit:fit {} +
+}
 # Its first answer installs a model.
 hello() { fit "time timeout ${minutes}m cozy run $1 --on local --input ~/out/hello.json"; }
 date -u +"%T $1"
 case $what in
 models)
-    opens; asked=""; while read -r _ function; do hello "$function" & asked="$asked $!"; done < models.txt
+    links; opens; asked=""; while read -r _ function; do hello "$function" & asked="$asked $!"; done < models.txt
     rc=0; for one in $asked; do wait "$one" || rc=$?; done; df -h / | tail -1;;
 outgrown)
     asks 13;;

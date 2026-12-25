@@ -32,12 +32,6 @@ for arm in head base; do
     cp -al $S $F/$arm/lib/cozy/; rm -f $F/$arm/lib/cozy/strassen/libstrassen_kernels_sm120.so; install -m755 $D/kernels.zip $F/$arm/lib/cozy/strassen/libstrassen_kernels_sm120.so
 done
 rm -rf $D; chmod -R a+rX $F
-# The rental's own models, linked, so that what it has isn't downloaded again.
-S=/var/lib/tensorfs; T=/home/fit/.cache/tensorfs
-if [ -d $S/refs ] && [ ! -e $T ]; then
-    install -d -o fit -g fit /home/fit/.cache $T; cp -al $S/blobs $T/; cp -a $S/refs $S/uses $S/format $T/
-    find $T -type d -exec chown fit:fit {} +; find $T -type f -not -path "$T/blobs/*" -exec chown fit:fit {} +
-fi
 su - fit -c 'mkdir -p ~/.cozy ~/out; printf "dev = true\n[machine]\nroot = \"/home/fit/.cozy/machine\"\n" > ~/.cozy/config.toml'
 { sha256sum $F/*/bin/* $F/*/lib/cozy/strassen/libstrassen_kernels_sm120.so; for arm in head base; do echo "$arm $($F/$arm/bin/cozy --version)"; done; nvidia-smi --query-gpu=name,driver_version,memory.total,power.limit --format=csv,noheader; nproc; free -g | sed -n 2p; df -h / | tail -1; } | tee /home/fit/out/machine.txt
 S
