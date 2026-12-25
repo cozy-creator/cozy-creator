@@ -5,7 +5,7 @@ import { retireMedia } from "../app/media"
 import { percentOf } from "../panels/format"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { BufferedImage } from "./BufferedImage"
+import { BufferedImage, cutStyle } from "./BufferedImage"
 import { useCanvasStore } from "./context"
 import { useFocusLayer } from "./FocusFrame"
 import { clearGlimpsedAt, Glimpse } from "./media/Glimpse"
@@ -148,6 +148,9 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         onSize={ctx.setAspect}
         onShown={ctx.onShown}
       />
+    ),
+    pixelsNote: state.own && state.drawn?.cut && (
+      <img src={state.own} alt="" draggable={false} decoding="sync" style={cutStyle(state.drawn.cut)} />
     ),
   }),
   frame_picture: (state, ctx) => ({

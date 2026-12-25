@@ -127,7 +127,7 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   }
   const shown = shownOf(view)
   const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
-  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
+  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image", cut: shown?.cut?.rect }
   // A file kept on another computer has no thumbnail here: it says where it is instead (as the RC's canvas did; asking 404s).
   if (shown && (!shown.absent || shown.cut) && ["image", "video", "audio"].includes(shown.field)) {
     return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined, cut: shown.cut?.rect }

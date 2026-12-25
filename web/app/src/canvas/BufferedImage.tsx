@@ -61,10 +61,12 @@ export interface BufferedImageProps {
 
 const keyOf = (sha: string, path?: string, cut?: Cut) => JSON.stringify([sha, path ?? null, ...(cut ? [cut.rect] : [])])
 
-/** `image` drawn whole, or so that only the cut's `rect` of it fills its place. */
+/** Only the cut's `rect` of a picture fills its place. */
+export const cutStyle = (cut: Cut) => ({ position: "absolute", maxWidth: "none", objectFit: "fill", ...cutBox(cut.rect) }) as const
+
 function cutTo(image: HTMLImageElement, cut?: Cut) {
   image.style.cssText = ""
-  if (cut) Object.assign(image.style, { position: "absolute", maxWidth: "none", objectFit: "fill", ...cutBox(cut.rect) })
+  if (cut) Object.assign(image.style, cutStyle(cut))
 }
 
 /** A picture in Focus (cl-1184; Paul, 11-17: "displaying full resolution right?"): its own file at its own pixels, never a thumbnail's
