@@ -1,6 +1,6 @@
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
-import { AUTO_TOOL_LABEL, isAutoTool } from "./autoRoute"
+import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
 import type { Box } from "./graph"
 import {
   draftsOf,
@@ -12,6 +12,26 @@ import {
   watchTakeOf,
   type NodeRecord,
 } from "./state"
+
+export { namesItsPackage, toolName }
+
+/** What a file's `orbit` metadata says (design/file-metadata.md): how far one pass turns, which way, and whether its last frame meets its first. */
+export interface Orbit {
+  readonly degrees: number
+  readonly direction: "cw" | "ccw"
+  readonly loops: boolean
+}
+
+const DEFAULT_ORBIT: Orbit = { degrees: 360, direction: "cw", loops: true }
+
+/** A video's `orbit`, read as found: what's missing or malformed takes the whole turn's. None: it plays. */
+export function orbitOf(shown: { metadata?: Record<string, unknown> } | null | undefined): Orbit | null {
+  const said = shown?.metadata?.orbit
+  if (!said || typeof said !== "object") return null
+  const held = said as Record<string, unknown>
+  const degrees = typeof held.degrees === "number" && held.degrees > 0 ? held.degrees : DEFAULT_ORBIT.degrees
+  return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
+}
 
 /** The file a card shows, and where it came from. */
 export interface Shown extends MainFile {
@@ -124,19 +144,6 @@ export const SUB_ROW = 136
 export const makes = (node: NodeRecord | undefined) =>
   Boolean(node?.asset?.tool) && (!madeHere(node?.asset?.tool) || Boolean(node?.asset?.timeline))
 
-const GENERIC_TOOL_LABELS = new Set(["image", "video", "audio", "shot", "generate"])
-
-export const namesItsPackage = (tool: Tool) =>
-  Boolean(tool.package_title) && tool.label.toLowerCase().includes(tool.package_title.toLowerCase())
-
-export const toolName = (tool: Tool) => {
-  if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
-  if (namesItsPackage(tool) || !tool.package_title) return tool.label
-  const lower = tool.label.trim().toLowerCase()
-  if (!lower || lower === tool.makes.toLowerCase() || GENERIC_TOOL_LABELS.has(lower)) return tool.package_title
-  return `${tool.package_title} · ${tool.label}`
-}
-
 export const madeHere = (tool?: string | null) =>
   !isAutoTool(tool) && (tool === "cozy" || Boolean(tool?.startsWith("cozy/")))
 
@@ -183,8 +190,12 @@ export const widthFor = (node: NodeRecord | undefined): number =>
 
 export function ratioOf(value: unknown): number | undefined {
   const parts = typeof value === "string" ? value.split(":").map(Number) : []
-  return parts.length === 2 && parts[0] > 0 && parts[1] > 0 ? parts[0] / parts[1] : undefined
+  return parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0] > 0 && parts[1] > 0
+    ? parts[0] / parts[1]
+    : undefined
 }
+
+export const isRatio = (value: unknown): value is string => typeof value === "string" && ratioOf(value) !== undefined
 
 export const valuesOf = (node: NodeRecord | undefined): Record<string, unknown> => ({
   ...node?.asset?.fields,

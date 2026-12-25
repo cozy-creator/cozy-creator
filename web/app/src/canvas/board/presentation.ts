@@ -10,6 +10,7 @@ import {
   type GlimpseFrame,
   type NodeRecord,
 } from "../CanvasStore"
+import { compactAutoWords, shapeFallback } from "../cardViewModel"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { lookupTool } from "../autoRoute"
@@ -17,10 +18,8 @@ import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import { settled } from "../../panels/runs/words"
-import { orbitOf } from "../Orbit"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
-import { stripRolePrefix } from "../ranges"
+import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 
@@ -142,11 +141,6 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   return undefined
 }
 
-/** Compact auto-from label for the narrow canvas card footer: `<edit:image_1>` / `<plate:image_1>` -> `image_1`. */
-export function compactAutoFrom(autoFrom: string): string {
-  return stripRolePrefix(autoFrom.replace(/^<|>$/g, ""))
-}
-
 function shapeOf(view: NodeRecord, tools: Map<string, Tool>): string {
   const asset = view.asset
   if (!asset || view.ui.shape) return view.ui.shape ? ratioWords(view.ui.shape) : ""
@@ -159,8 +153,8 @@ function shapeOf(view: NodeRecord, tools: Map<string, Tool>): string {
   const measured = displayAspect(shown)
   if (measured) return ratioWords(measured)
   if (!field) return ""
-  if (field.auto) return view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}` : "Auto"
-  return ratioWords(typeof field.default === "string" && ratioOf(field.default) ? field.default : String(field.ratios?.[0] ?? "1:1"))
+  if (field.auto) return compactAutoWords(view)
+  return ratioWords(shapeFallback(field))
 }
 
 function slotsOf(store: CanvasStore, links?: Record<string, string>): EntitySlot[] {

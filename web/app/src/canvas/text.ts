@@ -104,6 +104,14 @@ export const mentionsIn = (text: string): string[] => [...new Set(withMentions(t
 /** Every text under `value`, where Calcifer finds mentions. */
 export const textsIn = (value: unknown): string[] => (typeof value === "string" ? [value] : typeof value === "object" && value !== null ? Object.values(value).flatMap(textsIn) : [])
 
+/** `a` or `an` before a word or label (handles vowel-initial words and acronyms like `LLM`). */
+export function indefiniteArticle(label: string): "a" | "an" {
+  const word = label.trim()
+  if (/^[aeiou]/i.test(word)) return "an"
+  if (/^[FHLMNRSX](?:[A-Z0-9]|$)/.test(word)) return "an"
+  return "a"
+}
+
 /** What Calcifer said, for a page that never shows a hash. */
 export const noHash = (said: string) => said.replace(/\b(?:sha256:)?[0-9a-f]{12,64}\b/g, "a file")
 

@@ -25,7 +25,7 @@ import { tile } from "./homes"
 import { asName, nameKey, stemName } from "./names"
 import { pictureSize } from "./pictureSize"
 import { heightFor, underOf, valuesOf } from "./shown"
-import { mentionsMoved } from "./text"
+import { indefiniteArticle, mentionsMoved } from "./text"
 
 const GAP = 32
 /** How long a drop waits for its pictures to decode before it's placed anyway, each then drawn as it's ready. */
@@ -263,7 +263,7 @@ export class Placer {
     const signal = this.store.signal
     for (const file of files) {
       if (kind && file.type && file.type.split("/")[0] !== kind) {
-        say(`${name} is ${an(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
+        say(`${name} is ${indefiniteArticle(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
         continue
       }
       const held = inLine(async () => {
@@ -433,9 +433,4 @@ export class Placer {
     )
     return this.made
   }
-}
-
-/** `a` or `an`, as `kind` is said. */
-function an(kind: string): string {
-  return /^[aeiou]/i.test(kind) ? "an" : "a"
 }

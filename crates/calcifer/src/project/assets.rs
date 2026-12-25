@@ -263,7 +263,8 @@ pub(super) async fn copy(
             canvas::set(folder, &id, rows)?;
         }
         let kept = canvas::pushed(folder, &id, asked.moves.clone(), &asked.placed)?;
-        folder.edit(|written| pairs.iter().try_for_each(|(from, name, _)| written.copied(from, name, &renamed)))?;
+        // A Character can precede its copied photo in the user's selection.
+        let mut take_ids = BTreeMap::new();
         folder.update_lock(|lock| {
             for (from, name, _) in &pairs {
                 let held = lock.asset(from).cloned();
@@ -276,18 +277,39 @@ pub(super) async fn copy(
                 }
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
-                let ids: BTreeMap<String, String> = versions.iter_mut().map(|version| {
+                let mut ids = BTreeMap::new();
+                for version in &mut versions {
                     let id = super::new_key();
-                    (std::mem::replace(&mut version.id, id.clone()), id)
-                }).collect();
+                    let old = std::mem::replace(&mut version.id, id.clone());
+                    if !old.is_empty() {
+                        ids.insert(old, id);
+                    }
+                }
                 for after in versions.iter_mut().filter_map(|version| version.turn.as_mut()?.after.as_mut()) {
                     if let Some(id) = ids.get(after) {
                         after.clone_from(id);
                     }
                 }
+                take_ids.insert(key.clone(), ids);
                 lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], tried: None, failed: None, ..held });
             }
         })?;
+        // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
+        let mut copied_takes: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for name in copies.values() {
+            let Some(ids) = take_ids.get(&name_key(name)) else { continue };
+            for (old, new) in ids {
+                copied_takes
+                    .entry(old.as_str())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(new.as_str()));
+            }
+        }
+        folder.edit(|written| pairs.iter().try_for_each(|(from, name, _)| {
+            written.copied(from, name, &renamed)?;
+            remap_copied_pins(written.get_mut(name)?, &take_ids, &copied_takes);
+            Ok(())
+        }))?;
         let made = pairs.iter().map(|(_, name, _)| -> Result<AssetMade, Error> {
             let etag = folder.reading_boxes(|written| written.get(name).map(Boxed::etag))?.ok_or_else(|| own_lines(name))?;
             Ok(AssetMade { name: name.clone(), etag, kept: BTreeMap::new() })
@@ -305,6 +327,66 @@ pub(super) async fn copy(
         copied.made.iter().for_each(|made| reading.moved(&made.name));
     }
     Ok((StatusCode::CREATED, Json(copied)))
+}
+
+/// Remap stable version links only. Sheet digests, Look IDs and external
+/// source pins retain their original identity.
+fn remap_copied_pins(
+    held: &mut Boxed,
+    take_ids: &BTreeMap<String, BTreeMap<String, String>>,
+    copied_takes: &BTreeMap<&str, Option<&str>>,
+) {
+    let remap = |name: &str, pin: &mut Value| {
+        if let Some(old) = pin.as_str().filter(|s| !s.is_empty())
+            && let Some(id) = take_ids.get(&name_key(name)).and_then(|ids| ids.get(old))
+        {
+            *pin = Value::String(id.clone());
+        }
+    };
+    for (field, value) in &mut held.fields {
+        if field == format::SELECTED_VERSION_ID {
+            remap(&held.name, value);
+            continue;
+        }
+        if field == format::VIDEO_TIMELINE {
+            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id"))
+                && let Some(old) = pin.as_str().filter(|s| !s.is_empty())
+                && let Some(id) = take_ids
+                    .get(&name_key(&held.name))
+                    .and_then(|ids| ids.get(old))
+                    .map(String::as_str)
+                    .or_else(|| copied_takes.get(old).copied().flatten())
+            {
+                *pin = Value::String(id.to_owned());
+            }
+            continue;
+        }
+        if field != "character" || !value.get("looks").is_some_and(Value::is_array) {
+            continue;
+        }
+        for look in value.get_mut("looks").and_then(Value::as_array_mut).into_iter().flatten() {
+            for key in ["approved", "fromTakeId"] {
+                if let Some(pin) = look.get_mut(key) {
+                    remap(&held.name, pin);
+                }
+            }
+            for take in look.get_mut("takes").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(pin) = take.get_mut("id") {
+                    remap(&held.name, pin);
+                }
+            }
+        }
+        let raw_count = value["rawPins"].as_array().map_or(0, Vec::len);
+        for i in 0..raw_count {
+            // The mention now names the new photo if its source was copied.
+            let Some(name) = value["raws"][i].as_str()
+                .and_then(|s| s.strip_prefix('<')?.strip_suffix('>'))
+                .and_then(mention).map(|m| m.name.to_owned()) else { continue };
+            if let Some(pin) = value["rawPins"][i].get_mut("takeId") {
+                remap(&name, pin);
+            }
+        }
+    }
 }
 
 /// `GET /v1/projects/{id}/assets/{name}`: the asset and each of its versions.
@@ -810,7 +892,10 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
     let discarded_failed = held.version(number).is_some_and(folder::Version::is_failed);
     let discarded_run = held.version(number).and_then(|version| version.run);
     let discarded_id = held.version(number).map(|version| version.id.as_str()).filter(|id| !id.is_empty());
-    let approved = doc.assets[i].selected_version_id.as_deref()
+    let selected_id = doc.assets[i].selected_version_id.as_deref().filter(|selected| {
+        held.versions.iter().any(|version| version.id == *selected && doc.assets[i].pin.as_ref().is_none_or(|pin| version.main() == Some(pin)))
+    });
+    let approved = selected_id
         .zip(discarded_id)
         .map(|(selected, id)| selected == id)
         .unwrap_or_else(|| doc.assets[i].selected_version.map_or_else(

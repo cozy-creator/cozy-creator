@@ -1163,6 +1163,104 @@ fn crdt_names(dir: &FsPath) -> BTreeMap<String, String> {
     db::read_sync_snapshot(&dir.join(db::DB)).unwrap().doc.names()
 }
 
+/// `dir` open in a Calcifer of its own: the project, its folder, and where it answers.
+async fn calcifer(f: &Fixture, home: &str, dir: &FsPath) -> (Arc<crate::project::Project>, PathBuf, String) {
+    let root = f.home.path().join(home);
+    fs::create_dir(&root).unwrap();
+    let api = crate::project::migrate_tests::build_test_api(&root);
+    let (project, dir) = names::open_with(&api, dir);
+    let routes = crate::project::routes(&api).with_state(api);
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
+    tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    (project, dir, at)
+}
+
+/// Computers that each set a field the box didn't have, or are the first to edit a project from before the header's stamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_two_computers_set_is_there_once() {
+    use serde_json::json;
+    for a_first in [true, false] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("tool", json!("qwen-image-2/image")));
+        import(&f.a, MEDIA);
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        for (dir, own) in [(&f.a, "x/a"), (&c, "x/c")] {
+            edit(dir, |_, written| {
+                written.stamp_vocab();
+                written.boxes[0].set("seed", json!(3));
+                written.boxes[0].set("lora", json!([own]));
+                written.boxes[0].set("enhanced", json!({"qwen-image-2/image": {"prompt": own}}));
+            });
+        }
+        let (a, b) = (calcifer(&f, "calcifer-a", &f.a).await, calcifer(&f, "calcifer-b", &f.b).await);
+        let http = reqwest::Client::new();
+        let set = async |at: &str, fields: serde_json::Value| {
+            let said = http.patch(format!("{at}/assets/one")).json(&json!({"fields": fields})).send().await.unwrap();
+            assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        };
+        set(&a.2, json!({"seed": 1, "megapixels": 2, "negative_prompt": "no rain", "description": "a cat"})).await;
+        set(&b.2, json!({"seed": 2, "megapixels": 2, "negative_prompt": "no fog", "description": "a cat"})).await;
+        for (at, x) in [(&a.2, 10.0), (&b.2, 20.0)] {
+            let said = http.patch(format!("{at}/canvas")).json(&json!({"cards": {"one": {"x": x, "y": x}}})).send().await.unwrap();
+            assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        }
+        let (first, second) = if a_first { (&a, &b) } else { (&b, &a) };
+        for (project, dir, _) in [first, second, first] {
+            f.sync_open(dir, project).await.unwrap();
+        }
+        let alike = |dirs: &[&PathBuf]| {
+            let held = names::opened(dirs[0]);
+            for dir in dirs {
+                read_boxes(dir);
+                let is = names::opened(dir);
+                assert_eq!((&is.written, &is.conflicts), (&held.written, &held.conflicts), "{}", dir.display());
+            }
+            held
+        };
+        let held = alike(&[&a.1, &b.1]);
+        let times = |key: &str| held.written.boxes[0].fields.iter().chain(&held.written.head).filter(|(is, _)| is == key).count();
+        assert_eq!(["seed", "megapixels", "description", "request_vocab"].map(times), [1; 4], "{:?}", held.written);
+        // Told of the single value that differed.
+        let (is, was) = if held.written.boxes[0].get("seed") == Some(&json!(1)) { (1, 2) } else { (2, 1) };
+        assert_eq!(held.conflicts[..], [format!("More than one computer set `seed` of one before they synced. It's {is} now, and was {was} on another. This goes once it's changed.")]);
+        for (method, path, told) in [("DELETE", "assets/one", 0), ("POST", "history/undo", 1)] {
+            let said = http.request(method.parse().unwrap(), format!("{}/{path}", b.2)).send().await.unwrap();
+            assert!(said.status().is_success(), "{method} {path}: {}", said.text().await.unwrap());
+            assert_eq!(names::opened(&b.1).conflicts.len(), told, "{method} {path}: {:?}", names::opened(&b.1).conflicts);
+        }
+
+        // One sends a text as it stands while the other writes on in it, and each sets another field.
+        names::settled(&f, &[&c, &a.1, &b.1]).await;
+        let words = names::opened(&a.1).written.boxes[0].get("negative_prompt").cloned().unwrap();
+        let on = format!("{}, no people", words.as_str().unwrap());
+        set(&b.2, json!({"negative_prompt": on, "aspect_ratio": "4:3"})).await;
+        set(&a.2, json!({"negative_prompt": words, "turbo": true})).await;
+        names::settled(&f, &[&a.1, &b.1, &c]).await;
+        let merged = alike(&[&a.1, &b.1, &c]);
+        assert_eq!(["negative_prompt", "aspect_ratio", "turbo"].map(|field| merged.written.boxes[0].get(field).cloned().unwrap()), [json!(on), json!("4:3"), json!(true)]);
+        assert!(matches!(&merged.conflicts[..], [seed] if seed.contains("`seed` of one")), "{:?}", merged.conflicts);
+
+        // An edit on top of it, undone and done again.
+        set(&b.2, json!({"seed": 7})).await;
+        let edited = names::opened(&b.1);
+        assert!(edited.conflicts.is_empty(), "{:?}", edited.conflicts);
+        for (way, held) in [("undo", &merged), ("redo", &edited)] {
+            let said = http.post(format!("{}/history/{way}", b.2)).send().await.unwrap();
+            assert!(said.status().is_success(), "{way}: {}", said.text().await.unwrap());
+            names::settled(&f, &[&b.1, &a.1, &c]).await;
+            assert_eq!(alike(&[&b.1, &a.1, &c]).written.boxes, held.written.boxes, "{way}");
+        }
+        for at in [&a.2, &b.2] {
+            assert!(http.delete(format!("{at}/assets/one")).send().await.unwrap().status().is_success());
+        }
+        names::settled(&f, &[&a.1, &b.1, &c]).await;
+        assert_eq!(alike(&[&a.1, &b.1, &c]).conflicts[..], [] as [String; 0]);
+    }
+}
+
 /// cl-1477: two computers each add `hero`, and a `shot` that reads it. The project still opens, each shot reads the hero it was
 /// written for, and the takes and the places on the board stay with their boxes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -13,9 +13,9 @@
 import type { Asset, AutoRouteProvenance, Tool, ToolModel } from "../api/calcifer"
 import type { NodeTakeSnapshot } from "../api/client"
 import {
-  findAutoTool,
   isAutoTool,
   isAuxiliaryModelSlot,
+  lookupTool,
   resolvePrimaryModelSlot,
   resolveToolLabel,
   slotLeaf,
@@ -95,42 +95,11 @@ export function formatModelRefLabel(ref: string): string {
   return parts[0] ?? clean
 }
 
-function canonicalTool(toolId: string): string {
-  const plain = stripRelease(toolId)
-  if (plain.startsWith("_/")) return plain.slice(2)
-  if (plain.startsWith("local/")) return plain.slice(6)
-  return plain
-}
-
 function takeKind(take: NodeTakeSnapshot, fields: Record<string, unknown>): string {
   if (typeof fields.node_kind === "string" && fields.node_kind.trim()) return fields.node_kind.trim()
   if (take.fps != null) return "video"
   if (take.duration_ms != null && take.width == null) return "audio"
   return "image"
-}
-
-function lookupTool(
-  toolId: string | null | undefined,
-  tools?: Map<string, Tool> | ReadonlyArray<Tool>,
-  kind?: string | null,
-): Tool | undefined {
-  if (!toolId) return undefined
-  const trimmed = toolId.trim()
-  if (!trimmed) return undefined
-  if (isAutoTool(trimmed)) return findAutoTool(tools, kind)
-  if (!tools) return undefined
-  const list = tools instanceof Map ? [...tools.values()] : tools
-  if (tools instanceof Map) {
-    const exact = tools.get(trimmed)
-    if (exact) return exact
-  }
-  const want = canonicalTool(trimmed).toLowerCase()
-  return list.find((tool) => {
-    const id = canonicalTool(tool.id).toLowerCase()
-    const fn = canonicalTool(tool.function).toLowerCase()
-    const pkg = canonicalTool(tool.package).toLowerCase()
-    return id === want || fn === want || (pkg && `${pkg}/${tool.name}`.toLowerCase() === want)
-  })
 }
 
 function toolSlots(tool: Tool | undefined): ToolModel[] {
@@ -225,7 +194,7 @@ function extractModelAndLoras(
   }
 
   const rawToolId = take.tool?.trim() || ""
-  const toolObj = lookupTool(rawToolId, tools, takeKind(take, fields))
+  const toolObj = lookupTool(tools, rawToolId, takeKind(take, fields))
   const slots = toolSlots(toolObj)
   const slotByLeaf = new Map<string, ToolModel>()
   for (const slot of slots) {
@@ -359,7 +328,7 @@ export function extractTakeDetails(
   if (!take || take.origin === "imported") return null
   const fields = isPlainObject(take.fields) ? take.fields : {}
   const effectiveToolId = take.routed?.tool ?? take.tool
-  const toolObj = lookupTool(effectiveToolId, tools, takeKind(take, fields))
+  const toolObj = lookupTool(tools, effectiveToolId, takeKind(take, fields))
   const { model, loras } = extractModelAndLoras(take, fields, tools)
   const originalPrompt = extractOriginalPrompt(fields, toolObj)
   const negativePrompt = extractNegativePrompt(fields)

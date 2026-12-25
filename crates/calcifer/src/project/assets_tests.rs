@@ -564,3 +564,354 @@ fn patched_typed_splices_dot_containing_enhanced_model_key() {
     assert_eq!(enhanced["flux.3-klein/image"]["prompt"], json!("a silver fox in snow"));
     assert_eq!(enhanced["flux.3-klein/image"]["negative_prompt"], json!("blurry, watermark"));
 }
+
+fn sha_of(seed: char) -> String {
+    format!("sha256:{}", std::iter::repeat_n(seed, 64).collect::<String>())
+}
+
+fn copy_project(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+    let api = super::super::migrate_tests::build_test_api(root);
+    let dir = root.join("copy-project");
+    std::fs::create_dir(&dir).unwrap();
+    made_new(&api, &dir, "Copy bindings", false).unwrap();
+    let project = api.projects.open(&api, &dir).unwrap();
+    (api, project)
+}
+
+async fn copy_boxes(api: &Arc<Api>, id: &str, names: &[&str]) -> Vec<String> {
+    let body = json!({ "boxes": names.iter().map(|from| json!({"from": from})).collect::<Vec<_>>() });
+    let (status, Json(copied)) = copy(State(api.clone()), Path(id.to_owned()), Ok(Bytes::from(body.to_string()))).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    copied.made.into_iter().map(|m| m.name).collect()
+}
+
+fn seed_file(dir: &std::path::Path, lock: &mut folder::Lock, sha: &str, ext: &str, frames: u64) {
+    let hex = folder::hex_of(sha);
+    let path = format!("{}/{hex}.{ext}", folder::FILES);
+    std::fs::create_dir_all(dir.join(folder::FILES)).unwrap();
+    std::fs::write(dir.join(&path), b"stub").unwrap();
+    lock.files.insert(sha.to_owned(), folder::File {
+        sha256: sha.to_owned(),
+        path,
+        here: true,
+        frames,
+        ..Default::default()
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_remaps_character_and_raw_pins_for_copied_sources_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = copy_project(root.path());
+    let folder = &project.folder;
+    let (photo_sha, ext_sha) = (sha_of('1'), sha_of('2'));
+    let (face1, body1, face2, body2, win_body) = (sha_of('a'), sha_of('b'), sha_of('c'), sha_of('d'), sha_of('e'));
+    make(&api, &project.id, json!({"name": "Photo", "exact": true, "kind": "image", "fields": {}})).await;
+    make(&api, &project.id, json!({"name": "ExternalPhoto", "exact": true, "kind": "image", "fields": {}})).await;
+    make(&api, &project.id, json!({"name": "Actor", "exact": true, "kind": "image", "fields": {}})).await;
+    folder.update_lock(|lock| {
+        for sha in [&photo_sha, &ext_sha, &face1, &body1, &face2, &body2, &win_body] {
+            seed_file(&folder.dir, lock, sha, "png", 0);
+        }
+        // Two versions with identical bytes prove exact ID remapping (never nearby-take matching).
+        lock.asset_mut("Photo", "image").versions = vec![
+            folder::Version { id: "photo-v1".into(), number: 1, files: folder::Files::from([("image".into(), photo_sha.clone())]), ..Default::default() },
+            folder::Version { id: "photo-v2".into(), number: 2, files: folder::Files::from([("image".into(), photo_sha.clone())]), ..Default::default() },
+        ];
+        lock.asset_mut("ExternalPhoto", "image").versions = vec![
+            folder::Version { id: "ext-v1".into(), number: 1, files: folder::Files::from([("image".into(), ext_sha.clone())]), ..Default::default() },
+        ];
+        lock.asset_mut("Actor", "image").versions = vec![
+            folder::Version { id: "actor-def-1".into(), number: 1, files: folder::Files::from([("face".into(), face1.clone()), ("body".into(), body1.clone())]), ..Default::default() },
+            folder::Version { id: "actor-def-2".into(), number: 2, files: folder::Files::from([("face".into(), face2.clone()), ("body".into(), body2.clone())]), ..Default::default() },
+            folder::Version { id: "actor-win-1".into(), number: 3, files: folder::Files::from([("image".into(), win_body.clone())]), ..Default::default() },
+        ];
+    }).unwrap();
+    let character = json!({
+        "raws": ["<Photo.1>", "<ExternalPhoto.1>"],
+        "rawPins": [
+            {"sha256": photo_sha, "takeId": "photo-v1"},
+            {"sha256": ext_sha, "takeId": "ext-v1"}
+        ],
+        "looks": [
+            {
+                "id": "default", "name": "Default", "prompt": "", "approved": "actor-def-2",
+                "takes": [
+                    {"id": "actor-def-1", "face": face1, "body": body1, "description": "first", "prompt": ""},
+                    {"id": "actor-def-2", "face": face2, "body": body2, "description": "second", "prompt": ""}
+                ]
+            },
+            {
+                "id": "look-winter", "name": "Winter", "sourceLookId": "default", "fromTakeId": "actor-def-1",
+                "prompt": "Wool coat", "approved": "actor-win-1",
+                "takes": [
+                    {"id": "actor-win-1", "face": face1, "body": win_body, "description": "Wool coat", "prompt": "Wool coat"}
+                ]
+            }
+        ]
+    });
+    folder.edit(|written| {
+        let held = written.get_mut("Actor")?;
+        held.set("approved", json!(folder::prefix_of(&body2)));
+        held.set(format::SELECTED_VERSION, json!(2));
+        held.set(format::SELECTED_VERSION_ID, json!("actor-def-2"));
+        held.set("character", character.clone());
+        Ok(())
+    }).unwrap();
+
+    // Copying Actor alone remaps its own takes/looks/selected_version_id and leaves external rawPins untouched.
+    let [solo] = copy_boxes(&api, &project.id, &["Actor"]).await.try_into().unwrap();
+    let written = folder.written().unwrap();
+    let lock = folder.lock().unwrap();
+    let solo_versions = &lock.asset(&solo).unwrap().versions;
+    let (d1, d2, w1) = (&solo_versions[0].id, &solo_versions[1].id, &solo_versions[2].id);
+    assert_ne!(d1, "actor-def-1");
+    assert_ne!(d2, "actor-def-2");
+    assert_ne!(w1, "actor-win-1");
+    let held = written.get(&solo).unwrap();
+    assert_eq!(held.get(format::SELECTED_VERSION_ID), Some(&json!(d2)));
+    let c = held.get("character").unwrap();
+    assert_eq!(c["looks"][0]["id"], json!("default"));
+    assert_eq!(c["looks"][0]["approved"], json!(d2));
+    assert_eq!(c["looks"][0]["takes"][0]["id"], json!(d1));
+    assert_eq!(c["looks"][0]["takes"][1]["id"], json!(d2));
+    assert_eq!(c["looks"][0]["takes"][0]["face"], json!(face1));
+    assert_eq!(c["looks"][0]["takes"][0]["body"], json!(body1));
+    assert_eq!(c["looks"][1]["id"], json!("look-winter"));
+    assert_eq!(c["looks"][1]["sourceLookId"], json!("default"));
+    assert_eq!(c["looks"][1]["fromTakeId"], json!(d1));
+    assert_eq!(c["looks"][1]["approved"], json!(w1));
+    assert_eq!(c["looks"][1]["takes"][0]["id"], json!(w1));
+    assert_eq!(c["raws"], json!(["<Photo.1>", "<ExternalPhoto.1>"]));
+    assert_eq!(c["rawPins"][0]["takeId"], json!("photo-v1"));
+    assert_eq!(c["rawPins"][1]["takeId"], json!("ext-v1"));
+    // Original Actor retains its own take IDs untouched.
+    assert_eq!(written.get("Actor").unwrap().get("character"), Some(&character));
+    // Derived Look snapshot and Look resolution work directly on the copy.
+    let mut snap = written.clone();
+    let runs: api::calcifer::project::Runs = serde_json::from_value(json!({"names": [&solo], "character_look": "look-winter", "on": ["local"]})).unwrap();
+    super::super::character::snapshot(&mut snap, &lock, &runs, "look-winter").unwrap();
+    assert_eq!(snap.get(&solo).unwrap().get("face"), Some(&json!(face1)));
+    assert_eq!(snap.get(&solo).unwrap().get("body"), Some(&json!(body1)));
+    let doc = Doc::load(folder).unwrap();
+    let solo_asset = &doc.assets[doc.find(&solo).unwrap()];
+    assert_eq!(solo_asset.select_look(None).unwrap().take, d2.as_str());
+    assert_eq!(solo_asset.select_look(mention(&format!("{solo}.Winter"))).unwrap().take, w1.as_str());
+    drop((written, lock));
+
+    // Copying Actor and Photo together in BOTH selection orders remaps Photo's raw mention and takeId.
+    for order in [["Actor", "Photo"], ["Photo", "Actor"]] {
+        let made = copy_boxes(&api, &project.id, &order).await;
+        let (actor_copy, photo_copy) = if order[0] == "Actor" { (&made[0], &made[1]) } else { (&made[1], &made[0]) };
+        let written = folder.written().unwrap();
+        let lock = folder.lock().unwrap();
+        let photo_versions = &lock.asset(photo_copy).unwrap().versions;
+        let (p1, p2) = (&photo_versions[0].id, &photo_versions[1].id);
+        assert_ne!(p1, "photo-v1");
+        assert_ne!(p2, "photo-v2");
+        let actor_versions = &lock.asset(actor_copy).unwrap().versions;
+        let c = written.get(actor_copy).unwrap().get("character").unwrap();
+        assert_eq!(c["raws"], json!([format!("<{photo_copy}.1>"), "<ExternalPhoto.1>"]), "order {order:?}");
+        assert_eq!(c["rawPins"][0]["takeId"], json!(p1), "order {order:?}");
+        assert_eq!(c["rawPins"][1]["takeId"], json!("ext-v1"), "order {order:?}");
+        assert_eq!(c["looks"][0]["approved"], json!(actor_versions[1].id), "order {order:?}");
+        assert_eq!(c["looks"][1]["fromTakeId"], json!(actor_versions[0].id), "order {order:?}");
+    }
+    api.down().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_remaps_video_timeline_take_id_only_for_copied_sources() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = copy_project(root.path());
+    let folder = &project.folder;
+    let (src_sha, edit_sha) = (sha_of('3'), sha_of('4'));
+    make(&api, &project.id, json!({"name": "SourceClip", "exact": true, "kind": "video", "fields": {}})).await;
+    make(&api, &project.id, json!({"name": "EditClip", "exact": true, "kind": "video", "fields": {}})).await;
+    make(&api, &project.id, json!({"name": "BlankClip", "exact": true, "kind": "video", "fields": {}})).await;
+    folder.update_lock(|lock| {
+        seed_file(&folder.dir, lock, &src_sha, "mp4", 120);
+        seed_file(&folder.dir, lock, &edit_sha, "mp4", 120);
+        lock.asset_mut("SourceClip", "video").versions = vec![
+            folder::Version { id: "src-v1".into(), number: 1, files: folder::Files::from([("video".into(), src_sha.clone())]), ..Default::default() },
+            folder::Version { id: "src-v2".into(), number: 2, files: folder::Files::from([("video".into(), src_sha.clone())]), ..Default::default() },
+        ];
+        lock.asset_mut("EditClip", "video").versions = vec![
+            folder::Version { id: "edit-v1".into(), number: 1, files: folder::Files::from([("video".into(), edit_sha.clone())]), ..Default::default() },
+        ];
+    }).unwrap();
+    let timeline = |take_id: Option<&str>, prompt: &str| json!({
+        "version": 1,
+        "fps": {"num": 24, "den": 1},
+        "frames": 96,
+        "source": {"at": 0, "in": 0, "out": 48, "take_id": take_id, "sha256": src_sha},
+        "generate": [{"id": "g1", "start": 48, "end": 96, "prompt": prompt, "cut": false}]
+    });
+    edit(&api, &project.id, "SourceClip", json!({"fields": {format::VIDEO_TIMELINE: timeline(Some("src-v1"), "continue")}})).await;
+    edit(&api, &project.id, "EditClip", json!({"fields": {format::VIDEO_TIMELINE: timeline(Some("src-v1"), "match <SourceClip>")}})).await;
+    edit(&api, &project.id, "BlankClip", json!({"fields": {format::VIDEO_TIMELINE: {
+        "version": 1, "fps": {"num": 24, "den": 1}, "frames": 48, "source": null,
+        "generate": [{"id": "g1", "start": 0, "end": 48, "prompt": "from scratch", "cut": true}]
+    }}})).await;
+
+    // Copying SourceClip alone remaps its self-pinned timeline take_id to its own new take.
+    let [src_solo] = copy_boxes(&api, &project.id, &["SourceClip"]).await.try_into().unwrap();
+    let written = folder.written().unwrap();
+    let lock = folder.lock().unwrap();
+    let new_src_v1 = lock.asset(&src_solo).unwrap().versions[0].id.clone();
+    assert_ne!(new_src_v1, "src-v1");
+    let src_tl = written.get(&src_solo).unwrap().get(format::VIDEO_TIMELINE).unwrap();
+    assert_eq!(src_tl["source"]["take_id"], json!(new_src_v1));
+    assert_eq!(src_tl["source"]["sha256"], json!(src_sha));
+    super::super::video_timeline::check(folder, Some("video"), src_tl, None).unwrap();
+    drop((written, lock));
+
+    // Copying EditClip alone keeps its pin to the uncopied SourceClip take.
+    let [edit_solo] = copy_boxes(&api, &project.id, &["EditClip"]).await.try_into().unwrap();
+    let written = folder.written().unwrap();
+    let edit_tl = written.get(&edit_solo).unwrap().get(format::VIDEO_TIMELINE).unwrap();
+    assert_eq!(edit_tl["source"]["take_id"], json!("src-v1"));
+    assert_eq!(edit_tl["generate"][0]["prompt"], json!("match <SourceClip>"));
+    drop(written);
+
+    // Copying EditClip and SourceClip together in BOTH orders remaps both take_id and prompt mention.
+    for order in [["EditClip", "SourceClip"], ["SourceClip", "EditClip"]] {
+        let made = copy_boxes(&api, &project.id, &order).await;
+        let (edit_copy, src_copy) = if order[0] == "EditClip" { (&made[0], &made[1]) } else { (&made[1], &made[0]) };
+        let written = folder.written().unwrap();
+        let lock = folder.lock().unwrap();
+        let copied_src_v1 = lock.asset(src_copy).unwrap().versions[0].id.clone();
+        assert_ne!(copied_src_v1, "src-v1");
+        let tl = written.get(edit_copy).unwrap().get(format::VIDEO_TIMELINE).unwrap();
+        assert_eq!(tl["source"]["take_id"], json!(copied_src_v1), "order {order:?}");
+        assert_eq!(tl["generate"][0]["prompt"], json!(format!("match <{src_copy}>")), "order {order:?}");
+        super::super::video_timeline::check(folder, Some("video"), tl, None).unwrap();
+    }
+
+    // Source-less timelines copy cleanly without inventing a take_id.
+    let [blank_copy] = copy_boxes(&api, &project.id, &["BlankClip"]).await.try_into().unwrap();
+    assert_eq!(folder.written().unwrap().get(&blank_copy).unwrap().get(format::VIDEO_TIMELINE).unwrap()["source"], Value::Null);
+    api.down().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_handles_old_copies_and_empty_ids_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = copy_project(root.path());
+    let folder = &project.folder;
+    let (photo_sha, face, body, vid_sha) = (sha_of('5'), sha_of('6'), sha_of('7'), sha_of('8'));
+    for (name, kind) in [("OldPhoto", "image"), ("OldActor", "image"), ("OldVideo", "video"), ("EmptyIds", "image"), ("EmptyVideo", "video")] {
+        make(&api, &project.id, json!({"name": name, "exact": true, "kind": kind, "fields": {}})).await;
+    }
+    folder.update_lock(|lock| {
+        for sha in [&photo_sha, &face, &body] {
+            seed_file(&folder.dir, lock, sha, "png", 0);
+        }
+        seed_file(&folder.dir, lock, &vid_sha, "mp4", 120);
+        lock.asset_mut("OldPhoto", "image").versions = vec![
+            folder::Version { id: "old-photo-live".into(), number: 1, files: folder::Files::from([("image".into(), photo_sha.clone())]), ..Default::default() },
+        ];
+        lock.asset_mut("OldActor", "image").versions = vec![
+            folder::Version { id: "old-actor-live".into(), number: 1, files: folder::Files::from([("face".into(), face.clone()), ("body".into(), body.clone())]), ..Default::default() },
+        ];
+        lock.asset_mut("OldVideo", "video").versions = vec![
+            folder::Version { id: "old-video-live".into(), number: 1, files: folder::Files::from([("video".into(), vid_sha.clone())]), ..Default::default() },
+        ];
+        // Legacy versions with empty IDs must never collide or match empty pins.
+        lock.asset_mut("EmptyIds", "image").versions = vec![
+            folder::Version { id: String::new(), number: 1, files: folder::Files::from([("image".into(), photo_sha.clone())]), ..Default::default() },
+            folder::Version { id: String::new(), number: 2, files: folder::Files::from([("image".into(), photo_sha.clone())]), ..Default::default() },
+        ];
+        lock.asset_mut("EmptyVideo", "video").versions = vec![
+            folder::Version { id: String::new(), number: 1, files: folder::Files::from([("video".into(), vid_sha.clone())]), ..Default::default() },
+        ];
+    }).unwrap();
+    folder.edit(|written| {
+        let photo = written.get_mut("OldPhoto")?;
+        photo.set("approved", json!(folder::prefix_of(&photo_sha)));
+        photo.set(format::SELECTED_VERSION, json!(1));
+        photo.set(format::SELECTED_VERSION_ID, json!("stale-photo-orig"));
+
+        let actor = written.get_mut("OldActor")?;
+        actor.set(format::SELECTED_VERSION_ID, json!("stale-actor-orig"));
+        actor.set("character", json!({
+            "raws": ["<OldPhoto.1>"],
+            "rawPins": [{"sha256": photo_sha, "takeId": "stale-raw-orig"}],
+            "looks": [
+                {"id": "default", "name": "Default", "prompt": "", "approved": "stale-actor-orig",
+                 "takes": [{"id": "stale-actor-orig", "face": face, "body": body, "description": "old", "prompt": ""}]},
+                {"id": "look-2", "name": "Evening", "sourceLookId": "default", "fromTakeId": "stale-actor-orig",
+                 "prompt": "Jacket", "takes": []}
+            ]
+        }));
+
+        let video = written.get_mut("OldVideo")?;
+        video.set(format::VIDEO_TIMELINE, json!({
+            "version": 1, "fps": {"num": 24, "den": 1}, "frames": 96,
+            "source": {"at": 0, "in": 0, "out": 48, "take_id": "stale-video-orig", "sha256": vid_sha},
+            "generate": [{"id": "g1", "start": 48, "end": 96, "prompt": "keep", "cut": false}]
+        }));
+
+        let empty = written.get_mut("EmptyIds")?;
+        empty.set(format::SELECTED_VERSION_ID, json!(""));
+        empty.set("character", json!({
+            "raws": ["<OldPhoto.1>"],
+            "rawPins": [{"sha256": photo_sha, "takeId": ""}],
+            "looks": [{"id": "default", "name": "Default", "prompt": "", "approved": "",
+                "takes": [{"id": "", "face": face, "body": body, "description": "", "prompt": ""}]}]
+        }));
+
+        let empty_vid = written.get_mut("EmptyVideo")?;
+        empty_vid.set(format::VIDEO_TIMELINE, json!({
+            "version": 1, "fps": {"num": 24, "den": 1}, "frames": 96,
+            "source": {"at": 0, "in": 0, "out": 48, "take_id": "", "sha256": vid_sha},
+            "generate": []
+        }));
+        Ok(())
+    }).unwrap();
+
+    // Copying stale pre-fix copies preserves their stale IDs without guessing nearby takes.
+    let made = copy_boxes(&api, &project.id, &["OldActor", "OldPhoto", "OldVideo", "EmptyIds", "EmptyVideo"]).await;
+    let [actor2, photo2, video2, empty2, empty_vid2]: [String; 5] = made.try_into().unwrap();
+    let written = folder.written().unwrap();
+    let lock = folder.lock().unwrap();
+    let a2 = written.get(&actor2).unwrap();
+    assert_eq!(a2.get(format::SELECTED_VERSION_ID), Some(&json!("stale-actor-orig")));
+    let c2 = a2.get("character").unwrap();
+    assert_eq!(c2["looks"][0]["approved"], json!("stale-actor-orig"));
+    assert_eq!(c2["looks"][0]["takes"][0]["id"], json!("stale-actor-orig"));
+    assert_eq!(c2["looks"][1]["fromTakeId"], json!("stale-actor-orig"));
+    assert_eq!(c2["raws"], json!([format!("<{photo2}.1>")]));
+    assert_eq!(c2["rawPins"][0]["takeId"], json!("stale-raw-orig"));
+    // Old copy remains valid for Look resolution and derived Look snapshotting.
+    let mut snap = written.clone();
+    let runs: api::calcifer::project::Runs = serde_json::from_value(json!({"names": [&actor2], "character_look": "look-2", "on": ["local"]})).unwrap();
+    super::super::character::snapshot(&mut snap, &lock, &runs, "look-2").unwrap();
+
+    let v2_tl = written.get(&video2).unwrap().get(format::VIDEO_TIMELINE).unwrap().clone();
+    assert_eq!(v2_tl["source"]["take_id"], json!("stale-video-orig"));
+    // Editing spans on the copied old video keeps the existing source valid via `prior`.
+    let mut edited_tl = v2_tl.clone();
+    edited_tl["generate"][0]["prompt"] = json!("updated span");
+    super::super::video_timeline::check(folder, Some("video"), &edited_tl, Some(&v2_tl)).unwrap();
+
+    // Empty IDs remain empty on pins while copied lock versions receive distinct non-empty IDs.
+    let empty_versions = &lock.asset(&empty2).unwrap().versions;
+    assert!(!empty_versions[0].id.is_empty() && !empty_versions[1].id.is_empty());
+    assert_ne!(empty_versions[0].id, empty_versions[1].id);
+    let e2 = written.get(&empty2).unwrap();
+    assert_eq!(e2.get(format::SELECTED_VERSION_ID), Some(&json!("")));
+    assert_eq!(e2.get("character").unwrap()["looks"][0]["approved"], json!(""));
+    assert_eq!(e2.get("character").unwrap()["looks"][0]["takes"][0]["id"], json!(""));
+    assert_eq!(e2.get("character").unwrap()["rawPins"][0]["takeId"], json!(""));
+    assert_eq!(written.get(&empty_vid2).unwrap().get(format::VIDEO_TIMELINE).unwrap()["source"]["take_id"], json!(""));
+    drop((written, lock));
+
+    // Discarding the approved version of an old copy with a stale selected_version_id still unapproves it.
+    let Json(moved) = discard(State(api.clone()), Path((project.id.clone(), "OldPhoto".into(), "1".into()))).await.unwrap();
+    assert_eq!(moved.stands, None);
+    let old_photo = folder.written().unwrap();
+    assert!(old_photo.get("OldPhoto").unwrap().get("approved").is_none());
+    assert!(old_photo.get("OldPhoto").unwrap().get(format::SELECTED_VERSION_ID).is_none());
+    api.down().await.unwrap();
+}
