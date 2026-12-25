@@ -429,3 +429,22 @@ fn a_repair_needs_no_lock_that_another_connection_keeps() {
     assert!(disk().as_ref().unwrap().missing.is_empty());
     assert_eq!(project.cut(), 7);
 }
+
+/// What a transaction that was taken back left behind the last save is no save: a log that is opened again is written anew without it.
+#[test]
+fn a_log_is_written_anew_without_what_was_taken_back() {
+    let project = Project::new();
+    let begin = "PRAGMA cache_size=2; BEGIN";
+    project.writer.execute_batch(begin).unwrap();
+    for n in 6..=12 {
+        put(&project.writer, n).unwrap();
+    }
+    project.writer.execute_batch("ROLLBACK").unwrap();
+    project.save(6).unwrap();
+    let there = project.with(&fs::read(project.log()).unwrap());
+    let log = || fs::metadata(beside(&there, "-wal")).unwrap().ino();
+    let was = log();
+    let _open = open(&there);
+    assert_ne!(log(), was);
+    assert_eq!(all(&there), 6);
+}

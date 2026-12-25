@@ -141,7 +141,7 @@ pub(super) fn is_left(path: &Path) -> bool {
 }
 
 /// Writes the log that an earlier process left to a new file, which takes its place once it is on the disk: after a flush that failed, a
-/// part of it may be in memory alone (cl-1631). Returns where its last save ends. None if nothing in it counts, or if there is more of it
+/// part of it may be in memory alone (cl-1631). Returns where its last save ends. None if nothing in it counts, or if there is a save
 /// behind the first page that isn't whole: then it stays as it is.
 pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let at = beside(path, "-wal");
@@ -467,7 +467,8 @@ impl Log {
         Ok(Some((ends, most)))
     }
 
-    /// Where its last save ends, if one is there, and nothing of this log behind the first page that isn't whole.
+    /// Where its last save ends, if one is there, and none behind the first page that isn't whole. (Pages of a transaction that was taken
+    /// back can be there.)
     fn ends(&self) -> Option<usize> {
         if self.bytes.len() < HEADER
             || sum(&self.bytes, [0, 0], &self.bytes[..24]) != self.words(24)
@@ -496,7 +497,7 @@ impl Log {
                 }
                 continue;
             }
-            if own {
+            if own && self.word(at + 4) != 0 {
                 return None;
             }
             whole = false;
