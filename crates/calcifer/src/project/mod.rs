@@ -3877,12 +3877,12 @@ fn deleted_why(name: &str) -> String {
 /// Stops what `wanted` names of a project's jobs: what waits leaves, with a row saying `why`; what is being sent isn't sent, whatever
 /// it still waits for (`Walk::send`), and a run it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None
 /// of it is asked again, a restart too. Answers what left and the runs canceled.
-fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
-    let (waiting, going) = {
+fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
+    let (waiting, going, stopped) = {
         let mut walker = project.walker.lock().expect("walker lock");
         let (dropped, going) = walker.graph.cancel(wanted);
         let rows = |ids: &[usize]| ids.iter().map(|&id| walker.graph.jobs[id].clone()).collect::<Vec<walker::Job>>();
-        (rows(&dropped), rows(&going))
+        (rows(&dropped), rows(&going), going)
     };
     // In the walk's own write, so a send can't come between: one being sent that has no run yet sends nothing, its run being made is
     // the sender's to cancel, and what has a run is canceled here.
@@ -3924,7 +3924,12 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
             }),
         );
     }
-    project.canceled.notify_waiters();
+    // What they wait for ends once this is saved: one that isn't leaves them going.
+    let told = project.clone();
+    project.folder.then(move |_| {
+        told.walker.lock().expect("walker lock").graph.stop(&stopped);
+        told.canceled.notify_waiters();
+    });
     let store = api.calcifer.project_store(&project.id).map_err(|error|Error::new(Kind::Conflict,"project_journal",error.to_string()))?;
     let mut canceled = vec![];
     for run in running {
@@ -7043,12 +7048,12 @@ impl Walk {
         sent
     }
 
-    /// Job `key` is canceled, and no run of it is on its way: one that is ends as `submit` has it.
+    /// Job `key`'s cancel is saved, and no run of it is on its way: one that is ends as `submit` has it.
     async fn canceled(&self, key: &str) {
         loop {
             let told = self.project.canceled.notified();
-            let canceled = self.project.walker.lock().expect("walker lock").graph.job(key).is_some_and(|job| job.canceled);
-            if canceled && !self.on_the_way.lock().expect("on the way lock").contains(key) {
+            let stopped = self.project.walker.lock().expect("walker lock").graph.job(key).is_some_and(|job| job.stopped);
+            if stopped && !self.on_the_way.lock().expect("on the way lock").contains(key) {
                 return;
             }
             told.await;

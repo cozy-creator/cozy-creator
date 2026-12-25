@@ -1,6 +1,6 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
 
-use api::{calcifer::{On, project::{By, History, WorkAsks, WorkNow}}, error::Error};
+use api::{calcifer::{On, project::{By, History, WorkAsks, WorkNow}}, error::Error, machine as v1};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -1083,6 +1083,40 @@ fn a_canceled_render_lets_its_chat_go_on() {
             }
             chat.api.down().await.unwrap();
         }
+    });
+}
+
+/// A cancel or a delete that couldn't be saved, another program writing the project's file, ends nothing: the render goes on until one is.
+#[test]
+fn a_cancel_that_isn_t_saved_leaves_its_render_going() {
+    deep(async {
+        let refused = async |method: reqwest::Method, path: &str, body: Value| {
+            let chat = Chat::new().await;
+            assert_eq!(chat.asks(reqwest::Method::POST, "runs", json!({"names": ["shot_2"], "on": ["rental"]})).await.0, 202);
+            first_run(&chat.api, &chat.project).await;
+            let other = rusqlite::Connection::open(chat.project.folder.db()).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (status, said) = chat.asks(method, path, body).await;
+            assert_eq!((status, &said["error"]["code"]), (503, &json!("file_held")), "{path}: {said}");
+            other.execute_batch("ROLLBACK").unwrap();
+            // Its machine ends the rewrite, and the render's own run is made.
+            let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+            let rewrite = store.run_by_number(1).unwrap().unwrap().id;
+            store.place(rewrite.as_str(), "rental").unwrap();
+            store.mark_sent(rewrite.as_str(), "rental").unwrap();
+            let running = v1::RunState { id: rewrite.to_string(), number: 1, state: "running".into(), ..Default::default() };
+            store.accept(rewrite.as_str(), "rental", &running).unwrap();
+            chat.api.calcifer.ended_here(&rewrite, Ok(json!({"text": "The fox sleeps in the snow"})));
+            let made = || store.run_by_number(2).unwrap();
+            chat.till(|chat| made().is_some() || chat.project.folder.walk_now().unwrap().walk.asks.is_empty()).await;
+            let why = chat.project.jobs.board().ended.and_then(|ended| ended.error);
+            assert!(made().is_some_and(|run| run.target.contains("/image@") && run.status.is_none()), "{path}: the render ended: {why:?}");
+            assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await.0, 200);
+            chat.canceled(2).await;
+            chat.api.down().await.unwrap();
+        };
+        tokio::join!(refused(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})), refused(reqwest::Method::DELETE, "assets/shot_2", json!({})));
     });
 }
 
