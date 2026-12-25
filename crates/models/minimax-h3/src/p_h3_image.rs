@@ -11,7 +11,6 @@ use strassen::author::{
 };
 use strassen::diffusion::bf16_bits_to_f32;
 use strassen::exec::WeightEncoding;
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::*;
 use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
@@ -25,7 +24,7 @@ use crate::video_vae::encoder::{H3VaeEncoderConfig, encode_h3_vae_condition_f32}
 use crate::video_vae::tiling::normalize_rgb8_frames_to_ncthw;
 use crate::{
     H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_PATCH_SIZE,
-    H3_VIDEO_FLOW_SHIFT, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model, Result,
+    H3_VIDEO_FLOW_SHIFT, MinimaxH3Config, MinimaxH3Error, Result,
 };
 
 pub const PH3_IMAGE_DEFAULT_REF: &str = "prunaai/p-h3-image@0.2.1";
@@ -107,69 +106,18 @@ impl TextConnectorConfig {
         Ok(())
     }
 
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let proj = component
-            .tensors
-            .iter()
-            .find(|t| t.key == "proj.weight")
-            .ok_or_else(|| MinimaxH3Error::Config("p-h3-image text_connector missing proj.weight".into()))?;
-        if proj.shape.len() != 2 || proj.shape[0] == 0 || proj.shape[1] == 0 {
-            return Err(MinimaxH3Error::Config(format!("invalid proj.weight shape {:?}", proj.shape)));
-        }
-        let (out_channels, in_dim) = (proj.shape[0] as usize, proj.shape[1] as usize);
-        let n_layers = PH3_IMAGE_TEXT_LAYERS.len();
-        if !in_dim.is_multiple_of(n_layers) {
-            return Err(MinimaxH3Error::Config(format!("input_dim {in_dim} not divisible by {n_layers}")));
-        }
-        let cfg = Self {
-            text_layers: PH3_IMAGE_TEXT_LAYERS.to_vec(),
-            text_hidden_size: in_dim / n_layers,
-            out_channels,
-        };
+    /// Deserialize and validate [`TextConnectorConfig`] directly from a `cozytensors/2`
+    /// component's canonical typed `config` JSON (zero shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let cfg: Self = component.config_as().map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "invalid TextConnectorConfig in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
-}
-
-pub fn looks_like_ph3_text_connector_component(component: &Component) -> bool {
-    let has = |key: &str| component.tensors.iter().any(|t| t.key == key);
-    has("input_mean") && has("input_std") && has("proj.weight")
-        && has("output_mean") && has("output_std") && has("sink_embedding")
-}
-
-#[derive(Debug, Clone)]
-pub struct PH3ImageModel {
-    pub config: PH3ImageConfig,
-}
-
-impl PH3ImageModel {
-    pub fn new(config: PH3ImageConfig) -> Self { Self { config } }
-    pub fn canonical() -> Self { Self::new(PH3ImageConfig::canonical()) }
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let mut cfg = PH3ImageConfig::canonical();
-        cfg.dit = MinimaxH3Config::from_component(component)?;
-        cfg.validate()?;
-        Ok(Self::new(cfg))
-    }
-    fn inner_video_model(&self) -> MinimaxH3Model { MinimaxH3Model::new(self.config.dit.clone()) }
-}
-
-impl DitArchitecture for PH3ImageModel {
-    fn family(&self) -> &'static str { "p-h3-image" }
-    fn variant_name(&self) -> String {
-        let c = PH3ImageConfig::canonical().dit;
-        if self.config.dit.hidden_size == c.hidden_size
-            && self.config.dit.num_layers == c.num_layers
-            && self.config.dit.num_attention_heads == c.num_attention_heads
-        {
-            "p-h3-image".into()
-        } else {
-            format!("p-h3-image-custom-{}L-d{}", self.config.dit.num_layers, self.config.dit.hidden_size)
-        }
-    }
-    fn component_name(&self) -> &'static str { "transformer" }
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> { self.inner_video_model().expected_tensors() }
-    fn block_groups(&self) -> Vec<BlockGroupSpec> { self.inner_video_model().block_groups() }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,6 +148,30 @@ impl Default for PH3ImageConfig {
 }
 
 impl PH3ImageConfig {
+    /// Parse [`PH3ImageConfig`] from a `cozytensors/2` `cozy.p_h3_image.dit/1` component.
+    pub fn from_dit_component(component: &Component) -> Result<Self> {
+        let mut cfg = Self::canonical();
+        cfg.dit = MinimaxH3Config::from_config(component)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Canonical variant label for this validated configuration.
+    pub fn variant_name(&self) -> String {
+        let c = Self::canonical().dit;
+        if self.dit.hidden_size == c.hidden_size
+            && self.dit.num_layers == c.num_layers
+            && self.dit.num_attention_heads == c.num_attention_heads
+        {
+            "p-h3-image".into()
+        } else {
+            format!(
+                "p-h3-image-custom-{}L-d{}",
+                self.dit.num_layers, self.dit.hidden_size
+            )
+        }
+    }
+
     pub fn canonical() -> Self {
         Self {
             dit: MinimaxH3Config::fl2va(),
@@ -330,10 +302,15 @@ impl TextConnector {
         checkpoint: Arc<Checkpoint>,
         component_name: &str,
     ) -> Result<Self> {
+        if !checkpoint.header().is_v2() {
+            return Err(MinimaxH3Error::Config(
+                tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+            ));
+        }
         let comp = checkpoint
             .component(component_name)
             .map_err(|e| MinimaxH3Error::Config(format!("missing text_connector {component_name:?}: {e}")))?;
-        let config = TextConnectorConfig::from_component(comp)?;
+        let config = TextConnectorConfig::from_config(comp)?;
         let proj_dtype = match comp
             .tensors
             .iter()

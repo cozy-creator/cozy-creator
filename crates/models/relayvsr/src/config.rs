@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 use strassen::prelude::DType;
 use strassen::{Error, Result};
-use tensorfs::format::Component;
+use tensorfs::format::{
+    COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN, Component, Header, V2_REQUIRED_ERROR,
+};
 
 /// Spatial 2D attention window `[rows, cols]`.
 pub type SpatialWindow = [usize; 2];
@@ -39,32 +41,9 @@ pub const FLASH_ENCODER_SCALE: usize = 4;
 /// Input LR frame replicate-padding alignment (`STRIDE = 8`, yielding `4 * 8 = 32` at 4× scale).
 pub const FRAME_STRIDE: usize = 8;
 
-fn component_tensor_shape<'a>(component: &'a Component, key: &str) -> Option<&'a [u64]> {
-    component
-        .tensors
-        .iter()
-        .find(|t| t.key == key)
-        .map(|t| t.shape.as_slice())
-}
-
-fn count_indexed_prefix(component: &Component, prefix: &str) -> Option<usize> {
-    let mut max_idx: Option<usize> = None;
-    for t in &component.tensors {
-        let Some(rest) = t.key.strip_prefix(prefix) else {
-            continue;
-        };
-        let Some((idx_str, _)) = rest.split_once('.') else {
-            continue;
-        };
-        if let Ok(idx) = idx_str.parse::<usize>() {
-            max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
-        }
-    }
-    max_idx.map(|m| m + 1)
-}
-
 /// Configuration for `WanVSR` (one-step distilled Wan2.2-TI2V-5B keyframe denoiser, 834 tensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WanVsrConfig {
     /// Model hidden width (`num_heads * head_dim = 3072`).
     pub dim: usize,
@@ -343,99 +322,48 @@ impl WanVsrConfig {
         Ok(specs)
     }
 
-    /// Infer [`WanVsrConfig`] from a `tensorfs` `wan` component's tensor shapes.
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let shape_of = |key: &str| -> Result<&[u64]> {
-            component_tensor_shape(component, key)
-                .ok_or_else(|| Error::Weights(format!("WanVSR component missing tensor {key:?}")))
-        };
-
-        let patch_w = shape_of("patch_embedding.weight")?;
-        if patch_w.len() != 5 {
+    /// Deserialize and validate [`WanVsrConfig`] from a `cozytensors/2` component's canonical
+    /// `config` map (`arch == cozy.relayvsr.wan/1`).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        if component.config.is_empty() {
             return Err(Error::Config(format!(
-                "WanVSR patch_embedding.weight expected 5D shape, got {patch_w:?}"
+                "WanVSR component '{}' has empty config; {V2_REQUIRED_ERROR}",
+                component.name
             )));
         }
-        let dim = patch_w[0] as usize;
-        let in_channels = patch_w[1] as usize;
-        let patch_size = [patch_w[2] as usize, patch_w[3] as usize, patch_w[4] as usize];
-
-        let prompt_sh = shape_of("prompt_embeds")?;
-        if prompt_sh.len() != 3 {
-            return Err(Error::Config(format!(
-                "WanVSR prompt_embeds expected 3D shape, got {prompt_sh:?}"
-            )));
-        }
-        let text_tokens = prompt_sh[1] as usize;
-        let text_dim = prompt_sh[2] as usize;
-
-        let time_l1 = shape_of("condition_embedder.time_embedder.linear_1.weight")?;
-        if time_l1.len() != 2 {
-            return Err(Error::Config(format!(
-                "WanVSR time_embedder.linear_1.weight expected 2D shape, got {time_l1:?}"
-            )));
-        }
-        let freq_dim = time_l1[1] as usize;
-
-        let ffn_w = shape_of("blocks.0.ffn.net.0.proj.weight")?;
-        if ffn_w.len() != 2 {
-            return Err(Error::Config(format!(
-                "WanVSR blocks.0.ffn.net.0.proj.weight expected 2D shape, got {ffn_w:?}"
-            )));
-        }
-        let ffn_dim = ffn_w[0] as usize;
-
-        let lq1 = shape_of("lq_proj.conv1.weight")?;
-        if lq1.len() != 4 {
-            return Err(Error::Config(format!(
-                "WanVSR lq_proj.conv1.weight expected 4D shape, got {lq1:?}"
-            )));
-        }
-        let lq2 = shape_of("lq_proj.conv2.weight")?;
-        if lq2.len() != 4 {
-            return Err(Error::Config(format!(
-                "WanVSR lq_proj.conv2.weight expected 4D shape, got {lq2:?}"
-            )));
-        }
-        let lq_proj_hidden_dim1 = lq1[0] as usize;
-        let lq_proj_hidden_dim2 = lq2[0] as usize;
-
-        let proj_out = shape_of("proj_out.weight")?;
-        if proj_out.len() != 2 {
-            return Err(Error::Config(format!(
-                "WanVSR proj_out.weight expected 2D shape, got {proj_out:?}"
-            )));
-        }
-        let patch_prod = patch_size[0]
-            .checked_mul(patch_size[1])
-            .and_then(|v| v.checked_mul(patch_size[2]))
-            .ok_or_else(|| Error::Config("WanVSR patch_size product overflow".into()))?;
-        if patch_prod == 0 || !(proj_out[0] as usize).is_multiple_of(patch_prod) {
-            return Err(Error::Config(format!(
-                "WanVSR proj_out.weight shape {proj_out:?} incompatible with patch_size {patch_size:?}"
-            )));
-        }
-        let out_channels = (proj_out[0] as usize) / patch_prod;
-
-        let num_layers = count_indexed_prefix(component, "blocks.")
-            .ok_or_else(|| Error::Weights("WanVSR component contains no blocks.<i/> tensors".into()))?;
-
-        let mut cfg = Self::canonical();
-        cfg.dim = dim;
-        cfg.head_dim = if dim.is_multiple_of(128) { 128 } else { cfg.head_dim };
-        cfg.num_heads = dim / cfg.head_dim;
-        cfg.ffn_dim = ffn_dim;
-        cfg.num_layers = num_layers;
-        cfg.in_channels = in_channels;
-        cfg.out_channels = out_channels;
-        cfg.text_dim = text_dim;
-        cfg.text_tokens = text_tokens;
-        cfg.freq_dim = freq_dim;
-        cfg.patch_size = patch_size;
-        cfg.lq_proj_hidden_dim1 = lq_proj_hidden_dim1;
-        cfg.lq_proj_hidden_dim2 = lq_proj_hidden_dim2;
+        let cfg: Self =
+            serde_json::from_value(serde_json::Value::Object(component.config.clone())).map_err(
+                |e| {
+                    Error::Config(format!(
+                        "parse WanVsrConfig from component '{}': {e}",
+                        component.name
+                    ))
+                },
+            )?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Locate the `cozy.relayvsr.wan/1` component in a `cozytensors/2` header and parse its config.
+    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
+        if !header.is_v2() {
+            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
+        }
+        let comp = header
+            .component(WAN_COMPONENT_NAME)
+            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_WAN))
+            .or_else(|| {
+                header
+                    .components()
+                    .iter()
+                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_WAN))
+            })
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "checkpoint has no `{COZY_ARCH_RELAYVSR_WAN}` component"
+                ))
+            })?;
+        Ok((comp.name.clone(), Self::from_config(comp)?))
     }
 }
 
@@ -464,10 +392,26 @@ impl FlashVariant {
             Self::Custom => None,
         }
     }
+
+    /// Match `(depth, dim, heads, kv_heads)` to a named upstream variant (or `Custom`).
+    pub fn from_dimensions(depth: usize, dim: usize, heads: usize, kv_heads: usize) -> Self {
+        [
+            Self::HalfS,
+            Self::S,
+            Self::M,
+            Self::B,
+            Self::L,
+            Self::Xl,
+        ]
+        .into_iter()
+        .find(|v| v.dimensions() == Some((depth, dim, heads, kv_heads)))
+        .unwrap_or(Self::Custom)
+    }
 }
 
 /// Configuration for `FlashVSR` (32M-parameter GQA streaming decoder, 200 tensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FlashVsrConfig {
     /// Named size variant (`FlashVariant::S` canonical).
     pub variant: FlashVariant,
@@ -731,89 +675,51 @@ impl FlashVsrConfig {
         Ok(specs)
     }
 
-    /// Infer [`FlashVsrConfig`] from a `tensorfs` `flash` component's tensor shapes.
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let expect_rank = |key: &str, rank: usize| -> Result<&[u64]> {
-            let sh = component_tensor_shape(component, key).ok_or_else(|| {
-                Error::Weights(format!("FlashVSR component missing tensor {key:?}"))
-            })?;
-            if sh.len() != rank {
-                return Err(Error::Config(format!(
-                    "FlashVSR {key} expected {rank}D shape, got {sh:?}"
-                )));
-            }
-            Ok(sh)
-        };
-
-        let c0 = expect_rank("lr_encoder.layers.0.weight", 4)?;
-        let c2 = expect_rank("lr_encoder.layers.2.weight", 4)?;
-        let c4 = expect_rank("lr_encoder.layers.4.weight", 4)?;
-        let c6 = expect_rank("lr_encoder.layers.6.weight", 4)?;
-        let cond_proj = expect_rank("condition_encoder.projection.weight", 4)?;
-        let key_w = expect_rank("backbone.blocks.0.attention.key.weight", 2)?;
-        let knorm = expect_rank("backbone.blocks.0.attention.key_norm.weight", 1)?;
-        let down_w = expect_rank("backbone.blocks.0.feed_forward.down.weight", 2)?;
-        let sp_w = expect_rank("spatial_head.0.weight", 2)?;
-        let res_w = expect_rank("residual_projection.weight", 2)?;
-
-        let dim = c6[0] as usize;
-        let head_dim = knorm[0] as usize;
-        let kv_dim = key_w[0] as usize;
-        if head_dim == 0 || !dim.is_multiple_of(head_dim) || !kv_dim.is_multiple_of(head_dim) {
+    /// Deserialize and validate [`FlashVsrConfig`] from a `cozytensors/2` component's canonical
+    /// `config` map (`arch == cozy.relayvsr.flash/1`).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        if component.config.is_empty() {
             return Err(Error::Config(format!(
-                "FlashVSR incompatible dims: dim={dim}, kv_dim={kv_dim}, head_dim={head_dim}"
+                "FlashVSR component '{}' has empty config; {V2_REQUIRED_ERROR}",
+                component.name
             )));
         }
-        let heads = dim / head_dim;
-        let kv_heads = kv_dim / head_dim;
-        let hidden = down_w[1] as usize;
-        let condition_channels = cond_proj[1] as usize;
-        let spatial_head_dim = sp_w[0] as usize;
-        let res_out = res_w[0] as usize;
-        if !res_out.is_multiple_of(3) {
-            return Err(Error::Config(format!(
-                "FlashVSR residual_projection out dim {res_out} not divisible by 3"
-            )));
+        let mut cfg: Self =
+            serde_json::from_value(serde_json::Value::Object(component.config.clone())).map_err(
+                |e| {
+                    Error::Config(format!(
+                        "parse FlashVsrConfig from component '{}': {e}",
+                        component.name
+                    ))
+                },
+            )?;
+        if cfg.variant.dimensions() != Some((cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads)) {
+            cfg.variant = FlashVariant::from_dimensions(cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads);
         }
-        let shuffle_sq = res_out / 3;
-        let shuffle = (shuffle_sq as f64).sqrt().round() as usize;
-        if shuffle * shuffle != shuffle_sq || !shuffle.is_multiple_of(FLASH_ENCODER_SCALE) {
-            return Err(Error::Config(format!(
-                "FlashVSR residual_projection out dim {res_out} is not 3 * (4 * scale)^2"
-            )));
-        }
-        let upscale_factor = shuffle / FLASH_ENCODER_SCALE;
-
-        let depth = count_indexed_prefix(component, "backbone.blocks.").ok_or_else(|| {
-            Error::Weights("FlashVSR component contains no backbone.blocks.<i/> tensors".into())
-        })?;
-
-        let variant = [
-            FlashVariant::HalfS,
-            FlashVariant::S,
-            FlashVariant::M,
-            FlashVariant::B,
-            FlashVariant::L,
-            FlashVariant::Xl,
-        ]
-        .into_iter()
-        .find(|v| v.dimensions() == Some((depth, dim, heads, kv_heads)))
-        .unwrap_or(FlashVariant::Custom);
-
-        let mut cfg = Self::canonical();
-        cfg.variant = variant;
-        cfg.depth = depth;
-        cfg.dim = dim;
-        cfg.heads = heads;
-        cfg.kv_heads = kv_heads;
-        cfg.head_dim = head_dim;
-        cfg.hidden = hidden;
-        cfg.condition_channels = condition_channels;
-        cfg.encoder_channels = [c0[0] as usize, c2[0] as usize, c4[0] as usize];
-        cfg.spatial_head_dim = spatial_head_dim;
-        cfg.upscale_factor = upscale_factor;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Locate the `cozy.relayvsr.flash/1` component in a `cozytensors/2` header and parse its config.
+    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
+        if !header.is_v2() {
+            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
+        }
+        let comp = header
+            .component(FLASH_COMPONENT_NAME)
+            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
+            .or_else(|| {
+                header
+                    .components()
+                    .iter()
+                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
+            })
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "checkpoint has no `{COZY_ARCH_RELAYVSR_FLASH}` component"
+                ))
+            })?;
+        Ok((comp.name.clone(), Self::from_config(comp)?))
     }
 }
 
@@ -859,29 +765,4 @@ impl RelayVsrConfig {
         }
         Ok(())
     }
-}
-
-/// Detect whether a `tensorfs` component matches the 834-tensor `WanVSR` topology.
-pub fn looks_like_wan_vsr_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
-    has("patch_embedding.weight")
-        && has("lq_proj.conv1.weight")
-        && has("lq_proj.norm1.weight")
-        && has("lq_proj.out_proj.weight")
-        && has("prompt_embeds")
-        && has("blocks.0.attn1.norm_q.weight")
-        && has("blocks.0.scale_shift_table")
-}
-
-/// Detect whether a `tensorfs` component matches the 200-tensor `FlashVSR` topology.
-pub fn looks_like_flash_vsr_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
-    has("lr_encoder.layers.0.weight")
-        && has("condition_encoder.projection.weight")
-        && has("video_type_embedding")
-        && has("condition_type_embedding")
-        && has("backbone.blocks.0.attention.condition_key.weight")
-        && has("backbone.blocks.0.attention.key_norm.weight")
-        && has("backbone.blocks.0.attention.value_norm.weight")
-        && has("residual_projection.weight")
 }

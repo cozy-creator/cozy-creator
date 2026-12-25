@@ -1,17 +1,17 @@
-//! Resolves a `cozytensors` checkpoint against a [`DitArchitecture`].
+//! Direct in-process `tensorfs` `cozytensors/2` weight resolver and layout planner.
 //!
 //! Supports Cozy's production weight lanes (`bf16`, `fp16`, `fp8.rowwise`, `fp8.tensorwise`,
-//! `int8.convrot`, `nvfp4`, `svdq.nvfp4`, `w4a8.convrot`) and validates every logical shape,
-//! dtype, and encoded part role. The packed sizes feed the memory planner; `strassen::exec` reads
-//! the bytes itself.
+//! `int8.convrot`, `nvfp4`, `svdq.nvfp4`, `w4a8.convrot`) and resolves pack-time `cozytensors/2`
+//! `component_groups` directly without `DitArchitecture` (`tfs-324` Phase 3). The packed sizes
+//! feed the memory planner; `strassen::exec` reads the bytes itself.
 
 use std::collections::BTreeMap;
 
 use cozytensors::ExecLayout;
-use cozytensors::format::{Body, Dtype, Header, Location, Tensor};
+use cozytensors::format::{Body, Dtype, GroupKind, Header, Location, Tensor, V2_REQUIRED_ERROR};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{BlockGroupKind, DitArchitecture, ExpectedTensor};
+use crate::models::BlockGroupKind;
 use crate::{Error, Result};
 
 pub use crate::kernels::QuantLane;
@@ -104,99 +104,99 @@ pub struct ResolvedModelWeights {
     pub blocks: Vec<BlockRegionLayout>,
 }
 
-/// Round `offset` up to the next multiple of `VARENA_PART_ALIGN` (256 bytes).
-#[inline]
-pub fn align_up_256(offset: u64) -> u64 {
-    let mask = VARENA_PART_ALIGN - 1;
-    (offset + mask) & !mask
-}
-
-/// Resolves and validates a `tensorfs::format::Header` against a [`DitArchitecture`].
-pub struct CheckpointResolver;
-
-impl CheckpointResolver {
-    /// Validate every required tensor key, logical shape, dtype, and encoded part role in
-    /// `header`, then pack pinned shared weights and per-block weights into 256-byte-aligned
-    /// `varena` `Region` layouts.
-    pub fn resolve(
-        header: &Header,
-        arch: &dyn DitArchitecture,
-    ) -> Result<ResolvedModelWeights> {
-        let component_name = arch.component_name();
-        header.component(component_name).ok_or_else(|| {
-            let available: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
+impl ResolvedModelWeights {
+    /// Resolve a `cozytensors/2` [`Header`] component directly from its pack-time
+    /// `component_groups` metadata and explicit per-tensor `group_id` assignments (`tfs-324`
+    /// Phase 3), requiring ZERO `DitArchitecture` or dummy `OpGraph` recording.
+    ///
+    /// Loudly refuses legacy `cozytensors/1` headers with [`V2_REQUIRED_ERROR`].
+    pub fn from_v2_header(header: &Header, component_name: &str) -> Result<Self> {
+        if !header.is_v2() {
+            return Err(Error::Weights(V2_REQUIRED_ERROR.to_owned()));
+        }
+        let comp = header.component(component_name).ok_or_else(|| {
+            let available: Vec<&str> = header
+                .components()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
             Error::Weights(format!(
-                "checkpoint missing component {component_name:?} required by {} (available components: {available:?})",
-                arch.variant_name()
+                "checkpoint missing component {component_name:?} (available components: {available:?})"
+            ))
+        })?;
+        let groups = header.component_groups(component_name).ok_or_else(|| {
+            Error::Weights(format!(
+                "cozytensors/2 component {component_name:?} missing pack-time group metadata"
             ))
         })?;
 
-        let expected = arch.expected_tensors();
-        let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
-            expected.iter().map(|e| (e.key.as_str(), e)).collect();
-
-        // Validate every expected tensor exists and matches shape + lane constraints.
-        let mut validated: BTreeMap<String, BoundTensor> = BTreeMap::new();
-        for exp in &expected {
-            let Some(tensor) = resolve_header_tensor(header, component_name, &exp.key) else {
-                if exp.optional {
-                    continue;
-                }
-                return Err(Error::Weights(format!(
-                    "{component_name}: missing required tensor {:?}",
-                    exp.key
-                )));
-            };
-            let bound = validate_tensor(component_name, tensor, exp)?;
-            validated.insert(exp.key.clone(), bound);
-        }
-
-        // Pack into `BlockRegionLayout`s according to the architecture's block groups.
         let mut pinned_tensors = Vec::new();
-        let mut blocks = Vec::new();
+        let mut blocks_by_index: BTreeMap<u32, Vec<BoundTensor>> = BTreeMap::new();
         let mut stage_only_tensors = 0usize;
         let mut stage_only_stored_bytes = 0u64;
         let mut stage_only_logical_bytes = 0u64;
         let mut lane_counts: BTreeMap<QuantLane, usize> = BTreeMap::new();
+        let mut pinned_lane_counts: BTreeMap<QuantLane, usize> = BTreeMap::new();
 
-        for group in arch.block_groups() {
-            let mut group_tensors = Vec::new();
-            for key in &group.tensor_keys {
-                if let Some(t) = validated.get(key) {
-                    group_tensors.push(t.clone());
-                } else if expected_by_key
-                    .get(key.as_str())
-                    .is_some_and(|e| e.optional)
-                {
-                    continue;
-                } else {
-                    return Err(Error::Weights(format!(
-                        "internal architecture mismatch: group {:?} references unresolved key {:?}",
-                        group.name, key
-                    )));
-                }
-            }
-            let layout = pack_region(&group.name, group.kind, group_tensors);
-            if group.kind == BlockGroupKind::StreamedBlock {
-                for t in &layout.tensors {
-                    if t.logical_shape.len() == 2 {
-                        *lane_counts.entry(t.lane).or_insert(0) += 1;
+        for tensor in &comp.tensors {
+            let gid = header
+                .tensor_group_id(component_name, &tensor.key)
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "{component_name}/{}: missing cozytensors/2 group_id",
+                        tensor.key
+                    ))
+                })?;
+            let meta = groups.get(&gid).ok_or_else(|| {
+                Error::Weights(format!(
+                    "{component_name}/{}: group_id {gid} missing in component groups",
+                    tensor.key
+                ))
+            })?;
+            let bound = bound_tensor_from_v2(component_name, tensor)?;
+            match meta.kind {
+                GroupKind::PinnedShared => {
+                    if bound.logical_shape.len() == 2 {
+                        *pinned_lane_counts.entry(bound.lane).or_insert(0) += 1;
                     }
+                    pinned_tensors.push(bound);
                 }
-                blocks.push(layout);
-            } else if group.stage_only {
-                stage_only_tensors += layout.tensors.len();
-                stage_only_stored_bytes += layout.raw_stored_bytes;
-                stage_only_logical_bytes += layout.logical_bytes;
-            } else {
-                pinned_tensors.extend(layout.tensors);
+                GroupKind::StreamedBlock { index } => {
+                    if bound.logical_shape.len() == 2 {
+                        *lane_counts.entry(bound.lane).or_insert(0) += 1;
+                    }
+                    blocks_by_index.entry(index).or_default().push(bound);
+                }
+                GroupKind::StageOnly => {
+                    stage_only_tensors += 1;
+                    stage_only_stored_bytes =
+                        stage_only_stored_bytes.saturating_add(bound.stored_bytes);
+                    stage_only_logical_bytes =
+                        stage_only_logical_bytes.saturating_add(bound.logical_bytes);
+                }
             }
         }
 
         let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
+        let blocks: Vec<BlockRegionLayout> = blocks_by_index
+            .into_iter()
+            .map(|(index, tensors)| {
+                pack_region(
+                    &format!("block_{index}"),
+                    BlockGroupKind::StreamedBlock,
+                    tensors,
+                )
+            })
+            .collect();
+
         let dominant_lane = lane_counts
             .into_iter()
             .max_by_key(|(_, count)| *count)
+            .or_else(|| {
+                pinned_lane_counts
+                    .into_iter()
+                    .max_by_key(|(_, count)| *count)
+            })
             .map(|(lane, _)| lane)
             .unwrap_or(QuantLane::Bf16);
 
@@ -210,7 +210,7 @@ impl CheckpointResolver {
             + blocks.iter().map(|b| b.logical_bytes).sum::<u64>()
             + stage_only_logical_bytes;
 
-        Ok(ResolvedModelWeights {
+        Ok(Self {
             component: component_name.to_owned(),
             dominant_lane,
             total_tensors,
@@ -221,25 +221,15 @@ impl CheckpointResolver {
         })
     }
 }
+/// Round `offset` up to the next multiple of `VARENA_PART_ALIGN` (256 bytes).
+#[inline]
+pub fn align_up_256(offset: u64) -> u64 {
+    let mask = VARENA_PART_ALIGN - 1;
+    (offset + mask) & !mask
+}
 
-fn validate_tensor(
-    component: &str,
-    tensor: &Tensor,
-    expected: &ExpectedTensor,
-) -> Result<BoundTensor> {
-    if tensor.shape != expected.shape {
-        return Err(Error::Weights(format!(
-            "{component}/{}: shape mismatch: found {:?}, expected {:?}",
-            tensor.key, tensor.shape, expected.shape
-        )));
-    }
+fn bound_tensor_from_v2(component: &str, tensor: &Tensor) -> Result<BoundTensor> {
     let lane = quant_lane_from_tensor(tensor)?;
-    if !expected.quantizable && lane != QuantLane::Bf16 && lane != QuantLane::Fp16 {
-        return Err(Error::Weights(format!(
-            "{component}/{}: non-quantizable tensor must stay unquantized (found {lane:?})",
-            tensor.key
-        )));
-    }
     let logical_bytes = tensor.dtype.byte_len(&tensor.shape).ok_or_else(|| {
         Error::Weights(format!(
             "{component}/{}: invalid logical size for {} {:?}",
@@ -254,7 +244,10 @@ fn validate_tensor(
             stored_bytes = loc.length;
             parts.push(part_from_loc("", &tensor.dtype, &tensor.shape, *loc));
         }
-        Body::Encoded { encoding, parts: stored_parts } => {
+        Body::Encoded {
+            encoding,
+            parts: stored_parts,
+        } => {
             for req_role in lane.required_part_roles() {
                 if !stored_parts.iter().any(|p| p.role == *req_role) {
                     return Err(Error::Weights(format!(
@@ -271,7 +264,7 @@ fn validate_tensor(
     }
 
     Ok(BoundTensor {
-        key: expected.key.clone(),
+        key: tensor.key.clone(),
         logical_dtype: tensor.dtype.name().to_owned(),
         logical_shape: tensor.shape.clone(),
         lane,
@@ -483,322 +476,319 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tensorfs::format::{
-        Body, ClassRef, Component, Config, Dtype, Encoding, Header, Location, Metadata, ObjectRef,
-        Part, Tensor, Value,
+        Body, ClassRef, Component, ComponentV2, Config, Dtype, Encoding, GROUP_PINNED_SHARED,
+        GroupKind, GroupMeta, Header, Location, Metadata, ObjectRef, Part, SLAB_ALIGN, Tensor,
+        Value,
     };
 
     use super::*;
-
-    use crate::models::{BlockGroupSpec, ExpectedTensor};
-
-    struct TestDitArch {
-        blocks: usize,
-    }
-
-    impl DitArchitecture for TestDitArch {
-        fn family(&self) -> &'static str {
-            "flux2"
-        }
-
-        fn variant_name(&self) -> String {
-            "test-dit".into()
-        }
-
-        fn component_name(&self) -> &'static str {
-            "transformer"
-        }
-
-        fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-            let mut out = vec![ExpectedTensor {
-                key: "x_embedder.weight".into(),
-                shape: vec![256, 64],
-                quantizable: false,
-                optional: false,
-            }];
-            for i in 0..self.blocks {
-                out.push(ExpectedTensor {
-                    key: format!("blocks.{i}.attn.to_q.weight"),
-                    shape: vec![256, 256],
-                    quantizable: true,
-                    optional: false,
-                });
-                out.push(ExpectedTensor {
-                    key: format!("blocks.{i}.attn.to_out.weight"),
-                    shape: vec![256, 256],
-                    quantizable: true,
-                    optional: false,
-                });
-                out.push(ExpectedTensor {
-                    key: format!("blocks.{i}.norm.weight"),
-                    shape: vec![256],
-                    quantizable: false,
-                    optional: false,
-                });
-            }
-            out
-        }
-
-        fn block_groups(&self) -> Vec<BlockGroupSpec> {
-            let mut groups = vec![BlockGroupSpec {
-                name: "pinned_shared".into(),
-                kind: BlockGroupKind::PinnedShared,
-                tensor_keys: vec!["x_embedder.weight".into()],
-                stage_only: false,
-            }];
-            for i in 0..self.blocks {
-                groups.push(BlockGroupSpec {
-                    name: format!("block_{i}"),
-                    kind: BlockGroupKind::StreamedBlock,
-                    tensor_keys: vec![
-                        format!("blocks.{i}.attn.to_q.weight"),
-                        format!("blocks.{i}.attn.to_out.weight"),
-                        format!("blocks.{i}.norm.weight"),
-                    ],
-                    stage_only: false,
-                });
-            }
-            groups
-        }
-    }
 
     fn align_chunk(offset: u64) -> u64 {
         let align = cozytensors::format::ALIGN;
         (offset + align - 1) & !(align - 1)
     }
 
-    fn make_test_header_for_lane(model: &TestDitArch, lane: QuantLane) -> Header {
-        let mut cursor = 0u64;
-        let mut tensors = Vec::new();
-        for exp in model.expected_tensors() {
-            let eff_lane = if exp.quantizable { lane } else { QuantLane::Bf16 };
-            let tensor = match eff_lane {
-                QuantLane::Bf16 | QuantLane::Fp16 => {
-                    cursor = align_chunk(cursor);
-                    let dtype = Dtype::BF16;
-                    let len = dtype.byte_len(&exp.shape).unwrap();
-                    let loc = Location {
-                        chunk: 0,
-                        offset: cursor,
-                        length: len,
-                    };
-                    cursor += len;
-                    Tensor {
-                        key: exp.key,
-                        dtype,
-                        shape: exp.shape,
-                        body: Body::Data(loc),
+    fn align_slab(offset: u64) -> u64 {
+        (offset + SLAB_ALIGN - 1) & !(SLAB_ALIGN - 1)
+    }
+
+    fn make_v2_test_header_for_lane(blocks: usize, lane: QuantLane) -> Header {
+        let mut chunks: Vec<ObjectRef> = Vec::new();
+        let mut groups: BTreeMap<u32, GroupMeta> = BTreeMap::new();
+        let mut tensors: Vec<Tensor> = Vec::new();
+        let mut tensor_groups: Vec<u32> = Vec::new();
+
+        let make_tensor_in_chunk =
+            |chunk_idx: u64, cursor: &mut u64, key: String, shape: Vec<u64>, eff_lane: QuantLane| {
+                match eff_lane {
+                    QuantLane::Bf16 | QuantLane::Fp16 => {
+                        *cursor = align_slab(*cursor);
+                        let dtype = Dtype::BF16;
+                        let len = dtype.byte_len(&shape).unwrap();
+                        let loc = Location {
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: len,
+                        };
+                        *cursor += len;
+                        Tensor {
+                            key,
+                            dtype,
+                            shape,
+                            body: Body::Data(loc),
+                        }
                     }
-                }
-                QuantLane::Int8ConvRot => {
-                    let rows = exp.shape[0];
-                    cursor = align_chunk(cursor);
-                    let w_len = Dtype::I8.byte_len(&exp.shape).unwrap();
-                    let w_part = Part {
-                        role: "weight".into(),
-                        dtype: Dtype::I8,
-                        shape: exp.shape.clone(),
-                        chunk: 0,
-                        offset: cursor,
-                        length: w_len,
-                    };
-                    cursor += w_len;
-                    cursor = align_chunk(cursor);
-                    let s_shape = vec![rows];
-                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
-                    let s_part = Part {
-                        role: "scale".into(),
-                        dtype: Dtype::F32,
-                        shape: s_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: s_len,
-                    };
-                    cursor += s_len;
-                    let mut params = Metadata::new();
-                    params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
-                    params.insert("rotation_size".into(), Value::Int(256));
-                    Tensor {
-                        key: exp.key,
-                        dtype: Dtype::BF16,
-                        shape: exp.shape,
-                        body: Body::Encoded {
-                            encoding: Encoding {
-                                scheme: "int8.convrot".into(),
-                                params,
+                    QuantLane::Int8ConvRot => {
+                        let rows = shape[0];
+                        *cursor = align_slab(*cursor);
+                        let w_len = Dtype::I8.byte_len(&shape).unwrap();
+                        let w_part = Part {
+                            role: "weight".into(),
+                            dtype: Dtype::I8,
+                            shape: shape.clone(),
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: w_len,
+                        };
+                        *cursor += w_len;
+                        *cursor = align_slab(*cursor);
+                        let s_shape = vec![rows];
+                        let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                        let s_part = Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: s_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: s_len,
+                        };
+                        *cursor += s_len;
+                        let mut params = Metadata::new();
+                        params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+                        params.insert("rotation_size".into(), Value::Int(256));
+                        Tensor {
+                            key,
+                            dtype: Dtype::BF16,
+                            shape,
+                            body: Body::Encoded {
+                                encoding: Encoding {
+                                    scheme: "int8.convrot".into(),
+                                    params,
+                                },
+                                parts: vec![w_part, s_part],
                             },
-                            parts: vec![w_part, s_part],
-                        },
+                        }
                     }
-                }
-                QuantLane::Fp8Rowwise => {
-                    let rows = exp.shape[0];
-                    cursor = align_chunk(cursor);
-                    let w_len = Dtype::F8_E4M3.byte_len(&exp.shape).unwrap();
-                    let w_part = Part {
-                        role: "weight".into(),
-                        dtype: Dtype::F8_E4M3,
-                        shape: exp.shape.clone(),
-                        chunk: 0,
-                        offset: cursor,
-                        length: w_len,
-                    };
-                    cursor += w_len;
-                    cursor = align_chunk(cursor);
-                    let s_shape = vec![rows];
-                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
-                    let s_part = Part {
-                        role: "scale".into(),
-                        dtype: Dtype::F32,
-                        shape: s_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: s_len,
-                    };
-                    cursor += s_len;
-                    Tensor {
-                        key: exp.key,
-                        dtype: Dtype::BF16,
-                        shape: exp.shape,
-                        body: Body::Encoded {
-                            encoding: Encoding {
-                                scheme: "fp8.rowwise".into(),
-                                params: Metadata::new(),
+                    QuantLane::Fp8Rowwise => {
+                        let rows = shape[0];
+                        *cursor = align_slab(*cursor);
+                        let w_len = Dtype::F8_E4M3.byte_len(&shape).unwrap();
+                        let w_part = Part {
+                            role: "weight".into(),
+                            dtype: Dtype::F8_E4M3,
+                            shape: shape.clone(),
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: w_len,
+                        };
+                        *cursor += w_len;
+                        *cursor = align_slab(*cursor);
+                        let s_shape = vec![rows];
+                        let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                        let s_part = Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: s_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: s_len,
+                        };
+                        *cursor += s_len;
+                        Tensor {
+                            key,
+                            dtype: Dtype::BF16,
+                            shape,
+                            body: Body::Encoded {
+                                encoding: Encoding {
+                                    scheme: "fp8.rowwise".into(),
+                                    params: Metadata::new(),
+                                },
+                                parts: vec![w_part, s_part],
                             },
-                            parts: vec![w_part, s_part],
-                        },
+                        }
                     }
-                }
-                QuantLane::Nvfp4 => {
-                    let rows = exp.shape[0];
-                    let cols = exp.shape[1];
-                    cursor = align_chunk(cursor);
-                    let w_len = Dtype::F4.byte_len(&exp.shape).unwrap();
-                    let w_part = Part {
-                        role: "weight".into(),
-                        dtype: Dtype::F4,
-                        shape: exp.shape.clone(),
-                        chunk: 0,
-                        offset: cursor,
-                        length: w_len,
-                    };
-                    cursor += w_len;
-                    cursor = align_chunk(cursor);
-                    let s_shape = vec![rows, cols / 16];
-                    let s_len = Dtype::F8_E4M3.byte_len(&s_shape).unwrap();
-                    let s_part = Part {
-                        role: "scale".into(),
-                        dtype: Dtype::F8_E4M3,
-                        shape: s_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: s_len,
-                    };
-                    cursor += s_len;
-                    cursor = align_chunk(cursor);
-                    let g_shape = vec![1];
-                    let g_len = Dtype::F32.byte_len(&g_shape).unwrap();
-                    let g_part = Part {
-                        role: "scale_2".into(),
-                        dtype: Dtype::F32,
-                        shape: g_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: g_len,
-                    };
-                    cursor += g_len;
-                    let mut params = Metadata::new();
-                    params.insert("block_size".into(), Value::Int(16));
-                    params.insert("global_scale".into(), Value::Str("multiply".into()));
-                    params.insert("nibble_order".into(), Value::Str("low_first".into()));
-                    params.insert("scale_layout".into(), Value::Str("row_major".into()));
-                    Tensor {
-                        key: exp.key,
-                        dtype: Dtype::BF16,
-                        shape: exp.shape,
-                        body: Body::Encoded {
-                            encoding: Encoding {
-                                scheme: "nvfp4".into(),
-                                params,
+                    QuantLane::Nvfp4 => {
+                        let rows = shape[0];
+                        let cols = shape[1];
+                        *cursor = align_slab(*cursor);
+                        let w_len = Dtype::F4.byte_len(&shape).unwrap();
+                        let w_part = Part {
+                            role: "weight".into(),
+                            dtype: Dtype::F4,
+                            shape: shape.clone(),
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: w_len,
+                        };
+                        *cursor += w_len;
+                        *cursor = align_slab(*cursor);
+                        let s_shape = vec![rows, cols / 16];
+                        let s_len = Dtype::F8_E4M3.byte_len(&s_shape).unwrap();
+                        let s_part = Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F8_E4M3,
+                            shape: s_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: s_len,
+                        };
+                        *cursor += s_len;
+                        *cursor = align_slab(*cursor);
+                        let g_shape = vec![1];
+                        let g_len = Dtype::F32.byte_len(&g_shape).unwrap();
+                        let g_part = Part {
+                            role: "scale_2".into(),
+                            dtype: Dtype::F32,
+                            shape: g_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: g_len,
+                        };
+                        *cursor += g_len;
+                        let mut params = Metadata::new();
+                        params.insert("block_size".into(), Value::Int(16));
+                        params.insert("global_scale".into(), Value::Str("multiply".into()));
+                        params.insert("nibble_order".into(), Value::Str("low_first".into()));
+                        params.insert("scale_layout".into(), Value::Str("row_major".into()));
+                        Tensor {
+                            key,
+                            dtype: Dtype::BF16,
+                            shape,
+                            body: Body::Encoded {
+                                encoding: Encoding {
+                                    scheme: "nvfp4".into(),
+                                    params,
+                                },
+                                parts: vec![w_part, s_part, g_part],
                             },
-                            parts: vec![w_part, s_part, g_part],
-                        },
+                        }
                     }
-                }
-                QuantLane::W4A8ConvRot => {
-                    let rows = exp.shape[0];
-                    let cols = exp.shape[1];
-                    cursor = align_chunk(cursor);
-                    let w_shape = vec![rows, cols / 2];
-                    let w_len = rows * (cols / 2);
-                    let w_part = Part {
-                        role: "weight".into(),
-                        // Match the packed part emitted by the W4A8 encoder.
-                        dtype: Dtype::I8,
-                        shape: w_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: w_len,
-                    };
-                    cursor += w_len;
-                    cursor = align_chunk(cursor);
-                    let gs_shape = vec![rows, cols / 16];
-                    let gs_len = Dtype::F8_E4M3.byte_len(&gs_shape).unwrap();
-                    let gs_part = Part {
-                        role: "group_scale".into(),
-                        dtype: Dtype::F8_E4M3,
-                        shape: gs_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: gs_len,
-                    };
-                    cursor += gs_len;
-                    cursor = align_chunk(cursor);
-                    let s_shape = vec![rows];
-                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
-                    let s_part = Part {
-                        role: "scale".into(),
-                        dtype: Dtype::F32,
-                        shape: s_shape,
-                        chunk: 0,
-                        offset: cursor,
-                        length: s_len,
-                    };
-                    cursor += s_len;
-                    let mut params = Metadata::new();
-                    params.insert("group_size".into(), Value::Int(16));
-                    params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
-                    params.insert("rotation_size".into(), Value::Int(256));
-                    Tensor {
-                        key: exp.key,
-                        dtype: Dtype::BF16,
-                        shape: exp.shape,
-                        body: Body::Encoded {
-                            encoding: Encoding {
-                                scheme: "w4a8.convrot".into(),
-                                params,
+                    QuantLane::W4A8ConvRot => {
+                        let rows = shape[0];
+                        let cols = shape[1];
+                        *cursor = align_slab(*cursor);
+                        let w_shape = vec![rows, cols / 2];
+                        let w_len = rows * (cols / 2);
+                        let w_part = Part {
+                            role: "weight".into(),
+                            dtype: Dtype::I8,
+                            shape: w_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: w_len,
+                        };
+                        *cursor += w_len;
+                        *cursor = align_slab(*cursor);
+                        let gs_shape = vec![rows, cols / 16];
+                        let gs_len = Dtype::F8_E4M3.byte_len(&gs_shape).unwrap();
+                        let gs_part = Part {
+                            role: "group_scale".into(),
+                            dtype: Dtype::F8_E4M3,
+                            shape: gs_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: gs_len,
+                        };
+                        *cursor += gs_len;
+                        *cursor = align_slab(*cursor);
+                        let s_shape = vec![rows];
+                        let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                        let s_part = Part {
+                            role: "scale".into(),
+                            dtype: Dtype::F32,
+                            shape: s_shape,
+                            chunk: chunk_idx,
+                            offset: *cursor,
+                            length: s_len,
+                        };
+                        *cursor += s_len;
+                        let mut params = Metadata::new();
+                        params.insert("group_size".into(), Value::Int(16));
+                        params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+                        params.insert("rotation_size".into(), Value::Int(256));
+                        Tensor {
+                            key,
+                            dtype: Dtype::BF16,
+                            shape,
+                            body: Body::Encoded {
+                                encoding: Encoding {
+                                    scheme: "w4a8.convrot".into(),
+                                    params,
+                                },
+                                parts: vec![w_part, gs_part, s_part],
                             },
-                            parts: vec![w_part, gs_part, s_part],
-                        },
+                        }
                     }
+                    other => unreachable!("unexpected test lane {other:?}"),
                 }
-                other => unreachable!("unexpected test lane {other:?}"),
             };
-            tensors.push(tensor);
+
+        // Group 0: PinnedShared
+        let mut cursor = 0u64;
+        tensors.push(make_tensor_in_chunk(
+            0,
+            &mut cursor,
+            "x_embedder.weight".into(),
+            vec![256, 64],
+            QuantLane::Bf16,
+        ));
+        tensor_groups.push(GROUP_PINNED_SHARED);
+        let pinned_len = align_chunk(cursor);
+        chunks.push(ObjectRef {
+            sha256: format!("{:064x}", 1),
+            length: pinned_len,
+        });
+        groups.insert(
+            GROUP_PINNED_SHARED,
+            GroupMeta {
+                kind: GroupKind::PinnedShared,
+                aligned_bytes: pinned_len,
+            },
+        );
+
+        // Groups 1..=blocks: StreamedBlock
+        for i in 0..blocks {
+            let chunk_idx = (i + 1) as u32;
+            let gid = (i + 1) as u32;
+            let mut blk_cursor = 0u64;
+            for (suffix, shape, quant) in [
+                ("attn.to_q.weight", vec![256, 256], true),
+                ("attn.to_out.weight", vec![256, 256], true),
+                ("norm.weight", vec![256], false),
+            ] {
+                tensors.push(make_tensor_in_chunk(
+                    u64::from(chunk_idx),
+                    &mut blk_cursor,
+                    format!("blocks.{i}.{suffix}"),
+                    shape,
+                    if quant { lane } else { QuantLane::Bf16 },
+                ));
+                tensor_groups.push(gid);
+            }
+            let blk_len = align_chunk(blk_cursor);
+            chunks.push(ObjectRef {
+                sha256: format!("{:064x}", i + 2),
+                length: blk_len,
+            });
+            groups.insert(
+                gid,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: i as u32 },
+                    aligned_bytes: blk_len,
+                },
+            );
         }
-        cursor = align_chunk(cursor);
-        let chunk = ObjectRef {
-            sha256: "a".repeat(64),
-            length: cursor,
-        };
+
         let comp = Component {
             name: "transformer".into(),
-            class: ClassRef::new("diffusers", "0.36.0", "TestDitModel"),
+            class: ClassRef::new("cozy", "0.30.0", "TestDitModel"),
             config: Config::new(),
             tensors,
             assets: BTreeMap::new(),
             config_file: None,
         };
-        Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
+        Header::new_v2(
+            chunks,
+            None,
+            vec![ComponentV2 {
+                component: comp,
+                arch: "cozy.test_dit/1".into(),
+                groups,
+                tensor_groups,
+            }],
+            Metadata::new(),
+        )
+        .unwrap()
     }
 
     fn adapter_lookup_header(
@@ -861,8 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_dit_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
-        let model = TestDitArch { blocks: 8 };
+    fn resolves_v2_header_across_bf16_int8_fp8_nvfp4_and_w4a8_with_256b_alignment() {
         for lane in [
             QuantLane::Bf16,
             QuantLane::Int8ConvRot,
@@ -870,8 +859,8 @@ mod tests {
             QuantLane::Nvfp4,
             QuantLane::W4A8ConvRot,
         ] {
-            let header = make_test_header_for_lane(&model, lane);
-            let resolved = CheckpointResolver::resolve(&header, &model).unwrap();
+            let header = make_v2_test_header_for_lane(8, lane);
+            let resolved = ResolvedModelWeights::from_v2_header(&header, "transformer").unwrap();
             assert_eq!(resolved.total_tensors, 1 + 8 * 3);
             assert_eq!(resolved.blocks.len(), 8);
             assert_eq!(resolved.dominant_lane, lane);
@@ -895,57 +884,99 @@ mod tests {
     }
 
     #[test]
+    fn refuses_legacy_v1_header_loudly() {
+        let len = Dtype::BF16.byte_len(&[256, 64]).unwrap();
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "LegacyDit"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "x_embedder.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![256, 64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let v1 = Header::new(
+            vec![ObjectRef {
+                sha256: "a".repeat(64),
+                length: align_chunk(len),
+            }],
+            None,
+            vec![comp],
+            Metadata::new(),
+        )
+        .unwrap();
+        let err = ResolvedModelWeights::from_v2_header(&v1, "transformer").unwrap_err();
+        assert!(
+            err.to_string().contains(V2_REQUIRED_ERROR),
+            "expected v2-required refusal, got: {err}"
+        );
+    }
+
+    #[test]
     fn w4a8_rejects_an_unsigned_weight_part_before_binding() {
-        let model = TestDitArch { blocks: 1 };
-        let header = make_test_header_for_lane(&model, QuantLane::W4A8ConvRot);
-        let mut wire = header.tensor("transformer", "blocks.0.attn.to_q.weight").unwrap().clone();
-        assert_eq!(quant_lane_from_tensor(&wire).unwrap(), QuantLane::W4A8ConvRot);
-        let Body::Encoded { parts, .. } = &mut wire.body else { unreachable!() };
-        parts.iter_mut().find(|part| part.role == "weight").unwrap().dtype = Dtype::U8;
+        let header = make_v2_test_header_for_lane(1, QuantLane::W4A8ConvRot);
+        let mut wire = header
+            .tensor("transformer", "blocks.0.attn.to_q.weight")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            quant_lane_from_tensor(&wire).unwrap(),
+            QuantLane::W4A8ConvRot
+        );
+        let Body::Encoded { parts, .. } = &mut wire.body else {
+            unreachable!()
+        };
+        parts
+            .iter_mut()
+            .find(|part| part.role == "weight")
+            .unwrap()
+            .dtype = Dtype::U8;
         assert!(quant_lane_from_tensor(&wire).is_err());
     }
 
     #[test]
     fn refuses_missing_nvfp4_scale2_part() {
-        let model = TestDitArch { blocks: 4 };
-        let header = make_test_header_for_lane(&model, QuantLane::Nvfp4);
-        let mut comp = header.component("transformer").unwrap().clone();
-        let target = comp
-            .tensors
-            .iter_mut()
-            .find(|t| t.key == "blocks.0.attn.to_out.weight")
-            .unwrap();
-        if let Body::Encoded { parts, .. } = &mut target.body {
+        let header = make_v2_test_header_for_lane(1, QuantLane::Nvfp4);
+        let mut wire = header
+            .tensor("transformer", "blocks.0.attn.to_out.weight")
+            .unwrap()
+            .clone();
+        if let Body::Encoded { parts, .. } = &mut wire.body {
             parts.retain(|p| p.role != "scale_2");
         }
-        let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
-        let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
-        assert!(err.to_string().contains("scale_2"), "unexpected error: {err}");
+        let err = bound_tensor_from_v2("transformer", &wire).unwrap_err();
+        assert!(
+            err.to_string().contains("scale_2"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
     fn refuses_non_canonical_comfyui_and_divide_nvfp4_params() {
-        let model = TestDitArch { blocks: 4 };
         for (param_key, bad_val, expect_substr) in [
             ("nibble_order", "high_first", "high_first"),
             ("scale_layout", "cublas_128x4", "cublas_128x4"),
             ("global_scale", "divide", "divide"),
         ] {
-            let header = make_test_header_for_lane(&model, QuantLane::Nvfp4);
-            let mut comp = header.component("transformer").unwrap().clone();
-            let target = comp
-                .tensors
-                .iter_mut()
-                .find(|t| t.key == "blocks.0.attn.to_q.weight")
-                .unwrap();
-            if let Body::Encoded { encoding, .. } = &mut target.body {
+            let header = make_v2_test_header_for_lane(1, QuantLane::Nvfp4);
+            let mut wire = header
+                .tensor("transformer", "blocks.0.attn.to_q.weight")
+                .unwrap()
+                .clone();
+            if let Body::Encoded { encoding, .. } = &mut wire.body {
                 encoding
                     .params
                     .insert(param_key.into(), Value::Str(bad_val.into()));
             }
-            let bad =
-                Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
-            let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+            let err = bound_tensor_from_v2("transformer", &wire).unwrap_err();
             assert!(
                 err.to_string().contains(expect_substr),
                 "expected {expect_substr} refusal for {param_key}={bad_val}, got: {err}"
@@ -955,19 +986,15 @@ mod tests {
 
     #[test]
     fn refuses_missing_w4a8_group_scale_part() {
-        let model = TestDitArch { blocks: 4 };
-        let header = make_test_header_for_lane(&model, QuantLane::W4A8ConvRot);
-        let mut comp = header.component("transformer").unwrap().clone();
-        let target = comp
-            .tensors
-            .iter_mut()
-            .find(|t| t.key == "blocks.0.attn.to_out.weight")
-            .unwrap();
-        if let Body::Encoded { parts, .. } = &mut target.body {
+        let header = make_v2_test_header_for_lane(1, QuantLane::W4A8ConvRot);
+        let mut wire = header
+            .tensor("transformer", "blocks.0.attn.to_out.weight")
+            .unwrap()
+            .clone();
+        if let Body::Encoded { parts, .. } = &mut wire.body {
             parts.retain(|p| p.role != "group_scale");
         }
-        let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
-        let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+        let err = bound_tensor_from_v2("transformer", &wire).unwrap_err();
         assert!(
             err.to_string().contains("group_scale"),
             "unexpected error: {err}"

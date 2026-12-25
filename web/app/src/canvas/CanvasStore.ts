@@ -2513,7 +2513,8 @@ export class CanvasStore {
     if (this.projectId) {
       this.client.run({ project: this.projectId, run: number }).then(
         (run) => this.applyRun(run),
-        () => {},
+        // The next read of the project asks again.
+        () => this.asked.delete(number),
       )
     }
   }
@@ -2690,7 +2691,10 @@ export class CanvasStore {
       this.hearDrafts(id, item.asset?.drafts ?? undefined)
       this.seedNotifiedFailures(id, item.asset)
       if (this.initialSelection.delete(item.name)) this.selectedIds.add(id)
-      for (const num of making) this.owners.set(num, id)
+      for (const num of making) {
+        this.owners.set(num, id)
+        this.askRun(num)
+      }
       nodes.push(this.buildBoardNode(record, row, this.selectedIds.has(id)))
       addedIds.push(id)
     }

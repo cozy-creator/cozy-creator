@@ -21,7 +21,10 @@ use strassen::author::{
 use strassen::prelude::Lm;
 use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
 use strassen::{Error, Result};
-use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype};
+use tensorfs::format::{
+    Body, COZY_ARCH_QWEN3_VL_VISION, Component as CozyComponent, Dtype as CozyDtype,
+    V2_REQUIRED_ERROR,
+};
 use tensorfs::store::Checkpoint;
 use tensorfs::ExecLayout;
 
@@ -127,26 +130,26 @@ pub fn select_llm_component<'a>(
         .components()
         .iter()
         .find(|c| {
-            c.tensors.iter().any(|t| {
-                matches!(
-                    t.key.as_str(),
-                    "token_embd.weight"
-                        | "model.embed_tokens.weight"
-                        | "model.language_model.embed_tokens.weight"
-                        | "language_model.model.embed_tokens.weight"
-                        | "text_encoder.model.embed_tokens.weight"
-                )
-            })
+            !c.tensors.is_empty()
+                && header.is_v2()
+                && header
+                    .component_arch(&c.name)
+                    .is_some_and(|arch| arch.contains(".lm/"))
         })
         .or_else(|| {
             header.components().iter().find(|c| {
+                if c.tensors.is_empty() {
+                    return false;
+                }
                 let n = c.name.to_ascii_lowercase();
                 n.contains("text_encoder")
+                    || n.contains("prompt_upsampler")
                     || n.contains("llm")
                     || n.contains("language")
                     || n == "model"
             })
         })
+        .or_else(|| header.components().iter().find(|c| !c.tensors.is_empty()))
         .or_else(|| header.components().first())
         .ok_or_else(|| Error::Unsupported("cozytensors checkpoint contains 0 components".into()))
 }
@@ -206,8 +209,9 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool
 
 /// Flatten TensorFS v3 GGUF metadata JSON (`{"version": 3, "kv": [[key, type_tag, value], ...]}`)
 /// into a flat `{ key: value }` JSON map, unwrapping typed GGUF array payloads
-/// `["array", [elem_type, items]]` -> `items`. Already-flat JSON objects pass through unchanged.
-pub fn normalize_gguf_kv_json(val: Json) -> Json {
+/// `["array", [elem_type, items]]` -> `items`. Used solely to read embedded GGUF tokenizer tables
+/// left in `*.gguf.json` record assets by `tfs migrate-v2` (not for model config sniffing).
+fn normalize_gguf_kv_json(val: Json) -> Json {
     let Json::Object(mut obj) = val else {
         return val;
     };
@@ -249,18 +253,13 @@ pub fn normalize_gguf_kv_json(val: Json) -> Json {
     Json::Object(flat)
 }
 
-/// Resolve raw JSON config document (HF `config.json`, component config metadata, or GGUF KV JSON)
-/// from a TensorFS `.cozytensors` checkpoint without reading any weight tensors.
+/// Resolve canonical JSON config from a `cozytensors/2` component without reading weight tensors
+/// or sniffing legacy GGUF KV assets (`tfs-324` Phase 3).
 fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Result<Json> {
-    // On `cozytensors/2`, canonical `comp.config` synthesized by `tfs migrate-v2` (carrying
-    // `cozy_canonical: true`, `cozy_gguf_canonical`, and Qwen4 QSA/PLE fields) or explicit arch
-    // tags takes precedence over legacy `config.json` / `*.gguf.json` assets. Non-canonical v2
-    // components with only auxiliary metadata in `comp.config` fall through to `config.json`.
-    if ckpt.header().is_v2() && !comp.config.is_empty() {
+    if !comp.config.is_empty() {
         let val = comp
             .config_as::<Json>()
             .map_err(|e| Error::Config(format!("invalid v2 component config: {e}")))?;
-        let val = normalize_gguf_kv_json(val);
         let is_canonical = val
             .get("cozy_canonical")
             .and_then(Json::as_bool)
@@ -285,44 +284,17 @@ fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Re
     if let Some(bytes) = direct_bytes {
         let val: Json = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Config(format!("invalid component config.json: {e}")))?;
-        return Ok(normalize_gguf_kv_json(val));
+        return Ok(val);
     }
 
-    let mut unrecognized = None;
     if !comp.config.is_empty()
         && let Ok(val) = comp.config_as::<Json>()
     {
-        let val = normalize_gguf_kv_json(val);
-        // An explicitly named but unsupported architecture must never be reinterpreted
-        // using a lower-priority GGUF or metadata asset.
-        if config_arch_tags(&val)
-            .into_iter()
-            .any(|tag| !tag.trim().is_empty())
-        {
-            return Ok(val);
-        }
-        unrecognized = Some(val);
+        return Ok(val);
     }
 
-    for asset_name in comp.assets.keys() {
-        let lower = asset_name.to_ascii_lowercase();
-        let is_gguf_json = matches!(
-            lower.as_str(),
-            "gguf_kv.json" | "gguf_metadata.json" | "metadata.json"
-        ) || (lower.contains("gguf") && lower.ends_with(".json"));
-        if is_gguf_json
-            && let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
-            && let Ok(val) = serde_json::from_slice::<Json>(&bytes)
-        {
-            return Ok(normalize_gguf_kv_json(val));
-        }
-    }
-
-    if let Some(raw) = unrecognized {
-        return Ok(raw);
-    }
     Err(Error::Unsupported(format!(
-        "cozytensors component {:?} has no supported HF config.json or GGUF KV metadata",
+        "cozytensors/2 component {:?} has no canonical component config or config.json asset",
         comp.name
     )))
 }
@@ -341,25 +313,18 @@ impl LlmArchProbe {
     }
 }
 
-/// What `comp` is, or the name of what nothing here loads. In `cozytensors/2` its architecture says so, and nothing is guessed
-/// from its config.
+/// What `comp` is, or the name of what nothing here loads. In `cozytensors/2` its architecture
+/// says so, and nothing is guessed from its config (`tfs-324` Phase 3).
 fn identify(
     registry: &LlmArchRegistry,
     ckpt: &Checkpoint,
     comp: &CozyComponent,
 ) -> Result<std::result::Result<&'static dyn LlmArchSpec, String>> {
-    if ckpt.header().is_v2() {
-        let arch = ckpt.header().component_arch(&comp.name).unwrap_or_default();
-        return Ok(registry.by_arch(arch).ok_or_else(|| arch.to_owned()));
+    if !ckpt.header().is_v2() {
+        return Err(Error::Weights(V2_REQUIRED_ERROR.to_owned()));
     }
-    let config = resolve_cozytensors_raw_config(ckpt, comp)?;
-    if let Some(spec) = registry.match_config_json(&config) {
-        return Ok(Ok(spec));
-    }
-    match config_arch_tags(&config).into_iter().find(|v| !v.trim().is_empty()) {
-        Some(tag) => Ok(Err(tag.to_owned())),
-        None => Err(Error::Unsupported(format!("component {:?} has no architecture tag", comp.name))),
-    }
+    let arch = ckpt.header().component_arch(&comp.name).unwrap_or_default();
+    Ok(registry.by_arch(arch).ok_or_else(|| arch.to_owned()))
 }
 
 /// Whether `component` is a language model, or one its import didn't recognize: this loader then says why it can't run.
@@ -394,6 +359,9 @@ fn probe_component(
     component: Option<&str>,
     headless: bool,
 ) -> Result<LlmArchProbe> {
+    if !ckpt.header().is_v2() {
+        return Err(Error::Weights(V2_REQUIRED_ERROR.to_owned()));
+    }
     let comp = select_llm_component(ckpt, component)?;
     if comp.tensors.is_empty() {
         return Err(Error::Unsupported(format!(
@@ -465,136 +433,6 @@ pub fn inspect_gguf_te_arch(gguf_path: &Path) -> Result<LlmArchProbe> {
         Some(spec) => LlmArchProbe::Registered(spec.id()),
         None => LlmArchProbe::Unregistered(meta.architecture),
     })
-}
-
-/// Build an HF-compatible config JSON payload from standard GGUF KV JSON fields (shared by all
-/// GGUF-backed [`LlmArchSpec`] implementations; architecture-specific extensions can enrich the
-/// returned JSON object before deserializing).
-pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
-    let Some(obj) = raw.as_object() else {
-        return Err(Error::Unsupported(
-            "GGUF KV metadata is not a JSON object".into(),
-        ));
-    };
-    let arch = obj
-        .get("general.architecture")
-        .and_then(Json::as_str)
-        .unwrap_or("");
-    let get_u64 = |suffix: &str| -> Option<u64> {
-        obj.get(&format!("{arch}.{suffix}")).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-        })
-    };
-    let get_u64_or_first_pos = |suffix: &str| -> Option<u64> {
-        obj.get(&format!("{arch}.{suffix}")).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-                .or_else(|| {
-                    v.as_array().and_then(|arr| {
-                        arr.iter()
-                            .filter_map(|e| {
-                                e.as_u64()
-                                    .or_else(|| e.as_i64().and_then(|i| u64::try_from(i).ok()))
-                            })
-                            .find(|&n| n > 0)
-                    })
-                })
-        })
-    };
-    let get_f64 = |suffix: &str| -> Option<f64> {
-        obj.get(&format!("{arch}.{suffix}")).and_then(Json::as_f64)
-    };
-    let mut out = serde_json::Map::new();
-    // The checkpoint may say otherwise: its tensors can be another file's than its GGUF metadata (`--base`).
-    out.insert(GGUF_VALUES.into(), obj.get(GGUF_VALUES).cloned().unwrap_or(Json::Bool(true)));
-    out.insert("model_type".into(), Json::String(arch.to_owned()));
-    // `block_count` counts the MTP head's layers too.
-    let mtp_layers = get_u64("nextn_predict_layers").unwrap_or(0);
-    if mtp_layers > 0 {
-        out.insert("mtp_num_hidden_layers".into(), Json::from(mtp_layers));
-    }
-    if let Some(v) = get_u64("block_count") {
-        out.insert("num_hidden_layers".into(), Json::from(v.saturating_sub(mtp_layers)));
-    }
-    if let Some(v) = get_u64("embedding_length") {
-        out.insert("hidden_size".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("attention.head_count") {
-        out.insert("num_attention_heads".into(), Json::from(v));
-    }
-    if let Some(v) =
-        get_u64_or_first_pos("attention.head_count_kv").or_else(|| get_u64("attention.head_count"))
-    {
-        out.insert("num_key_value_heads".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("attention.key_length") {
-        out.insert("head_dim".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64_or_first_pos("feed_forward_length") {
-        out.insert("intermediate_size".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("context_length") {
-        out.insert("max_position_embeddings".into(), Json::from(v));
-    }
-    let vocab = obj
-        .get("tokenizer.ggml.tokens")
-        .and_then(Json::as_array)
-        .map(|a| a.len() as u64)
-        .or_else(|| get_u64("vocab_size"));
-    if let Some(v) = vocab {
-        out.insert("vocab_size".into(), Json::from(v));
-    }
-    if let Some(v) = get_f64("attention.layer_norm_rms_epsilon") {
-        out.insert("rms_norm_eps".into(), Json::from(v));
-    }
-    if let Some(v) = get_f64("rope.freq_base") {
-        out.insert("rope_theta".into(), Json::from(v));
-    }
-    if let Some(sections) = obj.get(&format!("{arch}.rope.dimension_sections")) {
-        out.insert(
-            "rope_scaling".into(),
-            serde_json::json!({ "mrope_section": sections }),
-        );
-    }
-    if let Some(v) = get_u64("full_attention_interval") {
-        out.insert("full_attention_interval".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("ssm.conv_kernel") {
-        out.insert("linear_conv_kernel_dim".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("ssm.group_count") {
-        out.insert("linear_num_key_heads".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("ssm.time_step_rank") {
-        out.insert("linear_num_value_heads".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("ssm.state_size") {
-        out.insert("linear_key_head_dim".into(), Json::from(v));
-    }
-    if let Some(rot_dim) = get_u64("rope.dimension_count")
-        && let Some(hd) = get_u64("attention.key_length")
-        && hd > 0
-    {
-        out.insert(
-            "partial_rotary_factor".into(),
-            Json::from((rot_dim as f64) / (hd as f64)),
-        );
-        out.insert("partial_rotary_dim".into(), Json::from(rot_dim));
-    }
-    if let Some(v) = get_u64("expert_count") {
-        out.insert("num_experts".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("expert_used_count") {
-        out.insert("num_experts_per_tok".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64_or_first_pos("expert_feed_forward_length") {
-        out.insert("moe_intermediate_size".into(), Json::from(v));
-    }
-    if let Some(v) = get_u64("expert_shared_feed_forward_length") {
-        out.insert("shared_expert_intermediate_size".into(), Json::from(v));
-    }
-    Ok(Json::Object(out))
 }
 
 /// Build an HF-compatible config JSON payload from standard [`GgufMetadata`] fields (shared by
@@ -1051,8 +889,8 @@ pub fn resolve_mtp_draft(
     Ok(declares_head && has_mtp_draft_weights(store, slot, retained))
 }
 
-/// Mount a TensorFS `.cozytensors` LLM / text-encoder checkpoint into `store` under `slot` using
-/// an explicit [`LlmArchRegistry`] (`cr-445`, `cr-470`).
+/// Mount a TensorFS `cozytensors/2` LLM / text-encoder checkpoint into `store` under `slot` using
+/// an explicit [`LlmArchRegistry`] (`cr-445`, `cr-470`, `tfs-324` Phase 3).
 pub fn mount_cozytensors_llm_into_store_with_registry(
     registry: &LlmArchRegistry,
     store: &CheckpointWeightStore,
@@ -1061,6 +899,9 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     component: Option<&str>,
     headless: bool,
 ) -> Result<MountedNativeLlm> {
+    if !ckpt.header().is_v2() {
+        return Err(Error::Weights(V2_REQUIRED_ERROR.to_owned()));
+    }
     let comp = select_llm_component(ckpt, component)?;
     if comp.tensors.is_empty() {
         return Err(Error::Unsupported(format!(
@@ -1122,7 +963,13 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
                 continue;
             }
             let n = sibling.name.to_ascii_lowercase();
-            if (n == "visual" || n == "vision" || n == "vision_tower" || n == "mmproj")
+            let is_v2_vision =
+                ckpt.header().component_arch(&sibling.name) == Some(COZY_ARCH_QWEN3_VL_VISION);
+            if (is_v2_vision
+                || n == "visual"
+                || n == "vision"
+                || n == "vision_tower"
+                || n == "mmproj")
                 && validate_cozytensors_component_encodings(sibling, false).is_ok()
             {
                 let mut sib_mount = CheckpointMount::new(slot, Arc::clone(ckpt), &sibling.name);
@@ -1402,6 +1249,9 @@ pub fn check_generative_llm_checkpoint_header_with_registry(
     ckpt: &Checkpoint,
     component: Option<&str>,
 ) -> Result<(&'static dyn LlmArchSpec, String)> {
+    if !ckpt.header().is_v2() {
+        return Err(Error::Weights(V2_REQUIRED_ERROR.to_owned()));
+    }
     let comp = select_llm_component(ckpt, component)?;
     if comp.tensors.is_empty() {
         return Err(Error::Unsupported(format!(
@@ -1445,67 +1295,6 @@ pub fn check_generative_llm_checkpoint_header(
     })
 }
 
-fn parse_llm_layer_index(key: &str) -> Option<usize> {
-    for marker in [".layers.", "layers.", "blk."] {
-        if let Some(pos) = key.find(marker) {
-            let rest = &key[pos + marker.len()..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty()
-                && let Ok(idx) = digits.parse::<usize>()
-            {
-                return Some(idx);
-            }
-        }
-    }
-    None
-}
-
-fn tensor_stored_bytes(t: &tensorfs::format::Tensor) -> u64 {
-    let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
-    match &t.body {
-        Body::Data(_) => loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0)),
-        Body::Encoded { .. } => loc_bytes,
-    }
-}
-
-/// Compute exact physical `(total_stored_bytes, pinned_bytes, block_bytes)` directly from an LLM
-/// checkpoint header's tensors (`layers.<N>.` / `blk.<N>.`), guaranteeing 100% total coverage
-/// (`pinned_bytes + block_bytes.sum() == total_stored_bytes`).
-///
-/// Unknown block layout (`block_bytes.is_empty()`) reports `pinned_bytes == total_stored_bytes` so
-/// an unknown layout can NEVER authorize `FullResident` under a tighter VRAM budget.
-pub fn extract_llm_block_layout(
-    header: &tensorfs::format::Header,
-    component: &str,
-) -> Option<(u64, u64, Vec<u64>)> {
-    let comp = header.component(component)?;
-    if comp.tensors.is_empty() {
-        return None;
-    }
-    let mut by_layer: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
-    let mut pinned: u64 = 0;
-    let mut total: u64 = 0;
-    for t in &comp.tensors {
-        if tensorfs::precision::is_cpu_resident_tensor(&t.key) {
-            continue;
-        }
-        let bytes = tensor_stored_bytes(t);
-        total = total.saturating_add(bytes);
-        if let Some(layer_idx) = parse_llm_layer_index(&t.key) {
-            let entry = by_layer.entry(layer_idx).or_insert(0);
-            *entry = entry.saturating_add(bytes);
-        } else {
-            pinned = pinned.saturating_add(bytes);
-        }
-    }
-    let blocks: Vec<u64> = by_layer.into_values().collect();
-    if blocks.is_empty() {
-        Some((total, total, Vec::new()))
-    } else {
-        Some((total, pinned, blocks))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1513,12 +1302,69 @@ mod tests {
     use serde_json::json;
     use strassen::prelude::{Kv, LmOut, Ops, Pos, Toks};
     use tensorfs::format::{
-        ClassRef, Component, ComponentV2, Config, Dtype, GroupKind, GroupMeta, Header, Location,
-        Metadata, Tensor,
+        COZY_ARCH_PROCESSOR, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED,
+        GroupKind, GroupMeta, Header, Location, Metadata, ObjectRef, Tensor,
     };
     use tensorfs::store::Store;
 
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_v2_component(
+        store: &Store,
+        chunks: &mut Vec<ObjectRef>,
+        name: &str,
+        class: ClassRef,
+        arch: &str,
+        config: Config,
+        tensor_keys: &[&str],
+        assets: BTreeMap<String, ObjectRef>,
+    ) -> ComponentV2 {
+        let mut tensors = Vec::with_capacity(tensor_keys.len());
+        let mut groups = BTreeMap::new();
+        let mut tensor_groups = Vec::with_capacity(tensor_keys.len());
+        if !tensor_keys.is_empty() {
+            let chunk_idx = chunks.len() as u64;
+            let align = tensorfs::format::ALIGN as usize;
+            let chunk_ref = store
+                .put_bytes(&vec![0u8; tensor_keys.len() * align])
+                .unwrap();
+            for (i, key) in tensor_keys.iter().enumerate() {
+                tensors.push(Tensor {
+                    key: (*key).to_owned(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 4],
+                    body: Body::Data(Location {
+                        chunk: chunk_idx,
+                        offset: (i as u64) * tensorfs::format::ALIGN,
+                        length: 32,
+                    }),
+                });
+                tensor_groups.push(GROUP_PINNED_SHARED);
+            }
+            groups.insert(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk_ref.length,
+                },
+            );
+            chunks.push(chunk_ref);
+        }
+        ComponentV2 {
+            component: Component {
+                name: name.to_owned(),
+                class,
+                config,
+                tensors,
+                assets,
+                config_file: None,
+            },
+            arch: arch.to_owned(),
+            groups,
+            tensor_groups,
+        }
+    }
 
     fn put_wordlevel_tokenizer_json(
         store: &Store,
@@ -1637,9 +1483,6 @@ mod tests {
     fn system_prompt_respects_selected_component_without_sibling_leaks() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
-        let chunk_ref = store
-            .put_bytes(&vec![0u8; (4 * tensorfs::format::ALIGN) as usize])
-            .unwrap();
 
         let mut te_assets = BTreeMap::new();
         te_assets.insert(
@@ -1657,44 +1500,40 @@ mod tests {
             store.put_bytes(b"  Prompt upsampler system  \n").unwrap(),
         );
 
-        let hdr_no_pup_sys = Header::new(
-            vec![chunk_ref.clone()],
-            None,
-            vec![
-                Component {
-                    name: "text_encoder".into(),
-                    class: ClassRef::new("transformers", "5", "MockVLModel"),
-                    config: Config::new(),
-                    tensors: vec![make_dummy_tensor(
-                        "model.language_model.embed_tokens.weight",
-                        0,
-                    )],
-                    assets: te_assets.clone(),
-                    config_file: None,
-                },
-                Component {
-                    name: "processor".into(),
-                    class: ClassRef::new("transformers", "5", "MockProcessor"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: proc_assets,
-                    config_file: None,
-                },
-                Component {
-                    name: "prompt_upsampler".into(),
-                    class: ClassRef::new("transformers", "5", "MockCausalLM"),
-                    config: Config::new(),
-                    tensors: vec![
-                        make_dummy_tensor("model.language_model.embed_tokens.weight", 1),
-                        make_dummy_tensor("lm_head.weight", 2),
-                    ],
-                    assets: BTreeMap::new(),
-                    config_file: None,
-                },
-            ],
-            Metadata::new(),
-        )
-        .unwrap();
+        let mut chunks_a = Vec::new();
+        let comps_a = vec![
+            make_v2_component(
+                &store,
+                &mut chunks_a,
+                "text_encoder",
+                ClassRef::new("transformers", "5", "MockVLModel"),
+                "test.mock_lm/1",
+                Config::new(),
+                &["token_embd.weight"],
+                te_assets.clone(),
+            ),
+            make_v2_component(
+                &store,
+                &mut chunks_a,
+                "processor",
+                ClassRef::new("transformers", "5", "MockProcessor"),
+                COZY_ARCH_PROCESSOR,
+                Config::new(),
+                &[],
+                proc_assets,
+            ),
+            make_v2_component(
+                &store,
+                &mut chunks_a,
+                "prompt_upsampler",
+                ClassRef::new("transformers", "5", "MockCausalLM"),
+                "test.mock_lm/1",
+                Config::new(),
+                &["token_embd.weight", "output.weight"],
+                BTreeMap::new(),
+            ),
+        ];
+        let hdr_no_pup_sys = Header::new_v2(chunks_a, None, comps_a, Metadata::new()).unwrap();
         let href = store.put_bytes(&hdr_no_pup_sys.to_cbor().unwrap()).unwrap();
         let ck_no_pup_sys = store.checkpoint(&href).unwrap();
         assert_eq!(
@@ -1706,44 +1545,40 @@ mod tests {
             Some("TE diffusion system prompt")
         );
 
-        let hdr_scoped_sys = Header::new(
-            vec![chunk_ref],
-            None,
-            vec![
-                Component {
-                    name: "text_encoder".into(),
-                    class: ClassRef::new("transformers", "5", "MockVLModel"),
-                    config: Config::new(),
-                    tensors: vec![make_dummy_tensor(
-                        "model.language_model.embed_tokens.weight",
-                        0,
-                    )],
-                    assets: te_assets,
-                    config_file: None,
-                },
-                Component {
-                    name: "prompt_upsampler".into(),
-                    class: ClassRef::new("transformers", "5", "MockCausalLM"),
-                    config: Config::new(),
-                    tensors: vec![
-                        make_dummy_tensor("model.language_model.embed_tokens.weight", 1),
-                        make_dummy_tensor("lm_head.weight", 2),
-                    ],
-                    assets: BTreeMap::new(),
-                    config_file: None,
-                },
-                Component {
-                    name: "prompt_upsampler_processor".into(),
-                    class: ClassRef::new("transformers", "5", "MockProcessor"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: pup_assets,
-                    config_file: None,
-                },
-            ],
-            Metadata::new(),
-        )
-        .unwrap();
+        let mut chunks_b = Vec::new();
+        let comps_b = vec![
+            make_v2_component(
+                &store,
+                &mut chunks_b,
+                "text_encoder",
+                ClassRef::new("transformers", "5", "MockVLModel"),
+                "test.mock_lm/1",
+                Config::new(),
+                &["token_embd.weight"],
+                te_assets,
+            ),
+            make_v2_component(
+                &store,
+                &mut chunks_b,
+                "prompt_upsampler",
+                ClassRef::new("transformers", "5", "MockCausalLM"),
+                "test.mock_lm/1",
+                Config::new(),
+                &["token_embd.weight", "output.weight"],
+                BTreeMap::new(),
+            ),
+            make_v2_component(
+                &store,
+                &mut chunks_b,
+                "prompt_upsampler_processor",
+                ClassRef::new("transformers", "5", "MockProcessor"),
+                COZY_ARCH_PROCESSOR,
+                Config::new(),
+                &[],
+                pup_assets,
+            ),
+        ];
+        let hdr_scoped_sys = Header::new_v2(chunks_b, None, comps_b, Metadata::new()).unwrap();
         let href_scoped = store.put_bytes(&hdr_scoped_sys.to_cbor().unwrap()).unwrap();
         let ck_scoped = store.checkpoint(&href_scoped).unwrap();
         assert_eq!(
@@ -1756,9 +1591,6 @@ mod tests {
     fn scoped_processor_wins_for_tokenizer_and_preprocessor_map() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
-        let chunk_ref = store
-            .put_bytes(&vec![0u8; (4 * tensorfs::format::ALIGN) as usize])
-            .unwrap();
 
         let te_tok = put_wordlevel_tokenizer_json(&store, "te_tok");
         let pup_tok = put_wordlevel_tokenizer_json(&store, "pup_tok");
@@ -1781,47 +1613,46 @@ mod tests {
             )
             .unwrap();
 
-        let hdr = Header::new(
-            vec![chunk_ref],
-            None,
-            vec![
-                Component {
-                    name: "processor".into(),
-                    class: ClassRef::new("transformers", "5", "MockProcessor"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: BTreeMap::from([
-                        ("tokenizer.json".into(), te_tok),
-                        ("preprocessor_config.json".into(), te_pre),
-                    ]),
-                    config_file: None,
-                },
-                Component {
-                    name: "prompt_upsampler".into(),
-                    class: ClassRef::new("transformers", "5", "MockCausalLM"),
-                    config: Config::new(),
-                    tensors: vec![
-                        make_dummy_tensor("model.language_model.embed_tokens.weight", 0),
-                        make_dummy_tensor("lm_head.weight", 1),
-                    ],
-                    assets: BTreeMap::new(),
-                    config_file: None,
-                },
-                Component {
-                    name: "prompt_upsampler_processor".into(),
-                    class: ClassRef::new("transformers", "5", "MockProcessor"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: BTreeMap::from([
-                        ("tokenizer.json".into(), pup_tok),
-                        ("processor_config.json".into(), pup_proc),
-                    ]),
-                    config_file: None,
-                },
-            ],
-            Metadata::new(),
-        )
-        .unwrap();
+        let mut chunks = Vec::new();
+        let comps = vec![
+            make_v2_component(
+                &store,
+                &mut chunks,
+                "processor",
+                ClassRef::new("transformers", "5", "MockProcessor"),
+                COZY_ARCH_PROCESSOR,
+                Config::new(),
+                &[],
+                BTreeMap::from([
+                    ("tokenizer.json".into(), te_tok),
+                    ("preprocessor_config.json".into(), te_pre),
+                ]),
+            ),
+            make_v2_component(
+                &store,
+                &mut chunks,
+                "prompt_upsampler",
+                ClassRef::new("transformers", "5", "MockCausalLM"),
+                "test.mock_lm/1",
+                Config::new(),
+                &["token_embd.weight", "output.weight"],
+                BTreeMap::new(),
+            ),
+            make_v2_component(
+                &store,
+                &mut chunks,
+                "prompt_upsampler_processor",
+                ClassRef::new("transformers", "5", "MockProcessor"),
+                COZY_ARCH_PROCESSOR,
+                Config::new(),
+                &[],
+                BTreeMap::from([
+                    ("tokenizer.json".into(), pup_tok),
+                    ("processor_config.json".into(), pup_proc),
+                ]),
+            ),
+        ];
+        let hdr = Header::new_v2(chunks, None, comps, Metadata::new()).unwrap();
         let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ck = store.checkpoint(&href).unwrap();
         let pup = ck.header().component("prompt_upsampler").unwrap();
@@ -1837,50 +1668,39 @@ mod tests {
     }
 
     #[test]
-    fn inline_architecture_precedes_secondary_gguf_metadata() {
+    fn inline_architecture_is_not_overridden_by_secondary_metadata_assets() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
         let metadata = store.put_bytes(br#"{"model_type":"mock_lm"}"#).unwrap();
-        for (inline, accepted) in [
-            (json!({"architectures": ["UnsupportedMoe"]}), false),
-            (json!({"num_hidden_layers": 2}), true),
-        ] {
-            let hdr = Header::new(
-                vec![
-                    store
-                        .put_bytes(&vec![0u8; tensorfs::format::ALIGN as usize])
-                        .unwrap(),
-                ],
-                None,
-                vec![Component {
-                    name: "model".into(),
-                    class: ClassRef::new("transformers", "5", "MockLM"),
-                    config: inline.as_object().unwrap().clone(),
-                    tensors: vec![make_dummy_tensor("lm_head.weight", 0)],
-                    assets: BTreeMap::from([("metadata.json".into(), metadata.clone())]),
-                    config_file: None,
-                }],
-                Metadata::new(),
-            )
+        let mut chunks = Vec::new();
+        let comp = make_v2_component(
+            &store,
+            &mut chunks,
+            "model",
+            ClassRef::new("transformers", "5", "MockLM"),
+            "test.unknown_moe/1",
+            json!({"architectures": ["UnsupportedMoe"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            &["output.weight"],
+            BTreeMap::from([("metadata.json".into(), metadata)]),
+        );
+        let hdr = Header::new_v2(chunks, None, vec![comp], Metadata::new()).unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&hdr.to_cbor().unwrap()).unwrap())
             .unwrap();
-            let ck = store
-                .checkpoint(&store.put_bytes(&hdr.to_cbor().unwrap()).unwrap())
-                .unwrap();
-            let mut registry = LlmArchRegistry::new();
-            registry.register(&MOCK_ARCH);
-            let comp = ck.header().component("model").unwrap();
-            let cfg = resolve_cozytensors_raw_config(&ck, comp).unwrap();
-            assert_eq!(registry.match_config_json(&cfg).is_some(), accepted);
-        }
+        let mut registry = LlmArchRegistry::new();
+        registry.register(&MOCK_ARCH);
+        let comp_ref = ck.header().component("model").unwrap();
+        let cfg = resolve_cozytensors_raw_config(&ck, comp_ref).unwrap();
+        assert!(registry.match_config_json(&cfg).is_none());
     }
 
     #[test]
     fn registry_mounts_custom_llm_arch_and_refuses_encode_only_header() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
-        let chunk_ref = store
-            .put_bytes(&vec![0u8; (8 * tensorfs::format::ALIGN) as usize])
-            .unwrap();
         let tok_ref = put_wordlevel_tokenizer_json(&store, "hello");
         let cfg: Config = json!({
             "architectures": ["MockLM"],
@@ -1894,28 +1714,26 @@ mod tests {
         let mut reg = LlmArchRegistry::new();
         reg.register(&MOCK_ARCH);
 
-        // Generative checkpoint with lm_head + MTP weights mounts cleanly via MockArchSpec.
-        let hdr_gen = Header::new(
-            vec![chunk_ref.clone()],
-            None,
-            vec![Component {
-                name: "model".into(),
-                class: ClassRef::new("transformers", "5", "MockLM"),
-                config: cfg.clone(),
-                tensors: vec![
-                    make_dummy_tensor("model.embed_tokens.weight", 0),
-                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
-                    make_dummy_tensor("blk.1.attn_norm.weight", 2),
-                    make_dummy_tensor("lm_head.weight", 3),
-                    make_dummy_tensor("mtp.enorm.weight", 4),
-                    make_dummy_tensor("mtp.eh_proj.weight", 5),
-                ],
-                assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
-                config_file: None,
-            }],
-            Metadata::new(),
-        )
-        .unwrap();
+        // Generative v2 checkpoint with lm_head + MTP weights mounts cleanly via MockArchSpec.
+        let mut chunks_gen = Vec::new();
+        let comp_gen = make_v2_component(
+            &store,
+            &mut chunks_gen,
+            "model",
+            ClassRef::new("transformers", "5", "MockLM"),
+            "test.mock_lm/1",
+            cfg.clone(),
+            &[
+                "token_embd.weight",
+                "blk.0.attn_norm.weight",
+                "blk.1.attn_norm.weight",
+                "output.weight",
+                "mtp.enorm.weight",
+                "mtp.eh_proj.weight",
+            ],
+            BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+        );
+        let hdr_gen = Header::new_v2(chunks_gen, None, vec![comp_gen], Metadata::new()).unwrap();
         let ck_gen = Arc::new(
             store
                 .checkpoint(&store.put_bytes(&hdr_gen.to_cbor().unwrap()).unwrap())
@@ -1936,24 +1754,19 @@ mod tests {
         assert!(mounted.facts.has_mtp_draft);
         assert_eq!(mounted.config_json_for_depth(1)["layers"], json!(1));
 
-        // Encode-only checkpoint (no lm_head and tie_word_embeddings=false) is refused loudly.
-        let hdr_enc = Header::new(
-            vec![chunk_ref],
-            None,
-            vec![Component {
-                name: "text_encoder".into(),
-                class: ClassRef::new("transformers", "5", "MockLM"),
-                config: cfg,
-                tensors: vec![
-                    make_dummy_tensor("model.embed_tokens.weight", 0),
-                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
-                ],
-                assets: BTreeMap::from([("tokenizer.json".into(), tok_ref)]),
-                config_file: None,
-            }],
-            Metadata::new(),
-        )
-        .unwrap();
+        // Encode-only v2 checkpoint (no lm_head and tie_word_embeddings=false) is refused loudly.
+        let mut chunks_enc = Vec::new();
+        let comp_enc = make_v2_component(
+            &store,
+            &mut chunks_enc,
+            "text_encoder",
+            ClassRef::new("transformers", "5", "MockLM"),
+            "test.mock_lm/1",
+            cfg,
+            &["token_embd.weight", "blk.0.attn_norm.weight"],
+            BTreeMap::from([("tokenizer.json".into(), tok_ref)]),
+        );
+        let hdr_enc = Header::new_v2(chunks_enc, None, vec![comp_enc], Metadata::new()).unwrap();
         let ck_enc = Arc::new(
             store
                 .checkpoint(&store.put_bytes(&hdr_enc.to_cbor().unwrap()).unwrap())
@@ -1966,59 +1779,25 @@ mod tests {
     }
 
     #[test]
-    fn extract_llm_block_layout_excludes_cpu_resident_ple_table() {
-        assert!(tensorfs::precision::is_cpu_resident_tensor(
-            "per_layer_token_embd.weight"
-        ));
-        assert!(!tensorfs::precision::is_cpu_resident_tensor(
-            "token_embd.weight"
-        ));
-        assert!(!tensorfs::precision::is_cpu_resident_tensor(
-            "blk.0.ffn_up_exps.weight"
-        ));
-    }
-
-    #[test]
-    fn normalize_gguf_kv_json_unwraps_tensorfs_v3_kv_array_envelope() {
-        let v3_model = json!({
+    fn normalize_gguf_kv_json_unwraps_tensorfs_v3_tokenizer_arrays() {
+        let v3_record = json!({
             "version": 3,
             "kv": [
-                ["general.architecture", "string", "qwen4exp"],
-                ["qwen4exp.block_count", "u32", 40],
-                ["qwen4exp.embedding_length", "u32", 2048],
-                ["qwen4exp.attention.head_count", "u32", 16],
-                ["qwen4exp.attention.head_count_kv", "u32", 2],
-                ["qwen4exp.attention.key_length", "u32", 256],
-                ["qwen4exp.rope.dimension_count", "u32", 64],
-                ["qwen4exp.rope.dimension_sections", "array", ["i32", [11, 11, 10, 0]]],
-                ["qwen4exp.rope.freq_base", "f32", 10000000.0],
-                ["qwen4exp.attention.layer_norm_rms_epsilon", "f32", 1e-6],
-                ["qwen4exp.expert_count", "u32", 256],
-                ["qwen4exp.expert_used_count", "u32", 8],
-                ["qwen4exp.expert_feed_forward_length", "u32", 512],
-                ["qwen4exp.expert_shared_feed_forward_length", "u32", 512],
+                ["tokenizer.ggml.model", "string", "gpt2"],
                 ["tokenizer.ggml.tokens", "array", ["string", ["<|endoftext|>", "hello"]]],
                 ["tokenizer.ggml.eos_token_id", "u32", 248044]
             ]
         });
-        let flat = normalize_gguf_kv_json(v3_model);
-        assert_eq!(config_arch_tags(&flat), ["qwen4exp"]);
-        assert_eq!(
-            flat["qwen4exp.rope.dimension_sections"],
-            json!([11, 11, 10, 0])
-        );
+        let flat = normalize_gguf_kv_json(v3_record);
         assert_eq!(
             flat["tokenizer.ggml.tokens"],
             json!(["<|endoftext|>", "hello"])
         );
-        let hf =
-            gguf_kv_json_to_common_hf_json(&flat).expect("v3 GGUF KV converts cleanly to HF JSON");
-        assert_eq!(hf["num_hidden_layers"], json!(40));
-        assert_eq!(hf["num_experts"], json!(256));
+        assert_eq!(flat["tokenizer.ggml.eos_token_id"], json!(248044));
     }
 
     #[test]
-    fn v2_hf_canonicalized_blk_keys_preserve_non_gguf_flag_while_gguf_and_v1_work() {
+    fn v2_hf_canonicalized_blk_keys_preserve_non_gguf_flag_and_v1_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
         let chunk_bytes = vec![0u8; (3 * tensorfs::format::ALIGN) as usize];
@@ -2174,9 +1953,8 @@ mod tests {
         assert_eq!(mounted_aux.config_json["gguf_values"], json!(false));
         assert_eq!(mounted_aux.config_json["cozy_canonical"], json!(null));
 
-        // 4. Unmigrated cozytensors/1 GGUF checkpoint (`.gguf.json` record) reports `gguf_values = true`,
-        //    while a v1 checkpoint without GGUF metadata reports `false` even with `blk.*` tensor keys
-        //    (per cr-526: the checkpoint metadata says which form its values have, never tensor names).
+        // 4. Unmigrated cozytensors/1 checkpoints (both GGUF and HF) are refused loudly with
+        //    `V2_REQUIRED_ERROR` (`tfs-324` Phase 3).
         let gguf_record_ref = store.put_bytes(b"{}").unwrap();
         let cfg_v1: Config = json!({
             "architectures": ["MockLM"],
@@ -2213,7 +1991,7 @@ mod tests {
                 .unwrap(),
         );
         let ws_v1_gguf = CheckpointWeightStore::new();
-        let mounted_v1_gguf = mount_cozytensors_llm_into_store_with_registry(
+        let err_v1_gguf = mount_cozytensors_llm_into_store_with_registry(
             &reg,
             &ws_v1_gguf,
             "m",
@@ -2221,8 +1999,11 @@ mod tests {
             None,
             false,
         )
-        .unwrap();
-        assert_eq!(mounted_v1_gguf.config_json["gguf_values"], json!(true));
+        .unwrap_err();
+        assert!(
+            err_v1_gguf.to_string().contains(V2_REQUIRED_ERROR),
+            "expected v2-required refusal for v1 GGUF checkpoint, got: {err_v1_gguf}"
+        );
 
         let hdr_v1_hf = Header::new(
             vec![chunk_ref],
@@ -2248,15 +2029,27 @@ mod tests {
                 .unwrap(),
         );
         let ws_v1_hf = CheckpointWeightStore::new();
-        let mounted_v1_hf = mount_cozytensors_llm_into_store_with_registry(
-            &reg,
-            &ws_v1_hf,
-            "m",
-            &ck_v1_hf,
-            None,
-            false,
+        let err_v1_hf = mount_cozytensors_llm_into_store_with_registry(
+            &reg, &ws_v1_hf, "m", &ck_v1_hf, None, false,
         )
-        .unwrap();
-        assert_eq!(mounted_v1_hf.config_json["gguf_values"], json!(false));
+        .unwrap_err();
+        assert!(
+            err_v1_hf.to_string().contains(V2_REQUIRED_ERROR),
+            "expected v2-required refusal for v1 HF checkpoint, got: {err_v1_hf}"
+        );
+        let probe_err =
+            inspect_cozytensors_te_arch_with_registry(&reg, &ck_v1_hf, None).unwrap_err();
+        assert!(
+            probe_err.to_string().contains(V2_REQUIRED_ERROR),
+            "expected v2-required refusal on probe, got: {probe_err}"
+        );
+        let check_err =
+            check_generative_llm_checkpoint_header_with_registry(&reg, &ck_v1_hf, None)
+                .err()
+                .expect("legacy v1 header must be refused on generative check");
+        assert!(
+            check_err.to_string().contains(V2_REQUIRED_ERROR),
+            "expected v2-required refusal on generative check, got: {check_err}"
+        );
     }
 }

@@ -95,10 +95,15 @@ impl Drop for BootingGuard<'_> {
 
 impl Local {
     pub(crate) fn new(home: &Home, _user_home: &Path, config: &config::Config) -> Self {
+        let mut config = config.clone();
+        if cfg!(test) {
+            // Unnamed, it's the store of whoever runs the tests, and one for all of them.
+            config.machine.store.get_or_insert_with(|| home.root().join("tensorfs"));
+        }
         Self {
             root: config.machine.root(home),
             home: home.clone(),
-            config: config.clone(),
+            config,
             attach_shared_writer: false,
             starting: tokio::sync::Mutex::new(()),
             start: Mutex::default(),

@@ -1208,3 +1208,77 @@ fn a_model_is_never_taken_for_one_it_resembles() {
         assert_eq!(detected(&comp, &[]), arch, "{what}");
     }
 }
+
+#[test]
+fn synth_qwen_image_2_config_defaults_to_21_patch_size_1_and_32_layers() {
+    let mk_t = |key: &str, shape: Vec<u64>| Tensor {
+        key: key.into(),
+        dtype: Dtype::BF16,
+        shape,
+        body: Body::Data(Location {
+            chunk: 0,
+            offset: 0,
+            length: 2,
+        }),
+    };
+    // Single-file Qwen-Image 2.1 checkpoint with empty config (32L / 4096h / 64ch).
+    let mut tensors = vec![
+        mk_t("img_in.weight", vec![4096, 64]),
+        mk_t("proj_out.weight", vec![64, 4096]),
+        mk_t("txt_in.in_layer.weight", vec![4096, 4096]),
+        mk_t(
+            "time_text_embed.timestep_embedder.linear_1.weight",
+            vec![4096, 256],
+        ),
+        mk_t("transformer_blocks.0.attn.norm_q.weight", vec![128]),
+        mk_t("transformer_blocks.0.img_mlp.out.weight", vec![4096, 12288]),
+    ];
+    for i in 0..32 {
+        tensors.push(mk_t(
+            &format!("transformer_blocks.{i}.img_mlp.gate_layer.weight"),
+            vec![12288, 4096],
+        ));
+    }
+    let comp = Component {
+        name: "transformer".into(),
+        class: ClassRef::new("diffusers", "0", "QwenImage21Transformer2DModel"),
+        config: Config::new(),
+        tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let cfg = synth_qwen_image_2_config(&comp, &comp.config);
+    assert_eq!(cfg.get("patch_size"), Some(&json!(1)));
+    assert_eq!(cfg.get("in_channels"), Some(&json!(64)));
+    assert_eq!(cfg.get("out_channels"), Some(&json!(64)));
+    assert_eq!(cfg.get("num_layers"), Some(&json!(32)));
+    assert_eq!(cfg.get("num_attention_heads"), Some(&json!(32)));
+    assert_eq!(cfg.get("attention_head_dim"), Some(&json!(128)));
+    assert_eq!(cfg.get("context_in_dim"), Some(&json!(4096)));
+
+    // Legacy 60L / 3072h Qwen-Image 1.0 still detects patch_size = 2 when omitted.
+    let mut tensors_v1 = vec![
+        mk_t("img_in.weight", vec![3072, 64]),
+        mk_t("proj_out.weight", vec![64, 3072]),
+        mk_t("transformer_blocks.0.attn.norm_q.weight", vec![128]),
+    ];
+    for i in 0..60 {
+        tensors_v1.push(mk_t(
+            &format!("transformer_blocks.{i}.img_mlp.gate_layer.weight"),
+            vec![9216, 3072],
+        ));
+    }
+    let comp_v1 = Component {
+        name: "transformer".into(),
+        class: ClassRef::new("diffusers", "0", "QwenImageTransformer2DModel"),
+        config: Config::new(),
+        tensors: tensors_v1,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let cfg_v1 = synth_qwen_image_2_config(&comp_v1, &comp_v1.config);
+    assert_eq!(cfg_v1.get("patch_size"), Some(&json!(2)));
+    assert_eq!(cfg_v1.get("in_channels"), Some(&json!(16)));
+    assert_eq!(cfg_v1.get("out_channels"), Some(&json!(16)));
+    assert_eq!(cfg_v1.get("num_layers"), Some(&json!(60)));
+}
