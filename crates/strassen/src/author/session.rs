@@ -1743,13 +1743,15 @@ impl AuthorSession {
         self.backend.drain_ephemeral_keep_pinned();
     }
 
-    /// What `graph` takes on the card with all its weights, inputs and outputs there.
-    pub(crate) fn whole_bytes(&self, graph: &OpGraph) -> AuthorResult<u64> {
+    /// What `graph` takes on the card with all its weights, inputs and outputs there, and how much of it isn't there yet.
+    pub(crate) fn whole_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
         let all = HardwareBudget { usable_vram_bytes: 1 << 50, vram_cap_bytes: None, ..self.spec.hw_budget };
         let whole = compile_plan_for_with_policy(graph, &self.backend, &all, PlanSearchPolicy::default())?;
         let ends = graph.inputs.iter().copied().chain(graph.unique_outputs());
         let ends = ends.filter_map(|value| graph.value_desc(value)?.byte_len().ok()).sum::<u64>();
-        Ok(whole.primary().map_or(u64::MAX, |plan| plan.peak_total_vram_bytes.saturating_add(ends)))
+        let Some(plan) = whole.primary() else { return Ok((u64::MAX, u64::MAX)) };
+        let missing = self.backend.bytes_beside_weights(graph, plan, 0)?;
+        Ok((plan.peak_total_vram_bytes.saturating_add(ends), missing.saturating_add(ends)))
     }
 
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary

@@ -7319,11 +7319,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn room_for_whole(&mut self, graph: &OpGraph, more: u64) -> AuthorResult<bool> {
-        let needed = self.session.whole_bytes(graph)?.saturating_add(more);
-        if needed > self.session.request_spec().hw_budget.effective_cap_bytes() {
+        let (whole, missing) = self.session.whole_bytes(graph)?;
+        if whole.saturating_add(more) > self.session.request_spec().hw_budget.effective_cap_bytes() {
             return Ok(false);
         }
-        let missing = needed.saturating_sub(self.session.backend().resident_pinned_bytes());
+        let missing = missing.saturating_add(more);
         if self.speculative_vram_headroom_bytes().is_none_or(|free| free < missing) {
             self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: missing, aggressive: false });
         }
@@ -8641,6 +8641,36 @@ mod step_sync_tests {
         let (fits, asked) = ask(100 << 20, 512 << 20);
         assert!(fits && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{asked:?}");
         assert_eq!(ask(1 << 30, 1 << 30), (false, vec![]), "what is free now doesn't count");
+    }
+
+    #[test]
+    fn only_the_weights_a_computation_reads_count_as_there() {
+        let store = crate::author::CheckpointWeightStore::new();
+        for key in ["steps.weight", "decoder.weight"] {
+            store.insert_f32("model", key, [64, 64], &[1.0; 4096]).unwrap();
+        }
+        let mut session = test_session();
+        session.backend_mut().set_retain_pinned_within_budget(true);
+        session.rebind_weights(Arc::new(store));
+        let mut asked = Vec::new();
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_speculative_vram_headroom_bytes(Some(0))
+            .with_relieve_vram_cb(|bytes, _| asked.push(bytes));
+        with_request(&mut host, |req| {
+            for key in ["steps", "decoder"] {
+                let ask = |req: &mut Request<'_>| {
+                    let x = TensorDesc::contiguous([1, 64], DType::F32);
+                    assert!(req.room_for_whole(&[("x", x)], 0, |ops, v| ops.linear("steps", v[0], 64)).unwrap());
+                };
+                ask(req);
+                let x = block_on(req.import(HostTensor::from_f32(&[1.0; 64], [1, 64]).unwrap())).unwrap();
+                block_on(req.compute(&x, |ops, v| ops.linear(key, v, 64))).unwrap();
+                ask(req);
+            }
+        });
+        drop(host);
+        let [none, steps, still_steps, both] = asked[..] else { panic!("{asked:?}") };
+        assert_eq!((none - steps, steps, both), (4 * 4096, still_steps, steps), "the decoder's weights aren't the steps'");
     }
 
     #[test]

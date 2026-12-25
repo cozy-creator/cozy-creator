@@ -2015,7 +2015,7 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
             capture_steps += 1;
             for blk_idx in 0..cfg.num_layers {
                 if write_kv {
-                    let mut outs = req
+                    let filled = req
                         .compute_many(
                             &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
                             |ops, (x, ad, c, s)| {
@@ -2037,44 +2037,48 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
                                 Ok(vec![h_out, k_u, v_u])
                             },
                         )
-                        .await?;
-                    let v_u = outs.pop().expect("v_u");
-                    let k_u = outs.pop().expect("k_u");
-                    let next_cur = outs.pop().expect("h_out");
-                    // Drop the previous block's full-sequence activation (`cur`) BEFORE encoding
-                    // and writing `(k_u, v_u)` into `kv_cache`, immediately freeing ~1.5-2.7 GiB
-                    // of VRAM headroom for on-GPU FP8 quantization.
-                    cur = next_cur;
+                        .await;
                     #[cfg(test)]
-                    let written = tests::full_card_at(s_idx, blk_idx).and_then(|()| kv_cache.write_layer(blk_idx, &k_u, &v_u));
-                    #[cfg(not(test))]
-                    let written = kv_cache.write_layer(blk_idx, &k_u, &v_u);
-                    drop((k_u, v_u));
-                    if let Err(err) = written {
+                    let filled = tests::full_card_at(s_idx, blk_idx, "compute").and(filled);
+                    let computed = filled.is_ok();
+                    let kept = filled.and_then(|mut outs| {
+                        let v_u = outs.pop().expect("v_u");
+                        let k_u = outs.pop().expect("k_u");
+                        // Drop the previous block's full-sequence activation (`cur`) BEFORE encoding
+                        // and writing `(k_u, v_u)` into `kv_cache`, immediately freeing ~1.5-2.7 GiB
+                        // of VRAM headroom for on-GPU FP8 quantization.
+                        cur = outs.pop().expect("h_out");
+                        #[cfg(test)]
+                        tests::full_card_at(s_idx, blk_idx, "write")?;
+                        kv_cache.write_layer(blk_idx, &k_u, &v_u)
+                    });
+                    if let Err(err) = kept {
                         give_up(&mut kv_cache, s_idx, err)?;
                         (caches, kv_populated, write_kv) = (false, false, false);
                     }
-                } else {
-                    cur = req
-                        .compute(
-                            &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
-                            |ops, (x, ad, c, s)| {
-                                let (h_out, _) = forward_h3_single_dit_block(
-                                    ops,
-                                    cfg,
-                                    &block_spec,
-                                    blk_idx,
-                                    x,
-                                    ad,
-                                    c,
-                                    s,
-                                    H3BlockKvMode::None,
-                                )?;
-                                Ok(h_out)
-                            },
-                        )
-                        .await?;
+                    if computed {
+                        continue;
+                    }
                 }
+                cur = req
+                    .compute(
+                        &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
+                        |ops, (x, ad, c, s)| {
+                            let (h_out, _) = forward_h3_single_dit_block(
+                                ops,
+                                cfg,
+                                &block_spec,
+                                blk_idx,
+                                x,
+                                ad,
+                                c,
+                                s,
+                                H3BlockKvMode::None,
+                            )?;
+                            Ok(h_out)
+                        },
+                    )
+                    .await?;
             }
             if write_kv {
                 kv_populated = true;
@@ -2084,7 +2088,7 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
                 kv_cache.prefetch_layer(0)?;
                 for blk_idx in 0..cfg.num_layers {
                     #[cfg(test)]
-                    tests::full_card_at(s_idx, blk_idx)?;
+                    tests::full_card_at(s_idx, blk_idx, "read")?;
                     let (k_u, v_u) = kv_cache.read_layer(blk_idx)?;
                     if blk_idx + 1 < cfg.num_layers {
                         kv_cache.prefetch_layer(blk_idx + 1)?;
@@ -3649,12 +3653,12 @@ mod tests {
     }
 
     thread_local! {
-        /// The step and the block at which the card turns out to be fuller than was counted.
-        static FULL_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+        /// The step, the block and what it is about to do when the card turns out to be fuller than was counted.
+        static FULL_AT: std::cell::Cell<Option<(usize, usize, &'static str)>> = const { std::cell::Cell::new(None) };
     }
 
-    pub(super) fn full_card_at(step: usize, block: usize) -> AuthorResult<()> {
-        if FULL_AT.get() != Some((step, block)) {
+    pub(super) fn full_card_at(step: usize, block: usize, doing: &'static str) -> AuthorResult<()> {
+        if FULL_AT.get() != Some((step, block, doing)) {
             return Ok(());
         }
         FULL_AT.set(None);
@@ -3963,10 +3967,10 @@ mod tests {
             let with_cache = run(8, &as_shipped);
             assert_ne!(with_cache, whole_steps, "fold={fold}: the card has room for the model, a step and the cache");
             assert_eq!(run(6, &as_shipped), whole_steps, "fold={fold}: this one hasn't");
-            // It has by the count, but is full when the second block writes its keys and values, or reads them.
-            for step in 0..2 {
-                FULL_AT.set(Some((step, 1)));
-                assert_eq!(run(8, &as_shipped), whole_steps, "fold={fold}: the video goes on without the cache");
+            // It has by the count, but is full when the second block is computed, writes its keys and values, or reads them.
+            for (step, doing) in [(0, "compute"), (0, "write"), (1, "read")] {
+                FULL_AT.set(Some((step, 1, doing)));
+                assert_eq!(run(8, &as_shipped), whole_steps, "fold={fold}, {doing}: the video goes on without the cache");
                 assert_eq!(FULL_AT.get(), None);
             }
 
