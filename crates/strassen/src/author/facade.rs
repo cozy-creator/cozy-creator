@@ -3289,9 +3289,10 @@ impl<'r> Request<'r> {
     }
 
     /// How many tokens the conversation in `s`, which `model` just answered, can grow to on this
-    /// machine: what the model can read, or less where the card would run out first. Counted is all
-    /// the card could give it, since what other models and conversations hold makes room. A longer
-    /// one that goes on from an answer is refused ([`AuthorError::ContextLengthExceeded`]).
+    /// machine: what the model can read, or less where the card would run out first, which isn't
+    /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
+    /// what other models and conversations hold makes room. A longer one is refused
+    /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
     pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<usize>> {
         crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, s.consumed())
     }
