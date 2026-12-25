@@ -7,15 +7,18 @@ for kind in os.environ.get("KINDS", "encrypted plain").split():
         for side in SIDES:
             plain = kind == "plain"; tag = f"{side}, {kind}, {turn}"; h = HOMES[side]; disk = Disk(f"s{side}{kind}{turn}"); h.start(); p = Project(h, f"{side}-{kind}-{turn}", plain); p.plain = plain; root = p.dir if plain else p.view(); log = root / "project.db-wal"; saved, refused, names = [], [], iter(range(10**6))
             def more(size=700): n = f"e{next(names)}"; c, said = edit(p, n, size); (refused if c else saved).append(n); return n, c, said if c else ""
+            page = CHROME.new_page(viewport={"width": 1440, "height": 900}); page.goto(p.cozy("open", "--json").json()["url"]); time.sleep(2)
             for _ in range(6): more()
             bad = []
             while not bad:
-                subprocess.run(["sync"]); end, size = ending_of(log); begin = end // 4096
+                subprocess.run(["sync"]); end, size = ending_of(log)
+                if isinstance(end, str): say("  no log yet:", end); more(); continue
+                begin = end // 4096
                 if plain: stored, first, last = [log], begin * 4096, size
                 else: want = 16 + size // 4096 * 4124 + (size % 4096 + 28 if size % 4096 else 0); stored = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]; first, last = ((16 + begin * 4124) // 4096 + 1) * 4096, want // 4096 * 4096
                 bad = places(stored[0], first, last) if len(stored) == 1 else []
                 bad or more()
-            before = lost(); disk.set(bad); met = [more() for _ in range(3)]; drop(); disk.set([]); hit = len(lost()) - len(before); after = [more() for _ in range(3)]
+            before = lost(); disk.set(bad); met = [more() for _ in range(3)]; drop(); disk.set([]); hit = len(lost()) - len(before); after = [more() for _ in range(3)]; page.screenshot(path=str(SHOTS / f"{side}-{kind}-{turn}-refused.png")); say("  the page says after the refused save:", re.sub(r"\s+", " ", page.evaluate("document.body.innerText"))[:500]); page.close()
             say(f"{tag}: the kernel says {hit} errors; while the disk refuses {met}; on the sound disk again {after}"); check(f"{tag}: the disk refused a write", hit > 0)
             o = None if plain else p.lock(); o and say(f"  lock: {o.code} {(o.out + o.err)[-500:]}"); o = h.cozy("restart", timeout=120); say("  cozy restart:", o.code)
             if not plain: o = p.unlock(); say(f"  unlock: {o.code} {(o.out + o.err)[-900:]}")
