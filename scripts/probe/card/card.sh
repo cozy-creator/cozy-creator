@@ -14,7 +14,7 @@ asks() {
 }
 logs() { find $H/.cozy /tmp/cozy-journeys -name '*.log*' -size +0 2>/dev/null | while read -r at; do echo "--- $at"; tail -c 30000 "$at"; done > "$O/$name.logs.txt"; }
 stops() { kill $G; echo "$1"; [ ! -e "$O/$name/chat.json" ] || mv "$O/$name/chat.json" "$O/$name/not-counted.json"; logs; exit "$2"; }
-# Only this arm's engine counts, by the commit that a run's own record names.
+# Only this arm's engine counts, by the program that runs and the commit that a run's record and the report name.
 want=$(/opt/fit/$arm/bin/cozy --version | sed 's/.*+g//')
 is() { case "$1" in "$want"*) echo "The engine is $1, the $arm's";; *) stops "WRONG ENGINE: $1 instead of the $arm's $want" 4;; esac; }
 # Every phase begins alike: nothing of the one before runs, and the card is empty.
@@ -33,7 +33,10 @@ opens() {
     echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
     fit "time timeout ${minutes}m cozy run $(of 2) --on local --input $O/hello.json" 2>&1 | tee "$O/$name.hello.txt"
     local run; run=$(grep -m1 -oE '^run [A-Z0-9]+-[0-9]+' "$O/$name.hello.txt" | cut -d' ' -f2)
-    is "$(fit "cozy run show $run --json --full" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["measurements"]["software"]["engine_commit"])')"
+    local pid exe commit; for pid in $(pgrep -u $U); do
+        exe=$(readlink /proc/$pid/exe); case $exe in */cozy) echo "$exe: $(tr '\0' ' ' < /proc/$pid/cmdline | cut -c1-60)"; [ "$exe" = "/opt/fit/$arm/bin/cozy" ] || stops "WRONG ENGINE: $exe" 4;; esac; done
+    commit=$(fit "cozy run show $run --json --full" | python3 -I -c 'import json,sys; print(((json.load(sys.stdin).get("measurements") or {}).get("software") or {}).get("engine_commit") or "")')
+    [ -z "$commit" ] || is "$commit"
 }
 # The rental's own models, linked, so that what it has isn't downloaded again. They have to be complete.
 links() {

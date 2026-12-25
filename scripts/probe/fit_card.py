@@ -30,7 +30,7 @@ wants = {arm: subprocess.run([f"/opt/fit/{arm}/bin/cozy", "--version"], capture_
 for arm in ("base", "head"):
     out = T / "short/out"; said = (out / f"plain-9b-{arm}--1.txt").read_text(); say(said[:1500])
     check(f"{arm}: its report is home and names its own engine", (engine(out / f"plain-9b-{arm}--1/chat.json") or "").startswith(wants[arm]), engine(out / f"plain-9b-{arm}--1/chat.json"))
-    check(f"{arm}: the engine was checked before and after", said.count(f"the {arm}'s") == 2)
+    check(f"{arm}: the engine was checked before and after", f"the {arm}'s" in said and f"/opt/fit/{arm}/bin/cozy: " in said)
 said = (T / "short/out/knows-9b-head.txt").read_text(); say(said[-900:]); check("what a model knows after a summary was asked", (T / "short/out/knows-9b-head/knows.json").exists())
 check("the two builds differ", wants["head"] != wants["base"], wants)
 chats = json.loads((T / "short/out/outgrown-qwen4-head-10GiB/chats.json").read_text()); check("the long chat is home, with its summaries", any(made["summed"] for project in chats.values() for chat in project.values() for made in chat.values()))
