@@ -6508,6 +6508,25 @@ fn bring_back<'r>(host: &mut (dyn RequestHost + '_), session: &mut Session<'r>, 
     host.bring_back(&kept)
 }
 
+/// Gets ready all that a step keeps, its copies too. Says whether that took memory. If it fails it can be asked again.
+fn ready_kept<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    head: bool,
+    kept: &[Kept],
+    cap: usize,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<bool> {
+    let mut fresh = false;
+    for (key, desc) in kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
+        if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
+            session.copies.insert(key, private_copy(host, desc, 0, None, wrap)?);
+            fresh = true;
+        }
+    }
+    Ok(ready_state(host, session.state_read_by(head)?, kept, cap, wrap)? || fresh)
+}
+
 /// The graph of a step that reads `rows` tokens of a prompt with room for `room` tokens, as a card runs it.
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(private_interfaces)]
@@ -6768,7 +6787,7 @@ fn is_own(host: &(dyn RequestHost + '_), value: &Tensor<'_>) -> bool {
 
 /// The most that `run_step` takes at a time, beside what is there, to get ready what a step keeps with room for `cap`
 /// tokens. Rows of the session's own grow where they are. Anything else gets a buffer of its own, one after another, and
-/// frees the one it replaces if that is the session's own.
+/// frees the one it replaces unless another session reads that: a saved prefix can leave the card.
 fn missing_state<'r>(
     host: &(dyn RequestHost + '_),
     state: Option<&State<Tensor<'r>>>,
@@ -6787,12 +6806,13 @@ fn missing_state<'r>(
         if now.is_some_and(|now| *now.desc() == desc) && (own || shared_too) {
             continue;
         }
-        let replaced = match now.filter(|_| own) {
+        let replaces = |now: &&Tensor<'_>| own || now.interest_count() == 1 && host.is_only_handle(now.handle_id());
+        let replaced = match now.filter(replaces) {
             Some(now) => now.desc().byte_len()? as i64,
             None => 0,
         };
         taken += desc.byte_len()? as i64;
-        most = most.max(if grows { taken - replaced } else { taken });
+        most = most.max(if grows && own { taken - replaced } else { taken });
         taken -= replaced;
     }
     Ok(most as u64)
@@ -6901,14 +6921,10 @@ fn run_step<'r>(
             Some(strides) if copies => Some(Undo::Copies(strides)),
             _ => Some(Undo::Before(session.state_read_by(head)?.latest())),
         };
-        let mut fresh = false;
-        for (key, desc) in recorded.kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
-            if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
-                session.copies.insert(key, private_copy(host, desc, 0, None, wrap)?);
-                fresh = true;
-            }
-        }
-        fresh |= ready_state(host, session.state_read_by(head)?, &recorded.kept, cap, wrap)?;
+        let mut fresh = match ready_kept(host, session, head, &recorded.kept, cap, wrap) {
+            Err(err) if host.fewer_expert_slots(&err) => continue,
+            ready => ready?,
+        };
         let next_head = match step.draft {
             // What fails here fails in the head's own step too, which an answer can do without.
             DraftPolicy::Force(_) => head_step(host, session, model, step, &recorded, cap, direct, wrap).ok().flatten(),

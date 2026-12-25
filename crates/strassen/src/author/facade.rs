@@ -1355,6 +1355,10 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
+    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
+    fn is_only_handle(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
@@ -7120,6 +7124,11 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn is_only_handle(&self, handle_id: u64) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else { return false };
+        self.handles.values().filter(|other| other.id() == dev_id.id()).count() == 1
+    }
+
     fn is_handle_cuda_resident(&self, handle_id: u64) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -7270,6 +7279,7 @@ impl RequestHost for SessionRequestHost<'_> {
             drafted,
             self.encoder_parent.as_deref_mut(),
         )?;
+        self.session.expert_fit.steps += 1;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;

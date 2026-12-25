@@ -1157,7 +1157,7 @@ struct CudaExecState {
     pinned: PinnedWeightCache<PinnedWeightBuf>,
     pinned_epoch: u64,
     expert_run: RunMark,
-    // Experts of layers that are getting another number of slots.
+    // Experts of layers that are getting another number of slots, or are streamed for now.
     experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
@@ -1482,6 +1482,9 @@ pub struct LiveExecBackend {
     retain_pinned_within_budget: bool,
     /// Tensors of the running requests, which stay on the card while experts or blocks can make way for a step.
     pub(crate) running: BTreeSet<u64>,
+    /// Whether layers are streamed for now whose experts are to come back.
+    #[cfg(feature = "cuda")]
+    pub(crate) experts_streamed: bool,
     // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
     // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
     engine: Arc<Engine>,
@@ -1549,6 +1552,8 @@ impl LiveExecBackend {
             active_direct_input_ids: BTreeSet::new(),
             retain_pinned_within_budget: false,
             running: BTreeSet::new(),
+            #[cfg(feature = "cuda")]
+            experts_streamed: false,
             engine,
         }
     }
@@ -1822,6 +1827,18 @@ impl LiveExecBackend {
             return state.pinned.step();
         }
         self.cpu_pinned.step()
+    }
+
+    /// Moves tensors that the running request doesn't keep, such as a saved chat, to RAM if a step that needs `bytes` has no
+    /// room beside the weights. Only language models say what they keep.
+    pub(crate) fn idle_tensors_make_way(&mut self, bytes: u64) {
+        let beyond = self.beyond_limit(bytes);
+        if beyond > 0 && self.retain_pinned_within_budget && !self.running.is_empty() {
+            let running = self.running.clone();
+            if let Err(error) = self.move_idle_tensors(beyond, &BTreeSet::new(), &running, &mut 0) {
+                tracing::warn!("idle tensors stay on the GPU: {error}");
+            }
+        }
     }
 
     /// How much `bytes` more would be past the limit, beside the weights and tensors on the device. That much of the
@@ -10793,8 +10810,11 @@ impl LiveExecBackend {
                 if let Ok(mut guard) = state.cached_ggml_f32_act.lock() {
                     *guard = None;
                 }
-                if clear_pinned && target == usize::MAX {
+                if clear_pinned {
+                    // An idle model's needn't wait there.
                     state.experts_in_ram.clear();
+                }
+                if clear_pinned && target == usize::MAX {
                     state.pinned.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();
