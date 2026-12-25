@@ -311,7 +311,6 @@ fn make_invoke(request_id: &str, construction: &str, spool: std::path::PathBuf, 
         store: None,
         target_devices: Vec::new(),
         project_scope: None,
-        job_id: None,
         attempt_id: None,
         scope_id: None,
         worker_incarnation: 0,
@@ -1013,7 +1012,6 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -1035,7 +1033,7 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
         let val: Value = serde_json::from_slice(&raw).unwrap();
         if val.get("event").and_then(Value::as_str) == Some("request") {
             let seq = val["seq"].as_u64().unwrap();
-            assert_eq!(val["kind"].as_str(), Some("child_call"));
+            assert_eq!((val["kind"].as_str(), val["request_id"].as_str()), (Some("child_call"), Some("w2w-req-1")));
             observed_call = Some(val);
             let mut ans = Answer::ok(seq);
             ans.state = "succeeded".into();

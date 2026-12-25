@@ -1211,7 +1211,7 @@ fn canonical_digest(value: serde_json::Value) -> io::Result<String> {
 
 fn prepare_request(record: &Execution, plan: &Plan, project_scope: Option<String>) -> PrepareRequest {
     PrepareRequest {
-        request_id: record.id.clone(),
+        request_id: String::new(),
         construction: plan.construction.clone(),
         entrypoint: plan.entrypoint.clone(),
         payload: executor_api::Json(record.invocation.input.clone()),
@@ -3304,10 +3304,7 @@ impl Pool {
         });
         self.scheduler.submit_job(
             spec,
-            JobMeta {
-                request_id: preparation.map(|p| p.id().to_owned()).unwrap_or_default(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::OnDispatch(Box::new(move |res| {
                 let _ = tx.send(res);
             })),
@@ -4760,7 +4757,6 @@ impl Pool {
             run_key: Some(run_key),
             parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
             ancestor_run_keys: ancestor_run_keys(engine, record),
-            request_id: run_id.clone(),
         };
         self.scheduler.submit_job(
             spec,
@@ -5011,7 +5007,6 @@ impl Pool {
                         run_key: Some(RunKey::new(scope, id)),
                         parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
                         ancestor_run_keys: ancestor_run_keys(engine, &record),
-                        request_id: id.to_owned(),
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.scheduler.submit_job(retry_spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
@@ -5253,7 +5248,7 @@ impl Pool {
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
             )?,
-            request_id: id.into(),
+            request_id: String::new(),
             construction: plan.construction.clone(),
             entrypoint: plan.entrypoint.clone(),
             spool: spool.clone(),
@@ -5275,7 +5270,6 @@ impl Pool {
             store: private_store,
             target_devices: vec![0],
             project_scope,
-            job_id: Some(job_id),
             attempt_id: Some(executor_api::AttemptId(u64::from(record.attempt.max(1)))),
             scope_id: Some(self.job_scope_id(engine, &record)),
             worker_incarnation: hello.worker_incarnation,
@@ -5370,9 +5364,7 @@ impl Pool {
                     crate::private_io::within(pr.clone(), || {
                         // A hundred a second, and none says anything of the host's memory.
                         if let (device_executor::Kind::Text, Some(text)) = (frame.kind, &frame.text) {
-                            if frame.request_id.is_empty() || frame.request_id == id {
-                                engine.observe_text(&id, text);
-                            }
+                            engine.observe_text(&id, text);
                             return;
                         }
                         if let Some(h) = &host {
@@ -5381,9 +5373,7 @@ impl Pool {
                         if let (device_executor::Kind::Preview, Some(preview)) =
                             (frame.kind, &frame.preview)
                         {
-                            if frame.request_id.is_empty() || frame.request_id == id {
-                                let _ = engine.observe_preview(&id, preview);
-                            }
+                            let _ = engine.observe_preview(&id, preview);
                             return;
                         }
                         let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -5476,7 +5466,6 @@ impl Pool {
             .then(|| fs::metadata(primary_root.join("stderr.log")).map_or(0, |m| m.len()))
             .unwrap_or(0);
         let payload = GangInvokePayload {
-            request_id: id.to_owned(),
             construction: plan.construction.clone(),
             start_template,
             load_template: Some(load_template),
@@ -5791,15 +5780,16 @@ impl Pool {
                 }
             }
         }
+        let request = grant.as_ref().map_or_else(|| self.host_budget.alloc_job_id(), |g| g.job_id).to_string();
         let cancellation = Mutex::new(None::<Cancellation>);
         let stops = |cancel: Cancellation| {
-            cancel.serve(id);
+            cancel.serve(&request);
             *cancellation.lock().unwrap() = Some(cancel.clone());
-            let (request, calls) = (id.to_owned(), calls.map(Arc::downgrade));
+            let (id, request, calls) = (id.to_owned(), request.clone(), calls.map(Arc::downgrade));
             Arc::new(move || {
                 let canceled = cancel.cancel(&request);
                 if let Some(calls) = calls.as_ref().and_then(Weak::upgrade) {
-                    calls.stop_children(&request);
+                    calls.stop_children(&id);
                 }
                 canceled
             })
@@ -5860,6 +5850,7 @@ impl Pool {
         let res = self.run_standalone_call(
             engine,
             id,
+            &request,
             &held,
             &plan,
             &mut worker,
@@ -6054,6 +6045,7 @@ impl Pool {
         &self,
         engine: &Arc<Engine>,
         id: &str,
+        request: &str,
         held: &HeldGeneration,
         plan: &Plan,
         worker: &mut StandaloneWorker,
@@ -6283,7 +6275,7 @@ impl Pool {
             .or_else(|| engine.current_vault_scope().filter(|s| !s.is_empty()))
             .or_else(|| record.invocation.project_scope.clone().filter(|s| !s.is_empty()));
         let prepared = worker.executor.command(
-            &Command::PrepareRequest(prepare_request(&record, plan, project_scope.clone())),
+            &Command::PrepareRequest(PrepareRequest { request_id: request.into(), ..prepare_request(&record, plan, project_scope.clone()) }),
             &mut callbacks,
         )?;
         if !prepared.ok {
@@ -6386,8 +6378,8 @@ impl Pool {
         if degree > 0 && !worker.kernels_absent.is_empty() {
             crate::slowed::without_kernels(engine, id, &worker.kernels_absent);
         }
-        let stoppable = worker.executor.stoppable(id);
-        engine.watch_previews(id, worker.executor.previews(id));
+        let stoppable = worker.executor.stoppable(request);
+        engine.watch_previews(id, worker.executor.previews(request));
         if degree > 0 {
             self.invoked(run_key.clone());
         }
@@ -6408,7 +6400,7 @@ impl Pool {
         let invoke_lease_guard = self.worker_leases.acquire_scoped_lease(
             &standalone_owner,
             Some(worker.executor.birth.pid),
-            &format!("invoke-{id}"),
+            &format!("invoke-{request}"),
             &extra_digests,
         )?;
         let mut invoke_store_leases = Vec::new();
@@ -6436,7 +6428,7 @@ impl Pool {
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
             )?,
-            request_id: id.into(),
+            request_id: request.into(),
             construction: construction.clone(),
             entrypoint: plan.entrypoint.clone(),
             spool: spool.clone(),
@@ -6458,7 +6450,6 @@ impl Pool {
             store,
             target_devices: if degree > 0 { vec![0] } else { Vec::new() },
             project_scope,
-            job_id: Some(self.host_budget.alloc_job_id()),
             attempt_id: Some(executor_api::AttemptId(u64::from(record.attempt.max(1)))),
             scope_id: Some(self.job_scope_id(engine, &record)),
             worker_incarnation: worker.executor.hello.worker_incarnation,
@@ -6612,7 +6603,6 @@ impl Pool {
                 })
                 .collect();
             let payload = GangInvokePayload {
-                request_id: format!("prewarm:{}", plan.id),
                 construction: plan.construction.clone(),
                 start_template: Start {
                     devices: "0".into(),
@@ -6675,7 +6665,6 @@ impl Pool {
                     store: None,
                     target_devices: vec![0],
                     project_scope: None,
-                    job_id: None,
                     attempt_id: None,
                     scope_id: None,
                     worker_incarnation: 0,
@@ -6730,6 +6719,7 @@ impl Pool {
             self.spawn_standalone_worker(engine, held, &plan, start, 1, |_, _| Ok(()))?;
         let res = self.run_standalone_call(
             engine,
+            "",
             "",
             held,
             &plan,
@@ -6819,7 +6809,6 @@ impl Pool {
                         spec,
                         JobMeta {
                             root_key: Some(root),
-                            request_id: owner.clone(),
                             ..Default::default()
                         },
                         JobAction::OnDispatch(Box::new(move |res| {
@@ -8159,19 +8148,15 @@ impl Services for Callbacks<'_> {
     }
     fn progress(&mut self, frame: &Frame) {
         if let (device_executor::Kind::Text, Some(text)) = (frame.kind, &frame.text) {
-            if frame.request_id.is_empty() || frame.request_id == self.id {
-                self.engine.observe_text(self.id, text);
-            }
+            self.engine.observe_text(self.id, text);
             return;
         }
         if let Some(host) = self.host {
             host.nudge();
         }
         if let (device_executor::Kind::Preview, Some(preview)) = (frame.kind, &frame.preview) {
-            if frame.request_id.is_empty() || frame.request_id == self.id {
-                if let Err(error) = self.engine.observe_preview(self.id, preview) {
-                    tracing::warn!("run {}: its preview: {error}", self.id);
-                }
+            if let Err(error) = self.engine.observe_preview(self.id, preview) {
+                tracing::warn!("run {}: its preview: {error}", self.id);
             }
             return;
         }
@@ -9812,7 +9797,7 @@ mod option_b_pool_tests {
         use crate::scheduler::shell::{SpawnedWorker, WorkerExitEvidence, WorkerSpawner};
         use std::{collections::VecDeque, os::unix::process::ExitStatusExt, sync::atomic::AtomicU64};
 
-        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Arc<Mutex<BTreeSet<(u64, String)>>>, root: PathBuf }
+        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Arc<Mutex<BTreeSet<(u64, String)>>>, asked: Arc<Mutex<Vec<String>>>, root: PathBuf }
         impl WorkerSpawner for CrashSpawner {
             fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
             fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
@@ -9823,7 +9808,7 @@ mod option_b_pool_tests {
                 fs::create_dir_all(&worker_root)?;
                 let mock_exit = Arc::new(Mutex::new(None::<WorkerExitEvidence>));
                 let (mock_thr, stderr_path) = (Arc::clone(&mock_exit), worker_root.join("stderr.log"));
-                let crash_load = Arc::clone(&self.crash_load);
+                let (crash_load, asked) = (Arc::clone(&self.crash_load), Arc::clone(&self.asked));
                 std::thread::spawn(move || {
                     let mut reader = crate::seam::FrameReader::default();
                     let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
@@ -9842,8 +9827,9 @@ mod option_b_pool_tests {
                                 break;
                             }
                             executor_api::Command::Load(_) => { let _ = send(&executor_api::Frame { reply: "load".into(), ok: true, quiescent: true, ..Default::default() }); }
-                            executor_api::Command::PrepareRequest(p) => { let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::PrepareRequest(p) => { asked.lock().unwrap().push(p.request_id.clone()); let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
                             executor_api::Command::Invoke(inv) => {
+                                asked.lock().unwrap().push(inv.request_id.clone());
                                 let body = br#"{"outputs":{}}"#;
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                                 let _ = send(&executor_api::Frame {
@@ -9874,6 +9860,7 @@ mod option_b_pool_tests {
             inc: AtomicU64::new(0),
             fail_spawns: Mutex::new(VecDeque::from(["ETXTBSY: text file busy".to_owned(), "ETXTBSY: text file busy".to_owned()])),
             crash_load: Arc::new(Mutex::new(BTreeSet::new())),
+            asked: Default::default(),
             root: dir.path().join("workers"),
         });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&spawner) as Arc<dyn WorkerSpawner>)).expect("pool");
@@ -9949,6 +9936,11 @@ mod option_b_pool_tests {
         let r_retry_ok = submit("run-retry-h3", "c-h3");
         assert_eq!(r_retry_ok.state, State::Completed, "reused worker Load EOF must retry once on fresh incarnation: {:?}", r_retry_ok.failure);
         assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, live_inc + 2);
+        // The retry is a job of its own, prepared and invoked by its own id.
+        let asked = spawner.asked.lock().unwrap();
+        let [warmed, warm, prepared, invoked] = asked.last_chunk().unwrap();
+        assert!(warmed == warm && prepared == invoked && warm != prepared, "{asked:?}");
+        drop(asked);
         pool.stop().expect("stop pool");
     }
 
@@ -11307,6 +11299,138 @@ mod option_b_pool_tests {
         assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, 1);
         assert_eq!(*sp.scopes.lock().unwrap(), vec![Some(s_a1), Some(s_b), Some(s_a1)]);
         pool.stop().expect("stop pool");
+    }
+
+    /// A worker that takes two calls at once and keeps what it holds of each by the id it was given, as `cozy-runtime` does.
+    #[cfg(unix)]
+    struct TwoCallsSpawner {
+        inc: std::sync::atomic::AtomicU64,
+        root: PathBuf,
+        /// Lets it answer the calls it has, the last first.
+        answer: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    #[cfg(unix)]
+    impl crate::scheduler::shell::WorkerSpawner for TwoCallsSpawner {
+        fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
+        fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<crate::scheduler::shell::SpawnedWorker>> {
+            use executor_api::{Command, Frame, Outcome, ResultRef};
+            let (engine_stream, mut commands) = platform::ipc::pair()?;
+            let (writer, peer) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), Arc::new(Mutex::new(commands.try_clone()?)));
+            fs::create_dir_all(&self.root)?;
+            let send = move |frame: Frame| { let _ = crate::seam::write_body(&mut peer.lock().unwrap(), &serde_json::to_vec(&frame).unwrap()); };
+            let ended = |id: &str, terminal: &str, prompt: &str| {
+                let body = serde_json::to_vec(&serde_json::json!({"text": prompt})).unwrap();
+                let result = (terminal == "succeeded").then(|| ResultRef::from_canonical_bytes(format!("sha256:{}", tensorfs::sha256::hex_digest(&body)), &body));
+                Frame { reply: "invoke".into(), request_id: id.into(), ok: true, quiescent: true, outcome: Some(Outcome { terminal: terminal.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: result, ..Frame::default() }
+            };
+            // The calls that run: each one's id, and the prompt prepared for it.
+            let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            if let Some(answer) = self.answer.lock().unwrap().take() {
+                let (calls, send) = (calls.clone(), send.clone());
+                std::thread::spawn(move || while answer.recv().is_ok() {
+                    for (id, prompt) in calls.lock().unwrap().drain(..).rev() { send(ended(&id, "succeeded", &prompt)); }
+                });
+            }
+            std::thread::spawn(move || {
+                let mut reader = crate::seam::FrameReader::default();
+                let (mut prepared, mut preparing) = (BTreeMap::<String, String>::new(), vec![]);
+                while let Ok(Some(raw)) = reader.read_body(&mut commands) {
+                    match Command::decode(&raw).unwrap() {
+                        Command::Start(_) => send(Frame { reply: "start".into(), ok: true, quiescent: true, ..Frame::default() }),
+                        Command::Load(_) => send(Frame { reply: "load".into(), ok: true, quiescent: true, ..Frame::default() }),
+                        Command::PrepareRequest(call) => {
+                            prepared.insert(call.request_id.clone(), call.payload.0["prompt"].as_str().unwrap().to_owned());
+                            preparing.push(call.request_id);
+                            if preparing.len() == 2 {
+                                for id in preparing.drain(..) { send(Frame { reply: "prepare_request".into(), request_id: id, ok: true, quiescent: true, ..Frame::default() }); }
+                            }
+                        }
+                        Command::Invoke(call) => {
+                            let mut calls = calls.lock().unwrap();
+                            calls.push((call.request_id.clone(), prepared.remove(&call.request_id).unwrap_or_else(|| "nothing prepared".into())));
+                            if calls.len() == 2 {
+                                for (id, prompt) in calls.iter() {
+                                    let text = executor_api::TextFrame { output: "text".into(), delta: prompt.clone(), ..Default::default() };
+                                    send(Frame { event: Some(executor_api::Event::Progress), kind: device_executor::Kind::Text, request_id: id.clone(), text: Some(text), ..Frame::default() });
+                                }
+                            }
+                        }
+                        Command::Cancel(call) => calls.lock().unwrap().retain(|(id, prompt)| {
+                            let runs_on = *id != call.request_id;
+                            if !runs_on { send(ended(id, "canceled", prompt)); }
+                            runs_on
+                        }),
+                        _ => {}
+                    }
+                }
+            });
+            let hello = executor_api::Hello { option_b_worker: 1, concurrent_llm: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() };
+            Ok(Some(crate::scheduler::shell::SpawnedWorker::new(hello, engine_stream, writer, Some(42_000 + inc as u32), None, self.root.clone(), None, None)))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calls_a_worker_answers_at_once_each_get_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-two-calls".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
+        let (answer, answers) = std::sync::mpsc::channel();
+        let spawner = Arc::new(TwoCallsSpawner { inc: Default::default(), root: dir.path().join("w"), answer: Mutex::new(Some(answers)) });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
+        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).unwrap();
+        let scopes = ["project:a", "project:b"];
+        for (scope, key) in scopes.iter().zip([[0x11; 32], [0x22; 32]]) { engine.sealed_vault().unwrap().unlock_scope(scope, key, "u").unwrap(); }
+        let bin = dir.path().join("stub-runtime");
+        fs::write(&bin, b"stub").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (gens, generation) = (dir.path().join("gens"), "88888888888888888888888888888888");
+        let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "ask", "models": []}]});
+        crate::published::publish_native_generation(&gens, generation, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens).unwrap();
+        let wait = |what: &str, pred: &dyn Fn() -> bool| {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !pred() { assert!(Instant::now() < until, "{what}"); std::thread::sleep(std::time::Duration::from_millis(10)); }
+        };
+        wait("the worker is up", &|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_pid.is_some()));
+        let asks = |scope: &str, round: &str| crate::sealed_vault::within_scope(scope.into(), || {
+            let held = catalog.resolve(generation).unwrap();
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "ask".into(), generation: generation.into(), gpus: 1, input: serde_json::json!({"prompt": format!("{round} of {scope}")}), ..Default::default() };
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: round, digest: &format!("sha256:{round}"), invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
+            let mut plan = Plan { id: "p".into(), construction: "llm".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "ask".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            let run = engine.bind_prepared(&run.id, run.invocation, &plan.id, Default::default(), None).unwrap();
+            let spec = JobSpec { concurrency: api::ConcurrencyMode::Multiplexed, ..pool.build_job_spec(&engine, &run, &held, &plan) };
+            pool.submit_gpu_run(&engine, &run, held, plan, spec, None).unwrap();
+            run.id
+        });
+        let of = |scope: &str, id: &str| crate::sealed_vault::within_scope(scope.into(), || engine.get(id).unwrap());
+        let ends = |scope: &str, id: &str, state: State| wait(&format!("{scope}'s run {id} is {:?}, not {state:?}: {:?}", of(scope, id).state, of(scope, id).failure), &|| of(scope, id).state == state);
+        let heard = |scope: &str, id: &str| crate::sealed_vault::within_scope(scope.into(), || engine.texts_after(id, &mut BTreeMap::new()).into_iter().map(|(_, _, text)| text).collect::<String>());
+        let hear_their_own = |ids: &[String; 2], round: &str| for (scope, id) in scopes.iter().zip(ids) {
+            wait(&format!("{scope} hears {:?}", heard(scope, id)), &|| heard(scope, id) == format!("{round} of {scope}"));
+        };
+
+        let ids = scopes.map(|scope| asks(scope, "first"));
+        assert_eq!(ids[0], ids[1]);
+        hear_their_own(&ids, "first");
+        answer.send(()).unwrap();
+        for (scope, id) in scopes.iter().zip(&ids) {
+            ends(scope, id, State::Completed);
+            assert_eq!(of(scope, id).result.unwrap().value["text"], format!("first of {scope}"));
+        }
+
+        let ids = scopes.map(|scope| asks(scope, "second"));
+        assert_eq!(ids[0], ids[1]);
+        hear_their_own(&ids, "second");
+        crate::sealed_vault::within_scope(scopes[0].into(), || engine.cancel(&ids[0], "u").unwrap());
+        ends(scopes[0], &ids[0], State::Canceled);
+        assert_eq!(of(scopes[1], &ids[1]).state, State::Running);
+        answer.send(()).unwrap();
+        ends(scopes[1], &ids[1], State::Completed);
+        assert_eq!(of(scopes[1], &ids[1]).result.unwrap().value["text"], format!("second of {}", scopes[1]));
+        pool.stop().unwrap();
     }
 
     #[cfg(unix)]

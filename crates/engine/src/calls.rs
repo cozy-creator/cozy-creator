@@ -1635,9 +1635,6 @@ const STAGE_CHARS: usize = 1000;
 /// One progress frame of run `id`'s executor: a package log line, or its stage, with its steady
 /// step time (the child call's it relays, when it is one, and that call's download bytes).
 pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str, seen: &mut Seen, frame: &Frame, caller: Option<&Caller>) {
-    if !(frame.request_id.is_empty() || frame.request_id == id) {
-        return;
-    }
     if let Some((level, text)) = frame.log() {
         let _ = engine.append_package_log(id, level, &text);
         return;
@@ -4304,7 +4301,7 @@ mod cl1495_fast_package_calls_tests {
             "locking sealed vault scope must purge all scope blobs"
         );
         assert!(
-            vengine.vault_scope_for_run(&vchild_id).is_none(),
+            crate::sealed_vault::within_scope(scope_id.into(), || vengine.get(&vchild_id)).is_err(),
             "locking sealed vault scope must purge RunTable entries"
         );
     }

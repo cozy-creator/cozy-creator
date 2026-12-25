@@ -100,7 +100,6 @@ pub(crate) struct JobMeta {
     /// spawned across intermediate deviceless CPU workflows still link back to their parked GPU
     /// ancestor (`GEMINI-NEXT-11` §4 #5 Hang 1).
     pub(crate) ancestor_run_keys: Vec<RunKey>,
-    pub(crate) request_id: String,
 }
 
 /// Progress callback invoked from a worker's dedicated reader thread during an active `Invoke`.
@@ -168,7 +167,6 @@ impl std::error::Error for WorkerCallError {}
 
 /// Complete execution payload for a Strassen Option B gang job (`world_size >= 1`).
 pub(crate) struct GangInvokePayload {
-    pub(crate) request_id: String,
     pub(crate) construction: String,
     pub(crate) start_template: Start,
     pub(crate) load_template: Option<Load>,
@@ -601,8 +599,8 @@ impl WorkerClient {
     }
     fn cmd_request_id(cmd: &WireCommand) -> Option<String> {
         match cmd {
-            WireCommand::PrepareRequest(p) if !p.request_id.is_empty() => Some(p.request_id.clone()),
-            WireCommand::Invoke(i) if !i.request_id.is_empty() => Some(i.request_id.clone()),
+            WireCommand::PrepareRequest(p) => Some(p.request_id.clone()),
+            WireCommand::Invoke(i) => Some(i.request_id.clone()),
             _ => None,
         }
     }
@@ -2270,10 +2268,6 @@ impl Reactor {
         }
     }
 
-    fn active_request_id(&self, job_id: JobId) -> String {
-        self.active_jobs.get(&job_id).map(|a| a.meta.request_id.clone()).unwrap_or_default()
-    }
-
     fn send_worker_wire(&self, gpu: &PhysicalGpuId, inc: u64, wire: &WireCommand) -> Result<(), String> {
         let c = self.workers.get(gpu).filter(|w| w.incarnation == inc).and_then(|w| w.client.as_ref())
             .ok_or_else(|| format!("worker {gpu} unavailable"))?;
@@ -2294,9 +2288,8 @@ impl Reactor {
             .as_ref()
             .map(|k| k.id.as_str())
             .filter(|s| !s.is_empty())
-            .or_else(|| (!meta.request_id.is_empty()).then_some(meta.request_id.as_str()))
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("job-{}", job_id.0));
+            .unwrap_or_else(|| job_id.to_string());
         let rec = PreemptionLogRecord {
             run_id,
             job_id,
@@ -2615,11 +2608,7 @@ impl Reactor {
                                         },
                                     ));
                                 }
-                                if !active.meta.request_id.is_empty() {
-                                    let _ = c.send_wire(&WireCommand::Cancel(Cancel {
-                                        request_id: active.meta.request_id.clone(),
-                                    }));
-                                }
+                                let _ = c.send_wire(&WireCommand::Cancel(Cancel { request_id: job_id.to_string() }));
                             }
                         }
                     }
@@ -2637,7 +2626,6 @@ impl Reactor {
                     if let Some(a) = self.active_jobs.get(&job_id) {
                         a.yielded.store(true, Ordering::Release);
                     }
-                    let request_id = self.active_request_id(job_id);
                     let wire_attempt_id = (attempt_id.0 > 0).then_some(attempt_id);
                     tracing::debug!(
                         job_id = job_id.0,
@@ -2651,7 +2639,7 @@ impl Reactor {
                         &gpu,
                         worker_incarnation,
                         &WireCommand::Yield(WireYield {
-                            request_id,
+                            request_id: job_id.to_string(),
                             attempt_id: wire_attempt_id,
                         }),
                     ) {
@@ -3228,10 +3216,10 @@ struct DispatchedRank {
     resume_checkpoint: Option<PathBuf>,
 }
 
-fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &str) {
+fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32) {
     for peer in ranks.iter().filter(|r| r.rank != failed_rank) {
         let _ = peer.client.send_wire(&WireCommand::Cancel(Cancel {
-            request_id: request_id.to_owned(),
+            request_id: peer.job_id.to_string(),
         }));
     }
 }
@@ -3399,7 +3387,7 @@ fn run_gang_ranks(
                                     },
                                 ));
                             }
-                            cancel_gang_peers(ranks, r.rank, &payload.request_id);
+                            cancel_gang_peers(ranks, r.rank);
                         }
                     }
                     (r.rank, stderr_from, res)
@@ -3747,9 +3735,11 @@ fn run_single_rank(
         record_rank0_stderr_end(r, stderr_end_out, true);
         return Ok(last_reply);
     }
+    let request_id = r.job_id.to_string();
+    let prepare = PrepareRequest { request_id: request_id.clone(), ..payload.prepare.clone() };
     let prep = r
         .client
-        .rpc_observed(&WireCommand::PrepareRequest(payload.prepare.clone()), None, &liveness, inbox)
+        .rpc_observed(&WireCommand::PrepareRequest(prepare), None, &liveness, inbox)
         .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::PrepareRequest, reused_worker, err, inbox))?;
     if !prep.ok {
         let poisoned = crate::gpu_service::is_reply_cuda_poisoned(&prep);
@@ -3765,13 +3755,13 @@ fn run_single_rank(
         return Ok(prep);
     }
     let extra_digests = leases.uncovered_digests(&owner, &payload.construction, &payload.invoke_extra_digests);
-    let invoke_extra_guard = leases.acquire_scoped_lease(&owner, r.pid, &format!("invoke-{}", payload.request_id), &extra_digests)?;
+    let invoke_extra_guard = leases.acquire_scoped_lease(&owner, r.pid, &format!("invoke-{request_id}"), &extra_digests)?;
     let mut invoke = payload.invoke_template.clone();
+    invoke.request_id = request_id;
     invoke.target_devices = vec![0];
     invoke.gpus = r.ordered_physical_ranks.clone();
     invoke.group_generation = r.comm_generation.unwrap_or(0);
     invoke.nccl_bootstrap = r.nccl_bootstrap.clone();
-    invoke.job_id = Some(r.job_id);
     invoke.attempt_id = Some(r.attempt_id);
     invoke.scope_id = Some(r.scope_id);
     invoke.worker_incarnation = r.client.incarnation;
@@ -3967,11 +3957,7 @@ fn handle_worker_frame(
             client.note_progress();
             let cb_info = {
                 let guard = client.callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                let entry = (!frame.request_id.is_empty())
-                    .then(|| guard.get(&frame.request_id))
-                    .flatten()
-                    .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
-                entry.map(|cb| {
+                guard.get(&frame.request_id).map(|cb| {
                     if let Some(gp) = &cb.gang_progress {
                         gp.fetch_add(1, Ordering::AcqRel);
                     }
@@ -4024,11 +4010,7 @@ fn handle_worker_frame(
                 } else {
                     let cb = {
                         let guard = client.callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                        let entry = (!frame.request_id.is_empty())
-                            .then(|| guard.get(&frame.request_id))
-                            .flatten()
-                            .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten());
-                        entry.and_then(|c| {
+                        guard.get(&frame.request_id).and_then(|c| {
                             c.on_request.clone().map(|f| {
                                 (
                                     c.rank,
@@ -4176,13 +4158,7 @@ fn handle_worker_frame(
     }
     let pending = {
         let mut list = client.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
-        let matched = if !frame.request_id.is_empty() {
-            list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.as_deref() == Some(frame.request_id.as_str()))
-                .or_else(|| list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.is_none()))
-        } else {
-            list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.is_none())
-                .or_else(|| list.iter().position(|p| p.expected_reply == frame.reply))
-        };
+        let matched = list.iter().position(|p| p.expected_reply == frame.reply && p.request_id.as_deref().unwrap_or_default() == frame.request_id);
         matched.map(|idx| list.remove(idx))
     };
     if frame.ok && frame.reply == "hello" {
@@ -4611,7 +4587,7 @@ mod tests {
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
-                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| inv.resume_checkpoint.is_none() && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
+                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| inv.resume_checkpoint.is_none() && (inv.operation.starts_with("run-bg-") || inv.operation.starts_with("bg-"))) {
                                     let rg = req_gates_cmd.lock().unwrap()
                                         .entry(inv.request_id.clone())
                                         .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
@@ -4659,7 +4635,7 @@ mod tests {
                                     } else if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
                                     (true, "succeeded", None)
                                 };
-                                let result_ref = (ok && term == "succeeded" && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42, inline_json: None });
+                                let result_ref = (ok && term == "succeeded" && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.operation), length: 42, inline_json: None });
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
                         }
@@ -4739,9 +4715,9 @@ mod tests {
         }
     }
 
-    fn make_gang_payload(req_id: &str, model: &str) -> Box<GangInvokePayload> {
+    /// `name` is what the fake worker knows the job by (`Invoke::operation`).
+    fn make_gang_payload(name: &str, model: &str) -> Box<GangInvokePayload> {
         Box::new(GangInvokePayload {
-            request_id: req_id.into(),
             construction: model.into(),
             start_template: Start::default(),
             load_template: Some(Load {
@@ -4757,7 +4733,7 @@ mod tests {
             invoke_extra_digests: BTreeSet::new(),
             load_only: false,
             prepare: PrepareRequest {
-                request_id: req_id.into(),
+                request_id: String::new(),
                 construction: model.into(),
                 entrypoint: "generate".into(),
                 payload: executor_api::Json(serde_json::json!({})),
@@ -4769,7 +4745,7 @@ mod tests {
             invoke_template: Invoke {
                 tensorfs: None,
                 max_output_bytes: 1 << 20,
-                request_id: req_id.into(),
+                request_id: String::new(),
                 construction: model.into(),
                 entrypoint: "generate".into(),
                 spool: PathBuf::from("/tmp/mock-spool"),
@@ -4784,14 +4760,13 @@ mod tests {
                 weights: BTreeMap::new(),
                 destination: String::new(),
                 actor: String::new(),
-                operation: String::new(),
+                operation: name.into(),
                 family: String::new(),
                 display_limit: vec![],
                 scratch: None,
                 store: None,
                 target_devices: vec![],
                 project_scope: None,
-                job_id: None,
                 attempt_id: None,
                 scope_id: None,
                 worker_incarnation: 0,
@@ -4912,10 +4887,7 @@ mod tests {
         };
         sched.submit_job(
             spec1,
-            JobMeta {
-                request_id: "req-gang-ok".into(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::GangInvoke {
                 payload: make_gang_payload("req-gang-ok", "minimax-h3"),
                 reply: tx1,
@@ -4964,10 +4936,7 @@ mod tests {
                 per_rank_host_ram_bytes: 4 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta {
-                request_id: "req-disjoint-ok".into(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::GangInvoke {
                 payload: make_gang_payload("req-disjoint-ok", "minimax-h3"),
                 reply: tx_healthy,
@@ -5029,10 +4998,7 @@ mod tests {
                 per_rank_host_ram_bytes: 4 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta {
-                request_id: "req-mid-invoke-die".into(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::GangInvoke {
                 payload: make_gang_payload("req-mid-invoke-die", "minimax-h3"),
                 reply: tx_die,
@@ -5050,10 +5016,7 @@ mod tests {
                 per_rank_host_ram_bytes: 4 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta {
-                request_id: "req-disjoint-ok-2".into(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::GangInvoke {
                 payload: make_gang_payload("req-disjoint-ok-2", "minimax-h3"),
                 reply: tx_ok3,
@@ -5159,7 +5122,6 @@ mod tests {
                 root_key: Some(RootKey::unscoped(7)),
                 run_key: Some(RunKey::unscoped("run-7")),
                 parent_run_key: None,
-                request_id: "run-7".into(),
                 ..Default::default()
             },
             JobAction::ExclusiveLease { reply: tx },
@@ -5211,7 +5173,7 @@ mod tests {
                 per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 32 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta { run_key: Some(RunKey::unscoped("run-bg-video")), request_id: "run-bg-video".into(), ..Default::default() },
+            JobMeta { run_key: Some(RunKey::unscoped("run-bg-video")), ..Default::default() },
             JobAction::GangInvoke { payload: bg_payload, reply: tx_bg },
         );
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
@@ -5220,7 +5182,7 @@ mod tests {
         let (tx_int, rx_int) = mpsc::channel();
         sched.submit_job(
             JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 16 * GIB, ..JobSpec::default() },
-            JobMeta { run_key: Some(RunKey::unscoped("run-int-1")), request_id: "run-int-1".into(), ..Default::default() },
+            JobMeta { run_key: Some(RunKey::unscoped("run-int-1")), ..Default::default() },
             JobAction::GangInvoke { payload: make_gang_payload("run-int-1", "qwen4"), reply: tx_int },
         );
         let int_frame = rx_int.recv_timeout(Duration::from_secs(5)).expect("high reply").expect("high ok");
@@ -5232,8 +5194,10 @@ mod tests {
         // Verify Yield command was sent to GPU 0 with fenced `attempt_id`, resume_checkpoint existed on disk during resume, and was deleted after completion!
         assert_eq!(
             spawner.yield_cmds_seen.lock().unwrap().as_slice(),
-            &[(gpu_id(0), "run-bg-video".to_owned(), Some(executor_api::AttemptId(1)))]
+            &[(gpu_id(0), "job-1".to_owned(), Some(executor_api::AttemptId(1)))]
         );
+        // The resumed job is asked for by the id it was paused by.
+        assert_eq!(spawner.invoke_leases_seen.lock().unwrap().iter().map(|(_, id, _)| id.clone()).collect::<Vec<_>>(), ["job-1", "job-2", "job-1"]);
         let resumed_ckpts = spawner.resume_checkpoints_seen.lock().unwrap().clone();
         assert_eq!(resumed_ckpts.len(), 1);
         assert!(resumed_ckpts[0].4, "checkpoint file must exist on disk when resumed rank 0 invokes");
@@ -5266,7 +5230,7 @@ mod tests {
                 per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 8 * GIB, per_rank_host_ram_credit_bytes: 32 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta { request_id: "bg-2gpu".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::GangInvoke { payload: g2_payload, reply: tx_g2 },
         );
         assert!(wait_until(Duration::from_secs(3), || {
@@ -5279,7 +5243,7 @@ mod tests {
         let (tx_i2, rx_i2) = mpsc::channel();
         sched2.submit_job(
             JobSpec { id: JobId(20), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "int-shrink-2gpu".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::ExclusiveLease { reply: tx_i2 },
         );
         let l2 = rx_i2.recv_timeout(Duration::from_secs(5)).expect("high lease").expect("lease ok");
@@ -5289,7 +5253,7 @@ mod tests {
         // Yield was sent ONLY to rank 0 (GPU 0) with fenced `attempt_id`, and resumed width was 1 on GPU 0 with existing checkpoint!
         assert_eq!(
             sp2.yield_cmds_seen.lock().unwrap().as_slice(),
-            &[(gpu_id(0), "bg-2gpu".to_owned(), Some(executor_api::AttemptId(1)))]
+            &[(gpu_id(0), "job-10".to_owned(), Some(executor_api::AttemptId(1)))]
         );
         let resumed2 = sp2.resume_checkpoints_seen.lock().unwrap().clone();
         assert_eq!(resumed2.len(), 1);
@@ -5313,7 +5277,7 @@ mod tests {
         bg_payload.invoke_template.spool = dir.path().join("spool");
         sched.submit_job(
             JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "bg-cancel-paused".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::GangInvoke { payload: bg_payload, reply: tx_bg },
         );
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
@@ -5322,7 +5286,7 @@ mod tests {
         let (tx_hi, rx_hi) = mpsc::channel();
         sched.submit_job(
             JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "hi-hold".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::ExclusiveLease { reply: tx_hi },
         );
         let hi_lease = rx_hi.recv_timeout(Duration::from_secs(5)).expect("high lease").expect("high ok");
@@ -5358,7 +5322,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             sched.submit_job(
                 JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![2], is_gang_capable: true, preferred_gpus: pref, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-                JobMeta { request_id: req.into(), ..Default::default() },
+                JobMeta::default(),
                 JobAction::GangInvoke { payload: make_gang_payload(req, "h3"), reply: tx },
             );
             rx.recv_timeout(Duration::from_secs(5)).expect("gang reply")
@@ -5406,7 +5370,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         sched.submit_job(
             JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "gpu-qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 0, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "b4b-1".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::GangInvoke { payload: make_gang_payload("b4b-1", "gpu-qwen4"), reply: tx },
         );
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("reply").expect("ok").ok);
@@ -5487,7 +5451,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         sched.submit_job(
             JobSpec { id: JobId(41), priority: JobPriority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "wal-req-1".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::ExclusiveLease { reply: tx },
         );
         let lease = rx.recv_timeout(Duration::from_secs(2)).expect("lease recv").expect("lease ok");
@@ -5527,7 +5491,7 @@ mod tests {
             allowed_widths: vec![width], is_gang_capable: width > 1, preferred_gpus: pref,
             per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default()
         };
-        let meta = JobMeta { request_id: payload.request_id.clone(), ..Default::default() };
+        let meta = JobMeta::default();
         if via_grant {
             let (tx, rx) = mpsc::channel();
             sched.submit_job(spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
@@ -5932,7 +5896,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             sbo.submit_job(
                 JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-                JobMeta { request_id: "bo-req".into(), ..Default::default() },
+                JobMeta::default(),
                 JobAction::GangInvoke { payload: make_gang_payload("bo-req", "h3"), reply: tx },
             );
             let _ = sbo.try_respawn_failed_workers();
@@ -5965,7 +5929,7 @@ mod tests {
         let (tx_x, rx_x) = mpsc::channel();
         sx.submit_job(
             JobSpec { id: JobId(2), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-            JobMeta { request_id: "after-xid".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::GangInvoke { payload: make_gang_payload("after-xid", "h3"), reply: tx_x },
         );
         let _ = sx.try_respawn_failed_workers();
@@ -6104,7 +6068,7 @@ mod tests {
                 per_rank_host_ram_bytes: 37 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta { request_id: "pro46-oversized".into(), ..Default::default() },
+            JobMeta::default(),
             JobAction::OnDispatch(Box::new(move |res| {
                 let _ = tx.send(res);
             })),
@@ -6337,7 +6301,7 @@ mod tests {
 
         let (reply, rx) = mpsc::channel();
         let spec = JobSpec { id: JobId(1), model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, needs_vram_bytes: Some(9 * GIB), ..JobSpec::default() };
-        let meta = JobMeta { request_id: "held".into(), ..Default::default() };
+        let meta = JobMeta::default();
         sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload("held", "qwen4"), reply });
         assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
 
@@ -6359,7 +6323,7 @@ mod tests {
         let send = move || {
             let (reply, rx) = mpsc::channel();
             let spec = JobSpec { id: JobId(1), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, needs_vram_bytes: Some(9 * GIB), ..JobSpec::default() };
-            sends.submit_job(spec, JobMeta { request_id: "r1".into(), ..Default::default() }, JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
+            sends.submit_job(spec, JobMeta::default(), JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
             rx
         };
         (sp, sched, send)
@@ -6421,7 +6385,7 @@ mod tests {
         let (reply, rx) = mpsc::channel();
         let spec = JobSpec { id: JobId(1), model_key: "m".into(), allowed_widths: vec![1], needs_vram_bytes: Some(23 * GIB), ..JobSpec::default() };
         sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, used: 2 * GIB, others: None })]);
-        sched.submit_job(spec, JobMeta { request_id: "r1".into(), ..Default::default() }, JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
+        sched.submit_job(spec, JobMeta::default(), JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
         let ended = rx.recv_timeout(Duration::from_secs(3)).expect("it waits for what no card has").unwrap_err().to_string();
         assert!(ended.contains("it needs 23.00 GiB free, and 22.00 GiB is the most"), "{ended}");
         sched.stop();
@@ -6440,7 +6404,7 @@ mod tests {
         let send = |id: u64, need: u64, payload: Box<GangInvokePayload>| {
             let (reply, rx) = mpsc::channel();
             let spec = JobSpec { id: JobId(id), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: need, needs_vram_bytes: Some(need), ..JobSpec::default() };
-            let meta = JobMeta { request_id: format!("r{id}"), ..Default::default() };
+            let meta = JobMeta::default();
             sched.submit_job(spec, meta, JobAction::GangInvoke { payload, reply });
             rx
         };
@@ -6587,10 +6551,7 @@ mod tests {
                 per_rank_host_ram_bytes: 2 * GIB,
                 ..JobSpec::default()
             },
-            JobMeta {
-                request_id: "poison-unblock".into(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::GangInvoke {
                 payload: make_gang_payload("poison-unblock", "flux3-klein"),
                 reply: tx,
@@ -6674,7 +6635,6 @@ mod tests {
             }, JobMeta {
                 run_key: Some(run_key),
                 parent_run_key,
-                request_id: format!("run-{id}"),
                 ..Default::default()
             }, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
             rx
@@ -6736,7 +6696,6 @@ mod tests {
             },
             JobMeta {
                 run_key: Some(parent_key.clone()),
-                request_id: "run-parent-1".into(),
                 ..Default::default()
             },
             JobAction::OnDispatch(Box::new(move |r| {
@@ -6771,7 +6730,6 @@ mod tests {
                 JobMeta {
                     run_key: Some(RunKey::new(None, format!("run-child-{}", cid.0))),
                     parent_run_key: Some(parent_key.clone()),
-                    request_id: format!("run-child-{}", cid.0),
                     ..Default::default()
                 },
                 JobAction::OnDispatch(Box::new(move |r| {
@@ -6835,7 +6793,6 @@ mod tests {
             JobMeta {
                 run_key: Some(RunKey::new(None, "run-child-103")),
                 parent_run_key: Some(parent_key.clone()),
-                request_id: "run-child-103".into(),
                 ..Default::default()
             },
             JobAction::OnDispatch(Box::new(move |r| {
@@ -6914,7 +6871,6 @@ mod tests {
             },
             JobMeta {
                 run_key: Some(parent_key.clone()),
-                request_id: "run-gpu-parent".into(),
                 ..Default::default()
             },
             JobAction::OnDispatch(Box::new(move |r| {
@@ -6962,7 +6918,6 @@ mod tests {
                 run_key: Some(RunKey::new(None, "run-grandchild-big")),
                 parent_run_key: Some(cpu_wf_key.clone()),
                 ancestor_run_keys: vec![cpu_wf_key.clone(), parent_key.clone()],
-                request_id: "run-grandchild-big".into(),
                 ..Default::default()
             },
             JobAction::OnDispatch(Box::new(move |r| {
@@ -7001,7 +6956,6 @@ mod tests {
                 run_key: Some(RunKey::new(None, "run-grandchild-ok")),
                 parent_run_key: Some(cpu_wf_key.clone()),
                 ancestor_run_keys: vec![cpu_wf_key, parent_key.clone()],
-                request_id: "run-grandchild-ok".into(),
                 ..Default::default()
             },
             JobAction::OnDispatch(Box::new(move |r| {
