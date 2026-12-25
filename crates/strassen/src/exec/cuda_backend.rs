@@ -31853,13 +31853,12 @@ mod cr444_runtime_safety_tests {
         }
     }
 
-    /// The longest list 8 tokens may share, each reading as many rows as Qwen4 lets it, evenly spread: every step adds
-    /// as little to the sum as it ever does. So many tokens that a block of the card adds up whole lists.
+    /// Lists shared by 8 tokens, up to the longest allowed, with as many rows open as Qwen4 reads or all of them, evenly
+    /// spread: the case in which each step adds least to a sum in F16. So many tokens that a block adds up whole lists.
     #[test]
     fn a_sum_over_the_longest_list_keeps_its_size() {
         const DIM: usize = 256;
         const ROWS: usize = crate::author::net::MAX_SHARED_LIST_ROWS;
-        const OPEN: usize = 2_051;
         const LISTS: usize = 512;
         let half = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Fp16);
         let store = Arc::new(CheckpointWeightStore::new());
@@ -31886,7 +31885,6 @@ mod cr444_runtime_safety_tests {
             )
         };
         assert!(record(ROWS + 256).is_err(), "a longer list is refused");
-        let g = record(ROWS).unwrap();
 
         let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
@@ -31894,40 +31892,12 @@ mod cr444_runtime_safety_tests {
             return;
         };
         let bytes = |values: &[f32]| values.iter().flat_map(|x| f32_to_f16_bits(*x).to_le_bytes()).collect::<Vec<u8>>();
-        // Values that differ from row to row around a mean of their own in each dimension.
+        // Each dimension has a mean of its own, around which its rows differ.
         let value = |i: usize| {
             let (row, d) = (i / DIM, i % DIM);
-            0.1 * (d as f32 * 0.7).sin() + 0.4 * ((row * 7_919 + d * 104_729) as f32 * 0.37).sin()
+            0.4 * (d as f32 * 0.7).sin() + 0.1 * ((row * 31 + d * 17) as f32 * 0.37).sin()
         };
         let v: Vec<f32> = (0..ROWS * DIM).map(|i| f16_bits_to_f32(f32_to_f16_bits(value(i)))).collect();
-        let open = |token: usize, row: usize| (row + token) * OPEN % ROWS < OPEN;
-        let mask: Vec<f32> = (0..8)
-            .flat_map(|t| (0..ROWS).map(move |row| if open(t, row) { 0.0 } else { f32::NEG_INFINITY }))
-            .collect();
-        // Queries of 0 give each open row the same weight, so the answer is the mean of their values.
-        let want: Vec<Vec<f64>> = (0..8)
-            .map(|t| {
-                let mut mean = vec![0.0; DIM];
-                for row in (0..ROWS).filter(|row| open(t, *row)) {
-                    mean.iter_mut().zip(&v[row * DIM..]).for_each(|(sum, x)| *sum += f64::from(*x) / OPEN as f64);
-                }
-                mean
-            })
-            .collect();
-        let inputs: BTreeMap<_, _> = g
-            .inputs
-            .iter()
-            .copied()
-            .zip([
-                vec![0; LISTS * 8 * 8 * DIM * 2],
-                bytes(&v),
-                bytes(&v),
-                (ROWS as i64).to_le_bytes().to_vec(),
-                (LISTS as i64 * 8).to_le_bytes().to_vec(),
-                (0..ROWS as i32).flat_map(i32::to_le_bytes).collect::<Vec<u8>>().repeat(LISTS),
-                bytes(&mask).repeat(LISTS),
-            ])
-            .collect();
         let budget = HardwareBudget {
             usable_vram_bytes: 2 << 30,
             vram_cap_bytes: None,
@@ -31935,19 +31905,50 @@ mod cr444_runtime_safety_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let mut gpu = LiveExecBackend::with_config(engine, LiveBackendConfig::default());
-        let plan = compile_plan_for(&g, &gpu, &budget).unwrap().plans.remove(0);
-        let out = execute_plan(&g, &plan, &mut gpu, &inputs).unwrap().outputs.remove(&g.outputs[0]).unwrap();
-        // How long each answer is along the exact one.
-        let size = |head: usize| {
-            let want = &want[head / 8 % 8];
-            let got = out[head * DIM * 2..].chunks_exact(2).map(|b| f64::from(f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))));
-            got.zip(want).map(|(a, b)| a * b).sum::<f64>() / want.iter().map(|x| x * x).sum::<f64>()
-        };
-        let sizes = || (0..LISTS * 8 * 8).map(size);
-        let (least, most) = (sizes().fold(f64::MAX, f64::min), sizes().fold(0.0, f64::max));
-        eprintln!("a sum over {OPEN} of {ROWS} rows has {least:.4} to {most:.4} of its size");
-        assert!(least > 0.99 && most < 1.01, "{least} to {most}");
+        let sizes = [(8_192, 2_051), (ROWS, 2_051), (ROWS, ROWS)].map(|(rows, open)| {
+            let reads = |token: usize, row: usize| (row + token) * open % rows < open;
+            let mask: Vec<f32> = (0..8)
+                .flat_map(|t| (0..rows).map(move |row| if reads(t, row) { 0.0 } else { f32::NEG_INFINITY }))
+                .collect();
+            // Queries of 0 give each open row the same weight, so the answer is the mean of their values.
+            let want: Vec<Vec<f64>> = (0..8)
+                .map(|t| {
+                    let mut mean = vec![0.0; DIM];
+                    for row in (0..rows).filter(|row| reads(t, *row)) {
+                        mean.iter_mut().zip(&v[row * DIM..]).for_each(|(sum, x)| *sum += f64::from(*x) / open as f64);
+                    }
+                    mean
+                })
+                .collect();
+            let g = record(rows).unwrap();
+            let inputs: BTreeMap<_, _> = g
+                .inputs
+                .iter()
+                .copied()
+                .zip([
+                    vec![0; LISTS * 8 * 8 * DIM * 2],
+                    bytes(&v),
+                    bytes(&v),
+                    (ROWS as i64).to_le_bytes().to_vec(),
+                    (LISTS as i64 * 8).to_le_bytes().to_vec(),
+                    (0..rows as i32).flat_map(i32::to_le_bytes).collect::<Vec<u8>>().repeat(LISTS),
+                    bytes(&mask).repeat(LISTS),
+                ])
+                .collect();
+            let mut gpu = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig::default());
+            let plan = compile_plan_for(&g, &gpu, &budget).unwrap().plans.remove(0);
+            let out = execute_plan(&g, &plan, &mut gpu, &inputs).unwrap().outputs.remove(&g.outputs[0]).unwrap();
+            // How long each head's answer is along the exact one.
+            let size = |head: usize| {
+                let want = &want[head / 8 % 8];
+                let got = out[head * DIM * 2..].chunks_exact(2).map(|b| f64::from(f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))));
+                got.zip(want).map(|(a, b)| a * b).sum::<f64>() / want.iter().map(|x| x * x).sum::<f64>()
+            };
+            let of_all = (0..LISTS * 8 * 8).map(size).fold((f64::MAX, 0.0_f64), |(a, b), x| (a.min(x), b.max(x)));
+            eprintln!("a sum over {open} of {rows} rows has {:.4} to {:.4} of its size", of_all.0, of_all.1);
+            of_all
+        });
+        assert!(sizes.iter().all(|(least, most)| *least > 0.99 && *most < 1.01), "{sizes:?}");
     }
 }
 
