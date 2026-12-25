@@ -16,7 +16,7 @@ far() { # far <name> <on-card.sh's arguments>: runs there by itself, so that a b
 builds() { # builds [<name>…]: fetched there; all of builds.txt if none is named
     { echo "set -euo pipefail; S=$S; mkdir -p \$S; D=\$(mktemp -d -p /srv); trap 'rm -rf \$D' EXIT; P="
       while read -r name run what commit; do case $name in \#*|"") continue;; esac; [ $# = 0 ] || [[ " $* " = *" $name "* ]] || continue; url=$(link "$run" "$what") || { say "$name isn't built yet" >&2; continue; }
-        echo "( curl -fsS --retry 3 -o \$D/$name.zip '$url'; mkdir -p \$D/$name \$S/$name/bin; python3 -I -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \$D/$name.zip \$D/$name; f=\$(find \$D/$name -type f \( -name cozy -o -name tests -o -name 'cozy-*' -o -name $name \) | head -1); install -m755 \$f \$S/$name/bin/$([ "$name" = tests ] && echo tests || echo cozy)"
+        echo "( curl -fsS --retry 3 -o \$D/$name.zip '$url'; mkdir -p \$D/$name \$S/$name/bin; python3 -I -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \$D/$name.zip \$D/$name; f=\$(find \$D/$name -type f \( -name cozy -o -name tests -o -name 'cozy-*' -o -name $name \) ! -name '*.sha256' | head -1); install -m755 \$f \$S/$name/bin/$([ "$name" = tests ] && echo tests || echo cozy)"
         [ "$commit" = - ] || echo "\$S/$name/bin/cozy --version | grep -qF 'g${commit:0:8}' || { echo 'WRONG COMMIT: $name'; \$S/$name/bin/cozy --version; exit 3; }"; echo ") & P=\"\$P \$!\""
       done < "$H/builds.txt"; echo 'for p in $P; do wait $p; done; chmod -R a+rX $S'; } | on bash -s; }
 setup() {
