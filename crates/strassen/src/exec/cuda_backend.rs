@@ -1157,7 +1157,7 @@ struct CudaExecState {
     pinned: PinnedWeightCache<PinnedWeightBuf>,
     pinned_epoch: u64,
     expert_run: RunMark,
-    // Experts of layers that are getting another number of slots.
+    // Experts of layers that are getting another number of slots, or are streamed for now.
     experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
@@ -10757,8 +10757,11 @@ impl LiveExecBackend {
                 if let Ok(mut guard) = state.cached_ggml_f32_act.lock() {
                     *guard = None;
                 }
-                if clear_pinned && target == usize::MAX {
+                if clear_pinned {
+                    // An idle model's needn't wait there.
                     state.experts_in_ram.clear();
+                }
+                if clear_pinned && target == usize::MAX {
                     state.pinned.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();

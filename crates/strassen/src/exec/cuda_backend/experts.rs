@@ -10,7 +10,7 @@ use crate::exec::{cancel, dma_stage::READERS};
 pub(super) const COPY_BLOCKS: i32 = 256;
 
 /// All experts of a layer, a slot's stride apart. The budget for page-locked RAM counts them until they are dropped,
-/// which is when their slots leave the card, unless the layer gets another number of them.
+/// which is when their slots leave the card, unless the layer gets another number of them or is streamed for now.
 pub(super) struct HostExperts {
     buf: PinnedHostBuf,
     experts: usize,
