@@ -196,7 +196,7 @@ fn told_of(name: &str, said: &Said) -> String {
     let waited = if said.waited { ", waited for a summary" } else { "" };
     format!(
         "{name}: {} prompt tokens, {} cached; {} of {} with its answer{}{}, done after {} ms{waited}{summary}",
-        reply.prompt_tokens, reply.cached_tokens, said.tokens, said.limit, after("first thought", reply.first_thought_ms), after("first word", reply.first_word_ms), reply.total_ms
+        reply.prompt_tokens, reply.cached_tokens, said.tokens, said.target, after("first thought", reply.first_thought_ms), after("first word", reply.first_word_ms), reply.total_ms
     )
 }
 
@@ -1248,18 +1248,20 @@ impl Suite {
             check.answers.push(judged(&format!("Read {}", last.number), &told.fill, last.reply.clone(), &Expected::default(), &say));
             check.require(last.tokens > 4_096, "its limit was read from a conversation too short to know it");
         }
-        let limit = last.limit;
+        // What's longer than the limit is refused. A chat is summed up before its target.
+        let (limit, target) = (last.limit, last.target);
         if limit == 0 {
             return Ok(());
         }
         check.number("the longest conversation it says it reads, tokens", limit);
+        check.number("the longest it says to let a chat get, tokens", target);
         check.number("the longest its model could read, tokens", own);
         let (mut whole, mut summed) = (false, 0);
         for turn in 1.. {
             if turn > 80 {
-                return Err(JourneyError::Assertion(format!("{} of {limit} tokens, and it was summed up {summed} times", last.tokens)));
+                return Err(JourneyError::Assertion(format!("{} of {target} tokens, and it was summed up {summed} times", last.tokens)));
             }
-            let (before, say) = (last.tokens, fill((limit / 12).min(18_000), per_word));
+            let (before, say) = (last.tokens, fill((target / 12).min(18_000), per_word));
             last = chat.ask(&say, Some(last.number), &mut runs).await?;
             check.note(told_of(&format!("Turn {}", last.number), &last));
             check.answers.push(judged(&format!("Read {}", last.number), &told.fill, last.reply.clone(), &Expected::default(), &say));
@@ -1273,7 +1275,7 @@ impl Suite {
             if last.summary.is_some() {
                 self.recalls(check, &chat, &told, last.number, "after summary 1").await?;
             }
-            if !whole && last.tokens * 2 > limit {
+            if !whole && last.tokens * 2 > target {
                 whole = true;
                 self.recalls(check, &chat, &told, last.number, "with all of it").await?;
             }
@@ -1289,9 +1291,9 @@ impl Suite {
                 check.require(!said.waited, "a question that fits waited for the summary");
                 check.answers.push(judged("Asked while it's summed up", &told.recall[0].say, said.reply, &told.recall[0].expected, &told.turns.join(" ")));
             } else {
-                let say = fill(limit / 2, per_word);
+                let say = fill(target / 2, per_word);
                 last = chat.ask(&say, Some(last.number), &mut runs).await?;
-                check.note(told_of(&format!("A question of about {} tokens that waits for the summary", limit / 2), &last));
+                check.note(told_of(&format!("A question of about {} tokens that waits for the summary", target / 2), &last));
                 check.require(last.waited && last.summary.is_some(), "a question that didn't fit went without a summary");
                 check.answers.push(judged("Asked with a long paste", &told.fill, last.reply.clone(), &Expected::default(), &say));
             }
@@ -1309,9 +1311,9 @@ impl Suite {
         let thinker = ChatBox::new(&calcifer, &self.target, &project, "thinker", &told.system, true).await?;
         let mut said = thinker.ask(&told.turns[0], None, &mut runs).await?;
         for _ in 0..4 {
-            let say = fill(limit * 2 / 5, per_word);
+            let say = fill(target * 2 / 5, per_word);
             said = thinker.ask(&say, Some(said.number), &mut runs).await?;
-            check.note(told_of("Thinking, 2/5 of its limit more", &said));
+            check.note(told_of("Thinking, 2/5 of that more", &said));
             check.answers.push(judged(&format!("Thinking {}", said.number), &told.fill, said.reply.clone(), &Expected::default(), &say));
             if said.summary.is_some() || said.reply.failure.is_some() {
                 break;
