@@ -231,6 +231,12 @@ impl Walk {
                 turn.summed = ready;
                 return Ok(view.clone());
             }
+            // Too long whatever is summed up: its model reads it all the same if only the GPU has no room for it, and refuses it if not.
+            let fits = scale.whole([&question]) < room.limit;
+            if refused.is_none() && !fits {
+                turn.summed = ready;
+                return Ok(shorter.unwrap_or(view));
+            }
             if let Some((version, _)) = fresh.iter().find(|(version, _)| lock.walk.sums.contains_key(&version.id)) {
                 self.waits(&asking, &version.id).await?;
                 now = Some(self.folder().lock()?);
@@ -238,8 +244,7 @@ impl Walk {
             }
             // One that failed is only asked for again when nothing else helps and the person asks the same again.
             let failed = chat::unsummed(fresh, room).filter(|failed| !failed.stopped);
-            let fits = scale.whole([&question]) < room.limit;
-            if refused.is_none() && (failed.is_some() || !fits) {
+            if refused.is_none() && failed.is_some() {
                 return Ok(view);
             }
             let too_long = || named(scale.too_long(room.limit, Some(&question), returned));
@@ -266,7 +271,7 @@ impl Walk {
             return match compacted.await {
                 Ok(Some(summed)) => {
                     let view = chat::view(self.folder(), lock, name, &after, &turn.returned, Some(&summed))?;
-                    if scale.whole(view.messages.iter().chain([&question])) >= room.limit {
+                    if refused.is_some() && scale.whole(view.messages.iter().chain([&question])) >= room.limit {
                         return Err(too_long());
                     }
                     turn.summed = Some(summed);
@@ -380,6 +385,11 @@ impl Walk {
                 return Err(stopped());
             }
             drop(on_the_way);
+            // It's being stopped for another question, which its machine is still to hear of.
+            if self.host.any(&run.id).is_some_and(|run| run.cancel_requested) {
+                n += 1;
+                continue;
+            }
             let ended = match how {
                 How::Question { .. } => self.host.ended(&run.id).await?,
                 How::Ahead => match self.out_of_the_way(asking, &run).await? {
