@@ -930,17 +930,15 @@ fn experts_come_back_within_an_answer() {
     }
 }
 
-/// An answer goes on from a saved prompt in a copy. Fails if both are counted: the saved one can leave the card, so no
-/// expert has to.
+/// An answer goes on from a saved prompt in a copy, and saves that where its own turn starts, before the rest is read in
+/// another. Fails if a saved one is counted beside the copy: it can leave the card, so no expert has to.
 #[test]
 fn a_saved_prompt_takes_no_room_from_the_experts() {
     let (store, names) = weights();
     insert_mixture(&store, "m");
-    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
-    session.card_to_fit = Some(2 << 30);
-    let ask = |session: &mut AuthorSession, prompt: &[u32]| {
+    let ask = |session: &mut AuthorSession, prompt: &[u32], turn| {
         let mut prompt = Tokens::from_ids(prompt);
-        prompt.turn_boundaries = vec![2];
+        prompt.turn_boundaries = vec![turn];
         with_request(&mut host_of(session, &store, &names), |req| {
             let mut s = req.session("m").reusable();
             let said = say(&MIXED, req, &mut s, Prompt(prompt), 4, DraftPolicy::Off).unwrap();
@@ -949,17 +947,21 @@ fn a_saved_prompt_takes_no_room_from_the_experts() {
         })
     };
     let (first, second) = ([2, 9, 4], [2, 9, 4, 11, 6, 13, 8]);
-    // Once with room for anything, so that all kinds of steps are counted.
-    ask(&mut session, &first);
-    ask(&mut session, &second);
-    session.clear_llm_prefix_cache();
-    let (_, state) = ask(&mut session, &first);
+    for turn in [2, 5] {
+        let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+        session.card_to_fit = Some(2 << 30);
+        // Once with room for anything, so that all kinds of steps are counted.
+        ask(&mut session, &first, 2);
+        ask(&mut session, &second, turn);
+        session.clear_llm_prefix_cache();
+        let (_, state) = ask(&mut session, &first, 2);
 
-    session.card_to_fit = Some(session.expert_fit.needed() + state * 3 / 2);
-    let before = session.expert_fit.steps;
-    assert!(ask(&mut session, &second).0 >= 2);
-    let fit = &session.expert_fit;
-    assert!(fit.resident && fit.steps > before, "they left {} steps ago", fit.steps);
+        session.card_to_fit = Some(session.expert_fit.needed() + state * 3 / 2);
+        let before = session.expert_fit.steps;
+        assert_eq!(ask(&mut session, &second, turn).0, 2);
+        let fit = &session.expert_fit;
+        assert!(fit.resident && fit.steps > before, "turn at {turn}: they left {} steps ago", fit.steps);
+    }
 }
 
 #[test]
