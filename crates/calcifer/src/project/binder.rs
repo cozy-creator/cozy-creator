@@ -463,6 +463,10 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             return Err(Error::new(Kind::Unavailable, "tool_input_unknown", said).next("cozy update"));
         }
         if !matches!(field.ty.plain(), Type::Model | Type::Tree) {
+            if binder.video_plate() == Some(field.name.as_str()) {
+                return Err(Error::new(Kind::Usage, "tool_input_missing", format!("{} needs a source video to edit.", call.name))
+                    .remedy("Use <Edit:Video1> in the prompt, replacing Video1 with your video’s name."));
+            }
             // As the box asks it: "choose its Edit (Character swap, Head swap or Style transfer)", never its wire name.
             let (step, label, options) = api::calcifer::tool::asked(field);
             let options = options.map(|options| format!(" ({options})")).unwrap_or_default();
@@ -567,13 +571,14 @@ impl<'a> Binder<'a> {
     }
 
     fn declared_slot_names(&self) -> Vec<String> {
+        let plate = self.video_plate();
         self.call
             .callable
             .request
             .fields
             .iter()
             .filter(|f| self.declared_slot(&graph::slot_field_key(&f.name)).is_some())
-            .map(|f| f.name.clone())
+            .map(|f| if plate == Some(f.name.as_str()) { "Edit".to_owned() } else { f.name.clone() })
             .collect()
     }
 
@@ -643,7 +648,7 @@ impl<'a> Binder<'a> {
             // An additional plain reference to the same plate remains a reference.
             if mention.is_edit() && !self.text_box(&mention)
                 && let Some(kind) = self.kind_of(&mention)
-                && !self.supplies_plate(&kind)
+                && !(kind == "video" && self.video_plate().is_some())
             {
                 edited_keys.insert(self.canonical_target_key(&mention));
             }
@@ -1023,9 +1028,10 @@ impl<'a> Binder<'a> {
         text
     }
 
-    fn supplies_plate(&self, kind: &str) -> bool {
-        kind == "video"
-            && self.declared_slot("plate").is_some_and(|s| s.field.wire == Wire::Required && !s.many && s.kind == "video")
+    fn video_plate(&self) -> Option<&'a str> {
+        self.declared_slot("plate")
+            .filter(|s| s.field.wire == Wire::Required && !s.many && s.kind == "video")
+            .map(|s| s.field.name.as_str())
     }
 
     fn record_edit_target(&mut self, mention: &graph::Mention, inner: &str) {
@@ -1108,7 +1114,7 @@ impl<'a> Binder<'a> {
         // Count the edit before assigning this mention to the required video input.
         // Existing slot handling checks ranges, explicit field conflicts and duplicates.
         let mut mention = mention;
-        if mention.is_edit() && self.kind_of(&mention).is_some_and(|kind| self.supplies_plate(&kind)) {
+        if mention.is_edit() && self.video_plate().is_some() && self.kind_of(&mention).as_deref() == Some("video") {
             self.record_edit_target(&mention, inner);
             mention.role = MentionRole::Slot("plate");
         }
@@ -3530,6 +3536,9 @@ mod tests {
             assert_eq!(edited(text, None).unwrap_err().code, "multiple_edit_targets");
         }
         assert_eq!(edited("<Edit:clip> Change the light.", Some("<clip:0-24>")).unwrap_err().code, "slot_conflict");
+        let missing = edited("Change the light.", None).unwrap_err();
+        assert_eq!(missing.code, "tool_input_missing");
+        assert!(serde_json::to_string(&missing).unwrap().contains("<Edit:Video1>"));
         let both = edited("<Edit:clip> Keep the camera of <clip>.", Some("<clip>")).unwrap();
         assert_eq!(both.payload["plate"], json!(clip_orig));
         assert_eq!(both.payload["prompt"]["references"][0]["role"], "reference");
