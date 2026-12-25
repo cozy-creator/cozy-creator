@@ -44,6 +44,7 @@ class Hub(BaseHTTPRequestHandler):
 
 hub = ThreadingHTTPServer(("127.0.0.1", 0), Hub); threading.Thread(target=hub.serve_forever, daemon=True).start()
 HUB = f"http://127.0.0.1:{hub.server_port}"
+OWN[("GET", "/v1/execution-environment")] = {"environment": {"TENSORHUB_ORIGIN": HUB, "TENSORHUB_PUBLIC_ORIGIN": HUB}}
 quotes = lambda: [(a["sku"], a.get("accelerator_count")) for m, p, a in ASKED if (m, p) == ("POST", "/v1/rental-quotes")]
 ordered = lambda: [(m, p, a) for m, p, a in ASKED if p == "/v1/rental-placements" or p.startswith("/v1/rentals") and m != "GET"]
 
