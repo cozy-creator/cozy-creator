@@ -2151,6 +2151,7 @@ impl Machines {
         let working = || self.calcifer.project_store(project).and_then(|store| store.working("local")).is_ok_and(|n| n > 0);
         while working() {
             let scoped = (|| {
+                self.calcifer.owner_of(project).filter(|owner| owner.in_place())?;
                 let store = self.calcifer.project_store(project).ok()?;
                 let (id, root) = store.execution_scope();
                 let scope = crate::private_io::scope_for_project(id, root).ok()?;

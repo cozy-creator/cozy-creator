@@ -274,7 +274,7 @@ export function RunFace({ view, name, number, above = false }: { view: NodeRecor
       {/* Its words give way to a narrow box; its numbers never do (cl-953). */}
       <p className="face-machine">
         {indeterminate && <span className="face-live" aria-hidden="true" />}
-        <span className="face-where">{face.machine}</span>
+        <span className="face-where" title={face.machine}>{face.machine}</span>
         {time && <span className="face-time">{time}</span>}
       </p>
       <p className="face-state">
