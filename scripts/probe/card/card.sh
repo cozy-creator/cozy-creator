@@ -1,6 +1,7 @@
 #!/bin/bash
 # card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): models, outgrown:<model>[:<arm>:<GPU memory limit>],
-# plain:<model>:<arm>, summaries:<model>[:<arm>], which needs no phase before it but setup.
+# plain:<model>:<arm>, summaries:<model>[:<arm>], which needs no phase before it but setup,
+# wordings:<model>[:<arm>], after summaries.
 set -uo pipefail
 minutes=$2; IFS=: read -r what model arm limit <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
 fit() { su - fit -c "unset XDG_RUNTIME_DIR; export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w 2>/dev/null; $1" < /dev/null; }
@@ -39,6 +40,9 @@ plain) # A chat that isn't summed up, on both builds: the same program asks.
 summaries) # One long chat that is summed up when asked, and what the model still knows.
     opens; hello "$(of 2)"; date -u +"%T it's installed"; install -d -o fit -g fit "$O/$name"
     fit "timeout -k 10 ${minutes}m python3 -I /opt/fit/summaries.py ~ ~/w $(of 2) ~/out/$name"; rc=$?;;
+wordings) # The request for a summary against a narrower one, on that chat and what comes after it in long-chat.json.
+    opens; install -d -o fit -g fit "$O/$name"; times=10; [ "$model" = 9b ] || times=3
+    fit "python3 -I /opt/fit/tries.py ~ ~/w $(of 2) ~/out/${name/wordings/summaries}/talk.json ~/out/$name $times $((minutes * 60 - 30)) default narrow"; rc=$?;;
 esac
 kill $G; date -u +"%T ended"
 echo "Most memory in use: $(cut -d, -f2 "$O/$name.gpu.csv" | sort -n | tail -1) MiB"
