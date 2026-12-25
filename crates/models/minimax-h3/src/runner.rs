@@ -2345,6 +2345,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     } else {
         None
     };
+    drop(text_dev_opt);
 
     // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and step-invariant
     //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
@@ -2400,9 +2401,19 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
 
     // Opt-in 3-tier `strassen::KvCache` path for single-GPU runs with clean unprotected
     // conditioning video tokens (`[P | U | TV]`). Multi-GPU Ulysses, T2V/I2V, short clips,
-    // `Exact` profile, and 1-step resumes fall through cleanly to `Request::sample_streams`.
-    if let Some(kv_geom) =
-        try_prepare_h3_kv_cache_geometry(cfg, plan, &stage, cond_opt, step_lo, step_hi, is_sp)
+    // `Exact` profile, 1-step resumes, and low-VRAM budgets (`<= 8.5 GiB`, where per-block
+    // `cur` + `[h_out, k_u, v_u]` boundary tensors add ~700–830 MiB on top of `SingleSlot`)
+    // fall through cleanly to `Request::sample_streams` while preserving PCRG + uniform Sol.
+    let low_vram_cap =
+        effective_vram > 0 && effective_vram <= 8 * (1u64 << 30) + 512 * (1u64 << 20);
+    let ff_stripes = if low_vram_cap {
+        ff_stripes.max(8)
+    } else {
+        ff_stripes
+    };
+    if !low_vram_cap
+        && let Some(kv_geom) =
+            try_prepare_h3_kv_cache_geometry(cfg, plan, &stage, cond_opt, step_lo, step_hi, is_sp)
     {
         return denoise_h3_ref2va_with_kv_cache(
             req,

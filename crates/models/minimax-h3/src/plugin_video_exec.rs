@@ -3390,6 +3390,18 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         .await?;
                         let (conds, retake_exec) =
                             prepare_and_encode_h3_conditions(req, &meta, &h3_req, fresh).await?;
+                        // On low-VRAM GPUs (<= 8.5 GiB), eagerly release Video VAE encoder pins and
+                        // ephemeral arenas before DiT denoising so the 2.5 GiB encoder does not eat
+                        // into the DiT SingleSlot / activation budget.
+                        let mem = req.memory_phase(MemoryPhase::Inspect);
+                        if mem.vram_budget_bytes > 0
+                            && mem.vram_budget_bytes <= H3_LOW_VRAM_BUDGET_BYTES
+                        {
+                            let _ = req.memory_phase(MemoryPhase::PreDecode {
+                                min_free_bytes: 0,
+                                aggressive: true,
+                            });
+                        }
                         assemble_h3_denoise_plan(
                             cfg,
                             &h3_req,
