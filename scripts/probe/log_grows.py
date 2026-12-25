@@ -7,7 +7,11 @@ if os.environ.get("RELEASED", "0.29.0"): # as "rc" the released one, and as "min
     to = Path(tempfile.mkdtemp()); url = "https://github.com/cozy-creator/cozy-creator/releases/download/v0.29.0/cozy-x86_64-unknown-linux-gnu.tar.gz"
     subprocess.run(f"curl -sSfL --max-time 300 {url} | tar -xz -C {to}", shell=True, check=True); own = next(f for f in to.rglob("cozy") if f.is_file()); os.environ.update(COZY_MINE=os.environ["COZY_RC"], COZY_RC=str(own))
     print("released:", subprocess.run([own, "--version"], text=True, capture_output=True).stdout.strip(), "as rc; the RC as mine:", subprocess.run([os.environ["COZY_MINE"], "--version"], text=True, capture_output=True).stdout.strip(), flush=True)
-exec((Path(__file__).with_name("enc_many.py")).read_text().split('\nfor side in os.environ.get("SIDES"')[0])
+import signal
+from lib import *
+HOMES = {side: Home("home-" + side, os.environ[f"COZY_{side.upper()}"]) for side in ("rc", "mine")}; (T / "projects").mkdir(exist_ok=True)
+def note(p, name, size):
+    o = subprocess.run([p.h.binary, "apply", "-f", "-"], cwd=p.dir, env=p.h.env(), input=f'{name}:\n  kind: text\n  text: "{name} {"x" * size}"\n', text=True, capture_output=True, timeout=90); return o.returncode, (o.stdout + o.stderr)[-400:]
 def index(p):
     """The log's pages that count, and how many of them the database has, by SQLite's index beside it."""
     try: b = open(p.dir / "project.db-shm", "rb").read(136)
@@ -15,7 +19,7 @@ def index(p):
     return struct.unpack_from("<I", b, 16)[0], struct.unpack_from("<I", b, 96)[0]
 def log(p): f = p.dir / "project.db-wal"; return f.stat().st_size / 1e6 if f.exists() else 0
 most = {}
-for h in HOMES.values(): h.start(); installed(h, Project(h, f"{h.dir.name}-first", True))
+for h in HOMES.values(): h.start()
 for how, burst, pause in (("bursts of ten", 10, .7), ("bursts of three", 3, .3), ("one after the other", 10, 0)):
     PS = {side: Project(h, f"{side}-{how}".replace(" ", "-"), True) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; n = 0
     while time.time() - began < 100:
