@@ -319,6 +319,7 @@ impl Transport for HttpTransport<'_> {
             if total > MAX_DOWNLOAD_BYTES {
                 return Err(ProvisionError::new("download_too_large", format!("{url}: {total} of at most {MAX_DOWNLOAD_BYTES} bytes")));
             }
+            room(dest, total)?;
             let (step, mut told) = (total.div_ceil(20).max(1), None);
             let (file, sha256) = tensorfs::fetch::get_pinned_into(url, dest, &mut |at| {
                 if told.replace(at / step) != Some(at / step) {
@@ -326,12 +327,29 @@ impl Transport for HttpTransport<'_> {
                 }
             })
             .await
-            .map_err(network)?;
+            .map_err(|why| room(dest, total).err().unwrap_or_else(|| network(why)))?;
             moved(total, total);
             file.sync_all().map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", dest.display())))?;
             Ok(sha256)
         })
     }
+}
+
+/// Refuses a file of `total` bytes that this disk has no room to install: packed, then unpacked and copied into place, each
+/// at most 1.75 times that. What is here of it goes, so a full disk isn't kept full.
+fn room(part: &Path, total: u64) -> Result<(), ProvisionError> {
+    let here = fs::metadata(part).map_or(0, |file| file.len());
+    let Some(space) = part.parent().and_then(|dir| platform::durable::space(dir).ok()) else { return Ok(()) };
+    let (needed, free) = (total.saturating_mul(9) / 2, space.free.saturating_add(here));
+    if free >= needed {
+        return Ok(());
+    }
+    let _ = fs::remove_file(part);
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    Err(ProvisionError::new(
+        "machine_disk_full",
+        format!("this needs {:.1} GB of free disk, and {:.1} GB are free", gb(needed), gb(free)),
+    ))
 }
 
 /// `pin`'s file, held to its digest. What arrives is kept in `staging_parent` under that digest, so the next try, after a
@@ -361,11 +379,13 @@ fn part_name(pin: &OwnedKernelPin) -> String {
 }
 
 /// Where the engine and the doctor stage, each holding the sidecars lock. What a killed start left there goes, but for the
-/// bytes of a download this build wants.
+/// bytes of a download this build wants. A build without pins wants none and leaves them to the next one with pins.
 fn staging_parent(home: &Home, pins: &KernelPinsReport) -> PathBuf {
     let parent = home.tmp_dir().join("sidecars");
+    let pinned: Vec<_> = pins.pins.iter().filter(|pin| is_valid_sha256_hex(&pin.sha256)).map(part_name).collect();
     for entry in fs::read_dir(&parent).into_iter().flatten().flatten() {
-        if !pins.pins.iter().any(|pin| entry.file_name() == part_name(pin).as_str()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !pinned.contains(&name) && !(pinned.is_empty() && name.ends_with(".part")) {
             let path = entry.path();
             let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
         }
@@ -1741,6 +1761,7 @@ fn provision_error_to_api(err: ProvisionError) -> ::api::error::Error {
         | "strassen_sidecar_protected"
         | "strassen_file_refused" => Kind::Validation,
         "io_error" | "swap_backup_failed" | "swap_failed" | "local_hash_error" => Kind::Internal,
+        "machine_disk_full" => Kind::Capacity,
         _ => Kind::Unavailable,
     };
     let mut out = Error::new(kind, err.code, err.message);
@@ -2505,6 +2526,19 @@ mod tests {
         assert_eq!(*ranges.lock().unwrap(), ["0-0".to_owned(), format!("{half}-")]);
         assert_eq!(fs::read(tmp.path().join("own/libcudart.so.13")).unwrap(), noise);
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    /// A part that can't be finished would keep a full disk full at every start.
+    #[test]
+    fn a_part_goes_when_the_disk_has_no_room_for_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("some.part");
+        fs::write(&part, b"some").unwrap();
+        room(&part, 1000).unwrap();
+        assert!(part.exists());
+        let why = room(&part, platform::durable::space(tmp.path()).unwrap().total).unwrap_err();
+        assert_eq!(why.code, "machine_disk_full");
+        assert!(!part.exists());
     }
 
     #[ignore = "run by a_killed_download_goes_on_at_the_next_start"]
