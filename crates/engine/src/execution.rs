@@ -117,35 +117,28 @@ fn bounded(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-/// The journal held for a write. Once it lets go, an emptying its WAL owes (a reader outside Engine held a retirement's
-/// pages) is done on the status reader's connection, which holds that reader off (`Engine::empty_wal`).
+/// The journal held for a write, and for an emptying its WAL owes after it (`JournalBackend::empty_owed`).
 struct Journaled<'a> {
-    journal: Option<std::sync::MutexGuard<'a, Journal>>,
-    reader: Option<&'a Mutex<Journal>>,
-    zero_trace: bool,
+    journal: std::sync::MutexGuard<'a, Journal>,
+    backend: &'a crate::run_table::JournalBackend,
 }
 
 impl std::ops::Deref for Journaled<'_> {
     type Target = Journal;
     fn deref(&self) -> &Journal {
-        self.journal.as_ref().expect("held until dropped")
+        &self.journal
     }
 }
 
 impl std::ops::DerefMut for Journaled<'_> {
     fn deref_mut(&mut self) -> &mut Journal {
-        self.journal.as_mut().expect("held until dropped")
+        &mut self.journal
     }
 }
 
 impl Drop for Journaled<'_> {
     fn drop(&mut self) {
-        drop(self.journal.take());
-        if !self.zero_trace && Journal::wal_retry() {
-            if let Some(reader) = self.reader {
-                reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).empty_wal();
-            }
-        }
+        self.backend.empty_owed(&self.journal);
     }
 }
 
@@ -1252,18 +1245,19 @@ impl Engine {
         Ok(())
     }
     /// After a retirement: the WAL emptied on the status reader's connection, so that reader is held off and only one outside
-    /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write.
+    /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write. The journal
+    /// is held meanwhile: a write that doesn't wait (`Journal::at_once`) would take this for another program.
     fn empty_wal(&self) {
-        if let Some(reader) = &self.backend.reader {
+        if let (Some(journal), Some(reader)) = (&self.backend.journal, &self.backend.reader) {
+            let _held = journal.lock().unwrap();
             reader.lock().unwrap().empty_wal();
         }
     }
     /// Local unencrypted journal guard (only used when `self.backend.sealed_vault` is `None`).
     fn local_journal(&self) -> Journaled<'_> {
         Journaled {
-            journal: Some(self.backend.journal.as_ref().expect("local journal").lock().unwrap()),
-            reader: self.backend.reader.as_ref(),
-            zero_trace: self.zero_trace,
+            journal: self.backend.journal.as_ref().expect("local journal").lock().unwrap(),
+            backend: &self.backend,
         }
     }
     /// A project whose folder is gone (deleted, moved, its drive away): every record of it here goes, as a lock's does (cl-1031).
@@ -1609,7 +1603,6 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn as_it_reads(self: &Arc<Self>, table: &'static str, then: impl FnOnce(&mut Journal) -> io::Result<()> + Send + 'static) {
         let engine = Arc::downgrade(self);
-        // Not `with_journal`: that may empty the WAL afterwards, on the readers' connection, which is held here.
         let then = move || then(&mut engine.upgrade().unwrap().backend.journal.as_ref().unwrap().lock().unwrap()).unwrap();
         self.backend.reader.as_ref().unwrap().lock().unwrap().as_it_reads(table, then);
     }
@@ -4960,6 +4953,21 @@ fn holds_project(root: &Path, project_id: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// cl-1656: a run that was ready waited a second for another program, which was Engine, emptying its journal's log.
+    #[test]
+    fn the_journals_own_emptying_refuses_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| while !done.load(Ordering::Relaxed) { engine.empty_wal(); });
+            let refused = (0..200).filter(|_| engine.writable("run").is_err()).count();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(refused, 0);
+        });
+    }
 
     /// A run accepted just before the machine stops registers its preparation after the stop went by.
     #[test]
