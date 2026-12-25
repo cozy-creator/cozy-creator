@@ -69,6 +69,13 @@ jobs:
           mkdir -p web/app/dist && [ -f web/app/dist/index.html ] || echo '<!doctype html><title>x</title>' > web/app/dist/index.html
           bash -o pipefail -c "$COMMAND"
         shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: keep-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: ignore
+          retention-days: 2
   build:
     if: inputs.build_run == '' && inputs.check == ''
     strategy:
