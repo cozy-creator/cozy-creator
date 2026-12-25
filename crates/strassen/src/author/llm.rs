@@ -6894,13 +6894,14 @@ fn run_step<'r>(
     let room = kv_bucket_capacity(step.room.max(step.cursor + n));
     let cap = session.state_read_by(head)?.cap.max(room);
 
-    // Kernels write in place only what is on the card.
+    // Kernels write in place only what is on the card. What a saved chat shares, which may have left it, is copied there
+    // or only read.
     let on_card = |host: &mut (dyn RequestHost + '_), t: &Tensor<'r>| {
         host.is_handle_cuda_resident(t.handle_id())
     };
     let mut direct = host.is_cuda_host()
         && step.media.is_none()
-        && session.state_read_by(head)?.values().all(|t| on_card(host, t));
+        && session.state_read_by(head)?.values().all(|t| !is_own(host, t) || on_card(host, t));
     let (ran, undo) = loop {
         let copies = direct && step.undo && n <= SHORT_STEP;
         let recorded = record_step(host, session, model, step, cap, direct, copies)?;
@@ -6923,8 +6924,10 @@ fn run_step<'r>(
             ready => ready?,
         };
         // Making room may have moved some off the card.
+        let state = &session.state_read_by(head)?.kept;
+        let mut written = recorded.kept.iter().filter(|k| k.left != Left::Whole).filter_map(|k| state.get(&k.key));
         if !direct
-            || (!fresh || session.state_read_by(head)?.values().all(|t| on_card(host, t)))
+            || (!fresh || written.all(|(_, t)| on_card(host, t)))
                 && (!copies || session.copies.values().all(|t| on_card(host, t)))
         {
             let ran = keep_step(host, session, step, &recorded, direct, wrap);
@@ -7527,8 +7530,8 @@ fn room_on_card<'r>(
             false => None,
         };
         let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph))?;
-        // Rows that a saved conversation shares are copied when they grow, one value at a time. Experts make way for all copies at once.
-        // So a mixture's state counts twice, wherever the saved one is: a question during a summary needs a copy of its own.
+        // Rows that a saved conversation shares are copied when they grow, one value at a time.
+        // A mixture's state counts twice: a question during a summary needs one of its own beside the summary's.
         let (mut state, mut largest) = (0, 0);
         for kept in recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept)) {
             let bytes = kept.with_room(room).byte_len().unwrap_or(0);
