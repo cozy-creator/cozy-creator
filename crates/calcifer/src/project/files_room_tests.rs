@@ -164,6 +164,7 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
         let waiting = |count: usize| project.walker.lock().unwrap().unable.len() == count;
+        let sent = || project.folder.walk_now().unwrap().pending.values().filter(|pending| pending.run > 0).map(|pending| pending.asset.clone()).collect::<Vec<_>>();
         // The first and the last are quoted and placed, and wait for their rewrite; those between wait for a machine with more room.
         render(&["first".into()]).await;
         until("the first is rewritten", &|| rewrites().len() == 1).await;
@@ -173,7 +174,7 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
         until("the last is rewritten", &|| rewrites().len() == 2).await;
         let mut asked = rewrites();
         asked.sort_by_key(|run| run.number);
-        for (run, done) in asked.iter().zip([&(|| waiting(64)) as &(dyn Fn() -> bool + Sync), &|| project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)]) {
+        for (run, done) in asked.iter().zip([&(|| waiting(64)) as &(dyn Fn() -> bool + Sync), &|| sent() == ["last"]]) {
             let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
             store.place(run.id.as_str(), "rental").unwrap();
             store.mark_sent(run.id.as_str(), "rental").unwrap();
