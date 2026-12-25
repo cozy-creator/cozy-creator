@@ -2196,7 +2196,7 @@ pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use api::calcifer::RunRequest;
@@ -2524,7 +2524,7 @@ mod tests {
     }
 
     /// Signs the computer whose home is `home` in to `hub`, as `cozy login` leaves it.
-    fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
+    pub(crate) fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
         use base64::Engine as _;
         let key = api::machine::capability::MlDsa65Keypair::generate().unwrap().to_pkcs8().unwrap();
         let key = serde_json::json!({

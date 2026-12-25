@@ -1329,7 +1329,7 @@ impl SealedVaultManager {
         create_private_dir(&vault_root)?;
         // Clean transient scratch dirs from any prior process (never touches `vault-scopes/`!).
         let _ = fs::remove_dir_all(&scratch_root);
-        for sub in ["staging", "results", "scratch", "tmp", "executors", "objects"] {
+        for sub in ["runs", "tmp", "executors", "objects"] {
             create_private_dir(&scratch_root.join(sub))?;
         }
         let store = crate::storage::open(&scratch_root.join("objects"))?;
@@ -1472,6 +1472,11 @@ impl SealedVaultManager {
 
     pub(crate) fn scratch_root(&self) -> &Path {
         &self.scratch_root
+    }
+
+    /// Where `scope`'s runs keep their files. A folder for each scope: each counts its runs from 1.
+    pub(crate) fn run_root(&self, scope: &str) -> PathBuf {
+        self.scratch_root.join("runs").join(&scope_dir_hash(scope)[..16])
     }
 
     pub(crate) fn store(&self) -> &Arc<crate::storage::Store> {
@@ -1756,6 +1761,7 @@ impl SealedVaultManager {
             return Err(UnlockError::InvalidKey);
         }
         if state.unlocked.is_none() {
+            create_private_dir(&self.run_root(scope_id)).map_err(UnlockError::Io)?;
             let unlocked = UnlockedScope::open_or_create(
                 entry.dir.clone(),
                 scope_id.to_owned(),
@@ -1839,6 +1845,7 @@ impl SealedVaultManager {
             state.unlocked = None;
             state.authorized_actors.clear();
             self.unregister_scope_runs(scope_id);
+            let _ = fs::remove_dir_all(self.run_root(scope_id)); // none of its runs is going, and the next unlock makes it
             if let Some(hooks) = self.lock_hooks.get() {
                 (hooks.after_lock_purge)(scope_id);
             }

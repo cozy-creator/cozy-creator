@@ -43,8 +43,7 @@ pub const HOST_ENVELOPE_FIELDS: &[&str] = &[
 /// keeping every field listed in `consumed_fields` AND every non-host field intact so
 /// `#[derive(ModelInputs)]` strict wire parsing still refuses arbitrary unknown keys loudly.
 ///
-/// For each stripped field that carries a non-null, non-blank value, emits a
-/// `{"field", "kind": "ignored", "reason"}` adjustment warning (`cr-378` RT-15).
+/// For each stripped field that carries a non-null, non-blank value, adds a row of kind `ignored`.
 pub fn strip_unconsumed_host_fields_with_adjustments(
     payload: &Value,
     consumed_fields: &[&str],
@@ -65,11 +64,17 @@ pub fn strip_unconsumed_host_fields_with_adjustments(
                 } else {
                     format!("{family}/{entrypoint}")
                 };
-                adjustments.push(serde_json::json!({
-                    "field": k,
-                    "kind": "ignored",
-                    "reason": format!("field `{k}` is not supported by `{target}` and was ignored"),
-                }));
+                adjustments.push(
+                    executor_api::Adjustment {
+                        field: k.clone(),
+                        kind: executor_api::AdjustmentKind::Ignored,
+                        requested: v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                        applied: String::new(),
+                        reason: format!("`{target}` doesn't use this field"),
+                        source: "policy".into(),
+                    }
+                    .into(),
+                );
             }
             continue;
         }

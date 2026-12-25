@@ -33,7 +33,7 @@ mod model_folder;
 mod read;
 mod sent;
 pub(crate) use read::{actor_id, Log, OutputSnapshot};
-pub(crate) use sent::{choices, identity, identity_value, open_private, resume};
+pub(crate) use sent::{choices, identity, identity_value, open_private, resume, resume_scope};
 
 pub(crate) enum Source {
     /// A published release by name (th-245); empty: the Hub's newest. `digest`: the release digest its caller pinned (a project's
@@ -1168,8 +1168,7 @@ impl Runs {
 
     /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds or the machine stops.
     pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
-        let vault_scope = crate::sealed_vault::current_scope()
-            .or_else(|| self.service.engine.vault_scope_for_run(run));
+        let vault_scope = crate::sealed_vault::current_scope();
         // The accepted record is authoritative, including inherited internal child scope.
         // A closed/unavailable private view is an error, never ordinary preparation.
         spec.local_private = crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
@@ -1653,11 +1652,11 @@ impl Runs {
                 }
                 waits.values().for_each(|wait| wait.moved(now, done, total));
                 if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
-                    tracing::warn!("run {id}: what it waits on: {error}");
+                    crate::private_io::failed(engine, id, "what it waits on", &error);
                 }
             });
             if let Err(error) = engine.observe_waits(id, None) {
-                tracing::warn!("run {id}: what it waits on: {error}");
+                crate::private_io::failed(engine, id, "what it waits on", &error);
             }
             drop(waits);
             let (named, landed) = downloaded?;
@@ -1743,7 +1742,7 @@ impl Runs {
                 continue;
             }
             if let Err(error) = self.service.engine.record_reads(&function, &reads) {
-                tracing::warn!("run {id}: what it reads: {error}");
+                crate::private_io::failed(&self.service.engine, id, "what it reads", &error);
             }
         }
     }
@@ -1919,7 +1918,7 @@ impl Runs {
             }
             if cost.sized() {
                 if let Err(error) = self.service.engine.size(id, cost.size) {
-                    tracing::warn!("run {id}: its size: {error}");
+                    crate::private_io::failed(&self.service.engine, id, "its size", &error);
                 }
             }
         }
@@ -1930,10 +1929,10 @@ impl Runs {
             let loras: Vec<String> = (spec.models.iter())
                 .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
                 .collect();
-            tracing::info!(
-                "{caller}: its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
+            crate::private_io::info(&self.service.engine, id, format_args!(
+                "its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
                 fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
-            );
+            ));
         }
         // What a root call reads, for its function's next quote on any machine (cl-967).
         if let (false, true, Some(plan)) = (spec.warm, spec.parent.is_empty(), &plan) {
@@ -2267,12 +2266,12 @@ impl Runs {
         let report = |done: u64, total: u64| {
             waits.values().for_each(crate::activity::Waiting::look);
             if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
-                tracing::warn!("run {id}: what it waits on: {error}");
+                crate::private_io::failed(engine, id, "what it waits on", &error);
             }
         };
         let downloaded = fetch.download(lined, &stoppable.stop, &report, wanted);
         if let Err(error) = engine.observe_waits(id, None) {
-            tracing::warn!("run {id}: what it waits on: {error}");
+            crate::private_io::failed(engine, id, "what it waits on", &error);
         }
         drop(waits);
         let (landed, extras) = downloaded.map_err(|e| match stoppable.stop.is_cancelled() {
@@ -2295,7 +2294,7 @@ impl Runs {
     /// What run `id`'s machine had of what it loads and what it fetches for it, on its record (`Journal::needs`).
     fn account(&self, id: &str, account: crate::journal::Account) {
         if let Err(error) = self.service.engine.needs(id, account) {
-            tracing::warn!("run {id}: what it had and needed: {error}");
+            crate::private_io::failed(&self.service.engine, id, "what it had and needed", &error);
         }
     }
 
@@ -3694,8 +3693,7 @@ impl Runs {
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
         let progress_stop = Stop::default();
-        let vault_scope = crate::sealed_vault::current_scope()
-            .or_else(|| engine.vault_scope_for_run(id));
+        let vault_scope = crate::sealed_vault::current_scope();
         let private = crate::private_io::current();
         let fetched = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -3709,7 +3707,7 @@ impl Runs {
                         let tell = |waits: Option<crate::journal::Waits>| {
                             for run in root.iter().map(String::as_str).chain([id]) {
                                 if let Err(error) = engine.observe_waits(run, waits.clone()) {
-                                    tracing::warn!("run {run}: what it waits on to read now: {error}");
+                                    crate::private_io::failed(&engine, run, "what it waits on to read now", &error);
                                 }
                             }
                         };
@@ -3759,11 +3757,10 @@ impl Runs {
         Ok((checkpoint, hold))
     }
 
-    /// Observe required-input readiness without consuming the existing fetch owner.
-    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+    /// Observe required-input readiness without consuming the existing fetch owner. None: this engine didn't prepare the run.
+    pub(crate) fn source_ready(&self, key: &RunKey) -> Option<crate::access::Ready> {
         self.contexts.lock().unwrap().get(key)
-            .and_then(|context| context.ahead.as_ref())
-            .map_or(crate::access::Ready::Yes, |fetch| fetch.ready())
+            .map(|context| context.ahead.as_ref().map_or(crate::access::Ready::Yes, |fetch| fetch.ready()))
     }
 
     /// The fetches a run's preparation started, for its call to end once its executor asks.

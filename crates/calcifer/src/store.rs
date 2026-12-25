@@ -568,10 +568,20 @@ impl Batch {
     }
 }
 
+/// When run `row` began, as its machine now says: at `at` (0: it doesn't say). One in line there hasn't begun, also if it had before (a
+/// restart there, too little GPU memory): its next start counts. The first word on a start stands, unless `exact`.
+fn began(row: &RunRow, at: i64, state: Option<&str>, exact: bool) -> Option<i64> {
+    match row.started_at_ms {
+        _ if state.is_some_and(crate::unbegun) => None,
+        had if at <= 0 || had.is_some() && !exact => had,
+        _ => Some(row.accepted_at_ms.map_or(at, |accepted| at.max(accepted))),
+    }
+}
+
 /// What recording a machine's acceptance found.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Acceptance {
-    /// Recorded now.
+    /// Recorded now, or accepted before and its machine began it anew since.
     Fresh(Vec<Event>),
     /// Recorded before (a reattach).
     Again,
@@ -1378,12 +1388,16 @@ pub(crate) trait RunJournal {
             if row.machine.as_deref() != Some(machine) || row.state == State::Queued {
                 return Ok(Acceptance::Stale);
             }
+            if row.state == State::Accepted {
+                let began = began(&row, state.started_at_ms as i64, Some(&state.state), true);
+                if began == row.started_at_ms {
+                    return Ok(Acceptance::Again);
+                }
+                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, began])?;
+                return Ok(Acceptance::Fresh(vec![lifecycle(tx, id)?]));
+            }
             if row.state != State::Sent {
-                return Ok(if row.state == State::Accepted {
-                    Acceptance::Again
-                } else {
-                    Acceptance::Stale
-                });
+                return Ok(Acceptance::Stale);
             }
             let accepted_at = now_ms().max(row.created_at_ms);
             let started_at = (state.started_at_ms > 0)
@@ -1415,15 +1429,13 @@ pub(crate) trait RunJournal {
             for product in &batch.products {
                 events.extend(put_output(tx, &row, product)?);
             }
-            let started = if let Some(at) = batch.started_at_ms.filter(|_| row.started_at_ms.is_none()) {
-                let monotonic = row.accepted_at_ms.map_or(at, |accepted| at.max(accepted));
-                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, monotonic])?;
-                true
-            } else {
-                false
-            };
+            let began = began(&row, batch.started_at_ms.unwrap_or(0), batch.machine_state.as_deref(), false);
+            let started = began != row.started_at_ms;
+            if started {
+                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, began])?;
+            }
             // Once an attempt: its machine may have been updated since.
-            let ran = batch.cozy.filter(|_| started || !row.target.contains('@')).zip(row.builtin());
+            let ran = batch.cozy.filter(|_| (started && began.is_some()) || !row.target.contains('@')).zip(row.builtin());
             let named = ran.map(|(cozy, release)| v1::Release { release: cozy, ..release.clone() }).map(|ran| match row.spec.entrypoint.as_str() {
                 "" => ran.name(),
                 function => ran.function(function),

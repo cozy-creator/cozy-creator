@@ -20,6 +20,8 @@ import type {
   Code,
   Copied,
   Copies,
+  Draft,
+  Drafts,
   Ended,
   ErrorBody,
   Families,
@@ -758,6 +760,13 @@ export class Client {
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
   async seen(id: string, name: string, number: number, write: Write = {}): Promise<void> {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/seen`, { method: "POST" }, { once: write.once })
+  }
+
+  /** A draft of a box, whole; null: it's gone. No key: saying it twice is saying it once. */
+  putDraft(id: string, name: string, draft: string, body: Draft | null, { once, keepalive }: Write = {}): Promise<Drafts> {
+    return body
+      ? this.json(`${project(id)}/assets/${encodeURIComponent(name)}/drafts/${encodeURIComponent(draft)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, { once, keepalive })
+      : this.json(`${project(id)}/assets/${encodeURIComponent(name)}/drafts/${encodeURIComponent(draft)}`, { method: "DELETE" }, { once, keepalive })
   }
 
   /** The box currently focused in `id` (or `null` on the canvas overview): Calcifer prefetches only this box when it has a tool attached. */

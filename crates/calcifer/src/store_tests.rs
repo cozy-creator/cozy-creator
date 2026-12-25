@@ -417,4 +417,21 @@ fn receipt_started_at_is_monotonic_with_accepted_at() {
         store.observe(id.as_str(), Batch { cursor: 1, machine_state: Some("running".into()), started_at_ms: Some(acc + delta), ..Default::default() }).unwrap();
         assert_eq!(store.run(id.as_str()).unwrap().unwrap().started_at_ms, Some(if clamped { acc } else { acc + delta }));
     }
+    // 3. Back in its machine's line, it hasn't begun, and its next start counts (cl-1576): heard as it happens, or as Calcifer attaches again.
+    let id = id1.as_str();
+    let started = || store.run(id).unwrap().unwrap().started_at_ms;
+    let first = started().unwrap();
+    let state = |state: &str, started: i64| v1::RunState { number: 1, state: state.into(), started_at_ms: started as u64, ..Default::default() };
+    let says = |state: &str, started: Option<i64>| store.observe(id, Batch { machine_state: Some(state.into()), started_at_ms: started, ..Default::default() }).unwrap();
+    assert_eq!(store.accept(id, "pod-skew", &state("running", first)).unwrap(), Acceptance::Again);
+    for (line, next) in [("queued", first + 1_000), ("preparing", first + 2_000)] {
+        assert_eq!((says(line, None).len(), started()), (1, None), "{line}");
+        says("running", Some(next));
+        says("running", Some(next + 7));
+        assert_eq!(started(), Some(next), "after {line}");
+    }
+    assert!(matches!(store.accept(id, "pod-skew", &state("running", first + 3_000)).unwrap(), Acceptance::Fresh(_)));
+    assert_eq!(started(), Some(first + 3_000), "it went back and began again while nobody here heard");
+    assert!(matches!(store.accept(id, "pod-skew", &state("needs_access", 0)).unwrap(), Acceptance::Fresh(_)));
+    assert_eq!(started(), None);
 }

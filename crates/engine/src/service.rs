@@ -296,7 +296,7 @@ impl Service {
     }
     pub(crate) fn configure_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
         writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .add_staging_dir(self.engine.run_data_root().join("staging"));
+            .add_staging_dir(self.engine.run_data_root().join(if self.engine.sealed_vault().is_some() { "runs" } else { "staging" }));
         if let Some(pool) = self.pool() { pool.set_store_writer(writer.clone()); }
         *self.store_writer.lock().unwrap() = Some(writer);
     }
@@ -687,7 +687,7 @@ impl Service {
         let size = crate::reclaim::size;
         let warn = |text: String| {
             if let Err(error) = self.engine.append_warning(run, &text) {
-                tracing::warn!("run {run}: {text} ({error})");
+                crate::private_io::warning(&self.engine, run, format_args!("{text} ({error})"));
             }
         };
         let free = || crate::reclaim::measure(store.root()).map(|disk| disk.free());
@@ -1024,7 +1024,17 @@ impl Service {
             for record in ready_in_scope {
                 let key = RunKey::new(scope.clone(), &record.id);
                 let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
-                    match calls.as_ref().map_or(crate::access::Ready::Yes, |calls| calls.source_ready(&key)) {
+                    let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {
+                        Some(ready) => ready,
+                        // An engine before this one prepared it, and what fetched its models ended with that one (cl-1576).
+                        None if self.engine.prepare_again(&record.id)? => {
+                            // Read after that write: without them yet, the start takes it up once they're there (`serve::wire_runs`).
+                            if let Some(calls) = self.calls() { calls.resume_beside(&self.engine, &record.id)?; }
+                            return Ok(false);
+                        }
+                        None => crate::access::Ready::Yes,
+                    };
+                    match ready {
                         crate::access::Ready::Yes => return Ok(true),
                         crate::access::Ready::Waiting(on) => {
                             let reason = match on.is_empty() {
@@ -1141,7 +1151,7 @@ impl Service {
                         });
                     self.waits_for(&key, &record, &why, private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
-                        tracing::warn!("run {}: its place was not shown: {error}", record.id);
+                        crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
                     }
                 }
                 Ok(())
