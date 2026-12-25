@@ -30,7 +30,8 @@ thread_local! {
     pub(crate) static ASKED: std::cell::RefCell<Vec<[BTreeSet<CachedAttention>; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Whether `op` decodes a few tokens into its own prefix: `ggml`'s attention runs it, its lengths read on the device.
+/// Whether `op` decodes a few tokens into its own prefix: `ggml`'s `fattn-vec` (dense) or
+/// `strassen_qsa_sparse_attention` (sparse) runs it, its lengths read on the device.
 pub(super) fn is_short_decode(op: &OpKind, q: &TensorDesc, prefix_cap: usize) -> bool {
     let OpKind::KvAttention {
         head_dim,
@@ -39,6 +40,7 @@ pub(super) fn is_short_decode(op: &OpKind, q: &TensorDesc, prefix_cap: usize) ->
         has_kv_len: true,
         scatter_into_prefix: true,
         has_scatter_pos,
+        select_block_size,
         ..
     } = op
     else {
@@ -46,7 +48,7 @@ pub(super) fn is_short_decode(op: &OpKind, q: &TensorDesc, prefix_cap: usize) ->
     };
     q.shape[0] == 1
         && (q.shape[1] == 1 || (*has_scatter_pos && (1..=8).contains(&q.shape[1])))
-        && prefix_cap.is_multiple_of(128)
+        && (*select_block_size > 0 || prefix_cap.is_multiple_of(128))
         && matches!(*head_dim, 64 | 128 | 256)
         && matches!(q.dtype, DType::Bf16 | DType::Fp16)
 }
@@ -78,7 +80,7 @@ fn cached_attention(
         mask,
         has_prefix: true,
         has_new_kv,
-        has_mask_bias,
+        select_block_size,
         mask_dense_up_to,
         ..
     } = &node.op
@@ -103,8 +105,8 @@ fn cached_attention(
         return None;
     }
     let causal = *mask == AttentionMask::Causal;
-    let masked = *has_mask_bias && !(causal && seq_k <= *mask_dense_up_to);
-    if seq_q < 2 || seq_k == 0 || masked {
+    let sparse = *select_block_size > 0 && !(causal && seq_k <= *mask_dense_up_to);
+    if seq_q < 2 || seq_k == 0 || sparse {
         return None;
     }
     let int = |v: usize| i32::try_from(v).ok();

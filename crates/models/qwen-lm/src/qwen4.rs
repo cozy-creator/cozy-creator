@@ -19,8 +19,8 @@
 //!     depthwise `Conv1d` + `SiLU`.
 //! - **Hybrid Attention Trunk**:
 //!   - 30 GDN recurrent layers reusing `qwen3_5::gdn_body_with_gate(..., use_sigmoid_gate = true)`.
-//!   - 10 QSA sparse attention layers (`indexer.{q,k}_proj`, `indexer.{q,k}_norm`, `qsa_mask`,
-//!     and `qwen3_5::gated_full_attn_with_bias` with fast cuDNN dense shortcut for `sk <= (top_k_blocks + 1) * kpool - 1`).
+//!   - 10 QSA sparse attention layers (`indexer.{q,k}_proj`, `indexer.{q,k}_norm`, `qsa_blocks`,
+//!     and `qwen3_5::gated_full_attn_with_select` with fast cuDNN dense shortcut for `sk <= (top_k_blocks + 1) * kpool - 1`).
 //! - **MoE + Sigmoid-Gated Shared Expert** on every layer (`packed_experts` 3D `[E, out, in]` or
 //!   per-expert fallback, `Q4_K` gate/up + `Q6_K` down, normalized softmax routing, plus separate
 //!   `ffn_{gate,up,down}_shexp` scaled by `sigmoid(ffn_gate_inp_shexp(x))`).
@@ -41,7 +41,7 @@ use crate::common::{
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
     rope_is_interleaved, says_gguf_values, swiglu_named,
 };
-use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_bias};
+use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_select};
 
 /// Exact Per-Layer Embedding (PLE) n-gram configuration (`qwen4exp.ple.*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,12 +851,12 @@ struct QsaSpec<'g> {
     mrope_sections: [i32; 4],
     eps: f32,
     zero_centered_k_norm: bool,
-    mask_dtype: DType,
 }
 
-/// Qwen4Exp QSA sparse lightning-indexer cache update + additive top-k mask wrapper built on
-/// Strassen's generic [`Kv::declare_in_place_rows`] and [`Kv::step_cursor`] primitives.
-fn qsa_mask<'g>(
+/// Qwen4Exp QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]` `I32`
+/// block-index wrapper built on Strassen's generic [`Kv::declare_in_place_rows`] and
+/// [`Kv::step_cursor`] primitives.
+fn qsa_blocks<'g>(
     ops: &Ops<'g>,
     kv: &mut Kv<'g>,
     layer: usize,
@@ -864,7 +864,7 @@ fn qsa_mask<'g>(
 ) -> AuthorResult<Value<'g>> {
     if spec.kpool == 0 || spec.idx_dim == 0 || spec.n_idx_heads == 0 || spec.top_k_blocks == 0 {
         return Err(AuthorError::InvalidShape {
-            op: "qwen4::qsa_mask".into(),
+            op: "qwen4::qsa_blocks".into(),
             detail: format!(
                 "layer {layer} invalid QSA dims heads={}, idx_dim={}, kpool={}, top_k_blocks={}",
                 spec.n_idx_heads, spec.idx_dim, spec.kpool, spec.top_k_blocks
@@ -873,8 +873,8 @@ fn qsa_mask<'g>(
     }
     let cursor = kv.step_cursor();
     if cursor.stateless {
-        let (mask, _) = ops.qsa_index_mask(
-            "qsa_mask",
+        let (blocks, _) = ops.qsa_index_blocks(
+            "qsa_blocks",
             spec.idx_q,
             spec.idx_k_raw,
             spec.pos_ids,
@@ -895,20 +895,19 @@ fn qsa_mask<'g>(
             spec.eps,
             spec.zero_centered_k_norm,
             false,
-            spec.mask_dtype,
         )?;
-        Ok(mask)
+        Ok(blocks)
     } else {
         let max_pools = (cursor.kv_cap / spec.kpool).max(1);
         let rows = |n| TensorDesc::contiguous(vec![n, spec.idx_dim], DType::F32);
         let kc_in = kv.declare_in_place_rows(layer, "qsa_keys", 1, rows(cursor.kv_cap))?;
         let pk_in = kv.declare_in_place_rows(layer, "qsa_pools", spec.kpool, rows(max_pools))?;
         let pl = cursor.prefix_len.ok_or_else(|| AuthorError::InvalidOp {
-            op: "qwen4::qsa_mask".into(),
+            op: "qwen4::qsa_blocks".into(),
             detail: "stateful recording has no prefix_len scalar".into(),
         })?;
-        let (mask, updated) = ops.qsa_index_mask(
-            "qsa_mask",
+        let (blocks, updated) = ops.qsa_index_blocks(
+            "qsa_blocks",
             spec.idx_q,
             spec.idx_k_raw,
             spec.pos_ids,
@@ -929,13 +928,12 @@ fn qsa_mask<'g>(
             spec.eps,
             spec.zero_centered_k_norm,
             cursor.scatter_into_prefix,
-            spec.mask_dtype,
         )?;
         if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
             kv.commit_in_place_rows(ops, layer, "qsa_keys", keys)?;
             kv.commit_in_place_rows(ops, layer, "qsa_pools", pools)?;
         }
-        Ok(mask)
+        Ok(blocks)
     }
 }
 
@@ -1021,10 +1019,10 @@ fn has_block_indexer_weights(b: &Ops<'_>) -> bool {
         || b.has_weight("indexer.k_norm.weight")
 }
 
-/// Qwen4Exp QSA sparse attention body (`qwen4exp.cpp:895-1214`): computes indexer Q/K + sparse
-/// top-k additive mask via [`qsa_mask`], then runs output-gated full attention via
-/// `qwen3_5::gated_full_attn_with_bias` (using cuDNN dense causal fast-path when
-/// `sk <= (top_k_blocks + 1) * kpool - 1`).
+/// Qwen4Exp QSA sparse attention body (`qwen4exp.cpp:895-1214`): computes indexer Q/K + compact
+/// `[seq_q, top_k_blocks + 2]` `I32` block indices via [`qsa_blocks`], then runs output-gated
+/// block-skipping sparse attention via `qwen3_5::gated_full_attn_with_select` (using cuDNN dense
+/// causal fast-path on prefill when `sk <= (top_k_blocks + 1) * kpool - 1`).
 #[allow(clippy::too_many_arguments)]
 fn qsa_attn<'g>(
     b: &Ops<'g>,
@@ -1046,10 +1044,10 @@ fn qsa_attn<'g>(
                 ),
             });
         }
-        return gated_full_attn_with_bias(b, kv_layer, n, p, kv, attn_cfg, None, 0);
+        return gated_full_attn_with_select(b, kv_layer, n, p, kv, attn_cfg, None, 0, 0);
     };
     if !has_indexer {
-        return gated_full_attn_with_bias(b, kv_layer, n, p, kv, attn_cfg, None, 0);
+        return gated_full_attn_with_select(b, kv_layer, n, p, kv, attn_cfg, None, 0, 0);
     }
     if !b.has_weight("indexer.q_proj.weight") || !b.has_weight("indexer.k_proj.weight") {
         return Err(AuthorError::InvalidOp {
@@ -1097,12 +1095,7 @@ fn qsa_attn<'g>(
         b.linear("indexer.k_proj", n, qsa.indexer_dim)?,
         [seq_len, qsa.indexer_dim],
     )?;
-    let mask_dtype = if matches!(b.dtype(n)?, DType::Bf16 | DType::Fp16) {
-        DType::Fp16
-    } else {
-        DType::F32
-    };
-    let mask_bias = qsa_mask(
+    let select_blocks = qsa_blocks(
         b,
         kv,
         kv_layer,
@@ -1121,17 +1114,17 @@ fn qsa_attn<'g>(
             mrope_sections: c.mrope_sections,
             eps: c.rms_norm_eps,
             zero_centered_k_norm: c.zero_centered_rmsnorm,
-            mask_dtype,
         },
     )?;
-    gated_full_attn_with_bias(
+    gated_full_attn_with_select(
         b,
         kv_layer,
         n,
         p,
         kv,
         attn_cfg,
-        Some(mask_bias),
+        Some(select_blocks),
+        qsa.kpool,
         qsa.dense_prefix_threshold(),
     )
 }

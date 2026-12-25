@@ -131,11 +131,33 @@ impl SupportedPolicies {
     }
 }
 
-/// Detect the dominant native quantization lane of a `cozytensors/1` checkpoint [`tensorfs::format::Component`].
+fn is_grafted_adapter_tensor_key(key: &str) -> bool {
+    key.contains(".lora_A.")
+        || key.contains(".lora_B.")
+        || key.contains(".lora_down.")
+        || key.contains(".lora_up.")
+        || key.contains(".lora_magnitude_vector")
+        || key.contains(".dora_scale")
+        || key.contains(".lokr_")
+        || key == "proj_out.heads"
+        || key == crate::PDD_HEADS_KEY
+}
+
+/// Detect the dominant native quantization lane of a checkpoint [`tensorfs::format::Component`].
+///
+/// When `component` is a Cozy composed adapter view (`model_adapters.json`), grafted adapter
+/// overlay tensors (LoRA/DoRA/LoKr factors and PDD output heads) are skipped so an `F16` adapter
+/// grafted onto a `BF16` base never flips the detected base weight lane to `QuantLane::Fp16`.
 pub fn detect_component_quant_lane(component: &tensorfs::format::Component) -> QuantLane {
+    let is_composed_view = component
+        .assets
+        .contains_key(strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
     let (mut has_svdq, mut has_nvfp4, mut has_w4a8, mut has_fp8, mut has_int8, mut has_f16) =
         (false, false, false, false, false, false);
     for t in &component.tensors {
+        if is_composed_view && is_grafted_adapter_tensor_key(&t.key) {
+            continue;
+        }
         match &t.body {
             tensorfs::format::Body::Encoded { .. } => {
                 match tensorfs::ExecLayout::validate_canonical(t) {
@@ -1389,5 +1411,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g.outputs.len(), 1);
+    }
+
+    #[test]
+    fn detect_component_quant_lane_ignores_grafted_f16_lora_on_bf16_base() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{Body, Component, Dtype, Location, ObjectRef, Tensor};
+
+        let mk = |key: &str, dtype: Dtype| Tensor {
+            key: key.into(),
+            dtype,
+            shape: vec![4, 4],
+            body: Body::Data(Location { chunk: 0, offset: 0, length: 32 }),
+        };
+        let graph_asset = BTreeMap::from([(
+            strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            ObjectRef::of(b"{}"),
+        )]);
+
+        let bf16_base_with_f16_lora = Component {
+            name: "transformer".into(),
+            tensors: vec![
+                mk("img_in.base_layer.weight", Dtype::BF16),
+                mk("img_in.lora_A.adapter_0.weight", Dtype::F16),
+                mk("img_in.lora_B.adapter_0.weight", Dtype::F16),
+                mk("img_in.lora_magnitude_vector.adapter_0.weight", Dtype::F16),
+                mk("img_in.lokr_w1.adapter_1.weight", Dtype::F16),
+                mk("proj_out.heads", Dtype::F16),
+            ],
+            assets: graph_asset.clone(),
+            ..Component::default()
+        };
+        assert_eq!(
+            detect_component_quant_lane(&bf16_base_with_f16_lora),
+            QuantLane::Bf16
+        );
+
+        let f16_base_with_bf16_lora = Component {
+            name: "transformer".into(),
+            tensors: vec![
+                mk("img_in.base_layer.weight", Dtype::F16),
+                mk("img_in.lora_A.adapter_0.weight", Dtype::BF16),
+                mk("img_in.lora_B.adapter_0.weight", Dtype::BF16),
+            ],
+            assets: graph_asset,
+            ..Component::default()
+        };
+        assert_eq!(
+            detect_component_quant_lane(&f16_base_with_bf16_lora),
+            QuantLane::Fp16
+        );
     }
 }

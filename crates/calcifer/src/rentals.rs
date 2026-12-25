@@ -1887,7 +1887,7 @@ struct RentBody {
     project_owned: bool,
 }
 
-fn is_project_order(ask: &Ask) -> bool {
+pub(crate) fn is_project_order(ask: &Ask) -> bool {
     ask.run.is_none()
         && (ask.key.starts_with("run-")
             || ask.key.starts_with("render-")
@@ -2792,6 +2792,59 @@ mod tests {
         calcifer.store().delete_ask(&key).unwrap();
         assert!(calcifer.store().ask(&key).unwrap().is_none());
 
+        machines.close();
+        calcifer.close();
+    }
+
+    /// The projects are looked through before the first answer: only for a project's order, and only until it's found (cl-1549).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_looks_for_a_projects_order_no_further_than_its_project() {
+        use crate::{project::vault::start_tests::{Opens, closed, made}, store::RunStore};
+        let dir = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(dir.path()).unwrap();
+        let home = Home::under(&base.join("home"));
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: config::Origin::parse("http://127.0.0.1:9").unwrap(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home, &base, &cfg, false);
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "orders-test");
+        let folders: Vec<_> = (0..12).map(|n| base.join(format!("film-{n}"))).collect();
+        let ids = made(&api, &folders).await;
+        // The one used last has a run that waits for a machine of its own, held from placement as an order's run is.
+        let (id, folder) = (&ids[11], &folders[11]);
+        let run = crate::store::NewRun {
+            project: Some(id.clone()), id: RunId::mint([7; 12]), kind: api::calcifer::Kind::Call, target: "qwen4/ask".into(), hub: None, machine: None,
+            pinned: false, spec: Default::default(), out_dir: crate::project::landing(folder), warnings: vec![], inputs: vec![],
+            wants: Some("new:rtx-4090".into()), agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+        };
+        let asked = run.id.clone();
+        lock(&machines.renting).insert(asked.clone());
+        RunStore::Project(api.projects.store(&api, id).await.unwrap()).submit("run", "d", run).unwrap();
+        let waits = |key: &str| Ask {
+            key: key.into(), kind: AskKind::Rent, hub: cfg.hub_url.to_string(), digest: key.into(), body: b"{}".to_vec(),
+            machine: Some("rent-abc".into()), run: None, state: AskState::Pending, reason: None,
+        };
+        let open = || api.projects.accessible().len();
+        // As a start finds them: none open.
+        closed(&api);
+        let opens = Opens::of(&folders);
+
+        // Your own order, no project's.
+        calcifer.store().begin_ask(&waits("mine")).unwrap();
+        api.projects.claim_boot_orders(&api).await;
+        assert!(opens.since().is_empty() && open() == 0);
+
+        let key = Machines::project_run_order_key(&asked);
+        calcifer.store().begin_ask(&waits(&key)).unwrap();
+        api.projects.claim_boot_orders(&api).await;
+        assert_eq!(machines.claimed_run(&key), Some(asked));
+        assert_eq!(opens.since().into_iter().collect::<Vec<_>>(), [folder.clone()]);
+
+        // One no project has is looked for in each, and opens none that has nothing going.
+        calcifer.store().begin_ask(&waits("run-gone")).unwrap();
+        api.projects.claim_boot_orders(&api).await;
+        assert_eq!((opens.since().len(), open()), (12, 1));
         machines.close();
         calcifer.close();
     }

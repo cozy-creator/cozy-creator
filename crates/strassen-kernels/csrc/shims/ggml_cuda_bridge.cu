@@ -714,10 +714,6 @@ __device__ __forceinline__ void strassen_store_f32_bf16(void * p, int32_t dt, in
     if (dt == GGML_TYPE_F32) static_cast<float *>(p)[i] = v;
     else static_cast<__nv_bfloat16 *>(p)[i] = __float2bfloat16_rn(v);
 }
-__device__ __forceinline__ void strassen_store_mask_val(void * p, int32_t dt, int64_t i, bool allow) {
-    if (dt == GGML_TYPE_F32) static_cast<float *>(p)[i] = allow ? 0.0f : -INFINITY;
-    else static_cast<uint16_t *>(p)[i] = allow ? 0x0000u : (dt == GGML_TYPE_F16 ? 0xFC00u : 0xFF80u);
-}
 __device__ __forceinline__ float block_reduce_sum_256(float v, float * s_warp) {
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u), warp = static_cast<int32_t>(threadIdx.x >> 5);
 #pragma unroll
@@ -849,33 +845,129 @@ __global__ void __launch_bounds__(256, 2) strassen_qsa_scatter_pooled_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256, 2) strassen_qsa_build_mask_from_topk_kernel(
-    const int32_t * __restrict__ top_k_ids, const float * __restrict__ scores, const int32_t * __restrict__ d_pos,
-    void * __restrict__ mask_out, int32_t mask_dt, int32_t m, int32_t n_pools, int32_t n_top, int32_t tk_stride, int32_t kpool, int32_t kv_len) {
-    const int32_t n_take = (n_top < n_pools ? n_top : n_pools) < tk_stride ? (n_top < n_pools ? n_top : n_pools) : tk_stride;
-    const uint32_t ukpool = static_cast<uint32_t>(kpool);
-    const uint32_t top_cells = static_cast<uint32_t>(n_take) * ukpool;
+// Compact valid top-k pool IDs for each query row into ascending-sorted `[m, top_k_blocks + 2]` I32:
+//   row[0..n_valid)       = sorted ascending valid pool IDs (`0 <= p < min(n_pools, (pos + 1) / kpool)` && `scores[t, p] > -INFINITY`)
+//   row[n_valid..top_k)   = -1
+//   row[top_k_blocks]     = n_valid (0 for padded `pos < 0` rows)
+//   row[top_k_blocks + 1] = pos     (-1 for padded `pos < 0` rows)
+__global__ void __launch_bounds__(256, 2) strassen_qsa_pack_topk_blocks_kernel(
+    const int32_t * __restrict__ top_k_ids,
+    const float * __restrict__ scores,
+    const int32_t * __restrict__ d_pos,
+    int32_t * __restrict__ blocks_out,
+    int32_t m,
+    int32_t n_pools,
+    int32_t top_k_blocks,
+    int32_t top_k_stride,
+    int32_t kpool,
+    uint32_t pow2) {
+    extern __shared__ int32_t s_ids[];
+    __shared__ int32_t s_warp_cnt[8];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const int32_t n_take_0 = top_k_blocks < n_pools ? top_k_blocks : n_pools;
+    const int32_t n_take = n_take_0 < top_k_stride ? n_take_0 : top_k_stride;
+    const int64_t out_stride = static_cast<int64_t>(top_k_blocks) + 2;
+    const uint32_t half = pow2 >> 1u;
+
     for (int32_t t = static_cast<int32_t>(blockIdx.x); t < m; t += static_cast<int32_t>(gridDim.x)) {
-        const int64_t row_off = static_cast<int64_t>(t) * kv_len;
-        for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_len; k += 256) strassen_store_mask_val(mask_out, mask_dt, row_off + k, false);
-        __syncthreads();
+        int32_t * out_row = blocks_out + static_cast<int64_t>(t) * out_stride;
         const int32_t pos = d_pos[t];
-        if (pos >= 0) {
-            const int32_t * ids_row = top_k_ids + static_cast<int64_t>(t) * tk_stride;
-            const float * sc_row = scores + static_cast<int64_t>(t) * n_pools;
-            for (uint32_t i = threadIdx.x; i < top_cells; i += 256u) {
-                const uint32_t r = i / ukpool;
-                const int32_t p = ids_row[r];
-                if (p >= 0 && p < n_pools && sc_row[p] > -INFINITY) {
-                    const int32_t cell = p * kpool + static_cast<int32_t>(i - r * ukpool);
-                    if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
+        if (pos < 0) {
+            for (int32_t i = static_cast<int32_t>(tid); i < top_k_blocks; i += 256) {
+                out_row[i] = -1;
+            }
+            if (tid == 0u) {
+                out_row[top_k_blocks] = 0;
+                out_row[top_k_blocks + 1] = -1;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        const int32_t n_vis = static_cast<int32_t>(
+            (static_cast<uint32_t>(pos) + 1u) / static_cast<uint32_t>(kpool));
+        const int32_t vis_limit = n_vis < n_pools ? n_vis : n_pools;
+        const int32_t * ids_row = top_k_ids + static_cast<int64_t>(t) * top_k_stride;
+        const float * sc_row = scores + static_cast<int64_t>(t) * n_pools;
+
+        int32_t local_valid = 0;
+        for (uint32_t i = tid; i < pow2; i += 256u) {
+            int32_t val = INT_MAX;
+            if (static_cast<int32_t>(i) < n_take) {
+                const int32_t p = ids_row[i];
+                if (p >= 0 && p < vis_limit && sc_row[p] > -INFINITY) {
+                    val = p;
+                    ++local_valid;
                 }
             }
-            const int32_t n_tail = static_cast<int32_t>(static_cast<uint32_t>(pos + 1) % ukpool);
-            for (int32_t k = static_cast<int32_t>(threadIdx.x); k < n_tail; k += 256) {
-                const int32_t cell = pos - k;
-                if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
+            s_ids[i] = val;
+        }
+
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_valid += __shfl_xor_sync(0xffffffffu, local_valid, off);
+        }
+        if (lane == 0u) {
+            s_warp_cnt[warp] = local_valid;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            int32_t tot = (lane < 8u) ? s_warp_cnt[lane] : 0;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                tot += __shfl_xor_sync(0xffffffffu, tot, off);
             }
+            if (lane == 0u) {
+                s_warp_cnt[0] = tot;
+            }
+        }
+        __syncthreads();
+        const int32_t n_valid = s_warp_cnt[0];
+
+        // In-place shared-memory bitonic sort (ascending): valid pool IDs compact into
+        // `s_ids[0..n_valid)` in monotonic address order; invalid `INT_MAX` slots sink to the tail.
+        for (uint32_t k = 2u; k <= pow2; k <<= 1u) {
+            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint32_t pair = tid; pair < half; pair += 256u) {
+                    const uint32_t low = pair & (j - 1u);
+                    const uint32_t ix0 = ((pair & ~(j - 1u)) << 1u) | low;
+                    const uint32_t ix1 = ix0 | j;
+                    const int32_t a = s_ids[ix0];
+                    const int32_t b = s_ids[ix1];
+                    const bool asc = (ix0 & k) == 0u;
+                    if (asc ? (a > b) : (a < b)) {
+                        s_ids[ix0] = b;
+                        s_ids[ix1] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Collapse any adjacent duplicate pool IDs in-place so downstream sparse attention never
+        // double-counts a KV block even if a direct caller supplies duplicate IDs.
+        if (tid == 0u) {
+            int32_t n_unique = 0;
+            for (int32_t r = 0; r < n_valid; ++r) {
+                const int32_t v = s_ids[r];
+                if (n_unique == 0 || v != s_ids[n_unique - 1]) {
+                    s_ids[n_unique++] = v;
+                }
+            }
+            s_warp_cnt[0] = n_unique;
+        }
+        __syncthreads();
+        const int32_t n_unique = s_warp_cnt[0];
+
+        for (int32_t i = static_cast<int32_t>(tid); i < top_k_blocks; i += 256) {
+            out_row[i] = (i < n_unique) ? s_ids[i] : -1;
+        }
+        if (tid == 0u) {
+            out_row[top_k_blocks] = n_unique;
+            out_row[top_k_blocks + 1] = pos;
         }
         __syncthreads();
     }
@@ -1936,15 +2028,21 @@ STRASSEN_EXPORT int strassen_ggml_qsa_scatter_pooled(
     });
 }
 
-STRASSEN_EXPORT int strassen_ggml_qsa_build_mask_from_topk(
-        const int32_t * top_k_ids, const float * scores, const int32_t * d_pos, void * mask_out, int32_t mask_dtype,
-        int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t top_k_stride, int32_t kpool, int32_t kv_len, cudaStream_t stream) {
+STRASSEN_EXPORT int strassen_ggml_qsa_pack_topk_blocks(
+        const int32_t * top_k_ids, const float * scores, const int32_t * d_pos, int32_t * blocks_out,
+        int32_t m, int32_t n_pools, int32_t top_k_blocks, int32_t top_k_stride, int32_t kpool, cudaStream_t stream) {
     return guard_ffi([&]() -> int {
-        if (!top_k_ids || !scores || !d_pos || !mask_out || m <= 0 || n_pools <= 0 || n_top_pool <= 0 || top_k_stride <= 0 || kpool <= 0 || kv_len <= 0)
+        if (!top_k_ids || !scores || !d_pos || !blocks_out || m <= 0 || n_pools <= 0 || top_k_blocks <= 0 || top_k_stride <= 0 || kpool <= 0)
             return static_cast<int>(cudaErrorInvalidValue);
-        if (!is_norm_w_dtype(mask_dtype)) return static_cast<int>(cudaErrorNotSupported);
-        strassen_qsa_build_mask_from_topk_kernel<<<static_cast<unsigned int>(std::min(m, 65535)), 256, 0, stream>>>(
-            top_k_ids, scores, d_pos, mask_out, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len);
+        const int32_t n_take = std::min(top_k_blocks, std::min(n_pools, top_k_stride));
+        uint32_t pow2 = 1u;
+        while (pow2 < static_cast<uint32_t>(n_take)) {
+            if (pow2 >= 8192u) return static_cast<int>(cudaErrorNotSupported);
+            pow2 <<= 1u;
+        }
+        const size_t smem_bytes = static_cast<size_t>(pow2) * sizeof(int32_t);
+        strassen_qsa_pack_topk_blocks_kernel<<<static_cast<unsigned int>(std::min(m, 65535)), 256, smem_bytes, stream>>>(
+            top_k_ids, scores, d_pos, blocks_out, m, n_pools, top_k_blocks, top_k_stride, kpool, pow2);
         return static_cast<int>(cudaGetLastError());
     });
 }

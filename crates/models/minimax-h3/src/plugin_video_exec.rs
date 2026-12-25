@@ -30,7 +30,7 @@ use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, cover_within_aspect, fit_resampled_rgb8_frames};
 use strassen_media::mux::{
-    Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
+    Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available,
 };
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::{
@@ -1986,22 +1986,32 @@ async fn run_h3_video_vae_follower_on_request(
     }
 }
 
-/// Stream-decode normalized video latents on ONE unified [`Request<'_>`] with canonical
-/// `256×256` tiling, preserving pinned DiT weights whenever VRAM headroom permits (e.g. 32 GB
-/// RTX 5090), automatically relieving VRAM + restarting `Mp4StreamWriter` on typed VRAM OOM,
-/// and parallelizing independent temporal windows across Ulysses ranks when `world_size > 1`.
+/// Stream-decode normalized H3 video latents with canonical `256×256` spatial tiling, typed
+/// VRAM OOM retry, optional multi-GPU temporal window parallelism, audio muxing, and verification.
 #[allow(clippy::too_many_arguments)]
-async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
+async fn stream_decode_and_mux_h3_mp4<S>(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
     z_host_f32: &[f32],
     latent_shape: [usize; 5],
     mp4_cfg: &Mp4StreamWriterConfig,
-    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
+    audio: Option<(&[f32], &[f32])>,
+    expected_frames: usize,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S),
     mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
-) -> AuthorResult<usize> {
+) -> AuthorResult<Mp4WriteSummary> {
+    if !ffmpeg_available() {
+        return Err(invalid_op(
+            "ffmpeg",
+            "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing",
+        ));
+    }
+    let mut mp4_writer = Some(
+        Mp4StreamWriter::start(mp4_cfg.clone())
+            .map_err(|e| invalid_op("Mp4StreamWriter::start", e))?,
+    );
+    let mp4_writer_slot = &mut mp4_writer;
     let dec_cfg = &meta.video_dec_cfg;
     let pix_h = latent_shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
     let pix_w = latent_shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
@@ -2184,7 +2194,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
         {
             let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
         }
-        return gather_and_emit_h3_video_follower_slices(
+        let _ = gather_and_emit_h3_video_follower_slices(
             req,
             &temporal_plan,
             &win_plan,
@@ -2199,9 +2209,14 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                     .expect("mp4_writer initialized before follower gather emit");
                 on_frames(state, w, chunk)
             },
-        );
+        )?;
     }
-    Ok(rank0_emitted)
+    finish_h3_mp4_writer(
+        mp4_writer.take().expect("mp4_writer initialized"),
+        audio,
+        expected_frames,
+        true,
+    )
 }
 
 fn extract_h3_audio_window_at_frame(
@@ -2221,6 +2236,22 @@ fn extract_h3_audio_window_at_frame(
     })
 }
 
+fn finish_h3_mp4_writer(
+    mut writer: Mp4StreamWriter,
+    audio: Option<(&[f32], &[f32])>,
+    expected_frames: usize,
+    verify: bool,
+) -> AuthorResult<Mp4WriteSummary> {
+    if let Some((l, r)) = audio {
+        writer.push_audio_stereo_f32(l, r).map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
+    }
+    let summary = writer.finish().map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
+    if verify {
+        verify_mp4_mux_summary(&summary, expected_frames, audio.is_some(), "check_mux")?;
+    }
+    Ok(summary)
+}
+
 fn mux_rgb8_mp4_bytes(
     cfg: Mp4StreamWriterConfig,
     frames_rgb: &[u8],
@@ -2229,22 +2260,9 @@ fn mux_rgb8_mp4_bytes(
     verify: bool,
 ) -> AuthorResult<Vec<u8>> {
     let out_path = cfg.output_path.clone();
-    let mut writer =
-        Mp4StreamWriter::start(cfg).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
-    writer
-        .push_rgb8_chunk(frames_rgb, frame_count)
-        .map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
-    if let Some((l, r)) = audio {
-        writer
-            .push_audio_stereo_f32(l, r)
-            .map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
-    }
-    let summary = writer
-        .finish()
-        .map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
-    if verify {
-        verify_mp4_mux_summary(&summary, frame_count, audio.is_some(), "check_mux")?;
-    }
+    let mut writer = Mp4StreamWriter::start(cfg).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
+    writer.push_rgb8_chunk(frames_rgb, frame_count).map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
+    let _ = finish_h3_mp4_writer(writer, audio.map(|(l, r)| (l.as_slice(), r.as_slice())), frame_count, verify)?;
     fs::read(&out_path).map_err(|e| invalid_op("read_mp4", e))
 }
 
@@ -2279,6 +2297,10 @@ pub struct MinimaxH3ExecOutput {
     pub warnings: Vec<String>,
     pub upscale_resolution: Option<RegenerateResolution>,
     pub upscale_strength: Option<f64>,
+    /// When `Some`, replaces the standard `duration_s`/`audio_sample_rate` entries in `video_meta`.
+    pub override_video_meta: Option<BTreeMap<String, Value>>,
+    /// When `Some`, replaces the standard `prompt`/`width`/`height`/etc. entries in `output_meta`.
+    pub override_output_meta: Option<BTreeMap<String, Value>>,
     pub follower_completed: bool,
 }
 
@@ -3339,12 +3361,6 @@ async fn decode_and_mux_h3_video_audio(
     }
 
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
-    if !ffmpeg_available() {
-        return Err(invalid_op(
-            "ffmpeg",
-            "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing",
-        ));
-    }
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
         .with_metadata_tag("title", "cozy-runtime minimax-h3")
         .with_preset("ultrafast");
@@ -3352,22 +3368,35 @@ async fn decode_and_mux_h3_video_audio(
     if post_meta.splice.is_some() {
         mp4_cfg = mp4_cfg.for_splicing();
     }
-    let mut mp4_writer = Some(
-        Mp4StreamWriter::start(mp4_cfg.clone())
-            .map_err(|e| invalid_op("Mp4StreamWriter::start", e))?,
-    );
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
+    let audio_slice: (&[f32], &[f32]) =
+        if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
+            (&audio_left, &audio_right)
+        } else {
+            let max_len = audio_left.len().min(audio_right.len());
+            let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
+                * f64::from(H3_AUDIO_SAMPLING_RATE))
+            .round() as usize;
+            let a_end = (((deliver_end_frame as f64) / f64::from(H3_FPS))
+                * f64::from(H3_AUDIO_SAMPLING_RATE))
+            .round() as usize;
+            let lo = a_start.min(max_len);
+            let hi = a_end.min(max_len).max(lo);
+            (&audio_left[lo..hi], &audio_right[lo..hi])
+        };
+
     let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
     let capture_tap = req.tap_enabled();
-    decode_h3_video_with_canonical_tiling_and_oom_retry_on_request(
+    let _ = stream_decode_and_mux_h3_mp4(
         req,
         meta,
         &video_ncthw_f32,
         latent_shape,
         &mp4_cfg,
-        &mut mp4_writer,
+        Some(audio_slice),
+        delivered_video_frames as usize,
         &mut decode_state,
         |state| {
             state.0 = 0;
@@ -3405,31 +3434,6 @@ async fn decode_and_mux_h3_video_audio(
     if let Some((th, tw, frame_f32)) = decode_state.1 {
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
-
-    let mut mp4_writer = mp4_writer.take().expect("mp4_writer initialized");
-    let (audio_left_slice, audio_right_slice): (&[f32], &[f32]) =
-        if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
-            (&audio_left, &audio_right)
-        } else {
-            let max_len = audio_left.len().min(audio_right.len());
-            let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
-                * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as usize;
-            let a_end = (((deliver_end_frame as f64) / f64::from(H3_FPS))
-                * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as usize;
-            let lo = a_start.min(max_len);
-            let hi = a_end.min(max_len).max(lo);
-            (&audio_left[lo..hi], &audio_right[lo..hi])
-        };
-
-    mp4_writer
-        .push_audio_stereo_f32(audio_left_slice, audio_right_slice)
-        .map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
-    let summary = mp4_writer
-        .finish()
-        .map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
-    verify_mp4_mux_summary(&summary, delivered_video_frames as usize, true, "check_mux")?;
 
     let (mp4_path, video, seams) = match post_meta.splice {
         Some(at) => {
@@ -3848,60 +3852,57 @@ pub fn emit_minimax_h3_video_on_request(
         (whole, 1) => json!(whole),
         (num, den) => json!(RationalFps::new(num, den).as_f64()),
     };
-    let mut video_meta = BTreeMap::new();
-    video_meta.insert("has_audio".into(), json!(out.has_audio));
-    video_meta.insert("num_frames".into(), json!(out.num_frames));
-    video_meta.insert("fps".into(), fps.clone());
-    video_meta.insert("duration_s".into(), json!(out.duration_s));
-    video_meta.insert("seed".into(), json!(out.seed));
-    video_meta.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+    let mut video_meta = BTreeMap::from([
+        ("has_audio".into(), json!(out.has_audio)),
+        ("num_frames".into(), json!(out.num_frames)),
+        ("fps".into(), fps.clone()),
+        ("seed".into(), json!(out.seed)),
+    ]);
+    if let Some(ov) = out.override_video_meta {
+        video_meta.extend(ov);
+    } else {
+        video_meta.insert("duration_s".into(), json!(out.duration_s));
+        video_meta.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+    }
 
-    let mut sidecars = Vec::new();
-    if let Some(ctx_bytes) = out.av_context_safetensors {
-        let mut extra_fields = BTreeMap::new();
-        extra_fields.insert("filename".into(), json!("tensor-av_context.safetensors"));
-        extra_fields.insert("version".into(), json!(3));
-        extra_fields.insert("provenance".into(), json!(out.av_context_provenance));
-        sidecars.push(SidecarArtifactSpec {
+    let sidecars: Vec<_> = out
+        .av_context_safetensors
+        .into_iter()
+        .map(|bytes| SidecarArtifactSpec {
             output_id: "av_context".into(),
             ref_name: "av_context.safetensors".into(),
             spool_filename: "tensor-av_context.safetensors".into(),
             kind: "tensor".into(),
             media_type: "application/x-safetensors".into(),
-            bytes: ctx_bytes,
-            extra_fields,
-        });
-    }
+            bytes,
+            extra_fields: BTreeMap::from([
+                ("filename".into(), json!("tensor-av_context.safetensors")),
+                ("version".into(), json!(3)),
+                ("provenance".into(), json!(out.av_context_provenance)),
+            ]),
+        })
+        .collect();
 
-    let mut output_meta = BTreeMap::new();
-    output_meta.insert("prompt".into(), json!(out.effective_prompt));
-    output_meta.insert("width".into(), json!(out.width));
-    output_meta.insert("height".into(), json!(out.height));
-    output_meta.insert("num_frames".into(), json!(out.num_frames));
-    output_meta.insert("fps".into(), fps);
-    if !out.seams.is_empty() {
-        output_meta.insert("seams".into(), json!(out.seams));
-    }
-    output_meta.insert("turbo".into(), json!(out.turbo));
-    output_meta.insert("steps".into(), json!(out.steps));
-    output_meta.insert("seed".into(), json!(out.seed));
-    if let Some(mode) = out.plate_mode {
-        output_meta.insert("plate".into(), json!(mode));
-    }
-    if let Some(receipt) = out.plate_adapter {
-        output_meta.insert("plate_adapter".into(), receipt);
-    }
-    if !out.adapter_names.is_empty() {
-        output_meta.insert("adapters".into(), json!(out.adapter_names));
-    }
-    if !out.warnings.is_empty() {
-        output_meta.insert("warnings".into(), json!(out.warnings));
-    }
-    if let Some(res) = out.upscale_resolution {
-        output_meta.insert("resolution".into(), json!(res));
-    }
-    if let Some(st) = out.upscale_strength {
-        output_meta.insert("denoise".into(), json!(st));
+    let mut output_meta = BTreeMap::from([("seed".into(), json!(out.seed))]);
+    if let Some(ov) = out.override_output_meta {
+        output_meta.extend(ov);
+    } else {
+        output_meta.extend([
+            ("prompt".into(), json!(out.effective_prompt)),
+            ("width".into(), json!(out.width)),
+            ("height".into(), json!(out.height)),
+            ("num_frames".into(), json!(out.num_frames)),
+            ("fps".into(), fps),
+            ("turbo".into(), json!(out.turbo)),
+            ("steps".into(), json!(out.steps)),
+        ]);
+        if !out.seams.is_empty() { output_meta.insert("seams".into(), json!(out.seams)); }
+        if let Some(mode) = out.plate_mode { output_meta.insert("plate".into(), json!(mode)); }
+        if let Some(receipt) = out.plate_adapter { output_meta.insert("plate_adapter".into(), receipt); }
+        if !out.adapter_names.is_empty() { output_meta.insert("adapters".into(), json!(out.adapter_names)); }
+        if !out.warnings.is_empty() { output_meta.insert("warnings".into(), json!(out.warnings)); }
+        if let Some(res) = out.upscale_resolution { output_meta.insert("resolution".into(), json!(res)); }
+        if let Some(st) = out.upscale_strength { output_meta.insert("denoise".into(), json!(st)); }
     }
 
     req.emit_encoded_video(EncodedVideoOutput {
@@ -4415,13 +4416,17 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     if local.src.audio_stereo.is_none() {
         mp4_cfg.audio = None;
     }
-    let mut mp4_writer = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?);
-
     let target_frames = local.src.orig_frames.max(1);
     let mut delivered = 0usize;
-    decode_h3_video_with_canonical_tiling_and_oom_retry_on_request(
-        req, meta, &refined_ncthw, [1, v_channels, latent_frames, target_lat_h, target_lat_w],
-        &mp4_cfg, &mut mp4_writer, &mut delivered,
+    let summary = stream_decode_and_mux_h3_mp4(
+        req,
+        meta,
+        &refined_ncthw,
+        [1, v_channels, latent_frames, target_lat_h, target_lat_w],
+        &mp4_cfg,
+        local.src.audio_stereo.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())),
+        target_frames,
+        &mut delivered,
         |del| *del = 0,
         |del, writer, chunk| {
             let take = chunk.num_frames.min(target_frames.saturating_sub(*del));
@@ -4432,14 +4437,8 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
             }
             Ok(())
         },
-    ).await?;
-
-    let mut mp4_writer = mp4_writer.take().expect("upscale mp4_writer initialized");
-    if let Some((ref left, ref right)) = local.src.audio_stereo {
-        mp4_writer.push_audio_stereo_f32(left, right).map_err(|e| invalid_op("upscale_audio_mux", e))?;
-    }
-    let summary = mp4_writer.finish().map_err(|e| invalid_op("upscale_mp4_finish", e))?;
-    verify_mp4_mux_summary(&summary, target_frames, local.src.audio_stereo.is_some(), "check_mux")?;
+    )
+    .await?;
     let mp4_bytes = fs::read(&out_mp4_path).map_err(|e| invalid_op("read_upscale_mp4", e))?;
     req.progress(1, 1, "decoding");
 
@@ -4579,43 +4578,39 @@ pub async fn execute_orbit_on_request(
     req.progress(1, 1, "muxing");
 
     let orbit_meta = orbit_metadata_json();
-    let mut video_meta = BTreeMap::new();
-    video_meta.insert("num_frames".into(), json!(loop_frame_count as u32));
-    video_meta.insert("fps".into(), json!(24));
-    video_meta.insert("has_audio".into(), json!(false));
-    video_meta.insert("keyframe_interval".into(), json!(1));
-    video_meta.insert("seed".into(), json!(orbit_req.seed));
-    video_meta.insert("metadata".into(), orbit_meta.clone());
-
-    let mut output_meta = BTreeMap::new();
-    output_meta.insert("orbit".into(), orbit_meta["orbit"].clone());
-    output_meta.insert("backdrop".into(), json!(plan.backdrop.as_str()));
-    output_meta.insert(
-        "loop_mode".into(),
-        json!(match orbit_req.loop_mode {
-            OrbitLoopMode::Pinned => "pinned",
-            OrbitLoopMode::Bridged => "bridged",
-        }),
-    );
-    output_meta.insert("seam_psnr_db".into(), json!(seam_psnr_db));
-    output_meta.insert("caption".into(), json!(plan.caption));
-    output_meta.insert("seed".into(), json!(orbit_req.seed));
     let active_variant =
         minimax_h3_active_variant_name(&meta.fallback_variant, MinimaxH3Variant::Ref2va);
-
-    req.emit_encoded_video(EncodedVideoOutput {
-        bytes: mp4_bytes,
-        media_type: "video/mp4".into(),
-        width: probe.width,
-        height: probe.height,
-        fps: RationalFps::new(24, 1),
-        frame_count: loop_frame_count as u32,
-        has_audio: false,
-        video_meta,
-        output_meta,
-        model_override: Some(active_variant),
-        sidecars: Vec::new(),
-    })
+    emit_minimax_h3_video_on_request(
+        req,
+        active_variant,
+        MinimaxH3ExecOutput {
+            mp4_bytes,
+            has_audio: false,
+            width: probe.width,
+            height: probe.height,
+            num_frames: loop_frame_count as u32,
+            fps: (24, 1),
+            seed: orbit_req.seed,
+            override_video_meta: Some(BTreeMap::from([
+                ("keyframe_interval".into(), json!(1)),
+                ("metadata".into(), orbit_meta.clone()),
+            ])),
+            override_output_meta: Some(BTreeMap::from([
+                ("orbit".into(), orbit_meta["orbit"].clone()),
+                ("backdrop".into(), json!(plan.backdrop.as_str())),
+                (
+                    "loop_mode".into(),
+                    json!(match orbit_req.loop_mode {
+                        OrbitLoopMode::Pinned => "pinned",
+                        OrbitLoopMode::Bridged => "bridged",
+                    }),
+                ),
+                ("seam_psnr_db".into(), json!(seam_psnr_db)),
+                ("caption".into(), json!(plan.caption)),
+            ])),
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]

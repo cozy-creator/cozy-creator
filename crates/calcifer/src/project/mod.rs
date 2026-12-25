@@ -1315,45 +1315,52 @@ fn stamp(path: &FsPath) -> String {
 
 /// Takes up what an earlier Calcifer left in each accessible project (plaintext projects and
 /// re-adopted unlocked encrypted projects): runs not settled, outputs not exported, a walk that
-/// owes. Locked encrypted projects stay closed until unlocked.
+/// owes. Locked encrypted projects stay closed until unlocked, and only their folders stay in the index.
 pub(crate) fn resume(api: &Arc<Api>) {
-    let known = api.calcifer.store().known_projects().unwrap_or_else(|e| {
-        warn!("the projects to resume: {e}");
-        vec![]
-    });
     let api = api.clone();
     tokio::spawn(async move {
-        for entry in known {
-            let db_dir = if vault::encrypted(&entry.path) {
-                if vault::locked_now(&entry.path) { continue; }
-                match vault::view(&entry.path) {
-                    Ok(view) => view,
-                    Err(_) => continue,
-                }
-            } else {
-                entry.path.clone()
-            };
-            if !tokio::task::block_in_place(|| owes_work(&db_dir)) { continue; }
-            if let Err(error) = api.projects.store(&api, &entry.id).await {
-                warn!("resuming {}: {}", entry.path.display(), error.message);
-            } else if vault::encrypted(&entry.path) {
-                vault::stir();
-            }
+        let (known, busy): (Vec<_>, Vec<_>) = tokio::task::block_in_place(|| {
+            let known = api.calcifer.store().known_projects().unwrap_or_else(|e| {
+                warn!("the projects to resume: {e}");
+                vec![]
+            });
+            known.into_iter().partition(|entry| vault::scrub_index(&api, entry, false))
+        });
+        // Each once what has it now is done, on a task of its own: neither the others nor a stop waits for that.
+        for entry in busy {
+            let api = api.clone();
+            tokio::spawn(async move {
+                tokio::task::block_in_place(|| while !vault::scrub_index(&api, &entry, true) {});
+                resume_one(&api, &entry).await;
+            });
         }
+        for entry in known { resume_one(&api, &entry).await; }
     });
 }
 
-/// Whether the project.db in `root` holds work an earlier Calcifer left: a run not settled, an output not exported, or a walk.
+async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
+    if !tokio::task::block_in_place(|| owes_work(&entry.path)) { return; }
+    if let Err(error) = api.projects.store(api, &entry.id).await {
+        warn!("resuming {}: {}", entry.path.display(), error.message);
+    } else if vault::encrypted(&entry.path) {
+        vault::stir();
+    }
+}
+
+/// Whether the project at `root` holds work an earlier Calcifer left: a run not settled, an output not exported, or a walk. A storage
+/// change left unfinished is finished first; none of a locked project can be read. One whose `project.db` can't be read as it is may: its
+/// open recovers it, or says why not.
 fn owes_work(root: &FsPath) -> bool {
+    let Ok(view) = vault::view(root) else { return false };
     let read = || -> rusqlite::Result<bool> {
-        let conn = rusqlite::Connection::open_with_flags(root.join(db::DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = rusqlite::Connection::open_with_flags(view.join(db::DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.query_row(
             &format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED),
             [],
             |row| row.get(0),
         )
     };
-    read().unwrap_or(false)
+    read().unwrap_or_else(|_| view.join(db::DB).exists())
 }
 
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
