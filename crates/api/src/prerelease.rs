@@ -122,15 +122,19 @@ pub fn compare_rc_build(
     }
 }
 
-/// Whether a machine on `current` moves onto the newest of the RC's `builds` ([`rc_builds`]): never back from an RC or dev build
-/// that is newer. From a release it moves in any case, unless the index is the old one kept while it's replaced.
+/// Whether a machine on `current` moves onto the newest of the RC's `builds` ([`rc_builds`]): never back from a newer build. Only
+/// from the release of the RC's own version it does (`0.30.0` onto `0.30.0-rc.1`), unless the index is the old one kept while
+/// it's replaced.
 pub fn moves_onto_rc(builds: &[Build], current: &str, from_old_index: bool) -> bool {
     let Some(newest) = builds.first() else { return false };
     let listed: Vec<String> = builds.iter().map(|build| build.version.clone()).collect();
     match compare_rc_build(&newest.version, current, &listed, from_old_index) {
         VersionMove::Up => true,
         VersionMove::Stay => false,
-        VersionMove::Down => !dev(current) && !from_old_index,
+        VersionMove::Down => {
+            let release = |version: &str| version.trim_start_matches('v').split(['-', '+']).next().map(str::to_owned);
+            !dev(current) && !from_old_index && release(&newest.version) == release(current)
+        }
     }
 }
 
@@ -385,9 +389,11 @@ mod tests {
         assert!(!moves(1, versions[0], false));
         assert!(!moves(2, versions[0], false));
         assert!(!moves(0, "0.30.0-rc.1+g33333333", false));
-        // A release's image that follows the RC goes onto it, unless the list is the old one.
+        // From the release of its own version, unless the list is the old one, and from no newer release.
         assert!(moves(0, "0.29.0", false));
         assert!(!moves(0, "0.29.0", true));
+        assert!(!moves(0, "0.29.1", false));
+        assert!(!moves(0, "0.30.0", false));
         assert!(!moves(3, versions[1], false), "no build for this platform");
     }
 

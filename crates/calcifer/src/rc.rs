@@ -73,7 +73,7 @@ impl Sums {
     }
 
     /// Each member of the RC that a machine on `platform` running `cozy_version` moves onto, with the RC's version of it:
-    /// never an older one than it runs. `local`'s cozy is the one installed here, never the RC's build of it.
+    /// never an older one than it runs, but for the release of the RC's own version. `local`'s cozy is the one installed here, never the RC's build of it.
     pub(crate) fn behind(&self, platform: &str, cozy_version: &str, local: bool) -> Vec<(&'static str, String)> {
         if local {
             return vec![];
@@ -630,7 +630,7 @@ impl Machines {
         let follow = |state: &str, detail: String| Some(RcFollow { rc: open(), state: state.into(), detail });
         if let Some(target) = self.held_by_hand(name) {
             let runs = self.unheld(name, Some(frame)).map_or_else(String::new, |runs| format!(", but it runs {runs}"));
-            return follow("held", format!("held by hand on {target}{runs}; `cozy machine update {name}` moves it to the RC again"));
+            return follow("held", format!("held by hand on {target}{runs}; `cozy machine update {name}` lets it follow the RC again"));
         }
         let Some(sums) = self.rc.last() else {
             return follow("none", "its builds haven't been read yet".into());
@@ -673,7 +673,9 @@ mod tests {
         assert!(current.is_empty());
 
         // A machine that's newer stays (cl-1616).
-        assert!(sums.behind("linux/x86_64", "0.30.0-rc.2+g00000000", false).is_empty());
+        for newer in ["0.30.0-rc.2+g00000000", "0.30.0"] {
+            assert!(sums.behind("linux/x86_64", newer, false).is_empty());
+        }
 
         assert_eq!(sums.said("linux/x86_64", false), "cozy deadbeef");
         assert!(sums.build("runtime", "linux/x86_64").is_none());
