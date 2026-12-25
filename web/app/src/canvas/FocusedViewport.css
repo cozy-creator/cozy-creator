@@ -434,32 +434,6 @@ body:has(.focus-viewport) .zoom {
 .focus-card.has-refs > .here-under {
   grid-column: 2;
 }
-.focus-card > .here-under.is-caption-only {
-  border: 0;
-  border-image-source: none;
-  background: transparent;
-  box-shadow: none;
-  justify-self: center;
-  width: min(640px, 100%);
-}
-.focus-card > .here-under.is-caption-only > .here-all {
-  padding: 2px 4px;
-}
-.focus-card > .here-under.is-caption-only .desc-row {
-  justify-content: center;
-  min-height: 28px;
-}
-.focus-card > .here-under.is-caption-only .desc-line {
-  flex: 0 1 auto;
-  text-align: center;
-  font-size: var(--small);
-}
-.focus-card > .here-under.is-caption-only .desc-open {
-  border: 1px solid var(--line);
-  border-radius: var(--round);
-  background: var(--panel);
-  padding: 8px 10px;
-}
 /* Dedicated Left Reference Assets Column in Focus mode (non-edit references only). Opaque/tinted surface so nothing blurs over playing video (B6). */
 .focus-references {
   align-self: start;

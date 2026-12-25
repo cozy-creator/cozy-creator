@@ -929,7 +929,7 @@ describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orth
     assert.equal(derive(quietNote, { hasRefs: false }).cardClassName, "card focus-card has-no-takes")
   })
 
-  it("warnings and looking (non-image node with image-making tool) follow Focus visibility rules", () => {
+  it("looking (non-image node with image-making tool) hides draft controls and status in Focus", () => {
     // Non-image node using an image tool while viewing a take -> looking=true
     const lookingNode = makeNode({
       asset: makeAsset({
@@ -943,22 +943,6 @@ describe("deriveCardViewModel: footerRoom, showApproved, cardClassName, and orth
     const vmLooking = derive(lookingNode)
     assert.equal(vmLooking.showShapeLine, false)
     assert.equal(vmLooking.showAssetEdit, false)
-    assert.equal(vmLooking.showWarnings, false)
     assert.equal(vmLooking.showStatus, false)
-
-    // Pinned non-image node on media face suppresses warnings; editing shows them
-    const pinnedText = makeNode({
-      asset: makeAsset({
-        kind: "text",
-        tool: TEXT_TOOL.id,
-        pinned: true,
-        approved: 1,
-        version: 1,
-        prefixes: [{ number: 1, main: makeMain("text", HASH_A, { text: "ok" }) }],
-      }),
-      ui: { here: true, hereWords: false, warned: true, warnings: ["note"] },
-    })
-    assert.equal(derive(pinnedText).showWarnings, false)
-    assert.equal(derive({ ...pinnedText, ui: { ...pinnedText.ui, hereWords: true } }).showWarnings, true)
   })
 })

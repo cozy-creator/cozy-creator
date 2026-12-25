@@ -21,7 +21,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use face_detailer::{FaceDetector, FaceEmbedder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen_media::{
@@ -30,6 +29,7 @@ use strassen_media::{
 };
 
 use crate::metrics::face_id::{FaceIdScore, FaceIdScorer, FaceIdStatus};
+use crate::metrics::face_models::{FaceDetector, FaceEmbedder};
 use crate::metrics::similarity::rgb_histogram_similarity;
 use crate::metrics::ssim::{
     DEFAULT_SSIM_WINDOW, compute_image_signal_stats, compute_ssim_luma,

@@ -6,27 +6,35 @@ import { useTo } from "../app/project"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { type Signal, useSignal } from "../ui/signal"
-import type { CanvasStore } from "./CanvasStore"
-import { type Candidate, type Comparison, candidates, comparisonQuery, endOf, nominalFrame, readComparison, resolvePins, stepTime } from "./compare"
+import type { CanvasStore, NodeRecord } from "./CanvasStore"
+import { type Candidate, candidateKey, type Comparison, candidates, comparisonQuery, endOf, nominalFrame, readComparison, resolvePins, stepTime } from "./compare"
 import { useComparisonPlayback } from "./comparePlayback"
 import { useCanvasStore } from "./context"
+import { shownOf, takeScope } from "./shown"
 import { playerMuted, playerVolume } from "./timeline/audio"
 import "./CompareTakes.css"
 
 // Keep review state for the lifetime of this canvas, never in the project or browser storage.
 const lastReview = new WeakMap<CanvasStore, Comparison>()
 
-export function CompareButton({ asset, number }: { asset: Asset; number: number }) {
+export function CompareButton({ view, asset, number }: { view: NodeRecord; asset: Asset; number: number }) {
   const store = useCanvasStore()
   const [, setQuery] = useSearchParams()
   const version = asset.prefixes?.find((take) => take.number === number)
-  const file = version?.main
+  const file = shownOf(view)
   if (!version?.id || !file?.path || file.absent || !["image", "video"].includes(file.field)) return null
-  const others = candidates([asset])
-  if (others.length < 2) return null
+  const all = candidates([asset])
+  const scope = asset.fields?.character ? takeScope(view) : null
+  const sheet = asset.fields?.character ? (file.output === "face" ? "face" : "body") : undefined
+  const scopedIds = scope ? new Set(scope.versions.map((v) => v.id)) : null
+  const others = scope
+    ? all.filter((take) => scopedIds!.has(take.id) && take.sheet === sheet)
+    : all
+  const guide = others.find((take) => take.id === version.id && take.sha256 === file.sha256)
+  if (!guide) return null
+  const peers = others.filter((take) => take.id !== guide.id && (!scope || take.sha256 !== guide.sha256))
+  if (!peers.length) return null
   const open = () => {
-    const guide = others.find((take) => take.id === version.id)
-    if (!guide) return
     const playback = file.field === "video" ? store.playbackOf(asset.name, file.fps ?? 24) : null
     if (playback?.playing.get()) playback.toggle()
     const at = playback ? playback.frame.get() / playback.fps : 0
@@ -36,7 +44,7 @@ export function CompareButton({ asset, number }: { asset: Asset; number: number 
       setQuery(comparisonQuery({ ...kept, at: playback ? (sameFrame ? kept.at : at) : kept.at }), { replace: true })
       return
     }
-    const second = others.filter((take) => take.id !== guide.id).at(-1)
+    const second = peers.at(-1)
     setQuery(comparisonQuery({ pins: second ? [guide, second] : [guide], times: [], at }), { replace: true })
   }
   return <button type="button" className="tb" aria-haspopup="dialog" onClick={open}>Compare</button>
@@ -95,26 +103,26 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
     close()
   }
   const videoTakes = (takes ?? []).filter((take) => take.file.field === "video")
-  const audible = audio ?? videoTakes[0]?.id ?? ""
-  const ends = videoTakes.map((take) => endOf(take.file, measured[take.id]) ?? 0)
+  const audible = audio ?? (videoTakes[0] ? candidateKey(videoTakes[0]) : "")
+  const ends = videoTakes.map((take) => endOf(take.file, measured[candidateKey(take)]) ?? 0)
   const common = ends.length ? Math.min(...ends) : 0
   const longest = Math.max(0, ...ends)
-  const ready = common > 0 && videoTakes.every((take) => measured[take.id] > 0)
+  const ready = common > 0 && videoTakes.every((take) => measured[candidateKey(take)] > 0)
   const fps = videoTakes[0]?.file.fps
   useEffect(() => {
     if (!ready && playing) seek(time.get())
   }, [ready, playing, seek, time])
-  const remaining = useMemo(() => all.filter((take) => !pins.some((pin) => take.id === pin.id)), [all, pins])
-  const options = useMemo(() => remaining.map((take) => <option key={take.id} value={take.id}>{take.label}</option>), [remaining])
-  const onSourceReady = useCallback((id: string, duration: number) => {
-    setMeasured((was) => (was[id] === duration ? was : { ...was, [id]: duration }))
+  const remaining = useMemo(() => all.filter((take) => !pins.some((pin) => candidateKey(take) === candidateKey(pin))), [all, pins])
+  const options = useMemo(() => remaining.map((take) => <option key={candidateKey(take)} value={candidateKey(take)}>{take.label}</option>), [remaining])
+  const onSourceReady = useCallback((key: string, duration: number) => {
+    setMeasured((was) => (was[key] === duration ? was : { ...was, [key]: duration }))
   }, [])
   const change = (next: Candidate[]) => {
     seek(time.get())
     setPins(next.map(({ id, sha256 }) => ({ id, sha256 })))
-    if (!next.some((take) => take.id === single)) setSingle("")
-    if (audio && !next.some((take) => take.id === audio)) setAudio(null)
-    setMeasured((was) => Object.fromEntries(next.filter((t) => was[t.id]).map((t) => [t.id, was[t.id]])))
+    if (!next.some((take) => candidateKey(take) === single)) setSingle("")
+    if (audio && !next.some((take) => candidateKey(take) === audio)) setAudio(null)
+    setMeasured((was) => Object.fromEntries(next.filter((t) => was[candidateKey(t)]).map((t) => [candidateKey(t), was[candidateKey(t)]])))
     setCopiedLink(false)
   }
   const target = (event: PointerEvent<HTMLDivElement>) => {
@@ -139,15 +147,18 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
       <h2>Compare takes</h2>
       {takes && initial && <>
         {pins.length < 3 && <select aria-label="Add take" value="" disabled={!remaining.length} onChange={(event) => {
-          const added = remaining.find((take) => take.id === event.target.value)
+          const added = remaining.find((take) => candidateKey(take) === event.target.value)
           if (added) change([...takes, added])
         }}>
           <option value="" disabled>{remaining.length ? "+ Add take" : "No other local takes"}</option>
           {options}
         </select>}
         <button type="button" className="tb" aria-pressed={!single} onClick={() => setSingle("")}>Split</button>
-        {takes.map((take) => <button type="button" key={take.id} className="tb compare-single" aria-pressed={single === take.id}
-          aria-label={`Show ${take.label} alone`} onClick={() => setSingle(take.id)}>{take.label}</button>)}
+        {takes.map((take) => {
+          const key = candidateKey(take)
+          return <button type="button" key={key} className="tb compare-single" aria-pressed={single === key}
+            aria-label={`Show ${take.label} alone`} onClick={() => setSingle(key)}>{take.label}</button>
+        })}
         <select aria-label="Linked zoom" value={zoom} onChange={(event) => { setZoom(Number(event.target.value)); setCenter("50% 50%") }}>
           <option value="1">Fit</option>
           {[2, 4, 8].map((n) => <option key={n} value={n}>{n}×</option>)}
@@ -174,9 +185,10 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
     {!takes || !initial ? <p role="alert">This comparison needs the original local takes. One is missing or the link is invalid.</p> : <>
       <div className="compare-stage">
         {takes.map((take, index) => {
+          const key = candidateKey(take)
           const file = take.file
-          const end = endOf(file, measured[take.id])
-          return <figure key={take.id} hidden={Boolean(single && single !== take.id)} data-take={take.label}>
+          const end = endOf(file, measured[key])
+          return <figure key={key} hidden={Boolean(single && single !== key)} data-take={take.label}>
             <figcaption>
               <strong>{take.label}</strong>
               {index === 0 && <span>Guide</span>}
@@ -188,7 +200,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
               onPointerDown={(event) => { if (zoom > 1) { event.currentTarget.setPointerCapture(event.pointerId); target(event) } }}
               onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) target(event) }}>
               <TakeMedia take={take} project={project} style={style} videos={videos} time={time}
-                muted={audible !== take.id} end={end} onReady={onSourceReady} />
+                muted={audible !== key} end={end} onReady={onSourceReady} />
             </div>
             <div className="compare-facts">
               {file.width && file.height && <span>{file.width} × {file.height}</span>}
@@ -208,7 +220,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
         <span>Loop {common.toFixed(2)} s</span>
         <label>Audio <select aria-label="Audio" value={audible} onChange={(event) => setAudio(event.target.value)}>
           <option value="">Muted</option>
-          {videoTakes.map((take) => <option value={take.id} key={take.id}>{take.label}</option>)}
+          {videoTakes.map((take) => <option value={candidateKey(take)} key={candidateKey(take)}>{take.label}</option>)}
         </select></label>
       </div>}
       {initial.times.length > 0 && <CompareMarks times={initial.times} time={time} seek={seek} />}
@@ -264,7 +276,7 @@ const Source = memo(function Source({ take, project, style, videos, time, muted,
   const [image, setImage] = useState<string>()
   const [failed, setFailed] = useState(false)
   const path = client.file(project, take.file.path)
-  const id = take.id
+  const id = candidateKey(take)
   useEffect(() => {
     const player = video.current
     let live = true

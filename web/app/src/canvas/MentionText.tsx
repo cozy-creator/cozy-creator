@@ -53,7 +53,7 @@ function chipSaid(store: CanvasStore, name: string, asset: string): string {
   if (!range) return chipWords(name, toolFields)
   const file = store.fileOf(name, asset)
   const fps = file?.fps ?? FPS
-  return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file?.duration_ms, fps), fps)}`
+  return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file, fps), fps)}`
 }
 
 /** Why its tool can't use `name` in this text, as Calcifer found it (cl-944), or null. */
@@ -1750,7 +1750,7 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
   if (angleOf(name)) return null
   if (shown.field === "video") {
     const fps = shown.fps ?? FPS
-    const frames = framesIn(shown.duration_ms, fps)
+    const frames = framesIn(shown, fps)
     const range = rangeOf(name)
     return (
       <span className="mention-clip" title={name}>

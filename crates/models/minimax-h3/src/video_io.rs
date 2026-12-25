@@ -3,9 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::PathBuf;
-
 use strassen::adapter::SafetensorsArchive;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
@@ -13,7 +10,7 @@ use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummar
 use strassen_media::tiling::{
     slice_axis_f32, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
 };
-use strassen_model::{ModelError, Result as ModelResult, WORK_DIR_RESOURCE_KEY};
+use strassen_model::{ModelError, Result as ModelResult};
 
 #[inline]
 fn video_invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
@@ -189,71 +186,6 @@ impl UlyssesRowShardPlan {
     }
 }
 
-/// Broadcast one or more `f32` slices from Ulysses rank 0 to every rank in one collective packet.
-pub fn ulysses_broadcast_f32_slices(
-    req: &mut Request<'_>,
-    rank0_slices: Option<&[&[f32]]>,
-    expected_lens: &[usize],
-) -> AuthorResult<Vec<Vec<f32>>> {
-    let total_elems: usize = expected_lens.iter().sum();
-    let expected_bytes = total_elems.checked_mul(4).ok_or_else(|| {
-        AuthorError::InvalidShape {
-            op: "ulysses_broadcast_f32_slices".into(),
-            detail: "broadcast f32 byte length overflow".into(),
-        }
-    })?;
-
-    let mut pkt = Vec::new();
-    if let Some(slices) = rank0_slices {
-        if slices.len() != expected_lens.len() {
-            return Err(AuthorError::InvalidShape {
-                op: "ulysses_broadcast_f32_slices".into(),
-                detail: format!(
-                    "rank0 slice count {} != expected {}",
-                    slices.len(),
-                    expected_lens.len()
-                ),
-            });
-        }
-        pkt.reserve(expected_bytes);
-        for (i, (&slice, &want)) in slices.iter().zip(expected_lens.iter()).enumerate() {
-            if slice.len() != want {
-                return Err(AuthorError::InvalidShape {
-                    op: "ulysses_broadcast_f32_slices".into(),
-                    detail: format!("slice {i} len {} != expected {want}", slice.len()),
-                });
-            }
-            for &f in slice {
-                pkt.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-    }
-
-    let raw = req
-        .distributed()
-        .broadcast_bytes(rank0_slices.map(|_| pkt.as_slice()))?;
-    if raw.len() != expected_bytes {
-        return Err(AuthorError::InvalidShape {
-            op: "ulysses_broadcast_f32_slices".into(),
-            detail: format!("received {} bytes != expected {expected_bytes}", raw.len()),
-        });
-    }
-    let mut out = Vec::with_capacity(expected_lens.len());
-    let mut byte_off = 0usize;
-    for &len in expected_lens {
-        let byte_len = len * 4;
-        let vals: Vec<f32> = raw[byte_off..byte_off + byte_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
-        out.push(vals);
-        byte_off += byte_len;
-    }
-    Ok(out)
-}
-
 /// Read a device [`Tensor`] back to host raw BF16 little-endian bytes (converting from FP32/FP16
 /// only when needed), suitable for compact Ulysses rank-0 conditioning broadcast.
 pub async fn readback_tensor_bf16_bytes<'r>(
@@ -316,28 +248,6 @@ pub fn load_safetensors_5d_latents_f32(
 // ============================================================================
 // Streaming Video Decode, MP4 OOM Recovery & Batched Host Tile Stitching
 // ============================================================================
-
-/// Resolve a request-scoped working directory for temporary MP4 muxing/splicing, reading the
-/// host-bound `WORK_DIR_RESOURCE_KEY` when present and falling back to a RAII [`tempfile::TempDir`].
-pub fn resolve_work_dir_on_request(
-    req: &Request<'_>,
-) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
-    if let Some(dir) = req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
-        let path = (*dir).clone();
-        fs::create_dir_all(&path).map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok((path, None))
-    } else {
-        let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
-    }
-}
 
 /// Verify an [`Mp4WriteSummary`] wrote the exact expected frame count and audio track presence.
 pub fn verify_mp4_mux_summary(

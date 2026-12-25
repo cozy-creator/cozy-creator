@@ -1,13 +1,13 @@
-//! Native Rust **Identity Preservation Scorer** directly reusing `face-detailer` and `face-swap`.
+//! Native Rust **Identity Preservation Scorer** backed by [`crate::metrics::face_models`].
 //!
 //! Full native pipeline (zero Python / ONNX Runtime):
-//! 1. Face detection via [`face_detailer::FaceDetector`] (e.g. [`face_detailer::YuNet`]).
+//! 1. Face detection via [`FaceDetector`] (e.g. [`YuNet`]).
 //! 2. Closed-form FP64 5-point Umeyama similarity alignment to canonical `112x112` ArcFace space
-//!    via [`face_swap::warp_face_align`] and [`face_swap::AlignTemplate::ArcFace112`].
-//! 3. Identity embedding extraction via [`face_detailer::FaceEmbedder`] (e.g.
-//!    [`face_swap::ArcFaceEmbedder`] running native Strassen IR-SE50 / ResNet-18 / tiny).
-//! 4. Cosine similarity via [`face_detailer::cosine_similarity`] (primary face or multi-face
-//!    bipartite Hungarian matching via [`face_detailer::match_faces_with_embeddings`]).
+//!    via [`warp_face_align`] and [`AlignTemplate::ArcFace112`].
+//! 3. Identity embedding extraction via [`FaceEmbedder`] (e.g.
+//!    [`ArcFaceEmbedder`] running native Strassen IR-SE50 / ResNet-18 / tiny).
+//! 4. Cosine similarity via [`cosine_similarity`] (primary face or multi-face
+//!    bipartite Hungarian matching via [`match_faces_with_embeddings`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -15,13 +15,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use face_detailer::{
-    DetectedFace, FaceDetailerError, FaceDetector, FaceEmbedder, MatcherConfig, YuNet, YuNetConfig,
-    cosine_similarity, match_faces_with_embeddings,
-};
-use face_swap::{
-    AlignTemplate, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, FaceSwapError, warp_face_align,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::engine::Engine;
@@ -29,6 +22,11 @@ use strassen::shape::DimVec;
 use strassen::DType;
 use strassen_media::{CropRegion, RgbImage, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 
+use crate::metrics::face_models::{
+    AlignTemplate, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, DetectedFace, FaceDetector,
+    FaceEmbedder, MatcherConfig, YuNet, YuNetConfig, cosine_similarity,
+    match_faces_with_embeddings, warp_face_align,
+};
 use crate::metrics::vit::{cast_float_tensors, weight_store};
 use crate::{EvalError, Result};
 
@@ -92,7 +90,7 @@ pub fn select_primary_face(faces: &[DetectedFace]) -> Option<(usize, &DetectedFa
 }
 
 /// Align one detected face into canonical ArcFace space (`align_size x align_size`) using
-/// `face-swap`'s closed-form 5-point Umeyama similarity transform, returning the aligned crop and
+/// the closed-form 5-point Umeyama similarity transform, returning the aligned crop and
 /// a canonical [`DetectedFace`] inside that aligned crop.
 pub fn align_detected_face(
     image: &RgbImage,
@@ -209,7 +207,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
     ///
     /// - Single-face images score the primary (largest) face directly.
     /// - Multi-face images run optimal bipartite Hungarian matching via
-    ///   [`face_detailer::match_faces_with_embeddings`] and average over all reference faces
+    ///   [`match_faces_with_embeddings`] and average over all reference faces
     ///   (falling back to the primary face pair if no pair exceeds the matcher floor).
     pub fn score_pair(&self, reference: &RgbImage, output: &RgbImage) -> FaceIdScore {
         let (ref_faces, ref_embs) = match self.extract_face_embeddings(reference) {
@@ -293,7 +291,7 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             };
         }
 
-        // Multi-face optimal bipartite matching via face-detailer's Hungarian matcher.
+        // Multi-face optimal bipartite matching via Hungarian matcher.
         let matcher_cfg = MatcherConfig {
             min_similarity: -1.0,
             ..MatcherConfig::default()
@@ -633,17 +631,8 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
 pub struct PreAlignedArcFaceEmbedder(pub ArcFaceEmbedder);
 
 impl FaceEmbedder for PreAlignedArcFaceEmbedder {
-    fn embed(
-        &self,
-        aligned_crop: &RgbImage,
-        _face_in_crop: &DetectedFace,
-    ) -> face_detailer::Result<Vec<f32>> {
-        self.0.embed_aligned(aligned_crop).map_err(|e| match e {
-            FaceSwapError::Detailer(de) => de,
-            FaceSwapError::Strassen(se) => FaceDetailerError::Strassen(se),
-            FaceSwapError::Media(me) => FaceDetailerError::Media(me),
-            other => FaceDetailerError::Config(other.to_string()),
-        })
+    fn embed(&self, aligned_crop: &RgbImage, _face_in_crop: &DetectedFace) -> Result<Vec<f32>> {
+        self.0.embed_aligned(aligned_crop)
     }
 }
 

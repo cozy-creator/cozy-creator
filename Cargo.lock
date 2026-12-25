@@ -821,8 +821,6 @@ dependencies = [
  "api",
  "base64",
  "clap",
- "face-detailer",
- "face-swap",
  "hex",
  "jiff",
  "platform",
@@ -1634,34 +1632,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
-]
-
-[[package]]
-name = "face-detailer"
-version = "0.30.0-dev"
-dependencies = [
- "serde",
- "strassen",
- "strassen-media",
- "tensorfs",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "face-swap"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-model-catalog",
- "cozy-plugin-spec",
- "face-detailer",
- "serde",
- "serde_json",
- "strassen",
- "strassen-media",
- "strassen-model",
- "tempfile",
- "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]

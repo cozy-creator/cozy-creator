@@ -2,6 +2,7 @@
 // can be written, since a clip has no place of its own: where it sits is the sum of what's before it. Time runs left to right at one scale.
 import type { Clip, ClipNow } from "../../api/calcifer"
 import type { CanvasStore } from "../CanvasStore"
+import { frameParts, frameRate, framesIn } from "../ranges"
 import { shownOf } from "../shown"
 
 /** How long a still lasts until a handle says otherwise, as Calcifer reads one with no `frames`. */
@@ -122,15 +123,14 @@ export const wire = (clips: ClipNow[]) => ({
 
 /** SMPTE timecode, non-drop: `HH:MM:SS:FF`, where people read time. A trim is read in frames. */
 export function timecode(frame: number, fps: number): string {
-  const rate = Math.max(1, Math.round(fps))
-  const seconds = Math.floor(frame / rate)
+  const { hours, minutes, seconds, frames } = frameParts(frame, fps)
   const pad = (value: number) => String(value).padStart(2, "0")
-  return `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}:${pad(frame % rate)}`
+  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}:${pad(frames)}`
 }
 
 /** A ruler's marks: a label every `major` frames, at least `room` pixels apart, and a tick every `minor`. */
 export function marks(scale: number, fps: number, room = 96): { major: number; minor: number } {
-  const rate = Math.max(1, Math.round(fps))
+  const rate = frameRate(fps)
   // Within a second, steps that land on it; past one, whole seconds.
   const within = Array.from({ length: rate - 1 }, (_, n) => n + 1).filter((step) => rate % step === 0)
   const steps = [...within, ...[1, 2, 5, 10, 15, 30, 60, 120, 300, 600].map((seconds) => seconds * rate)]
@@ -141,10 +141,9 @@ export function marks(scale: number, fps: number, room = 96): { major: number; m
 
 /** A ruler's label: `m:ss` on a second, and `m:ss:ff` on a mark between seconds. */
 export function rulerLabel(frame: number, fps: number): string {
-  const rate = Math.max(1, Math.round(fps))
-  const seconds = Math.floor(frame / rate)
-  const said = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
-  return frame % rate ? `${said}:${String(frame % rate).padStart(2, "0")}` : said
+  const { totalSeconds, seconds, frames } = frameParts(frame, fps)
+  const said = `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}`
+  return frames ? `${said}:${String(frames).padStart(2, "0")}` : said
 }
 
 /** What's known of an asset dropped in, until Calcifer has read the Edit that holds it. */
@@ -162,7 +161,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
     path: shown?.path,
     width: shown?.width,
     height: shown?.height,
-    holds: field === "video" && shown?.duration_ms ? Math.floor((shown.duration_ms * fps) / 1000) : undefined,
+    holds: field === "video" && (shown?.frames || shown?.duration_ms) ? framesIn(shown, fps) : undefined,
     missing: shown ? undefined : "no version yet",
   }
 }

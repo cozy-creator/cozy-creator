@@ -1,12 +1,16 @@
-//! Verbatim pure-Rust port of SeedVR2's colour correction (`seedvr2/color.py`,
-//! after `numz/ComfyUI-SeedVR2_VideoUpscaler` `color_fix.py`, Apache-2.0).
+//! Pure-Rust image/video frame color correction (`Lab`, `Wavelet`, `WaveletAdaptive`, `Hsv`,
+//! `Adain`, `None`).
 //!
-//! Operates on single frames stored in planar CHW `[3, H, W]` `f32` in `[-1.0, 1.0]`.
+//! Lifted verbatim from SeedVR2's color correction (`seedvr2/color.py`, after
+//! `numz/ComfyUI-SeedVR2_VideoUpscaler` `color_fix.py`, Apache-2.0) preserving exact numerical
+//! parity. Operates on single frames stored in planar CHW `[3, H, W]` `f32` in `[-1.0, 1.0]`.
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
-/// Colour correction method matching upstream `Correction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Color correction method matching upstream `Correction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColorCorrection {
     Lab,
     Wavelet,
@@ -17,6 +21,8 @@ pub enum ColorCorrection {
 }
 
 impl ColorCorrection {
+    /// Parse a color correction method name (`"lab"`, `"wavelet"`, `"wavelet_adaptive"`,
+    /// `"hsv"`, `"adain"`, `"none"`), trimmed and case-insensitive.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "lab" => Some(Self::Lab),
@@ -29,7 +35,9 @@ impl ColorCorrection {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    /// Canonical lowercase name of this color correction method.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Lab => "lab",
             Self::Wavelet => "wavelet",
@@ -158,9 +166,12 @@ fn to_lab(rgb: &[f32], hw: usize) -> [Vec<f32>; 3] {
         let r = srgb_to_linear(((f64::from(r_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
         let g = srgb_to_linear(((f64::from(g_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
         let b = srgb_to_linear(((f64::from(b_in[i]) + 1.0) * 0.5).clamp(0.0, 1.0));
-        let fx = lab_f((RGB_TO_XYZ[0][0] * r + RGB_TO_XYZ[0][1] * g + RGB_TO_XYZ[0][2] * b) / D65[0]);
-        let fy = lab_f((RGB_TO_XYZ[1][0] * r + RGB_TO_XYZ[1][1] * g + RGB_TO_XYZ[1][2] * b) / D65[1]);
-        let fz = lab_f((RGB_TO_XYZ[2][0] * r + RGB_TO_XYZ[2][1] * g + RGB_TO_XYZ[2][2] * b) / D65[2]);
+        let fx =
+            lab_f((RGB_TO_XYZ[0][0] * r + RGB_TO_XYZ[0][1] * g + RGB_TO_XYZ[0][2] * b) / D65[0]);
+        let fy =
+            lab_f((RGB_TO_XYZ[1][0] * r + RGB_TO_XYZ[1][1] * g + RGB_TO_XYZ[1][2] * b) / D65[1]);
+        let fz =
+            lab_f((RGB_TO_XYZ[2][0] * r + RGB_TO_XYZ[2][1] * g + RGB_TO_XYZ[2][2] * b) / D65[2]);
         l_ch[i] = (116.0 * fy - 16.0) as f32;
         a_ch[i] = (500.0 * (fx - fy)) as f32;
         b_ch[i] = (200.0 * (fy - fz)) as f32;
@@ -179,9 +190,12 @@ fn from_lab(lab: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
         let x = lab_f_inv(fx) * D65[0];
         let y = lab_f_inv(fy) * D65[1];
         let z = lab_f_inv(fz) * D65[2];
-        let r = linear_to_srgb(XYZ_TO_RGB[0][0] * x + XYZ_TO_RGB[0][1] * y + XYZ_TO_RGB[0][2] * z);
-        let g = linear_to_srgb(XYZ_TO_RGB[1][0] * x + XYZ_TO_RGB[1][1] * y + XYZ_TO_RGB[1][2] * z);
-        let b = linear_to_srgb(XYZ_TO_RGB[2][0] * x + XYZ_TO_RGB[2][1] * y + XYZ_TO_RGB[2][2] * z);
+        let r =
+            linear_to_srgb(XYZ_TO_RGB[0][0] * x + XYZ_TO_RGB[0][1] * y + XYZ_TO_RGB[0][2] * z);
+        let g =
+            linear_to_srgb(XYZ_TO_RGB[1][0] * x + XYZ_TO_RGB[1][1] * y + XYZ_TO_RGB[1][2] * z);
+        let b =
+            linear_to_srgb(XYZ_TO_RGB[2][0] * x + XYZ_TO_RGB[2][1] * y + XYZ_TO_RGB[2][2] * z);
         r_out[i] = (r.clamp(0.0, 1.0) * 2.0 - 1.0) as f32;
         g_out[i] = (g.clamp(0.0, 1.0) * 2.0 - 1.0) as f32;
         b_out[i] = (b.clamp(0.0, 1.0) * 2.0 - 1.0) as f32;
@@ -317,7 +331,10 @@ fn hsv_frame(restored: &[f32], source: &[f32], hw: usize) -> Vec<f32> {
         let high = (bin + 1) as f32 / 12.0;
         let in_bin = |h: f32| (h >= low && h < high) || (bin == 0 && h >= 11.0 / 12.0);
         let mine_idx: Vec<usize> = (0..hw).filter(|&i| in_bin(h_c[i])).collect();
-        let their_vals: Vec<f32> = (0..hw).filter(|&i| in_bin(h_s[i])).map(|i| s_s[i]).collect();
+        let their_vals: Vec<f32> = (0..hw)
+            .filter(|&i| in_bin(h_s[i]))
+            .map(|i| s_s[i])
+            .collect();
         if mine_idx.len() > 100 && their_vals.len() > 100 {
             let mine_vals: Vec<f32> = mine_idx.iter().map(|&i| s_c[i]).collect();
             let res = quantile_resample(&mine_vals, &their_vals);
@@ -352,26 +369,119 @@ fn wavelet_adaptive_frame(restored: &[f32], source: &[f32], h: usize, w: usize) 
     out
 }
 
-/// Apply `method` colour correction to a single `[3, H, W]` `f32` frame in `[-1, 1]`.
-pub fn correct_frame_chw(
+/// Apply `method` color matching to planar `[3, H, W]` `f32` frames in `[-1.0, 1.0]`.
+pub fn correct_frame_chw_f32(
     restored: &[f32],
     source: &[f32],
-    h: usize,
-    w: usize,
+    height: usize,
+    width: usize,
     method: ColorCorrection,
 ) -> Vec<f32> {
-    if h == 0 || w == 0 {
+    if height == 0 || width == 0 {
         return Vec::new();
     }
-    let hw = h * w;
+    let hw = height * width;
     debug_assert_eq!(restored.len(), 3 * hw);
     debug_assert_eq!(source.len(), 3 * hw);
     match method {
         ColorCorrection::None => restored.to_vec(),
-        ColorCorrection::Wavelet => wavelet_frame(restored, source, h, w),
-        ColorCorrection::Lab => lab_frame(restored, source, h, w),
+        ColorCorrection::Wavelet => wavelet_frame(restored, source, height, width),
+        ColorCorrection::Lab => lab_frame(restored, source, height, width),
         ColorCorrection::Adain => adain_frame(restored, source, hw),
         ColorCorrection::Hsv => hsv_frame(restored, source, hw),
-        ColorCorrection::WaveletAdaptive => wavelet_adaptive_frame(restored, source, h, w),
+        ColorCorrection::WaveletAdaptive => {
+            wavelet_adaptive_frame(restored, source, height, width)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_roundtrip_and_color_correction_invariants() {
+        for m in [
+            ColorCorrection::Lab,
+            ColorCorrection::Wavelet,
+            ColorCorrection::WaveletAdaptive,
+            ColorCorrection::Hsv,
+            ColorCorrection::Adain,
+            ColorCorrection::None,
+        ] {
+            assert_eq!(ColorCorrection::parse(m.as_str()), Some(m));
+            assert_eq!(
+                ColorCorrection::parse(&format!("  {}  ", m.as_str().to_ascii_uppercase())),
+                Some(m)
+            );
+        }
+        assert_eq!(ColorCorrection::parse("bogus"), None);
+        assert!(correct_frame_chw_f32(&[], &[], 0, 16, ColorCorrection::Lab).is_empty());
+
+        // Constant frame is preserved across all 6 methods; None is bit-identical.
+        let (h, w) = (16usize, 16usize);
+        let c = vec![0.25_f32; 3 * h * w];
+        assert_eq!(
+            correct_frame_chw_f32(&c, &c, h, w, ColorCorrection::None),
+            c
+        );
+        for m in [
+            ColorCorrection::Lab,
+            ColorCorrection::Wavelet,
+            ColorCorrection::WaveletAdaptive,
+            ColorCorrection::Hsv,
+            ColorCorrection::Adain,
+        ] {
+            let out = correct_frame_chw_f32(&c, &c, h, w, m);
+            assert_eq!(out.len(), c.len());
+            assert!(
+                out.iter().all(|&v| v.is_finite() && (v - 0.25).abs() < 1e-2),
+                "constant frame drifted under {m:?}"
+            );
+        }
+
+        // AdaIN shifts per-channel mean/variance exactly to match source statistics.
+        let hw = h * w;
+        let mut restored = vec![0.0_f32; 3 * hw];
+        let mut source = vec![0.0_f32; 3 * hw];
+        for i in 0..hw {
+            let t = (i as f32) / (hw as f32) * 2.0 - 1.0;
+            restored[i] = t * 0.25 + 0.1;
+            restored[hw + i] = t * 0.4 - 0.2;
+            restored[2 * hw + i] = -t * 0.3;
+            source[i] = t * 0.6 - 0.15;
+            source[hw + i] = t * 0.2 + 0.35;
+            source[2 * hw + i] = t * 0.5 + 0.05;
+        }
+        let adain = correct_frame_chw_f32(&restored, &source, h, w, ColorCorrection::Adain);
+        for ch in 0..3 {
+            let mean_out: f64 = adain[ch * hw..(ch + 1) * hw]
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum::<f64>()
+                / hw as f64;
+            let mean_src: f64 = source[ch * hw..(ch + 1) * hw]
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum::<f64>()
+                / hw as f64;
+            assert!((mean_out - mean_src).abs() < 1e-5, "channel {ch} mean mismatch");
+        }
+
+        // Deterministic repeatability for Lab + Wavelet + WaveletAdaptive + Hsv (bit-exact across runs).
+        for m in [
+            ColorCorrection::Lab,
+            ColorCorrection::Wavelet,
+            ColorCorrection::WaveletAdaptive,
+            ColorCorrection::Hsv,
+        ] {
+            let a = correct_frame_chw_f32(&restored, &source, h, w, m);
+            let b = correct_frame_chw_f32(&restored, &source, h, w, m);
+            assert!(
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{m:?} must be bit-exact repeatable"
+            );
+            assert!(a.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        }
     }
 }

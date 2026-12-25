@@ -7,12 +7,90 @@
 //! Endpoint ramp (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
 //! MiniMax-H3 & LTX-2.5 3D/2D video/image VAEs.
 
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{MediaError, Result};
+
+/// Maximum Rayon worker threads per process for CPU-side tiled media stitching, seam blending,
+/// and RGB8 conversion (`cr-469`). Caps high-core datacenter nodes (e.g. `8× H100` with 192
+/// threads) so `W` concurrent GPU worker processes never oversubscribe CPU cores (`8 × 192 = 1536`
+/// threads) or thrash NUMA caches.
+pub const MAX_MEDIA_RAYON_THREADS: usize = 16;
+
+/// Compute the deterministic per-process Rayon thread budget for media stitching/conversion given
+/// `available_cpus`, `concurrent_workers` (e.g. active Ulysses `world_size`), and an optional
+/// explicit `RAYON_NUM_THREADS` cap.
+#[inline]
+pub fn media_cpu_thread_budget_for(
+    available_cpus: usize,
+    concurrent_workers: usize,
+    env_cap: Option<usize>,
+) -> usize {
+    let avail = available_cpus.max(1);
+    let workers = concurrent_workers.max(1);
+    let bounded = (avail / workers).clamp(1, MAX_MEDIA_RAYON_THREADS);
+    match env_cap.filter(|&n| n > 0) {
+        Some(cap) => bounded.min(cap).max(1),
+        None => bounded,
+    }
+}
+
+/// Resolve this process's bounded media Rayon thread budget for `concurrent_workers` active
+/// sibling GPU processes, respecting `RAYON_NUM_THREADS` when set.
+pub fn media_cpu_thread_budget(concurrent_workers: usize) -> usize {
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_cap = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    media_cpu_thread_budget_for(avail, concurrent_workers, env_cap)
+}
+
+fn cached_bounded_media_pool(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
+    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let num_threads = threads.max(1);
+    let cache = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&num_threads)
+        .cloned()
+    {
+        return Some(existing);
+    }
+    let built = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(move |i| format!("cozy-media-{num_threads}-{i}"))
+            .build()
+            .ok()?,
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Some(Arc::clone(
+        guard.entry(num_threads).or_insert_with(|| Arc::clone(&built)),
+    ))
+}
+
+/// Execute `f` inside a lazily-cached, process-bounded Rayon [`rayon::ThreadPool`] sized for
+/// `concurrent_workers` sibling processes (`cr-469`).
+///
+/// Always installs into the bounded pool (even when the budget is `1`) so nested `.par_iter()` /
+/// `.par_chunks_mut()` calls inside `strassen-media` never escape to Rayon's unbounded global
+/// `available_parallelism()` thread pool.
+pub fn with_bounded_media_pool<R: Send>(
+    concurrent_workers: usize,
+    f: impl FnOnce() -> R + Send,
+) -> R {
+    let threads = media_cpu_thread_budget(concurrent_workers);
+    match cached_bounded_media_pool(threads) {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
 
 // ============================================================================
 // 1. 1-D Overlapping Span Ranges (Shared MultiDiffusion / Adaptive VAE)
@@ -48,13 +126,142 @@ pub fn tile_spans_1d(total: usize, tile: usize, overlap: usize) -> Vec<(usize, u
 /// and step `tile - overlap`. The final tile is clamped flush to `total` so every tile keeps
 /// full width `tile` whenever `total >= tile`.
 pub fn compute_tile_ranges(total: usize, tile: usize, overlap: usize) -> Vec<(usize, usize)> {
-    if total <= tile {
+    if total <= tile || tile == 0 {
         return vec![(0, total)];
     }
     tile_spans_1d(total, tile, overlap)
         .into_iter()
         .map(|(start, len)| (start, start + len))
         .collect()
+}
+
+/// 1D centered linear feather weights (`(i + 0.5) / overlap`) for a tile of length `len` with
+/// optional left and right overlap zones.
+pub fn tile_feather_1d(len: usize, has_left: bool, has_right: bool, overlap: usize) -> Vec<f32> {
+    let mut w = vec![1.0_f32; len];
+    let ov = overlap.min(len / 2);
+    if ov == 0 {
+        return w;
+    }
+    if has_left {
+        for (i, slot) in w.iter_mut().take(ov).enumerate() {
+            *slot = (i as f32 + 0.5) / (ov as f32);
+        }
+    }
+    if has_right {
+        for i in 0..ov {
+            let f = (i as f32 + 0.5) / (ov as f32);
+            w[len - 1 - i] = w[len - 1 - i].min(f);
+        }
+    }
+    w
+}
+
+/// Crossfade curve for blending overlapping RGB8 frames between consecutive temporal windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TemporalFadeMode {
+    /// Linear ramp from previous window (`1.0`) to current window (`0.0`).
+    Linear,
+    /// Hann crossfade over `[1/3, 2/3]` for `overlap >= 3`, step for `< 3` (SeedVR2 upstream).
+    HannThird,
+}
+
+/// Mirror `count` boundary items onto start (`prepend = true`) or end without repeating the edge
+/// item; if `count >= items.len()`, also repeats the opposite boundary item as needed.
+pub fn mirror_extend_slice<T: Clone>(items: &[T], count: usize, prepend: bool) -> Vec<T> {
+    if count == 0 || items.is_empty() {
+        return items.to_vec();
+    }
+    let n = items.len();
+    if count >= n {
+        let repeat_n = count - n + 1;
+        let last = items[n - 1].clone();
+        let mirror: Vec<T> = items[1..].iter().rev().cloned().collect();
+        let mut out = Vec::with_capacity(n + count);
+        if prepend {
+            out.resize(repeat_n, last);
+            out.extend(mirror);
+            out.extend_from_slice(items);
+        } else {
+            out.extend_from_slice(items);
+            out.extend(mirror);
+            out.resize(n + count, last);
+        }
+        out
+    } else if prepend {
+        let mut out = Vec::with_capacity(n + count);
+        for item in items[1..=count].iter().rev() {
+            out.push(item.clone());
+        }
+        out.extend_from_slice(items);
+        out
+    } else {
+        let mut out = Vec::with_capacity(n + count);
+        out.extend_from_slice(items);
+        let start = n - count - 1;
+        for item in items[start..n - 1].iter().rev() {
+            out.push(item.clone());
+        }
+        out
+    }
+}
+
+/// Crossfade overlapping RGB8 tail/head frames of consecutive temporal windows.
+pub fn crossfade_rgb8_overlap(
+    prev_tail: &[crate::image::RgbImage],
+    cur_head: &[crate::image::RgbImage],
+    mode: TemporalFadeMode,
+) -> Result<Vec<crate::image::RgbImage>> {
+    let overlap = prev_tail.len().min(cur_head.len());
+    let mut out = Vec::with_capacity(overlap);
+    for i in 0..overlap {
+        let a = &prev_tail[i];
+        let b = &cur_head[i];
+        a.validate()?;
+        b.validate()?;
+        if a.width != b.width || a.height != b.height {
+            return Err(MediaError::Geometry(format!(
+                "crossfade_rgb8_overlap frame {i} dimension mismatch: {}x{} vs {}x{}",
+                a.width, a.height, b.width, b.height
+            )));
+        }
+        let w_prev = match mode {
+            TemporalFadeMode::HannThird => {
+                if overlap >= 3 {
+                    let t = i as f64 / (overlap - 1) as f64;
+                    let u = ((t - 1.0 / 3.0) / (1.0 / 3.0)).clamp(0.0, 1.0);
+                    0.5 + 0.5 * (std::f64::consts::PI * u).cos()
+                } else if overlap == 2 {
+                    if i == 0 { 1.0 } else { 0.0 }
+                } else {
+                    1.0
+                }
+            }
+            TemporalFadeMode::Linear => {
+                if overlap <= 1 {
+                    0.5
+                } else {
+                    1.0 - (i as f64) / ((overlap - 1) as f64)
+                }
+            }
+        };
+        let w_cur = 1.0 - w_prev;
+        let data: Vec<u8> = a
+            .data
+            .iter()
+            .zip(b.data.iter())
+            .map(|(&pa, &pb)| {
+                let v = f64::from(pa) * w_prev + f64::from(pb) * w_cur;
+                v.round().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        out.push(crate::image::RgbImage {
+            width: a.width,
+            height: a.height,
+            data,
+        });
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -1893,5 +2100,81 @@ mod tests {
         let clamped_high = sample_posterior_f32(&[0.0, 0.0, 100.0, 100.0], 1, 2, 1, 42).unwrap();
         assert!(clamped_high.iter().all(|v| v.is_finite()));
         assert!(sample_posterior_f32(&[0.0; 3], 1, 2, 1, 42).is_err());
+    }
+
+    #[test]
+    fn media_cpu_thread_budget_bounds_multi_worker_oversubscription() {
+        for &avail in &[4usize, 8, 16, 32, 64, 192] {
+            for &workers in &[1usize, 2, 4, 7, 8] {
+                let budget = media_cpu_thread_budget_for(avail, workers, None);
+                assert!((1..=MAX_MEDIA_RAYON_THREADS).contains(&budget));
+                if avail >= workers {
+                    assert!(
+                        budget * workers <= avail,
+                        "avail={avail}, workers={workers}, budget={budget} oversubscribes CPUs"
+                    );
+                }
+            }
+        }
+        // Concrete 8x H100 (192 threads) and smaller workstation checks:
+        assert_eq!(media_cpu_thread_budget_for(192, 1, None), 16);
+        assert_eq!(media_cpu_thread_budget_for(192, 7, None), 16);
+        assert_eq!(media_cpu_thread_budget_for(192, 8, None), 16);
+        assert_eq!(media_cpu_thread_budget_for(64, 8, None), 8);
+        assert_eq!(media_cpu_thread_budget_for(16, 8, None), 2);
+        assert_eq!(media_cpu_thread_budget_for(4, 8, None), 1);
+        // Respect explicit RAYON_NUM_THREADS cap and ignore zero/degenerate inputs:
+        assert_eq!(media_cpu_thread_budget_for(192, 1, Some(4)), 4);
+        assert_eq!(media_cpu_thread_budget_for(192, 8, Some(6)), 6);
+        assert_eq!(media_cpu_thread_budget_for(16, 8, Some(10)), 2);
+        assert_eq!(media_cpu_thread_budget_for(0, 0, Some(0)), 1);
+    }
+
+    #[test]
+    fn with_bounded_media_pool_installs_exact_worker_count() {
+        for &workers in &[1usize, 4, 8] {
+            let expected = media_cpu_thread_budget(workers);
+            let observed = with_bounded_media_pool(workers, rayon::current_num_threads);
+            assert_eq!(observed, expected);
+        }
+        // Single-thread pool still traps nested par_iter without escaping to global pool:
+        let pool1 = cached_bounded_media_pool(1).expect("build 1-thread pool");
+        let observed = pool1.install(|| {
+            (0..8usize)
+                .into_par_iter()
+                .map(|_| rayon::current_num_threads())
+                .max()
+                .unwrap()
+        });
+        assert_eq!(observed, 1);
+    }
+
+    #[test]
+    fn mirror_extend_tile_feather_and_crossfade_rgb8_invariants() {
+        assert_eq!(mirror_extend_slice(&[0, 1, 2], 2, false), vec![0, 1, 2, 1, 0]);
+        assert_eq!(mirror_extend_slice(&[0, 1, 2], 2, true), vec![2, 1, 0, 1, 2]);
+        assert_eq!(mirror_extend_slice(&[7], 3, false), vec![7, 7, 7, 7]);
+        assert_eq!(mirror_extend_slice(&[1, 2], 4, true), vec![2, 2, 2, 2, 1, 2]);
+        assert_eq!(mirror_extend_slice::<u8>(&[], 3, false), Vec::<u8>::new());
+
+        let w = tile_feather_1d(8, true, true, 2);
+        assert_eq!(w, vec![0.25, 0.75, 1.0, 1.0, 1.0, 1.0, 0.75, 0.25]);
+        assert_eq!(tile_feather_1d(4, false, false, 2), vec![1.0; 4]);
+        assert_eq!(compute_tile_ranges(10, 0, 2), vec![(0, 10)]);
+
+        let a = vec![crate::image::RgbImage::new(2, 2, vec![0; 12]).unwrap(); 3];
+        let b = vec![crate::image::RgbImage::new(2, 2, vec![200; 12]).unwrap(); 3];
+        let hann = crossfade_rgb8_overlap(&a, &b, TemporalFadeMode::HannThird).unwrap();
+        assert_eq!(hann[0].data[0], 0);
+        assert_eq!(hann[1].data[0], 100);
+        assert_eq!(hann[2].data[0], 200);
+
+        let lin = crossfade_rgb8_overlap(&a, &b, TemporalFadeMode::Linear).unwrap();
+        assert_eq!(lin[0].data[0], 0);
+        assert_eq!(lin[1].data[0], 100);
+        assert_eq!(lin[2].data[0], 200);
+
+        let mismatched = vec![crate::image::RgbImage::new(3, 2, vec![0; 18]).unwrap()];
+        assert!(crossfade_rgb8_overlap(&a, &mismatched, TemporalFadeMode::HannThird).is_err());
     }
 }
