@@ -7476,12 +7476,12 @@ fn room_on_card<'r>(
             recorded = record_step(host, session, model, &step, room, false, false)?;
         }
         let (whole, least) = host.step_bytes(&recorded.graph)?;
-        // Growing takes the largest value twice.
+        // Rows that a saved conversation shares are copied when they grow, one value at a time.
         let (mut state, mut largest) = (0, 0);
         for kept in &recorded.kept {
-            let bytes = kept.desc.byte_len().unwrap_or(0);
+            let bytes = kept.with_room(room).byte_len().unwrap_or(0);
             state += bytes;
-            if matches!(kept.keep, Keep::Rows) {
+            if matches!(kept.keep, Keep::Rows { .. }) {
                 largest = largest.max(bytes);
             }
         }
