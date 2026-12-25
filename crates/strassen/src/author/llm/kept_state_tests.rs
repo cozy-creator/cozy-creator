@@ -1133,6 +1133,10 @@ fn a_prompt_read_in_pieces_is_the_prompt_read_at_once() {
                 }
             });
         }
+        #[cfg(feature = "cuda")]
+        if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
+            assert!(host.session().backend().stats().cuda_graph_replays > 0);
+        }
     });
 }
 
