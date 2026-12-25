@@ -348,7 +348,7 @@ fn a_take_outlives_a_stop_while_its_prompt_is_rewritten() {
                     if run.status.is_none() && store.mark_sent(run.id.as_str(), "rental").unwrap() {
                         let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
                         store.accept(run.id.as_str(), "rental", &running).unwrap();
-                        api.calcifer.ended_here(&run.id, Ok(json!({"text": REWRITTEN})));
+                        api.calcifer.ended_here(&run.id, Ok(json!({"prompt": REWRITTEN})));
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

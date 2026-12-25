@@ -2412,16 +2412,41 @@ mod tests {
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
                 api.calcifer.ended_here(&rewrite.id, match fails {
-                    false => Ok(serde_json::json!({"text": REWRITTEN})),
-                    true => Err(::api::error::Error::new(::api::error::Kind::Unavailable, "gpu_lost", "Its GPU is gone.")),
+                    false => Ok(serde_json::json!({"prompt": REWRITTEN})),
+                    true => Err(::api::error::Error::new(::api::error::Kind::Unavailable, "no_words", "It wrote nothing.")),
                 });
                 let sent = run_that(&api, &id, "is sent", |row| row.id.as_str() == run && row.state == crate::store::State::Accepted).await;
                 assert_eq!(sent_prompt(&sent), if fails { "a cat" } else { REWRITTEN });
                 assert_eq!(store.job(&run).unwrap(), None);
                 let log = serde_json::to_string(&store.events_after(&run, 0).unwrap()).unwrap();
-                assert!(log.contains(if fails { "Its GPU is gone." } else { "Prompt enhanced by" }), "{log}");
+                assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
             }
+        });
+    }
+
+    /// The rewriter is given the run's picture also when what was uploaded is gone by then: the run has its own.
+    #[test]
+    fn a_rewrite_reads_the_picture_its_run_was_given() {
+        use base64::Engine as _;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+            let picture = super::files::hold(&base64::engine::general_purpose::STANDARD.decode(pixel).unwrap()).unwrap();
+            let words = serde_json::json!({"text": "Put image 1 on a beach", "references": [{"key": "it", "role": "reference", "type": "image", "file": picture}]});
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": words}).as_object().cloned(), ..Default::default()
+            };
+            super::request(&api, "beach", ask).await.unwrap();
+            std::fs::remove_file(super::files::held(&picture).unwrap()).unwrap();
+            assert!(super::files::held(&picture).is_none());
+            up(&api, dir.path(), "rental");
+            let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+            assert_eq!(rewrite.inputs.iter().map(|(digest, _)| digest).collect::<Vec<_>>(), [&picture]);
+            api.down().await.unwrap();
         });
     }
 
@@ -2449,7 +2474,7 @@ mod tests {
             let retried = post(format!("{runs}/{run}/retry"), serde_json::json!({})).await;
             let retried = retried["run"]["id"].as_str().unwrap_or_else(|| panic!("{retried}")).to_owned();
             let rewrite = run_that(&api, &id, "rewrites it again", |row| rewrites(row) && !row.cancel_requested).await;
-            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"text": REWRITTEN})));
+            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
             let sent = run_that(&api, &id, "is sent", |row| row.id.as_str() == retried && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&sent), REWRITTEN);
             api.down().await.unwrap();
@@ -2479,7 +2504,7 @@ mod tests {
                 api.calcifer.wake(id);
             }
             let _ = run_that(&api, &id, "rewrites it there", |row| rewrites(row) && row.machine.as_deref() == Some("second")).await;
-            api.calcifer.ended_here(&rewrite, Ok(serde_json::json!({"text": REWRITTEN})));
+            api.calcifer.ended_here(&rewrite, Ok(serde_json::json!({"prompt": REWRITTEN})));
             let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
             assert_eq!((sent.machine.as_deref(), sent_prompt(&sent)), (Some("second"), REWRITTEN.into()));
             api.down().await.unwrap();
@@ -2512,7 +2537,7 @@ mod tests {
             up(&api, dir.path(), "rental");
             let _open = api.projects.store(&api, &id).await.unwrap();
             let rewrite = run_that(&api, &id, "rewrites it after the start", |row| rewrites(row) && row.id != first).await;
-            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"text": REWRITTEN})));
+            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
             let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&sent), REWRITTEN);
             api.down().await.unwrap();
