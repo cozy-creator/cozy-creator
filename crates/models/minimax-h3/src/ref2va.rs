@@ -18,10 +18,9 @@ use crate::{
     temporal_position_grid, video_latent_num_frames,
 };
 
-pub const H3_MAX_IMAGE_REFERENCES: usize = 9;
-pub const H3_MAX_VIDEO_REFERENCES: usize = 3;
-pub const H3_MAX_AUDIO_REFERENCES: usize = 3;
-pub const H3_MAX_REFERENCES: usize = 12;
+pub use cozy_model_catalog::models::minimax_h3::subjects::{
+    H3_MAX_AUDIO_REFERENCES, H3_MAX_IMAGE_REFERENCES, H3_MAX_REFERENCES, H3_MAX_VIDEO_REFERENCES,
+};
 pub const H3_REFERENCE_IMAGE_SHORT_EDGE: u32 = 2048;
 pub const H3_MAX_CANVAS_RATIO: u32 = 4;
 pub const H3_MOTION_CANVAS_DIVISOR: u32 = 2;

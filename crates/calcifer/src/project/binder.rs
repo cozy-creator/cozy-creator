@@ -2583,6 +2583,61 @@ mod tests {
     }
 
     #[test]
+    fn character_sheet_pairs_follow_edit_promotion_and_survive_a_bad_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='f' {
+            lock.files.insert(hash(c), folder::File {
+                sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default()
+            });
+        }
+        let person = |name: &str, face, body| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: vec![("node_kind".into(), json!("image")), ("character".into(), json!({
+                "raws":[], "looks":[
+                    {"id":"default","name":"Default","approved":"first","description":"distinct coat",
+                     "takes":[{"id":"first","face":hash(face),"body":hash(body),
+                               "identity":hash('f'),"description":"old coat"}]},
+                    {"id":"winter","name":"Winter","approved":"second",
+                     "takes":[{"id":"second","face":hash(face),"body":hash('e'),"description":"blue coat"}]}
+                ]
+            }))],
+        };
+        let written = Written { head: vec![], boxes: vec![
+            person("Alice", 'a','b'), person("Bob",'c','d'),
+            Boxed { id:"plate".into(), name:"Plate".into(), at:None,
+                fields: vec![("node_kind".into(), json!("image"))] },
+        ]};
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![Standing::default(), Standing::default(), Standing {
+            state: AssetState::Current(1), files: Some(Files::from([("image".into(),hash('e'))])),
+            ..Default::default()
+        }];
+        let iface = api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = iface.callables.iter().find(|c| c.name=="generate").unwrap();
+        let run = |prompt: &str, rewrite: Option<&str>, gone: BTreeSet<String>| {
+            let fields = Map::from_iter([("prompt".to_owned(),json!(prompt))]);
+            let enhanced = rewrite.map(|s| EnhancedPrompt { prompt:Some(s.into()),..Default::default() });
+            bind(&Call {name:"shot", tool:"minimax-h3/generate",package:"_/minimax-h3",title:"H3",
+                callable,fields:&fields,reserved:&[],doc:&doc,own:None,lock:&lock,stand:&stand,
+                gone:&gone,pickup:None,inline:&[],enhanced:enhanced.as_ref()})
+        };
+        let text = "<Alice> greets <Bob> in <edit:Plate>. <Alice> smiles.";
+        let bound = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
+        let wire = &bound.payload["prompt"];
+        let ordered = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
+        assert_eq!(ordered, ['e','a','b','c','d'].map(|c| json!(hash(c))));
+        let prompt = wire["text"].as_str().unwrap();
+        assert!(prompt.contains("<Subject 1> greets <Subject 2>"), "{prompt}");
+        assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
+        assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
+        assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
+        assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
+        assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
+    }
+
+    #[test]
     fn edit_mention_binding_roles_cardinality_validation() {
         let dir = tempfile::tempdir().unwrap();
         let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
