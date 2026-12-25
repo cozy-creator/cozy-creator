@@ -3208,10 +3208,10 @@ mod tests {
     /// An H3 render alone on GPU 1 with 18 of 20 steps left, 2 s each, when GPU 0 becomes idle. Returns whether it is
     /// to take GPU 0 too.
     fn gpu_0_becomes_idle(c: &mut Core, at: u64, id: u64) -> bool {
-        let mut other = job(id, JobPriority::Normal, "img", vec![1]);
+        let mut other = job(id, Priority::Normal, "img", vec![1]);
         other.preferred_gpus = vec![gpu(0)];
         let _ = c.apply(Tick(at), Event::SubmitJob(other));
-        let mut h3 = job(id + 1, JobPriority::Normal, "minimax-h3", vec![1, 2]);
+        let mut h3 = job(id + 1, Priority::Normal, "minimax-h3", vec![1, 2]);
         (h3.total_steps, h3.workload_tokens) = (Some(20), 60_000);
         assert_eq!(dispatched(&c.apply(Tick(at), Event::SubmitJob(h3))), vec![JobId(id + 1)]);
         step(c, at + 4_000, id + 1, 1, 2_000, 36_000);
@@ -3278,7 +3278,7 @@ mod tests {
         let mut c = boot(3, PairwiseTopology::NvSwitchFull, 48, 128);
         c.join_ms.insert(h3(true), 60_000);
         for (id, model) in [(1, "img"), (2, "minimax-h3"), (3, "wan")] {
-            let mut render = job(id, JobPriority::Normal, model, vec![1]);
+            let mut render = job(id, Priority::Normal, model, vec![1]);
             (render.preferred_gpus, render.total_steps, render.workload_tokens) = (vec![gpu(id as u32 - 1)], Some(40), 60_000);
             assert_eq!(dispatched(&c.apply(Tick(100_000), Event::SubmitJob(render))), vec![JobId(id)]);
         }
@@ -3296,11 +3296,11 @@ mod tests {
         warm(&mut c, 0, "minimax-h3", 40);
         c.join_ms.insert(h3(false), 60_000);
         for id in [1, 2] {
-            let mut other = job(id, JobPriority::Normal, "img", vec![1]);
+            let mut other = job(id, Priority::Normal, "img", vec![1]);
             other.preferred_gpus = vec![gpu(id as u32 - 1)];
             let _ = c.apply(Tick(100_000), Event::SubmitJob(other));
         }
-        let mut render = job(3, JobPriority::Normal, "minimax-h3", vec![2, 4]);
+        let mut render = job(3, Priority::Normal, "minimax-h3", vec![2, 4]);
         (render.total_steps, render.workload_tokens) = (Some(20), 60_000);
         let cmds = c.apply(Tick(100_000), Event::SubmitJob(render));
         let _ = finish_comm(&mut c, 100_001, &cmds);
