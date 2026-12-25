@@ -101,8 +101,8 @@ pub(crate) struct Machines {
     /// Told when a rental is ordered or a machine is ready on a new boot: a dev home's RC follower fetches the RC's `cozy` for one on its
     /// way and moves one that is idle (cl-1201).
     pub(crate) rc_ready: Notify,
-    /// When the last update by hand of each machine's software was asked, and its key: one asked before it that is ready later isn't done.
-    pub(crate) by_hand: tokio::sync::Mutex<HashMap<String, (std::time::Instant, String)>>,
+    /// For each machine, since one that doesn't answer holds its `turn`.
+    pub(crate) by_hand: Mutex<HashMap<String, Arc<crate::update::ByHand>>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
@@ -293,7 +293,7 @@ impl Machines {
             download_url: config.download_url.as_ref().map(|url| url.as_str().to_owned()),
             rc: crate::rc::Rc::default(),
             rc_ready: Notify::new(),
-            by_hand: tokio::sync::Mutex::default(),
+            by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
@@ -389,6 +389,13 @@ impl Machines {
         let entry = seen.entry(name.to_owned()).or_default();
         entry.frame = Some(frame);
         entry.heard = Some(crate::store::now_ms());
+    }
+
+    /// `record_test_frame` of a machine whose Status stream is open.
+    #[cfg(test)]
+    pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
+        self.record_test_frame(name, frame);
+        lock(&self.seen).get_mut(name).expect("just recorded").streaming = true;
     }
 
     /// The time left of downloads `ids` on `machine`, the longest, as its Status says them (cl-1205): what a run waiting on them waits
@@ -2103,6 +2110,7 @@ impl Machines {
         let working = || self.calcifer.project_store(project).and_then(|store| store.working("local")).is_ok_and(|n| n > 0);
         while working() {
             let scoped = (|| {
+                self.calcifer.owner_of(project).filter(|owner| owner.in_place())?;
                 let store = self.calcifer.project_store(project).ok()?;
                 let (id, root) = store.execution_scope();
                 let scope = crate::private_io::scope_for_project(id, root).ok()?;

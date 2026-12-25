@@ -1,4 +1,4 @@
-import type { Asset, NoGpu, NoRoom, Standing } from "../../api/calcifer"
+import type { Asset, NoMachine, NoRoom, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 import { transitionOverlay, type OverlayEffect } from "./nodeOverlay"
 import {
@@ -17,7 +17,7 @@ export interface ProjectSnapshot {
   readonly presentNames: ReadonlySet<string>
   readonly queued: ReadonlySet<string>
   readonly noRoom: ReadonlyMap<string, NoRoom>
-  readonly noGpu: ReadonlyMap<string, NoGpu>
+  readonly noMachine: ReadonlyMap<string, NoMachine>
   readonly warnings: ReadonlyMap<string, string[]>
   readonly entityLinked: ReadonlyMap<string, Standing | "failed">
   readonly began: MutationSeq

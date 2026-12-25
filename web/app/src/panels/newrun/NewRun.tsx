@@ -4,10 +4,10 @@ import { useNavigate, useSearchParams } from "react-router-dom"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
 import { useProjectId, useTo } from "../../app/Shell"
-import type { RunRequest, Submitted, Target } from "../../api/calcifer"
+import type { AskedPrompt, RunRequest, Submitted, Target } from "../../api/calcifer"
 import type { TargetInterface, TargetRequest } from "../../types"
 import { say } from "../../ui/notes"
-import { Failure } from "../common"
+import { AsWritten, Failure, useRewriterSetting } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { DropZone, FileRow, useFiles } from "../FileDrop"
 import { shown } from "../format"
@@ -18,6 +18,9 @@ import { RunForm, UNREADABLE } from "./RunForm"
 
 /** Local code names a path on this computer: only a terminal can. */
 const localCode = (target: string) => /^(\.{0,2}[/\\]|~|[A-Za-z]:[/\\])/.test(target) || /\.py(\/|$)/.test(target)
+
+/** The fields of a run whose prompt was rewritten. */
+const typedOf = (asked?: AskedPrompt) => Object.keys(asked?.typed ?? {})
 
 function Picker({ onPick }: { onPick: (target: string) => void }) {
   const { client } = useConnection()
@@ -58,8 +61,8 @@ function Picker({ onPick }: { onPick: (target: string) => void }) {
   )
 }
 
-/** Run any function: a form from its interface, or YAML text. */
-function Asking({ target, resolved, id, startInput, rewriter }: { target: string; resolved: Target; id: string; startInput?: Record<string, unknown>; rewriter?: string | null }) {
+/** Run any function: a form from its interface, or YAML text. `asked`: how the run it's copied from had its prompt. */
+function Asking({ target, resolved, id, startInput, asked }: { target: string; resolved: Target; id: string; startInput?: Record<string, unknown>; asked?: AskedPrompt }) {
   const { client } = useConnection()
   const navigate = useNavigate()
   const to = useTo()
@@ -75,6 +78,13 @@ function Asking({ target, resolved, id, startInput, rewriter }: { target: string
   const [modelTerms, setModelTerms] = useState<Record<string, string>>({})
   const [loras, setLoras] = useState("")
   const [lane, setLane] = useState("")
+  const wasPlain = asked?.rewriter === "off"
+  const [plain, setPlain] = useState(wasPlain)
+  // One the run named itself: it rewrites with Settings off too, and for a package that has no prompt guide.
+  const own = wasPlain ? undefined : asked?.rewriter
+  const rewritable = resolved.rewrites || typedOf(asked).length > 0
+  const settingsOff = useRewriterSetting() === "off" && rewritable && !own
+  const rewriter = plain || settingsOff ? "off" : own
   const [switchNote, setSwitchNote] = useState("")
   const initialValues = useMemo(() => JSON.stringify(startInput ?? {}), [startInput])
   const hasUnsentInput =
@@ -84,7 +94,8 @@ function Asking({ target, resolved, id, startInput, rewriter }: { target: string
     JSON.stringify(values) !== initialValues ||
     Object.values(modelTerms).some((v) => v.trim() !== "") ||
     loras.trim() !== "" ||
-    lane.trim() !== ""
+    lane.trim() !== "" ||
+    plain !== wasPlain
   useReloadHold(hasUnsentInput)
 
   // What Run again brought that this release doesn't declare: the person leaves it out. `models` is what it chose, which `input` takes.
@@ -210,6 +221,7 @@ function Asking({ target, resolved, id, startInput, rewriter }: { target: string
           <p className="muted">A run with a field the function doesn't take is refused.</p>
         </>
       )}
+      {rewritable && <AsWritten checked={rewriter === "off"} fixed={settingsOff} onChange={setPlain} />}
       <details className="sect">
         <summary>Models and precision</summary>
         <div className="stack">
@@ -307,8 +319,7 @@ export function NewRun() {
       <Failure error={askedError} lead={`Couldn't load run ${again}`} />
       {again && asked && !asked.request && <p className="warn">Cozy has no record of what run {again} was asked to do.</p>}
       {again && asked?.request && <p className="muted">Copied from run {again}: its input, models and LoRAs. Its precision, GPUs and attention kernel aren't copied.</p>}
-      {again && Object.keys(asked?.request?.prompt?.typed ?? {}).length > 0 && <p className="muted">The prompt is as it was typed, not as it was rewritten.</p>}
-      {again && asked?.request?.prompt?.rewriter === "off" && <p className="muted">Its prompt was sent as typed, without a rewrite. So is this one.</p>}
+      {again && typedOf(asked?.request?.prompt).length > 0 && <p className="muted">The prompt is as it was before its rewrite.</p>}
       {!picked && !again && <Picker onPick={setPicked} />}
       {local && picked && (
         <p className="muted">{picked} is a path on this computer, so it can only run from a terminal.</p>
@@ -327,7 +338,7 @@ export function NewRun() {
         </ul>
       )}
       {resolved?.function && picked && (!again || asked) && (
-        <Asking key={`${picked}:${again ?? ""}`} target={picked} resolved={resolved} id={id} startInput={startInput} rewriter={asked?.request?.prompt?.rewriter} />
+        <Asking key={`${picked}:${again ?? ""}`} target={picked} resolved={resolved} id={id} startInput={startInput} asked={asked?.request?.prompt} />
       )}
     </DrawerFrame>
   )

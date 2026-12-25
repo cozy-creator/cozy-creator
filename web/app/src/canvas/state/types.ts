@@ -1,5 +1,5 @@
 import type { ChatUi } from "../chat"
-import type { Agreed, Asset, Card, JsonValue, NoGpu, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asset, Card, JsonValue, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -191,7 +191,7 @@ export interface NodeUiState {
   readonly linked?: Standing | "failed"
   readonly queued?: boolean
   readonly noRoom?: NoRoom
-  readonly noGpu?: NoGpu
+  readonly noMachine?: NoMachine
   readonly warnings?: string[]
   readonly viewed?: number
   readonly characterLook?: string
