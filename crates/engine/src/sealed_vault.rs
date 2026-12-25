@@ -363,6 +363,8 @@ pub(crate) struct UnlockedScope {
     /// Serializes disk writes of `journal.czvb1` without holding `journal` across encryption/fsync.
     flush_lock: Mutex<()>,
     journal: Mutex<JournalState>,
+    /// `journal`'s own.
+    pub(crate) records: Arc<crate::run_table::Records>,
     flush_wake: Option<Arc<FlushWake>>,
 }
 
@@ -412,6 +414,7 @@ impl UnlockedScope {
             key,
             closing: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
+            records: journal.records(),
             journal: Mutex::new(JournalState {
                 journal,
                 dirty: !existed,

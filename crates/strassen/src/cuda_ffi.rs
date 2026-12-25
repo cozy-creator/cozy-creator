@@ -8,6 +8,7 @@
 
 #![allow(unsafe_code)]
 
+use std::alloc::GlobalAlloc as _;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
@@ -199,6 +200,8 @@ pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 /// `CU_MEMHOSTREGISTER_PORTABLE` / `CU_MEMHOSTREGISTER_READ_ONLY` (`cuda.h`).
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x8;
+/// The card gets an address for it (`cuda.h`).
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
 /// `CUDA_ERROR_NOT_READY` (returned by `cuEventQuery` when work is still in flight).
 const CUDA_ERROR_NOT_READY: CuResult = 600;
 const CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: CuResult = 712;
@@ -254,6 +257,7 @@ type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uin
 type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
 type FnCuMemHostRegister = unsafe extern "system" fn(*mut c_void, usize, c_uint) -> CuResult;
 type FnCuMemHostUnregister = unsafe extern "system" fn(*mut c_void) -> CuResult;
+type FnCuMemHostGetDevicePointer = unsafe extern "system" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult;
 type FnCuStreamCreateWithPriority =
@@ -352,6 +356,7 @@ pub struct CudaDriver {
     cu_mem_free_host: FnCuMemFreeHost,
     cu_mem_host_register: Option<FnCuMemHostRegister>,
     cu_mem_host_unregister: Option<FnCuMemHostUnregister>,
+    cu_mem_host_get_device_pointer: Option<FnCuMemHostGetDevicePointer>,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
@@ -544,6 +549,7 @@ impl CudaDriver {
             cu_mem_host_register: opt_sym!(b"cuMemHostRegister_v2\0", FnCuMemHostRegister)
                 .or_else(|| opt_sym!(b"cuMemHostRegister\0", FnCuMemHostRegister)),
             cu_mem_host_unregister: opt_sym!(b"cuMemHostUnregister\0", FnCuMemHostUnregister),
+            cu_mem_host_get_device_pointer: opt_sym!(b"cuMemHostGetDevicePointer_v2\0", FnCuMemHostGetDevicePointer),
             cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
             cu_stream_create: sym!(b"cuStreamCreate\0", FnCuStreamCreate),
             // SAFETY: Optional CUDA Driver API symbols with exact documented signatures.
@@ -913,7 +919,27 @@ impl CudaDriver {
         }
     }
 
-    /// Unregister a host mapping previously registered by [`Self::mem_host_register_readonly`].
+    /// Page-locks `ptr..ptr + bytes` for every context and maps it for the card ([`Self::mem_host_on_card`]).
+    ///
+    /// # Safety
+    /// `ptr..ptr + bytes` must stay allocated until [`Self::mem_host_unregister`].
+    unsafe fn mem_host_register(&self, ptr: *mut c_void, bytes: usize) -> Result<()> {
+        let why = || Error::Kernel("the driver can't page-lock RAM it didn't allocate".into());
+        let (register, flags) = (self.cu_mem_host_register.ok_or_else(why)?, CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
+        // SAFETY: The caller keeps the range allocated while it is registered.
+        check_cu("cuMemHostRegister_v2", unsafe { register(ptr, bytes, flags) })
+    }
+
+    /// The card's address of page-locked RAM, which may differ from `ptr`.
+    fn mem_host_on_card(&self, ptr: *mut c_void) -> Result<CuDevicePtr> {
+        let why = || Error::Kernel("the driver can't say where the card finds RAM".into());
+        let address = self.cu_mem_host_get_device_pointer.ok_or_else(why)?;
+        let mut at = 0;
+        // SAFETY: `at` is a valid out-pointer; the driver refuses a `ptr` it doesn't know.
+        check_cu("cuMemHostGetDevicePointer_v2", unsafe { address(&mut at, ptr, 0) }).map(|()| at)
+    }
+
+    /// Unregister a host mapping registered by [`Self::mem_host_register_readonly`] or [`Self::mem_host_register`].
     ///
     /// # Safety
     /// `ptr` must be a live mapping registered by this process with no in-flight DMA.
@@ -2350,12 +2376,16 @@ impl Drop for StagedF32Upload<'_> {
     }
 }
 
-/// RAII CUDA page-locked (pinned) host buffer (`cuMemHostAlloc` / `cuMemFreeHost`) for
+/// RAII CUDA page-locked (pinned) host buffer (`cuMemHostAlloc` / `cuMemFreeHost`, or [`RamToLock`]) for
 /// full-speed asynchronous PCIe H2D DMA overlapped with `compute_stream` kernels.
 pub struct PinnedHostBuf {
     driver: Arc<CudaDriver>,
     ptr: *mut u8,
     bytes: usize,
+    /// Where the card finds it.
+    on_card: CuDevicePtr,
+    /// Ordinary RAM locked after it was filled; `None` if `cuMemHostAlloc` made it.
+    ram: Option<Ram>,
     owner_device: Option<CuDevice>,
     owner_context: CuContext,
     budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
@@ -2426,6 +2456,8 @@ impl PinnedHostBuf {
             driver,
             ptr,
             bytes,
+            on_card: ptr as CuDevicePtr,
+            ram: None,
             owner_device,
             owner_context,
             budget_reservation,
@@ -2512,22 +2544,26 @@ impl Drop for PinnedHostBuf {
     fn drop(&mut self) {
         let mut freed_ok = true;
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is owned exclusively by
-            // `self`. `mem_free_host_ensuring_ctx` guarantees a current CUDA context even if `Drop`
+            let (ptr, device, context) = (self.ptr.cast(), self.owner_device, self.owner_context);
+            // SAFETY: `self.ptr` was page-locked by `cuMemHostAlloc` or `cuMemHostRegister` and is owned
+            // exclusively by `self`. Both calls guarantee a current CUDA context even if `Drop`
             // runs on an arbitrary Tokio/worker thread.
-            if let Err(err) = unsafe {
-                self.driver.mem_free_host_ensuring_ctx(
-                    self.ptr.cast(),
-                    self.owner_device,
-                    self.owner_context,
-                )
-            } {
+            let freed = unsafe {
+                match self.ram {
+                    Some(_) => self.driver.mem_host_unregister_ensuring_ctx(ptr, device, context),
+                    None => self.driver.mem_free_host_ensuring_ctx(ptr, device, context),
+                }
+            };
+            let ram = self.ram.take();
+            if let Err(err) = freed {
                 freed_ok = false;
+                // Still locked, so nothing else may get this RAM.
+                std::mem::forget(ram);
                 tracing::error!(
                     bytes = self.bytes,
                     device = ?self.owner_device,
                     error = %err,
-                    "cuMemFreeHost failed in PinnedHostBuf::drop; retaining budget charge to avoid accounting underflow"
+                    "freeing page-locked RAM failed in PinnedHostBuf::drop; retaining budget charge to avoid accounting underflow"
                 );
             }
             self.ptr = std::ptr::null_mut();
@@ -2540,6 +2576,72 @@ impl Drop for PinnedHostBuf {
         } else if let Some(res) = self.budget_reservation.take() {
             std::mem::forget(res);
         }
+    }
+}
+
+/// Page-aligned RAM from the system's own allocator, which gives a block this large back at once. Cozy's own keeps it a while.
+struct Ram {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+impl Ram {
+    /// `None` if there is none, or for no bytes. Nothing is written yet, so it takes no RAM so far.
+    fn uninit(bytes: usize) -> Option<Self> {
+        let layout = std::alloc::Layout::from_size_align(bytes, 4096).ok().filter(|l| l.size() > 0)?;
+        // SAFETY: The layout isn't empty.
+        let ptr = std::ptr::NonNull::new(unsafe { std::alloc::System.alloc(layout) })?;
+        Some(Self { ptr, layout })
+    }
+}
+
+impl Drop for Ram {
+    fn drop(&mut self) {
+        // SAFETY: Allocated by `Self::uninit` with this layout.
+        unsafe { std::alloc::System.dealloc(self.ptr.as_ptr(), self.layout) }
+    }
+}
+
+/// Ordinary RAM to fill and page-lock after that, which takes less than half the time of filling what `cuMemHostAlloc`
+/// locked (`cr-519`). The budget for page-locked RAM counts it from the start.
+pub(crate) struct RamToLock {
+    ram: Ram,
+    reserved: crate::raw_weights::PinnedHostReservation,
+    /// Holds the RAM in the machine's ledger until it is in use.
+    _pin: varena::ledger::host::HostPinReservation,
+}
+
+impl RamToLock {
+    /// `None` if the budget or the machine has no room for `bytes`.
+    pub(crate) fn try_alloc(bytes: usize, budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>) -> Option<Self> {
+        let (reserved, _pin) = budget.try_reserve_live_for_alloc(bytes)?;
+        Some(Self { ram: Ram::uninit(bytes)?, reserved, _pin })
+    }
+
+    pub(crate) fn as_uninit(&mut self) -> UninitByteSlice<'_> {
+        let (ptr, bytes) = (self.ram.ptr.as_ptr().cast(), self.ram.layout.size());
+        // SAFETY: `ram` owns `bytes` bytes at `ptr`, lent out exclusively here.
+        UninitByteSlice(unsafe { std::slice::from_raw_parts_mut(ptr, bytes) })
+    }
+
+    /// Page-locks it once `filled` proves that all of it was written.
+    pub(crate) fn lock(self, driver: Arc<CudaDriver>, filled: InitProof) -> Result<PinnedHostBuf> {
+        let (ptr, bytes) = (self.ram.ptr.as_ptr(), self.ram.layout.size());
+        assert_eq!(filled.len, bytes, "RAM to lock isn't filled");
+        // SAFETY: `ram` stays until the buffer made next has unlocked it.
+        unsafe { driver.mem_host_register(ptr.cast(), bytes) }?;
+        let mut locked = PinnedHostBuf {
+            ptr,
+            bytes,
+            on_card: 0,
+            ram: Some(self.ram),
+            owner_device: driver.current_device(),
+            owner_context: driver.current_context().unwrap_or(std::ptr::null_mut()),
+            budget_reservation: Some(self.reserved),
+            driver,
+        };
+        locked.on_card = locked.driver.mem_host_on_card(ptr.cast())?;
+        Ok(locked)
     }
 }
 
@@ -2897,6 +2999,8 @@ impl RawUninitPinnedHostBuf {
             driver,
             ptr,
             bytes,
+            on_card: ptr as CuDevicePtr,
+            ram: None,
             owner_device,
             owner_context,
             budget_reservation,
@@ -9780,7 +9884,7 @@ impl StrassenKernelOps {
             return Err(Error::Kernel("moe_expert_fill: the experts' RAM is too small".into()));
         }
         // SAFETY: `host` is page-locked and long enough; the caller supplies the live slots and table that go with it.
-        check_cu("strassen_moe_expert_fill", unsafe { func(host.as_ptr().cast(), slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
+        check_cu("strassen_moe_expert_fill", unsafe { func(host.on_card as _, slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
     }
 
     #[allow(clippy::too_many_arguments)]
