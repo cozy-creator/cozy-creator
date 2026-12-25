@@ -531,6 +531,7 @@ impl Projects {
         let dir = physical.as_path();
         self.let_go_replaced(dir);
         let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
+            folder.knows(&api.packages);
             let identified = identify_loaded(api, dir, folder)?;
             let id = &identified.id;
             // Validate a move before inherited local work can be unbound or resumed. A
