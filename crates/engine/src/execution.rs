@@ -3804,10 +3804,6 @@ impl Engine {
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
     /// journal purge. Caller MUST hold `self.object_custody`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
-        let run_root = match crate::private_io::current() {
-            Some(project) => crate::private_io::root(&project)?,
-            None => self.run_root()?,
-        };
         let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
             let key = RunKey::new(scope.clone(), exec_id);
@@ -3818,6 +3814,12 @@ impl Engine {
             self.texts.lock().unwrap().remove(&key);
             self.progress.lock().remove(&key);
             self.faults.lock().unwrap().remove(&key);
+        }
+        let run_root = match crate::private_io::current() {
+            Some(project) => crate::private_io::root(&project)?,
+            None => self.run_root()?,
+        };
+        for exec_id in &purged.execution_ids {
             for sub in ["results", "staging", "scratch"] {
                 let dir = run_root.join(sub).join(exec_id);
                 if let Err(error) = fs::remove_dir_all(&dir) {
@@ -4853,6 +4855,20 @@ mod tests {
     fn goes_in(engine: &Engine, id: &str, storage: &api::machine::LocalPrivateStorage) -> String {
         let id = engine.accept_runs("actor", vec![accepted_in(id, storage)], true).unwrap().remove(0).unwrap().0.id;
         assert!(engine.with_journal(|j| j.claim(&id, 1)).unwrap());
+        id
+    }
+
+    #[cfg(unix)]
+    fn goes_in_none(engine: &Engine, id: &str) -> String {
+        let accepting = crate::journal::Accepting { id, digest: "sha256:a", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let id = engine.accept_runs("actor", vec![accepting], true).unwrap().remove(0).unwrap().0.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&id, 1)?);
+                j.register_process(&id, Birth::own()?)?;
+                j.running(&id, None).map(drop)
+            })
+            .unwrap();
         id
     }
 
@@ -6053,6 +6069,84 @@ mod tests {
             State::Failed,
             "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
         );
+    }
+
+    /// cl-1585: only a run's own folders are removed, and an engine opens with such a project as with any.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_a_link_in_a_project_names_is_removed() {
+        for (link, comes_with_it) in ["", "/staging", "/scratch", "/results", "/stage-memo"]
+            .into_iter()
+            .flat_map(|link| [(format!(".vault-machine{link}"), true), (format!(".vault-machine{link}"), false)])
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let base = platform::durable::canonical(dir.path()).unwrap();
+            let (view, other) = (base.join("view"), base.join("other"));
+            fs::create_dir(&view).unwrap();
+            let kept = ["1", "Documents", "staging/1", "staging/Documents", "scratch/1", "results/1"].map(|folder| other.join(folder));
+            let links = || {
+                let at = view.join(&link);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                if fs::rename(&at, &other).is_err() {
+                    fs::create_dir(&other).unwrap();
+                }
+                kept.iter().for_each(|folder| {
+                    fs::create_dir_all(folder).unwrap();
+                    fs::write(folder.join("letter"), "a letter").unwrap();
+                });
+                std::os::unix::fs::symlink(&other, at).unwrap();
+            };
+            let open = || Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
+            let id = crate::uuid::simple().to_string();
+            if comes_with_it {
+                links();
+            }
+            let project = project_open(&id, &view, 1);
+            let engine = open();
+            let free = goes_in_none(&engine, "in none");
+            let left = engine.staging(&free).unwrap();
+            let refused = |engine: &Engine, storage| match engine.accept_runs("actor", vec![accepted_in("refused", storage)], true) {
+                Ok(mut runs) => runs.remove(0).err(),
+                Err(error) => Some(error),
+            };
+            if comes_with_it {
+                let error = refused(&engine, &project).expect("no run in it starts");
+                assert!(error.to_string().contains("link"), "{error}");
+            } else {
+                let run = goes_in(&engine, "in it", &project);
+                fs::create_dir_all(engine.scratch(&run).unwrap()).unwrap();
+                engine.staging(&run).unwrap();
+            }
+            drop(engine);
+
+            if !comes_with_it {
+                links();
+            }
+            let project = project_open(&id, &view, 2);
+            let engine = open();
+            engine.reconcile().unwrap();
+            assert!(!left.exists() && engine.get(&free).unwrap().state.terminal(), "{link}");
+            assert!(refused(&engine, &project).is_some(), "{link}");
+            crate::private_io::within(Some(project), || drop(engine.purge_run_artifacts(Some("actor"), "in it")));
+            assert_eq!(kept.iter().filter(|folder| !folder.join("letter").exists()).collect::<Vec<_>>(), Vec::<&PathBuf>::new(), "{link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_projects_store_opens_only_without_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(dir.path()).unwrap();
+        let (view, other) = (base.join("view"), base.join("other"));
+        let objects = view.join(".vault-machine/objects");
+        [&objects, &other].map(|folder| fs::create_dir_all(folder).unwrap());
+        fs::write(other.join("letter.tmp"), "a letter").unwrap();
+        std::os::unix::fs::symlink(&other, objects.join("tmp")).unwrap();
+        let project = project_open(&crate::uuid::simple().to_string(), &view, 1);
+        assert!(crate::private_io::store(&project).err().unwrap().to_string().contains("link"));
+        assert!(other.join("letter.tmp").exists());
+        fs::remove_file(objects.join("tmp")).unwrap();
+        crate::private_io::store(&project).unwrap();
     }
 
     /// cl-1585: an engine that stops in the middle of a run and its call, in a project and in none.
