@@ -669,6 +669,9 @@ impl Document {
         Ok(changed)
     }
 
+    /// Whether it has each change `other` has.
+    pub(super) fn has_all_of(&mut self, other: &Self) -> bool { other.heads.iter().all(|head| self.doc.get_change_by_hash(head).is_some()) }
+
     /// Total number of Automerge changes in this document's causal history.
     pub(super) fn change_count(&mut self) -> u64 {
         self.doc.get_changes_meta(&[]).len() as u64
