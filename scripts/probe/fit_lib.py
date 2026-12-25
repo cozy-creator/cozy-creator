@@ -29,7 +29,20 @@ version = "0.1.0"
 summary = "A small model"
 """ + "".join(function(name, f'  {{ name = "prompt", type = {{ prompt = ["image"] }}, wire = "required" }},\n  {TURNS},\n') for name in ("chat", "write")) + function("ask", f"  {MESSAGES},\n"))
 o = h.cozy("package", "build", d, "--json"); check("the small model's package builds", o.code == 0, o)
-shutil.copy(d/"manifest.json", d/"interface.json"); say((d/"interface.json").read_text()[:3000])
+about = json.loads((d/"manifest.json").read_text())
+# What the real one takes more: turns that call functions, functions, a schema, and how it's sampled.
+def optional(name, type, **more): return {"name": name, "type": type, "wire": "optional", "default": None, **more}
+CALLS = {"list": {"fields": [{"name": name, "type": "str"} for name in ("id", "name", "arguments")]}}
+MAP = {"union": [{"map": {"key": "str", "value": "any"}}, "null"]}
+for function in about["functions"]:
+    if function["name"] != "ask": continue
+    fields = function["request"]["fields"]
+    for turn in (field["type"]["list"] for field in fields if field["name"] == "messages"):
+        turn["fields"] += [optional("calls", CALLS, default=[]), optional("call", "str", default="")]
+        for part in turn["fields"]:
+            if part["name"] == "text": part.update(default="", wire="optional")
+    fields += [optional("temperature", {"union": ["float", "null"]}), optional("presence_penalty", {"union": ["float", "null"]}), optional("seed", {"union": ["int", "null"]}), optional("draft_policy", {"union": ["str", "null"]}), optional("schema", MAP), optional("tools", MAP)]
+(d/"interface.json").write_text(json.dumps(about)); say("its interface is written")
 
 def installed(p):
     ask = {"package": "journeys/small", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
