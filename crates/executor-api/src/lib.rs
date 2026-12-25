@@ -1268,10 +1268,6 @@ pub struct Frame {
     pub facts: Option<LoadFacts>,
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
-    /// `invoke`: varena's record of the request (`Stats`), kept whole; another frame's `memory`
-    /// of another shape reads as absent.
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub memory: Option<serde_json::Map<String, Value>>,
     /// `invoke`: the Runtime's residency report, relayed into the run's measurements; one of
     /// another shape reads as absent.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
