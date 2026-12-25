@@ -7518,7 +7518,7 @@ fn room_on_card<'r>(
 }
 
 /// How many tokens fit in `card` bytes, up to `limit`, by what each of `points` takes with all of the
-/// model's weights on the card and with as few as it runs with. The second counts only if the weights
+/// model's weights on the card that stay there and with as few as it runs with. The second counts only if the weights
 /// don't fit beside the shortest. What a step takes grows with the tokens, never slower than before.
 fn most_tokens(points: &[(usize, [f64; 2])], card: u64, limit: usize) -> usize {
     let card = card as f64;
