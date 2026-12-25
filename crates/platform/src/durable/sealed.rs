@@ -22,7 +22,7 @@ use std::{
         Arc, LazyLock, PoisonError,
         atomic::{AtomicU32, Ordering, fence},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BLOCK: i64 = 4096;
@@ -37,8 +37,9 @@ const STEP: i64 = 16 * BLOCK;
 /// one made over that copy later must have something to put in its place: SQLite would play the old log over the newer database
 /// (cl-1619).
 ///
-/// The first of this process to open it, also only to read, first writes a log that an earlier process left anew (`torn::anew`): some of it
-/// may be in memory alone. If that fails, it can be read, and no save is taken. It isn't done while another program has the database open.
+/// The first of this process to open it for writing first writes a log that an earlier process left anew (`torn::anew`): some of it may be
+/// in memory alone. If that fails, it can be read, and no save is taken. It waits for those who only read it. If another program has the
+/// database open for longer than `wait`, the log stays as it is.
 pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
     let open = |flags| {
         LazyLock::force(&FILES);
@@ -49,14 +50,30 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
         Ok(database)
     };
+    let alone = || {
+        let until = Instant::now() + wait;
+        loop {
+            match open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with) {
+                Err(why)
+                    if why.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                        && Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                alone => return alone,
+            }
+        }
+    };
     let log = torn::log_of(path).map(|log| Opening(Log::opened(&log, true)));
+    let writes = flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
     // Kept until what became of it is known to all who have it open.
     let mut left = log
         .as_ref()
+        .filter(|_| writes)
         .map(|log| log.0.left.lock().unwrap_or_else(PoisonError::into_inner));
     let mut anew = Ok(None);
     if left.as_deref_mut().is_some_and(std::mem::take) {
-        match open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with) {
+        match alone() {
             Ok(alone) => anew = torn::anew(&alone, path),
             Err(why) => tracing::warn!(
                 "{}: its log stays as an earlier process left it: {why}",
@@ -69,10 +86,7 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
     match read.map_err(|error| (error.sqlite_error_code(), error)) {
         Err((Some(ErrorCode::SystemIoFailure), _)) => {
             drop(database);
-            torn::mend(
-                &Alone::with(open(OpenFlags::SQLITE_OPEN_READ_WRITE)?)?,
-                path,
-            )?;
+            torn::mend(&alone()?, path)?;
             open(flags)
         }
         Err((Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked), error)) => Err(error),
@@ -102,13 +116,19 @@ impl Drop for Opening {
 
 /// The log that `database` has open, if any.
 fn log_of(database: &Connection) -> rusqlite::Result<Option<Arc<Log>>> {
-    // SAFETY: this module opened the file, and a log that it names is open as long as it is.
+    // SAFETY: this module opened the file.
+    Ok(unsafe { shared(file(database)?).cloned() })
+}
+
+/// What is known of the log of `database`, if that is open.
+unsafe fn shared<'a>(database: *mut ffi::sqlite3_file) -> Option<&'a Arc<Log>> {
+    // SAFETY: a log that a file of this module names is open as long as it does.
     unsafe {
-        let log = (*ours(file(database)?)).log;
-        Ok(match log.is_null() {
+        let log = (*ours(database)).log;
+        match log.is_null() {
             true => None,
-            false => (*ours(log)).shared.clone(),
-        })
+            false => (*ours(log)).shared.as_ref(),
+        }
     }
 }
 
@@ -279,6 +299,7 @@ unsafe extern "C" fn open_file(
                 }
                 methods.xFileControl = Some(control);
                 methods.xWrite = Some(copy);
+                methods.xSync = Some(sync);
                 // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite writes the last page of
                 // a flushed commit once more if it ends within a block. The next commit begins in the block that this copy ends in,
                 // which holds nothing that is only there.
@@ -331,17 +352,26 @@ unsafe extern "C" fn close(file: *mut ffi::sqlite3_file) -> c_int {
     }
 }
 
-/// What the index of the log of `database` says, which its connection has read by.
-unsafe fn index(database: *mut ffi::sqlite3_file) -> Option<Index> {
+/// Where the index of a log says how many of its pages the database has.
+const COPIED: usize = 24;
+
+/// What the index of the log of `database` begins with, by which its connection has read.
+unsafe fn words<'a>(database: *mut ffi::sqlite3_file) -> Option<&'a [AtomicU32]> {
     let mut at: *mut c_void = ptr::null_mut();
     // SAFETY: SQLite's own method, on its own open file: where that has the first part of the index, which stays there while it's open.
-    let words = unsafe {
+    unsafe {
         let map = (*(*ours(database)).own).xShmMap?;
         if map(database, 0, 32768, 0, (&raw mut at).cast()) != ffi::SQLITE_OK || at.is_null() {
             return None;
         }
-        slice::from_raw_parts(at.cast::<AtomicU32>().cast_const(), 34)
-    };
+        Some(slice::from_raw_parts(at.cast::<AtomicU32>().cast_const(), 34))
+    }
+}
+
+/// What the index of the log of `database` says.
+unsafe fn index(database: *mut ffi::sqlite3_file) -> Option<Index> {
+    // SAFETY: as above, and only read here.
+    let words = unsafe { words(database)? };
     let header =
         |from: usize| array::from_fn::<u32, 12, _>(|at| words[from + at].load(Ordering::Relaxed));
     // It's there twice, and SQLite writes the second one first.
@@ -357,7 +387,7 @@ unsafe fn index(database: *mut ffi::sqlite3_file) -> Option<Index> {
         return Some(Index {
             page: if page == 1 { 65536 } else { page },
             pages: one[4].into(),
-            copied: words[24].load(Ordering::Relaxed).into(),
+            copied: words[COPIED].load(Ordering::Relaxed).into(),
             salts: [bytes(8), bytes(9)]
                 .concat()
                 .try_into()
@@ -390,6 +420,8 @@ unsafe fn whole(log: *mut ffi::sqlite3_file, index: &Index) -> bool {
 
 /// The lock (`WAL_WRITE_LOCK`) that a connection takes to write to a log. SQLite asks for it alone.
 const WRITES: c_int = 0;
+/// The one that a checkpoint has (`WAL_CKPT_LOCK`).
+const COPIES: c_int = 1;
 /// One of the locks (`WAL_READ_LOCK(1)`) that all have to be free for a log to begin anew.
 const READS: c_int = 4;
 
@@ -411,8 +443,7 @@ unsafe extern "C" fn lock(
                 return ffi::SQLITE_OK;
             }
             if flags & ffi::SQLITE_SHM_LOCK != 0
-                && let Some(log) = (*ours(file)).log.as_mut()
-                && let Some(log) = (*ours(log)).shared.clone()
+                && let Some(log) = shared(file).cloned()
             {
                 let _turn = log.turn.lock().unwrap_or_else(PoisonError::into_inner);
                 return (*(*ours(file)).own).xShmLock.expect("it locks")(file, first, count, flags);
@@ -487,23 +518,30 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
             false => (READS, ffi::SQLITE_SHM_SHARED),
         };
         // A reader that begins takes that one alone for a moment.
-        let mut tries = 0..10_000;
-        let taken = alone
-            || tries.any(|_| {
+        let take = |which, how| {
+            (0..10_000).any(|_| {
                 let taken = lock(file, which, 1, ffi::SQLITE_SHM_LOCK | how) == ffi::SQLITE_OK;
                 taken || {
                     std::thread::yield_now();
                     false
                 }
-            });
-        if !taken {
+            })
+        };
+        if !alone && !take(which, how) {
             return Err(io::Error::other("another program has the database"));
         }
         let done = match index(file) {
             // All is in the database.
             Some(index) if log.is_another(&index) || index.copied >= index.pages => {
-                let flushed = own.xSync.expect("a file is flushed")(file, ffi::SQLITE_SYNC_FULL);
-                said(flushed).map_err(io::Error::other)
+                match take(COPIES, ffi::SQLITE_SHM_EXCLUSIVE) {
+                    true => {
+                        let flushed = sync(file, ffi::SQLITE_SYNC_FULL);
+                        let gives = ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_EXCLUSIVE;
+                        lock(file, COPIES, 1, gives);
+                        said(flushed).map_err(io::Error::other)
+                    }
+                    false => Err(io::Error::other("a checkpoint is under way")),
+                }
             }
             Some(index) => log.again(&index, alone),
             None => Err(io::Error::other("the log's index can't be read")),
@@ -653,7 +691,33 @@ unsafe extern "C" fn copy(
             }
             (*ours(file)).copies = Copies::Whole;
         }
+        #[cfg(all(test, unix))]
+        if let Some(log) = shared(file) {
+            super::log::tests::copied(log, at as u64..at as u64 + amount as u64);
+        }
         (*(*ours(file)).own).xWrite.expect("a file writes")(file, from, amount, at)
+    }
+}
+
+/// A flush of a database. A checkpoint makes one only if it copied the last page of the log. If it didn't get that far, its pages count as
+/// copied all the same, and the next one's flush answers for them too. The one after that says nothing of what the disk refused (`log`), so
+/// all is copied again.
+unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
+    // SAFETY: SQLite's own call, on its own method. With a log open that is a checkpoint's, whose lock lets only it write this word.
+    unsafe {
+        let flushed = (*(*ours(file)).own).xSync.expect("a file is flushed")(file, how);
+        #[cfg(all(test, unix))]
+        let flushed = match shared(file).is_none_or(super::log::tests::kept) {
+            true => flushed,
+            false => ffi::SQLITE_IOERR_FSYNC,
+        };
+        if flushed != ffi::SQLITE_OK
+            && !(*ours(file)).log.is_null()
+            && let Some(words) = words(file)
+        {
+            words[COPIED].store(0, Ordering::SeqCst);
+        }
+        flushed
     }
 }
 

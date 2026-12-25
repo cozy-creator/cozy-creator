@@ -294,9 +294,8 @@ pub(crate) fn locked_elsewhere(conn: &Connection) -> bool {
 pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     let checked = connect(path, true)?;
     require_current(&checked, path)?;
-    // Beside it: what an earlier process left in the log is looked after once.
-    let mut conn = connect(path, false)?;
     drop(checked);
+    let mut conn = connect(path, false)?;
     require_current(&conn, path)?;
     configure(&mut conn, path, "FULL")?;
     Ok(conn)

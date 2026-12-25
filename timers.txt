@@ -196,6 +196,7 @@ crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TER
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)
 crates/platform/src/durable/sealed.rs | open | busy_timeout | wait | a | per-statement SQLite lock contention bound for a project's databases, its caller's
+crates/platform/src/durable/sealed.rs | open | instant_deadline | wait | a | the same bound for those who only read a log that is to be written anew
 crates/platform/src/durable/sealed.rs | settle | busy_timeout | 10s | a | per-statement SQLite lock contention bound for the first read of a repair's own connection
 crates/platform/src/durable/sys/windows.rs | rename_over | elapsed_cmp | 250ms | e | brief Windows AV/indexer sharing-violation retry window on atomic rename
 crates/platform/src/durable/wal.rs | truncate | busy_timeout | ZERO | a | disable SQLite busy_timeout for non-blocking WAL truncate

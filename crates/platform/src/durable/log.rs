@@ -448,4 +448,4 @@ fn sync(file: &File) -> io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(super) mod tests;

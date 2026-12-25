@@ -1,5 +1,5 @@
-//! What a disk has of a log, beside what Linux has of it in memory: a flush takes there what was written since the one before, and forgets
-//! what the disk refuses.
+//! What a disk has of a database and its log, beside what Linux has of them in memory: a flush takes there what was written since the one
+//! before, and forgets what the disk refuses.
 use super::Log;
 use crate::durable::{Durable, FileAt as _, sealed, torn::beside};
 use rusqlite::{Connection, OpenFlags};
@@ -10,23 +10,73 @@ use std::{
     ops::Range,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::Duration,
 };
 
 const BLOCK: usize = 4096;
 
-struct Disk {
-    log: PathBuf,
+/// A file on it.
+struct Stored {
+    path: PathBuf,
     has: Vec<u8>,
     /// The blocks that it never got.
     missing: BTreeSet<usize>,
-    /// The log at the last flush, and the blocks written since, which may look the same.
+    /// The file at the last flush, and the blocks written since, which may look the same.
     was: Vec<u8>,
     again: BTreeSet<usize>,
     /// Which blocks each of the next flushes loses.
     refuses: Vec<fn(usize, Range<usize>) -> bool>,
+}
+
+impl Stored {
+    fn new(path: PathBuf) -> Self {
+        let was = fs::read(&path).unwrap();
+        Self {
+            path,
+            has: was.clone(),
+            missing: BTreeSet::new(),
+            was,
+            again: BTreeSet::new(),
+            refuses: vec![],
+        }
+    }
+
+    /// Returns whether it lost nothing.
+    fn flush(&mut self) -> bool {
+        let now = fs::read(&self.path).unwrap();
+        let block = |of: &[u8], at: usize| {
+            of.get(at * BLOCK..of.len().min((at + 1) * BLOCK))
+                .map(<[u8]>::to_vec)
+        };
+        let dirty: Vec<_> = (0..now.len().div_ceil(BLOCK))
+            .filter(|at| self.again.contains(at) || block(&now, *at) != block(&self.was, *at))
+            .collect();
+        let all = dirty.first().copied().unwrap_or(0)..dirty.last().map_or(0, |last| last + 1);
+        let refuses = (!self.refuses.is_empty()).then(|| self.refuses.remove(0));
+        self.has.resize(now.len(), 0);
+        let mut kept = true;
+        for at in dirty {
+            if refuses.is_some_and(|refuses| refuses(at, all.clone())) {
+                kept = false;
+                if at * BLOCK >= self.was.len() {
+                    self.missing.insert(at);
+                }
+                continue;
+            }
+            let bytes = block(&now, at).unwrap();
+            self.has[at * BLOCK..at * BLOCK + bytes.len()].copy_from_slice(&bytes);
+            self.missing.remove(&at);
+        }
+        (self.was, self.again) = (now, BTreeSet::new());
+        kept
+    }
+}
+
+struct Disk {
+    log: Stored,
+    database: Stored,
     /// What happens as one does, and as the next one is under way.
     then: Option<Box<dyn FnOnce() + Send>>,
     during: Option<Box<dyn FnOnce() + Send>>,
@@ -42,7 +92,7 @@ fn disk() -> MutexGuard<'static, Option<Disk>> {
 }
 
 fn is(disk: &Disk, file: &File) -> bool {
-    let log = fs::metadata(&disk.log).map(|log| log.ino());
+    let log = fs::metadata(&disk.log.path).map(|log| log.ino());
     log.is_ok_and(|log| log == file.metadata().unwrap().ino())
 }
 
@@ -51,16 +101,30 @@ fn blocks(at: Range<u64>) -> Range<usize> {
 }
 
 pub(super) fn touched(log: &Path, at: Range<u64>) {
-    if let Some(disk) = disk().as_mut().filter(|disk| disk.log == log) {
-        disk.again.extend(blocks(at));
+    if let Some(disk) = disk().as_mut().filter(|disk| disk.log.path == log) {
+        disk.log.again.extend(blocks(at));
     }
+}
+
+/// A checkpoint wrote this to the database of `log`.
+pub(in crate::durable) fn copied(log: &Arc<Log>, at: Range<u64>) {
+    if let Some(disk) = disk().as_mut().filter(|disk| disk.log.path == log.path) {
+        disk.database.again.extend(blocks(at));
+    }
+}
+
+/// The database of `log` was flushed: whether the disk has all of it.
+pub(in crate::durable) fn kept(log: &Arc<Log>) -> bool {
+    let mut disk = disk();
+    let disk = disk.as_mut().filter(|disk| disk.log.path == log.path);
+    disk.is_none_or(|disk| disk.database.flush())
 }
 
 pub(super) fn written(file: &File, at: Range<u64>) -> io::Result<()> {
     if let Some(disk) = disk().as_mut().filter(|disk| is(disk, file)) {
         let blocks = blocks(at);
-        disk.repairs.push((blocks.clone(), disk.has.clone()));
-        disk.again.extend(blocks);
+        disk.repairs.push((blocks.clone(), disk.log.has.clone()));
+        disk.log.again.extend(blocks);
     }
     Ok(())
 }
@@ -70,31 +134,7 @@ pub(super) fn synced(file: &File) -> io::Result<()> {
     let Some(disk) = held.as_mut().filter(|disk| is(disk, file)) else {
         return Ok(());
     };
-    let now = fs::read(&disk.log).unwrap();
-    let block = |of: &[u8], at: usize| {
-        of.get(at * BLOCK..of.len().min((at + 1) * BLOCK))
-            .map(<[u8]>::to_vec)
-    };
-    let dirty: Vec<_> = (0..now.len().div_ceil(BLOCK))
-        .filter(|at| disk.again.contains(at) || block(&now, *at) != block(&disk.was, *at))
-        .collect();
-    let all = dirty.first().copied().unwrap_or(0)..dirty.last().map_or(0, |last| last + 1);
-    let refuses = (!disk.refuses.is_empty()).then(|| disk.refuses.remove(0));
-    disk.has.resize(now.len(), 0);
-    let mut lost = false;
-    for at in dirty {
-        if refuses.is_some_and(|refuses| refuses(at, all.clone())) {
-            lost = true;
-            if at * BLOCK >= disk.was.len() {
-                disk.missing.insert(at);
-            }
-            continue;
-        }
-        let bytes = block(&now, at).unwrap();
-        disk.has[at * BLOCK..at * BLOCK + bytes.len()].copy_from_slice(&bytes);
-        disk.missing.remove(&at);
-    }
-    (disk.was, disk.again) = (now, BTreeSet::new());
+    let lost = !disk.log.flush();
     disk.flushes += 1;
     let then = [disk.then.take_if(|_| lost), disk.during.take()];
     drop(held);
@@ -165,14 +205,9 @@ impl Project {
             dir,
             _one: one,
         };
-        let was = fs::read(project.log()).unwrap();
         *disk() = Some(Disk {
-            log: project.log(),
-            has: was.clone(),
-            missing: BTreeSet::new(),
-            was,
-            again: BTreeSet::new(),
-            refuses: vec![],
+            log: Stored::new(project.log()),
+            database: Stored::new(project.path.clone()),
             then: None,
             during: None,
             flushes: 0,
@@ -195,7 +230,7 @@ impl Project {
     }
 
     fn refuses(&self, flushes: &[fn(usize, Range<usize>) -> bool]) {
-        disk().as_mut().unwrap().refuses = flushes.to_vec();
+        disk().as_mut().unwrap().log.refuses = flushes.to_vec();
     }
 
     /// How many flushes of the log reached the disk.
@@ -203,18 +238,18 @@ impl Project {
         disk().as_ref().unwrap().flushes
     }
 
-    /// The database, and of its log what `log` says, elsewhere.
+    /// The database as the disk has it, and of its log what `log` says, elsewhere.
     fn with(&self, log: &[u8]) -> PathBuf {
         let to = self.dir.path().join("cut.db");
         let _ = fs::remove_file(beside(&to, "-shm"));
-        fs::copy(&self.path, &to).unwrap();
+        fs::write(&to, &disk().as_ref().unwrap().database.has).unwrap();
         fs::write(beside(&to, "-wal"), log).unwrap();
         to
     }
 
     /// The computer goes off now: up to which save is all there?
     fn cut(&self) -> i64 {
-        let has = disk().as_ref().unwrap().has.clone();
+        let has = disk().as_ref().unwrap().log.has.clone();
         all(&self.with(&has))
     }
 
@@ -233,14 +268,15 @@ const ALL: fn(usize, Range<usize>) -> bool = |_, _| true;
 const FIRST: fn(usize, Range<usize>) -> bool = |at, all| at == all.start;
 const HALF: fn(usize, Range<usize>) -> bool = |at, _| at % 2 == 0;
 
-/// Whichever flushes fail, and whatever the disk loses then: each save that was reported as saved is there after a power loss, at any
+/// Whichever flushes fail, of the log or the database, and whatever the disk loses then: each save that was reported as saved is there after a power loss, at any
 /// time, and with it all before. Also if the power goes while the lost part is written once more.
 #[test]
 fn a_save_is_on_the_disk_once_it_is_said_to_be() {
-    let (mut repaired, mut refused) = (0, 0);
+    let (mut repaired, mut refused, mut uncopied) = (0, 0, 0);
     for seed in 1..=60_u64 {
         let mut project = Project::new();
         let beside = open(&project.path);
+        let reader = open(&project.path);
         let mut dice = seed;
         let mut roll = |sides: u64| {
             dice = dice
@@ -250,12 +286,21 @@ fn a_save_is_on_the_disk_once_it_is_said_to_be() {
         };
         let mut next = 6;
         for _ in 0..40 {
-            match roll(8) {
+            match roll(11) {
                 0 => {
                     let lost = [ALL, FIRST, HALF][roll(3) as usize];
                     project.refuses(&vec![lost; roll(3) as usize + 1]);
                 }
-                1 => drop(copy_all(&beside, "PASSIVE")),
+                1 => uncopied += u32::from(copy_all(&beside, "PASSIVE").is_err()),
+                // Whoever reads holds a checkpoint up, which then flushes nothing.
+                8 => drop(reader.execute_batch(match reader.is_autocommit() {
+                    true => "BEGIN; SELECT COUNT(*) FROM saved",
+                    false => "COMMIT",
+                })),
+                9 => {
+                    let lost = [ALL, FIRST, HALF][roll(3) as usize];
+                    disk().as_mut().unwrap().database.refuses = vec![lost];
+                }
                 2 => {
                     // More than its cache holds, so a part of it is written, and taken back.
                     project
@@ -291,9 +336,30 @@ fn a_save_is_on_the_disk_once_it_is_said_to_be() {
         assert_eq!(project.cut(), next, "seed {seed}");
     }
     assert!(
-        repaired > 50 && refused > 20,
-        "{repaired} repaired, {refused} refused"
+        repaired > 50 && refused > 20 && uncopied > 20,
+        "{repaired} repaired, {refused} refused, {uncopied} not copied"
     );
+}
+
+/// A checkpoint that a reader holds up flushes nothing, though what it copied counts as copied. The disk refuses a part of that: whoever
+/// flushes next hears of it, once. The log doesn't begin anew before all was copied again.
+#[test]
+fn what_the_disk_refused_of_the_database_is_copied_again() {
+    let project = Project::new();
+    let reader = open(&project.path);
+    let begin = "BEGIN; SELECT COUNT(*) FROM saved";
+    reader.execute_batch(begin).unwrap();
+    project.save(6).unwrap();
+    copy_all(&project.writer, "PASSIVE").unwrap();
+    disk().as_mut().unwrap().database.refuses = vec![ALL];
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(copy_all(&project.writer, "PASSIVE").is_err());
+    copy_all(&project.writer, "PASSIVE").unwrap();
+    let head = || fs::read(project.log()).unwrap()[..32].to_vec();
+    let was = head();
+    project.save(7).unwrap();
+    assert_ne!(head(), was, "the log began anew");
+    assert_eq!(project.cut(), 7);
 }
 
 /// The power goes at each block of a repair: those before it are written, it is torn, and those behind it are as they were.
@@ -336,7 +402,7 @@ fn what_is_gone_from_memory_is_not_written_again() {
     let project = Project::new();
     project.refuses(&[ALL]);
     let log = project.log();
-    let has = disk().as_ref().unwrap().has.clone();
+    let has = disk().as_ref().unwrap().log.has.clone();
     disk().as_mut().unwrap().then = Some(Box::new(move || {
         let file = File::options().write(true).open(log).unwrap();
         file.write_all_at(&has, 0).unwrap();
@@ -424,7 +490,7 @@ fn the_room_behind_a_save_is_written_again_too() {
             break;
         }
     }
-    assert!(disk().as_ref().unwrap().missing.is_empty());
+    assert!(disk().as_ref().unwrap().log.missing.is_empty());
     assert_eq!(project.cut(), n - 1);
 }
 
@@ -438,7 +504,7 @@ fn a_repair_needs_no_lock_that_another_connection_keeps() {
     project.save(6).unwrap();
     assert_eq!(project.cut(), 6);
     project.save(7).unwrap();
-    assert!(disk().as_ref().unwrap().missing.is_empty());
+    assert!(disk().as_ref().unwrap().log.missing.is_empty());
     assert_eq!(project.cut(), 7);
 }
 
@@ -461,8 +527,8 @@ fn a_log_is_written_anew_without_what_was_taken_back() {
     assert_eq!(all(&there), 6);
 }
 
-/// Whoever opens it first, also only to read, writes the log anew that an earlier process left. All others of this process go by what became
-/// of that until the last has closed it.
+/// The first to open it for writing writes the log anew that an earlier process left, and waits for those who only read it. All others of
+/// this process go by what became of that until the last has closed it.
 #[test]
 fn a_left_log_is_seen_to_by_the_first_to_open_it() {
     let project = Project::new();
@@ -483,7 +549,7 @@ fn a_left_log_is_seen_to_by_the_first_to_open_it() {
     };
     let was = log();
     mode(0o555);
-    let first = reads();
+    let first = open(&there);
     let writer = open(&there);
     mode(0o755);
     drop(first);
@@ -492,12 +558,18 @@ fn a_left_log_is_seen_to_by_the_first_to_open_it() {
     assert!(durable.refused().is_some() && put(&writer, 6).is_err());
     drop(writer);
 
-    let first = reads();
+    let reader = reads();
+    assert_eq!(log(), was);
+    let writer = thread::scope(|scope| {
+        let writer = scope.spawn(|| open(&there));
+        thread::sleep(Duration::from_millis(50));
+        drop(reader);
+        writer.join().unwrap()
+    });
     let anew = log();
     assert_ne!(anew, was);
-    let writer = open(&there);
+    let _other = open(&there);
     assert_eq!(log(), anew);
-    drop(first);
     sealed::watched_by(&writer, &durable).unwrap();
     assert!(durable.refused().is_none());
     put(&writer, 6).unwrap();
@@ -513,10 +585,10 @@ fn a_step_that_wrote_nothing_waits_for_the_repair() {
     let commit = project.durable.committed();
     project.refuses(&[ALL; 6]);
     for _ in 0..3 {
-        let left = disk().as_ref().unwrap().refuses.len();
+        let left = disk().as_ref().unwrap().log.refuses.len();
         assert!(project.durable.wait(commit).is_err());
         assert!(
-            disk().as_ref().unwrap().refuses.len() < left,
+            disk().as_ref().unwrap().log.refuses.len() < left,
             "the disk was asked"
         );
         assert_eq!(project.cut(), 5);
