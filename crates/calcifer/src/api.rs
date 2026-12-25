@@ -732,6 +732,13 @@ pub(crate) async fn find_scoped(api: &Arc<Api>, project: Option<&str>, key: &str
     Ok(row)
 }
 
+/// Run `id` of `project` as it stands, for who waits for its end and may have missed it. An error if the project was locked, its
+/// folder isn't where it was, or the run was deleted.
+pub(crate) async fn as_it_stands(api: &Arc<Api>, project: Option<&str>, id: &RunId) -> Result<Run, Error> {
+    let row = find_scoped(api, project, id.as_str()).await.map_err(|refusal| refusal.0)?;
+    api.calcifer.record(&row).map_err(|e| Refusal::from(e).0)
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct Listing {
     status: Option<Status>,
