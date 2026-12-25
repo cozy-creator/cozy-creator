@@ -588,10 +588,18 @@ impl Calls {
         })
     }
 
-    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+    pub(crate) fn source_ready(&self, key: &RunKey) -> Option<crate::access::Ready> {
         self.runs
             .upgrade()
-            .map_or(crate::access::Ready::Yes, |runs| runs.source_ready(key))
+            .map_or(Some(crate::access::Ready::Yes), |runs| runs.source_ready(key))
+    }
+
+    /// The preparing runs of run `id`'s project, or of none, that nothing here prepares are taken up (`runs::resume_scope`).
+    pub(crate) fn resume_beside(&self, engine: &Engine, id: &str) -> io::Result<()> {
+        let Some(runs) = self.runs.upgrade() else { return Ok(()) };
+        let scope = engine.private_storage(id)?;
+        let project = scope.as_ref().map(|scope| scope.project_id.clone());
+        crate::private_io::within(scope, || crate::runs::resume_scope(&runs, project.as_deref()))
     }
 
     pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {

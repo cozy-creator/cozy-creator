@@ -590,6 +590,8 @@ Long background video renders never block interactive studio actions (`cozy rout
   ◀── video MP4 ────────── Core::apply() ◀─ JobFinished(video) ── done
 ```
 
+**A restart keeps every run that had computed nothing (`cl-1576`):** Engine keeps a run's spec until the run ends. One that waited for its turn or its weights, or was still loading them as the machine stopped, prepares again at the next start: its download goes on from the chunks already here, and one that came with access waits until its sender sends that again. Its time counts from that later start. A run that had taken a step on the GPU it has now, called a function or published something isn't replayed: it ends. A paused run that was loading again as the machine stopped starts over from step 1.
+
 ---
 
 ## 7. Unified Native Strassen LLM & Text-Encoder Architecture

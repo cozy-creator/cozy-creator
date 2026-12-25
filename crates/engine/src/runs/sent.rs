@@ -353,32 +353,38 @@ fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
     resume_scope(runs, Some(project))
 }
 
-fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
+/// Goes on past a run it can't take up, which stays for the next time.
+pub(crate) fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
+    let mut failed = None;
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
-        let spec = serde_json::from_slice::<Kept>(&kept)
-            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
-        if spec.as_ref().is_ok_and(|kept| kept.access) {
-            runs.service.engine.park(&run)?;
-            tracing::info!(run = %runs.service.engine.caller_id(&run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
-            continue;
+        if let Err(error) = resume_one(runs, &run, &actor, &kept) {
+            runs.service.engine.end_observation(&run);
+            crate::journal::missed(&mut failed, &run, &error);
         }
-        let private = runs.service.engine.private_storage(&run)?;
-        let spec = spec
-            .and_then(|kept| crate::private_io::within(private, || spec_of(kept.spec, kept.by_owner)))
-            .and_then(|(spec, hub)| reach(&actor, spec, hub));
-        let failure = match spec {
-            Ok(spec) => {
-                runs.prepare_later(&actor, &run, spec)?;
-                continue;
-            }
-            Err(error) => {
-                let error = error.into_inner();
-                crate::journal::Failure::machine(&error.code, error.message)
-            }
-        };
-        runs.service.engine.end_preparation(&run, crate::journal::Outcome::Failed(failure))?;
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
+}
+
+fn resume_one(runs: &Arc<Runs>, run: &str, actor: &str, kept: &[u8]) -> std::io::Result<()> {
+    let engine = &runs.service.engine;
+    let spec = serde_json::from_slice::<Kept>(kept)
+        .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
+    if spec.as_ref().is_ok_and(|kept| kept.access) {
+        engine.park(run)?;
+        tracing::info!(run = %engine.caller_id(run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
+        return Ok(());
+    }
+    let private = engine.private_storage(run)?;
+    let spec = spec
+        .and_then(|kept| crate::private_io::within(private, || spec_of(kept.spec, kept.by_owner)))
+        .and_then(|(spec, hub)| reach(actor, spec, hub));
+    match spec {
+        Ok(spec) => runs.prepare_later(actor, run, spec),
+        Err(error) => {
+            let error = error.into_inner();
+            engine.end_preparation(run, crate::journal::Outcome::Failed(crate::journal::Failure::machine(&error.code, error.message))).map(drop)
+        }
+    }
 }
 
 /// Whether a run sent is new, and its state; or why it was refused.

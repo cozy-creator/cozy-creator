@@ -448,6 +448,12 @@ impl Clock {
         self.result_ms = ms.max(0.0);
     }
 
+    /// It is back in its machine's line: its execution begins anew.
+    pub(crate) fn again(&mut self) {
+        let Self { prior, quoted, ahead, result_ms, .. } = std::mem::take(self);
+        *self = Self { prior, quoted, ahead, result_ms, ..Self::default() };
+    }
+
     /// Its execution began at `at`.
     pub(crate) fn started(&mut self, at: f64) {
         self.started.get_or_insert(at);
