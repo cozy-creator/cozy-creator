@@ -215,8 +215,7 @@ fn entry_matches_kind(
         return true;
     };
     if let Some(fam) = entry.family.as_deref() {
-        let norm = fam.trim().to_ascii_lowercase();
-        if !norm.is_empty() && active_families.contains(&norm) {
+        if active_families.contains(&normalize_family(fam)) {
             return true;
         }
     }
@@ -238,17 +237,18 @@ fn entry_matches_kind(
     })
 }
 
-/// The built-in tools with the family of Klein's checkpoints, as `checkpoints::families` reads it from their headers:
-/// the package's name isn't it.
-#[cfg(test)]
-pub(crate) fn builtin_tools_with_families() -> Vec<Tool> {
-    let mut tools = builtins::tools();
-    for tool in tools.iter_mut().filter(|tool| tool.package == "flux.3-klein") {
-        for model in tool.models.iter_mut().chain(tool.model.iter_mut()) {
-            model.family = Some("flux-3-klein".into());
-        }
-    }
-    tools
+pub(crate) fn normalize_family(family: &str) -> String {
+    family.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// The families whose models and LoRAs a tool takes: those read from its default checkpoints so far (`checkpoints::families`),
+/// what a built-in package declares, and the package's name.
+pub(crate) fn tool_families<'a>(package: &str, read: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut families: BTreeSet<String> = read.map(normalize_family).collect();
+    families.extend(builtins::find(package).and_then(|b| b.checkpoint_family()).map(normalize_family));
+    families.insert(normalize_family(&shown(package.trim())));
+    families.remove("");
+    families
 }
 
 /// Assembles a [`ToolCatalog`] from installed `tools` and cached Hub `entries`, optionally
@@ -276,24 +276,8 @@ pub(crate) fn build_tool_catalog(
 
     let mut active_families: BTreeSet<String> = BTreeSet::new();
     for tool in &filtered_tools {
-        if let Some(fam) = tool.model.as_ref().and_then(|m| m.family.as_deref()) {
-            let norm = fam.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                active_families.insert(norm);
-            }
-        }
-        for slot in &tool.models {
-            if let Some(fam) = slot.family.as_deref() {
-                let norm = fam.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    active_families.insert(norm);
-                }
-            }
-        }
-        let pkg = shown(&tool.package).to_ascii_lowercase();
-        if !pkg.is_empty() {
-            active_families.insert(pkg);
-        }
+        let read = tool.model.iter().chain(&tool.models).filter_map(|m| m.family.as_deref());
+        active_families.extend(tool_families(&tool.package, read));
     }
 
     let catalog_tools: Vec<CatalogTool> = filtered_tools
@@ -308,7 +292,8 @@ pub(crate) fn build_tool_catalog(
                 .model
                 .as_ref()
                 .and_then(|m| m.family.clone())
-                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()));
+                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()))
+                .or_else(|| builtins::find(&tool.package)?.checkpoint_family().map(str::to_owned));
             let guide =
                 api::guides::for_tool(&tool.id, family.as_deref(), default_model.as_deref());
             let lineage = guide.map(|g| g.lineage.clone());
@@ -1387,9 +1372,17 @@ mod tests {
         server.abort();
     }
 
+    /// On a first start, or offline, nothing was read from the Hub yet.
+    #[test]
+    fn every_checkpoint_family_is_taken_by_a_builtin_tool_with_nothing_read() {
+        for family in tensorfs_tools::family::family_names() {
+            assert!(builtins::tools().iter().any(|tool| tool_families(&tool.package, std::iter::empty()).contains(*family)), "{family}");
+        }
+    }
+
     #[test]
     fn build_tool_catalog_filters_by_kind_and_joins_expert_metadata() {
-        let mut tools = builtin_tools_with_families();
+        let mut tools = builtins::tools();
         tools.push(tool::edit());
         let klein_default = tools
             .iter()
