@@ -1396,7 +1396,6 @@ fn var047_external_vram_nccl_comm_debit_reduces_admission_and_credit_restores() 
 
     assert_eq!(mgr.external_vram_bytes(), 10 * MIB);
     assert_eq!(mgr.usable_capacity_bytes(), 6 * MIB);
-    assert_eq!(mgr.usable_capacity_without(ExternalVramKind::GraphExec), 8 * MIB);
     assert_eq!(mgr.free_bytes(), 6 * MIB);
     assert_eq!(mgr.stats().external_vram_bytes, 10 * MIB);
 
@@ -1828,20 +1827,6 @@ fn var048_per_stream_capture_isolation_lookahead_join_and_toctou_close() {
         drop(cap_guard);
         mgr.free_persistent(ptr, STREAM_A).unwrap();
     }
-}
-
-#[test]
-fn what_the_driver_takes_counts_until_it_is_given_back() {
-    let backend = Arc::new(MockBackend::new(0, 24 * GIB, 250 * MIB));
-    let mgr = GpuMemoryManager::with_backend(backend.clone());
-    mgr.set_vram_cap(Some(6 * GIB));
-    let usable = mgr.usable_capacity_bytes();
-    let make = || backend.set_extra_driver_used_bytes(6 * MIB);
-    let ((), counted) = mgr.count_external_vram(ExternalVramKind::GraphExec, make);
-    assert_eq!(counted.bytes(), (6 * MIB) as u64);
-    assert_eq!(mgr.usable_capacity_bytes(), usable - 6 * MIB);
-    drop(counted);
-    assert_eq!(mgr.usable_capacity_bytes(), usable);
 }
 
 #[test]

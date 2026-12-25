@@ -8,13 +8,10 @@ use crate::exec::graph::{GraphFingerprint, ValId};
 #[cfg(any(feature = "cuda", test))]
 use crate::engine::GraphSlotLease;
 
-/// Default cap on live captured CUDA Graphs cached per [`super::LiveExecBackend`].
+/// Default cap on live captured CUDA Graphs cached per [`super::LiveExecBackend`]: as many as there
+/// are plans.
 #[cfg(any(feature = "cuda", test))]
-/// Without its plan a graph is of no use.
 pub(super) const DEFAULT_MAX_CAPTURED_PLANS: usize = crate::exec::executor::DEFAULT_COMPILED_PLAN_CACHE_CAP;
-/// The part of the GPU's memory that kept graphs may take: one in so many bytes.
-#[cfg(feature = "cuda")]
-pub(super) const GRAPHS_PART_OF_MEMORY: u64 = 64;
 
 /// Canonical `(slot, key)` identifier for a pinned weight tensor.
 pub(super) type WeightKey = (String, String);
@@ -224,14 +221,10 @@ pub(super) struct CapturedComputeGraph {
     #[cfg(feature = "cuda")]
     pub(super) sites: Option<super::follow::Sites>,
     pub(super) lease: GraphSlotLease,
-    /// What the driver took for it on the GPU.
-    pub(super) bytes: u64,
-    #[cfg(feature = "cuda")]
-    pub(super) _counted: Option<varena::CountedVram>,
     pub(super) last_touch: u64,
 }
 
-/// Captured CUDA Graphs, one per fingerprint. The longest unused leave when they take too much memory.
+/// Captured CUDA Graphs, one per fingerprint. The longest unused leave when there are too many.
 #[cfg(any(feature = "cuda", test))]
 pub(super) struct CapturedGraphCache {
     entries: BTreeMap<GraphFingerprint, CapturedComputeGraph>,
@@ -307,8 +300,7 @@ impl CapturedGraphCache {
         self.entries.remove(&fingerprint)
     }
 
-    /// Keeps `entry`, and of the others the last used that fit into `limit` bytes with it.
-    pub(super) fn insert(&mut self, mut entry: CapturedComputeGraph, limit: u64) -> Vec<GraphSlotLease> {
+    pub(super) fn insert(&mut self, mut entry: CapturedComputeGraph) -> Vec<GraphSlotLease> {
         let mut evicted = Vec::new();
         if self.max_entries == 0 {
             evicted.push(entry.lease);
@@ -319,37 +311,21 @@ impl CapturedGraphCache {
         {
             evicted.push(old.lease);
         }
-        while self.entries.len() >= self.max_entries
-            || self.entries.values().fold(entry.bytes, |sum, e| sum.saturating_add(e.bytes)) > limit
-        {
-            let Some(old) = self.take_longest_unused() else { break };
-            evicted.push(old.lease);
+        while self.entries.len() >= self.max_entries {
+            let lru_fp = self
+                .entries
+                .iter()
+                .min_by(|(fa, a), (fb, b)| a.last_touch.cmp(&b.last_touch).then_with(|| fa.cmp(fb)))
+                .map(|(fp, _)| *fp);
+            let Some(fp) = lru_fp else { break };
+            if let Some(old) = self.entries.remove(&fp) {
+                evicted.push(old.lease);
+            }
         }
         self.touch_seq = self.touch_seq.saturating_add(1);
         entry.last_touch = self.touch_seq;
         self.entries.insert(entry.fingerprint, entry);
         evicted
-    }
-
-    fn take_longest_unused(&mut self) -> Option<CapturedComputeGraph> {
-        let oldest = self
-            .entries
-            .iter()
-            .min_by(|(fa, a), (fb, b)| a.last_touch.cmp(&b.last_touch).then_with(|| fa.cmp(fb)))
-            .map(|(fp, _)| *fp)?;
-        self.entries.remove(&oldest)
-    }
-
-    /// Lets the longest unused go until they held `bytes`, or all. With what they held, at least 1 if any went.
-    pub(super) fn give_back(&mut self, bytes: u64) -> (Vec<GraphSlotLease>, u64) {
-        let (mut left, mut held) = (Vec::new(), 0u64);
-        while held < bytes
-            && let Some(old) = self.take_longest_unused()
-        {
-            left.push(old.lease);
-            held = held.saturating_add(old.bytes.max(1));
-        }
-        (left, held)
     }
 
     pub(super) fn last_touch_of(&self, key: &WeightKey) -> u64 {
@@ -501,7 +477,7 @@ mod tests {
     fn multi_plan_capture_cache_and_require_cuda_refusal() {
         let mut table = GraphSlotTable::new(16);
         let owner = Arc::new(());
-        let mut cache = CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS);
+        let mut cache = CapturedGraphCache::new(2);
         let (fp_a, fp_b, fp_c) = (GraphFingerprint([1, 0, 0, 0]), GraphFingerprint([2, 0, 0, 0]), GraphFingerprint([3, 0, 0, 0]));
         let (va, vb, vc) = (BTreeMap::from([(wkey("a"), 0xA000)]), BTreeMap::from([(wkey("b"), 0xB000)]), BTreeMap::from([(wkey("c"), 0xC000)]));
         let (la, _) = table.resolve_with_evictions((0xEE01, 1, 0, 0, 1), &Arc::downgrade(&owner), &[], &[]).unwrap();
@@ -509,20 +485,13 @@ mod tests {
         let (lc, _) = table.resolve_with_evictions((0xEE01, 1, 0, 0, 3), &Arc::downgrade(&owner), &[], &[]).unwrap();
 
         let (da, db, dc) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
-        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_a, plan_layout_digest: da, arena_va: 0x1000, pinned_vas: va.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: la, bytes: 40, #[cfg(feature = "cuda")] _counted: None, last_touch: 0 }, 100).is_empty());
-        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_b, plan_layout_digest: db, arena_va: 0x1000, pinned_vas: vb.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lb, bytes: 40, #[cfg(feature = "cuda")] _counted: None, last_touch: 0 }, 100).is_empty());
+        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_a, plan_layout_digest: da, arena_va: 0x1000, pinned_vas: va.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: la, last_touch: 0 }).is_empty());
+        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_b, plan_layout_digest: db, arena_va: 0x1000, pinned_vas: vb.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lb, last_touch: 0 }).is_empty());
         assert_eq!(cache.replayable_slot(fp_a, da, 0x1000, &va, |l| table.is_lease_live(l)), Some(la.slot_idx));
         assert_eq!(cache.replayable_slot(fp_a, [0x99u8; 32], 0x1000, &va, |l| table.is_lease_live(l)), None);
         assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &vb, |l| table.is_lease_live(l)), Some(lb.slot_idx));
         assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &BTreeMap::from([(wkey("b"), 0xBEEF)]), |l| table.is_lease_live(l)), None);
-        assert_eq!(cache.insert(CapturedComputeGraph { fingerprint: fp_c, plan_layout_digest: dc, arena_va: 0x1000, pinned_vas: vc.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lc, bytes: 40, #[cfg(feature = "cuda")] _counted: None, last_touch: 0 }, 100), vec![la]);
-        // Room for 40 bytes takes the longest unused one, room for more the other too.
-        assert_eq!(cache.give_back(0), (vec![], 0));
-        assert_eq!(cache.give_back(40), (vec![lb], 40));
-        assert_eq!(cache.give_back(100), (vec![lc], 40));
-        for (fp, digest, vas, lease) in [(fp_b, db, &vb, lb), (fp_c, dc, &vc, lc)] {
-            cache.insert(CapturedComputeGraph { fingerprint: fp, plan_layout_digest: digest, arena_va: 0x1000, pinned_vas: vas.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease, bytes: 40, #[cfg(feature = "cuda")] _counted: None, last_touch: 0 }, 100);
-        }
+        assert_eq!(cache.insert(CapturedComputeGraph { fingerprint: fp_c, plan_layout_digest: dc, arena_va: 0x1000, pinned_vas: vc.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lc, last_touch: 0 }), vec![la]);
         assert_eq!(cache.retire_referencing_keys(&BTreeSet::from([wkey("b")])), vec![lb]);
         assert_eq!(cache.replayable_slot(fp_c, dc, 0x1000, &vc, |l| table.is_lease_live(l)), Some(lc.slot_idx));
 

@@ -100,13 +100,27 @@ impl Left {
     }
 }
 
+/// The last nodes captured on each stream.
+type Ends = Vec<Vec<Node>>;
+
 /// An operation that reads where inputs are.
 struct Site {
     op: usize,
     reads: BTreeSet<ValId>,
     /// What the operations before it had left.
     found: Left,
-    launched: Stretch,
+    /// Its nodes are those captured from the first to the second.
+    between: [Ends; 2],
+}
+
+/// What each of `sites` launched. `None` if the driver or the nodes don't say.
+fn launched(reader: &GraphReader, sites: &[Site]) -> Option<Vec<Stretch>> {
+    let mut walk = Walk::default();
+    let launched = sites.iter().map(|Site { between: [before, after], .. }| {
+        walk.pass(reader, before)?;
+        walk.stretch(reader, after)
+    });
+    launched.collect()
 }
 
 /// The operations of a captured graph that read where its in-place inputs are.
@@ -114,8 +128,10 @@ pub(super) struct Sites {
     /// The executable graph's nodes are named by those of the one it was made from.
     _source: Mutex<CapturedBlockGraph>,
     reader: GraphReader,
-    ends: Vec<Vec<Node>>,
+    ends: Ends,
     sites: Vec<Site>,
+    /// What each of them launches now. Read when the graph first has to follow, which most never do.
+    launched: Option<Vec<Stretch>>,
     scratch: BTreeMap<ValId, CuDevicePtr>,
     /// What the nodes launched in other places, for each chat that still has its state there. So
     /// chats that take turns share this graph, and the card's memory bounds how many there are.
@@ -125,14 +141,13 @@ pub(super) struct Sites {
 /// Finds the [`Site`]s while a graph is captured.
 pub(super) struct Trace {
     reader: GraphReader,
-    walk: Walk,
     /// The operation that launches now, and what it found.
     open: Option<(usize, Left)>,
     /// If not all are to launch: those that are, each with what it is to find.
     only: Option<BTreeMap<usize, Left>>,
     sites: Vec<Site>,
     scratch: BTreeMap<ValId, CuDevicePtr>,
-    ends: Vec<Vec<Node>>,
+    ends: Ends,
     readable: bool,
 }
 
@@ -140,7 +155,6 @@ impl Trace {
     fn new(reader: GraphReader) -> Self {
         Self {
             reader,
-            walk: Walk::default(),
             open: None,
             only: None,
             sites: Vec::new(),
@@ -160,12 +174,10 @@ impl Trace {
     }
 
     fn note(&mut self, op: usize, found: Left, reads: BTreeSet<ValId>) -> Option<()> {
-        self.ends = self.reader.ends()?;
-        if reads.is_empty() {
-            return self.walk.pass(&self.reader, &self.ends);
+        let before = std::mem::replace(&mut self.ends, self.reader.ends()?);
+        if !reads.is_empty() {
+            self.sites.push(Site { op, reads, found, between: [before, self.ends.clone()] });
         }
-        let launched = self.walk.stretch(&self.reader, &self.ends)?;
-        self.sites.push(Site { op, reads, found, launched });
         Some(())
     }
 
@@ -176,6 +188,7 @@ impl Trace {
             reader: self.reader,
             ends: self.ends,
             sites: self.sites,
+            launched: None,
             scratch: self.scratch,
             earlier: BTreeMap::new(),
         }
@@ -277,7 +290,7 @@ impl LiveExecBackend {
         let left = match kept {
             Some(state) => {
                 captured.places = places;
-                state.captured_plans.insert(captured, u64::MAX)
+                state.captured_plans.insert(captured)
             }
             None => vec![captured.lease],
         };
@@ -350,12 +363,16 @@ impl LiveExecBackend {
         from: &Places,
         to: &Places,
     ) -> Result<bool, ExecError> {
+        if sites.launched.is_none() {
+            sites.launched = launched(&sites.reader, &sites.sites);
+        }
         let known = sites.earlier.remove(to);
         let new = known.is_none();
         let captured = || run.and_then(|(graph, plan)| self.launches_at(graph, plan, sites, from, to));
         let Some(launches) = known.or_else(captured) else { return Ok(false) };
+        let Some(launched) = sites.launched.as_mut() else { return Ok(false) };
         let mut forget_one = std::mem::take(&mut self.inject_node_left_as_it_was);
-        let nodes = sites.sites.iter().flat_map(|site| &site.launched.nodes);
+        let nodes = launched.iter().flat_map(|stretch| &stretch.nodes);
         let changed = nodes
             .zip(&launches)
             .filter(|(placed, launch)| placed.launch != **launch)
@@ -370,7 +387,7 @@ impl LiveExecBackend {
             tracing::warn!("a captured graph can't follow its inputs: {error}");
             return Ok(false);
         }
-        let nodes = sites.sites.iter_mut().flat_map(|site| &mut site.launched.nodes);
+        let nodes = launched.iter_mut().flat_map(|stretch| &mut stretch.nodes);
         let before = nodes
             .zip(launches)
             .map(|(placed, launch)| std::mem::replace(&mut placed.launch, launch))
@@ -402,15 +419,18 @@ impl LiveExecBackend {
         trace.only = Some(sites.sites.iter().filter(moved).map(|s| (s.op, s.found)).collect());
         trace.scratch = sites.scratch.clone();
         self.cuda_state.as_mut()?.trace = Some(trace);
-        let trace = self.launch_unrun(graph, plan, Self::take_trace);
+        let again = self.launch_unrun(graph, plan, |be| {
+            let trace = be.take_trace()?;
+            let ops = trace.sites.iter().map(|site| site.op).collect::<Vec<_>>();
+            Some(ops.into_iter().zip(launched(&trace.reader, &trace.sites)?))
+        });
         self.cuda_state.as_mut()?.trace = None;
-        let mut again = trace?.sites.into_iter();
+        let mut again = again?;
         let mut launches = Vec::new();
-        for site in &sites.sites {
-            let mut launched = &site.launched;
+        for (site, mut launched) in sites.sites.iter().zip(sites.launched.as_ref()?) {
             let next;
             if moved(&site) {
-                next = again.next().filter(|next| next.op == site.op)?.launched;
+                next = again.next().filter(|(op, _)| *op == site.op)?.1;
                 if !launched.can_become(&next) {
                     tracing::debug!(op = site.op, "launched other kernels in another place");
                     return None;

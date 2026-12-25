@@ -75,26 +75,6 @@ pub enum ExternalVramKind {
     ForeignProcess,
 }
 
-/// Memory the driver took on the GPU, counted against it until this is dropped.
-pub struct CountedVram {
-    manager: Arc<GpuMemoryManager>,
-    kind: ExternalVramKind,
-    tag: u64,
-    bytes: u64,
-}
-
-impl CountedVram {
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-}
-
-impl Drop for CountedVram {
-    fn drop(&mut self) {
-        self.manager.credit_external_vram(self.kind, self.tag);
-    }
-}
-
 /// Caller-scoped exclusions passed into `reclaim()` so an allocation or growth operation can
 /// NEVER reclaim its own live scratch arena or re-enter its own owner's destructive reclaim hooks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1284,37 +1264,6 @@ impl GpuMemoryManager {
         removed
     }
 
-    /// Runs `make` and counts what the driver puts on the GPU for it as `kind`.
-    pub fn count_external_vram<T>(
-        self: &Arc<Self>,
-        kind: ExternalVramKind,
-        make: impl FnOnce() -> T,
-    ) -> (T, CountedVram) {
-        let before = self.driver_bytes();
-        let made = make();
-        let took = before.zip(self.driver_bytes()).map_or(0, |(old, new)| new.saturating_sub(old));
-        let counted = CountedVram { manager: Arc::clone(self), kind, tag: next_id(), bytes: took as u64 };
-        self.debit_external_vram(kind, counted.tag, counted.bytes);
-        (made, counted)
-    }
-
-    /// What this process has on the GPU besides this manager's memory. Where the driver doesn't know
-    /// a process's part, as in a container, it is all that is taken, unless others share the GPU.
-    fn driver_bytes(&self) -> Option<usize> {
-        let ours = self.backend.nvml_process_used_bytes(std::process::id()).filter(|&b| b > 0);
-        let used = match ours {
-            Some(bytes) => usize::try_from(bytes).ok()?,
-            None if self.is_shared() => return None,
-            None => self.backend.mem_info().ok().map(|(free, total)| total.saturating_sub(free))?,
-        };
-        let mapped = [
-            &self.weight_resident_bytes,
-            &self.scratch_mapped_bytes,
-            &self.persistent_mapped_bytes,
-        ];
-        Some(mapped.iter().fold(used, |left, bytes| left.saturating_sub(bytes.load(Ordering::Acquire))))
-    }
-
     /// Total external VRAM bytes currently debited across all [`ExternalVramKind`] categories.
     #[inline]
     pub fn external_vram_bytes(&self) -> usize {
@@ -1765,13 +1714,6 @@ impl GpuMemoryManager {
             .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire))
     }
 
-    /// [`Self::usable_capacity_bytes`] once what is counted as `kind` has left.
-    pub fn usable_capacity_without(&self, kind: ExternalVramKind) -> usize {
-        let leaves = usize::try_from(self.external_vram_bytes_by_kind(kind)).unwrap_or(usize::MAX);
-        let stays = self.own_external_vram_bytes().saturating_sub(leaves);
-        self.effective_ceiling_bytes().saturating_sub(stays)
-    }
-
     /// Total physical VMM bytes currently mapped or reserved in-flight by this manager
     /// (`weights + scratch + persistent + pending_reservations`).
     pub fn tracked_resident_bytes(&self) -> usize {
@@ -1793,7 +1735,7 @@ impl GpuMemoryManager {
     /// preserving any over-ceiling deficit (`used > usable`) instead of clamping `usable - used`
     /// to `0` when external driver allocations (e.g. `CUgraphExec`) shrink `usable_capacity_bytes()`.
     #[inline]
-    pub fn cap_shortfall_bytes(&self, bytes: usize) -> usize {
+    pub(crate) fn cap_shortfall_bytes(&self, bytes: usize) -> usize {
         self.tracked_resident_bytes()
             .saturating_add(bytes)
             .saturating_sub(self.usable_capacity_bytes())

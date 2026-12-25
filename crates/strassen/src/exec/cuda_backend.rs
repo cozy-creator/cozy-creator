@@ -121,7 +121,7 @@ mod residency;
 #[cfg(feature = "cuda")]
 use follow::{DirectInputs, Trace};
 #[cfg(feature = "cuda")]
-use residency::{GRAPHS_PART_OF_MEMORY, Places};
+use residency::Places;
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
 use residency::{PinnedWeightCache, WeightKey};
@@ -811,11 +811,8 @@ mod graph_lease_tests {
             #[cfg(feature = "cuda")]
             sites: None,
             lease,
-            bytes: 0,
-            #[cfg(feature = "cuda")]
-            _counted: None,
             last_touch: 0,
-        }, u64::MAX);
+        });
         let empty = BTreeMap::new();
         assert_eq!(
             cache.replayable_slot(fp, layout_a, 0x1000, &empty, |l| table.is_lease_live(l)),
@@ -1322,18 +1319,6 @@ fn retire_graphs(engine: &Engine, state: &mut CudaExecState, include_whole_plan:
     }
 }
 
-/// Lets kept graphs go, the longest unused first, until they held `bytes`. Capturing one again costs
-/// a step some 20 ms, loading weights seconds, so graphs leave before anything else. What they held.
-#[cfg(feature = "cuda")]
-fn drop_graphs(engine: &Engine, state: &mut CudaExecState, bytes: u64) -> u64 {
-    let (leases, held) = state.captured_plans.give_back(bytes);
-    if !leases.is_empty() {
-        engine.destroy_graph_slots(&leases);
-        state.warm_graph_fast_paths.retain(|&of, _| state.captured_plans.is_fingerprint_live(of, |_| true));
-    }
-    held
-}
-
 /// varena's persistent-allocation counts on the backend's compute and copy streams, so an
 /// allocation made inside a library call after Ready (e.g. cuDNN transient workspace) is seen.
 #[cfg(feature = "cuda")]
@@ -1777,7 +1762,6 @@ impl LiveExecBackend {
     }
 
     /// The GPU bytes this backend may hold: its cap, less what the driver and its libraries take.
-    /// Kept graphs don't count: they leave when something else needs the room.
     pub(crate) fn memory_limit(&self) -> Option<u64> {
         let cap = self.config.oom_limit_bytes.or_else(|| {
             self.engine
@@ -1789,28 +1773,10 @@ impl LiveExecBackend {
         if self.engine.is_cuda()
             && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
         {
-            let usable = pool.usable_capacity_without(varena::ExternalVramKind::GraphExec) as u64;
+            let usable = pool.usable_capacity_bytes() as u64;
             return Some(cap.map_or(usable, |cap| cap.min(usable)));
         }
         cap
-    }
-
-    /// Drops kept graphs that hold `bytes`, the longest unused first. What they held.
-    fn drop_graphs(&mut self, #[allow(unused_variables)] bytes: u64) -> u64 {
-        #[cfg(feature = "cuda")]
-        if let Some(state) = self.cuda_state.as_mut() {
-            let held = drop_graphs(&self.engine, state, bytes);
-            self.stats.captured_graph_count = state.captured_plans.len() as u64;
-            return held;
-        }
-        0
-    }
-
-    /// The bytes that lack if `more` are taken now. varena would look for them among idle models.
-    #[cfg(feature = "cuda")]
-    fn shortfall(&self, more: u64) -> u64 {
-        varena::GpuMemoryManager::get(self.engine.device_ordinal())
-            .map_or(0, |pool| pool.cap_shortfall_bytes(more as usize) as u64)
     }
 
     /// Moves the longest idle tensors, up to `bytes` of them, to host memory, counting them in `total`. `in_use` stay.
@@ -1865,8 +1831,8 @@ impl LiveExecBackend {
     }
 
     /// Live state in host memory would cross the bus at every step. So when the GPU has no `len`
-    /// bytes for what `make` does, kept graphs leave first, then idle tensors but `in_use`, then the
-    /// working memory the next step makes again.
+    /// bytes for what `make` does, idle tensors but `in_use` leave first, then the working memory and
+    /// the graphs that the next step makes again.
     #[cfg(feature = "cuda")]
     fn with_room_for_state<T>(
         &mut self,
@@ -1876,7 +1842,6 @@ impl LiveExecBackend {
     ) -> crate::Result<T> {
         let engine = Arc::clone(&self.engine);
         let mut full = 0;
-        self.drop_graphs(self.shortfall(len as u64));
         loop {
             let cuda = engine.cuda_inner()?;
             cuda.bind_thread_context()?;
@@ -1884,10 +1849,6 @@ impl LiveExecBackend {
                 let _exec_guard = cuda.lock_exec_stream();
                 make(self, cuda)
             };
-            let lacks = matches!(tried, Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }));
-            if lacks && self.drop_graphs(len as u64) > 0 {
-                continue;
-            }
             full += 1;
             match tried {
                 Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) if full == 1 => {
@@ -3414,8 +3375,7 @@ impl LiveExecBackend {
                                     )
                                 };
                                 match end_res {
-                                    Ok((source, counted)) => {
-                                        let limit = self.memory_limit().unwrap_or(u64::MAX);
+                                    Ok(source) => {
                                         let cuda = self.engine.cuda_inner().map_err(|e| {
                                             map_strassen_err("cuda_graph_sync", 0, e)
                                         })?;
@@ -3433,11 +3393,8 @@ impl LiveExecBackend {
                                                     places,
                                                     sites: trace.map(|t| t.into_sites(source)),
                                                     lease: slot_lease,
-                                                    bytes: counted.bytes(),
-                                                    _counted: Some(counted),
                                                     last_touch: 0,
                                                 },
-                                                limit / GRAPHS_PART_OF_MEMORY,
                                             );
                                             if !evicted.is_empty() {
                                                 self.engine.destroy_graph_slots(&evicted);
@@ -9742,10 +9699,7 @@ impl ExecBackend for LiveExecBackend {
             return 0;
         }
         let shortfall = if shortfall == 0 { peak } else { shortfall };
-        let mut moved = self.drop_graphs(shortfall);
-        if moved > 0 {
-            return moved;
-        }
+        let mut moved = 0;
         if let Err(error) = self.move_idle_tensors(shortfall, &BTreeSet::new(), in_use, &mut moved) {
             tracing::warn!("idle tensors stay on the GPU: {error}");
         }
@@ -12110,14 +12064,6 @@ impl LiveExecBackend {
         } else {
             cur_arena_bytes as u64
         };
-
-        let added = missing_bytes.saturating_add(post_arena_bytes.saturating_sub(cur_arena_bytes as u64));
-        if added > 0
-            && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
-        {
-            drop_graphs(&self.engine, state, pool.cap_shortfall_bytes(added as usize) as u64);
-            self.stats.captured_graph_count = state.captured_plans.len() as u64;
-        }
 
         // 2b. Pre-allocate persistent pinned host staging for scalar H2D & small D2H readback so
         //     steady CUDA Graph decode performs zero `cuMemHostAlloc` calls on the hot path.
