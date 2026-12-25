@@ -406,7 +406,11 @@ fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -
 /// back to the user's original prompt rather than leaking malformed JSON as visual prose.
 fn looks_like_broken_json_envelope(cleaned: &str, unfenced: &str) -> bool {
     let trimmed = cleaned.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("```json") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"```json"))
+    {
         return true;
     }
     unfenced.starts_with('{')
@@ -1124,6 +1128,23 @@ mod tests {
             "A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."
         );
         assert!(plain_out.params.is_empty());
+
+        // 2b. Multi-byte UTF-8 (CJK / leading emoji) plain-text fallback must never panic on prefix check.
+        for utf8_plain in [
+            "夕阳下的雪山全景，金色余晖洒满群峰。",
+            "🌅✨ Golden sunset light over alpine ridges.",
+        ] {
+            let (utf8_ok, _) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [utf8_plain], "finish_reason": "stop" }),
+            );
+            let utf8_out: EnhanceOutput =
+                serde_json::from_value(utf8_ok.expect("UTF-8 plain fallback succeeds")).unwrap();
+            assert_eq!(utf8_out.prompt, utf8_plain);
+            assert!(utf8_out.params.is_empty());
+        }
 
         // 3. Valid JSON envelope followed by trailing commentary containing `{}` still extracts prompt + params.
         let (trailing_ok, _) = run_enhance_with_mock(
