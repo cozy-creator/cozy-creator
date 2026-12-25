@@ -16,6 +16,8 @@ macro_rules! packages {
 
 packages! {
     birefnet,
+    #[path = "../packages/character.rs"]
+    character,
     #[path = "../packages/flux_3_klein.rs"]
     flux_3_klein,
     minimax_h3,

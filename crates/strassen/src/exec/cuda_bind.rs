@@ -2529,11 +2529,10 @@ fn check_operands(
             if *has_state_snap {
                 let snap = ins[valid_idx + 1];
                 ensure(
-                    snap.dtype == DType::F32 && snap.shape == [s + 1, hv, d, d],
+                    snap.dtype == DType::F32 && snap.shape == [s, hv, d, d],
                     || {
                         format!(
-                            "delta_net state_snap must be F32 [{}, {hv}, {d}, {d}], got {:?} {}",
-                            s + 1,
+                            "delta_net state_snap must be F32 [{s}, {hv}, {d}, {d}], got {:?} {}",
                             snap.shape,
                             snap.dtype
                         )
