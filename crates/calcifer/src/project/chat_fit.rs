@@ -232,7 +232,7 @@ impl Walk {
                 return Ok(view.clone());
             }
             // Too long whatever is summed up: its model reads it all the same if only the GPU has no room for it, and refuses it if not.
-            let fits = scale.whole([&question]) < room.limit;
+            let fits = scale.whole([&question]) < room.target;
             if refused.is_none() && !fits {
                 turn.summed = ready;
                 return Ok(shorter.unwrap_or(view));
@@ -266,7 +266,7 @@ impl Walk {
                     false => self.answered(&asking, last).await?,
                 };
                 let reads = if same { room.limit } else { left.map_or(compaction::UNKNOWN, |left| left.limit) };
-                self.sums_up(&asking, &model, base, &line, from, scale, scale.part([&question]), (room.limit, reads)).await
+                self.sums_up(&asking, &model, base, &line, from, scale, scale.part([&question]), (room.target, reads)).await
             };
             return match compacted.await {
                 Ok(Some(summed)) => {
@@ -487,7 +487,7 @@ impl Walk {
             let model = self.answered(&asking, last).await?;
             let view = chat::view(self.folder(), &lock, &name, answer, &[], None)?;
             let scale = Scale::new(&model.input, &view.messages, room.tokens);
-            self.sums_up(&asking, &model, &view, &line, None, scale, 0, (room.limit, room.limit)).await
+            self.sums_up(&asking, &model, &view, &line, None, scale, 0, (room.target, room.limit)).await
         };
         match came.await {
             Ok(summed) => self.keeps(answer, |turn| turn.ahead = summed),
