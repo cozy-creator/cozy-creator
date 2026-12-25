@@ -1410,10 +1410,8 @@ impl MinimaxH3Request {
         let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
         let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
         let pruning = H3CondOptConfig::for_profile(self.profile, 0).pcrg;
-        // At most: a clip in which little moves keeps fewer.
-        let kept = |rows: usize| {
-            pruning.as_ref().map_or(rows, |p| (rows as f64 * f64::from(p.max_keep_ratio)).ceil() as usize)
-        };
+        // A clip in which little moves keeps fewer.
+        let kept = |rows: usize| pruning.as_ref().map_or(rows, |p| p.most_kept(rows));
         let sound = self.audio_mode.generates_audio();
 
         let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))

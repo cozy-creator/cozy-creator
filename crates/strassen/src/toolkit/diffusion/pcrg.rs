@@ -1302,25 +1302,8 @@ fn prune_static_video_tokens_inner(
         };
     let threshold = effective_base_threshold;
     let tile_quantile = f64::from(cfg.tile_score_quantile);
-    let ratio_to_count = |ratio: f32| -> usize {
-        if ratio <= 0.0 {
-            0
-        } else if ratio >= 1.0 {
-            total_tokens
-        } else {
-            let raw = (total_tokens as f64) * f64::from(ratio);
-            let nearest = raw.round();
-            let snapped =
-                if raw > nearest && (raw - nearest) <= f64::from(f32::EPSILON) * nearest.max(1.0) {
-                    nearest
-                } else {
-                    raw
-                };
-            snapped.ceil().clamp(0.0, total_tokens as f64) as usize
-        }
-    };
-    let min_keep = ratio_to_count(cfg.min_keep_ratio);
-    let max_keep = ratio_to_count(cfg.max_keep_ratio).max(min_keep);
+    let min_keep = ratio_to_count(total_tokens, cfg.min_keep_ratio);
+    let max_keep = cfg.most_kept(total_tokens);
 
     let mut keep_mask = vec![false; total_tokens];
     let mut kept_tokens = 0usize;
@@ -1752,6 +1735,32 @@ fn prune_static_video_tokens_inner(
         delta_p75: delta_p75 as f32,
         rgb_guided,
     })
+}
+
+fn ratio_to_count(total_tokens: usize, ratio: f32) -> usize {
+    if ratio <= 0.0 {
+        0
+    } else if ratio >= 1.0 {
+        total_tokens
+    } else {
+        let raw = (total_tokens as f64) * f64::from(ratio);
+        let nearest = raw.round();
+        let snapped =
+            if raw > nearest && (raw - nearest) <= f64::from(f32::EPSILON) * nearest.max(1.0) {
+                nearest
+            } else {
+                raw
+            };
+        snapped.ceil().clamp(0.0, total_tokens as f64) as usize
+    }
+}
+
+impl PcrgPruneConfig {
+    /// The most of `total_tokens` that [`prune_static_video_tokens`] keeps, unless its full frames alone are more.
+    pub fn most_kept(&self, total_tokens: usize) -> usize {
+        ratio_to_count(total_tokens, self.max_keep_ratio)
+            .max(ratio_to_count(total_tokens, self.min_keep_ratio))
+    }
 }
 
 #[cfg(test)]
