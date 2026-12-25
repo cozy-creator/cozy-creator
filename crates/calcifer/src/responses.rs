@@ -1087,7 +1087,7 @@ impl Answering {
             // Its answer stands all the same.
             (failed, Some((status, usage, incomplete))) => {
                 if let Some(error) = failed {
-                    tracing::warn!(response = %self.id, "a conversation wasn't summed up: {error}");
+                    tracing::warn!(response = %self.id, "a conversation wasn't summed up: {}", error.code);
                 }
                 self.end(status, usage, incomplete);
             }
