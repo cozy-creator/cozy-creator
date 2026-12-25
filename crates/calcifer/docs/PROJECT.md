@@ -171,7 +171,7 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 
 ## A long chat
 
-When a chat no longer fits its model, the model sums up the older messages and goes on from that and the latest ones (cl-1543). Every message stays in the box, a line shows from where the model reads the summary, and opens it. Answering again, or editing a question, from before that line uses the full conversation there. Nothing is asked and there is nothing to set.
+Before a chat no longer fits its model, the model sums up the older messages and goes on from that and the latest ones (cl-1543). It does so after an answer, in the background: a line says how far it is and stops it, and other runs go first. You can go on meanwhile; a question waits for the summary only when it wouldn't fit without. Every message stays in the box. A line shows from where the model reads the summary, opens it, and says which pictures and files the model no longer sees; mention one again and it does. Answering again, or editing a question, from before that line uses the full conversation there. An answer you delete is still in the summaries made from it. Nothing is asked and there is nothing to set.
 
 ## A chat that works on its project
 

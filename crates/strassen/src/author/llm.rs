@@ -1681,6 +1681,8 @@ pub struct Tokens {
     system_prefix_len: usize,
     /// The functions it offers the model.
     calls: Option<Arc<Calls>>,
+    /// It goes on from an earlier answer.
+    goes_on: bool,
 }
 
 impl Tokens {
@@ -1703,6 +1705,7 @@ impl Tokens {
             effective_prompt: String::new(),
             system_prefix_len: 0,
             calls: None,
+            goes_on: false,
         }
     }
 
@@ -1737,6 +1740,7 @@ impl Tokens {
             effective_prompt,
             system_prefix_len,
             calls: None,
+            goes_on: false,
         }
     }
 
@@ -2409,9 +2413,8 @@ pub(crate) struct LmBucketKey {
     expert_slots: Option<SlotLayers>,
 }
 
-/// A model as [`room_of`] works it out for: its config, its weights and adapters, whether it drafts,
-/// and the card's bytes.
-pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), bool, u64);
+/// A model as [`room_of`] works it out for: its config, its weights and adapters, and the card's bytes.
+pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), u64);
 
 /// What an input after the fixed ones binds.
 #[derive(Debug, Clone, Copy)]
@@ -3686,7 +3689,8 @@ pub fn render_chat_template(
         Some(d) => (d.render)(chat, form, &mut out)?,
         None => render_generic_chatml(chat, form, &mut out)?,
     }
-    out.finish(role, calls)
+    let goes_on = chat.turns.iter().any(|turn| matches!(turn, Turn::Assistant(_)));
+    Ok(Tokens { goes_on, ..out.finish(role, calls)? })
 }
 
 fn media_to_info(media: &Media) -> MediaInfo {
@@ -7425,29 +7429,32 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
-/// The tokens of a prompt a step is planned for by [`room_of`].
-const ROOM_PIECE: usize = 4096;
-
-/// [`Request::room`].
+/// How long a conversation of `tokens` that `model` reads in `session` can get ([`Request::room`]).
 pub(crate) fn room_of<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
+    tokens: usize,
 ) -> AuthorResult<Option<usize>> {
     let own = configured_max_context_len(&host.slot_config_json(&session.role)?);
     let (Some(limit), Some(card)) = (own, host.model_ceiling_bytes()) else { return Ok(own) };
     // One piece fits wherever the model runs.
-    if session.consumed <= ROOM_PIECE || limit <= ROOM_PIECE {
+    if tokens <= PROMPT_PIECE || limit <= PROMPT_PIECE {
         return Ok(own);
     }
-    let key = (session.config_digest, host.weights_revision(), session.state.head.is_some(), card);
+    let key = (session.config_digest, host.weights_revision(), card);
     if let Some(&room) = host.lm_rooms().and_then(|rooms| rooms.get(&key)) {
         return Ok(Some(room));
     }
-    let room = room_on_card(host, session, model, limit, card).unwrap_or_else(|why| {
-        tracing::warn!("how long a conversation fits this card isn't known: {why}");
-        limit
-    });
+    let began = Instant::now();
+    let room = match room_on_card(host, session, model, limit, card) {
+        Ok(room) => room,
+        Err(why) => {
+            tracing::warn!("how long a conversation fits this card isn't known: {why}");
+            return Ok(own);
+        }
+    };
+    tracing::info!(room, limit, ms = began.elapsed().as_millis() as u64, "a conversation can get this long on this card");
     if let Some(rooms) = host.lm_rooms() {
         rooms.insert(key, room);
     }
@@ -7462,28 +7469,13 @@ fn room_on_card<'r>(
     limit: usize,
     card: u64,
 ) -> AuthorResult<usize> {
-    // The state, by the token, and what of it grows with none. Growing takes the largest value twice.
-    let (mut each, mut largest, mut fixed) = (0.0_f64, 0.0_f64, 0_u64);
-    let head = session.state.head.as_ref().map(|head| &head.state);
-    for state in [&session.state.target].into_iter().chain(head) {
-        for (keep, value) in state.kept.values() {
-            let bytes = value.desc().byte_len().unwrap_or(0);
-            match keep {
-                Keep::Rows => {
-                    let row = bytes as f64 / state.cap.max(1) as f64;
-                    (each, largest) = (each + row, largest.max(row));
-                }
-                Keep::Latest => fixed += bytes,
-            }
-        }
-    }
     let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 2])> {
-        let (ids, positions) = ([0; ROOM_PIECE], [0; ROOM_PIECE]);
+        let (ids, positions) = ([0; PROMPT_PIECE], [0; PROMPT_PIECE]);
         let step = Step {
             ids: &ids,
             positions: &positions,
-            cursor: room - ROOM_PIECE,
-            out_rows: &[ROOM_PIECE as i32 - 1],
+            cursor: room - PROMPT_PIECE,
+            out_rows: &[PROMPT_PIECE as i32 - 1],
             logits: true,
             ..Step::default()
         };
@@ -7492,17 +7484,26 @@ fn room_on_card<'r>(
             recorded = record_step(host, session, model, &step, room, false, false)?;
         }
         let (whole, least) = host.step_bytes(&recorded.graph)?;
-        let state = fixed as f64 + (each + largest) * room as f64;
+        // Growing takes the largest value twice.
+        let (mut state, mut largest) = (0, 0);
+        for kept in &recorded.kept {
+            let bytes = kept.desc.byte_len().unwrap_or(0);
+            state += bytes;
+            if matches!(kept.keep, Keep::Rows) {
+                largest = largest.max(bytes);
+            }
+        }
+        let state = (state + largest) as f64;
         Ok((room, [whole as f64 + state, least as f64 + state]))
     };
     let far = kv_bucket_capacity(limit.min(1 << 17));
     let mut points = vec![takes(far)?];
     if points[0].1[0] > card as f64 || far < limit {
-        if far / 2 > ROOM_PIECE {
+        if far / 2 > PROMPT_PIECE {
             points.insert(0, takes(kv_bucket_capacity(far / 2))?);
         }
         if points[0].1[0] > card as f64 {
-            points.insert(0, takes(ROOM_PIECE)?);
+            points.insert(0, takes(PROMPT_PIECE)?);
         }
     }
     Ok(most_tokens(&points, card, limit))
@@ -8075,6 +8076,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     self.session.adapter_digest = Some(adapter_digest);
                     self.session.history = self.prompt.clone();
                     self.session.pending_token = None;
+
+                    // A conversation longer than the card has room for can be made shorter by who sends it. A
+                    // first question can't, and is read with the weights streamed.
+                    if self.prompt.goes_on
+                        && let Some(limit) = room_of(host, self.session, model, self.prompt.len())?
+                        && self.prompt.len() + usize::from(self.opts.max_tokens > 0) > limit
+                    {
+                        return Err(AuthorError::ContextLengthExceeded { prompt: self.prompt.len(), limit });
+                    }
 
                     // 2. Read the rest of the prompt. State that can be resumed only where it was
                     //    taken is saved on the way, where a later turn of this chat starts.
@@ -9932,6 +9942,35 @@ mod mtp_auto_tests {
             assert_eq!(most_tokens(&points, card as u64, 262_144), expected, "{card}");
         }
         assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
+    }
+
+    /// Longer than its card has room for, a conversation is refused before anything of it is read, and the one before it goes on. A first
+    /// question is read.
+    #[test]
+    fn a_conversation_too_long_for_its_card_is_refused() {
+        let store = make_weights(peaked_head(5, 4.0), peaked_head(5, 4.0));
+        let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+        let config = serde_json::json!({"max_position_embeddings": 32_768});
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_resolver(store.as_ref())
+            .with_slot_config("m", &config)
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer())
+            .with_card_bytes(1);
+        let opts = GenerateOptions { max_tokens: 1, draft: DraftPolicy::Off, ..GenerateOptions::default() };
+        with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            let mut ask = |tokens: usize, goes_on: bool| {
+                let prompt = Tokens { goes_on, ..Tokens::from_ids(&vec![2; tokens]) };
+                block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))
+            };
+            let first = ask(PROMPT_PIECE, true).unwrap();
+            let refused = ask(PROMPT_PIECE + 404, true).unwrap_err();
+            assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE }), "{refused}");
+            let again = ask(PROMPT_PIECE, true).unwrap();
+            assert_eq!((again.tokens, again.usage.cached > 0), (first.tokens, true));
+            assert_eq!(ask(PROMPT_PIECE + 404, false).unwrap().tokens.len(), 1);
+        });
     }
 
     #[test]
