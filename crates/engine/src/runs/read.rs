@@ -1604,7 +1604,7 @@ fn output_entries(products: &[stored::RunProduct]) -> Result<Vec<Value>, Error> 
 
 /// The outcome document's adjustment rows, as Engine kept them.
 fn adjustments(rows: &Value) -> Vec<v1::Adjustment> {
-    let rows: Vec<crate::journal::Adjustment> = serde_json::from_value(rows.clone()).unwrap_or_default();
+    let rows: Vec<executor_api::Adjustment> = serde_json::from_value(rows.clone()).unwrap_or_default();
     rows.into_iter()
         .map(|row| v1::Adjustment {
             field: row.field,

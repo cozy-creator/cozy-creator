@@ -58,6 +58,7 @@ varena = { workspace = true }
 libloading = { workspace = true, optional = true }
 
 [dev-dependencies]
+executor-api.workspace = true
 tempfile.workspace = true
 
 [lints]

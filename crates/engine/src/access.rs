@@ -1096,7 +1096,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
         let tell = |waits: Option<Waits>| {
             if let Some(root) = &root {
                 if let Err(error) = engine.observe_waits(root, waits.clone()) {
-                    tracing::warn!("run {root}: what its call waits on: {error}");
+                    crate::private_io::failed(&engine, root, "what its call waits on", &error);
                 }
             }
             engine.observe_waits(&id, waits)
@@ -1120,7 +1120,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
             // It says which downloads it waits on, never their bytes: those are the machine's, once (Paul, 11-17).
             let left = weights.as_ref().map_or(0, |weights| weights.total.saturating_sub(weights.done));
             if let Err(error) = tell(waits_of(&waits, left)) {
-                tracing::warn!("run {id}: what it waits on: {error}");
+                crate::private_io::failed(&engine, &id, "what it waits on", &error);
                 return;
             }
             let on = live.as_ref().map(|f| f.awaited()).unwrap_or_default();
@@ -1148,7 +1148,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
                     storage::transport(&store, "arrived", &models, &waited);
                     // Its time waiting on them is no part of its compute (`journal::Ran`).
                     if let Err(error) = engine.fetched(&id, began_ms, crate::machine::lifecycle::now_ms() as u64) {
-                        tracing::warn!("run {id}: when its weights arrived: {error}");
+                        crate::private_io::failed(&engine, &id, "when its weights arrived", &error);
                     }
                 }
                 return;

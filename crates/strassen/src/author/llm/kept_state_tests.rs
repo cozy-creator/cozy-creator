@@ -848,7 +848,8 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
             let mut s = req.session("m").reusable();
             say(&BOTH_HEAVY, req, &mut s, Prompt(prompt), 12, policy).unwrap()
         });
-        (answer, host.take_warnings().len())
+        let said = executor_api::Frame { adjustments: host.take_warnings().into(), ..Default::default() };
+        (answer, said.adjustment_rows().collect::<Result<Vec<_>, _>>().unwrap().len())
     };
     const FORCED: DraftPolicy = DraftPolicy::Force(2);
     let (short, long) = ([2, 9, 4], [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]);
