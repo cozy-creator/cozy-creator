@@ -289,7 +289,8 @@ impl Walk {
                     match refused {
                         // It may fit all the same.
                         None => {
-                            tracing::warn!("{key}: a chat isn't summed up: {}", error.message);
+                            // Its message is in the project's record; no log says anything of a project.
+                            tracing::warn!("a chat isn't summed up: {}", error.code);
                             Ok(view.clone())
                         }
                         Some(_) => Err(Error::new(Kind::Conflict, error.code.clone(), why(&error.message))),
@@ -538,7 +539,7 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
                     walk.until_free().await;
                     continue;
                 }
-                tracing::warn!("a chat's summary: {}", error.message);
+                tracing::warn!("a chat's summary: {}", error.code);
                 let _ = walk.keeps(&answer, |_| {});
                 break;
             }
