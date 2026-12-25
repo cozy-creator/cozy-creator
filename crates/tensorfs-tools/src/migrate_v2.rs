@@ -48,6 +48,9 @@ pub const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
 pub const COZY_ARCH_UPSCALE_DAT2: &str = "cozy.upscale_dat2/1";
 pub const COZY_ARCH_RELAYVSR_WAN: &str = "cozy.relayvsr.wan/1";
 pub const COZY_ARCH_RELAYVSR_FLASH: &str = "cozy.relayvsr.flash/1";
+pub const COZY_ARCH_SEEDVR2_DIT: &str = "cozy.seedvr2.dit/1";
+pub const COZY_ARCH_SEEDVR2_VAE: &str = "cozy.seedvr2.vae/1";
+pub const COZY_ARCH_SEEDVR2_CONDITIONING: &str = "cozy.seedvr2.conditioning/1";
 pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
 pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
@@ -2155,6 +2158,27 @@ fn detect_cozy_arch(
         return Ok(COZY_ARCH_RELAYVSR_FLASH);
     }
 
+    // 8d. SeedVR2 7B (`bytedance-seed/seedvr2-7b@0.1.1` — `dit` NaDiT + `vae` 3D Causal VAE + `conditioning`)
+    if has("vid_in.proj.weight")
+        && has("txt_in.weight")
+        && has("emb_in.proj_out.weight")
+        && has("blocks.0.attn.proj_qkv.vid.weight")
+        && has("blocks.0.ada.vid.attn_shift")
+        && has("vid_out.proj.weight")
+    {
+        return Ok(COZY_ARCH_SEEDVR2_DIT);
+    }
+    if has("encoder.conv_in.weight")
+        && has("encoder.down_blocks.0.downsamplers.0.conv.weight")
+        && has("decoder.up_blocks.0.upsamplers.0.upscale_conv.weight")
+        && has("decoder.conv_out.weight")
+    {
+        return Ok(COZY_ARCH_SEEDVR2_VAE);
+    }
+    if comp.name == "conditioning" && has("positive") && comp.tensors.len() <= 4 {
+        return Ok(COZY_ARCH_SEEDVR2_CONDITIONING);
+    }
+
     // 9. Qwen4 / Qwen3.5 / Qwen3-VL / Qwen3 LLMs & Vision
     let cfg_arch = comp
         .config
@@ -2253,6 +2277,8 @@ fn synthesize_config_for_arch(
         COZY_ARCH_UPSCALE_DAT2 => synth_dat2_config(comp),
         COZY_ARCH_RELAYVSR_WAN => synth_relayvsr_wan_config(comp, effective_cfg),
         COZY_ARCH_RELAYVSR_FLASH => synth_relayvsr_flash_config(comp, effective_cfg),
+        COZY_ARCH_SEEDVR2_DIT => synth_seedvr2_dit_config(comp, effective_cfg),
+        COZY_ARCH_SEEDVR2_VAE => synth_seedvr2_vae_config(comp, effective_cfg),
         COZY_ARCH_QWEN3_LM
         | COZY_ARCH_QWEN3_VL_LM
         | COZY_ARCH_QWEN3_5_LM
@@ -3064,6 +3090,107 @@ fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Config) -> Resu
     Ok(cfg)
 }
 
+fn synth_seedvr2_dit_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let vid_in = shapes
+        .get("vid_in.proj.weight")
+        .filter(|s| s.len() == 2)
+        .ok_or_else(|| bad("SeedVR2 DiT missing 2D vid_in.proj.weight"))?;
+    let txt_in = shapes
+        .get("txt_in.weight")
+        .filter(|s| s.len() == 2)
+        .ok_or_else(|| bad("SeedVR2 DiT missing 2D txt_in.weight"))?;
+    let vid_out = shapes
+        .get("vid_out.proj.weight")
+        .filter(|s| s.len() == 2)
+        .ok_or_else(|| bad("SeedVR2 DiT missing 2D vid_out.proj.weight"))?;
+    let num_layers = count_indexed(&shapes, "blocks.")
+        .ok_or_else(|| bad("SeedVR2 DiT missing blocks.<i/> tensors"))?;
+    let vid_dim = vid_in[0];
+    let head_dim = shapes
+        .get("blocks.0.attn.norm_q.vid.weight")
+        .filter(|s| s.len() == 1 && s[0] > 0)
+        .map_or(128, |s| s[0]);
+    let heads = if head_dim > 0 { vid_dim / head_dim } else { 24 };
+    let mlp_h = shapes
+        .get("blocks.0.mlp.vid.proj_in.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(vid_dim * 4, |s| s[0]);
+    let sinusoidal_dim = shapes
+        .get("emb_in.proj_in.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(256, |s| s[1]);
+    let emb_dim = shapes
+        .get("emb_in.proj_out.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(6 * vid_dim, |s| s[0]);
+    let rope_freq_count = shapes
+        .get("blocks.0.attn.rope.rope.freqs")
+        .filter(|s| s.len() == 1)
+        .map_or((head_dim / 2) / 6, |s| s[0]);
+    let mut cfg = effective_cfg.clone();
+    cfg.insert("architecture".into(), json!("SeedVR2-7B"));
+    cfg.insert("vid_in_channels".into(), json!(vid_in[1] / 4));
+    cfg.insert("vid_out_channels".into(), json!(vid_out[0] / 4));
+    cfg.insert("vid_dim".into(), json!(vid_dim));
+    cfg.insert("txt_in_dim".into(), json!(txt_in[1]));
+    cfg.insert("txt_dim".into(), json!(txt_in[0]));
+    cfg.insert("sinusoidal_dim".into(), json!(sinusoidal_dim));
+    cfg.insert("emb_dim".into(), json!(emb_dim));
+    cfg.insert("heads".into(), json!(heads));
+    cfg.insert("head_dim".into(), json!(head_dim));
+    cfg.insert("expand_ratio".into(), json!(mlp_h / vid_dim.max(1)));
+    cfg.insert("norm_eps".into(), json!(1e-5_f32));
+    cfg.insert("patch_size".into(), json!([1, 2, 2]));
+    cfg.insert("num_layers".into(), json!(num_layers));
+    cfg.insert("window".into(), json!([4, 3, 3]));
+    cfg.insert("text_tokens".into(), json!(58));
+    cfg.insert("rope_freq_count".into(), json!(rope_freq_count));
+    cfg.insert("rope_max_freq".into(), json!(256.0_f32));
+    Ok(cfg)
+}
+
+fn synth_seedvr2_vae_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let enc_in = shapes
+        .get("encoder.conv_in.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("SeedVR2 VAE missing 5D encoder.conv_in.weight"))?;
+    let dec_in = shapes
+        .get("decoder.conv_in.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("SeedVR2 VAE missing 5D decoder.conv_in.weight"))?;
+    let dec_out = shapes
+        .get("decoder.conv_out.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("SeedVR2 VAE missing 5D decoder.conv_out.weight"))?;
+    let latent_channels = dec_in[1];
+    let mut block_out_channels = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let w = shapes
+            .get(&format!("encoder.down_blocks.{i}.resnets.0.conv1.weight"))
+            .filter(|s| s.len() == 5)
+            .ok_or_else(|| bad(format!("SeedVR2 VAE missing down_blocks.{i}.resnets.0.conv1.weight")))?;
+        block_out_channels.push(w[0]);
+    }
+    let layers_per_block = count_indexed(&shapes, "encoder.down_blocks.0.resnets.").unwrap_or(2);
+    let mut cfg = effective_cfg.clone();
+    cfg.insert("in_channels".into(), json!(enc_in[1]));
+    cfg.insert("out_channels".into(), json!(dec_out[0]));
+    cfg.insert("latent_channels".into(), json!(latent_channels));
+    cfg.insert("block_out_channels".into(), json!(block_out_channels));
+    cfg.insert("layers_per_block".into(), json!(layers_per_block));
+    cfg.insert("norm_num_groups".into(), json!(32));
+    cfg.insert("norm_eps".into(), json!(1e-6_f32));
+    cfg.insert("temporal_scale_num".into(), json!(2));
+    cfg.insert("spatial_downsample_factor".into(), json!(8));
+    cfg.insert("temporal_downsample_factor".into(), json!(4));
+    cfg.insert("slicing_sample_min_size".into(), json!(4));
+    cfg.insert("slicing_latent_min_size".into(), json!(1));
+    cfg.insert("scaling_factor".into(), json!(0.9152));
+    Ok(cfg)
+}
+
 fn synth_dat2_config(comp: &Component) -> Result<Config> {
     let shapes = shape_map(comp);
     let first = shapes
@@ -3857,6 +3984,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("briaai/fibo-edit-vlm@0.1.0", "fibo-2"),
     ("briaai/fibo-vlm@0.1.0", "fibo-2"),
     ("briaai/rmbg-3.0@0.1.0", "rmbg-3"),
+    ("bytedance-seed/seedvr2-7b@0.1.1", "seedvr2"),
     ("chinoll/moss-image-edit@0.1.0", "moss-image"),
     ("cierpliwy/inpaint-edit@0.1.0", "krea-2"),
     ("cierpliwy/lineart-edit@0.1.0", "krea-2"),
@@ -4172,6 +4300,14 @@ fn target_arch_hints(model_id: &str) -> Vec<String> {
         return vec![
             COZY_ARCH_RELAYVSR_WAN.into(),
             COZY_ARCH_RELAYVSR_FLASH.into(),
+            COZY_ARCH_METADATA.into(),
+        ];
+    }
+    if m.contains("seedvr2") {
+        return vec![
+            COZY_ARCH_SEEDVR2_DIT.into(),
+            COZY_ARCH_SEEDVR2_VAE.into(),
+            COZY_ARCH_SEEDVR2_CONDITIONING.into(),
             COZY_ARCH_METADATA.into(),
         ];
     }
@@ -5276,5 +5412,95 @@ mod tests {
         assert_eq!(flash_cfg.get("spatial_head_dim"), Some(&json!(1536)));
         assert_eq!(flash_cfg.get("upscale_factor"), Some(&json!(2)));
         assert_eq!(flash_cfg.get("encoder_channels"), Some(&json!([32, 64, 96])));
+
+        // SeedVR2 7B DiT, VAE & Conditioning components with non-default dimensions.
+        let seedvr2_dit = Component {
+            name: "dit".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("vid_in.proj.weight", vec![128, 36]),
+                make_tensor("txt_in.weight", vec![128, 64]),
+                make_tensor("emb_in.proj_in.weight", vec![128, 32]),
+                make_tensor("emb_in.proj_out.weight", vec![768, 128]),
+                make_tensor("blocks.0.attn.proj_qkv.vid.weight", vec![384, 128]),
+                make_tensor("blocks.0.ada.vid.attn_shift", vec![128]),
+                make_tensor("blocks.0.attn.norm_q.vid.weight", vec![64]),
+                make_tensor("blocks.0.attn.rope.rope.freqs", vec![5]),
+                make_tensor("blocks.0.mlp.vid.proj_in.weight", vec![256, 128]),
+                make_tensor("blocks.1.mlp.vid.proj_in.weight", vec![256, 128]),
+                make_tensor("vid_out.proj.weight", vec![16, 128]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&seedvr2_dit, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_SEEDVR2_DIT
+        );
+        let dit_cfg = synth_seedvr2_dit_config(&seedvr2_dit, &Config::new()).unwrap();
+        assert_eq!(dit_cfg.get("vid_in_channels"), Some(&json!(9)));
+        assert_eq!(dit_cfg.get("vid_out_channels"), Some(&json!(4)));
+        assert_eq!(dit_cfg.get("vid_dim"), Some(&json!(128)));
+        assert_eq!(dit_cfg.get("txt_in_dim"), Some(&json!(64)));
+        assert_eq!(dit_cfg.get("sinusoidal_dim"), Some(&json!(32)));
+        assert_eq!(dit_cfg.get("emb_dim"), Some(&json!(768)));
+        assert_eq!(dit_cfg.get("heads"), Some(&json!(2)));
+        assert_eq!(dit_cfg.get("head_dim"), Some(&json!(64)));
+        assert_eq!(dit_cfg.get("expand_ratio"), Some(&json!(2)));
+        assert_eq!(dit_cfg.get("num_layers"), Some(&json!(2)));
+        assert_eq!(dit_cfg.get("rope_freq_count"), Some(&json!(5)));
+        assert_eq!(dit_cfg.get("patch_size"), Some(&json!([1, 2, 2])));
+        assert_eq!(dit_cfg.get("window"), Some(&json!([4, 3, 3])));
+        assert_eq!(dit_cfg.get("text_tokens"), Some(&json!(58)));
+
+        let seedvr2_vae = Component {
+            name: "vae".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("encoder.conv_in.weight", vec![32, 3, 3, 3, 3]),
+                make_tensor("encoder.down_blocks.0.resnets.0.conv1.weight", vec![32, 32, 3, 3, 3]),
+                make_tensor("encoder.down_blocks.0.downsamplers.0.conv.weight", vec![32, 32, 1, 3, 3]),
+                make_tensor("encoder.down_blocks.1.resnets.0.conv1.weight", vec![64, 32, 3, 3, 3]),
+                make_tensor("encoder.down_blocks.2.resnets.0.conv1.weight", vec![128, 64, 3, 3, 3]),
+                make_tensor("encoder.down_blocks.3.resnets.0.conv1.weight", vec![128, 128, 3, 3, 3]),
+                make_tensor("encoder.down_blocks.0.resnets.1.conv1.weight", vec![32, 32, 3, 3, 3]),
+                make_tensor("decoder.conv_in.weight", vec![128, 4, 3, 3, 3]),
+                make_tensor("decoder.up_blocks.0.upsamplers.0.upscale_conv.weight", vec![512, 128, 1, 1, 1]),
+                make_tensor("decoder.conv_out.weight", vec![3, 32, 3, 3, 3]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&seedvr2_vae, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_SEEDVR2_VAE
+        );
+        let vae_cfg = synth_seedvr2_vae_config(&seedvr2_vae, &Config::new()).unwrap();
+        assert_eq!(vae_cfg.get("in_channels"), Some(&json!(3)));
+        assert_eq!(vae_cfg.get("out_channels"), Some(&json!(3)));
+        assert_eq!(vae_cfg.get("latent_channels"), Some(&json!(4)));
+        assert_eq!(vae_cfg.get("block_out_channels"), Some(&json!([32, 64, 128, 128])));
+        assert_eq!(vae_cfg.get("layers_per_block"), Some(&json!(2)));
+        assert_eq!(vae_cfg.get("norm_num_groups"), Some(&json!(32)));
+        assert_eq!(vae_cfg.get("spatial_downsample_factor"), Some(&json!(8)));
+        assert_eq!(vae_cfg.get("temporal_downsample_factor"), Some(&json!(4)));
+
+        let seedvr2_cond = Component {
+            name: "conditioning".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("positive", vec![58, 5120]),
+                make_tensor("negative", vec![64, 5120]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&seedvr2_cond, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_SEEDVR2_CONDITIONING
+        );
     }
 }

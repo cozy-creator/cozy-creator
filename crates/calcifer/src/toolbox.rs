@@ -1163,7 +1163,7 @@ mod tests {
         assert!(tools.iter().any(|t| t.id == "qwen3/write"));
 
         // Legacy uninstalled / deleted packages must NEVER appear in GET /v1/tools.
-        for legacy in ["ideogram-4", "qwen-image", "seedvr2", "flux-2", "sdxl"] {
+        for legacy in ["ideogram-4", "qwen-image", "flux-2", "sdxl"] {
             assert!(
                 !tools.iter().any(|t| t.package == legacy),
                 "uninstalled legacy package {legacy} leaked into GET /v1/tools"

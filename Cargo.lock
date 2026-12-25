@@ -904,6 +904,7 @@ dependencies = [
  "qwen-image-2",
  "qwen-lm",
  "relayvsr",
+ "seedvr2",
  "serde",
  "serde_json",
  "strassen",
@@ -3642,6 +3643,22 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "seedvr2"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "rayon",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
 ]
 
 [[package]]

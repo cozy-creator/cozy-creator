@@ -442,7 +442,7 @@ mod tests {
             assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
         }
 
-        // Verify the single `api::registry::Registry::from_describe` parser against all 12
+        // Verify the single `api::registry::Registry::from_describe` parser against all 13
         // migrated built-in packages registered in `PluginRegistry::default_builtin()` (cr-426).
         let digest = format!("sha256:{}", "c".repeat(64));
         let reg_a = api::registry::Registry::from_describe(&described, &digest)
@@ -458,7 +458,7 @@ mod tests {
         let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
         let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
         assert_eq!(reg_ids, expected_ids);
-        assert_eq!(reg_ids.len(), 12);
+        assert_eq!(reg_ids.len(), 13);
         for entry in &reg_a.packages {
             assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
             for (pkg_id, op, hash) in entry.schema_hashes() {
@@ -480,6 +480,10 @@ mod tests {
         assert_eq!(
             reg_a.find("relay-vsr").map(|e| e.package.as_str()),
             Some("_/relayvsr")
+        );
+        assert_eq!(
+            reg_a.find("seedvr2-7b").map(|e| e.package.as_str()),
+            Some("_/seedvr2")
         );
         assert_eq!(
             reg_a.find_by_application("h3:app").map(|e| e.package.as_str()),
