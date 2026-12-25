@@ -21,13 +21,17 @@ pub const GGML_MATRIX_ROW_PADDING: u64 = 512;
 
 /// Canonical GGML block quantization variants for unified LLM `.cozytensors` lanes (`tfs-315`).
 ///
-/// Closed over every quantized type produced by Cozy's Q4_K_M and Q8_0 recipes, including
-/// shape fallbacks (`Q5_0` for `Q4_K`, `Q5_1` for `Q5_K`). Unquantized small/unaligned tensors
+/// Those kernels compute with: what Cozy's Q4_K_M and Q8_0 recipes write, including their
+/// shape fallbacks (`Q5_0` for `Q4_K`, `Q5_1` for `Q5_K`), and older GGUFs' `Q4_0` and `Q4_1`. Unquantized small/unaligned tensors
 /// (`F16`, `F32`, `BF16`) use [`ExecLayout::Plain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GgmlQuant {
     /// `ggml.q8_0`: 32-element blocks, 34-byte structs (`F16` scale + `I8[32]`).
     Q8_0,
+    /// `ggml.q4_0`: 32-element blocks, 18-byte structs (`F16` scale + 32 nibbles).
+    Q4_0,
+    /// `ggml.q4_1`: 32-element blocks, 20-byte structs (`F16` scale and min + 32 nibbles).
+    Q4_1,
     /// `ggml.q5_0`: 32-element blocks, 22-byte structs (Q4_K shape fallback when `ne0 % 256 != 0`).
     Q5_0,
     /// `ggml.q5_1`: 32-element blocks, 24-byte structs (Q5_K shape fallback when `ne0 % 256 != 0`).
@@ -44,6 +48,8 @@ impl GgmlQuant {
     /// All canonical GGML quantization variants in closed order.
     pub const ALL: &'static [Self] = &[
         Self::Q8_0,
+        Self::Q4_0,
+        Self::Q4_1,
         Self::Q5_0,
         Self::Q5_1,
         Self::Q4K,
@@ -55,6 +61,8 @@ impl GgmlQuant {
     pub const fn scheme_name(self) -> &'static str {
         match self {
             Self::Q8_0 => "ggml.q8_0",
+            Self::Q4_0 => "ggml.q4_0",
+            Self::Q4_1 => "ggml.q4_1",
             Self::Q5_0 => "ggml.q5_0",
             Self::Q5_1 => "ggml.q5_1",
             Self::Q4K => "ggml.q4_k",
@@ -63,24 +71,15 @@ impl GgmlQuant {
         }
     }
 
-    /// Parse a canonical GGML scheme name (`ggml.q8_0`, `ggml.q5_0`, `ggml.q5_1`, `ggml.q4_k`,
-    /// `ggml.q5_k`, `ggml.q6_k`).
+    /// Parse a canonical GGML scheme name.
     pub fn from_scheme(scheme: &str) -> Option<Self> {
-        match scheme {
-            "ggml.q8_0" => Some(Self::Q8_0),
-            "ggml.q5_0" => Some(Self::Q5_0),
-            "ggml.q5_1" => Some(Self::Q5_1),
-            "ggml.q4_k" => Some(Self::Q4K),
-            "ggml.q5_k" => Some(Self::Q5K),
-            "ggml.q6_k" => Some(Self::Q6K),
-            _ => None,
-        }
+        Self::ALL.iter().copied().find(|quant| quant.scheme_name() == scheme)
     }
 
     /// Number of logical scalar elements encoded by one GGML block struct (`n` in spec §6).
     pub const fn block_size(self) -> u64 {
         match self {
-            Self::Q8_0 | Self::Q5_0 | Self::Q5_1 => 32,
+            Self::Q8_0 | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 => 32,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
@@ -89,6 +88,8 @@ impl GgmlQuant {
     pub const fn struct_bytes(self) -> u64 {
         match self {
             Self::Q8_0 => 34,
+            Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
             Self::Q4K => 144,

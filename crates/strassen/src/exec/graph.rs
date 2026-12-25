@@ -278,6 +278,8 @@ pub enum WeightEncoding {
     Fp8,
     NvFp4,
     GgmlQ8_0,
+    GgmlQ4_0,
+    GgmlQ4_1,
     GgmlQ5_0,
     GgmlQ5_1,
     GgmlQ4K,
@@ -295,6 +297,8 @@ impl WeightEncoding {
         Self::Fp8,
         Self::NvFp4,
         Self::GgmlQ8_0,
+        Self::GgmlQ4_0,
+        Self::GgmlQ4_1,
         Self::GgmlQ5_0,
         Self::GgmlQ5_1,
         Self::GgmlQ4K,
@@ -313,6 +317,8 @@ impl WeightEncoding {
             Self::Fp8 => "fp8",
             Self::NvFp4 => "nvfp4",
             Self::GgmlQ8_0 => "ggml_q8_0",
+            Self::GgmlQ4_0 => "ggml_q4_0",
+            Self::GgmlQ4_1 => "ggml_q4_1",
             Self::GgmlQ5_0 => "ggml_q5_0",
             Self::GgmlQ5_1 => "ggml_q5_1",
             Self::GgmlQ4K => "ggml_q4k",
@@ -330,6 +336,8 @@ impl WeightEncoding {
             Self::Fp8 => WeightFidelity::Fp8,
             Self::NvFp4 => WeightFidelity::NvFp4,
             Self::GgmlQ8_0 => WeightFidelity::GgmlQ8_0,
+            Self::GgmlQ4_0 => WeightFidelity::GgmlQ4_0,
+            Self::GgmlQ4_1 => WeightFidelity::GgmlQ4_1,
             Self::GgmlQ5_0 => WeightFidelity::GgmlQ5_0,
             Self::GgmlQ5_1 => WeightFidelity::GgmlQ5_1,
             Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
@@ -349,6 +357,8 @@ impl WeightEncoding {
     pub const fn ggml(self) -> Option<GgmlQuant> {
         Some(match self {
             Self::GgmlQ8_0 => GgmlQuant::Q8_0,
+            Self::GgmlQ4_0 => GgmlQuant::Q4_0,
+            Self::GgmlQ4_1 => GgmlQuant::Q4_1,
             Self::GgmlQ5_0 => GgmlQuant::Q5_0,
             Self::GgmlQ5_1 => GgmlQuant::Q5_1,
             Self::GgmlQ4K => GgmlQuant::Q4K,
@@ -473,6 +483,8 @@ impl From<GgmlQuant> for WeightEncoding {
     fn from(quant: GgmlQuant) -> Self {
         match quant {
             GgmlQuant::Q8_0 => Self::GgmlQ8_0,
+            GgmlQuant::Q4_0 => Self::GgmlQ4_0,
+            GgmlQuant::Q4_1 => Self::GgmlQ4_1,
             GgmlQuant::Q5_0 => Self::GgmlQ5_0,
             GgmlQuant::Q5_1 => Self::GgmlQ5_1,
             GgmlQuant::Q4K => Self::GgmlQ4K,
@@ -605,6 +617,8 @@ pub enum WeightFidelity {
     Int8,
     NvFp4,
     GgmlQ8_0,
+    GgmlQ4_0,
+    GgmlQ4_1,
     GgmlQ5_0,
     GgmlQ5_1,
     GgmlQ4K,
@@ -621,6 +635,8 @@ impl WeightFidelity {
             Self::Int8 => WeightFidelityMask::INT8,
             Self::NvFp4 => WeightFidelityMask::NVFP4,
             Self::GgmlQ8_0 => WeightFidelityMask::GGML_Q8_0,
+            Self::GgmlQ4_0 => WeightFidelityMask::GGML_Q4_0,
+            Self::GgmlQ4_1 => WeightFidelityMask::GGML_Q4_1,
             Self::GgmlQ5_0 => WeightFidelityMask::GGML_Q5_0,
             Self::GgmlQ5_1 => WeightFidelityMask::GGML_Q5_1,
             Self::GgmlQ4K => WeightFidelityMask::GGML_Q4K,
@@ -645,7 +661,9 @@ impl WeightFidelityMask {
     pub const GGML_Q5_1: Self = Self(1 << 7);
     pub const GGML_Q5K: Self = Self(1 << 8);
     pub const GGML_Q6K: Self = Self(1 << 9);
-    pub const ANY: Self = Self(0x03FF);
+    pub const GGML_Q4_0: Self = Self(1 << 10);
+    pub const GGML_Q4_1: Self = Self(1 << 11);
+    pub const ANY: Self = Self(0x0FFF);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {

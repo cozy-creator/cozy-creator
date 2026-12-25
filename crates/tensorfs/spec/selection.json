@@ -63,7 +63,8 @@
   {"lanes": ["fp16", "bf16"]}
  ],
  "schemes": [
-  "fp8.rowwise", "fp8.tensorwise", "ggml.q4_k", "ggml.q5_0", "ggml.q5_1", "ggml.q5_k",
-  "ggml.q6_k", "ggml.q8_0", "int8.convrot", "nvfp4", "svdq.nvfp4", "w4a8.convrot"
+  "fp8.rowwise", "fp8.tensorwise", "ggml.q4_0", "ggml.q4_1", "ggml.q4_k", "ggml.q5_0",
+  "ggml.q5_1", "ggml.q5_k", "ggml.q6_k", "ggml.q8_0", "int8.convrot", "nvfp4",
+  "svdq.nvfp4", "w4a8.convrot"
  ]
 }

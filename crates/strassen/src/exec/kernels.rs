@@ -585,6 +585,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
     // Native GGML block-quantized linears (`strassen_ggml_mmvq` for M <= 8 decode, `strassen_ggml_mmq` for M > 8 prefill).
     ggml_linear("cuda_backend::ggml_q8_0_linear", WeightEncoding::GgmlQ8_0),
+    ggml_linear("cuda_backend::ggml_q4_0_linear", WeightEncoding::GgmlQ4_0),
+    ggml_linear("cuda_backend::ggml_q4_1_linear", WeightEncoding::GgmlQ4_1),
     ggml_linear("cuda_backend::ggml_q5_0_linear", WeightEncoding::GgmlQ5_0),
     ggml_linear("cuda_backend::ggml_q5_1_linear", WeightEncoding::GgmlQ5_1),
     ggml_linear("cuda_backend::ggml_q4k_linear", WeightEncoding::GgmlQ4K),
@@ -624,6 +626,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_group_norm", OpTag::GroupNorm, EXACT),
     cpu("cpu_ref_linear", OpTag::Linear, EXACT),
     ggml_cpu("cpu_ref_ggml_q8_0_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ8_0),
+    ggml_cpu("cpu_ref_ggml_q4_0_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_0),
+    ggml_cpu("cpu_ref_ggml_q4_1_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_1),
     ggml_cpu("cpu_ref_ggml_q5_0_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_0),
     ggml_cpu("cpu_ref_ggml_q5_1_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_1),
     ggml_cpu("cpu_ref_ggml_q4k_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ4K),
@@ -661,6 +665,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
     ggml_moe("cuda_backend::ggml_q8_0_moe", WeightEncoding::GgmlQ8_0),
+    ggml_moe("cuda_backend::ggml_q4_0_moe", WeightEncoding::GgmlQ4_0),
+    ggml_moe("cuda_backend::ggml_q4_1_moe", WeightEncoding::GgmlQ4_1),
     ggml_moe("cuda_backend::ggml_q5_0_moe", WeightEncoding::GgmlQ5_0),
     ggml_moe("cuda_backend::ggml_q5_1_moe", WeightEncoding::GgmlQ5_1),
     ggml_moe("cuda_backend::ggml_q4k_moe", WeightEncoding::GgmlQ4K),
@@ -736,6 +742,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
     cpu("cpu_ref_moe", OpTag::Moe, EXACT),
     ggml_cpu("cpu_ref_ggml_q8_0_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ8_0),
+    ggml_cpu("cpu_ref_ggml_q4_0_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_0),
+    ggml_cpu("cpu_ref_ggml_q4_1_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_1),
     ggml_cpu("cpu_ref_ggml_q5_0_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_0),
     ggml_cpu("cpu_ref_ggml_q5_1_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_1),
     ggml_cpu("cpu_ref_ggml_q4k_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ4K),
@@ -743,6 +751,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     ggml_cpu("cpu_ref_ggml_q6k_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ6K),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_embedding", OpTag::Embedding, EXACT) },
     ggml_cpu("cpu_ref_ggml_q8_0_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ8_0),
+    ggml_cpu("cpu_ref_ggml_q4_0_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ4_0),
+    ggml_cpu("cpu_ref_ggml_q4_1_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ4_1),
     ggml_cpu("cpu_ref_ggml_q5_0_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ5_0),
     ggml_cpu("cpu_ref_ggml_q5_1_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ5_1),
     ggml_cpu("cpu_ref_ggml_q4k_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ4K),
@@ -761,6 +771,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_qsa_index_blocks", OpTag::QsaIndexBlocks, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
     ggml_embedding("cuda_backend::ggml_q8_0_embedding", WeightEncoding::GgmlQ8_0),
+    ggml_embedding("cuda_backend::ggml_q4_0_embedding", WeightEncoding::GgmlQ4_0),
+    ggml_embedding("cuda_backend::ggml_q4_1_embedding", WeightEncoding::GgmlQ4_1),
     ggml_embedding("cuda_backend::ggml_q5_0_embedding", WeightEncoding::GgmlQ5_0),
     ggml_embedding("cuda_backend::ggml_q5_1_embedding", WeightEncoding::GgmlQ5_1),
     ggml_embedding("cuda_backend::ggml_q4k_embedding", WeightEncoding::GgmlQ4K),
@@ -1244,6 +1256,27 @@ mod tests {
             out.insert(name, e);
         }
         out
+    }
+
+    /// The loaders take every encoding of `GgmlQuant::ALL`, so each needs its kernels.
+    #[test]
+    fn every_ggml_encoding_that_loads_has_its_kernels() {
+        for &quant in cozytensors::GgmlQuant::ALL {
+            let encoding = WeightEncoding::from(quant);
+            assert_eq!((encoding.ggml(), WeightEncoding::ALL.contains(&encoding)), (Some(quant), true));
+            let mut found: Vec<(&str, OpTag)> =
+                KERNEL_TABLE.iter().filter(|row| row.encoding == EncodingMatch::Exact(encoding)).map(|row| (row.kernel_id, row.op_tag)).collect();
+            for (op, tag) in [("linear", OpTag::Linear), ("moe", OpTag::Moe), ("embedding", OpTag::Embedding)] {
+                let cuda = format!("cuda_backend::{encoding}_{op}");
+                assert_eq!(ggml_kernel(&cuda), Some((encoding, tag)));
+                for name in [cuda, format!("cpu_ref_{encoding}_{op}")] {
+                    let at = found.iter().position(|row| *row == (name.as_str(), tag));
+                    found.remove(at.unwrap_or_else(|| panic!("no row {name}")));
+                }
+            }
+            assert!(found.is_empty(), "{found:?}");
+        }
+        assert_eq!(ggml_kernel("cuda_backend::modulate_linear"), None);
     }
 
     #[test]

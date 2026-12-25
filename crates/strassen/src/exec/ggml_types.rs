@@ -77,6 +77,8 @@ impl GgmlType {
     pub const fn of(encoding: WeightEncoding) -> Option<Self> {
         Some(match encoding.ggml() {
             Some(GgmlQuant::Q8_0) => Self::Q8_0,
+            Some(GgmlQuant::Q4_0) => Self::Q4_0,
+            Some(GgmlQuant::Q4_1) => Self::Q4_1,
             Some(GgmlQuant::Q5_0) => Self::Q5_0,
             Some(GgmlQuant::Q5_1) => Self::Q5_1,
             Some(GgmlQuant::Q4K) => Self::Q4K,
