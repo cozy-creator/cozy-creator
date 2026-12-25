@@ -5799,6 +5799,7 @@ impl<'p> Net<'p> {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots: None,
                 shared_weights,
             },
             vec![x.id],
