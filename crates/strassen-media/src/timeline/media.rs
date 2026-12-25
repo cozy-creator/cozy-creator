@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 
 use super::{Kind, Plan, Rate};
 use crate::mux::{ffmpeg_file_arg, reject_if_symlink, run_ffmpeg_checked};
-use crate::{MediaError, Mp4Probe, Mp4Reader, Result, ffmpeg_input_args, ffmpeg_passthrough_args};
+use crate::{
+    MediaError, Mp4Probe, Mp4Reader, Rational, Result, ffmpeg_input_args, ffmpeg_passthrough_args,
+};
 
 struct Clip {
     path: PathBuf,
     meta: Mp4Probe,
-    pts: Vec<f64>, // seconds from first picture
+    frames: u32,
+    matches_clock: bool,
 }
 
 impl Clip {
-    fn read(path: &Path) -> Result<Self> {
+    fn read(path: &Path, fps: Rate) -> Result<Self> {
         if !path.is_file() {
             return Err(MediaError::Config(format!("No local video at {}", path.display())));
         }
@@ -26,36 +29,29 @@ impl Clip {
         if !pts.windows(2).all(|t| t[0] < t[1]) {
             return Err(MediaError::Geometry("Expected increasing video timestamps.".into()));
         }
-        Ok(Self { path: path.to_owned(), meta, pts })
-    }
-
-    fn frames(&self) -> u32 {
-        self.pts.len() as u32
+        // Drop per-frame metadata before probing the next window.
+        let frames = pts.len() as u32;
+        let seconds = f64::from(fps.den) / f64::from(fps.num);
+        let tick = f64::from(meta.time_base.0) / f64::from(meta.time_base.1.max(1));
+        let tolerance = tick.min(seconds / 4.0) + 0.000_002;
+        let matches_clock = meta.duration_secs.is_some_and(|duration| {
+            pts.into_iter()
+                .chain([duration])
+                .enumerate()
+                .all(|(n, time)| (time - n as f64 * seconds).abs() <= tolerance)
+        });
+        Ok(Self { path: path.to_owned(), meta, frames, matches_clock })
     }
 
     fn check(&self, fps: Rate, end: u32) -> Result<()> {
-        if end > self.frames() {
+        if end > self.frames {
             return Err(MediaError::Geometry(format!(
                 "Requested through frame {end} (exclusive), but {} has only {} frames.",
                 self.path.display(),
-                self.frames()
+                self.frames
             )));
         }
-        let duration = self
-            .meta
-            .duration_secs
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .ok_or_else(|| MediaError::Geometry("The video duration is unknown.".into()))?;
-        let seconds = f64::from(fps.den) / f64::from(fps.num);
-        let tick = f64::from(self.meta.time_base.0) / f64::from(self.meta.time_base.1.max(1));
-        let tolerance = tick.min(seconds / 4.0) + 0.000_002;
-        if self
-            .pts
-            .iter()
-            .chain([&duration])
-            .enumerate()
-            .any(|(n, &time)| (time - n as f64 * seconds).abs() > tolerance)
-        {
+        if !self.matches_clock {
             return Err(MediaError::Geometry(format!(
                 "{} is not a constant {}/{} fps video. Conform it before editing.",
                 self.path.display(),
@@ -83,15 +79,14 @@ impl Plan {
         if self.source.is_some() != source.is_some() {
             return Err(MediaError::Config("Resolve exactly the timeline's pinned source.".into()));
         }
-        let source = source.map(Clip::read).transpose()?;
+        let source = source.map(|p| Clip::read(p, self.fps)).transpose()?;
         let (width, height) = source.as_ref().map_or((0, 0), |s| (s.meta.width, s.meta.height));
         let mut run = Prepared { plan: self.clone(), source, width, height, warnings: vec![] };
         if let (Some(src), Some(pin)) = (&run.source, &self.source) {
-            if pin.end > src.frames() {
+            if pin.end > src.frames {
                 return Err(MediaError::Geometry(format!(
                     "Source out {} exceeds the video's {} frames.",
-                    pin.end,
-                    src.frames()
+                    pin.end, src.frames
                 )));
             }
             if run.original().is_none() {
@@ -127,6 +122,19 @@ fn check_canvas(meta: &Mp4Probe) -> Result<()> {
     Ok(())
 }
 
+// "format=yuv420p" alone compresses full-range sources to limited values.
+// Restoring a tag after that conversion cannot restore the original pixels.
+fn color(meta: &Mp4Probe) -> (&str, &str) {
+    let range = if meta.color_range.as_deref() == Some("pc") { "full" } else { "limited" };
+    let matrix = match meta.color_space.as_deref() {
+        Some("bt470bg" | "smpte170m") => "smpte170m",
+        Some("bt2020nc" | "bt2020c") => "bt2020",
+        Some(m @ ("bt709" | "smpte240m" | "fcc")) => m,
+        _ => meta.untagged_colors(),
+    };
+    (range, matrix)
+}
+
 #[derive(Clone, Copy)]
 struct Piece<'a> {
     clip: &'a Clip,
@@ -141,7 +149,7 @@ impl Prepared {
         let [w] = self.plan.windows.as_slice() else {
             return None;
         };
-        (w.kind == Kind::Keep && w.result_start == 0 && w.result_end == source.frames())
+        (w.kind == Kind::Keep && w.result_start == 0 && w.result_end == source.frames)
             .then_some(source.path.as_path())
     }
 
@@ -188,7 +196,7 @@ impl Prepared {
         }
         let clips = results
             .iter()
-            .map(|p| p.as_deref().map(Clip::read).transpose())
+            .map(|p| p.as_deref().map(|p| Clip::read(p, self.plan.fps)).transpose())
             .collect::<Result<Vec<_>>>()?;
         let canvas = self
             .source
@@ -255,6 +263,7 @@ fn encode(
         Ok(())
     };
     let tick = format!("{}/{}", fps.den, fps.num);
+    let (dst_range, dst_matrix) = color(canvas);
     let mut graph = Vec::new();
     let mut concat = String::new();
     let mut count = 0u32;
@@ -262,6 +271,7 @@ fn encode(
         add(&piece.clip.path)?;
         let (w, h) = (canvas.width, canvas.height);
         let meta = &piece.clip.meta;
+        let (range, matrix) = color(meta);
         let fit = if (w, h) != (meta.width, meta.height) {
             // H3 rounds its native canvas to a 32-pixel grid. A different shot
             // orientation is not a sizing error to hide by cropping arbitrarily.
@@ -274,14 +284,14 @@ fn encode(
                     i + 1
                 )));
             }
-            format!(
-                "scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},"
-            )
+            ":force_original_aspect_ratio=increase"
         } else {
-            String::new()
+            ""
         };
         graph.push(format!(
-            "[{i}:v:0]trim=start_frame={}:end_frame={},settb={tick},setpts=N,{fit}setsar=1,format=yuv420p[v{i}]",
+            "[{i}:v:0]trim=start_frame={}:end_frame={},settb={tick},setpts=N,\
+             scale={w}:{h}{fit}:flags=lanczos:in_range={range}:out_range={dst_range}:\
+             in_color_matrix={matrix}:out_color_matrix={dst_matrix},crop={w}:{h},setsar=1,format=yuv420p[v{i}]",
             piece.start, piece.end
         ));
         concat.push_str(&format!("[v{i}]"));
@@ -293,7 +303,7 @@ fn encode(
     if let [p] = audio
         && p.clip.meta.has_audio
         && p.start == 0
-        && p.end == p.clip.frames()
+        && p.end == p.clip.frames
         && p.clip.meta.picture_from_s == 0.0
         && p.clip.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
     {
@@ -302,9 +312,10 @@ fn encode(
     } else if audio.iter().any(|p| p.clip.meta.has_audio) {
         let rate = canvas.audio_sample_rate.unwrap_or(48000);
         let layout = if canvas.audio_channels == Some(1) { "mono" } else { "stereo" };
-        let samples = |n: u32| {
-            (f64::from(n) * f64::from(fps.den) * f64::from(rate) / f64::from(fps.num)).round()
-                as u64
+        let cadence = Rational::new(fps.den.into(), fps.num.into())?
+            .checked_mul(Rational::from_int(rate.into()))?;
+        let samples = |n: u32| -> Result<i64> {
+            Ok(cadence.checked_mul(Rational::from_int(n.into()))?.round_ties_to_even())
         };
         let mut input = video.len();
         let mut concat = String::new();
@@ -312,12 +323,13 @@ fn encode(
         for (i, p) in audio.iter().enumerate() {
             let end = frame + (p.end - p.start);
             // Round cumulative endpoints exactly once across the whole output.
-            let len = samples(end) - samples(frame);
-            let start =
-                samples(p.start) + (p.clip.meta.picture_from_s * f64::from(rate)).round() as u64;
+            let len = samples(end)? - samples(frame)?;
             if p.clip.meta.has_audio {
                 add(&p.clip.path)?;
-                let stop = start + len;
+                let overflow = || MediaError::Geometry("Audio timestamp overflow.".into());
+                let offset = (p.clip.meta.picture_from_s * f64::from(rate)).round() as i64;
+                let start = samples(p.start)?.checked_add(offset).ok_or_else(overflow)?;
+                let stop = start.checked_add(len).ok_or_else(overflow)?;
                 graph.push(format!(
                     "[{input}:a:0]aresample={rate}:first_pts=0,aformat=channel_layouts={layout},apad=whole_len={stop},atrim=start_sample={start}:end_sample={stop},asetpts=PTS-STARTPTS[a{i}]"
                 ));
@@ -356,7 +368,7 @@ fn encode(
         ("-color_trc", &canvas.color_transfer),
         ("-color_range", &canvas.color_range),
     ] {
-        if let Some(value) = tag {
+        if let Some(value) = tag.as_ref().filter(|s| s.as_str() != "gbr") {
             args.push(flag.into());
             args.push(value.into());
         }
@@ -365,9 +377,9 @@ fn encode(
     publish(output, |temp| {
         args.push(ffmpeg_file_arg(temp)?);
         run_ffmpeg_checked(&args.iter().map(OsString::as_os_str).collect::<Vec<&OsStr>>())?;
-        let result = Clip::read(temp)?;
+        let result = Clip::read(temp, fps)?;
         result.check(fps, count)?;
-        if result.frames() != count
+        if result.frames != count
             || (result.meta.width, result.meta.height) != (canvas.width, canvas.height)
         {
             return Err(MediaError::Geometry("Unexpected delivery length or dimensions.".into()));
@@ -375,3 +387,6 @@ fn encode(
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests;
