@@ -1950,6 +1950,7 @@ components:
         drive_bytes_per_s: {type: number, description: "What its downloads read off its datacenter's NFS drive, bytes a second, once 1 GiB came; 0 before; absent: it has no drive (cl-1282)."}
         serving_gpus: {type: integer, format: int32, minimum: 0, description: The most GPUs side by side in service.}
         nvlink: {type: boolean, description: Its GPUs talk over NVLink.}
+        files_memory_bytes: {type: integer, description: "The most room one run of an encrypted project may take for its files, on a machine that keeps them only in memory."}
         ahead:
           type: array
           items: {$ref: '#/components/schemas/RunState'}

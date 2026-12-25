@@ -38,14 +38,19 @@ use crate::{machines::Machines, project::Project};
 /// What Calcifer's log says of its predictions (cl-1123): each guess round, each box's guess, each list sent and how long each took.
 pub(crate) const TARGET: &str = "cozy.prefetch";
 
-/// A prediction's line about the project in `folder` (its readable folder): Calcifer's log names an unencrypted project's folder and
-/// boxes, and nothing of an encrypted one, whose line goes to its own log in its vault, kept only for a test's diagnostics
-/// (`private_io::diagnose`): a locked project leaves nothing of itself in Calcifer's (cl-1123).
+/// Whether Calcifer's log may name the project in `dir` (its readable folder) and what's in it: never an encrypted one, which leaves
+/// nothing of itself there once it's locked (cl-1123).
+pub(crate) fn named(dir: &std::path::Path) -> bool {
+    crate::project::vault::ordinary_storage(dir) && !crate::project::vault::encrypted_within(dir)
+}
+
+/// A prediction's line about the project in `folder` (its readable folder). An encrypted one's (`named`) goes to its own log in its
+/// vault, kept only for a test's diagnostics (`private_io::diagnose`).
 pub(crate) fn say(folder: &str, line: impl FnOnce() -> String) {
     let dir = std::path::Path::new(folder);
-    match !crate::project::vault::ordinary_storage(dir) || crate::project::vault::encrypted_within(dir) {
-        true => crate::private_io::diagnose(dir, line),
-        false => tracing::info!(target: TARGET, "{}", line()),
+    match named(dir) {
+        false => crate::private_io::diagnose(dir, line),
+        true => tracing::info!(target: TARGET, "{}", line()),
     }
 }
 

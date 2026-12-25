@@ -391,6 +391,13 @@ impl Machines {
         entry.heard = Some(crate::store::now_ms());
     }
 
+    /// `record_test_frame` of a machine whose Status stream is open.
+    #[cfg(test)]
+    pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
+        self.record_test_frame(name, frame);
+        lock(&self.seen).get_mut(name).expect("just recorded").streaming = true;
+    }
+
     /// The time left of downloads `ids` on `machine`, the longest, as its Status says them (cl-1205): what a run waiting on them waits
     /// at least. None: none of them says one.
     pub(crate) fn downloads_left_ms(&self, machine: &str, ids: &[String]) -> Option<f64> {
@@ -2103,6 +2110,7 @@ impl Machines {
         let working = || self.calcifer.project_store(project).and_then(|store| store.working("local")).is_ok_and(|n| n > 0);
         while working() {
             let scoped = (|| {
+                self.calcifer.owner_of(project).filter(|owner| owner.in_place())?;
                 let store = self.calcifer.project_store(project).ok()?;
                 let (id, root) = store.execution_scope();
                 let scope = crate::private_io::scope_for_project(id, root).ok()?;
