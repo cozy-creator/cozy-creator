@@ -1301,7 +1301,8 @@ pub struct Frame {
     pub position: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
-    /// What `position` counts: empty for steps, `tokens` for a decode's, whose `total` is only its cap.
+    /// What `position` counts: empty for steps, which alone time the run and are where it can pause; `tokens` for a decode's, whose
+    /// `total` is only its cap; anything else (`slices`) is its stage's share.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unit: String,
     #[serde(skip_serializing_if = "Option::is_none")]

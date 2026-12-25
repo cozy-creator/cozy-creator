@@ -145,4 +145,7 @@ fn main() {
     let ratios = serde_json::to_string(&tool::STANDARD_RATIOS).expect("strings");
     println!("\n/** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */");
     println!("export const STANDARD_RATIOS: readonly string[] = {ratios}");
+    let always = serde_json::to_string(tool::RUNTIME_ENVELOPE_FIELDS).expect("strings");
+    println!("\n/** What every run takes without its function declaring it (`tool::RUNTIME_ENVELOPE_FIELDS`). */");
+    println!("export const RUNTIME_ENVELOPE_FIELDS: readonly string[] = {always}");
 }

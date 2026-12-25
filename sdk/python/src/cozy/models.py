@@ -736,7 +736,6 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateRegionsItem]
-    prompt_drafting: bool
     guidance: float | None
     negative_prompt: str | None
     edit_frame: None | Flux3KleinGenerateEditFrame
@@ -766,7 +765,6 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
-    prompt_drafting: bool
     edit_frame: None | Flux3KleinGenerateTurboEditFrame
 
 
@@ -794,7 +792,6 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     seed: int | None
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
-    prompt_drafting: bool
     edit_frame: None | Flux3KleinImageEditFrame
 
 

@@ -6,6 +6,9 @@ use cozy_plugin_spec::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The language models that run: `qwen-lm` has a loader for each and no other (its `ARCHITECTURES`), and every chat package runs them all.
+pub const LANGUAGE_MODELS: &[&str] = &["cozy.qwen3.lm/1", "cozy.qwen3_vl.lm/1", "cozy.qwen3_5.lm/1", "cozy.qwen4.lm/1"];
+
 /// Normalized `[0, 1]` crop/outpaint rectangle for localized in-place editing (`<edit:name>`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditFrame {

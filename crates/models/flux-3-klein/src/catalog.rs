@@ -32,8 +32,6 @@ pub struct GenerateInput {
     pub steps: Option<i64>,
     #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
-    #[cozy(default = true)]
-    pub prompt_drafting: bool,
     #[cozy(omissible, ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
@@ -57,8 +55,6 @@ pub struct GenerateTurboInput {
     pub steps: Option<i64>,
     #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
-    #[cozy(default = true)]
-    pub prompt_drafting: bool,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
@@ -79,8 +75,6 @@ pub struct ImageInput {
     pub boxes: BTreeMap<String, Vec<f64>>,
     #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
-    #[cozy(default = true, advanced, hidden)]
-    pub prompt_drafting: bool,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }

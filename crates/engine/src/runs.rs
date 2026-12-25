@@ -4076,7 +4076,7 @@ mod model_need_tests {
                     }).collect(),
                     ..Default::default()
                 },
-                arch: "test.weights/1".into(),
+                arch: "cozy.unrecognized/1".into(),
                 groups: [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 2 * 4096 })].into(),
                 tensor_groups: vec![0; tensors.len()],
             }).collect();
@@ -4577,6 +4577,63 @@ mod model_need_tests {
         assert_eq!(said.matches("acme/encoder@1.0 in q3_k can't run").count(), 1, "{said}");
     }
 
+    /// A chat says which language models it runs: another is refused when its header is here, before its weights. One that nobody recognized may be one.
+    #[test]
+    fn a_language_model_of_another_kind_is_refused_before_its_weights_come() {
+        use tensorfs::format::{Model, Tree};
+        let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [runs, names_a_part] = ["_/qwen4", "_/qwen3"].map(|package| local_package(&dir.path().join(package), package));
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let mut model = Model::new("acme/chat");
+        let (other, runs_here) = ("cozy.qwen4_hf.mm/1", "cozy.qwen4.lm/1");
+        let releases: [(&str, &[(&str, &str, bool)]); 7] = [
+            ("1.0", &[("model", other, true)]), ("2.0", &[("model", runs_here, true)]), ("3.0", &[("model", "cozy.unrecognized/1", true)]),
+            ("4.0", &[("model", "cozy.metadata/1", false), ("text_encoder", runs_here, true)]), ("5.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
+            ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]), ("7.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
+        ];
+        let [(header, weights), ..] = releases.map(|(release, parts)| {
+            let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
+            let parts = (0..).zip(parts).map(|(chunk, (name, arch, filled))| {
+                let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
+                let component = Component { name: (*name).into(), class: ClassRef::new("test", "1", "Weights"), tensors: filled.then_some(tensor).into_iter().collect(), ..Default::default() };
+                let groups = filled.then_some((0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })).into_iter().collect();
+                ComponentV2 { component, arch: (*arch).into(), groups, tensor_groups: filled.then_some(0).into_iter().collect() }
+            }).collect::<Vec<_>>();
+            let header = Header::new_v2(vec![weights.clone(); parts.len()], None, parts, Default::default()).unwrap();
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = hub.put_tree(&Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            model.set_lane(release, "bf16", tree.clone());
+            model.add_checkpoint(tree);
+            (header, weights)
+        });
+        hub.update_ref("acme/chat", |_| Some(model)).unwrap();
+        let ask_of = |runs: &Arc<Runs>, release: &str, parts: &[&str]| {
+            let components = parts.iter().map(|part| part.to_string()).collect();
+            let chosen = stored::ModelChoice { release: release.into(), lane: "bf16".into(), model: "acme/chat".into(), components, ..local_choice("model", "", &[]) };
+            let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+            let said = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            prepare(runs, Spec { hub: Some(source), ..asked_of("write", said, &[chosen], (true, "")) })
+        };
+        let ask = |release: &str, parts: &[&str]| ask_of(&runs, release, parts);
+        let refused = ask("1.0", &[]).unwrap_err();
+        assert_eq!(refused.code, "model_arch_unsupported");
+        let says = "acme/chat@1.0 in bf16 can't run: its model is of a kind that this version of Cozy can't run here. Take openuncensored/qwen4-";
+        assert!(refused.message.starts_with(says) && refused.message.ends_with(" instead"), "{}", refused.message);
+        let store = runs.publisher.store();
+        assert!(store.holds(&header) && !store.holds(&weights));
+        ask("2.0", &[]).unwrap();
+        ask("3.0", &[]).unwrap();
+        // Only parts with weights count. Qwen4's chat takes whichever part it can load, unless the person names one; Qwen3's takes `model`.
+        ask("4.0", &[]).unwrap();
+        ask("5.0", &[]).unwrap();
+        assert!(ask("6.0", &[]).unwrap_err().message.contains("can't run: none of its parts is of a kind that this version of Cozy can run here."));
+        assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
+        assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
+        ask_of(&names_a_part, "2.0", &[]).unwrap();
+    }
+
     /// A model's file from before its conversion is no answer any more: the Hub is asked for the one it has now. Where there is none, a
     /// run is refused before any weights come, and says of which model.
     #[test]
@@ -4716,6 +4773,14 @@ mod model_need_tests {
         runs.warm_models("actor", &run, &asked_of("", json!({}), std::slice::from_ref(&chosen), (true, "")), &|_, _, _| {}, &runs.service.engine.stoppable(&run)).unwrap();
         assert_eq!(made(), 1);
         assert_eq!(refused(), ("model_encoding_unsupported", says));
+
+        // The same file, said to be a kind of model that a chat doesn't run.
+        let chat = local_package(&dir.path().join("chat"), "_/qwen4");
+        let other = stored::ModelChoice { source: chosen.source, archs: [("*".into(), "alice/chat/1".into())].into(), ..local_choice("model", "", &[]) };
+        let said = json!({"messages": [{"role": "user", "content": "Hello"}]});
+        let refused = prepare(&chat, asked_of("write", said, &[other], (true, ""))).unwrap_err();
+        let says = format!("{origin}/toy.gguf can't run: its model is of a kind that this version of Cozy can't run here. Take ");
+        assert!(refused.code == "model_arch_unsupported" && refused.message.starts_with(&says), "{}: {}", refused.code, refused.message);
     }
 
     #[test]
