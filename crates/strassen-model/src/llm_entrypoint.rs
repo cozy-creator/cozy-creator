@@ -733,7 +733,7 @@ pub async fn run_llm_text_entrypoint(
 // ============================================================================
 
 /// Parse an optional wire `draft_policy` (`"auto"`, `"off"`, or `"force:1..16"`), defaulting to
-/// [`DraftPolicy::Auto`] (Owner decision 2026-12-22).
+/// [`DraftPolicy::Auto`].
 pub fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<DraftPolicy, ModelError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(DraftPolicy::Auto);
