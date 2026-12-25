@@ -837,9 +837,6 @@ pub struct RunSpec {
     /// preserves full backward compatibility over wire and persisted state.
     #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
     pub priority: RequestPriority,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
@@ -1506,6 +1503,9 @@ pub struct EstimateJob {
     /// its size (`estimate::Shape`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub formula_at: Vec<(JobSize, f64)>,
+    /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_bytes: u64,
     /// Scheduling priority class for unified `api::estimate::plan_queue` Tier 0/1/2 modeling (`cl-1443`).
     #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
     pub priority: RequestPriority,
@@ -1685,7 +1685,8 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_disk_full` (its weights,
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_memory_small` (its files, which
+    /// an encrypted project keeps only in memory there: `StatusFrame::files_memory_bytes`), `machine_disk_full` (its weights,
     /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Reason>,
@@ -1837,6 +1838,10 @@ pub struct StatusFrame {
     /// Probed GPU-to-GPU interconnect class (reported once from startup NVML topology probe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interconnect: Option<InterconnectClass>,
+    /// The most memory the files of one run of an encrypted project may take, which a rental keeps only there (cl-1585). None: they
+    /// lie in the project itself, on a person's own computer, or it doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_memory_bytes: Option<u64>,
     /// The caller's lists' items (`PUT /v1/upcoming`, `/v1/prepare`), each as its run stands: ready once it succeeded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<RunState>,

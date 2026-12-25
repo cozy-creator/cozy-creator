@@ -386,10 +386,6 @@ pub struct Start {
     /// for the desktop to draw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_pace: Option<DisplayPace>,
-    /// A dev machine (`dev = true` in its config.toml): the Runtime audits its CUDA graphs'
-    /// replays against their calls as written.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub dev: bool,
     /// Optional path to a sandboxed WebAssembly Component Model package (`module.wasm`) hosted by
     /// `cozy-runtime` via `wasmtime`. When set, invocations execute inside the Wasm sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,7 +409,6 @@ impl Default for Start {
             shared: false,
             display_limit: Vec::new(),
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         }
@@ -681,10 +676,6 @@ pub struct Invoke {
     /// (`Invoke.sources`) mapped during this invocation (`tfs-315`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub store_leases: Vec<String>,
-    /// Strict live `StepVerifier` qualification mode (`--verify-plan`): fail the invocation on any
-    /// plan drift or verifier build error instead of logging in `ObserveOnly` mode.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub verify_plan: bool,
     /// Rank 0 goes on with a paused call (`cr-497`): the state it paused with immediately follows this frame via
     /// `platform::shm::send_slab_fd`, and front-end encoding is skipped.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1163,12 +1154,6 @@ pub struct Metrics {
     pub started_unix: Option<f64>,
     pub gpu_count: Option<u32>,
     pub shape_cell: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_mismatches: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_checked_steps: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_mode: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub planned_kernel_counts: BTreeMap<String, usize>,
 }
@@ -2465,21 +2450,6 @@ mod tests {
         assert_eq!((&json["event"], &json["comm_id"], &json["comm_generation"], &json["gpu_uuid"], &json["worker_incarnation"]), (&Value::from("nccl_init_failed"), &Value::from(17), &Value::from(3), &Value::from("GPU-2"), &Value::from(9)));
         let dec: Frame = serde_json::from_slice(&wire).expect("decode nccl_init_failed");
         assert_eq!((dec.event, dec.comm_id, dec.comm_generation, dec.gang_gpus, dec.detail.as_str(), dec.hello.gpu_uuid.as_str(), dec.hello.worker_incarnation), (Some(Event::NcclInitFailed), 17, 3, gang, "ncclCommInitRankConfig timeout", "GPU-2", 9));
-    }
-
-    #[test]
-    fn metrics_plan_verification_fields_roundtrip() {
-        let m = Metrics {
-            plan_verification_mismatches: Some(1),
-            plan_verification_checked_steps: Some(3),
-            plan_verification_mode: Some("observe_only".into()),
-            ..Metrics::default()
-        };
-        let wire = serde_json::to_vec(&m).expect("encode metrics");
-        let dec: Metrics = serde_json::from_slice(&wire).expect("decode metrics");
-        assert_eq!(dec.plan_verification_mismatches, Some(1));
-        assert_eq!(dec.plan_verification_checked_steps, Some(3));
-        assert_eq!(dec.plan_verification_mode.as_deref(), Some("observe_only"));
     }
 }
 

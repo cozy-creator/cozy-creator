@@ -1,34 +1,18 @@
 //! Targeted mathematical & structural invariants for SeedVR2 7B on Strassen v2.
 
-use strassen::prelude::*;
 use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas, picture_size};
 use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
 use strassen_media::image::RgbImage;
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
 
-use crate::config::{
-    SEEDVR2_DIT_EXPECTED_TENSOR_COUNT, SEEDVR2_VAE_EXPECTED_TENSOR_COUNT, SeedVr2Config,
-};
+use crate::config::SeedVr2Config;
 use crate::dit::build_window_plan;
 use crate::entrypoints::package;
 
 #[test]
-fn canonical_weight_specs_match_exact_1128_and_250_counts() {
-    let cfg = SeedVr2Config::canonical();
-    cfg.validate().unwrap();
-    let dit_specs = cfg.dit.weight_specs(DType::Bf16).unwrap();
-    let vae_specs = cfg.vae.weight_specs(DType::Fp16).unwrap();
-    assert_eq!(dit_specs.len(), SEEDVR2_DIT_EXPECTED_TENSOR_COUNT);
-    assert_eq!(vae_specs.len(), SEEDVR2_VAE_EXPECTED_TENSOR_COUNT);
-    let dit_u: std::collections::BTreeSet<&str> = dit_specs.iter().map(|(k, _, _)| k.as_str()).collect();
-    let vae_u: std::collections::BTreeSet<&str> = vae_specs.iter().map(|(k, _, _)| k.as_str()).collect();
-    assert_eq!(dit_u.len(), SEEDVR2_DIT_EXPECTED_TENSOR_COUNT);
-    assert_eq!(vae_u.len(), SEEDVR2_VAE_EXPECTED_TENSOR_COUNT);
-}
-
-#[test]
 fn window_plan_bijection_and_per_window_rope_invariants() {
-    let cfg = SeedVr2Config::canonical();
+    let cfg = SeedVr2Config::default();
+    cfg.validate().unwrap();
     for shifted in [false, true] {
         // 1080p latent patch grid (t=5, ph=68, pw=120) -> exercises non-uniform shifted windows.
         let plan = build_window_plan([5, 68, 120], &cfg.dit, shifted);

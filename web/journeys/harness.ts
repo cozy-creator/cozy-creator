@@ -4,12 +4,18 @@ import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import type { ModelTarget } from "../../sdk/ts/src/models.gen"
 
 export const SCRATCH_PREFIX = "_journey_"
 export const COZY_BIN = process.env.COZY_BIN ?? "cozy"
 export const GPU_MACHINE = process.env.COZY_JOURNEY_MACHINE ?? "local"
-export const IMAGE_TOOL = process.env.COZY_JOURNEY_IMAGE_TOOL ?? "flux.3-klein/image"
-export const VIDEO_TOOL = process.env.COZY_JOURNEY_VIDEO_TOOL ?? "ltx-2.5/generate"
+/** The tools the journeys use. One that leaves the catalog no longer typechecks here. */
+const TOOLS = { image: "flux.3-klein/image", video: "minimax-h3/generate", videoEdit: "minimax-h3/edit", chat: "qwen3.5/write", ask: "qwen4/ask" } as const satisfies Record<string, ModelTarget>
+export const IMAGE_TOOL = process.env.COZY_JOURNEY_IMAGE_TOOL ?? TOOLS.image
+export const VIDEO_TOOL = process.env.COZY_JOURNEY_VIDEO_TOOL ?? TOOLS.video
+export const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? TOOLS.chat
+export const VIDEO_EDIT_TOOL = TOOLS.videoEdit
+export const ASK_TOOL = TOOLS.ask
 
 export interface CanvasInspectionHandle {
   camera(): { x: number; y: number; zoom: number }

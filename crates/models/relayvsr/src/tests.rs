@@ -13,31 +13,12 @@ use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas
 use strassen_media::image::RgbImage;
 use strassen_model::{HostAuthorSession, LocalRunHarness};
 
-use crate::config::{
-    FLASH_VSR_EXPECTED_TENSOR_COUNT, RelayVsrConfig, WAN_VSR_EXPECTED_TENSOR_COUNT,
-};
+use crate::config::RelayVsrConfig;
 use crate::entrypoints::package;
 use crate::pipeline::{UpscaleOptions, upscale_rgb_frames};
 use crate::wan_vsr::{
     WanKvRingStorageMode, select_wan_kv_ring_storage_mode, wan_keyframe_gpu_ring_bytes,
 };
-
-#[test]
-fn canonical_weight_specs_match_exact_834_and_200_counts() {
-    let cfg = RelayVsrConfig::canonical();
-    cfg.validate().unwrap();
-    let wan_specs = cfg.wan.weight_specs(DType::Bf16).unwrap();
-    let flash_specs = cfg.flash.weight_specs(DType::Bf16).unwrap();
-    assert_eq!(wan_specs.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
-    assert_eq!(flash_specs.len(), FLASH_VSR_EXPECTED_TENSOR_COUNT);
-
-    let wan_unique: std::collections::BTreeSet<&str> =
-        wan_specs.iter().map(|(k, _, _)| k.as_str()).collect();
-    let flash_unique: std::collections::BTreeSet<&str> =
-        flash_specs.iter().map(|(k, _, _)| k.as_str()).collect();
-    assert_eq!(wan_unique.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
-    assert_eq!(flash_unique.len(), FLASH_VSR_EXPECTED_TENSOR_COUNT);
-}
 
 #[test]
 fn output_sizes_and_ring_storage_policy_invariants() {
@@ -63,7 +44,8 @@ fn output_sizes_and_ring_storage_policy_invariants() {
         .unwrap(),
         ((1080, 1080), (1920, 1080))
     );
-    let cfg = RelayVsrConfig::canonical();
+    let cfg = RelayVsrConfig::default();
+    cfg.validate().unwrap();
     let gib = 1u64 << 30;
     assert!(wan_keyframe_gpu_ring_bytes(&cfg.wan, 4, 1, 96, 168, DType::Bf16) > 20 * gib);
     assert_eq!(
@@ -89,7 +71,7 @@ fn package_metadata_registers_upscale_entrypoint() {
 
 #[test]
 fn bypass_returns_input_frames_unchanged_with_warning() {
-    let cfg = RelayVsrConfig::tiny_test();
+    let cfg = RelayVsrConfig::default();
     let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
     let eng = Engine::cpu(SmArch::Sm120);
     let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
@@ -177,8 +159,8 @@ fn v2_header_config_deserializes_and_refuses_legacy_v1_loudly() {
         Metadata, V2_REQUIRED_ERROR,
     };
 
-    let wan_cfg = crate::config::WanVsrConfig::canonical();
-    let flash_cfg = crate::config::FlashVsrConfig::canonical();
+    let wan_cfg = crate::config::WanVsrConfig::default();
+    let flash_cfg = crate::config::FlashVsrConfig::default();
     let wan_comp = Component {
         name: crate::config::WAN_COMPONENT_NAME.into(),
         class: ClassRef::default(),

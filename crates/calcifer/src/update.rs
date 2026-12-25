@@ -147,6 +147,15 @@ pub(crate) fn other_version(package: &str, name: &str, version: &str, peer: bool
     }
 }
 
+/// The updates of one machine's software that a person asked.
+#[derive(Default)]
+pub(crate) struct ByHand {
+    /// Held while one is recorded.
+    pub(crate) turn: tokio::sync::Mutex<()>,
+    /// When the last one was asked, and its key: one asked before it that is ready later isn't done.
+    last: tokio::sync::watch::Sender<Option<(Instant, String)>>,
+}
+
 impl Machines {
     /// Whether `e` from [`Machines::current`] means no release could be reached.
     pub(crate) fn unpublished(e: &Error) -> bool {
@@ -227,6 +236,10 @@ impl Machines {
         crate::private_io::context(None, self.update_independent(Instant::now(), key, text, ask)).await
     }
 
+    pub(crate) fn hand(&self, name: &str) -> Arc<ByHand> {
+        crate::machines::lock(&self.by_hand).entry(name.to_owned()).or_default().clone()
+    }
+
     pub(crate) async fn update_independent(self: &Arc<Self>, at: Instant, key: &str, text: &str, ask: MachineUpdate) -> Result<(Updating, bool), Error> {
         wire::local_usable(text)?;
         if let Some(row) = self.store().keyed(key).map_err(internal)? {
@@ -250,12 +263,9 @@ impl Machines {
         };
         let flagless = asked.is_empty() && ask.gpu_memory_limit.is_none() && ask.mode.is_none();
         let by_hand = !crate::rc::calcifers(key) && (flagless || !asked.is_empty());
-        let superseded = |last: Option<&(Instant, String)>| match last {
-            Some((later, by)) if *later > at && by != key => {
-                Err(Error::new(Kind::Conflict, "update_superseded", format!("{} got a later update meanwhile, so this one wasn't done.", m.name)))
-            }
-            _ => Ok(()),
-        };
+        let hand = self.hand(&m.name);
+        let later = |last: &Option<(Instant, String)>| last.as_ref().is_some_and(|(last, by)| *last > at && by != key);
+        let superseded = || Error::new(Kind::Conflict, "update_superseded", format!("{} got a later update meanwhile, so this one wasn't done.", m.name));
         // The cozy `cozy update` installed here and `local` has not moved to yet: it goes with the
         // update, unless another `cozy` is named.
         let mut placed = placed(self, &m).await;
@@ -296,10 +306,12 @@ impl Machines {
         let settings = ask.gpu_memory_limit.is_some() || ask.mode.is_some();
         if asked.is_empty() && placed.is_none() && !settings {
             if let Some(None) = crate::rc::hold_of(key, "", flagless) {
-                let mut last = self.by_hand.lock().await;
-                superseded(last.get(&m.name))?;
+                let _turn = hand.turn.lock().await;
+                if later(&hand.last.borrow()) {
+                    return Err(superseded());
+                }
                 self.set_hold(&m.name, None);
-                last.insert(m.name.clone(), (at, key.to_owned()));
+                hand.last.send_replace(Some((at, key.to_owned())));
             }
             return Ok((Updating { machine: m, run: None, target: String::new() }, true));
         }
@@ -361,7 +373,12 @@ impl Machines {
                         fetched = true;
                         continue;
                     }
-                    (crate::rc::held_cozy(&sums.rc, &build, &url).await?, "RC")
+                    let mut last = hand.last.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = async { last.wait_for(later).await.map(drop) }, if by_hand => return Err(superseded()),
+                        held = crate::rc::held_cozy(&sums.rc, &build, &url) => (held?, "RC"),
+                    }
                 }
                 Component::Version(version) => {
                     let version = release(&version)?;
@@ -438,8 +455,10 @@ impl Machines {
             out: None,
             warnings: vec![],
         };
-        let last = if by_hand { Some(self.by_hand.lock().await) } else { None };
-        superseded(last.as_ref().and_then(|last| last.get(&m.name)))?;
+        let turn = if by_hand { Some(hand.turn.lock().await) } else { None };
+        if turn.is_some() && later(&hand.last.borrow()) {
+            return Err(superseded());
+        }
         let was = self.hold_for(&m.name, key, &target, flagless);
         let submitted = match self.calcifer.submit(key, submit, crate::store::Task::Update).await {
             Ok(submitted) => submitted,
@@ -450,8 +469,8 @@ impl Machines {
                 return Err(Refusal::from(e).0);
             }
         };
-        if let Some(mut last) = last {
-            last.insert(m.name.clone(), (at, key.to_owned()));
+        if turn.is_some() {
+            hand.last.send_replace(Some((at, key.to_owned())));
         }
         let updating = Updating { machine: m, run: Some(submitted.run), target };
         Ok((updating, !submitted.replay))

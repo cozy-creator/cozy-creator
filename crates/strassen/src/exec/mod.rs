@@ -27,6 +27,7 @@ pub mod kv_cache;
 pub mod metric;
 pub mod planner;
 pub mod schedule_opt;
+pub mod signs;
 pub mod tensor_store;
 pub mod ulysses;
 

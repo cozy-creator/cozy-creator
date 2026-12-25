@@ -51,7 +51,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
-    send_stage_frame, send_stage_frame_with_phase, send_text_delta,
+    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1108,6 +1108,7 @@ pub struct IpcRunProgressSink<'a> {
     last_at: Instant,
     io_error: Option<std::io::Error>,
     previews_enabled: bool,
+    signs: u64,
 }
 
 impl<'a> IpcRunProgressSink<'a> {
@@ -1125,6 +1126,7 @@ impl<'a> IpcRunProgressSink<'a> {
             last_at: Instant::now(),
             io_error: None,
             previews_enabled: false,
+            signs: 0,
         }
     }
 
@@ -1197,6 +1199,17 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 
     fn on_step(&mut self, step: usize, total: usize) {
         self.report(step, total, Some(executor_api::StagePhase::Denoise));
+    }
+
+    fn on_sign(&mut self) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        self.signs += 1;
+        if let Err(err) = send_sign_frame(&mut self.writer, &self.request_id, self.signs) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
     }
 
     fn on_text_delta(&mut self, output: &str, index: u32, delta: &str) {
@@ -3019,6 +3032,32 @@ mod tests {
         assert_eq!(counted, expected);
     }
 
+    /// cr-596: the engine takes 240 s without a frame for a hang.
+    #[test]
+    fn a_sign_within_a_step_is_a_frame_that_names_no_stage_and_no_step() {
+        let mut wire = Vec::<u8>::new();
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::new(AtomicBool::new(false)));
+        sink.on_stage("denoising");
+        sink.on_sign();
+        sink.on_sign();
+        sink.on_step(1, 4);
+
+        let mut wire = std::io::Cursor::new(wire);
+        let mut frames = Vec::new();
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!((frame.event, frame.request_id.as_str()), (Some(executor_api::Event::Progress), "r1"));
+            frames.push((frame.stage, frame.phase, frame.position, frame.total, frame.substep.map(|sign| sign.done)));
+        }
+        let expected = [
+            ("denoising".to_owned(), None, None, None, None),
+            (String::new(), None, None, None, Some(1)),
+            (String::new(), None, None, None, Some(2)),
+            ("denoising".to_owned(), Some(executor_api::StagePhase::Denoise), Some(1), Some(4), None),
+        ];
+        assert_eq!(frames, expected);
+    }
+
     #[test]
     fn h3_generate_loads_the_one_trunk_its_request_binds() {
         let binding = |slot: &str| executor_api::Binding {
@@ -3171,7 +3210,19 @@ mod tests {
             GroupMeta, Location, Metadata, ObjectRef, Tensor,
         };
 
-        let biref_cfg = birefnet::BiRefNetConfig::tiny_test();
+        let biref_cfg = birefnet::BiRefNetConfig {
+            embed_dim: 16,
+            depths: [2, 2, 2, 2],
+            num_heads: [2, 4, 4, 8],
+            window_size: 2,
+            mlp_ratio: 2.0,
+            dec_inter_channels: 8,
+            aspp_mid_channels: 8,
+            ipt_inter_channels: 8,
+            gdt_channels: 4,
+            input_size: 32,
+            ..birefnet::BiRefNetConfig::default()
+        };
         let make_header = |specs: &[(String, Vec<usize>, strassen::DType)]| {
             let mut cursor = 0u64;
             let align = tensorfs::format::ALIGN;
@@ -3234,7 +3285,27 @@ mod tests {
             .unwrap()
         };
 
-        let specs = biref_cfg.weight_specs().unwrap();
+        let in_desc = strassen::prelude::TensorDesc::new(
+            vec![1, biref_cfg.in_channels, biref_cfg.input_size, biref_cfg.input_size],
+            strassen::DType::Bf16,
+            strassen::prelude::Layout::Nchw,
+        );
+        let graph = strassen::prelude::Ops::record(
+            &[("image", in_desc)],
+            &strassen::author::ProbeWeightResolver,
+            |ops, ins| birefnet::birefnet_logits_forward(ops, ins[0], &biref_cfg, false),
+        )
+        .unwrap();
+        let specs: Vec<(String, Vec<usize>, strassen::DType)> =
+            strassen::author::derive_manifest_from_graph(&graph, |_| false)
+                .unwrap()
+                .weights
+                .into_iter()
+                .map(|w| {
+                    let dt = birefnet::BiRefNetConfig::dense_weight_dtype(&w.key);
+                    (w.key, w.shape.as_slice().to_vec(), dt)
+                })
+                .collect();
         let valid_header = make_header(&specs);
         let resolved = resolve_checkpoint(&valid_header).expect("resolve valid BiRefNet header");
         assert_eq!(resolved.family(), "bi-ref-net");

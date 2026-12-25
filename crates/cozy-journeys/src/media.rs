@@ -46,7 +46,7 @@ pub struct VideoVerifyOptions {
     pub expected_frames: Option<(usize, usize)>,
     /// Require genuine inter-frame motion across the sampled clip.
     pub require_motion: bool,
-    /// Require an audio stream with real non-silent PCM energy (e.g. `ltx-2.5` AV output).
+    /// Require an audio stream with real non-silent PCM energy (a video made with sound).
     pub require_non_silent_audio: bool,
 }
 

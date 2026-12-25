@@ -80,9 +80,6 @@ pub(crate) struct Spec {
     pub attention_kernel: String,
     /// Dev-only: the Runtime's attention capture spec; its run, and every child, always runs.
     pub attention_capture: String,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`); bypasses memoization and
-    /// propagates into child runs.
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects.
     pub project_scope: Option<String>,
     pub gpus: u32,
@@ -139,11 +136,7 @@ pub(crate) fn effective_priority(
     if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
-        tracing::warn!(
-            package,
-            entrypoint,
-            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
-        );
+        tracing::warn!("a run asks for interactive priority, but its function isn't an interactive one: it goes to the background (cl-1414 SC-10)");
         api::machine::RequestPriority::Background
     }
 }
@@ -184,6 +177,67 @@ impl Runs {
             .purge_private_project(project_id);
         crate::memo::release_memo_leases(&self.service.engine, leases);
         purged
+    }
+
+    /// Opens `scope` for `actor`, and takes up what it left here.
+    pub(crate) fn open_scope(
+        self: &Arc<Self>, vault: &crate::sealed_vault::SealedVaultManager, scope: &str, key: [u8; 32], actor: &str,
+    ) -> Result<api::machine::VaultScopeResponse, crate::sealed_vault::UnlockError> {
+        let was_locked = vault.is_scope_locked(scope);
+        let resp = vault.unlock_scope(scope, key, actor)?;
+        if was_locked {
+            crate::sealed_vault::within_scope(scope.to_owned(), || {
+                let _ = self.service.engine.reconcile();
+                let _ = crate::objects::restore(&self.service.engine);
+                if let Some(pool) = self.service.pool() {
+                    let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(&self.service.engine, Some(scope));
+                }
+                // One the machine took already isn't put over a set it was sent since.
+                if vault.take_warm_set(scope) {
+                    let _ = self.restore_warm_sets();
+                }
+                let _ = resume(self);
+            });
+        }
+        Ok(resp)
+    }
+
+    /// Locks the projects nobody uses here any more; whether one waits for what still goes on in it.
+    pub(crate) fn lock_unused(&self, lifecycle: &crate::machine::lifecycle::Lifecycle) -> bool {
+        let Some(vault) = self.service.engine.sealed_vault() else { return false };
+        let (unused, mut waits) = vault.unused_scopes();
+        for scope in unused {
+            waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
+                let why = match &error {
+                    crate::sealed_vault::LockError::Io(error) => crate::private_io::kind(error),
+                    other => format!("{other:?}"),
+                };
+                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {why}");
+                false
+            });
+        }
+        waits
+    }
+
+    /// Whether `scope` is locked now. A lock takes from memory what a run, a memo, a chat or an unfinished upload left of the project.
+    pub(crate) fn lock_if_unused(&self, scope: &str, lifecycle: &crate::machine::lifecycle::Lifecycle) -> Result<bool, crate::sealed_vault::LockError> {
+        let engine = &self.service.engine;
+        let Some(vault) = engine.sealed_vault() else { return Ok(false) };
+        // When its jobs ended goes to the idle ledger before its journal is closed (cl-1423).
+        let epoch = lifecycle.epoch();
+        if let Ok((working, ended_ms)) = crate::sealed_vault::within_optional_scope(None, || engine.jobs(lifecycle.ended_ms())) {
+            lifecycle.observe(crate::machine::lifecycle::Jobs { working, ended_ms }, epoch);
+        }
+        if !vault.lock_if_unused(scope)? {
+            return Ok(false);
+        }
+        self.purge_vault_wasm_memo(scope);
+        self.objects.drop_unfinished(scope);
+        if let Some(Err(error)) = self.service.pool().map(|pool| pool.close_project_namespace(scope)) {
+            tracing::warn!("a locked project's executors: {}", crate::private_io::kind(&error));
+        }
+        engine.notify_activity();
+        Ok(true)
     }
 
     /// Purge all `.wasm` memo entries for sealed vault scope `vault_scope` and release any
@@ -403,7 +457,6 @@ pub(crate) struct RunContext {
     pub(crate) owner: String,
     pub(crate) attention_kernel: String,
     pub(crate) attention_capture: String,
-    pub(crate) verify_plan: bool,
     pub(crate) project_scope: Option<String>,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
@@ -660,7 +713,7 @@ fn current(store: &tensorfs::store::Store, header: &ObjectRef, model: &str) -> R
         .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
     match read.is_v2() {
         true => Ok(()),
-        false => Err(refused("model_outdated", crate::published::outdated(store, header, model))),
+        false => Err(refused("model_outdated", crate::published::outdated(&read, &header.id(), model))),
     }
 }
 
@@ -921,10 +974,7 @@ impl Runs {
             match read {
                 Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
                 Err(error) if function == entrypoint || error.code == crate::published::CANCELED => return Err(error),
-                Err(error) => match crate::private_io::current().is_none() {
-                    true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
-                    false => tracing::warn!("private run {id}: model prefetch is unavailable"),
-                },
+                Err(error) => crate::private_io::warning(&self.service.engine, id, format_args!("{function}'s weights aren't fetched ahead: {}", error.message)),
             }
         }
         let selected = |slot: &str| {
@@ -1113,7 +1163,6 @@ impl Runs {
             },
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
-            verify_plan: spec.verify_plan,
             project_scope: spec.project_scope.clone(),
             gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
@@ -1828,7 +1877,7 @@ impl Runs {
             return warm_result(json!({}), models);
         }
         if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
-            return Err(refused("machine_memory_small", crate::output_capacity::NO_ROOM));
+            return Err(refused("machine_memory_small", api::output_capacity::NO_ROOM));
         }
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
@@ -1924,14 +1973,8 @@ impl Runs {
         }
         let admitted = needs::Admitted::of(&interface);
         for fault in admitted.faults() {
-            tracing::warn!(
-                run = id,
-                package = %installation.package,
-                function = %fault.function,
-                slot = %fault.slot,
-                reason = %fault.reason,
-                "package rule fault at admission; treating slot as unruled"
-            );
+            crate::private_io::warning(&self.service.engine, id, format_args!("{}/{}: its rule for {} can't be read, so it is taken as unruled: {}",
+                installation.package, fault.function, fault.slot, fault.reason));
         }
         // What its function's rules say this request needs of its models and of the functions it calls (cl-1103), and what it wants
         // of them by slot: its caller's walk of those rules, or the same walk here.
@@ -1955,16 +1998,13 @@ impl Runs {
             }
         }
         let wants = needs::wants(&interface, &[], &spec.entrypoint, &ruled);
-        // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
+        // A list item's plan, said in numbers (cl-1123).
         if crate::ahead::hidden(caller.sent_as()) {
-            let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
-            let loras: Vec<String> = (spec.models.iter())
-                .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
-                .collect();
-            crate::private_io::info(&self.service.engine, id, format_args!(
-                "its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
-                fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
-            ));
+            tracing::info!(run = %id,
+                "its request ({} fields); its rules hold for {} models, not for {}, give no answer for {}; it needs {}, with {} LoRAs; planned in {} ms, its code ready in {installed_ms} ms",
+                spec.input.as_object().map_or(0, |input| input.len()), ruled.needed.len(), ruled.unneeded.len(), ruled.unanswered.len(), wants.needed.len(),
+                spec.models.iter().map(|choice| choice.adapters.len()).sum::<usize>(), planning.elapsed().as_millis()
+            );
         }
         // What a root call reads, for its function's next quote on any machine (cl-967).
         if let (false, true, Some(plan)) = (spec.warm, spec.parent.is_empty(), &plan) {
@@ -2164,8 +2204,7 @@ impl Runs {
         let writer = api::interface::weights_outputs(entry).next().is_some()
             || api::interface::publishes(entry)
             || !spec.weights_destination.is_empty()
-            || !spec.attention_capture.is_empty()
-            || spec.verify_plan;
+            || !spec.attention_capture.is_empty();
         let memo = match writer {
             false => call_memo::of(
                 &generation.record,
@@ -2206,7 +2245,6 @@ impl Runs {
                 owner: spec.owner.clone(),
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
-                verify_plan: spec.verify_plan,
                 project_scope: spec.project_scope.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
@@ -2247,7 +2285,6 @@ impl Runs {
                 input: spec.input,
                 attention_kernel: spec.attention_kernel,
                 attention_capture: spec.attention_capture,
-                verify_plan: spec.verify_plan,
                 project_scope: spec.project_scope,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
@@ -2960,7 +2997,6 @@ impl Runs {
             input: spec.input.clone(),
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
-            verify_plan: spec.verify_plan,
             project_scope: spec.project_scope.clone(),
             gpus: spec.gpus,
             lane: spec.lane.clone(),
@@ -3118,7 +3154,6 @@ impl Runs {
                 .as_ref()
                 .map(|c| c.attention_capture.clone())
                 .unwrap_or_default(),
-            verify_plan: context.as_ref().is_some_and(|c| c.verify_plan),
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
@@ -3442,7 +3477,6 @@ impl Runs {
             },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
-            verify_plan: context.verify_plan,
             project_scope: context.project_scope,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
@@ -3479,9 +3513,7 @@ impl Runs {
             let Some(path) = addressed(&choice.parameter, &installed_package, &callee_interface)
                 .filter(|path| path.starts_with(&prefix))
             else {
-                if spec.local_private.is_none() {
-                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed_package, choice.parameter);
-                }
+                crate::private_io::warning(&self.service.engine, parent, format_args!("{installed_package}: a call's model choice {} names no slot of {entrypoint}: ignored", choice.parameter));
                 continue;
             };
             let prior = spec.models.iter().position(|prior| prior.parameter == path).map(|at| spec.models.remove(at));
@@ -3618,21 +3650,15 @@ impl Runs {
                             // said it will call it (H3's `prefetch(ref2va_segment)` while a text-only segment renders), and nothing
                             // was wanted for it until its call came. No one waits on it yet.
                             if let Err(refusal) = runs.want_reads(&owner, false, &fetch, &plan.needs(&wants), false) {
-                                if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message); }
+                                crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message));
                             }
                             gpu.prefetch(&runs.service.engine, held, plan, (root_key.clone(), family_key.clone()), owner.clone(), fetch)
                         }
-                        Err(error) => {
-                            if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {error}"); }
-                            else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
-                        },
+                        Err(error) => crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: {error}")),
                     }
                 }
                 Ok(_) => (),
-                Err(refusal) => {
-                    if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message); }
-                    else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
-                }
+                Err(refusal) => crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message)),
             }
         })));
         if let Err(error) = started {
@@ -4021,7 +4047,7 @@ mod model_need_tests {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
+            attention_capture: String::new(), project_scope: None, gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
             owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }
@@ -4065,6 +4091,24 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// The same checkpoint with another of its parts chosen is another plan and another memo, however short ago the last run was.
+    #[test]
+    fn a_run_with_another_part_chosen_takes_no_kept_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/qwen4");
+        let held = crate::storage::local(runs.publisher.store(), "local/other").unwrap().unwrap().header;
+        let ask = |parts: &[&str]| {
+            let manifest = Some(stored::Ref { digest: crate::products::unhex(&held.sha256).unwrap(), length: held.length });
+            let components = parts.iter().map(|part| part.to_string()).collect();
+            prepared(&runs, "ask", json!({"prompt": "Hello"}), &[stored::ModelChoice { manifest, components, ..local_choice("model", "", &[]) }]).unwrap().0
+        };
+        let plans = [ask(&[]), ask(&["text_encoder"]), ask(&["ref2va_turbo"])];
+        assert_eq!(plans[0].slots[0].binding.components.len(), 3);
+        assert_eq!([1, 2].map(|n: usize| plans[n].slots[0].binding.components.concat()), ["text_encoder", "ref2va_turbo"]);
+        let memos: BTreeSet<String> = plans.iter().map(|plan| call_memo::models(Some(plan), &[]).to_string()).collect();
+        assert_eq!(memos.len(), plans.len());
     }
 
     /// The machine stops while its Hub is asked for a LoRA's strength: no later run gets the 1 that stands in for an unread one.
@@ -4428,12 +4472,16 @@ mod model_need_tests {
         let [(header, weights), _] = [("q3_k", 256, 110), ("q8_0", 32, 34)].map(|(lane, block, size): (&str, u64, u64)| {
             let weights = hub.put_bytes(lane.repeat(4096).as_bytes()).unwrap();
             let blocks = Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 512 / block, size], chunk: 0, offset: 0, length: 2 * 512 / block * size };
+            let whole = || [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: weights.length })].into();
             let encoding = Encoding { scheme: format!("ggml.{lane}"), params: [("block_size".to_owned(), Param::Int(block.into()))].into() };
             let tensor = Tensor { key: "layers.0.mlp.up_proj.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Encoded { encoding, parts: vec![blocks] } };
             // The part the run uses is one that runs: it's the other one that doesn't.
-            let used = Tensor { key: "embed.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Data(Location { chunk: 0, offset: 4096, length: 2048 }) };
-            let parts = [("drafter", tensor), ("text_encoder", used)].map(|(name, tensor)| Component { name: name.into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() });
-            let header = Header::new(vec![weights.clone()], None, parts.into(), Default::default()).unwrap();
+            let used = Tensor { key: "embed.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Data(Location { chunk: 1, offset: 0, length: 2048 }) };
+            let parts = [("drafter", tensor), ("text_encoder", used)].map(|(name, tensor)| ComponentV2 {
+                component: Component { name: name.into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() },
+                arch: "test.weights/1".into(), groups: whole(), tensor_groups: vec![0],
+            });
+            let header = Header::new_v2(vec![weights.clone(); 2], None, parts.into(), Default::default()).unwrap();
             let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = hub.put_tree(&Tree::of(lane, header.clone(), &Default::default()).unwrap()).unwrap();
             model.set_lane("1.0", lane, tree.clone());
@@ -4459,6 +4507,96 @@ mod model_need_tests {
         assert!(store.holds(&weights));
         let said: String = runs.service.engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
         assert_eq!(said.matches("acme/encoder@1.0 in q3_k can't run").count(), 1, "{said}");
+    }
+
+    /// A model's file from before its conversion is no answer any more: the Hub is asked for the one it has now. Where there is none, a
+    /// run is refused before any weights come, and says of which model.
+    #[test]
+    fn a_file_from_before_its_models_conversion_is_replaced_or_refused() {
+        use tensorfs::format::{Model, Tree};
+        let at = tempfile::tempdir().unwrap();
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let weights = hub.put_bytes(&[7; 4096]).unwrap();
+        let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+        let part = Component { name: "model".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+        let before = Header::new(vec![weights.clone()], None, vec![part.clone()], Default::default()).unwrap();
+        let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+        let part = ComponentV2 { component: part, arch: "cozy.qwen4.lm/1".into(), groups, tensor_groups: vec![0] };
+        let now = Header::new_v2(vec![weights.clone()], None, vec![part], Default::default()).unwrap();
+        let [(before_tree, before), (now_tree, now)] = [before, now].map(|header| {
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            (hub.put_tree(&Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap(), header)
+        });
+        let publish = |tree: Option<&ObjectRef>| {
+            let model = tree.map(|tree| {
+                let mut model = Model::new("acme/chat");
+                model.set_lane("1.0", "bf16", tree.clone());
+                model.add_checkpoint(tree.clone());
+                model
+            });
+            hub.update_ref("acme/chat", |_| model).unwrap();
+        };
+        let named = stored::ModelChoice { model: "acme/chat".into(), release: "1.0".into(), ..local_choice("model", "", &[]) };
+        let digest = crate::products::unhex(&before_tree.sha256).unwrap();
+        let by_hash = stored::ModelChoice { release: String::new(), manifest: Some(stored::Ref { digest, length: before_tree.length }), ..named.clone() };
+        let outdated = "This copy of acme/chat is from before its conversion on the Hub. Choose acme/chat again, by its name. If you read this again then, it's still being converted, and this works once that's done.";
+
+        // A chat, and what rewrites a prompt before a picture is made.
+        for (function, input) in [("write", json!({"messages": [{"role": "user", "content": "Hello"}]})), ("ask", json!({"prompt": "Hello"}))] {
+            let dir = tempfile::tempdir().unwrap();
+            let runs = local_package(dir.path(), "_/qwen4");
+            let store = runs.publisher.store();
+            let ask = |choice: &stored::ModelChoice| {
+                let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+                let spec = Spec { hub: Some(source), ..asked_of(function, input.clone(), std::slice::from_ref(choice), (true, "")) };
+                prepare(&runs, spec).map(drop).map_err(|refused| (refused.code, refused.message))
+            };
+            publish(Some(&before_tree));
+            assert_eq!(ask(&named), Err(("model_outdated", outdated.into())), "still on the Hub");
+            publish(None);
+            let (_, why) = ask(&named).unwrap_err();
+            assert!(why.starts_with("This copy of acme/chat is from before its conversion on the Hub, and the new one couldn't be fetched: "), "{why}");
+            assert!(!store.holds(&weights));
+            publish(Some(&now_tree));
+            ask(&named).unwrap();
+            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let mut plans: Vec<Plan> = plans.iter().map(|plan| serde_json::from_slice(&plan.document).unwrap()).collect();
+            let files = plans.iter().flat_map(|plan| &plan.slots).map(|slot| slot.binding.snapshot.to_string());
+            assert_eq!(files.collect::<Vec<_>>(), [now.id()], "the answer kept from before isn't used");
+            // What a warm model comes back with at a start.
+            let pool = runs.service.pool().unwrap();
+            assert!(pool.holds(&plans[0]));
+            plans[0].slots[0].binding.snapshot = before.id();
+            assert!(!pool.holds(&plans[0]));
+
+            assert_eq!(ask(&by_hash), Err(("model_outdated", outdated.into())), "its hash names that one file");
+            crate::storage::set_local(store, "mine", &before, &BTreeMap::new(), "bf16").unwrap();
+            let mine = "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install <its source> local/mine";
+            assert_eq!(ask(&local_choice("model", "mine", &[])), Err(("model_outdated", mine.into())));
+        }
+    }
+
+    /// A LoRA from before the conversion still goes into a LoRA's slot and onto a model.
+    #[test]
+    fn a_lora_from_before_its_conversion_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        for (name, before) in [("other", "other_before"), ("look", "look_before")] {
+            let held = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
+            let read = Header::from_cbor(&store.read(&held.header).unwrap()).unwrap();
+            let header = Header::new(read.chunks.clone(), None, read.components().to_vec(), Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            crate::storage::set_local(store, before, &header, &BTreeMap::new(), "bf16").unwrap();
+        }
+        let mut models = with_encoder(local_choice("text_encoder", "other", &[]));
+        models[1] = local_choice("turbo_lora", "other_before", &[]);
+        models[2] = local_choice(&models[2].parameter, "base", &["look_before"]);
+        prepared(&runs, "generate", json!({}), &models).unwrap();
+        let encoder = prepared(&runs, "generate", json!({}), &with_encoder(local_choice("text_encoder", "other_before", &[]))).map(drop);
+        assert_eq!(encoder.unwrap_err().code, "model_outdated");
     }
 
     /// In a process of its own: a process declares its local origins once.

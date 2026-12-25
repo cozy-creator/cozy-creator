@@ -698,23 +698,6 @@ fn first_location(tensor: &Tensor) -> (u64, u64) {
         .map_or((u64::MAX, u64::MAX), |(_, at)| (at.chunk, at.offset))
 }
 
-/// A legacy `cozytensors/1` base checkpoint refused during adapter composition; `published::outdated`
-/// tells the user how to re-import or refresh the base.
-#[derive(Debug)]
-pub(crate) struct OldBase;
-
-impl std::fmt::Display for OldBase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: legacy cozytensors/1 base cannot be composed",
-            tensorfs::format::V2_REQUIRED_ERROR
-        )
-    }
-}
-
-impl std::error::Error for OldBase {}
-
 /// The view's header: each take's tensor as its source header has it, renamed, its parts in the
 /// source's own chunks. Every source's chunks that a take touches keep their order (a range runs
 /// on into the next chunk); no byte is read. The base's components, its pipeline and metadata
@@ -735,7 +718,7 @@ fn by_reference(
 ) -> io::Result<Header> {
     let base = sources[0];
     if !base.is_v2() {
-        return Err(io::Error::other(OldBase));
+        return Err(io::Error::other(tensorfs::format::V2_REQUIRED_ERROR));
     }
     let found = |(component, key, source, from_component, from_key): &Take| -> io::Result<Tensor> {
         let tensor = sources[*source].tensor(from_component, from_key)
@@ -1529,7 +1512,7 @@ mod pdd_compose_tests {
         assert_eq!(composed.checkpoint.read("transformer", "img_in.lora_A.adapter_0.weight").unwrap(), img_a_bytes);
         assert_eq!(composed.checkpoint.read("transformer", "blocks.0.to_q.lora_B.adapter_0.weight").unwrap(), q_b_bytes);
 
-        // Onto a cozytensors/1 base it doesn't go, and whoever asked reads what to do about the base.
+        // Onto a cozytensors/1 base it doesn't go. A run of one is refused before, and reads what to do about it.
         let tensor = |key: &str, chunk| Tensor {
             key: key.into(),
             dtype: Dtype::BF16,
@@ -1543,10 +1526,9 @@ mod pdd_compose_tests {
             ..Component::default()
         };
         let old = Header::new(vec![chunk.clone(), chunk], None, vec![old], Metadata::from([("source".into(), "hf://org/base@0123".into())])).unwrap();
-        let old = store.put_bytes(&old.to_cbor().unwrap()).unwrap();
-        let refused = compose(&store, &old, &selected).err().unwrap();
-        assert!(refused.get_ref().is_some_and(|why| why.is::<OldBase>()), "{refused}");
-        let says = |model| crate::published::outdated(&store, &old, model);
+        let base = store.put_bytes(&old.to_cbor().unwrap()).unwrap();
+        assert_eq!(compose(&store, &base, &selected).err().unwrap().to_string(), tensorfs::format::V2_REQUIRED_ERROR);
+        let says = |model| crate::published::outdated(&old, &base.id(), model);
         assert_eq!(
             says("local/mine"),
             "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install hf://org/base@0123 local/mine"

@@ -1004,9 +1004,6 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`cozy render --verify-plan`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
 }
 
 impl Lock {

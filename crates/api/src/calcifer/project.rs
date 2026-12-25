@@ -214,15 +214,18 @@ pub struct Queued {
     /// None of its machines has room on its disk for its models (cl-1175): it waits, nothing of it downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_room: Option<NoRoom>,
-    /// Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+    /// None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_gpu: Option<NoGpu>,
+    pub no_machine: Option<NoMachine>,
 }
 
-/// A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+/// A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
+/// (cl-1279), too few GPUs, or too little memory for an encrypted project's files (cl-1585).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct NoGpu {
+pub struct NoMachine {
+    /// What they lack: `a GPU`.
+    pub needs: String,
     /// Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
     pub line: String,
 }
@@ -1432,9 +1435,6 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
 }
 
 fn one() -> u32 {
@@ -1955,7 +1955,7 @@ pub struct HistoryStepped {
 pub struct VaultStatus {
     pub encrypted: bool,
     /// plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
-    /// storage_update_required: its last storage change isn't finished, which its next unlock does.
+    /// storage_update_required: its folder has an unfinished storage change, or readable files copied with it. Its next unlock sees to both.
     pub state: String,
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1975,7 +1975,7 @@ pub struct VaultStatus {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held_by: String,
     /// A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
-    /// next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
+    /// next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }

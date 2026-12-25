@@ -1,7 +1,6 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, GPU_MACHINE, IMAGE_TOOL, PageHealthGuard, readInspection, runCozy, StepScreenshots, waitForCanvasReady } from "../harness"
+import { CHAT_TOOL, createScratchProject, GPU_MACHINE, IMAGE_TOOL, PageHealthGuard, readInspection, runCozy, StepScreenshots, waitForCanvasReady } from "../harness"
 
-const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? "qwen3.5/write"
 const CHAT_MODEL = process.env.COZY_JOURNEY_CHAT_MODEL
 const CHAT = `${CHAT_TOOL}:
     prompt: ""${CHAT_MODEL ? `\n    model: ${CHAT_MODEL}` : ""}`
