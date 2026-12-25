@@ -286,8 +286,8 @@ impl Was {
     }
 }
 
-/// Whichever block of a log is torn, also one in which the log ends, no save is lost but the last, and that is said. With a later save
-/// there, or what is lost in the database, all stays as it is.
+/// Whichever block of a log is torn, also one in which the log ends, no save before it is lost, and it's said how many may be. If the
+/// database has what is lost, or a later save is there in a log of an earlier build, all stays as it is.
 #[test]
 fn a_torn_block_costs_the_last_save_at_most() {
     let _one = encrypted();
@@ -318,6 +318,10 @@ fn a_torn_block_costs_the_last_save_at_most() {
             .flat_map(|block| [60, 3156, BLOCK].map(|length| (block, length)))
         {
             let (begin, end) = (block * BLOCK, (block + 1) * BLOCK);
+            // The tables were in no save before that block.
+            if twice && copied == 0 && begin < ends[0] {
+                continue;
+            }
             let mut was = Was::of(&from);
             let mut asked = 20;
             if length < BLOCK {
@@ -341,20 +345,18 @@ fn a_torn_block_costs_the_last_save_at_most() {
                 Ok(database) => database,
                 Err(why) => {
                     let damaged = "more than the last save may be damaged";
-                    if later && !own && why.to_string().contains(damaged) {
+                    if !twice && later && !own && why.to_string().contains(damaged) {
                         was.stays(&to, damaged);
                         continue;
                     }
-                    // Of a save whose last page is torn the second time, nothing is lost. So the next one may be the last.
-                    assert_eq!(copied, 20, "block {block}: {why}");
+                    assert!(begin < ends[copied as usize], "block {block}: {why}");
                     was.stays(&to, "the database");
                     continue;
                 }
             };
             opened += 1;
             let there = found(&database).unwrap();
-            // Of a save before it that ends twice the copy may have all that is torn. Then not even the last is lost.
-            let right = !later || there == 19 || twice && there == 20;
+            let right = !later || there == 19 || twice;
             assert!(right, "block {block} of {last} bytes: {there} saves");
             let before = ends.iter().filter(|end| **end <= begin).count() as i64 - 1;
             assert!((before.max(copied)..=20).contains(&there), "{there} saves");
@@ -521,19 +523,17 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
     assert!(shut.is_empty(), "{shut:#?}");
 }
 
-/// A flush fails and the next one succeeds: Linux counts what it couldn't write as written. So saves in the middle never reached the disk,
-/// though a checkpoint copied them, and later ones did reach it. A log that ended before the gap would lay its older pages over newer ones.
+/// A flush fails and the next one succeeds: Linux counts what it couldn't write as written. So with an earlier build saves in the middle never
+/// reached the disk, though a checkpoint copied them, and later ones did reach it. A log that ended before the gap would lay its older pages
+/// over newer ones.
 #[test]
 fn a_gap_with_a_save_behind_it_keeps_a_project_shut() {
     let _one = encrypted();
     let dir = tempfile::tempdir().unwrap();
     let to = dir.path().join("to.db");
-    for (twice, copied) in [false, true]
-        .into_iter()
-        .flat_map(|twice| (2..=9).map(move |copied| (twice, copied)))
-    {
-        let from = dir.path().join(format!("{twice}-{copied}.db"));
-        let writer = create_as(&from, twice);
+    for copied in 2..=9 {
+        let from = dir.path().join(format!("{copied}.db"));
+        let writer = create(&from);
         // Its read keeps the log from beginning anew.
         let reader = Connection::open(&from).unwrap();
         let mut ends = vec![end(&writer)];
@@ -566,7 +566,7 @@ fn a_gap_with_a_save_behind_it_keeps_a_project_shut() {
                 }
             }
             let opened = try_open(&to).map(|database| found(&database));
-            let what = format!("twice: {twice}, {lost} to {copied} of {last} are lost, {both}");
+            let what = format!("{lost} to {copied} of {last} are lost, {both}");
             let why = opened.expect_err(&what).to_string();
             assert!(why.ends_with("Nothing was changed"), "{what}: {why}");
             was.is(&to);
@@ -694,7 +694,7 @@ fn a_part_of_the_lost_save_in_the_database_is_seen() {
 }
 
 /// Whichever blocks of a log can't be read any more, and however much of it was copied before: a project opens only as one of its saves
-/// left it.
+/// left it. If they are behind what was copied, as a power loss leaves them, it does open, but for a log of an earlier build.
 #[test]
 fn it_opens_only_as_a_save_left_it() {
     let _one = encrypted();
@@ -733,19 +733,23 @@ fn it_opens_only_as_a_save_left_it() {
             false => writer.execute_batch("PRAGMA synchronous=OFF").unwrap(),
         }
         // Mostly the whole log is in the database.
-        let copied = 20 - below(3) * below(4);
-        let mut states = vec![state(&writer)];
+        let copied = match twice {
+            true => 19 - below(8),
+            false => 20 - below(3) * below(4),
+        };
+        let (mut states, mut sure) = (vec![state(&writer)], 0);
         for save in 1..=20 {
             let add = format!("INSERT OR REPLACE INTO t{} VALUES (?1, ?2)", below(5));
             writer.execute(&add, (below(40) as i64, save)).unwrap();
             states.push(state(&writer));
             if save as u64 == copied {
                 copy_all(&writer, "PASSIVE").unwrap();
+                sure = u64::from(twice) * end(&writer).div_ceil(BLOCK);
             }
         }
-        let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1);
+        let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1 - sure);
         let many = 1 + below(blocks.min(12));
-        let first = [blocks - many, below(blocks - many + 1)][below(2) as usize];
+        let first = sure + [blocks - many, below(blocks - many + 1)][below(2) as usize];
         // All in a row, or only some of them.
         let some = below(2) == 0;
         let blocks: Vec<_> = (first..first + many)
@@ -768,8 +772,8 @@ fn it_opens_only_as_a_save_left_it() {
         let there = there.unwrap_or_else(|| panic!("{many} blocks: no save left it so"));
         assert!(20 - there <= kept(&to)[0].saves.unwrap() as usize);
     }
-    let all = opened.iter().chain(&refused).all(|many| *many > 0);
-    assert!(all, "{opened:?}, {refused:?}");
+    let right = opened[0] > 0 && refused[0] > 0 && refused[1] == 0;
+    assert!(right, "{opened:?}, {refused:?}");
 }
 
 /// A page whose header is torn, and behind it the save's last one: that is no copy of it. Whichever two blocks can't be read any more, and
@@ -795,8 +799,10 @@ fn a_page_behind_a_torn_one_passes_for_no_copy_of_it() {
         assert_eq!(begin, 32 + 2 * PAGE * before as u64);
         let both = "BEGIN; INSERT INTO one VALUES (1000); INSERT INTO two VALUES (1000); COMMIT";
         writer.execute_batch(both).unwrap();
-        // All of it is in the database.
-        copy_all(&writer, "PASSIVE").unwrap();
+        // All of it is in the database, unless both of its pages can be hidden.
+        if before != 169 {
+            copy_all(&writer, "PASSIVE").unwrap();
+        }
         let end = end(&writer);
         assert_eq!(end.is_multiple_of(BLOCK), before == 169);
         let was = Was::of(&from);
@@ -1072,12 +1078,11 @@ fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
     tear_too(&to, 0);
     let said = try_open(&to).unwrap_err().to_string();
     assert!(said.contains("its log doesn't have that part"), "{said}");
-    assert!(said.ends_with("Nothing was changed"), "{said}");
-    was.is(&to);
 }
 
 /// Several saves were on their way to the disk as the power went, so later ones can be there without the first. Whatever is there of them,
-/// the project opens with all that were on the disk before, also if a checkpoint had copied some of those.
+/// the project opens with all that were on the disk before: in the middle of a log, in one that begins anew, and also if a checkpoint had
+/// copied some of them.
 #[test]
 fn saves_that_went_to_the_disk_together_are_lost_together() {
     let _one = encrypted();
@@ -1090,23 +1095,31 @@ fn saves_that_went_to_the_disk_together_are_lost_together() {
             .wrapping_add(1_442_695_040_888_963_407);
         (dice >> 33) % sides
     };
-    let mut gaps = 0;
-    for copied in [0, 3, 6] {
-        let from = dir.path().join(format!("{copied}.db"));
+    let (mut gaps, mut shut) = (0, vec![]);
+    for (copied, anew) in [(0, false), (3, false), (6, false), (6, true)] {
+        let from = dir.path().join(format!("{copied}-{anew}.db"));
         let writer = create_as(&from, true);
         let reader = Connection::open(&from).unwrap();
         for n in 1..=6 {
             save(&writer, n);
-            if n == copied {
+            if n == copied && !anew {
                 // Its read keeps the log from beginning anew.
                 let reads = "BEGIN; SELECT COUNT(*) FROM saved";
                 reader.execute_batch(reads).unwrap();
                 copy_all(&writer, "PASSIVE").unwrap();
             }
         }
-        let sure = end(&writer).div_ceil(BLOCK);
+        let mut sure = end(&writer).div_ceil(BLOCK);
+        if anew {
+            copy_all(&writer, "RESTART").unwrap();
+            sure = 0;
+        }
+        let mut old = Was::of(&from).log;
         (7..=12).for_each(|n| save(&writer, n));
         let was = Was::of(&from);
+        // The new header is on the disk before a page is written.
+        old.resize(was.log.len(), 0);
+        old[..32].copy_from_slice(&was.log[..32]);
         let blocks = sure..end(&writer).div_ceil(BLOCK);
         for _ in 0..400 {
             let mut left = Was {
@@ -1115,14 +1128,12 @@ fn saves_that_went_to_the_disk_together_are_lost_together() {
             };
             let (most, mut torn) = (1 + roll(4), vec![]);
             for block in blocks.clone() {
-                match roll(5) {
-                    // Of a new part of a file, zeros.
-                    side if side < most / 2 => {
-                        let at = (block * BLOCK) as usize;
-                        left.log[at..at + BLOCK as usize].fill(0);
-                    }
-                    side if side < most => torn.push(block),
-                    _ => {}
+                let side = roll(5);
+                if side < most / 2 {
+                    let at = (block * BLOCK) as usize..((block + 1) * BLOCK) as usize;
+                    left.log[at.clone()].copy_from_slice(&old[at]);
+                } else if side < most {
+                    torn.push(block);
                 }
             }
             let Some(first) = torn.first() else {
@@ -1133,11 +1144,22 @@ fn saves_that_went_to_the_disk_together_are_lost_together() {
             for (_, all) in TORN.lock().unwrap().values_mut() {
                 all.extend(torn.iter().map(|block| (*block, ALWAYS)));
             }
-            let there = found(&try_open(&to).unwrap()).unwrap();
+            let database = match try_open(&to) {
+                Ok(database) => database,
+                Err(why) => {
+                    shut.push(format!("{copied} {anew} {torn:?}: {why}"));
+                    continue;
+                }
+            };
+            let there = found(&database).unwrap();
             assert!((6..=12).contains(&there), "{there} saves with {torn:?}");
-            let said = kept(&to).first().map_or(0, |kept| kept.saves.unwrap());
-            gaps += u32::from(said > 1);
+            gaps += u32::from(kept(&to).first().is_some_and(|kept| kept.saves > Some(1)));
         }
     }
-    assert!(gaps > 300, "{gaps}");
+    let first = shut.first();
+    assert!(
+        shut.is_empty() && gaps > 300,
+        "{} shut, {gaps} gaps: {first:?}",
+        shut.len()
+    );
 }

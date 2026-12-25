@@ -3,10 +3,10 @@
 //! before that block takes its place, in one step, once the database and its log are kept beside them as they were.
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
-//! first torn block is whole by its checksums, and the database is as one of the saves left it, with no part of a lost one. If a later one
-//! is whole behind it, several were on their way to the disk together, or it isn't the power loss that tore the block: then at least four
-//! have to stand before it, so that the database shows which (cl-1631). In every other case nothing is changed, and the error says what is
-//! wrong with which file. Two cases are left out, and open as a mix that no save left (`Log::cut`):
+//! first torn block is whole by its checksums, and the database has no part of a lost one. Whole saves can be behind it, as several go to
+//! the disk together, but not in a log of an earlier build, which may have reported those as saved (cl-1631). In every other case nothing is
+//! changed, and the error says what is wrong with which file. Three cases are left out, and open as a mix that no save left (`Log::cut`):
+//! - Two blocks in a row go bad after they were flushed and copied, and hide which pages the save in them had.
 //! - A block that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the
 //!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
 //! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
@@ -342,7 +342,7 @@ impl Log {
         };
 
         // The pages up to the first that isn't whole, and how many of them are of saves that ended.
-        let (mut pages, mut saves, mut ends) = (vec![], vec![], 0);
+        let (mut pages, mut saved, mut ends) = (vec![], 0, 0);
         // Whether saves write their last page twice here, so that none ends within a block, as they do since `flushed_by`: none has
         // shown it yet, or the last that did. And whether the page before is such a last one, written once so far.
         let (mut twice, mut once) = (None, false);
@@ -359,12 +359,8 @@ impl Log {
             }
             at += step;
             once = end && !again && !at.is_multiple_of(BLOCK);
-            if again {
-                saves.pop();
-            }
             if end {
-                saves.push(pages.len());
-                ends = at;
+                (saved, ends) = (pages.len(), at);
             }
         }
         let first = at..at + step;
@@ -382,14 +378,22 @@ impl Log {
         // it is. If the last checkpoint finished, and the database has it and none of the others, then all that is lost up to there is this
         // page alone, so whether it comes from the log or the database, one of the saves left it so. With two such pages the later one may
         // be there without the first.
-        let (mut most, mut lost) = (0, pages.split_off(saves.last().copied().unwrap_or(0)));
+        let (mut most, mut lost) = (0, pages.split_off(saved));
         // Whether all pages so far are of one save, so that the first end is its own.
         let (mut one, mut hidden) = (true, false);
         // Why there may be a gap with whole saves behind it, and how many pages were never written before the last that was: each may have
         // ended one.
         let (mut gap, mut never, mut between) = (None, 0, 0);
+        // A log has its own mark in each page. Without its header it's that of the first page that can be read, which may be the log's before.
+        let mut marks = (HEADER..self.bytes.len().saturating_sub(PAGE_HEADER)).step_by(step);
+        let marked = |at: &usize| !self.is_torn(&(*at..at + PAGE_HEADER)) && self.word(*at) != 0;
+        let mark = match begins {
+            true => Some(16..24),
+            false => marks.find(marked).map(|at| at + 8..at + 16),
+        };
         let own = |at: usize| {
-            self.word(at) != 0 && (!begins || self.bytes[at + 8..at + 16] == self.bytes[16..24])
+            let mark = mark.as_ref().map(|mark| &self.bytes[mark.clone()]);
+            self.word(at) != 0 && mark == Some(&self.bytes[at + 8..at + 16])
         };
         // Whether nothing of this log is there from `at` on, and nothing that can't be read.
         let empty = |at: usize| {
@@ -402,6 +406,7 @@ impl Log {
         };
         // Whether the page before was never written, and whether it was surely a save's last one for the second time.
         let (mut absent, mut copied) = (false, false);
+        let (mut unknown, mut ended) = (0, 0);
         for at in (at..self.bytes.len()).step_by(step) {
             let (header, next) = (at..at + PAGE_HEADER, at + step);
             if header.end > self.bytes.len() {
@@ -452,6 +457,7 @@ impl Log {
                     gap = Some("more than one of its pages can't be identified");
                 }
                 (most, one, hidden) = (most + 1, false, true);
+                unknown += 1;
                 continue;
             }
             if absent {
@@ -467,6 +473,21 @@ impl Log {
             // The database doesn't have the first one: `whole` would have found its end there.
             if at != first.start || !begins {
                 lost.push((self.word(at), header.end));
+            }
+            if end {
+                ended = lost.len();
+            }
+        }
+        // A log begins anew only once the database has all of the one before. So if that is what follows the torn block, nothing of the new
+        // one had got to the disk.
+        if !begins {
+            let mut seen = BTreeSet::new();
+            let mut newest = lost[..ended].iter().rev();
+            if newest.all(|(number, at)| {
+                let there = there(*number);
+                !seen.insert(*number) || self.bytes.get(*at..at + page) == there.as_deref()
+            }) {
+                return Ok(Some((0, unknown)));
             }
         }
 
@@ -486,23 +507,10 @@ impl Log {
                 "the database already has a part of what was being saved",
             );
         }
-        // Several saves were on their way to the disk together, and none is reported as saved before all of them are there. A gap can also be
-        // of an earlier build, or a block gone bad, and then the database may have what was in it. So it has to be as one of the saves here
-        // left it, as far as they go, or have nothing of them. With few of them that shows too little.
-        let is_there = |(number, at): &(u32, usize)| {
-            there(*number).is_some_and(|there| there == self.bytes[*at..*at + page])
-        };
-        let as_saved = || {
-            let Some(last) = pages.iter().rposition(is_there) else {
-                return true;
-            };
-            let till = saves.iter().find(|till| **till > last);
-            let mut seen = BTreeSet::new();
-            let mut newest = pages[..*till.expect("its save ended")].iter().rev();
-            newest.all(|own| !seen.insert(own.0) || is_there(own))
-        };
         match gap {
-            Some(why) if saves.len() < 4 || !as_saved() => refused(torn, why),
+            // Several saves went to the disk together. The database has none of them, nor was one reported as saved: both come only after a
+            // flush of all. An earlier build, whose saves end once, took the flush after one that failed for that (cl-1631).
+            Some(why) if twice != Some(true) => refused(torn, why),
             Some(_) => Ok(Some((ends, most + between))),
             None => Ok(Some((ends, most))),
         }
