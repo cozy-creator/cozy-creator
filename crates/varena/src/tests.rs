@@ -4075,6 +4075,7 @@ fn an_allocation_grows_at_its_address_and_gives_all_of_it_back() {
     mgr.free_persistent(ptr, 1).unwrap();
     assert_eq!(mgr.trim_fast().unwrap(), 12 * MIB);
     assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (0, 0));
+    assert!(!backend.is_mapped(ptr) && !backend.is_mapped(ptr + 4 * MIB as u64));
     assert_eq!(mgr.persistent_stats().quarantined_count, 0);
 }
 

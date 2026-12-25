@@ -276,7 +276,8 @@ pub struct PersistentPoolStats {
     pub idle_mapped_bytes: usize,
     /// Reuses of an empty slab or dedicated range without a new driver mapping.
     pub mapping_reuses: u64,
-    /// Physical handles installed since creation, one for each slab and each dedicated range.
+    /// Physical handles installed since creation: one for each slab and each dedicated range, and one
+    /// more each time a range grew.
     pub maps: u64,
     /// Physical handles unmapped since creation.
     pub unmaps: u64,
