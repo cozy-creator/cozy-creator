@@ -1100,8 +1100,8 @@ where
     let mut runtime_items: Vec<StrassenSwapItem> = Vec::new();
     for entry in extracted {
         // Kernel sidecars / `.metallib` are owned exclusively by Track 1 (`cr-404`); the bundle
-        // holds only shared libraries.
-        if entry.kind != StrassenFileKind::Library
+        // holds only shared libraries and their licences.
+        if entry.kind == StrassenFileKind::Executable
             || entry.name == STRASSEN_APPLE_METALLIB
             || release::is_strassen_sidecar_name(&entry.name)
         {
@@ -1161,6 +1161,7 @@ fn validate_staged_item(
     lib_dirs: &[&Path],
 ) -> Result<(), ProvisionError> {
     match item.kind {
+        StrassenFileKind::License => Ok(()),
         StrassenFileKind::Executable => super::binary::check_strassen_executable(&item.staged, lib_dirs)
             .map(drop)
             .map_err(|why| ProvisionError::new("binary_incompatible", format!("{}: {why}", item.name))),
@@ -2259,6 +2260,7 @@ mod tests {
             ("libcublas.so.13", b"new-libcublas"),
             ("libcublasLt.so.13", b"new-libcublasLt"),
             ("libcudnn.so.9", b"new-libcudnn"),
+            ("LICENSE-cudnn.txt", b"NVIDIA's terms"),
         ]);
         let url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/cuda-runtime-1234.tar.gz";
         let pins_for = |sha256: String| KernelPinsReport {
@@ -2334,12 +2336,13 @@ mod tests {
         let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().flatten().collect();
         assert!(leftover.is_empty(), "expected empty staging dir, found {leftover:?}");
 
-        // 4. The verified bundle installs only runtime libraries and stamps its digest.
+        // 4. The verified bundle installs only runtime libraries with their licences, and stamps its digest.
         let ok = MockTransport::new();
         ok.set_blob(url, bundle.clone());
         let installed = run(&pins, false, &ok).unwrap();
         assert!(installed.contains(&"libcudart.so.13".to_owned()));
         assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"new-libcudart");
+        assert_eq!(fs::read(lib_dir.join("LICENSE-cudnn.txt")).unwrap(), b"NVIDIA's terms");
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), b"existing-varena");
         assert_eq!(
             fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
