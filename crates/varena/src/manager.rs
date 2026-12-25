@@ -1914,7 +1914,12 @@ impl GpuMemoryManager {
         let freed = pool.idle_mapped_bytes.saturating_add(pool.pending_fence_bytes);
         self.tracked_resident_bytes()
             .saturating_sub(freed)
-            .saturating_sub(self.hooks.reclaimable_bytes_beside(owner_id))
+            .saturating_sub(self.idle_bytes_beside(owner_id))
+    }
+
+    /// What the hooks of other owners than `owner_id` would give back.
+    pub fn idle_bytes_beside(&self, owner_id: Option<u64>) -> usize {
+        self.hooks.reclaimable_bytes_beside(owner_id)
     }
 
     /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.

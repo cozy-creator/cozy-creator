@@ -5278,7 +5278,10 @@ mod tests {
             }
             // In BF16 the cache keeps K and V as they are.
             let none = std::collections::BTreeSet::new();
-            assert_eq!(store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none).len(), leave, "{dtype:?}");
+            let leaving = store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none);
+            assert_eq!(leaving.len(), leave, "{dtype:?}");
+            let leaving = leaving.iter().map(DeviceTensorId::byte_len).sum::<u64>();
+            assert_eq!(store.bytes_kept_with(&none), store.resident_tensor_bytes() - leaving, "{dtype:?}");
         }
     }
 
