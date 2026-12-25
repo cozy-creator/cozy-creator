@@ -320,40 +320,6 @@ function ChoiceField(props: Drawn) {
   )
 }
 
-/** Random, or a number kept. */
-function SeedField({ field, bound, label }: Drawn) {
-  const held = typeof bound.value === "number" ? bound.value : null
-  return (
-    <div className="slide" role="group" aria-label={label}>
-      <span className="ctl-name">{field.label}</span>
-      <span className="segments">
-        <button type="button" className={`seg canvas-control ${held === null ? "on" : ""}`} aria-pressed={held === null} onClick={bound.unset}>
-          Random
-        </button>
-        <button type="button" className={`seg canvas-control ${held !== null ? "on" : ""}`} aria-pressed={held !== null} onClick={() => held === null && bound.write(Math.floor(Math.random() * 2 ** 31))}>
-          Fixed
-        </button>
-      </span>
-      {held !== null && (
-        <input
-          className="field seed canvas-control"
-          type="number"
-          aria-label={`${label} number`}
-          min={0}
-          step={1}
-          defaultValue={held}
-          key={held}
-          onBlur={(event) => {
-            const typed = Number(event.target.value)
-            if (Number.isInteger(typed) && typed >= 0 && typed !== held) bound.write(typed)
-          }}
-          onKeyDown={(event) => event.key === "Enter" && event.currentTarget.blur()}
-        />
-      )}
-    </div>
-  )
-}
-
 /** What a mention would put in a slot that takes `accept`, or why it can't: by what the box it names is. */
 export function whyNotIn(store: CanvasStore, accept: Media | undefined, mention: string, besides: string, label: string): string | null {
   const said = store.mentionOf(mention, besides)
@@ -374,7 +340,7 @@ function Held({ name, mention, label, wrong, onRange, onOff }: { name: string; m
   const angled = angleOf(mention)
   const missing = !said || said.gone
   const fps = file?.fps ?? FPS
-  const frames = framesIn(file?.duration_ms, fps)
+  const frames = framesIn(file, fps)
   return (
     <div className={`slot-held ${missing ? "missing" : ""}`}>
       <span className={`chip ${wrong && !missing ? UNSUPPORTED : ""}`} title={wrong && !missing ? wrong : mention} data-mention={mention}>
@@ -813,8 +779,6 @@ export function FieldControl(props: Drawn) {
       return <ToggleField {...props} />
     case "slot":
       return <SlotField {...props} />
-    case "seed":
-      return <SeedField {...props} />
     default:
       return null
   }

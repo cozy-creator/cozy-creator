@@ -30,7 +30,7 @@ import type { VideoPlayback } from "./timeline/Player"
 export { downloadable, sourceOf, type Source } from "./mediaViewModel"
 export { Answer, Ghosts, Spread, useWords, type SpreadPicture } from "./media/MakingBackdrop"
 export { Player } from "./media/MediaPlayer"
-export { Preview, Thumb, useHeldMedia, usePreview, WalkedFrames, type PreviewHover } from "./media/Thumb"
+export { Preview, Thumb, useHeldMedia, usePreview, WalkedFrames } from "./media/Thumb"
 
 /** A project's view closed (its vault locked): what this page drew of it is forgotten, and what it's still asking for is let go. */
 export function revokeProjectMedia(project: string) {

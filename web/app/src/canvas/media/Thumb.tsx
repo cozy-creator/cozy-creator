@@ -3,7 +3,6 @@ import { type HeldPreview, heldPreview } from "../../api/thumbs"
 import type { HeldMedia } from "../../api/transport"
 import { useConnection } from "../../app/Connection"
 import { useAskedImage } from "../../app/media"
-import { isControl } from "../../ui/press"
 import { tabShown, useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 
@@ -128,28 +127,15 @@ export function FramePicture({
   )
 }
 
-/** A real unpressed mouse move onto a passive video, carried across its native overlay's mount. */
-export interface PreviewHover {
-  x: number
-  y: number
-  at: number
-  signal: AbortSignal
-}
-
 /**
  * Whether a video's preview plays: once the pointer has rested on it a moment. Only a pointer that moves counts, as a pan slides tiles under
  * one that doesn't; a finger has nothing to rest, and a held button is a drag. A wheel ends it, and so does a press, until the pointer leaves.
  */
-export function usePreview(video: boolean, initialHover?: PreviewHover) {
+export function usePreview(video: boolean) {
   const [on, setOn] = useState(false)
   const resting = useRef<number | undefined>(undefined)
   const pressed = useRef(false)
-  const target = useRef<HTMLElement | null>(null)
-  const consumed = useRef<PreviewHover | undefined>(undefined)
   const visible = useSignal(tabShown)
-  const hold = useCallback((element: HTMLElement | null) => {
-    target.current = element
-  }, [])
   const end = useCallback(() => {
     clearTimeout(resting.current)
     resting.current = undefined
@@ -159,36 +145,7 @@ export function usePreview(video: boolean, initialHover?: PreviewHover) {
   useEffect(() => {
     if (!video || !visible) end()
   }, [video, visible, end])
-  useEffect(() => {
-    if (!initialHover) {
-      if (consumed.current) {
-        consumed.current = undefined
-        end()
-      }
-      return
-    }
-    if (consumed.current === initialHover) return
-    consumed.current = initialHover
-    if (!video || !visible || initialHover.signal.aborted) return
-    const underPointer = () => {
-      const element = target.current
-      const hit = document.elementFromPoint(initialHover.x, initialHover.y)
-      return Boolean(element && hit && element.contains(hit) && !isControl(hit))
-    }
-    initialHover.signal.addEventListener("abort", end, { once: true })
-    if (resting.current === undefined && underPointer()) {
-      resting.current = window.setTimeout(() => {
-        if (!initialHover.signal.aborted && !pressed.current && underPointer()) setOn(true)
-        else resting.current = undefined
-      }, Math.max(0, PREVIEW_AFTER_MS - (performance.now() - initialHover.at)))
-    }
-    return () => {
-      initialHover.signal.removeEventListener("abort", end)
-      end()
-    }
-  }, [initialHover, video, visible, end])
   const leave = {
-    ref: hold,
     onPointerLeave() {
       pressed.current = false
       end()

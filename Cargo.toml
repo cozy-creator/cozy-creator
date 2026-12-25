@@ -21,8 +21,6 @@ members = [
     "crates/engine",
     "crates/executor-api",
     "crates/models/birefnet",
-    "crates/models/face-detailer",
-    "crates/models/face-swap",
     "crates/models/flux-3-klein",
     "crates/models/minimax-h3",
     "crates/models/prompt-enhancer",

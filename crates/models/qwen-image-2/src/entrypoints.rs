@@ -37,12 +37,13 @@ use strassen_model::media::{
 };
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, BoundaryOverrides, BoundaryWirePolicy,
-    CustomSlotMountFn, EntrypointPrepareHints, ImageCanvasSpec, ImageDitGeometryPolicy,
-    ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput, ImageDitResolvedLayout,
-    ModelError, PDD_SLOT, PddPlan, TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage,
-    TypedPrepareCtx, image_dit_package, plan_image_dit_geometry, preserve_outpaint_rgba8,
-    resolve_prepared_or,
+    BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
+    ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
+    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PDD_SLOT, PddPlan,
+    StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, image_dit_package,
+    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
+    validate_ref_grids_tokens,
 };
 
 use crate::model::{forward_prefix, forward_step};
@@ -227,19 +228,10 @@ fn resolve_qwen2_layout(
     })
 }
 
-const QWEN2_STEP_CHECKPOINT_VERSION: u32 = 1;
+const QWEN2_CHECKPOINT_KIND: &str = "qwen-image-2";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Qwen2TensorMeta {
-    shape: Vec<usize>,
-    dtype: DType,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Qwen2StepCheckpointMeta {
-    version: u32,
-    next_step: usize,
-    total_steps: usize,
+struct Qwen2ResumeMeta {
     seed: u64,
     eff_w: u32,
     eff_h: u32,
@@ -247,16 +239,11 @@ struct Qwen2StepCheckpointMeta {
     text_seq_len: usize,
     has_padded_tokens: bool,
     ref_grids: Vec<(u32, u32)>,
-    has_image_pad_mask: bool,
-    has_outpaint_mask: bool,
-    edit_source_dims: Option<(usize, usize, usize)>,
-    latent: Qwen2TensorMeta,
-    prompt_embeds: Qwen2TensorMeta,
-    ref_latents: Option<Qwen2TensorMeta>,
 }
 
-struct Qwen2StepCheckpoint {
-    meta: Qwen2StepCheckpointMeta,
+struct Qwen2ResumeState {
+    next_step: usize,
+    meta: Qwen2ResumeMeta,
     latent: HostTensor,
     prompt_embeds: HostTensor,
     ref_latents: Option<HostTensor>,
@@ -265,377 +252,47 @@ struct Qwen2StepCheckpoint {
     edit_source: Option<SourceImage>,
 }
 
-fn qwen2_tensor_meta(t: &HostTensor) -> Qwen2TensorMeta {
-    Qwen2TensorMeta {
-        shape: t.shape().to_vec(),
-        dtype: t.dtype(),
-    }
-}
-
-fn read_host_tensor_blob(
-    r: &mut BinaryPacketReader<'_>,
-    meta: &Qwen2TensorMeta,
-) -> Result<HostTensor> {
-    let bytes = r.next_bytes().map_err(|e| AuthorError::InvalidOp {
-        op: "unpack_qwen2_step_checkpoint".into(),
-        detail: e.to_string(),
-    })?;
-    HostTensor::from_raw(TensorDesc::contiguous(meta.shape.clone(), meta.dtype), bytes.to_vec())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pack_qwen2_step_checkpoint(
-    next_step: usize,
-    total_steps: usize,
-    seed: u64,
-    eff_w: u32,
-    eff_h: u32,
-    turbo: bool,
-    text_seq_len: usize,
-    has_padded_tokens: bool,
-    ref_grids: &[(u32, u32)],
-    latent: &HostTensor,
-    prompt_embeds: &HostTensor,
-    ref_latents: Option<&HostTensor>,
-    image_pad_mask: Option<&[bool]>,
-    outpaint_mask: Option<&[u8]>,
-    edit_source: Option<&SourceImage>,
-) -> Result<Vec<u8>> {
-    let meta = Qwen2StepCheckpointMeta {
-        version: QWEN2_STEP_CHECKPOINT_VERSION,
-        next_step,
-        total_steps,
-        seed,
-        eff_w,
-        eff_h,
-        turbo,
-        text_seq_len,
-        has_padded_tokens,
-        ref_grids: ref_grids.to_vec(),
-        has_image_pad_mask: image_pad_mask.is_some(),
-        has_outpaint_mask: outpaint_mask.is_some(),
-        edit_source_dims: edit_source.map(|s| (s.width, s.height, s.channels)),
-        latent: qwen2_tensor_meta(latent),
-        prompt_embeds: qwen2_tensor_meta(prompt_embeds),
-        ref_latents: ref_latents.map(qwen2_tensor_meta),
-    };
-    let mut w = BinaryPacketWriter::new(&meta).map_err(|e| AuthorError::InvalidOp {
-        op: "pack_qwen2_step_checkpoint".into(),
-        detail: e.to_string(),
-    })?;
-    w.push_bytes(latent.bytes());
-    w.push_bytes(prompt_embeds.bytes());
-    if let Some(rl) = ref_latents {
-        w.push_bytes(rl.bytes());
-    }
-    if let Some(mask) = image_pad_mask {
-        let mask_u8: Vec<u8> = mask.iter().map(|&b| u8::from(b)).collect();
-        w.push_bytes(&mask_u8);
-    }
-    if let Some(mask) = outpaint_mask {
-        w.push_bytes(mask);
-    }
-    if let Some(src) = edit_source {
-        w.push_bytes(&src.pixels);
-    }
-    Ok(w.finish())
-}
-
-fn unpack_qwen2_step_checkpoint(raw: &[u8]) -> Result<Qwen2StepCheckpoint> {
-    let (meta, mut r) = BinaryPacketReader::open::<Qwen2StepCheckpointMeta>(raw).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "unpack_qwen2_step_checkpoint".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    if meta.version != QWEN2_STEP_CHECKPOINT_VERSION {
-        return Err(AuthorError::InvalidOp {
-            op: "unpack_qwen2_step_checkpoint".into(),
-            detail: format!("unsupported checkpoint version {}", meta.version),
-        });
-    }
-    let latent = read_host_tensor_blob(&mut r, &meta.latent)?;
-    let prompt_embeds = read_host_tensor_blob(&mut r, &meta.prompt_embeds)?;
-    let ref_latents = match meta.ref_latents.as_ref() {
-        Some(tm) => Some(read_host_tensor_blob(&mut r, tm)?),
-        None => None,
-    };
-    let image_pad_mask = if meta.has_image_pad_mask {
-        let bytes = r.next_bytes().map_err(|e| AuthorError::InvalidOp {
-            op: "unpack_qwen2_step_checkpoint".into(),
-            detail: e.to_string(),
-        })?;
-        let mut mask = Vec::with_capacity(bytes.len());
-        for &b in bytes {
-            match b {
-                0 => mask.push(false),
-                1 => mask.push(true),
-                other => {
-                    return Err(AuthorError::InvalidOp {
-                        op: "unpack_qwen2_step_checkpoint".into(),
-                        detail: format!("invalid image_pad_mask byte {other}"),
-                    });
-                }
-            }
-        }
-        Some(mask)
-    } else {
-        None
-    };
-    let outpaint_mask = if meta.has_outpaint_mask {
-        Some(
-            r.next_bytes()
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "unpack_qwen2_step_checkpoint".into(),
-                    detail: e.to_string(),
-                })?
-                .to_vec(),
-        )
-    } else {
-        None
-    };
-    let edit_source = if let Some((width, height, channels)) = meta.edit_source_dims {
-        let pixels = r
-            .next_bytes()
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "unpack_qwen2_step_checkpoint".into(),
-                detail: e.to_string(),
-            })?
-            .to_vec();
-        let src = match channels {
-            3 => SourceImage::rgb8(width, height, pixels),
-            4 => SourceImage::rgba8(width, height, pixels),
-            other => {
-                return Err(AuthorError::InvalidOp {
-                    op: "unpack_qwen2_step_checkpoint".into(),
-                    detail: format!("unsupported edit_source channels {other}"),
-                });
-            }
-        }
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "unpack_qwen2_step_checkpoint".into(),
-            detail: e.to_string(),
-        })?;
-        Some(src)
-    } else {
-        None
-    };
-    r.finish().map_err(|e| AuthorError::InvalidOp {
-        op: "unpack_qwen2_step_checkpoint".into(),
-        detail: e.to_string(),
-    })?;
-    Ok(Qwen2StepCheckpoint {
-        meta,
-        latent,
-        prompt_embeds,
-        ref_latents,
-        image_pad_mask,
-        outpaint_mask,
-        edit_source,
-    })
-}
-
-#[inline]
-fn is_float_dtype(dt: DType) -> bool {
-    matches!(dt, DType::Bf16 | DType::Fp16 | DType::F32)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_qwen2_resume_checkpoint(
-    ckpt: &Qwen2StepCheckpoint,
+fn decode_qwen2_resume_checkpoint(
+    raw: &[u8],
     layout: &Qwen2ResolvedLayout,
     cfg: &QwenImage2Config,
     eff_w: u32,
     eff_h: u32,
     target_len: usize,
     expected_steps: usize,
-) -> Result<()> {
+) -> Result<Qwen2ResumeState> {
     let op = "qwen_image_2::resume_checkpoint";
     let packed_in_ch = cfg.packed_in_channels() as usize;
-    let ctx_dim = cfg.context_in_dim as usize;
-    if ckpt.meta.eff_w != eff_w || ckpt.meta.eff_h != eff_h {
+    let mut ckpt =
+        StepCheckpointReader::<Qwen2ResumeMeta>::open(raw, QWEN2_CHECKPOINT_KIND, expected_steps)?;
+    if (ckpt.meta.eff_w, ckpt.meta.eff_h) != (eff_w, eff_h) {
         return Err(AuthorError::InvalidShape {
             op: op.into(),
-            detail: format!(
-                "checkpoint canvas {}x{} != request canvas {eff_w}x{eff_h}",
-                ckpt.meta.eff_w, ckpt.meta.eff_h
-            ),
+            detail: format!("checkpoint canvas {}x{} != request canvas {eff_w}x{eff_h}", ckpt.meta.eff_w, ckpt.meta.eff_h),
         });
     }
-    if ckpt.meta.turbo != layout.turbo {
+    if ckpt.meta.turbo != layout.turbo || ckpt.meta.seed != layout.seed {
         return Err(AuthorError::InvalidOp {
             op: op.into(),
-            detail: format!(
-                "checkpoint turbo={} != request turbo={}",
-                ckpt.meta.turbo, layout.turbo
-            ),
+            detail: format!("checkpoint turbo/seed ({}, {}) != request ({}, {})", ckpt.meta.turbo, ckpt.meta.seed, layout.turbo, layout.seed),
         });
     }
-    if ckpt.meta.seed != layout.seed {
-        return Err(AuthorError::InvalidOp {
-            op: op.into(),
-            detail: format!(
-                "checkpoint seed {} != request seed {}",
-                ckpt.meta.seed, layout.seed
-            ),
-        });
-    }
-    if ckpt.meta.total_steps != expected_steps
-        || ckpt.meta.next_step == 0
-        || ckpt.meta.next_step >= expected_steps
-    {
-        return Err(AuthorError::InvalidOp {
-            op: op.into(),
-            detail: format!(
-                "checkpoint step {}/{} must satisfy 1 <= next_step < expected_steps {expected_steps}",
-                ckpt.meta.next_step, ckpt.meta.total_steps
-            ),
-        });
-    }
-    if ckpt.meta.ref_grids.len() != layout.references.len()
-        || ckpt.meta.ref_grids.len() > QWEN2_MAX_REFERENCES
-    {
-        return Err(AuthorError::InvalidOp {
-            op: op.into(),
-            detail: format!(
-                "checkpoint ref count {} != request ref count {} (max {QWEN2_MAX_REFERENCES})",
-                ckpt.meta.ref_grids.len(),
-                layout.references.len()
-            ),
-        });
-    }
-    let mut total_ref_tokens = 0usize;
-    for &(rh, rw) in &ckpt.meta.ref_grids {
-        let rt = usize::try_from(rh)
-            .ok()
-            .and_then(|h| usize::try_from(rw).ok().and_then(|w| h.checked_mul(w)))
-            .ok_or_else(|| AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!("checkpoint reference grid {rh}x{rw} overflows usize"),
-            })?;
-        if rt == 0 || !rt.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
-            return Err(AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!(
-                    "checkpoint reference grid {rh}x{rw} ({rt} tokens) must be a positive multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
-                ),
-            });
-        }
-        total_ref_tokens = total_ref_tokens
-            .checked_add(rt)
-            .ok_or_else(|| AuthorError::InvalidShape {
-                op: op.into(),
-                detail: "checkpoint total reference tokens overflow usize".into(),
-            })?;
-    }
-    match (ckpt.meta.ref_grids.is_empty(), ckpt.ref_latents.as_ref()) {
-        (true, None) => {}
-        (false, Some(rl)) => {
-            if !is_float_dtype(rl.dtype()) || rl.shape() != [1, total_ref_tokens, packed_in_ch] {
-                return Err(AuthorError::InvalidShape {
-                    op: op.into(),
-                    detail: format!(
-                        "checkpoint ref_latents {:?} ({:?}) != expected [1, {total_ref_tokens}, {packed_in_ch}] (float)",
-                        rl.shape(),
-                        rl.dtype()
-                    ),
-                });
-            }
-        }
-        _ => {
-            return Err(AuthorError::InvalidOp {
-                op: op.into(),
-                detail: "inconsistent ref_latents/ref_grids in checkpoint".into(),
-            });
-        }
-    }
-    if ckpt.latent.dtype() != DType::F32 || ckpt.latent.shape() != [1, target_len, packed_in_ch] {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint latent {:?} ({:?}) != expected [1, {target_len}, {packed_in_ch}] (F32)",
-                ckpt.latent.shape(),
-                ckpt.latent.dtype()
-            ),
-        });
-    }
-    if !is_float_dtype(ckpt.prompt_embeds.dtype()) {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint prompt_embeds dtype {:?} is not a supported float dtype",
-                ckpt.prompt_embeds.dtype()
-            ),
-        });
-    }
-    let prompt_seq = match ckpt.prompt_embeds.shape() {
-        &[s, c] | &[1, s, c] if s > 0 && c == ctx_dim => s,
-        other => {
-            return Err(AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!(
-                    "checkpoint prompt_embeds shape {other:?} != [S, {ctx_dim}] or [1, S, {ctx_dim}]"
-                ),
-            });
-        }
-    };
-    if prompt_seq != ckpt.meta.text_seq_len {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint text_seq_len {} != prompt_embeds seq len {prompt_seq}",
-                ckpt.meta.text_seq_len
-            ),
-        });
-    }
-    if let Some(ref mask) = ckpt.image_pad_mask
-        && mask.len() != ckpt.meta.text_seq_len
-    {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint image_pad_mask len {} != text_seq_len {}",
-                mask.len(),
-                ckpt.meta.text_seq_len
-            ),
-        });
-    }
-    if layout.upscale && (ckpt.outpaint_mask.is_some() || ckpt.edit_source.is_some()) {
-        return Err(AuthorError::InvalidOp {
-            op: op.into(),
-            detail: "unexpected outpaint_mask/edit_source in qwen-image-2/upscale checkpoint".into(),
-        });
-    }
-    let canvas_pixels = usize::try_from(eff_w)
-        .ok()
-        .and_then(|w| usize::try_from(eff_h).ok().and_then(|h| w.checked_mul(h)))
-        .ok_or_else(|| AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!("checkpoint canvas {eff_w}x{eff_h} overflows usize"),
-        })?;
-    if let Some(ref mask) = ckpt.outpaint_mask
-        && mask.len() != canvas_pixels
-    {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint outpaint_mask len {} != canvas pixels {canvas_pixels}",
-                mask.len()
-            ),
-        });
-    }
-    if let Some(ref src) = ckpt.edit_source
-        && (src.width != eff_w as usize || src.height != eff_h as usize)
-    {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint edit_source {}x{} != canvas {eff_w}x{eff_h}",
-                src.width, src.height
-            ),
-        });
-    }
-    Ok(())
+    let total_ref_tokens = validate_ref_grids_tokens(
+        &ckpt.meta.ref_grids, layout.references.len(), QWEN2_MAX_REFERENCES, 1, QWEN2_IMG_TOKENS_PER_SLOT, op,
+    )?;
+    let text_seq_exp = ckpt.meta.text_seq_len;
+    let latent = ckpt.take_host_tensor("latent", &[1, target_len, packed_in_ch], TensorDtypeCheck::Exact(DType::F32))?;
+    let (prompt_embeds, prompt_seq) = ckpt.take_seq_host_tensor(
+        "prompt_embeds", cfg.context_in_dim as usize, Some(text_seq_exp), None, TensorDtypeCheck::AnyFloat,
+    )?;
+    let ref_latents = (total_ref_tokens > 0)
+        .then(|| ckpt.take_host_tensor("ref_latents", &[1, total_ref_tokens, packed_in_ch], TensorDtypeCheck::AnyFloat))
+        .transpose()?;
+    let image_pad_mask = ckpt.take_bool_mask("image_pad_mask", prompt_seq)?;
+    let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(eff_w, eff_h, !layout.upscale)?;
+    let next_step = ckpt.next_step;
+    let meta = ckpt.finish()?;
+    Ok(Qwen2ResumeState { next_step, meta, latent, prompt_embeds, ref_latents, image_pad_mask, outpaint_mask, edit_source })
 }
 
 async fn run_qwen2_entrypoint<'r>(
@@ -708,9 +365,8 @@ async fn run_qwen2_entrypoint<'r>(
         edit_source,
         init_f32,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
-        let ckpt = unpack_qwen2_step_checkpoint(&resume_bytes)?;
-        validate_qwen2_resume_checkpoint(
-            &ckpt,
+        let ckpt = decode_qwen2_resume_checkpoint(
+            &resume_bytes,
             layout,
             &cfg,
             eff_w,
@@ -731,7 +387,7 @@ async fn run_qwen2_entrypoint<'r>(
         };
         let init_f32 = req.import(ckpt.latent).await?;
         (
-            ckpt.meta.next_step,
+            ckpt.next_step,
             false,
             0.0_f64,
             prompt_embeds,
@@ -879,34 +535,22 @@ async fn run_qwen2_entrypoint<'r>(
                     detail: "paused sampler returned empty state_tensors".into(),
                 }
             })?;
-            let latent_ht = req.readback(&cur_lat_t).await?;
-            let prompt_ht = req.readback(&prompt_embeds).await?;
-            let ref_ht = match ref_latents.as_ref() {
-                Some(rt) => Some(req.readback(rt).await?),
-                None => None,
-            };
-            let bytes = pack_qwen2_step_checkpoint(
-                next_step,
-                total_steps,
-                layout.seed,
+            let meta = Qwen2ResumeMeta {
+                seed: layout.seed,
                 eff_w,
                 eff_h,
-                layout.turbo,
+                turbo: layout.turbo,
                 text_seq_len,
                 has_padded_tokens,
-                &ref_grids,
-                &latent_ht,
-                &prompt_ht,
-                ref_ht.as_ref(),
-                image_pad_mask.as_deref(),
-                outpaint_mask.as_deref(),
-                edit_source.as_ref(),
-            )?;
-            req.finish_paused(&bytes, next_step, total_steps)?;
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_2::pause".into(),
-                detail: "finish_paused unexpectedly returned Ok".into(),
-            });
+                ref_grids,
+            };
+            let mut w = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, next_step, total_steps, meta);
+            w.push_tensor(req, "latent", &cur_lat_t).await?;
+            w.push_tensor(req, "prompt_embeds", &prompt_embeds).await?;
+            w.push_opt_tensor(req, "ref_latents", ref_latents.as_ref()).await?;
+            w.push_opt_bool_mask("image_pad_mask", image_pad_mask.as_deref())?;
+            w.push_outpaint_artifacts(outpaint_mask.as_deref(), edit_source.as_ref())?;
+            match w.finish_paused(req)? {}
         }
     };
     let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
@@ -1629,67 +1273,6 @@ mod tests {
 
     #[test]
     fn qwen2_step_checkpoint_roundtrips_t2i_and_ref_outpaint() {
-        let latent =
-            HostTensor::from_f32(&[0.25_f32, -0.5, 1.5, -2.0, 0.1, 0.2, 0.3, 0.4], [1, 2, 4])
-                .unwrap();
-        let prompt = HostTensor::from_f32_as(&[1.0_f32; 12], [1, 3, 4], DType::Bf16).unwrap();
-
-        // 1. Minimal T2I checkpoint.
-        let raw_t2i = pack_qwen2_step_checkpoint(
-            2, 40, 42, 64, 32, false, 3, false, &[], &latent, &prompt, None, None, None, None,
-        )
-        .unwrap();
-        let dec_t2i = unpack_qwen2_step_checkpoint(&raw_t2i).unwrap();
-        assert_eq!(
-            (dec_t2i.meta.next_step, dec_t2i.meta.total_steps, dec_t2i.meta.seed),
-            (2, 40, 42)
-        );
-        assert_eq!((dec_t2i.meta.eff_w, dec_t2i.meta.eff_h, dec_t2i.meta.turbo), (64, 32, false));
-        assert_eq!(dec_t2i.latent, latent);
-        assert_eq!(dec_t2i.prompt_embeds, prompt);
-        assert!(dec_t2i.ref_latents.is_none());
-        assert!(dec_t2i.image_pad_mask.is_none());
-        assert!(dec_t2i.outpaint_mask.is_none());
-        assert!(dec_t2i.edit_source.is_none());
-
-        // 2. Multi-ref + image_pad_mask + outpaint_mask + RGBA8 SourceImage checkpoint.
-        let refs = HostTensor::from_f32_as(&[0.5_f32; 16], [1, 4, 4], DType::Bf16).unwrap();
-        let pad_mask = vec![false, true, false];
-        let out_mask = vec![255u8, 0, 128, 255];
-        let edit_src = SourceImage::rgba8(2, 2, vec![42u8; 16]).unwrap();
-        let raw_full = pack_qwen2_step_checkpoint(
-            2,
-            4,
-            7,
-            64,
-            32,
-            true,
-            3,
-            true,
-            &[(2, 2)],
-            &latent,
-            &prompt,
-            Some(&refs),
-            Some(&pad_mask),
-            Some(&out_mask),
-            Some(&edit_src),
-        )
-        .unwrap();
-        let dec_full = unpack_qwen2_step_checkpoint(&raw_full).unwrap();
-        assert!(dec_full.meta.turbo && dec_full.meta.has_padded_tokens);
-        assert_eq!(dec_full.meta.ref_grids, vec![(2, 2)]);
-        assert_eq!(dec_full.ref_latents.as_ref(), Some(&refs));
-        assert_eq!(dec_full.image_pad_mask.as_deref(), Some(pad_mask.as_slice()));
-        assert_eq!(dec_full.outpaint_mask.as_deref(), Some(out_mask.as_slice()));
-        let dec_src = dec_full.edit_source.expect("edit_source");
-        assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (2, 2, 4));
-        assert_eq!(dec_src.pixels, edit_src.pixels);
-
-        // 3. Truncated bytes fail cleanly.
-        assert!(unpack_qwen2_step_checkpoint(&raw_t2i[..raw_t2i.len() - 3]).is_err());
-
-        // 4. Adversarial resume validation (`next_step` bounds, seed, overflowing ref_grids,
-        //    oversized/non-float ref_latents & prompt_embeds, upscale outpaint artifacts).
         let tiny_cfg = QwenImage2Config {
             variant: crate::QwenImage2Variant::Custom,
             patch_size: 1,
@@ -1705,6 +1288,78 @@ mod tests {
             eps: 1e-6,
             causal_condition: true,
         };
+        let latent =
+            HostTensor::from_f32(&[0.25_f32, -0.5, 1.5, -2.0, 0.1, 0.2, 0.3, 0.4], [1, 2, 4])
+                .unwrap();
+        let prompt = HostTensor::from_f32_as(&[1.0_f32; 12], [1, 3, 4], DType::Bf16).unwrap();
+
+        let pack_raw = |next_step: usize,
+                        total_steps: usize,
+                        meta: Qwen2ResumeMeta,
+                        lat: &HostTensor,
+                        pe: &HostTensor,
+                        refs: Option<&HostTensor>,
+                        pad_mask: Option<&[bool]>,
+                        out_mask: Option<&[u8]>,
+                        src: Option<&SourceImage>| {
+            let mut w = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, next_step, total_steps, meta);
+            w.push_host_tensor("latent", lat.clone()).unwrap();
+            w.push_host_tensor("prompt_embeds", pe.clone()).unwrap();
+            w.push_opt_host_tensor("ref_latents", refs.cloned()).unwrap();
+            w.push_opt_bool_mask("image_pad_mask", pad_mask).unwrap();
+            w.push_outpaint_artifacts(out_mask, src).unwrap();
+            w.finish().unwrap()
+        };
+
+        // 1. Minimal T2I checkpoint.
+        let t2i_layout = package()
+            .prepare_invocation(
+                "generate",
+                json!({"prompt": "fox", "width": 64, "height": 64, "seed": 42}),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<Qwen2ResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        let raw_t2i = pack_raw(
+            2,
+            40,
+            Qwen2ResumeMeta {
+                seed: 42,
+                eff_w: 64,
+                eff_h: 64,
+                turbo: false,
+                text_seq_len: 3,
+                has_padded_tokens: false,
+                ref_grids: vec![],
+            },
+            &latent,
+            &prompt,
+            None,
+            None,
+            None,
+            None,
+        );
+        let dec_t2i =
+            decode_qwen2_resume_checkpoint(&raw_t2i, &t2i_layout, &tiny_cfg, 64, 64, 2, 40)
+                .unwrap();
+        assert_eq!((dec_t2i.next_step, dec_t2i.meta.seed), (2, 42));
+        assert_eq!((dec_t2i.meta.eff_w, dec_t2i.meta.eff_h, dec_t2i.meta.turbo), (64, 64, false));
+        assert_eq!(dec_t2i.latent, latent);
+        assert_eq!(dec_t2i.prompt_embeds, prompt);
+        assert!(dec_t2i.ref_latents.is_none());
+        assert!(dec_t2i.image_pad_mask.is_none());
+        assert!(dec_t2i.outpaint_mask.is_none());
+        assert!(dec_t2i.edit_source.is_none());
+
+        // 2. Multi-ref + image_pad_mask + outpaint_mask + RGBA8 SourceImage checkpoint.
+        let refs = HostTensor::from_f32_as(&[0.5_f32; 16], [1, 4, 4], DType::Bf16).unwrap();
+        let pad_mask = vec![false, true, false];
+        let valid_out_mask = vec![255u8; 64 * 64];
+        let valid_src = SourceImage::rgba8(64, 64, vec![12u8; 64 * 64 * 4]).unwrap();
         let mut layout = package()
             .prepare_invocation(
                 "generate_turbo",
@@ -1722,54 +1377,76 @@ mod tests {
             .unwrap()
             .as_ref()
             .clone();
-        let valid_out_mask = vec![255u8; 64 * 64];
-        let valid_src = SourceImage::rgba8(64, 64, vec![12u8; 64 * 64 * 4]).unwrap();
-        let make_valid_ckpt = || {
-            let raw = pack_qwen2_step_checkpoint(
-                2, 4, 7, 64, 64, true, 3, false, &[(2, 2)], &latent, &prompt, Some(&refs),
-                Some(&pad_mask), Some(&valid_out_mask), Some(&valid_src),
-            )
-            .unwrap();
-            unpack_qwen2_step_checkpoint(&raw).unwrap()
+        let base_meta = Qwen2ResumeMeta {
+            seed: 7,
+            eff_w: 64,
+            eff_h: 64,
+            turbo: true,
+            text_seq_len: 3,
+            has_padded_tokens: true,
+            ref_grids: vec![(2, 2)],
         };
-        assert!(validate_qwen2_resume_checkpoint(&make_valid_ckpt(), &layout, &tiny_cfg, 64, 64, 2, 4).is_ok());
+        let raw_full = pack_raw(
+            2,
+            4,
+            base_meta.clone(),
+            &latent,
+            &prompt,
+            Some(&refs),
+            Some(&pad_mask),
+            Some(&valid_out_mask),
+            Some(&valid_src),
+        );
+        let dec_full =
+            decode_qwen2_resume_checkpoint(&raw_full, &layout, &tiny_cfg, 64, 64, 2, 4).unwrap();
+        assert!(dec_full.meta.turbo && dec_full.meta.has_padded_tokens);
+        assert_eq!(dec_full.meta.ref_grids, vec![(2, 2)]);
+        assert_eq!(dec_full.ref_latents.as_ref(), Some(&refs));
+        assert_eq!(dec_full.image_pad_mask.as_deref(), Some(pad_mask.as_slice()));
+        assert_eq!(dec_full.outpaint_mask.as_deref(), Some(valid_out_mask.as_slice()));
+        let dec_src = dec_full.edit_source.expect("edit_source");
+        assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (64, 64, 4));
+        assert_eq!(dec_src.pixels, valid_src.pixels);
 
-        for bad_step in [0usize, 4usize] {
-            let mut ck = make_valid_ckpt();
-            ck.meta.next_step = bad_step;
-            assert!(
-                validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err(),
-                "next_step={bad_step} must fail closed"
-            );
+        // 3. Truncated bytes & adversarial resume validation fail closed.
+        assert!(
+            decode_qwen2_resume_checkpoint(
+                &raw_t2i[..raw_t2i.len() - 3], &t2i_layout, &tiny_cfg, 64, 64, 2, 40,
+            )
+            .is_err()
+        );
+        // Mismatched total_steps, seed, overflowing ref_grids, oversized/non-float tensors, upscale outpaint.
+        assert!(decode_qwen2_resume_checkpoint(&raw_full, &layout, &tiny_cfg, 64, 64, 2, 8).is_err());
+        {
+            let mut m = base_meta.clone();
+            m.seed = 999;
+            let raw = pack_raw(2, 4, m, &latent, &prompt, Some(&refs), Some(&pad_mask), None, None);
+            assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
         {
-            let mut ck = make_valid_ckpt();
-            ck.meta.seed = 999;
-            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+            let mut m = base_meta.clone();
+            m.ref_grids = vec![(u32::MAX, u32::MAX)];
+            let raw = pack_raw(2, 4, m, &latent, &prompt, Some(&refs), Some(&pad_mask), None, None);
+            assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
         {
-            let mut ck = make_valid_ckpt();
-            ck.meta.ref_grids = vec![(u32::MAX, u32::MAX)];
-            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+            let big_refs = HostTensor::from_f32_as(&[0.5_f32; 32], [1, 8, 4], DType::Bf16).unwrap();
+            let raw = pack_raw(2, 4, base_meta.clone(), &latent, &prompt, Some(&big_refs), Some(&pad_mask), None, None);
+            assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
         {
-            let mut ck = make_valid_ckpt();
-            ck.ref_latents = Some(HostTensor::from_f32_as(&[0.5_f32; 32], [1, 8, 4], DType::Bf16).unwrap());
-            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+            let u8_refs = HostTensor::from_raw(TensorDesc::contiguous(vec![1, 4, 4], DType::U8), vec![0u8; 16]).unwrap();
+            let raw = pack_raw(2, 4, base_meta.clone(), &latent, &prompt, Some(&u8_refs), Some(&pad_mask), None, None);
+            assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
         {
-            let mut ck = make_valid_ckpt();
-            ck.ref_latents = Some(HostTensor::from_raw(TensorDesc::contiguous(vec![1, 4, 4], DType::U8), vec![0u8; 16]).unwrap());
-            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
-        }
-        {
-            let mut ck = make_valid_ckpt();
-            ck.prompt_embeds = HostTensor::from_raw(TensorDesc::contiguous(vec![1, 3, 4], DType::U8), vec![0u8; 12]).unwrap();
-            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+            let u8_prompt = HostTensor::from_raw(TensorDesc::contiguous(vec![1, 3, 4], DType::U8), vec![0u8; 12]).unwrap();
+            let raw = pack_raw(2, 4, base_meta, &latent, &u8_prompt, Some(&refs), Some(&pad_mask), None, None);
+            assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
         {
             layout.upscale = true;
-            assert!(validate_qwen2_resume_checkpoint(&make_valid_ckpt(), &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+            assert!(decode_qwen2_resume_checkpoint(&raw_full, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
     }
 
@@ -1885,18 +1562,25 @@ mod tests {
 
                     let (start_step, pe, rl, lat, ref_grids, img_pad_mask) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
-                            let ck = unpack_qwen2_step_checkpoint(&raw)?;
+                            let mut ck = StepCheckpointReader::<Qwen2ResumeMeta>::open(
+                                &raw,
+                                QWEN2_CHECKPOINT_KIND,
+                                4,
+                            )?;
                             assert_eq!(ck.meta.turbo, turbo);
+                            let pe_ht = ck.take_host_tensor("prompt_embeds", &[1, 3, ctx_c], TensorDtypeCheck::AnyFloat)?;
+                            let rl_ht = ck.take_host_tensor("ref_latents", &[1, 4, in_c], TensorDtypeCheck::AnyFloat)?;
+                            let lat_ht = ck.take_host_tensor("latent", &[1, 4, in_c], TensorDtypeCheck::Exact(DType::F32))?;
+                            let mask = ck.take_bool_mask("image_pad_mask", 3)?;
+                            let ns = ck.next_step;
+                            let meta = ck.finish()?;
                             (
-                                ck.meta.next_step,
-                                req.import(ck.prompt_embeds).await?,
-                                match ck.ref_latents {
-                                    Some(r) => Some(req.import(r).await?),
-                                    None => None,
-                                },
-                                req.import(ck.latent).await?,
-                                ck.meta.ref_grids,
-                                ck.image_pad_mask,
+                                ns,
+                                req.import(pe_ht).await?,
+                                Some(req.import(rl_ht).await?),
+                                req.import(lat_ht).await?,
+                                meta.ref_grids,
+                                mask,
                             )
                         } else {
                             (
@@ -1945,18 +1629,26 @@ mod tests {
                     {
                         SampleOutcome::Completed(fin) => req.readback(&fin).await?.to_f32(),
                         SampleOutcome::Paused { state_tensors, next_step, total_steps } => {
-                            let lat_ht = req.readback(&state_tensors[0]).await?;
-                            let pe_ht = req.readback(&pe).await?;
-                            let rl_ht = match rl.as_ref() {
-                                Some(t) => Some(req.readback(t).await?),
-                                None => None,
+                            let meta = Qwen2ResumeMeta {
+                                seed: 42,
+                                eff_w: 32,
+                                eff_h: 32,
+                                turbo,
+                                text_seq_len: 3,
+                                has_padded_tokens: false,
+                                ref_grids,
                             };
-                            let bytes = pack_qwen2_step_checkpoint(
-                                next_step, total_steps, 42, 32, 32, turbo, 3, false, &ref_grids,
-                                &lat_ht, &pe_ht, rl_ht.as_ref(), img_pad_mask.as_deref(), None, None,
-                            )?;
-                            req.finish_paused(&bytes, next_step, total_steps)?;
-                            unreachable!()
+                            let mut w = StepCheckpointWriter::new(
+                                QWEN2_CHECKPOINT_KIND,
+                                next_step,
+                                total_steps,
+                                meta,
+                            );
+                            w.push_tensor(req, "latent", &state_tensors[0]).await?;
+                            w.push_tensor(req, "prompt_embeds", &pe).await?;
+                            w.push_opt_tensor(req, "ref_latents", rl.as_ref()).await?;
+                            w.push_opt_bool_mask("image_pad_mask", img_pad_mask.as_deref())?;
+                            match w.finish_paused(req)? {}
                         }
                     }
                 })

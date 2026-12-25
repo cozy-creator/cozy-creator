@@ -24,6 +24,11 @@ const METRIC_SOURCES: &[&str] = &[
     include_str!("../metrics/dinov2.rs"),
     include_str!("../metrics/edit_probe.rs"),
     include_str!("../metrics/face_id.rs"),
+    include_str!("../metrics/face_models/align.rs"),
+    include_str!("../metrics/face_models/arcface.rs"),
+    include_str!("../metrics/face_models/matcher.rs"),
+    include_str!("../metrics/face_models/mod.rs"),
+    include_str!("../metrics/face_models/yunet.rs"),
     include_str!("../metrics/similarity.rs"),
     include_str!("../metrics/ssim.rs"),
     include_str!("../metrics/video.rs"),
@@ -1373,12 +1378,22 @@ mod tests {
 
     #[test]
     fn every_metric_file_invalidates_saved_scores() {
-        for file in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/metrics")).unwrap() {
-            let path = file.unwrap().path();
-            // mod.rs only declares the metric trait and registry.
-            if !path.ends_with("mod.rs") {
-                let source = fs::read_to_string(&path).unwrap();
-                assert!(METRIC_SOURCES.contains(&source.as_str()), "{path:?} is not in METRIC_SOURCES");
+        let metrics_root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/metrics"));
+        let mut stack = vec![metrics_root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                    && path != metrics_root.join("mod.rs")
+                {
+                    let source = fs::read_to_string(&path).unwrap();
+                    assert!(
+                        METRIC_SOURCES.contains(&source.as_str()),
+                        "{path:?} is not in METRIC_SOURCES"
+                    );
+                }
             }
         }
     }

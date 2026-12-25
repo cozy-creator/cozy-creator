@@ -879,17 +879,26 @@ async fn decode_clip_f32<'r>(
         return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
     }
 
-    let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
-    for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
-        for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-            let (yt, ysh) = slice_axis_f32(z_denorm, shape, -2, ys / ratio, yl / ratio)?;
-            flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
+    let world_size = req.distributed().rank().world_size.max(1);
+    let flat_tiles = strassen_media::with_bounded_media_pool(world_size, || -> Result<Vec<(Vec<f32>, Vec<usize>)>> {
+        let mut tiles = Vec::with_capacity(grid.num_tiles());
+        for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
+            for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
+                let (yt, ysh) = slice_axis_f32(z_denorm, shape, -2, ys / ratio, yl / ratio)?;
+                tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
+            }
         }
-    }
+        Ok(tiles)
+    })?;
 
     if grid.all_tiles_same_size() {
-        let refs: Vec<(&[f32], &[usize])> = flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-        let (batched, bsh) = concat_axis_f32(&refs, 0)?;
+        let (batched, bsh) = strassen_media::with_bounded_media_pool(world_size, || {
+            let refs: Vec<(&[f32], &[usize])> = flat_tiles
+                .iter()
+                .map(|(d, s)| (d.as_slice(), s.as_slice()))
+                .collect();
+            concat_axis_f32(&refs, 0)
+        })?;
         let out_h = run_decoder_tiles_batch_host(
             req,
             slot,
@@ -903,28 +912,31 @@ async fn decode_clip_f32<'r>(
         )
         .await?;
         let t_stitch = Instant::now();
-        let stitched = if batch == 1 {
-            stitch_host_tiles(
-                &out_h,
-                grid.num_rows(),
-                grid.num_cols(),
-                &grid.y.overlaps,
-                &grid.x.overlaps,
-            )?
-        } else {
-            let out_f32 = out_h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-            let out_sh = out_h.shape().to_vec();
-            let mut split = Vec::with_capacity(flat_tiles.len());
-            for i in 0..flat_tiles.len() {
-                split.push(slice_axis_f32(&out_f32, &out_sh, 0, i * batch, batch)?);
+        let stitched = strassen_media::with_bounded_media_pool(world_size, || -> Result<(Vec<f32>, Vec<usize>)> {
+            if batch == 1 {
+                stitch_host_tiles(
+                    &out_h,
+                    grid.num_rows(),
+                    grid.num_cols(),
+                    &grid.y.overlaps,
+                    &grid.x.overlaps,
+                )
+                .map_err(Into::into)
+            } else {
+                let out_f32 = out_h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+                let out_sh = out_h.shape().to_vec();
+                let mut split = Vec::with_capacity(flat_tiles.len());
+                for i in 0..flat_tiles.len() {
+                    split.push(slice_axis_f32(&out_f32, &out_sh, 0, i * batch, batch)?);
+                }
+                let num_cols = grid.num_cols();
+                let mut rows = Vec::with_capacity(grid.num_rows());
+                for r in 0..grid.num_rows() {
+                    rows.push(split[r * num_cols..(r + 1) * num_cols].to_vec());
+                }
+                stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps).map_err(Into::into)
             }
-            let num_cols = grid.num_cols();
-            let mut rows = Vec::with_capacity(grid.num_rows());
-            for r in 0..grid.num_rows() {
-                rows.push(split[r * num_cols..(r + 1) * num_cols].to_vec());
-            }
-            stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)?
-        };
+        })?;
         acc.stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
         return Ok(stitched);
     }
@@ -947,11 +959,13 @@ async fn decode_clip_f32<'r>(
     }
     let t_stitch = Instant::now();
     let num_cols = grid.num_cols();
-    let mut rows = Vec::with_capacity(grid.num_rows());
-    for r in 0..grid.num_rows() {
-        rows.push(decoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
-    }
-    let stitched = stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)?;
+    let stitched = strassen_media::with_bounded_media_pool(world_size, || {
+        let mut rows = Vec::with_capacity(grid.num_rows());
+        for r in 0..grid.num_rows() {
+            rows.push(decoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
+        }
+        stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps)
+    })?;
     acc.stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
     Ok(stitched)
 }
@@ -1027,6 +1041,7 @@ async fn decode_h3_vit_video_slice_internal(
         None => (z_denorm, &shape),
     };
 
+    let world_size = req.distributed().rank().world_size.max(1);
     let mut acc = H3DecodePhaseAcc::default();
     let mut window_const_cache = None;
 
@@ -1042,23 +1057,25 @@ async fn decode_h3_vit_video_slice_internal(
 
     if let Some(grid) = pipelined_grid {
         let ratio = cfg.patch_size_s;
-        let mut pipeline = H3SliceStitchPipeline::spawn(plan.clone(), slice, &grid);
+        let mut pipeline = H3SliceStitchPipeline::spawn(plan.clone(), slice, world_size, &grid);
         for win in &plan.windows[slice.window_start..slice.window_end] {
             req.check_cancelled()?;
             pipeline.drain_ready(&mut on_frames)?;
             acc.windows += 1;
-            let (z_win, z_win_sh) =
-                slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
-            let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
-            for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
-                for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-                    let (yt, ysh) = slice_axis_f32(&z_win, &z_win_sh, -2, ys / ratio, yl / ratio)?;
-                    flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
+            let (batched, bsh) = strassen_media::with_bounded_media_pool(world_size, || -> Result<(Vec<f32>, Vec<usize>)> {
+                let (z_win, z_win_sh) =
+                    slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
+                let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
+                for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
+                    for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
+                        let (yt, ysh) = slice_axis_f32(&z_win, &z_win_sh, -2, ys / ratio, yl / ratio)?;
+                        flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
+                    }
                 }
-            }
-            let refs: Vec<(&[f32], &[usize])> =
-                flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-            let (batched, bsh) = concat_axis_f32(&refs, 0)?;
+                let refs: Vec<(&[f32], &[usize])> =
+                    flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
+                concat_axis_f32(&refs, 0).map_err(Into::into)
+            })?;
             let out_h = run_decoder_tiles_batch_host(
                 req,
                 slot,
@@ -1089,8 +1106,9 @@ async fn decode_h3_vit_video_slice_internal(
     for win in &plan.windows[slice.window_start..slice.window_end] {
         req.check_cancelled()?;
         acc.windows += 1;
-        let (z_win, z_win_sh) =
-            slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
+        let (z_win, z_win_sh) = strassen_media::with_bounded_media_pool(world_size, || {
+            slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())
+        })?;
         let (clip, clip_sh) = decode_clip_f32(
             req,
             slot,
@@ -1105,7 +1123,9 @@ async fn decode_h3_vit_video_slice_internal(
         )
         .await?;
         let t_rgb = Instant::now();
-        let chunks = assembler.push_clip(clip, clip_sh)?;
+        let chunks = strassen_media::with_bounded_media_pool(world_size, || {
+            assembler.push_clip(clip, clip_sh)
+        })?;
         acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
         for ch in chunks {
             emitted_rgb8_frames += ch.num_frames;
@@ -1113,7 +1133,7 @@ async fn decode_h3_vit_video_slice_internal(
         }
     }
     let t_rgb = Instant::now();
-    let finish = assembler.finish()?;
+    let finish = strassen_media::with_bounded_media_pool(world_size, || assembler.finish())?;
     acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
     for ch in finish.tail_chunks {
         emitted_rgb8_frames += ch.num_frames;

@@ -26,6 +26,7 @@ pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
 pub mod prepare;
+pub mod step_checkpoint;
 pub mod text_encoder;
 pub mod weights;
 
@@ -106,15 +107,20 @@ pub use crate::geometry::{
     preserve_outpaint_rgba8,
 };
 pub use crate::media::{
-    MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
-    resolve_attention_policy_with_override, resolve_sparse_attention_policy_with_override,
-    staged_media_digest, validate_time_range,
+    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
+    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
+    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
+    validate_time_range,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
     PlannedImageDitGeometry, ResolvedImageRef, StagedImageReferenceBatch, check_retired_fields,
     image_dit_package, normalize_reference_maps, normalize_request_for_spec,
     plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
+};
+pub use crate::step_checkpoint::{
+    FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
+    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,

@@ -757,6 +757,63 @@ pub fn rgba8_to_rgb8(rgba: &[u8]) -> Vec<u8> {
     rgb
 }
 
+/// Split packed RGBA8 (`[H, W, 4]`) into packed RGB8 (`[H, W, 3]`), a single-channel alpha plane
+/// (`[H, W]`), and a boolean indicating whether any pixel carries non-opaque alpha (`a < 255`).
+pub fn split_rgba8_to_rgb_and_alpha(rgba: &[u8]) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+    if !rgba.len().is_multiple_of(4) {
+        return Err(MediaError::Geometry(format!(
+            "split_rgba8_to_rgb_and_alpha expects byte length divisible by 4, got {}",
+            rgba.len()
+        )));
+    }
+    let pixels = rgba.len() / 4;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    let mut has_transparency = false;
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+        alpha.push(px[3]);
+        if px[3] < 255 {
+            has_transparency = true;
+        }
+    }
+    Ok((rgb, alpha, has_transparency))
+}
+
+/// Merge packed RGB8 (`[H, W, 3]`) and an optional single-channel alpha plane (`[H, W]`) into
+/// packed RGBA8 (`[H, W, 4]`), using opaque `255` when `alpha` is `None`.
+pub fn merge_rgb8_and_alpha_to_rgba8(rgb: &[u8], alpha: Option<&[u8]>) -> Result<Vec<u8>> {
+    if !rgb.len().is_multiple_of(3) {
+        return Err(MediaError::Geometry(format!(
+            "merge_rgb8_and_alpha_to_rgba8 expects RGB byte length divisible by 3, got {}",
+            rgb.len()
+        )));
+    }
+    let pixels = rgb.len() / 3;
+    if let Some(a) = alpha
+        && a.len() != pixels
+    {
+        return Err(MediaError::Geometry(format!(
+            "merge_rgb8_and_alpha_to_rgba8 alpha length {} != pixel count {pixels}",
+            a.len()
+        )));
+    }
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match alpha {
+        Some(a) => {
+            for (px, &av) in rgb.as_chunks::<3>().0.iter().zip(a.iter()) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], av]);
+            }
+        }
+        None => {
+            for px in rgb.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    Ok(rgba)
+}
+
 #[inline]
 fn composite_channel_over_white(c: u8, a: u8) -> u8 {
     match a {
@@ -3878,5 +3935,29 @@ mod tests {
         let right_idx = (8 * w as usize + 6) * 4;
         assert!(rgba[left_idx + 2] > 180 && rgba[left_idx] < 80, "expected blue on left, got {:?}", &rgba[left_idx..left_idx + 4]);
         assert!(rgba[right_idx] > 180 && rgba[right_idx + 2] < 80, "expected red on right, got {:?}", &rgba[right_idx..right_idx + 4]);
+    }
+
+    #[test]
+    fn split_and_merge_rgba8_roundtrip_and_validation() {
+        let opaque = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        let (rgb, alpha, has_alpha) = split_rgba8_to_rgb_and_alpha(&opaque).unwrap();
+        assert_eq!(rgb, vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(alpha, vec![255, 255]);
+        assert!(!has_alpha);
+        assert_eq!(merge_rgb8_and_alpha_to_rgba8(&rgb, None).unwrap(), opaque);
+
+        let trans = vec![10u8, 20, 30, 128, 40, 50, 60, 0];
+        let (rgb2, alpha2, has_alpha2) = split_rgba8_to_rgb_and_alpha(&trans).unwrap();
+        assert_eq!(rgb2, vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(alpha2, vec![128, 0]);
+        assert!(has_alpha2);
+        assert_eq!(
+            merge_rgb8_and_alpha_to_rgba8(&rgb2, Some(&alpha2)).unwrap(),
+            trans
+        );
+
+        assert!(split_rgba8_to_rgb_and_alpha(&[1, 2, 3]).is_err());
+        assert!(merge_rgb8_and_alpha_to_rgba8(&[1, 2], None).is_err());
+        assert!(merge_rgb8_and_alpha_to_rgba8(&[1, 2, 3, 4, 5, 6], Some(&[255])).is_err());
     }
 }

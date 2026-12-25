@@ -1,6 +1,7 @@
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/calcifer"
+import { characterOf } from "./character/model"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
-import { AUTO_TOOL_LABEL, isAutoTool } from "./autoRoute"
+import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
 import type { Box } from "./graph"
 import {
   draftsOf,
@@ -12,6 +13,26 @@ import {
   watchTakeOf,
   type NodeRecord,
 } from "./state"
+
+export { namesItsPackage, toolName }
+
+/** What a file's `orbit` metadata says (design/file-metadata.md): how far one pass turns, which way, and whether its last frame meets its first. */
+export interface Orbit {
+  readonly degrees: number
+  readonly direction: "cw" | "ccw"
+  readonly loops: boolean
+}
+
+const DEFAULT_ORBIT: Orbit = { degrees: 360, direction: "cw", loops: true }
+
+/** A video's `orbit`, read as found: what's missing or malformed takes the whole turn's. None: it plays. */
+export function orbitOf(shown: { metadata?: Record<string, unknown> } | null | undefined): Orbit | null {
+  const said = shown?.metadata?.orbit
+  if (!said || typeof said !== "object") return null
+  const held = said as Record<string, unknown>
+  const degrees = typeof held.degrees === "number" && held.degrees > 0 ? held.degrees : DEFAULT_ORBIT.degrees
+  return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
+}
 
 /** The file a card shows, and where it came from. */
 export interface Shown extends MainFile {
@@ -32,12 +53,39 @@ export const succeededVersionsOf = (asset?: Pick<Asset, "prefixes"> | null): Ver
 export const latestSucceededVersion = (asset?: Pick<Asset, "prefixes"> | null): VersionPrefix | undefined =>
   [...(asset?.prefixes ?? [])].reverse().find((version) => !isFailedVersion(version))
 
+/** Whether a focused node is actively editing a draft (prompt or Character Look draft) rather than inspecting a take. */
+export const isDraftMode = (node: NodeRecord | undefined): boolean =>
+  Boolean(node?.ui.hereWords || node?.ui.characterDraft)
+
 /** The failed version currently being inspected in Focus, or null unless explicitly selected via `ui.viewed`. */
 export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
-  if (node.ui.hereWords || watched(node)) return null
+  if (isDraftMode(node) || watched(node)) return null
   if (node.ui.viewed === undefined) return null
-  const found = node.asset?.prefixes?.find((held) => held.number === node.ui.viewed)
+  const found = takeScope(node).versions.find((held) => held.number === node.ui.viewed)
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
+}
+
+/** Use the same take IDs for the rail, shortcuts and preview. A Look selects a pair
+ * of files. Its approved take is independent of any other Look's approval, while failed
+ * attempts stay attributed to their originating Look via `character_look`. */
+export function takeScope(node: NodeRecord, selectedOnly = false) {
+  const versions = node.asset?.prefixes ?? []
+  if (!node.asset?.fields?.character) return { versions }
+  const character = characterOf(valueIn(node, "character"))
+  const focused = !selectedOnly && node.ui.here
+  const look = character?.looks.find(l => l.id === (focused ? node.ui.characterLook : "default")) ?? character?.looks[0]
+  if (!look) return { versions: [] }
+  const matching = versions.filter(v =>
+    v.failure
+      ? (v.character_look ?? "default") === look.id
+      : look.takes.some(t => t.id === v.id),
+  )
+  const viewedRow = focused && node.ui.viewed !== undefined ? matching.find(v => v.number === node.ui.viewed) : undefined
+  const failed = viewedRow?.failure ? (viewedRow as VersionPrefix & { failure: ErrorBody }) : null
+  const selected = look.takes.find(t => t.id === look.approved)
+  const previewId = focused && !failed && (viewedRow?.id ?? node.ui.characterPreview)
+  const take = look.takes.find(t => t.id === previewId) ?? selected ?? look.takes.at(-1)
+  return { versions: matching, look, selected, take, failed }
 }
 
 /**
@@ -51,6 +99,22 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
   if (!asset) return landed ? { output: landed.field, path: "", sha256: landed.sha256, field: landed.field } : null
   const watch = selectedOnly ? undefined : watched(node)
   if (watch && watch.number === undefined) return null
+  if (asset.fields?.character) {
+    if (!selectedOnly && node.ui.here && node.ui.characterDraft) return null
+    const { versions, take, failed } = takeScope(node, selectedOnly)
+    if (!selectedOnly && failed) return null
+    const row = versions.find(v => take && v.id === take.id)
+    if (!row || !take) return null
+    const sheet = !selectedOnly && node.ui.here && node.ui.characterSheet === "face" ? "face" : "body"
+    if (sheet === "face") {
+      const face =
+        (row.face && row.face.sha256 === take.face ? row.face : undefined) ??
+        (asset.prefixes ?? []).find(v => v.face?.sha256 === take.face)?.face
+      return face ? { ...face, number: row.number, run: row.run ?? undefined } : null
+    }
+    if (!row.main || row.main.sha256 !== take.body) return null
+    return { ...row.main, number: row.number, run: row.run ?? undefined }
+  }
   const versions = asset.prefixes ?? []
   const version = (number?: number | null) => versions.find((held) => held.number === number)
   if (!selectedOnly) {
@@ -124,19 +188,6 @@ export const SUB_ROW = 136
 export const makes = (node: NodeRecord | undefined) =>
   Boolean(node?.asset?.tool) && (!madeHere(node?.asset?.tool) || Boolean(node?.asset?.timeline))
 
-const GENERIC_TOOL_LABELS = new Set(["image", "video", "audio", "shot", "generate"])
-
-export const namesItsPackage = (tool: Tool) =>
-  Boolean(tool.package_title) && tool.label.toLowerCase().includes(tool.package_title.toLowerCase())
-
-export const toolName = (tool: Tool) => {
-  if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
-  if (namesItsPackage(tool) || !tool.package_title) return tool.label
-  const lower = tool.label.trim().toLowerCase()
-  if (!lower || lower === tool.makes.toLowerCase() || GENERIC_TOOL_LABELS.has(lower)) return tool.package_title
-  return `${tool.package_title} · ${tool.label}`
-}
-
 export const madeHere = (tool?: string | null) =>
   !isAutoTool(tool) && (tool === "cozy" || Boolean(tool?.startsWith("cozy/")))
 
@@ -183,8 +234,12 @@ export const widthFor = (node: NodeRecord | undefined): number =>
 
 export function ratioOf(value: unknown): number | undefined {
   const parts = typeof value === "string" ? value.split(":").map(Number) : []
-  return parts.length === 2 && parts[0] > 0 && parts[1] > 0 ? parts[0] / parts[1] : undefined
+  return parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0] > 0 && parts[1] > 0
+    ? parts[0] / parts[1]
+    : undefined
 }
+
+export const isRatio = (value: unknown): value is string => typeof value === "string" && ratioOf(value) !== undefined
 
 export const valuesOf = (node: NodeRecord | undefined): Record<string, unknown> => ({
   ...node?.asset?.fields,
@@ -214,6 +269,8 @@ export interface Taking {
   queued?: boolean
   /** Logical take slot number (vN) inherited when a draft slot converts into a rendering take. */
   slotNumber?: number
+  /** Destination Character Look id, when rendering a Character take. */
+  characterLook?: string
 }
 
 export function takingOf(node: NodeRecord): Taking[] {
@@ -231,6 +288,7 @@ export function takingOf(node: NodeRecord): Taking[] {
         run: take.run ?? undefined,
         queued: take.queued,
         ...(slotNumber !== undefined ? { slotNumber } : {}),
+        ...(take.character_look ? { characterLook: take.character_look } : {}),
       }
     })
   const known = new Set(listed.map((take) => take.id))
@@ -244,9 +302,24 @@ export function takingOf(node: NodeRecord): Taking[] {
           id: take.id,
           queued: true,
           ...(slotNumber !== undefined ? { slotNumber } : {}),
+          ...(take.characterLook ? { characterLook: take.characterLook } : {}),
         }
       }),
   ]
+}
+
+/** Single-authority cancellation target for an active run/header: watched in-flight take first,
+ *  else the take backing `runNumber`, else the sole pending take. */
+export function activeTakeOf(node: NodeRecord, runNumber?: number): Taking | undefined {
+  const pending = takingOf(node)
+  const watch = watched(node)
+  if (watch && watch.number === undefined) {
+    return pending.find((take) => take.id === watch.id) ?? { id: watch.id, run: watch.run }
+  }
+  if (runNumber !== undefined) {
+    return pending.find((take) => take.run === runNumber) ?? { id: "", run: runNumber }
+  }
+  return pending.length === 1 ? pending[0] : undefined
 }
 
 export function newTakeId(): string {
@@ -256,7 +329,7 @@ export function newTakeId(): string {
 export function makingRun(node: NodeRecord): number | undefined {
   const watch = watched(node)
   const making = node.asset?.making ?? []
-  return watch ? watch.run : making.length ? Math.min(...making) : undefined
+  return watch && watch.number === undefined ? watch.run : making.length ? Math.min(...making) : undefined
 }
 
 export const paints = (node: NodeRecord, tools: Map<string, Tool>) => {
@@ -287,7 +360,7 @@ export function displayAspect(file?: Pick<MainFile, "width" | "height" | "displa
 export function aspectOf(node: NodeRecord): number {
   const made = reshapes(node) ? makingShape(node) : undefined
   if (made) return made
-  const shown = shownOf(node)
+  const shown = shownOf(node, Boolean(node.asset?.fields?.character))
   const before = [...(node.asset?.prefixes ?? [])].reverse().find((held) => displayAspect(held.main))?.main
   return (
     displayAspect(shown) ??
@@ -298,7 +371,7 @@ export function aspectOf(node: NodeRecord): number {
 }
 
 function imageViewHeight(node: NodeRecord, canonicalWidth: number): number | undefined {
-  if (node.asset?.kind !== "image" || node.ui.hereWords || !shownOf(node)) return undefined
+  if (node.asset?.kind !== "image" || node.ui.hereWords || !shownOf(node, Boolean(node.asset?.fields?.character))) return undefined
   const versions = succeededVersionsOf(node.asset)
   const original = versions.find((version) => version.number === 1)?.main ?? versions[0]?.main
   const first = original?.width && original.height ? original.width / original.height : undefined
