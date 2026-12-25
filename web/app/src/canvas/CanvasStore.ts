@@ -1248,7 +1248,7 @@ export class CanvasStore {
 
   /**
    * Syncs the live Calcifer box's tool and fields to match `target` without leaving stale
-   * overrides from the previous draft or touching box-level metadata (`node_kind`, `description`).
+   * overrides from the previous draft or touching box-level metadata (`BOX_LEVEL_FIELDS`).
    */
   private applyDraftSnapshot(id: NodeId, target: DraftSeed) {
     const rec = this.getById(id)

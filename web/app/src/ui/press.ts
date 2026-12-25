@@ -21,7 +21,8 @@ const TEXT_INPUT_TYPES = new Set(["text", "search", "url", "email", "number", "p
 
 /**
  * Whether `target` accepts typed text (contenteditable, textarea, text-like `<input>`, or optionally `<select>`).
- * Excludes non-typing `<input>` controls such as range sliders and checkboxes so canvas/player shortcuts keep working.
+ * Excludes non-typing `<input>` controls such as range sliders and checkboxes so player shortcuts (F/M/B) and
+ * canvas undo/redo keep working.
  */
 export function isTextInput(target: EventTarget | null, options?: { includeSelect?: boolean }): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -30,8 +31,16 @@ export function isTextInput(target: EventTarget | null, options?: { includeSelec
   return target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type)
 }
 
+/**
+ * Whether `target` is any native form control or editable field (`contenteditable`, `<input>`, `<textarea>`, `<select>`).
+ * Used to keep destructive/global canvas shortcuts (Delete, Backspace, arrows, copy/paste) from hijacking sliders or switches.
+ */
+export function isFormControl(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+}
+
 /** Where typed keys go to what has the focus, not to the canvas's keys: text being written and the canvas's own controls. A plain button
  *  isn't: Space still pans over one, as the pan's press takes the focus to the canvas. */
-const KEY_HOST = "input, [contenteditable]:not([contenteditable=false]), .canvas-control"
+const KEY_HOST = "[contenteditable]:not([contenteditable=false]), .canvas-control"
 export const takesKeys = (target: EventTarget | null) =>
-  isTextInput(target, { includeSelect: true }) || (target instanceof Element && Boolean(target.closest(KEY_HOST)))
+  isFormControl(target) || (target instanceof Element && Boolean(target.closest(KEY_HOST)))

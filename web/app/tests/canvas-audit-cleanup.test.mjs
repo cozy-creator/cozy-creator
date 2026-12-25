@@ -93,6 +93,11 @@ describe("Audit #4 — unified video frame counts and fractional-rate labels", (
     assert.equal(framesIn({ frames: 122, fps: 24, duration_ms: 5083 }, 30), 153)
     // 120 frames at 30000/1001 fps -> 4.004s -> 96.096 -> 96 frames at 24 fps
     assert.equal(framesIn({ frames: 120, fps: 30000 / 1001, duration_ms: 4004 }, 24), 96)
+    // NTSC 30000/1001 vs integer 30 fps (1/1001 ≈ 0.000999 > 1e-4) must convert explicitly, while 29.97 matches 30000/1001.
+    assert.equal(framesIn({ frames: 1000, fps: 30000 / 1001 }, 30), 1001)
+    assert.equal(framesIn({ frames: 1000, fps: 29.97 }, 30000 / 1001), 1000)
+    assert.equal(framesIn({ frames: 1000, fps: 24000 / 1001 }, 24), 1001)
+    assert.equal(framesIn({ frames: 1000, fps: 23.976 }, 24000 / 1001), 1000)
   })
 
   it("distinguishes the last frame from exclusive end in ranges and timeline spans", () => {
@@ -111,6 +116,7 @@ describe("Audit #5 — shared bounded trim range clamping", () => {
     assert.deepEqual(clampTrimRange(bounds, { from: 10, to: 80 }, "from", -5), { from: 0, to: 80 })
     assert.deepEqual(clampTrimRange(bounds, { from: 10, to: 80 }, "to", 5), { from: 10, to: 11 })
     assert.deepEqual(clampTrimRange(bounds, { from: 10, to: 80 }, "to", 200), { from: 10, to: 122 })
+    assert.deepEqual(clampTrimRange({ min: 5, max: 5, minSpan: 1 }, { from: 5, to: 5 }, "from", 5), { from: 5, to: 5 })
     assert.equal(frameAtClientX({ left: 100, width: 0 }, 150, 0, 122), 0)
     assert.equal(frameAtClientX({ left: 100, width: 200 }, 200, 0, 122), 61)
   })

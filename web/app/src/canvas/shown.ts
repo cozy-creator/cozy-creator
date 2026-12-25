@@ -1,6 +1,17 @@
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
+import type { Box } from "./graph"
+import {
+  draftsOf,
+  landedOf,
+  optimisticTakesOf,
+  placingOf,
+  sentFieldsOf,
+  suppressedTakesOf,
+  watchTakeOf,
+  type NodeRecord,
+} from "./state"
 
 export { namesItsPackage, toolName }
 
@@ -21,17 +32,6 @@ export function orbitOf(shown: { metadata?: Record<string, unknown> } | null | u
   const degrees = typeof held.degrees === "number" && held.degrees > 0 ? held.degrees : DEFAULT_ORBIT.degrees
   return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
 }
-import type { Box } from "./graph"
-import {
-  draftsOf,
-  landedOf,
-  optimisticTakesOf,
-  placingOf,
-  sentFieldsOf,
-  suppressedTakesOf,
-  watchTakeOf,
-  type NodeRecord,
-} from "./state"
 
 /** The file a card shows, and where it came from. */
 export interface Shown extends MainFile {

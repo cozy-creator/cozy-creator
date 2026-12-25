@@ -230,7 +230,7 @@ export function FocusControlsRow({
   )
 }
 
-/** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, warnings, and render status.
+/** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, and render status.
  *  Renders a fragment so `.here-under` stays a direct grid child of `.card.focus-card`. */
 export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
   return (

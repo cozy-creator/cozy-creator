@@ -17,7 +17,7 @@ export interface TrimBounds {
 export function clampTrimRange(bounds: TrimBounds, current: TrimRange, side: TrimSide, frame: number): TrimRange {
   const min = Math.floor(bounds.min)
   const max = Math.max(min, Math.floor(bounds.max))
-  const span = Math.max(1, Math.min(max - min, Math.floor(bounds.minSpan ?? 1)))
+  const span = Math.min(max - min, Math.max(1, Math.floor(bounds.minSpan ?? 1)))
   const target = Math.round(frame)
   if (side === "from") {
     const to = Math.max(min + span, Math.min(max, Math.round(current.to)))

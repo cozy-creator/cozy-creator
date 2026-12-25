@@ -161,7 +161,7 @@ export function framesIn(source: VideoFrameSource | number | null | undefined, f
   const explicitFrames = typeof source.frames === "number" && Number.isFinite(source.frames) && source.frames > 0 ? source.frames : null
   const sourceFps = typeof source.fps === "number" && Number.isFinite(source.fps) && source.fps > 0 ? source.fps : null
   if (explicitFrames !== null) {
-    if (sourceFps === null || Math.abs(sourceFps - rate) <= 1e-3 * Math.max(1, rate)) {
+    if (sourceFps === null || Math.abs(sourceFps - rate) <= 1e-4 * Math.max(1, rate)) {
       return Math.max(1, Math.round(explicitFrames))
     }
     return Math.max(1, Math.round((explicitFrames / sourceFps) * rate))
