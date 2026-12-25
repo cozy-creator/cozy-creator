@@ -3204,6 +3204,8 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
         let prev_held = session.timer.held();
         let next_held = work.map_or(Hold::Nothing, |work| work.held);
         session.timer.hold(next_held);
+        // Its idle time begins again as the last of it ends, for what serves its view too.
+        if prev_held == Hold::Working { session.active_ms = super::now_ms(); }
         if let Some(work) = work.filter(|_| !session.closing) {
             session.active_ms = super::now_ms();
             if session.idle > 0 { say(&root, "held", || format!("its idle clock is held by {}", work.why)); }
@@ -5056,6 +5058,7 @@ fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Erro
     while at < copies.len() {
         if let Some(from) = copies[at].to_take_in(root) {
             progress.phase("copying");
+            stay_open(root);
             if let Err(why) = move_in(api, root, &view, &from, &mut copies, at, progress) {
                 copies[at].stays = Some(why.message.clone());
                 keep(root, &copies)?;
@@ -5067,6 +5070,14 @@ fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Erro
         at += 1;
     }
     Ok(())
+}
+
+/// Holds the project at `root` open for a copying in it, past its limits: that's work going. The clock looks again when it's done ([`look`]).
+fn stay_open(root: &FsPath) {
+    let Some(session) = held(root) else { return };
+    let mut session = session.lock().expect("vault session");
+    session.timer.hold(Hold::Working);
+    sync_supervisor(root, &mut session, true);
 }
 
 /// The same before a lock takes the keys away, for what a copying left in the folder while the project was open. The project is locked

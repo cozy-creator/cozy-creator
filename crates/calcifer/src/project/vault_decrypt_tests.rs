@@ -2282,6 +2282,38 @@ async fn a_readable_copy_opened_while_it_goes_in_stays() {
     assert!(opened > 0);
 }
 
+/// However long it takes, its project stays open for it, and its idle time begins again after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readable_copy_goes_in_past_its_project_s_limits() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::set_aside(false);
+    let session = held(&project.root).unwrap();
+    let long_ago = super::super::now_ms() - 60_000;
+    {
+        let mut session = session.lock().unwrap();
+        (session.idle, session.maximum, session.active_ms, session.began_ms) = (1, 0, long_ago, long_ago);
+        session.timer = timer(1, 0);
+    }
+    let told = Arc::new(AtomicBool::new(false));
+    BEFORE.set(Some((1, Box::new({
+        let (session, told) = (session.clone(), told.clone());
+        move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let session = session.lock().unwrap();
+            // What serves the view has no deadline while it's told that work goes on.
+            told.store(!expired(&session) && session.last_touch.is_some_and(|(_, held, ..)| held == hold_code(Hold::Working)), Ordering::Release);
+        }
+    }))));
+    project.take_in();
+    BEFORE.set(None);
+    assert!(told.load(Ordering::Acquire) && !project.aside().exists());
+
+    LOCKING.lock().unwrap().remove(&project.root);
+    look(&project.api, &tokio::runtime::Handle::current(), project.root.clone());
+    let session = session.lock().unwrap();
+    assert!(session.timer.held() == Hold::Nothing && session.active_ms > long_ago + 60_000);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readable_copy_that_can_t_go_in_stays_and_says_why() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
