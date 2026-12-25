@@ -4552,10 +4552,17 @@ export class CanvasStore {
 
   private begin(id: NodeId, field: string) {
     const rec = this.getById(id)
-    if (!rec || this.typedFrom.get(id)?.has(field)) return
+    if (!rec) return
+    const served = rec.serverName ?? rec.localName
     const sent = sentFieldsOf(rec)
+    if (this.typedFrom.get(id)?.has(field)) {
+      // With nothing typed in it, a field starts again from what's shown: its last start is behind news that came while a save was on its way.
+      // Not if that news is held back, as during a rename: the words shown aren't those of the heads read last.
+      const read = this.state?.assets.find((asset) => asset.name === served)
+      if (field in { ...draftsOf(rec), ...sent } || !same(rec.asset?.fields?.[field], read?.fields?.[field])) return
+    }
     if (rec.overlay.kind === "creating" || (sent && field in sent)) return
-    const heads = this.headsOf(rec.serverName ?? rec.localName)
+    const heads = this.headsOf(served)
     if (!heads.length) return
     this.typedFrom.set(
       id,
