@@ -209,20 +209,19 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     } else if !work.named.is_empty() {
         normalize(work.named)
     } else if let Some(project) = work.project {
-        let pinned = crate::project::pinned_machines(api, project);
-        if pinned.is_empty() {
-            vec![]
-        } else if pinned.iter().all(|name| api.machines.gone(name).is_some()) {
+        let pinned: Vec<On> = crate::project::pinned_machines(api, project).into_iter().map(On::Machine).collect();
+        // One that is ending still answers, so it would be quoted and picked, but it takes no new run (cl-1578).
+        let mut live = normalize(&pinned);
+        live.retain(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some()));
+        if live.is_empty() && !pinned.is_empty() {
             // Every pinned machine is gone: fall back to own pool (never an unnamed peer, cl-1066).
             return Ok(Candidates {
                 machines: usable_own_pool,
                 warnings: vec![],
                 encrypted,
             });
-        } else {
-            let as_on: Vec<On> = pinned.into_iter().map(On::Machine).collect();
-            normalize(&as_on)
         }
+        live
     } else {
         vec![]
     };
