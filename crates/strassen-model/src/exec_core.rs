@@ -191,7 +191,7 @@ const PIXELS_AT_ONCE: u64 = 50_000_000;
 fn side_by_side(images: &[&StagedMediaRegistration]) -> usize {
     let mut room = PIXELS_AT_ONCE;
     let fit = images.iter().take(PICTURES_AT_ONCE).take_while(|staged| {
-        let pixels = probe_file(&staged.path).map(|header| u64::from(header.width) * u64::from(header.height));
+        let pixels = probe_file(&staged.path).map(|header| header.pixels());
         let left = pixels.and_then(|pixels| room.checked_sub(pixels));
         room = left.unwrap_or(0);
         left.is_some()
@@ -1134,4 +1134,33 @@ pub(crate) fn initial_request_spec(
     budget: HardwareBudget,
 ) -> RequestSpec {
     RequestSpec::new(1, OperationId::new(package, name), budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_pictures_are_decoded_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // A PNG's size is in its header: no pixels needed.
+        let together = |sizes: &[(u32, u32)]| {
+            let staged: Vec<_> = (sizes.iter().enumerate())
+                .map(|(n, (width, height))| {
+                    let path = dir.path().join(format!("{n}.png"));
+                    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+                    png.extend([width.to_be_bytes(), height.to_be_bytes()].concat());
+                    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+                    std::fs::write(&path, png).unwrap();
+                    StagedMediaRegistration { artifact_id: n.to_string(), path, media_type: "image/png".into() }
+                })
+                .collect();
+            side_by_side(&staged.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(together(&[(4000, 3000); 6]), 4);
+        assert_eq!(together(&[(6000, 5000); 2]), 1);
+        assert_eq!(together(&[(10_000, 6000), (100, 100)]), 1);
+        assert_eq!(together(&[(100, 100), (10_000, 6000)]), 1);
+        assert_eq!(together(&[(0, 0)]), 1);
+    }
 }
