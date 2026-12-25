@@ -119,6 +119,9 @@ class Page:
                 s.later.append((time.time() + HOLD, route))
             s.later = []; s.p.route("**/v1/**", held)
     def casting(s, on=True):
+        if on and s.cast:
+            try: s.cdp.send("Page.stopScreencast")
+            except Exception: pass
         if s.cast: s.cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 45, "everyNthFrame": 1}) if on else s.cdp.send("Page.stopScreencast")
     def wait(s, ms):
         """Time passes for the page, and what's held back goes on when it's due."""
@@ -201,7 +204,7 @@ def pixels(last, frames, t, roi):
         now = grey(data, roi)
         share = (np.abs(now - was) > 12).mean() if was is not None and was.shape == now.shape else 0
         if share > 0.0005:
-            STEPS.append((round(at - t), round(share * 100, 1)))
+            STEPS.append((round(at - t), round(float(share) * 100, 1)))
             if at >= t - 5: first = first if first is not None else round(at - t); end = round(at - t)
         was = now
     return (first, end)
