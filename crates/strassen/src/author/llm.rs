@@ -371,6 +371,11 @@ pub struct HostTableCtx<'a> {
 /// table input declared via [`Toks::host_table`].
 pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 
+fn token_rows(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
+    let rows: Vec<usize> = ctx.token_ids.iter().map(|&id| id as usize).collect();
+    ctx.resolver.load_weight_rows(ctx.role, ctx.tag, &rows, ctx.cols, 1.0, ctx.dtype)
+}
+
 /// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
 ///
 /// A step's rows are read from host storage together (e.g. via
@@ -654,7 +659,20 @@ impl<'g> Toks<'g> {
     /// Gather logical rows from `table`, scaling text rows by `text_scale` and splicing media rows
     /// unscaled (replacing vision placeholder rows) when present.
     pub fn embed(&self, ops: &Ops<'g>, table: &str, text_scale: f32) -> AuthorResult<Value<'g>> {
-        let mut emb = ops.embedding(table, self.ids)?;
+        self.with_media(ops, ops.embedding(table, self.ids)?, text_scale)
+    }
+
+    /// Like [`Self::embed`], but the processor looks the rows up and `table` takes no room on the card. For a table that
+    /// nothing else in the model reads. One changed by a LoRA goes to the card as before.
+    pub fn embed_off_card(&self, ops: &Ops<'g>, table: &str, text_scale: f32) -> AuthorResult<Value<'g>> {
+        let Some((tag, cols, dtype)) = ops.rows_off_card(table)? else {
+            return self.embed(ops, table, text_scale);
+        };
+        let rows = self.host_table(&HostTableSpec { tag, cols, dtype, gather: token_rows, payload: None })?;
+        self.with_media(ops, rows, text_scale)
+    }
+
+    fn with_media(&self, ops: &Ops<'g>, mut emb: Value<'g>, text_scale: f32) -> AuthorResult<Value<'g>> {
         if (text_scale - 1.0).abs() > f32::EPSILON {
             emb = ops.scale(emb, text_scale)?;
         }
@@ -9558,13 +9576,15 @@ mod mtp_auto_tests {
         Tokenizer::from_whitespace_vocab(&refs)
     }
 
-    fn tiny_forward<'g>(
-        o: &Ops<'g>,
-        t: &Toks<'g>,
-        p: &Pos<'g>,
-        kv: &mut Kv<'g>,
-    ) -> AuthorResult<LmOut<'g>> {
-        let e_raw = t.embed(o, "emb", 1.0)?;
+    fn tiny_forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
+        tiny_from(o, t.embed(o, "emb", 1.0)?, p, kv)
+    }
+
+    fn tiny_off_card<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
+        tiny_from(o, t.embed_off_card(o, "emb", 1.0)?, p, kv)
+    }
+
+    fn tiny_from<'g>(o: &Ops<'g>, e_raw: Value<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
         let e_shape = o.shape(e_raw)?;
         let seq_len = match e_shape.as_slice() {
             &[s, HIDDEN] | &[1, s, HIDDEN] => s,
@@ -9861,6 +9881,32 @@ mod mtp_auto_tests {
         assert_eq!(rounds(&[(1, 200)]), 200, "half kept pays");
         assert_eq!(rounds(&[(1, w), (0, w / 4), (1, 100)]), w + w / 4 + 100, "a hard stretch");
         assert!(rounds(&[(2, w), (0, 200)]) < 2 * w, "it stops once most are refused");
+    }
+
+    #[test]
+    fn a_token_table_off_the_card_gives_the_same_words() {
+        static OFF_CARD: Lm = Lm { forward: tiny_off_card, media: None, draft: None, chat_dialect: None };
+        static ON_CARD: Lm = Lm { forward: tiny_forward, media: None, draft: None, chat_dialect: None };
+        let head: Vec<f32> = (0..VOCAB * HIDDEN).map(|i| ((i * 5 + 2) as f32 * 0.71).cos()).collect();
+        let store = make_weights(head.clone(), head);
+        let answer = |model: &'static Lm| {
+            let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+            let mut host = SessionRequestHost::new(&mut sess)
+                .with_resolver(store.as_ref())
+                .with_slot_config("m", &serde_json::json!({}))
+                .unwrap()
+                .with_tokenizer("m", tiny_tokenizer());
+            with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                let opts = GenerateOptions { max_tokens: 6, ..GenerateOptions::default() };
+                let out = block_on(req.generate(&mut s, &Tokens::from_ids(&[2, 3, 4]), model, &opts)).unwrap();
+                let mut graphs = s.recorded_buckets.values().map(|step| &step.graph);
+                (out.tokens, graphs.any(|g| g.pinned_weights.iter().any(|w| w.key == "emb.weight")))
+            })
+        };
+        let ((words, on_card), off_card) = (answer(&ON_CARD), answer(&OFF_CARD));
+        assert!(on_card && words.len() == 6);
+        assert_eq!(off_card, (words, false));
     }
 
     #[test]
