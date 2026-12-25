@@ -183,7 +183,7 @@ pub struct Published {
     /// None: the newest.
     pub release: Option<String>,
     /// `x/y`'s other reading, account x's package y, when `package` is root package x with
-    /// function y. Accounts and root names never collide, so the Hub holds at most one.
+    /// function y. None if x is a package of Cozy's own: its name always means that package.
     pub owned: Option<String>,
 }
 
@@ -256,7 +256,7 @@ impl Published {
                 package: format!("{ROOT}/{}", lower(first)),
                 function: Some(second.to_owned()),
                 release,
-                owned: Some(format!("{}/{}", lower(first), lower(second))),
+                owned: (!crate::builtins::is_own(first)).then(|| format!("{}/{}", lower(first), lower(second))),
             },
             _ => Published {
                 package: format!("{}/{}", lower(parts[0]), lower(parts[1])),
@@ -265,6 +265,15 @@ impl Published {
                 owned: None,
             },
         })
+    }
+
+    /// A package named without a function, and its release: here `x/y` is account x's package y.
+    pub fn package(raw: &str) -> Result<(String, Option<String>), Error> {
+        let invalid = |message: String| Error::new(Kind::Usage, "package_ref_invalid", message).remedy("Use [org/]name[@release].").next("cozy package ls");
+        match Self::parse(raw.trim()).map_err(|_| invalid(format!("Invalid package reference: {raw:?}")))? {
+            Self { package, function: None, release, .. } | Self { owned: Some(package), release, .. } => Ok((package, release)),
+            Self { package, .. } => Err(invalid(format!("{raw:?} is a function of the package {}.", display_package(&package)))),
+        }
     }
 
     /// Converts this parsed target into a canonical [`PackageTarget`] when a function is named.
@@ -552,6 +561,15 @@ mod tests {
             display_target("alice/anime-detailer/refine@1.0.0"),
             "alice/anime-detailer/refine@1.0.0"
         );
+
+        // `x/y` can be account x's package y, but the name of a package of Cozy's own is only that package's.
+        assert_eq!(Published::parse("alice/pkg").unwrap().owned.as_deref(), Some("alice/pkg"));
+        assert_eq!(Published::package("alice/pkg@1.0.0").unwrap(), ("alice/pkg".to_owned(), Some("1.0.0".to_owned())));
+        for own in ["flux.3-klein", "FLUX-3-klein", "qwen4", "sdxl", "ideogram-4"] {
+            assert_eq!(Published::parse(&format!("{own}/image@1.0.0")).unwrap().owned, None, "{own}");
+            assert_eq!(Published::package(&format!("{own}/image")).unwrap_err().code, "package_ref_invalid", "{own}");
+            assert_eq!(Published::package(own).unwrap().0, format!("_/{}", own.to_ascii_lowercase()));
+        }
 
         // Local path targets pass through `display_target` untouched.
         assert_eq!(display_target("./script.py/run"), "./script.py/run");
