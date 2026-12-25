@@ -567,6 +567,17 @@ where
     }
 }
 
+/// Whether the installed CUDA runtime is an earlier bundle of ours. It works, so it counts as complete and no job waits
+/// for its successor's 0.8 GB: [`provision_local`] replaces it, and the start of a machine without jobs.
+fn is_earlier_cuda_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport) -> bool {
+    let pin = pins
+        .pins
+        .iter()
+        .find(|p| p.target == target && p.sm == CUDA_RUNTIME_PIN_SM && is_valid_sha256_hex(&p.sha256));
+    let installed = fs::read_to_string(dirs.lib_dir.join(CUDA_RUNTIME_STAMP));
+    matches!((pin, installed), (Some(pin), Ok(installed)) if !installed.trim().eq_ignore_ascii_case(&pin.sha256))
+}
+
 fn find_existing_file(dirs: &[&Path], name: &str) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(name);
@@ -1089,8 +1100,8 @@ where
     let mut runtime_items: Vec<StrassenSwapItem> = Vec::new();
     for entry in extracted {
         // Kernel sidecars / `.metallib` are owned exclusively by Track 1 (`cr-404`); the bundle
-        // holds only shared libraries.
-        if entry.kind != StrassenFileKind::Library
+        // holds only shared libraries and their licences.
+        if entry.kind == StrassenFileKind::Executable
             || entry.name == STRASSEN_APPLE_METALLIB
             || release::is_strassen_sidecar_name(&entry.name)
         {
@@ -1133,7 +1144,13 @@ where
         ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
     cleanup_strassen_backups(&backups);
-    let _ = platform::durable::replace(&stamp, pin.sha256.as_bytes(), 0o644);
+    if let Err(err) = platform::durable::replace(&stamp, pin.sha256.as_bytes(), 0o644) {
+        tracing::warn!(
+            target: crate::config::MACHINE,
+            "the CUDA runtime is installed but not its digest, so the next start installs it again: {}: {err}",
+            stamp.display()
+        );
+    }
 
     Ok(runtime_items.into_iter().map(|i| i.name).collect())
 }
@@ -1144,6 +1161,7 @@ fn validate_staged_item(
     lib_dirs: &[&Path],
 ) -> Result<(), ProvisionError> {
     match item.kind {
+        StrassenFileKind::License => Ok(()),
         StrassenFileKind::Executable => super::binary::check_strassen_executable(&item.staged, lib_dirs)
             .map(drop)
             .map_err(|why| ProvisionError::new("binary_incompatible", format!("{}: {why}", item.name))),
@@ -1315,6 +1333,8 @@ fn resolve_active_lib_dir(dirs: &SidecarDirs, target: &str, backend: &GpuBackend
 ///   downloads, verifies (Sigstore + SHA-256 + `check_strassen_sidecar_abi`),
 ///   and atomically swaps ONLY missing/incompatible items fail-open, invalidating `updates`'s
 ///   Strassen digest cache on swap.
+/// - With `replace_earlier_runtime` an earlier CUDA runtime of ours is replaced too. If that fails it stays, and the next
+///   start tries again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_on_boot(
     paths: &Paths,
@@ -1324,6 +1344,7 @@ pub(crate) fn ensure_on_boot(
     runtime: &tokio::runtime::Handle,
     rental: bool,
     allow_unpinned_kernels: bool,
+    replace_earlier_runtime: bool,
 ) -> Option<ProvisionedEnv> {
     let backend = detect_gpu_backend(gpus, std::env::consts::OS)?;
     let dirs = match resolve_dirs(paths, home) {
@@ -1378,7 +1399,15 @@ pub(crate) fn ensure_on_boot(
         .map(String::as_str);
 
     let initial = check_completeness_for_host(&dirs, release::TARGET, &backend, manual_override);
-    if initial.is_complete() {
+    let earlier_runtime = is_earlier_cuda_runtime(&dirs, release::TARGET, &pins);
+    let replace_runtime = earlier_runtime && replace_earlier_runtime;
+    if initial.is_complete() && !replace_runtime {
+        if earlier_runtime {
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "an earlier CUDA runtime stays, since a job may wait; `cozy doctor --install-gpu` replaces it"
+            );
+        }
         let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
         return Some(ProvisionedEnv {
             lib_dir,
@@ -1392,6 +1421,7 @@ pub(crate) fn ensure_on_boot(
         rental,
         missing_runtime = ?initial.missing_runtime_items,
         missing_sm = ?initial.missing_sm_arches,
+        replace_runtime,
         "provisioning missing or incompatible GPU sidecars on demand"
     );
 
@@ -1438,12 +1468,12 @@ pub(crate) fn ensure_on_boot(
     }
 
     // Track 2: CUDA runtime libraries from the pinned `cuda-runtime` bundle.
-    if !initial.missing_runtime_items.is_empty() {
+    if !initial.missing_runtime_items.is_empty() || replace_runtime {
         match provision_cuda_runtime(
             release::TARGET,
             &backend,
             &pins,
-            false,
+            replace_runtime,
             download_url_override,
             false,
             &dirs,
@@ -1461,6 +1491,12 @@ pub(crate) fn ensure_on_boot(
                 );
             }
             Ok(_) => {}
+            Err(err) if initial.missing_runtime_items.is_empty() => {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    "keeping the earlier CUDA runtime until the next start: {err}"
+                );
+            }
             Err(err) => {
                 tracing::warn!(
                     target: crate::config::MACHINE,
@@ -1591,8 +1627,10 @@ fn provision_local_blocking(
         )
     })?;
 
+    let pins = current_pins_report();
     let completeness = check_completeness(&dirs, release::TARGET, &backend);
-    if completeness.is_complete() && !opts.force {
+    let replace_runtime = opts.force || is_earlier_cuda_runtime(&dirs, release::TARGET, &pins);
+    if completeness.is_complete() && !replace_runtime {
         return Ok(ProvisionOutcome {
             status: ProvisionStatus::UpToDate,
             backend: Some(backend),
@@ -1612,7 +1650,6 @@ fn provision_local_blocking(
         .map(String::as_str);
 
     // Track 1: Kernel Sidecars (100% `KERNEL_PINS`-driven).
-    let pins = current_pins_report();
     let kernel_installed = provision_pinned_kernels_with(
         release::TARGET,
         &backend,
@@ -1633,7 +1670,7 @@ fn provision_local_blocking(
         release::TARGET,
         &backend,
         &pins,
-        opts.force,
+        replace_runtime,
         download_url_override,
         false,
         &dirs,
@@ -1842,6 +1879,7 @@ impl SidecarHealer {
             &self.runtime,
             self.rental,
             self.allow_unpinned_kernels,
+            false,
         );
         let post = check_completeness_for_host(
             &dirs,
@@ -2222,6 +2260,7 @@ mod tests {
             ("libcublas.so.13", b"new-libcublas"),
             ("libcublasLt.so.13", b"new-libcublasLt"),
             ("libcudnn.so.9", b"new-libcudnn"),
+            ("LICENSE-cudnn.txt", b"NVIDIA's terms"),
         ]);
         let url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/cuda-runtime-1234.tar.gz";
         let pins_for = |sha256: String| KernelPinsReport {
@@ -2297,12 +2336,13 @@ mod tests {
         let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().flatten().collect();
         assert!(leftover.is_empty(), "expected empty staging dir, found {leftover:?}");
 
-        // 4. The verified bundle installs only runtime libraries and stamps its digest.
+        // 4. The verified bundle installs only runtime libraries with their licences, and stamps its digest.
         let ok = MockTransport::new();
         ok.set_blob(url, bundle.clone());
         let installed = run(&pins, false, &ok).unwrap();
         assert!(installed.contains(&"libcudart.so.13".to_owned()));
         assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"new-libcudart");
+        assert_eq!(fs::read(lib_dir.join("LICENSE-cudnn.txt")).unwrap(), b"NVIDIA's terms");
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), b"existing-varena");
         assert_eq!(
             fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
@@ -2317,18 +2357,30 @@ mod tests {
         assert!(run(&pins, true, &quiet).unwrap().is_empty());
         assert!(quiet.downloads().is_empty());
 
-        // 6. Forced against a newer pin upgrades by digest.
+        // 6. Against a newer pin the bundle still counts as complete, so no executor's start downloads the newer one.
         let newer = make_zip(&[
             ("libcudart.so.13", b"newer-libcudart"),
             ("libcublas.so.13", b"newer-libcublas"),
             ("libcublasLt.so.13", b"newer-libcublasLt"),
             ("libcudnn.so.9", b"newer-libcudnn"),
         ]);
+        let newer_pins = pins_for(sha256_bytes(&newer));
         let upgrade = MockTransport::new();
         upgrade.set_blob(url, newer.clone());
-        let installed = run(&pins_for(sha256_bytes(&newer)), true, &upgrade).unwrap();
+        assert!(!is_earlier_cuda_runtime(&dirs, target, &pins));
+        assert!(is_earlier_cuda_runtime(&dirs, target, &newer_pins));
+        let report = check_completeness_with_pins(&dirs, target, &backend, &newer_pins, false, |_, _| Ok(()), |_| Ok(()));
+        assert!(report.missing_runtime_items.is_empty());
+        assert!(run(&newer_pins, false, &upgrade).unwrap().is_empty());
+        assert!(upgrade.downloads().is_empty());
+
+        // 7. Replaced when asked to; offline it stays.
+        assert_eq!(run(&newer_pins, true, &MockTransport::new()).unwrap_err().code, "http_error");
+        assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"new-libcudart");
+        let installed = run(&newer_pins, true, &upgrade).unwrap();
         assert!(installed.contains(&"libcudnn.so.9".to_owned()));
         assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"newer-libcudart");
+        assert!(!is_earlier_cuda_runtime(&dirs, target, &newer_pins));
     }
 
     #[test]

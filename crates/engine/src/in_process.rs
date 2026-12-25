@@ -473,6 +473,8 @@ impl InProcessHost {
                     &runtime_for_sidecars,
                     false,
                     false,
+                    // This computer's machine starts because a run waits for it.
+                    false,
                 )
             } else {
                 None
