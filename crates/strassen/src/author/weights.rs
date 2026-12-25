@@ -4180,6 +4180,29 @@ mod tests {
         assert!(store.load_weight_rows_f32("llm", "table", &[0, 40], 100).is_err());
     }
 
+    /// The threads share one handle, and on Windows its position with it.
+    #[test]
+    fn threads_that_read_one_file_at_once_each_get_the_weight_they_asked_for() {
+        let weights: Vec<(String, Vec<u8>)> = (0..8).map(|n| (format!("w{n}"), vec![n; 4096])).collect();
+        let tensors: Vec<_> = weights.iter().map(|(key, bytes)| (key.as_str(), "F32", &[1024][..], &bytes[..])).collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), build_test_safetensors(&tensors)).unwrap();
+        let store = CheckpointWeightStore::new();
+        store.mount_safetensors_dir("model", dir.path(), SafetensorsMountOptions::new()).unwrap();
+
+        std::thread::scope(|threads| {
+            for first in 0..4 {
+                let (store, weights) = (&store, &weights);
+                threads.spawn(move || {
+                    for (key, bytes) in weights.iter().cycle().skip(first).take(2000) {
+                        let got = store.load_weight_bytes("model", key).unwrap();
+                        assert!(got == *bytes, "{key} came with the bytes {}..{}", got[0], got[4095]);
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn safetensors_dir_mounts_single_and_sharded_with_hf_aliases_and_lm_head_strip() {
         let emb_bytes = encode_f32_slice(&[1.0, 2.0, 3.0, 4.0], DType::Bf16).unwrap();
