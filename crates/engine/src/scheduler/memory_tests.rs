@@ -247,6 +247,7 @@ fn a_render_is_paused_only_for_a_job_that_has_the_memory_then() {
         let mut m = Machine::new(&[12 * GIB], &[6 * GIB]);
         assert!(sent(&m.submit(JobSpec { total_steps: Some(200), yieldable: true, ..job(1, 1) }), 1));
         m.submit(JobSpec { priority: Priority::Interactive, yieldable: false, needs_vram_bytes: needs, ..job(2, 1) });
+        assert_eq!(m.c.pauses().is_empty(), needs.is_some(), "what the waiting job is told");
         let mut paused = 0;
         for step in 1..200 {
             m.at += 1000;

@@ -68,8 +68,6 @@ pub(crate) struct GpuOccupancy {
     /// Retained startup stderr tail from a deterministic worker initialization failure (`cr-454`).
     pub(crate) spawn_stderr_tail: Option<String>,
     pub(crate) busy: bool,
-    /// Its job pauses for a more urgent one (`Core::pauses`).
-    pub(crate) pauses: bool,
     pub(crate) job_id: Option<JobId>,
     pub(crate) root_key: Option<RootKey>,
     pub(crate) run_key: Option<RunKey>,
@@ -956,6 +954,7 @@ pub(crate) struct NodeScheduler {
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
+    pauses: Arc<RwLock<BTreeSet<(JobId, JobId)>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -995,6 +994,7 @@ impl NodeScheduler {
         let occupancy = Arc::new(RwLock::new(Vec::new()));
         let worker_liveness = Arc::new(RwLock::new(Vec::new()));
         let short_of_memory = Arc::new(RwLock::new(BTreeMap::new()));
+        let pauses = Arc::new(RwLock::new(BTreeSet::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
             Arc::new(RwLock::new(None));
@@ -1045,6 +1045,7 @@ impl NodeScheduler {
             occupancy: Arc::clone(&occupancy),
             worker_liveness: Arc::clone(&worker_liveness),
             short_of_memory: Arc::clone(&short_of_memory),
+            pauses: Arc::clone(&pauses),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
@@ -1075,6 +1076,7 @@ impl NodeScheduler {
             occupancy,
             worker_liveness,
             short_of_memory,
+            pauses,
             host_budget,
             shared_pool,
             leases,
@@ -1218,6 +1220,11 @@ impl NodeScheduler {
     /// The idle GPU that `job` waits for memory of, what that has for it, and what it asks.
     pub(crate) fn short_of_memory(&self, job: JobId) -> Option<(PhysicalGpuId, u64, u64)> {
         self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).get(&job).cloned()
+    }
+
+    /// Whether `waiting` gets a GPU of `running` before that ends (`Core::pauses`).
+    pub(crate) fn pauses(&self, waiting: JobId, running: JobId) -> bool {
+        self.pauses.read().unwrap_or_else(|e| e.into_inner()).contains(&(waiting, running))
     }
 
     pub(crate) fn refresh_idle_nvml_free(
@@ -1473,6 +1480,7 @@ struct Reactor {
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
+    pauses: Arc<RwLock<BTreeSet<(JobId, JobId)>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -2196,6 +2204,7 @@ impl Reactor {
 
     fn publish_snapshots(&self) {
         *self.short_of_memory.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_memory();
+        *self.pauses.write().unwrap_or_else(|e| e.into_inner()) = self.core.pauses();
         let mut ov = self.core.gpu_status_overlays();
         for (gpu, overlay) in &mut ov {
             overlay.others_told = self.readings.get(gpu).is_some_and(|read| read.others.is_some());
@@ -2255,7 +2264,6 @@ impl Reactor {
                     spawn_init_error,
                     spawn_stderr_tail,
                     busy,
-                    pauses: job_id.is_some_and(|job| self.core.pauses(job)),
                     job_id,
                     root_key: meta.and_then(|m| m.root_key.clone()),
                     run_key: meta.and_then(|m| m.run_key.clone()),
@@ -6669,7 +6677,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             sched.submit_job(JobSpec {
                 id: JobId(id),
-                priority: if child { Priority::Normal } else { Priority::Normal },
+                priority: Priority::Normal,
                 allowed_widths: vec![if child { 2 } else { 1 }],
                 is_gang_capable: child,
                 per_rank_vram_bytes: 4 * GIB,

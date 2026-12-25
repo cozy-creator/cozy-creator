@@ -2385,6 +2385,11 @@ impl Pool {
         tell();
     }
 
+    /// Whether `waiting` gets a GPU of `running` before that ends.
+    pub(crate) fn pauses(&self, waiting: Option<JobId>, running: Option<JobId>) -> bool {
+        waiting.zip(running).is_some_and(|(waiting, running)| self.scheduler.pauses(waiting, running))
+    }
+
     /// Why `job` isn't started, when only too little free memory keeps it off an idle GPU.
     pub(crate) fn short_of_memory(&self, job: JobId) -> Option<String> {
         let (gpu, has, asks) = self.scheduler.short_of_memory(job)?;
@@ -2569,15 +2574,15 @@ impl Pool {
             .collect()
     }
 
-    /// The runs on this machine's GPUs, each with whether it pauses for a more urgent one. Empty while a GPU is free.
-    pub(crate) fn gpu_holders(&self) -> Vec<(RunKey, bool)> {
-        let mut held: Vec<(RunKey, bool)> = vec![];
+    /// The runs on this machine's GPUs, each with its job. Empty while a GPU is free.
+    pub(crate) fn gpu_holders(&self) -> Vec<(RunKey, Option<JobId>)> {
+        let mut held: Vec<(RunKey, Option<JobId>)> = vec![];
         for gpu in self.scheduler.gpu_occupancy().into_iter().filter(|gpu| !gpu.out_of_service) {
             if !gpu.busy {
                 return vec![];
             }
             if let Some(run) = gpu.run_key.filter(|run| !held.iter().any(|(known, _)| known == run)) {
-                held.push((run, gpu.pauses));
+                held.push((run, gpu.job_id));
             }
         }
         held
@@ -9671,7 +9676,7 @@ mod option_b_pool_tests {
         for g in &gids { assert_eq!(core.gpu_status_overlays()[g].tier2_yield_eta_ms, Some(500)); }
         // Same-tier Normal queues FIFO behind running 4-GPU Normal without peer shrink churn.
         assert!(core.apply(Tick(14), Event::SubmitJob(normal_w1.clone())).is_empty());
-        // Interactive (Interactive) triggers unified YieldWorkerJob on rank 0 of the 4-GPU Normal gang!
+        // Interactive triggers unified YieldWorkerJob on rank 0 of the 4-GPU Normal gang!
         let yield_cmds = core.apply(Tick(15), Event::SubmitJob(same_int.clone()));
         assert!(yield_cmds.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id, gpu, .. } if *job_id == gang_spec.id && *gpu == gids[0])));
         // When the 4-GPU gang finishes/exits, queued Interactive dispatches cleanly.
@@ -9683,7 +9688,7 @@ mod option_b_pool_tests {
         assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::YieldWorkerJob { .. })));
 
         // 2) Single-GPU node with production `build_job_spec` (`cr-497`): same-tier Normal queues
-        //    FIFO while Interactive (Interactive) yields the running Normal job cleanly on the same worker!
+        //    FIFO while Interactive yields the running Normal job cleanly on the same worker!
         let mut s_core = Core::new();
         let g0 = gids[0].clone();
         let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
@@ -9696,7 +9701,7 @@ mod option_b_pool_tests {
         assert_eq!(s_core.gpu_status_overlays()[&g0].tier2_yield_eta_ms, Some(500));
         // (a) Ordinary same-tier Normal job queues FIFO without preempting.
         assert!(s_core.apply(Tick(12), Event::SubmitJob(normal_w1)).is_empty());
-        // (b) Interactive (Interactive) Strassen job triggers YieldWorkerJob on the same permanent worker!
+        // (b) Interactive Strassen job triggers YieldWorkerJob on the same permanent worker!
         let single_yield = s_core.apply(Tick(13), Event::SubmitJob(same_int));
         assert!(single_yield.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id, gpu, .. } if *job_id == single_victim.id && *gpu == g0)));
 

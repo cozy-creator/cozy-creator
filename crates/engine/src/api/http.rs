@@ -2618,17 +2618,16 @@ mod tests {
             assert_eq!(answer.status(), StatusCode::OK, "{who}");
             assert_eq!([0, 1, 2].map(|at| kept(key, &format!("{who}-{at}")).invocation.priority), held, "{who}");
         }
-        let waits = |asked: &str, on: (&MlDsa65Keypair, &str), pauses| runs.service.gpu_wait(&None, &kept(&owner, asked), &[(None, kept(on.0, on.1), pauses)]);
+        let waits = |asked: &str, on: (&MlDsa65Keypair, &str), pauses| runs.service.gpu_wait(&None, &kept(&owner, asked), &[(&None, &kept(on.0, on.1), pauses)]);
         let render = (&owner, "owner-1");
         assert_eq!(waits("owner-2", render, true), "waiting for owner-1 to pause");
         assert_eq!(waits("owner-2", render, false), "waiting for owner-1 to finish");
-        assert_eq!(waits("owner-1", render, true), "waiting for owner-1 to finish", "its equal doesn't pause for it");
         // Nobody reads another's run's name, nor a project's outside it.
         assert_eq!(waits("owner-2", (&guest, "guest-1"), true), "waiting for another project's run to pause");
         let mut private = kept(&owner, "owner-1");
         private.invocation.local_private = Some(LocalPrivateStorage { project_id: "p".into(), generation: 1, view_root: "/p".into(), ordinary: false });
         for (asks, held) in [((&guest, "guest-2"), kept(&owner, "owner-1")), ((&owner, "owner-1"), private)] {
-            assert_eq!(runs.service.gpu_wait(&None, &kept(asks.0, asks.1), &[(None, held, true)]), "waiting for another project's run to finish");
+            assert_eq!(runs.service.gpu_wait(&None, &kept(asks.0, asks.1), &[(&None, &held, false)]), "waiting for another project's run to finish");
         }
         assert_eq!(runs.service.gpu_wait(&None, &kept(&owner, "owner-2"), &[]), "waiting for a free GPU");
     }

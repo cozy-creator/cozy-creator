@@ -1131,7 +1131,8 @@ impl Service {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
                         sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| {
                             others.extend(on_gpus.iter().map(|(scope, holder, _)| (scope, holder)));
-                            self.gpu_wait(&scope, &record, &on_gpus)
+                            let held: Vec<_> = on_gpus.iter().map(|(scope, holder, job)| (scope, holder, pool.pauses(sent, *job))).collect();
+                            self.gpu_wait(&scope, &record, &held)
                         })
                     } else {
                         "waiting for its turn".to_owned()
@@ -1169,23 +1170,20 @@ impl Service {
         );
         failed.map_or(Ok(()), Err)
     }
-    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with whether it pauses for a more urgent one.
-    fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, bool)> {
+    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with its job there.
+    fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, Option<crate::scheduler::JobId>)> {
         let asked = |key: &RunKey| {
             crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
                 let run = self.engine.get(&key.id)?;
                 if run.invocation.root.is_empty() { Ok(run) } else { self.engine.get(&run.invocation.root) }
             })
         };
-        pool.gpu_holders().into_iter().filter_map(|(key, pauses)| Some((key.scope.clone(), asked(&key).ok()?, pauses))).collect()
+        pool.gpu_holders().into_iter().filter_map(|(key, job)| Some((key.scope.clone(), asked(&key).ok()?, job))).collect()
     }
     /// What GPU run `record` waits for: those holding the GPUs that pause for it, else those that end first.
-    pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(Option<String>, Execution, bool)]) -> String {
+    pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(&Option<String>, &Execution, bool)]) -> String {
         let said = |pausing: bool| {
-            let those: Vec<_> = (held.iter())
-                .filter(|(_, holder, pauses)| (*pauses && record.invocation.priority > holder.invocation.priority) == pausing)
-                .map(|(scope, holder, _)| (scope, holder))
-                .collect();
+            let those: Vec<_> = held.iter().filter(|(.., pauses)| *pauses == pausing).map(|(scope, holder, _)| (*scope, *holder)).collect();
             self.others_said(scope, record, &those)
         };
         match said(true) {
@@ -1236,7 +1234,7 @@ impl Service {
         let (_, said) = waits.entry(key.clone()).or_insert_with(|| (std::time::Instant::now(), String::new()));
         if said.as_str() != why {
             // Said again only when what it waits on changes, not its bytes so far (cl-1185: 134 lines a second while a download moved).
-            let moved = gist(said) != gist(why);
+            let moved = gist(api::machine::waits_on(said)) != gist(api::machine::waits_on(why));
             why.clone_into(said);
             drop(waits);
             if moved && !why.is_empty() { tracing::info!(run = %self.engine.caller_id(&record.id), "queue: {why}"); }

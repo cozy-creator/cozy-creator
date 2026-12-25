@@ -38,6 +38,7 @@ use ::api::{
     calcifer::{Event, Heard, News, Run, RunRequest, Status},
     error::{Error, Kind},
     ids::RunId,
+    machine::Priority,
 };
 use base64::Engine as _;
 use serde::Deserialize;
@@ -662,7 +663,17 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
         }
         None => vec![],
     };
-    Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, plain: true, priority: ::api::machine::Priority::Interactive, ..Default::default() })
+    Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, plain: true, priority: urgency(&described.interface, described.function.as_deref()), ..Default::default() })
+}
+
+/// How urgent a call of `function` is: someone waits for words; a picture or a video is a render like any other (cl-1607).
+fn urgency(interface: &Value, function: Option<&str>) -> Priority {
+    let interface = ::api::interface::Interface::parse(interface).ok();
+    let callable = function.zip(interface.as_ref()).and_then(|(name, interface)| interface.callables.iter().find(|callable| callable.name == name));
+    match callable.and_then(::api::calcifer::tool::makes) {
+        Some("text") => Priority::Interactive,
+        _ => Priority::Normal,
+    }
 }
 
 /// One output item as it is answered: its key (`text`, `texts/2`), its id and the words said of it. `thinking`: it's the `reasoning` item
@@ -1292,6 +1303,21 @@ mod tests {
         let whole = ended(false, &[], &[(false, "I'll look.")], result("I'll look.")).await;
         let kinds: Vec<&Value> = whole[0]["output"].as_array().unwrap().iter().map(|item| &item["type"]).collect();
         assert_eq!(kinds, ["message", "function_call", "function_call"]);
+    }
+
+    #[test]
+    fn only_words_are_waited_for() {
+        let of = |package: &str, function: &str| {
+            let package = ::api::builtins::find(package).unwrap();
+            assert!(package.interface().callables.iter().any(|callable| callable.name == function), "{function}");
+            urgency(&package.interface_value(), Some(function))
+        };
+        for (package, function) in [("qwen4", "write"), ("qwen4", "ask"), ("qwen4", "caption")] {
+            assert_eq!(of(package, function), Priority::Interactive, "{package}/{function}");
+        }
+        for (package, function) in [("minimax-h3", "generate"), ("minimax-h3-image", "generate"), ("seedvr2", "upscale")] {
+            assert_eq!(of(package, function), Priority::Normal, "{package}/{function}");
+        }
     }
 
     /// What Codex CLI and the Agents SDK send with every request.

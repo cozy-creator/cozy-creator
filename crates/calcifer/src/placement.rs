@@ -785,6 +785,13 @@ pub(crate) fn linked(api: &Arc<Api>, name: &str, mut frame: v1::StatusFrame) -> 
     frame
 }
 
+/// The most urgent a run of this computer's can be on `machine`: someone else's computer runs it as `Normal` (cl-1607), unless it's
+/// joined as the owner's own (`--tier vault`).
+fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
+    let guest = |row: crate::store::MachineRow| row.trust.is_peer() && row.tier != Some(v1::PeerTier::VaultPeer);
+    if store.machine(machine).ok().flatten().is_some_and(guest) { v1::Priority::Normal } else { v1::Priority::Interactive }
+}
+
 /// Each job quoted on each of `machines` as `pictured`.
 async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Result<Picture, String>], now: i64) -> (Vec<Vec<Offer>>, Vec<String>) {
     // What each job's function read of its models on any of them (cl-967).
@@ -795,8 +802,10 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
         let answer = match pictured {
             Ok(picture) => {
                 let mut asks = vec![];
+                let most = most_urgent(api.calcifer.store(), &picture.name);
                 for &at in &mine {
                     let mut ask = asked(&jobs[at], prior(api, picture, &jobs[at]).await);
+                    ask.priority = ask.priority.min(most);
                     formula(&mut ask, jobs[at].cost.as_deref(), picture);
                     api::estimate::learn_reads(frames, &mut ask);
                     asks.push(ask);
@@ -1265,6 +1274,10 @@ mod tests {
                 })
                 .unwrap();
         }
+
+        // A question is quoted as urgent as its engine will run it.
+        let most = ["local", "peer-vault", "peer-compute"].map(|name| most_urgent(calcifer.store(), name));
+        assert_eq!(most, [v1::Priority::Interactive, v1::Priority::Interactive, v1::Priority::Normal]);
 
         // Create a real encrypted project directory (with KEYBAG_FILE) and an unencrypted one.
         let enc_dir = dir.path().join("enc-proj");

@@ -193,6 +193,40 @@ pub fn worth_pausing(job: &RunnableJob) -> bool {
     steps.is_none_or(|steps| steps >= MIN_YIELD_REMAINING_STEPS) && ms.is_none_or(|ms| ms >= PAUSE_MIN_REMAINING_MS)
 }
 
+/// Which waiting jobs get a GPU of which running one before that ends: `(waiting, running)`. The running one is less urgent, and
+/// leaves now or can at a step to come; its GPU and the host then have the memory the waiting one asks, as in `choose_placement`.
+pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -> BTreeSet<(JobId, JobId)> {
+    let gpu_by_id: BTreeMap<PhysicalGpuId, &GpuSlot> = gpus.iter().map(|s| (s.gpu.clone(), s)).collect();
+    let running: Vec<(&RunnableJob, &Vec<PhysicalGpuId>, bool, bool)> = jobs
+        .iter()
+        .filter_map(|job| match &job.state {
+            JobRunState::Running { current_gpus, phase, yielding, yieldable, .. } => {
+                Some((job, current_gpus, *yielding, *yieldable && !phase.is_peak() && worth_pausing(job)))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut found = BTreeSet::new();
+    for (holder, held, ..) in running.iter().filter(|(_, _, leaves, can)| *leaves || *can) {
+        let mut host = HostAccounting::new(gpus, ctx);
+        for (other, on, leaves, can) in &running {
+            if other.id != holder.id && (*leaves || !*can) {
+                host.commit_pinned(other, on, &gpu_by_id);
+            }
+        }
+        for job in jobs.iter().filter(|job| is_waiting(job) && job.priority > holder.priority) {
+            let room = |g: &PhysicalGpuId| {
+                gpu_by_id.get(g).is_some_and(|s| s.total_vram_bytes >= job.per_rank_vram_bytes && s.avail_vram_bytes >= job.free_vram_bytes)
+                    && host.fits(job, std::slice::from_ref(g))
+            };
+            if held.iter().any(room) {
+                found.insert((job.id, holder.id));
+            }
+        }
+    }
+    found
+}
+
 /// Strict anti-thrash & liveness predicate: true iff a running job may cooperatively yield now.
 pub fn can_yield_job(job: &RunnableJob, now: Tick) -> bool {
     let JobRunState::Running {

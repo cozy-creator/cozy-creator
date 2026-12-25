@@ -474,13 +474,15 @@ impl Core {
             })
     }
 
-    /// Whether running `job_id` lets a more urgent job have its GPU before it ends: it's leaving now, or can at a step to come.
-    pub(super) fn pauses(&self, job_id: JobId) -> bool {
-        self.running.get(&job_id).map(|run| self.running_to_runnable(job_id, run)).is_some_and(|job| match job.state {
-            JobRunState::Running { yielding: true, .. } => true,
-            JobRunState::Running { phase, yieldable, .. } => yieldable && !phase.is_peak() && super::allocate::worth_pausing(&job),
-            _ => false,
-        })
+    /// Which waiting jobs get the GPU of which running one before that ends: `(waiting, running)`.
+    pub(super) fn pauses(&self) -> BTreeSet<(JobId, JobId)> {
+        let waiting = self.queued.values().map(|e| e.spec.priority).chain(self.paused.values().map(|p| p.spec.priority));
+        let running = self.running.values().map(|run| run.spec.priority);
+        if waiting.max().zip(running.min()).is_none_or(|(waiting, running)| waiting <= running) {
+            return BTreeSet::new();
+        }
+        let (gpus, jobs, ctx) = self.picture();
+        super::allocate::pauses(&gpus, &jobs, &ctx)
     }
 
     /// Authoritative per-GPU residency & yield-ETA overlays for Calcifer quoting and status frames.
@@ -2501,6 +2503,12 @@ impl Core {
     }
 
     fn build_and_plan(&self, at: Tick) -> super::allocate::AllocationPlan {
+        let (gpus, jobs, ctx) = self.picture();
+        plan_allocation(&gpus, &jobs, &ctx, at)
+    }
+
+    /// The GPUs, the jobs and the rest that the allocator decides on.
+    fn picture(&self) -> (Vec<GpuSlot>, Vec<RunnableJob>, AllocationContext) {
         let mut fixed_host_ram_bytes = 0u64;
         let mut fixed_slabs = BTreeSet::new();
 
@@ -2690,7 +2698,7 @@ impl Core {
             max_starve_skips: MAX_STARVE_SKIPS,
             max_starve_age_ms: MAX_STARVE_AGE_MS,
         };
-        plan_allocation(&gpu_slots, &jobs, &alloc_ctx, at)
+        (gpu_slots, jobs, alloc_ctx)
     }
 
     pub(super) fn pump(&mut self, at: Tick, cmds: &mut Vec<Command>) {
@@ -2955,29 +2963,25 @@ mod tests {
 
     // --- Unified Scheduler Core E2E State-Machine Tests (`cr-497`) ---
 
-    /// What a waiting question is told (cl-1607): a render pauses for it, but not in its last steps, not in its decode, and a job
+    /// What a waiting job is told (cl-1607): a less urgent render pauses for it, but not in its last steps, not in its decode, and one
     /// that can't pause never.
     #[test]
-    fn a_job_says_whether_it_pauses() {
-        let render = |yieldable| {
+    fn a_waiting_job_knows_whether_the_running_one_pauses() {
+        let pauses = |yieldable, phase, remaining_ms, priority| {
             let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
             let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(20), yieldable, ..job(1, Priority::Normal, "h3", vec![1]) }));
-            c
-        };
-        let at = |c: &mut Core, phase, remaining_ms| {
             let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase, step_ms: Some(1_500), remaining_ms: Some(remaining_ms) });
-            c.pauses(JobId(1))
+            assert!(c.pauses().is_empty(), "nobody waits");
+            let _ = c.apply(Tick(12), Event::SubmitJob(job(2, priority, "q", vec![1])));
+            (c.pauses().contains(&(JobId(2), JobId(1))), c.is_job_yielding(JobId(1)))
         };
-        let mut c = render(true);
-        assert!(at(&mut c, StagePhase::Encode, 30_000));
-        assert!(at(&mut c, StagePhase::Denoise, 27_000));
-        let _ = c.apply(Tick(12), Event::SubmitJob(job(2, Priority::Interactive, "q", vec![1])));
-        assert!(c.is_job_yielding(JobId(1)) && c.pauses(JobId(1)));
-
-        let mut c = render(true);
-        assert!(!at(&mut c, StagePhase::Denoise, 3_000));
-        assert!(!at(&mut c, StagePhase::PeakDecode, 9_000));
-        assert!(!at(&mut render(false), StagePhase::Denoise, 27_000));
+        use {Priority::{Interactive, Normal}, StagePhase::{Denoise, Encode, PeakDecode}};
+        assert_eq!(pauses(true, Encode, 30_000, Interactive), (true, false), "at a step to come");
+        assert_eq!(pauses(true, Denoise, 27_000, Interactive), (true, true));
+        assert_eq!(pauses(true, Denoise, 27_000, Normal), (false, false));
+        assert_eq!(pauses(true, Denoise, 3_000, Interactive), (false, false));
+        assert_eq!(pauses(true, PeakDecode, 9_000, Interactive), (false, false));
+        assert_eq!(pauses(false, Denoise, 27_000, Interactive), (false, false));
     }
 
     #[test]

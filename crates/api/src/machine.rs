@@ -798,6 +798,12 @@ impl Priority {
     }
 }
 
+/// What a waiting reason waits on, for a log, which says each once: a run on the GPU is one wait, whichever runs hold it meanwhile.
+pub fn waits_on(why: &str) -> &str {
+    let on_a_run = why.starts_with("waiting for ") && (why.ends_with(" to pause") || why.ends_with(" to finish"));
+    if on_a_run { "waiting for a run" } else { why }
+}
+
 /// What a run runs and how: its kind, source, function, payload, inputs, models, Hub and GPUs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
