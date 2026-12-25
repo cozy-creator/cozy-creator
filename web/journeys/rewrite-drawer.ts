@@ -11,7 +11,7 @@ const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten
  *  server saves it, by the basis the box has now, so nothing runs on a machine. */
 async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
   const asked: Array<Record<string, unknown>> = []
-  const state = { hold: false }
+  const state: { hold: boolean; fails?: boolean; chosen?: Record<string, { value: unknown; said?: string }> } = { hold: false }
   let box = ""
   const patch = async (fields: object) =>
     expect(await page.evaluate(async ([url, body]) => (await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" }, body })).status, [box, JSON.stringify({ fields })])).toBe(200)
@@ -21,10 +21,11 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
     box = route.request().url().replace(/\/enhance$/, "")
     const n = asked.length
     if (state.hold) return
+    if (state.fails) return route.fulfill({ json: { status: "skipped", note: "No machine answers." } })
     const read = await page.evaluate(async (url) => (await fetch(url)).json(), box)
     const basis = read.asset?.basis ?? read.basis
     expect(basis).toBeTruthy()
-    await patch({ enhanced: { [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6" } } })
+    await patch({ enhanced: { [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6", chosen: state.chosen } } })
     await route.fulfill({ json: { status: "enhanced" } }).catch(() => {})
   })
   await page.goto(`${scratch.url}/nodes/shot`)
@@ -163,6 +164,69 @@ test("a prompt that mentions a box that isn't made waits for it", async ({ page 
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Performer", "image", "color=c=teal:size=512x512")}  rev: "${rev}"\n`)
     await expect(words).toHaveText(/^Rewrite 1\./, { timeout: 8000 })
     await shots.snap(page, "made")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("what the prompt says about length and sound is shown before a render, and one click takes it or gives it back", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("rewrite-settings", info)
+  const scratch = createScratchProject("rewrite_settings")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
+    const { state, drawer, prompt } = await open(page, scratch, VIDEO_TOOL)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="shot"]')
+    const line = drawer.getByRole("group", { name: "Settings of this render" })
+    const time = page.getByRole("note", { name: "Render time" })
+    const length = focus.locator(".slide", { hasText: "Duration" }).locator(".num")
+
+    // Nothing is drawn as chosen that nobody chose, and what a render costs by is said: the usual length.
+    await expect(length).toHaveText("Auto")
+    await expect(time).toContainText("5 s video")
+    state.hold = true
+    await prompt.click()
+    await page.keyboard.type("A silent 15 second shot of a lighthouse.")
+    await expect(line).toContainText("Reading your words…")
+    await expect(time).toHaveText("reading your words…")
+    await shots.snap(page, "reading")
+
+    state.hold = false
+    state.chosen = { duration_s: { value: 15, said: "15 second" }, generate_audio: { value: false, said: "silent" }, hear_source_audio: { value: false, said: "silent" } }
+    await page.keyboard.type(" Dusk.")
+    await expect(line).toContainText("From your words")
+    await expect(line.getByRole("button")).toHaveText(["15 s", "silent"])
+    await expect(time).toContainText("15 s video")
+    await expect(length).toHaveText("Auto")
+    await shots.snap(page, "read")
+
+    // Other words, and the older reading is gone at once.
+    state.hold = true
+    await prompt.click()
+    await page.keyboard.press("End")
+    await page.keyboard.type(" Rain.")
+    await expect(line.getByRole("button")).toHaveCount(0)
+    await expect(line).toContainText("Reading your words…")
+    state.hold = false
+    await page.keyboard.type(" Wind.")
+
+    // Taken by hand, and given back.
+    await line.getByRole("button", { name: /^Duration.*set by hand$/ }).click()
+    await expect(line).toContainText("By hand")
+    await expect.poll(() => saved(scratch)).toMatch(/duration_s: 15/)
+    await shots.snap(page, "by-hand")
+    await line.getByRole("button", { name: /^Duration.*back to Auto$/ }).click()
+    await expect.poll(() => saved(scratch)).toMatch(/duration_s: null/)
+    await expect(line).not.toContainText("By hand")
+
+    state.fails = true
+    await prompt.click()
+    await page.keyboard.press("End")
+    await page.keyboard.type(" Fog.")
+    await expect(line).toContainText("Your words couldn’t be read, so the usual goes: 5 s")
+    await shots.snap(page, "unread")
     health.assertClean("at the end")
   } finally {
     await page.close()
