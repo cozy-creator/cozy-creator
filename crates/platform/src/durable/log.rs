@@ -63,6 +63,9 @@ struct State {
     high: u64,
     /// What was written since the flush under way began.
     during: Span,
+    /// How many writes there were, and how many of them before the last good flush began.
+    writes: u64,
+    flushed: u64,
     /// The checksum of this process's last save, and of the one that it was written behind.
     own: [u32; 2],
     before: [u32; 2],
@@ -120,6 +123,8 @@ impl State {
                 ..self.during
             },
             behind: self.behind,
+            writes: self.writes,
+            flushed: self.flushed,
             ..Self::default()
         };
     }
@@ -186,6 +191,12 @@ impl Log {
     pub(super) fn is_another(&self, index: &Index) -> bool {
         let state = held(&self.state);
         index.pages > 0 && index.salts != state.salts
+    }
+
+    /// Whether the last save that counts is this process's.
+    pub(super) fn is_own(&self, index: &Index) -> bool {
+        let state = held(&self.state);
+        index.pages > 0 && index.salts == state.salts && index.sum == state.own
     }
 
     /// Whether a connection has it open. An error if the last one closed it with something that the disk refused.
@@ -262,6 +273,7 @@ impl Log {
             let page = u32::from_be_bytes(bytes[8..12].try_into().expect("four bytes"));
             state.begin(page.into(), bytes[16..24].try_into().expect("eight bytes"));
         }
+        state.writes += 1;
         state.sure = state.sure.min(state.page_at(at));
         state.end = end;
         state.during.from = state.during.from.min(at);
@@ -281,10 +293,12 @@ impl Log {
         }
     }
 
-    /// Returns once all written before is on the disk. Else only `again` can take it there.
-    pub(super) fn flush(&self) -> io::Result<()> {
+    /// Returns once all written before is on the disk. Else only `again` can take it there. If only what this process wrote matters (`own`),
+    /// one that began after that does for it too: a save's and a checkpoint's mostly come together.
+    pub(super) fn flush(&self, own: bool) -> io::Result<()> {
+        let all = held(&self.state).writes;
         let _one = held(&self.flushing);
-        let (file, end) = {
+        let (file, end, writes) = {
             let mut state = held(&self.state);
             if let Some(refused) = &state.refused {
                 return Err(copy(&refused.why));
@@ -292,8 +306,11 @@ impl Log {
             if state.doubt {
                 return Err(io::Error::other("an earlier flush failed"));
             }
+            if own && all > 0 && state.flushed >= all {
+                return Ok(());
+            }
             state.during = NOTHING;
-            (self.file(&mut state)?, state.end)
+            (self.file(&mut state)?, state.end, state.writes)
         };
         let flushed = sync(&file);
         let mut state = held(&self.state);
@@ -301,6 +318,7 @@ impl Log {
             Ok(()) => {
                 let sure = state.page_at(end.min(state.during.from));
                 state.sure = state.sure.max(sure);
+                state.flushed = writes;
                 if !state.behind {
                     state.high = state.during.to;
                 }

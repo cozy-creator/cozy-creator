@@ -1,5 +1,6 @@
 //! What a disk has of a log, beside what Linux has of it in memory: a flush takes there what was written since the one before, and forgets
 //! what the disk refuses.
+use super::Log;
 use crate::durable::{Durable, FileAt as _, sealed, torn::beside};
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -9,7 +10,8 @@ use std::{
     ops::Range,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, mpsc},
+    thread,
     time::Duration,
 };
 
@@ -25,8 +27,10 @@ struct Disk {
     again: BTreeSet<usize>,
     /// Which blocks each of the next flushes loses.
     refuses: Vec<fn(usize, Range<usize>) -> bool>,
-    /// What happens as one does.
+    /// What happens as one does, and as the next one is under way.
     then: Option<Box<dyn FnOnce() + Send>>,
+    during: Option<Box<dyn FnOnce() + Send>>,
+    flushes: usize,
     /// What was written once more, and what the disk had before.
     repairs: Vec<(Range<usize>, Vec<u8>)>,
 }
@@ -91,9 +95,10 @@ pub(super) fn synced(file: &File) -> io::Result<()> {
         disk.missing.remove(&at);
     }
     (disk.was, disk.again) = (now, BTreeSet::new());
-    let then = disk.then.take_if(|_| lost);
+    disk.flushes += 1;
+    let then = [disk.then.take_if(|_| lost), disk.during.take()];
     drop(held);
-    if let Some(then) = then {
+    for then in then.into_iter().flatten() {
         then();
     }
     match lost {
@@ -169,6 +174,8 @@ impl Project {
             again: BTreeSet::new(),
             refuses: vec![],
             then: None,
+            during: None,
+            flushes: 0,
             repairs: vec![],
         });
         for n in 1..=5 {
@@ -189,6 +196,11 @@ impl Project {
 
     fn refuses(&self, flushes: &[fn(usize, Range<usize>) -> bool]) {
         disk().as_mut().unwrap().refuses = flushes.to_vec();
+    }
+
+    /// How many flushes of the log reached the disk.
+    fn flushes(&self) -> usize {
+        disk().as_ref().unwrap().flushes
     }
 
     /// The database, and of its log what `log` says, elsewhere.
@@ -472,4 +484,63 @@ fn a_step_that_wrote_nothing_waits_for_the_repair() {
     assert_eq!(project.cut(), 6);
     project.durable.wait(commit).unwrap();
     assert_eq!(project.durable.sync_count(), flushes + 1);
+}
+
+/// A save that was written as a flush was under way isn't on the disk with it, and flushes itself. If nothing was written since a flush
+/// began, the next one asks the disk for nothing.
+#[test]
+fn a_flush_does_only_for_what_was_written_before_it() {
+    let project = Project::new();
+    let log = Log::opened(&project.log());
+    let other = open(&project.path);
+    sealed::flushed_by(&other, &project.durable).unwrap();
+    put(&project.writer, 6).unwrap();
+    disk().as_mut().unwrap().during = Some(Box::new(move || {
+        put(&other, 7).unwrap();
+    }));
+    let flushes = project.flushes();
+    log.flush(true).unwrap();
+    assert_eq!((project.cut(), project.flushes()), (6, flushes + 1));
+    log.flush(true).unwrap();
+    assert_eq!((project.cut(), project.flushes()), (7, flushes + 2));
+    log.flush(true).unwrap();
+    copy_all(&project.writer, "PASSIVE").unwrap();
+    assert_eq!(project.flushes(), flushes + 2);
+    log.closed();
+}
+
+/// Who waits for a flush that the disk refuses hears of it too: it asks for no other, which would succeed.
+#[test]
+fn a_refused_flush_is_refused_to_all_who_wait_for_it() {
+    let project = Project::new();
+    let log = Log::opened(&project.log());
+    put(&project.writer, 6).unwrap();
+    let commit = project.durable.committed();
+    let (tell, waits) = mpsc::channel();
+    let other = log.clone();
+    project.refuses(&[ALL]);
+    disk().as_mut().unwrap().then = Some(Box::new(move || {
+        let waits = thread::spawn(move || other.flush(true).is_err());
+        tell.send(waits).unwrap();
+    }));
+    let flushes = project.flushes();
+    assert!(log.flush(true).is_err());
+    assert!(waits.recv().unwrap().join().unwrap());
+    assert!(log.flush(false).is_err());
+    assert_eq!((project.cut(), project.flushes()), (5, flushes + 1));
+    project.durable.wait(commit).unwrap();
+    assert_eq!(project.cut(), 6);
+    log.closed();
+}
+
+/// Another program's save is flushed before a checkpoint copies it, though this process wrote nothing since its own last flush.
+#[test]
+fn a_checkpoint_flushes_what_another_saved() {
+    let project = Project::new();
+    let other = Connection::open(&project.path).unwrap();
+    other.execute_batch("PRAGMA synchronous=OFF").unwrap();
+    put(&other, 6).unwrap();
+    assert_eq!(project.cut(), 5);
+    copy_all(&project.writer, "PASSIVE").unwrap();
+    assert_eq!(project.cut(), 6);
 }

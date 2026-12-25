@@ -420,12 +420,15 @@ unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
         // header is written with the lock on writing, and a checkpoint copies what the database doesn't have.
         let done = match left {
             true => Ok(()),
-            false => log
-                .flush()
-                .or_else(|why| match index(database).filter(|_| !ends) {
+            false => {
+                // A checkpoint also copies what another program saved.
+                let own = ends || index(database).is_some_and(|index| log.is_own(&index));
+                let flushed = log.flush(own);
+                flushed.or_else(|why| match index(database).filter(|_| !ends) {
                     Some(index) => log.again(&index, false),
                     None => Err(why),
-                }),
+                })
+            }
         };
         done.map_or(ffi::SQLITE_IOERR_FSYNC, |()| ffi::SQLITE_OK)
     }
@@ -436,7 +439,7 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
     if !log.stands()? {
         return Ok(false);
     }
-    if log.flush().is_ok() {
+    if log.flush(true).is_ok() {
         return Ok(true);
     }
     let database =
