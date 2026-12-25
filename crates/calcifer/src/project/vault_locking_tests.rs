@@ -2207,6 +2207,28 @@ async fn a_copy_of_an_unlocked_project_leaves_it_open() {
     assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "unlocked");
 }
 
+/// cl-1529: the machine's journal doesn't say where an encrypted project is, so it asks, as it starts, whether a folder still holds it. A
+/// locked one's says so in its keybag; one whose keybag can't be read may be it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_project_is_nowhere_once_no_folder_holds_it() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let store = api.calcifer.store();
+    let nowhere = || super::super::nowhere(store, &vault.id);
+    assert!(!nowhere());
+    let locked = vault.root.with_file_name("locked film");
+    fs::create_dir_all(locked.join(BACKING)).unwrap();
+    fs::copy(vault.root.join(KEYBAG_FILE), locked.join(KEYBAG_FILE)).unwrap();
+    store.project_locked(&vault.id, &locked).unwrap();
+    assert!(store.known_project(&vault.id).unwrap().is_none() && !nowhere());
+    fs::write(locked.join(KEYBAG_FILE), "torn").unwrap();
+    assert!(!nowhere());
+    fs::remove_dir_all(&locked).unwrap();
+    assert!(nowhere());
+}
+
 /// Locked, a project is listed by its folder under a stand-in id (`Store::project_locked`). Unlocked, it's still called what it was, with
 /// nothing written to its document, and another that has its name is still `film_2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

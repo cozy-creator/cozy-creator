@@ -1146,6 +1146,7 @@ impl Machines {
                 me.calcifer.machine_changed();
             }
         });
+        let starts = self.local.in_process().is_none();
         let started = self
             .local
             .start_or_attach(key, |generation| {
@@ -1159,6 +1160,10 @@ impl Machines {
             })?;
         match started {
             crate::local::StartedLocal::InProcess { endpoint, machine } => {
+                if starts {
+                    let machines = Arc::downgrade(self);
+                    machine.forget_gone(Arc::new(move |project| machines.upgrade().is_some_and(|me| crate::project::nowhere(me.store(), project))));
+                }
                 self.put_local_in_process(endpoint, machine)
             }
             crate::local::StartedLocal::External(endpoint) => self.put_local(Some(endpoint), true),

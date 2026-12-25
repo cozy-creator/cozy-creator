@@ -1178,6 +1178,8 @@ pub struct RunState {
     /// The runs it waits for, by id (an update waits for those in flight).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting_for: Vec<String>,
+    /// When it last left this machine's line, Unix ms: from then on its files are taken from its project's folder. 0 until it first does.
+    pub starting_at_ms: u64,
     /// When it began executing (`running`), Unix ms: its time counts from here, never its queue's.
     /// 0 before it does.
     pub started_at_ms: u64,

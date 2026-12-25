@@ -348,7 +348,7 @@ impl WholeStreamUpload {
             .remove(&(self.vault_scope.clone(), actor.clone(), object.sha256.clone()));
         objects
             .engine
-            .with_journal(|j| j.bind_object_sealed(&actor, &object, client_sealed))?;
+            .bind_object_sealed(&actor, &object, client_sealed)?;
         objects.root_current(std::slice::from_ref(&object))?;
         Ok(whole(object.length))
     }
@@ -863,7 +863,7 @@ impl Objects {
         let _custody = self.guard();
         let outcome = self
             .engine
-            .with_journal(|j| j.delete_object(actor, &hex))?;
+            .delete_object(actor, &hex)?;
         if let DeleteObjectOutcome::Deleted {
             unreferenced: Some(ref obj),
         } = outcome
@@ -1055,12 +1055,12 @@ impl Objects {
                 }
                 let Some(bytes) = self.read(actor, &digest)? else {
                     self.engine
-                        .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                        .drop_held_memos(&artifact.sha256)?;
                     return Ok(None);
                 };
                 if bytes.len() as u64 != artifact.length {
                     self.engine
-                        .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                        .drop_held_memos(&artifact.sha256)?;
                     return Ok(None);
                 }
                 let media_type = record
@@ -1083,7 +1083,7 @@ impl Objects {
                 .is_none_or(|st| st.length != artifact.length)
             {
                 self.engine
-                    .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                    .drop_held_memos(&artifact.sha256)?;
                 return Ok(None);
             }
             create_dir_below(&root, &custody)?;
@@ -1093,7 +1093,7 @@ impl Objects {
                 .is_none_or(|len| len != artifact.length)
             {
                 self.engine
-                    .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                    .drop_held_memos(&artifact.sha256)?;
                 return Ok(None);
             }
             artifact.path = format!("results/{run}/{name}");
@@ -1235,7 +1235,7 @@ impl Objects {
         };
         self.retain(std::slice::from_ref(&object))?;
         self.engine
-            .with_journal(|j| j.bind_object_sealed(actor, &object, stat.client_sealed))?;
+            .bind_object_sealed(actor, &object, stat.client_sealed)?;
         Ok(Some(stat.length))
     }
 
@@ -1577,7 +1577,7 @@ impl Objects {
             }
         };
         self.engine
-            .with_journal(|j| j.bind_object(&upload.actor, &upload.object))?;
+            .bind_object_sealed(&upload.actor, &upload.object, false)?;
         self.root_current(std::slice::from_ref(&upload.object))?;
         Ok((held, true))
     }
