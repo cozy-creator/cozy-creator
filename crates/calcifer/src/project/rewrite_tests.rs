@@ -647,7 +647,7 @@ fn a_take_asked_again_has_its_own_seed() {
             let (id, machine) = (run.id.as_str(), run.machine.as_deref().unwrap());
             assert!(store.mark_sent(id, machine).unwrap());
             store.accept(id, machine, &api::machine::RunState { id: id.to_owned(), number: run.number, state: "running".into(), ..Default::default() }).unwrap();
-            store.settle(id, &api::machine::Outcome { status: "failed".into(), ..Default::default() }, 1).unwrap();
+            api.calcifer.publish(&run.id, store.settle(id, &api::machine::Outcome { status: "failed".into(), ..Default::default() }, 1).unwrap());
             let ended = async {
                 while project.folder.walk_now().unwrap().pending.contains_key(take) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
