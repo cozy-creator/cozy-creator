@@ -893,11 +893,17 @@ pub fn draft_forward<'g>(
     Ok(LmOut { logits, hidden })
 }
 
-/// Of the 9B in Q8_0, 1.62 to 1.71 on an RTX 5090; drafted, 383 of 400 answers were right, undrafted 385 (cr-454). No other
-/// size or precision was measured.
+/// As measured on an RTX 5090, the most of stories, code and a chat (cr-575). Right with drafts and without: the 9B in Q8_0
+/// 383 and 385 of 400 answers (cr-454), in Q4_K 197 and 196 of 370, the 27B in Q4_K 298 and 296 of 370 (cr-575). No other size
+/// or precision was measured.
 fn round_cost(facts: &SlotFacts) -> Option<f64> {
     let config = facts.config::<Qwen35Config>().ok()?;
-    ((config.hidden_size, config.trunk_layers, facts.encoding()?) == (4096, 32, WeightEncoding::GgmlQ8_0)).then_some(1.7)
+    match (config.hidden_size, config.trunk_layers, facts.encoding()?) {
+        (4096, 32, WeightEncoding::GgmlQ8_0) => Some(1.57),
+        (4096, 32, WeightEncoding::GgmlQ4K) => Some(1.66),
+        (5120, 64, WeightEncoding::GgmlQ4K) => Some(1.41),
+        _ => None,
+    }
 }
 
 /// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk + multimodal vision tower
