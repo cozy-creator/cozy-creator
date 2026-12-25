@@ -71,8 +71,8 @@ for side in SIDES:
         for _ in range(400 if copied else 10):
             more(9000 if copied else 700)
             if copied and (db.stat().st_mtime_ns != mark or db.stat().st_size != size0): time.sleep(0.5); break
-        page.close(); say(f"  then {len(saved) - was} edits saved, {len(refused)} refused in all; the log {ending(log)}; the database written since: {db.stat().st_mtime_ns != mark}")
-        cut(h, p); disk.mount(); h.start(); u = None if kind == "plain" else p.unlock(); there, err = boxes(p); missing = [n for n in saved if n not in (there or [])]
+        say(f"  then {len(saved) - was} edits saved, {len(refused)} refused in all; the log {ending(log)}; the database written since: {db.stat().st_mtime_ns != mark}")
+        cut(h, p); page.close(); disk.mount(); h.start(); u = None if kind == "plain" else p.unlock(); there, err = boxes(p); missing = [n for n in saved if n not in (there or [])]
         u and say("  unlock:", u.code, (u.err or u.out)[-300:].strip() if u.code else "")
         root = p.dir if kind == "plain" else p.view(); sound = "no view"
         try: c = sqlite3.connect(root / "project.db", timeout=20); sound = c.execute("PRAGMA integrity_check").fetchall()[:4]; c.close()

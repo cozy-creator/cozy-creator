@@ -61,7 +61,7 @@ def look(p, h, tag, saved, unlock):
     say(f"{tag}: {'unlock ' + str(u.code) + ', ' if u else ''}opens {there is not None}{' ' + err if there is None else ''}; {len(missing)} of {len(saved)} edits reported as saved are missing {missing[:2]} to {missing[-1:]}; the database is {sound}; kept {kept}; warnings {str(w)[:300]}")
     check(f"{tag}: every edit reported as saved is there", there is not None and not missing, missing[:5])
 
-h = Home("home-rc", os.environ["COZY_RC"])
+h = Home("home-mine", os.environ["COZY_MINE"])
 for kind in ("plain", "encrypted"):
     for ending in ("closed", "killed", "dropped", "killed and dropped"):
         plain = kind == "plain"; tag = f"{kind}, {ending}"; disk = Disk(f"d{kind}{ending}".replace(" ", "")); h.start(); p = Project(h, f"{kind}-{ending}".replace(" ", "-"), plain); p.plain = plain; root = p.dir if plain else p.view(); log = root / "project.db-wal"
