@@ -2097,7 +2097,7 @@ impl Engine {
         let ends = answer.is_some();
         let bind = |j: &mut Journal| j.at_once(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
         // Bound to start later, a power loss has it prepared again: its start is what waits for the disk.
-        let result = if ends { self.with_journal_deferred(bind) } else { self.with_journal_coalesced(bind).map(|bound| (bound, JournalFlush::Done)) };
+        let result = if ends { self.with_journal_deferred(bind) } else { self.with_journal_unwaited(bind).map(|bound| (bound, JournalFlush::Done)) };
         let (record, flush) = match result {
             Ok((bound, token)) => (Ok(bound), token),
             // Its preparation goes on, and asks again (`Service::bind_prepared`). Nothing changed, so nobody is woken.
