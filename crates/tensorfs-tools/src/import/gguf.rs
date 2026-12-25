@@ -176,6 +176,16 @@ impl At for File {
     }
 }
 
+/// The first bytes of a file of that length, its header among them.
+impl At for (&File, u64) {
+    fn size(&self) -> u64 {
+        self.1
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        At::read_at(self.0, offset, buf)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Info {
     pub name: String,

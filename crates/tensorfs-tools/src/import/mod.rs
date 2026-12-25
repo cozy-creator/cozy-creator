@@ -2,7 +2,7 @@
 //!
 //! 1. List and pin each source, and select what the model is built from (`remote`).
 //! 2. Land each remote member's header into `<tmp>/import/<id>/`, never the store: a large
-//!    safetensors file only its header (by range), every other member whole. Resumable, since
+//!    safetensors or GGUF file only its header (by range), every other member whole. Resumable, since
 //!    `<id>` is the pinned selection's digest, and locked (`<id>.lock`) while one convert uses
 //!    it. Local members are read where they are. Steps 3–4 and the family check read only these
 //!    headers and, by range, the few bytes they need, so a source that is refused is refused
@@ -40,7 +40,6 @@ pub(crate) mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::err::{refuse, Code, Refusal, Result};
@@ -342,16 +341,16 @@ fn land(
     Ok(out)
 }
 
-/// A remote safetensors file larger than this lands only its header before the family check.
+/// A remote weights file larger than this lands only its header before the family check.
 const HEADER_FIRST: u64 = 64 << 20;
 
 fn header_first(m: &remote::Member) -> bool {
     matches!(m.at, remote::At::Remote { .. })
-        && m.path.ends_with(".safetensors")
+        && (m.path.ends_with(".safetensors") || is_gguf(&m.path))
         && m.length.is_some_and(|l| l > HEADER_FIRST)
 }
 
-/// Each member as the scan reads it, landed under `area`: a large remote safetensors file only
+/// Each member as the scan reads it, landed under `area`: a large remote weights file only
 /// its header (the prefix its download later resumes from, by range), every other member whole.
 fn heads(members: &[remote::Member], area: &Path, req: &Request<'_>) -> Result<Vec<source::Head>> {
     let whole: Vec<remote::Member> = members.iter().filter(|m| !header_first(m)).cloned().collect();
@@ -376,32 +375,53 @@ fn heads(members: &[remote::Member], area: &Path, req: &Request<'_>) -> Result<V
     Ok(out)
 }
 
-/// A remote safetensors file's first bytes at `dest`, through its header: what is there already
+/// A remote file's first bytes, kept in `file` as far as they were asked for.
+struct Prefix<'a> {
+    member: &'a remote::Member,
+    access: &'a Access,
+    dest: &'a Path,
+    file: std::fs::File,
+}
+
+impl gguf::At for Prefix<'_> {
+    fn size(&self) -> u64 {
+        self.member.length.unwrap_or(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        use platform::durable::FileAt as _;
+        use std::io::Write as _;
+        let io = |e| crate::err::classify_io(format!("write {}", self.dest.display()), e);
+        let (have, to) = (self.file.metadata().map_err(io)?.len(), offset + buf.len() as u64);
+        if have < to {
+            let bytes = remote::read_range(self.member, have, to, self.access)?;
+            (&self.file).write_all(&bytes).map_err(io)?;
+        }
+        self.file.read_exact_at(buf, offset).map_err(io)
+    }
+}
+
+/// A remote weights file's first bytes at `dest`, through its header: what is there already
 /// is kept, the rest of the header read by range.
 fn header_prefix(m: &remote::Member, dest: &Path, req: &Request<'_>) -> Result<PathBuf> {
-    use std::io::Write as _;
+    use gguf::At as _;
     let io = |e| crate::err::classify_io(format!("write {}", dest.display()), e);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dest).map_err(io)?;
-    let mut have = file.metadata().map_err(io)?.len();
-    let mut fetch = |to: u64, have: &mut u64| -> Result<()> {
-        if *have < to {
-            let bytes = remote::read_range(m, *have, to, req.access)?;
-            file.write_all(&bytes).map_err(io)?;
-            *have = to;
-        }
-        Ok(())
-    };
-    fetch(8, &mut have)?;
-    let mut prefix = [0u8; 8];
-    std::fs::File::open(dest).and_then(|mut f| f.read_exact(&mut prefix)).map_err(io)?;
-    let n = u64::from_le_bytes(prefix);
+    let file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dest).map_err(io)?;
+    let prefix = Prefix { member: m, access: req.access, dest, file };
+    if is_gguf(&m.path) {
+        gguf::read(&prefix)?;
+        return Ok(dest.to_path_buf());
+    }
+    let mut n = [0u8; 8];
+    prefix.read_at(0, &mut n)?;
+    let n = u64::from_le_bytes(n);
     if n > 100 << 20 || m.length.is_some_and(|l| 8 + n > l) {
         return refuse(Code::CARRIER_GEOMETRY, format!("{}: header length {n} outside the file", m.path));
     }
-    fetch(8 + n, &mut have)?;
+    prefix.read_at(8, &mut vec![0; n as usize])?;
     Ok(dest.to_path_buf())
 }
 
@@ -1006,7 +1026,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         let local = &set.files[p.file];
         let opened = File::open(local)
             .map_err(|e| crate::err::classify_io(format!("open {}", local.display()), e))?;
-        let plan = gguf::plan(&gguf::read(&opened)?, &component)?;
+        let plan = gguf::plan(&gguf::read(&(&opened, p.len))?, &component)?;
         if !plan.normalized {
             let arch = plan.arch.as_deref().unwrap_or("no stated architecture");
             unknown.push((component.clone(), format!("{}: GGUF of {arch}, whose names no table maps", p.path)));
@@ -1590,6 +1610,48 @@ mod tests {
         assert!(std::fs::read(out.join("model.gguf")).unwrap() == file);
     }
 
+    /// The file is 15 GB, and its server gives no more than the first MiB.
+    #[test]
+    fn a_remote_gguf_is_judged_by_its_header() {
+        use std::io::BufRead as _;
+        let ty = crate::format::decode::ggml::Type::by_name("q3_k").unwrap();
+        let ne = vec![256, 140_000_000];
+        let kv = [("general.type".into(), "string".into(), json!("model"))];
+        let mut head = super::gguf::header(3, &kv, &[("w.weight".into(), ne.clone(), ty)]).unwrap();
+        let length = head.len() as u64 + ty.bytes(ne.iter().product()).unwrap();
+        head.resize(1 << 20, 0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
+                let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).map(|line| line.to_ascii_lowercase()).collect();
+                let whole = "range: bytes=0-1048575".to_owned();
+                let (status, body) = match asked.first() {
+                    Some(line) if line.contains("/revision/main") => ("200 OK", json!({"sha": "a".repeat(40)}).to_string().into_bytes()),
+                    Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "toy.gguf",
+                        "lfs": {"oid": "b".repeat(64), "size": length}}]).to_string().into_bytes()),
+                    Some(_) if asked.contains(&whole) => ("206 Partial Content", head.clone()),
+                    _ => ("403 Forbidden", Vec::new()),
+                };
+                let range = if status.starts_with("206") { format!("Content-Range: bytes 0-1048575/{length}\r\n") } else { String::new() };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let (tmp, warned) = (tempfile::tempdir().unwrap(), std::sync::atomic::AtomicBool::new(false));
+        let at = std::sync::atomic::Ordering::SeqCst;
+        let stopped = convert(&Request {
+            sources: &["hf://acme/toy/toy.gguf".into()], converter: None, source_variant: None, trained_on: None,
+            archs: &Default::default(), access: &Access { huggingface: origin, ..Access::default() }, tmp: tmp.path(),
+            progress: &|stage, _, _| if stage.contains("1 of its 1 tensors are in Q3_K") { warned.store(true, at) },
+            stop: Some(&|| warned.load(at)),
+        }, &mut Collected::default());
+        assert!(warned.load(at), "{:?}", stopped.map(|_| ()));
+    }
+
     #[test]
     fn an_architecture_for_several_components_says_which() {
         let dir = tempfile::tempdir().unwrap();
@@ -1608,7 +1670,8 @@ mod tests {
         };
         let refused = import(&[("*", "alice/dit/1")]).unwrap_err().to_string();
         assert!(refused.contains("(transformer, vae): say which one it is, as in --arch transformer=alice/dit/1"), "{refused}");
-        assert_eq!(import(&[("*", "alice/dit/1"), ("vae", "alice/vae/1")]).unwrap(), ["alice/dit/1", "alice/vae/1"]);
+        // The last is the pipeline's index, which has no weights.
+        assert_eq!(import(&[("*", "alice/dit/1"), ("vae", "alice/vae/1")]).unwrap(), ["alice/dit/1", "alice/vae/1", "cozy.metadata/1"]);
     }
 
     fn store(dir: &std::path::Path) -> (crate::store::StoreWriter, crate::store::Store) {

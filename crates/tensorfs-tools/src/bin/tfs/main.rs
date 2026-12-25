@@ -400,7 +400,7 @@ async fn run(args: &Args) -> Done {
                     materialize_checkpoint(&ck, dir, Format::Safetensors, decode).await?;
                     listing(dir)?
                 }
-                (false, true, false) => export::gguf(&ReadOnlyStore::open(&root)?.checkpoint(ck.id())?, dir)?,
+                (false, true, false) => export::gguf(&ReadOnlyStore::open(&root)?.checkpoint_unvalidated(ck.id())?, dir)?,
                 (false, false, false) => {
                     materialize_checkpoint(&ck, dir, Format::Cozytensors, false).await?;
                     listing(dir)?
