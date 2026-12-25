@@ -30,6 +30,7 @@ import {
   moveSourceInEditFrame,
   outpaintMarginPixels,
   resizeCropRect,
+  resolveInitialPreserveInterior,
   snapSourceMoveInEditFrame,
   toStageRect,
 } from "./cropMath"
@@ -45,6 +46,8 @@ export interface CropOverlayProps {
   canOutpaint?: boolean
   /** Defaults aspect presets to symmetric outpaint expansion (true when framing `<edit:target>`). */
   defaultOutpaint?: boolean
+  /** Defaults `Lock interior` when starting a fresh outpaint (true for direct own-image outpaint, false for Edit framing). */
+  defaultPreserveInterior?: boolean
   /** Allows instant local lossless `POST /crop` when Box 2 stays inside Box 1 (defaults to `true`). */
   canInstantCrop?: boolean
   /** Optional saved `edit_frame` to restore when re-opening Dual-Box framing. */
@@ -100,6 +103,7 @@ export function CropOverlay({
   srcH,
   canOutpaint = false,
   defaultOutpaint = false,
+  defaultPreserveInterior = false,
   canInstantCrop = true,
   initialRect = null,
   onApplyFrame,
@@ -119,6 +123,9 @@ export function CropOverlay({
     if (initialRect && !isIdentityCrop(initialRect)) return isOutpaintRect(initialRect) ? "outpaint" : "crop"
     return defaultOutpaint ? "outpaint" : "crop"
   })
+  const [preserveInterior, setPreserveInterior] = useState<boolean>(() =>
+    resolveInitialPreserveInterior(initialRect, defaultPreserveInterior),
+  )
   const [dragMode, setDragMode] = useState<DragMode | null>(null)
   const [lockedViewport, setLockedViewport] = useState<DualBoxViewport | null>(null)
   const [snapGuides, setSnapGuides] = useState<{ centerX: boolean; centerY: boolean } | null>(null)
@@ -127,6 +134,8 @@ export function CropOverlay({
   const dragRef = useRef<ActiveDrag | null>(null)
   const rectRef = useRef(rect)
   rectRef.current = rect
+  const preserveInteriorRef = useRef(preserveInterior)
+  preserveInteriorRef.current = preserveInterior
   const targetAspect = aspectRatioForPreset(preset, srcW, srcH)
   const targetAspectRef = useRef(targetAspect)
   targetAspectRef.current = targetAspect
@@ -177,8 +186,16 @@ export function CropOverlay({
 
   const unchanged = isIdentityCrop(rect)
   const outpainting = canOutpaint && isOutpaintRect(rect)
+  const preserveInteriorChanged = Boolean(
+    outpainting &&
+      initialRect &&
+      isOutpaintRect(initialRect) &&
+      preserveInterior !== Boolean(initialRect.preserve_interior),
+  )
   const { pxW, pxH } = framePixels(rect, srcW, srcH)
-  const canSubmit = (!unchanged || hasSavedFrame) && (outpainting || !canInstantCrop || Boolean(store.projectId) || hasSavedFrame)
+  const canSubmit =
+    (!unchanged || hasSavedFrame || preserveInteriorChanged) &&
+    (outpainting || !canInstantCrop || Boolean(store.projectId) || hasSavedFrame)
 
   const applyCrop = useCallback(() => {
     const currentRect = rectRef.current
@@ -194,7 +211,7 @@ export function CropOverlay({
     if (canOutpaint && isOutpaintRect(currentRect)) {
       if (!onApplyFrame) return
       const clamped = clampEditFrame(currentRect, mins)
-      onApplyFrame(clamped)
+      onApplyFrame({ ...clamped, preserve_interior: preserveInteriorRef.current })
       onClose()
       return
     }
@@ -219,7 +236,8 @@ export function CropOverlay({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
       const target = event.target instanceof Element ? event.target : null
-      if (target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return
+      const isToolbarCheckbox = Boolean(target?.closest('.crop-toolbar input[type="checkbox"]'))
+      if (!isToolbarCheckbox && target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return
       if (event.key === "Escape") {
         event.preventDefault()
         event.stopPropagation()
@@ -456,6 +474,7 @@ export function CropOverlay({
   const resetCrop = () => {
     setPreset("free")
     setFramingMode(defaultOutpaint ? "outpaint" : "crop")
+    setPreserveInterior(defaultPreserveInterior)
     setRect({ ...IDENTITY_CROP })
   }
 
@@ -475,7 +494,9 @@ export function CropOverlay({
   const applyTitle = !canSubmit
     ? "Adjust the frame first"
     : outpainting
-      ? "Save outpaint frame & aspect ratio for Render (Enter)"
+      ? preserveInterior
+        ? "Save outpaint frame with interior locked for Render (Enter)"
+        : "Save edit frame for Render (Enter)"
       : unchanged && hasSavedFrame
         ? "Clear saved frame (Enter)"
         : "Apply crop (Enter)"
@@ -693,6 +714,24 @@ export function CropOverlay({
               )}
             </div>
           )}
+        </>
+      )}
+
+      {outpainting && (
+        <>
+          <span className="crop-sep" aria-hidden="true" />
+          <label
+            className={`crop-lock-interior ${preserveInterior ? "on" : ""}`}
+            data-crop-lock-interior={preserveInterior ? "true" : "false"}
+            title="Keep original image pixels untouched inside the frame (pure outpainting). Uncheck to edit the whole scene."
+          >
+            <input
+              type="checkbox"
+              checked={preserveInterior}
+              onChange={(event) => setPreserveInterior(event.target.checked)}
+            />
+            <span>Lock interior</span>
+          </label>
         </>
       )}
 

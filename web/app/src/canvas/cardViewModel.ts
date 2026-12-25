@@ -38,7 +38,7 @@ export interface EditTargetImage {
 }
 
 export interface SavedFramePill {
-  readonly label: "Outpaint frame" | "Crop frame"
+  readonly label: "Outpaint · Interior locked" | "Edit frame" | "Crop frame"
   readonly dimensions?: string
   readonly canAdjust: boolean
 }
@@ -328,7 +328,11 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   const savedFramePill: SavedFramePill | null =
     here && editing && !isCropping && savedFrameActive && savedEditFrame
       ? {
-          label: isOutpaintRect(savedEditFrame) ? "Outpaint frame" : "Crop frame",
+          label: isOutpaintRect(savedEditFrame)
+            ? savedEditFrame.preserve_interior
+              ? "Outpaint · Interior locked"
+              : "Edit frame"
+            : "Crop frame",
           dimensions: savedFrameDims ? `${savedFrameDims.pxW}×${savedFrameDims.pxH}` : undefined,
           canAdjust: canCrop,
         }
