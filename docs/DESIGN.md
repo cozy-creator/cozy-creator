@@ -543,7 +543,7 @@ Long background video renders never block interactive studio actions (`cozy rout
 2. When higher-priority work arrives or GPUs free up, `NodeScheduler` sends a single `Command::Yield` to rank 0. Rank 0 broadcasts a 1-byte decision to followers at the next denoising step boundary.
 3. Rank 0 writes a tiny between-step checkpoint (`~5–50 MiB` latent + RNG + step index, zero weights) and ALL participating ranks exit `Invoke` cleanly (`terminal == "paused"`), immediately freeing the permanent workers for any incoming job (no parked threads, no standalone-borrower side paths).
 4. Interactive work executes directly on the contended machine (`J6b` verifies placement on the contended machine — `M07`, `M08`).
-5. When GPUs become available (at the original width, a shrunk width, or an expanded width), `NodeScheduler` dispatches `Invoke { resume_checkpoint }` on rank 0, which restores the step checkpoint, broadcasts to any resized gang, and finishes seamlessly with zero lost progress.
+5. When GPUs become available (at the original width, a shrunk width, or an expanded width), `NodeScheduler` dispatches `Invoke { resume_checkpoint }` on rank 0, which restores the step checkpoint, broadcasts to any resized gang, and finishes seamlessly with zero lost progress. Another GPU joins only when that saves more than it costs. The cost is what the last join measured for the model, apart for a GPU that has it loaded and one that must load it; until there is one, an estimate.
 
 ```text
   Studio / CLI           Engine::NodeScheduler (Zero CUDA)        Worker GPU 0        Worker GPU 1

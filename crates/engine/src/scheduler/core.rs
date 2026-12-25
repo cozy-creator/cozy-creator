@@ -111,6 +111,19 @@ pub(super) struct RunningJob {
     pub(super) resumed_awaiting_progress: bool,
     #[serde(default)]
     pub(super) yielding_expand_target: Option<Vec<PhysicalGpuId>>,
+    #[serde(default)]
+    last_step_at: Option<Tick>,
+    #[serde(default)]
+    join: Option<Join>,
+}
+
+/// GPUs that joined a running job, until the time that cost it is known.
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+struct Join {
+    last_step_at: Tick,
+    /// Whether one of them had to load the model.
+    cold: bool,
+    first_step_at: Option<Tick>,
 }
 
 struct PausedResume {
@@ -120,6 +133,8 @@ struct PausedResume {
     yield_count: u32,
     last_step_ms: Option<u64>,
     last_width: u32,
+    paused_at: Tick,
+    grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
@@ -189,6 +204,9 @@ pub struct Core {
     pub(super) interactive_consecutive: usize,
     last_non_interactive_model: Option<String>,
     per_model_served: BTreeMap<String, usize>,
+    /// What the last join cost a job of each model, by whether a GPU had to load it.
+    #[serde(default, with = "btreemap_entries")]
+    join_ms: BTreeMap<(String, bool), u64>,
     pub(super) coresident_by_gpu: BTreeMap<PhysicalGpuId, JobId>,
     /// Voluntarily suspended single-GPU parents awaiting child runs (`cr-434` Item 5).
     #[serde(default)]
@@ -336,6 +354,8 @@ impl Core {
                     yield_count: p.yield_count,
                     last_step_ms: p.last_step_ms,
                     last_width: p.last_width,
+                    paused_at: p.paused_at,
+                    grows_from: p.grows_from,
                 }),
             )
         })
@@ -708,6 +728,18 @@ impl Core {
                 }
                 if phase.is_yieldable() {
                     if let Some(run) = self.running.get_mut(&job_id) {
+                        if let (true, Some(ms)) = (is_rank0, step_ms) {
+                            run.last_step_at = Some(at);
+                            match &mut run.join {
+                                Some(join) if join.first_step_at.is_none() => join.first_step_at = Some(at),
+                                Some(Join { last_step_at, cold, first_step_at: Some(first) }) => {
+                                    let cost = first.elapsed_since(*last_step_at).saturating_sub(ms);
+                                    self.join_ms.insert((run.spec.model_key.clone(), *cold), cost);
+                                    run.join = None;
+                                }
+                                _ => {}
+                            }
+                        }
                         if is_rank0 {
                             if let (Some(tot), Some(ms), Some(rem)) = (
                                 run.spec.total_steps,
@@ -803,6 +835,8 @@ impl Core {
                         if total_steps > 0 {
                             spec.total_steps = Some(u64::from(total_steps));
                         }
+                        let grows_from =
+                            run.last_step_at.filter(|_| run.yielding_expand_target.is_some()).map(|end| (end, run.gang_gpus));
                         self.paused.insert(
                             job_id,
                             PausedJob {
@@ -814,6 +848,7 @@ impl Core {
                                 yield_count: run.yield_count.saturating_add(1),
                                 last_step_ms,
                                 last_width,
+                                grows_from,
                             },
                         );
                     }
@@ -1896,6 +1931,13 @@ impl Core {
             }
         }
         let scaling = Scaling::for_interconnect(self.topology.to_interconnect_class());
+        // Measured only when it goes on at once: opening a connection or waiting for a GPU isn't part of every join.
+        let join = resume.as_ref().filter(|r| r.paused_at == at).and_then(|r| r.grows_from.as_ref()).and_then(|(end, had)| {
+            let mut joining = gang_gpus.iter().filter(|g| !had.contains(g)).peekable();
+            joining.peek()?;
+            let cold = joining.any(|g| !self.gpus[g].warm_models.contains(&spec.model_key));
+            Some(Join { last_step_at: *end, cold, first_step_at: None })
+        });
         let (rem, init_step_ms, completed_steps, yield_count, resumed_awaiting_progress, rank0_ckpt) =
             match resume {
                 Some(res) => {
@@ -1978,6 +2020,8 @@ impl Core {
                 yield_count,
                 resumed_awaiting_progress,
                 yielding_expand_target: None,
+                last_step_at: None,
+                join,
             },
         );
     }
@@ -2351,8 +2395,8 @@ impl Core {
             shared_slab_bytes: run.spec.shared_slab_bytes,
             preferred_gpus: run.spec.preferred_gpus.clone(),
             total_steps: run.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32),
-            est_attach_warm_ms: run.spec.est_attach_warm_ms,
-            est_attach_cold_ms: run.spec.est_attach_cold_ms,
+            est_attach_warm_ms: self.join_ms.get(&(run.spec.model_key.clone(), false)).copied(),
+            est_attach_cold_ms: self.join_ms.get(&(run.spec.model_key.clone(), true)).copied(),
             yield_count: run.yield_count,
             skips: 0,
             waiting_comm_init: false,
@@ -2495,8 +2539,8 @@ impl Core {
                 total_steps: Some(p.total_steps).filter(|&t| t > 0).or_else(|| {
                     p.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32)
                 }),
-                est_attach_warm_ms: p.spec.est_attach_warm_ms,
-                est_attach_cold_ms: p.spec.est_attach_cold_ms,
+                est_attach_warm_ms: None,
+                est_attach_cold_ms: None,
                 yield_count: p.yield_count,
                 skips: 0,
                 waiting_comm_init: self.job_already_waiting_comm_init(jid),
@@ -2526,8 +2570,8 @@ impl Core {
                 shared_slab_bytes: e.spec.shared_slab_bytes,
                 preferred_gpus: e.spec.preferred_gpus.clone(),
                 total_steps: e.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32),
-                est_attach_warm_ms: e.spec.est_attach_warm_ms,
-                est_attach_cold_ms: e.spec.est_attach_cold_ms,
+                est_attach_warm_ms: None,
+                est_attach_cold_ms: None,
                 yield_count: 0,
                 skips: e.skips,
                 waiting_comm_init: self.job_already_waiting_comm_init(jid),
@@ -3036,6 +3080,51 @@ mod tests {
         );
         let y_flex = f.apply(Tick(15), Event::SubmitJob(job(11, JobPriority::Normal, "user", vec![1, 2])));
         assert!(y_flex.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(10), .. })));
+    }
+
+    /// An H3 render alone on GPU 1 with 18 of 20 steps left, 2 s each, when GPU 0 becomes idle. Returns whether it is
+    /// to take GPU 0 too.
+    fn gpu_0_becomes_idle(c: &mut Core, at: u64, id: u64) -> bool {
+        let mut other = job(id, JobPriority::Normal, "img", vec![1]);
+        other.preferred_gpus = vec![gpu(0)];
+        let _ = c.apply(Tick(at), Event::SubmitJob(other));
+        let mut h3 = job(id + 1, JobPriority::Normal, "minimax-h3", vec![1, 2]);
+        (h3.total_steps, h3.workload_tokens) = (Some(20), 60_000);
+        assert_eq!(dispatched(&c.apply(Tick(at), Event::SubmitJob(h3))), vec![JobId(id + 1)]);
+        step(c, at + 4_000, id + 1, 1, 2_000, 36_000);
+        let _ = c.apply(Tick(at + 4_001), Event::JobFinished { job_id: JobId(id), ok: true, detail: String::new() });
+        c.running[&JobId(id + 1)].yielding_expand_target.is_some()
+    }
+    fn step(c: &mut Core, at: u64, id: u64, rank_0: u32, step_ms: u64, remaining_ms: u64) {
+        let (step_ms, remaining_ms) = (Some(step_ms), Some(remaining_ms));
+        let _ = c.apply(Tick(at), Event::JobProgress { job_id: JobId(id), gpu: gpu(rank_0), phase: StagePhase::Denoise, step_ms, remaining_ms });
+    }
+
+    #[test]
+    fn what_a_join_cost_decides_about_the_next_one() {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+        for id in [1, 3] {
+            let at = id * 100_000;
+            assert!(gpu_0_becomes_idle(&mut c, at, id));
+            let h3 = JobId(id + 1);
+            let paused = Event::JobPaused { job_id: h3, checkpoint_path: Some("/spool/h3.bin".into()), next_step: 2, total_steps: 20 };
+            let cmds = c.apply(Tick(at + 6_100), paused);
+            if id == 1 {
+                let _ = finish_comm(&mut c, at + 9_000, &cmds);
+            } else {
+                assert_eq!(dispatched(&cmds), vec![h3]);
+            }
+            // Its last step alone ended after 4 s, the first with GPU 0 after 26 s, and a step takes 1 s from then on.
+            step(&mut c, at + 26_000, id + 1, 0, 1_600, 17_000);
+            assert!(c.join_ms.is_empty());
+            step(&mut c, at + 27_000, id + 1, 0, 1_000, 16_000);
+            let _ = c.apply(Tick(at + 40_000), Event::JobFinished { job_id: h3, ok: true, detail: String::new() });
+            // The first time, the GPUs had to be connected, which isn't part of every join.
+            let measured = (id == 3).then_some((("minimax-h3".to_owned(), true), 21_000));
+            assert_eq!(c.join_ms, measured.into_iter().collect());
+        }
+        // 18 steps left can save 18 s at most.
+        assert!(!gpu_0_becomes_idle(&mut c, 500_000, 5));
     }
 
     #[test]

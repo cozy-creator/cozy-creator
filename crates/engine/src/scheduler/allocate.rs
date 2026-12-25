@@ -100,7 +100,9 @@ pub struct RunnableJob {
     pub shared_slab_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>,
     pub total_steps: Option<u32>,
+    /// What it last cost to give a job of this model another GPU that had the model loaded.
     pub est_attach_warm_ms: Option<u64>,
+    /// The same for a GPU that had to load it.
     pub est_attach_cold_ms: Option<u64>,
     pub yield_count: u32,
     pub skips: usize,
