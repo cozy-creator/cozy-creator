@@ -4210,11 +4210,6 @@ owed?: string | null,
  */
 unfinished?: string | null,
 /**
- * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
- * write log until that program closes (xs-220).
- */
-index?: string | null,
-/**
  * The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
  * next sync.
  */

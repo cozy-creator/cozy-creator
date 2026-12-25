@@ -617,15 +617,18 @@ pub(crate) struct Store {
     writer: Mutex<Connection>,
     readers: Readers,
     durable: Durable,
-    /// state.db's own path: who holds its WAL open is asked of it (`empty_wal`).
-    path: std::path::PathBuf,
+    /// The encrypted projects unlocked now: the index itself holds nothing of one but its folder.
+    pub(crate) unlocked: Mutex<Vec<crate::state::Unlocked>>,
+    /// Its WAL, emptied once a deletion takes what must leave no trace (`erase`).
+    wal: platform::durable::wal::Wal,
+    /// The erasures (`erase`) that this run has written the database anew for.
+    rewrote: std::sync::atomic::AtomicI64,
+    /// Held by a checkpoint while it goes on beside the writer (`checkpoint_beside`).
+    checkpoint: std::sync::Arc<Mutex<()>>,
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
 pub(crate) const READERS: usize = 8;
-
-/// state.db's WAL, emptied once a deletion takes what must leave no trace (cl-984, cl-1031).
-static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("state.db");
 
 /// Runs a blocking operation via `block_in_place` when on a multi-thread Tokio runtime,
 /// or directly when on a current-thread runtime or outside Tokio.
@@ -735,12 +738,13 @@ pub(crate) const CHECKPOINT_PAGES: std::ffi::c_int = 1000;
 /// `path` runs on a thread and a connection of its own, one at a time (the hook replaces SQLite's autocheckpoint). SQLite's own ran in
 /// whichever commit filled the WAL, holding the writer: one after a prune's deletions held it 1.4 s, and every request that wrote waited
 /// (cl-1010).
-fn checkpoint_beside(writer: &mut Connection, path: &Path) -> rusqlite::Result<()> {
+fn checkpoint_beside(writer: &mut Connection, path: &Path, turn: std::sync::Arc<Mutex<()>>) -> rusqlite::Result<()> {
     let (path, going) = (path.to_owned(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     writer.wal_hook(Some(move |wal: &mut rusqlite::hooks::Wal, pages: std::ffi::c_int| {
         if pages >= CHECKPOINT_PAGES && !going.swap(true, Ordering::AcqRel) {
-            let (path, beside) = (path.clone(), going.clone());
+            let (path, beside, turn) = (path.clone(), going.clone(), turn.clone());
             let started = std::thread::Builder::new().name("state-checkpoint".into()).spawn(move || {
+                let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
                 let done = Connection::open(&path).and_then(|conn| {
                     conn.pragma_update(None, "synchronous", "FULL")?;
                     register_owner(&conn, None)?;
@@ -2151,7 +2155,8 @@ impl Store {
         writer.pragma_update(None, "secure_delete", "ON")?;
         writer.pragma_update(None, "foreign_keys", "ON")?;
         writer.pragma_update(None, "temp_store", "MEMORY")?;
-        match writer.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
+        let version = writer.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        match version {
             0 => {
                 // Pages a prune frees go back to the disk (`prune`).
                 writer.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
@@ -2183,6 +2188,7 @@ impl Store {
         writer.execute_batch(crate::project::journal::ROUTES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
         writer.execute_batch(crate::state::TABLES)?;
+        if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;
         // The store step's parts, in the closed health log: a slow start names its slow part (cl-1010).
@@ -2193,15 +2199,26 @@ impl Store {
         private(path);
         let readers = Readers::open(path)?;
         said("store_readers", rest);
-        if wal { checkpoint_beside(&mut writer, path)?; }
-        // What an earlier run owed its WAL (a reader outside Calcifer held a deletion's pages) goes now, before any read here.
-        WAL.empty(&writer);
-        Ok(Self {
+        let checkpoint = std::sync::Arc::default();
+        if wal { checkpoint_beside(&mut writer, path, std::sync::Arc::clone(&checkpoint))?; }
+        let store = Self {
             writer: Mutex::new(writer),
             readers,
             durable: Durable::for_path(path.to_path_buf(), wal),
-            path: path.to_path_buf(),
-        })
+            unlocked: Mutex::default(),
+            wal: platform::durable::wal::Wal::new("state.db"),
+            rewrote: Default::default(),
+            checkpoint,
+        };
+        // What an earlier run still owes (`erase`) goes now, before any read here. With nothing owed the WAL stays, as SQLite reads it with
+        // the database: only what that run was killed before flushing is flushed, before an answer here says it's kept.
+        let log = std::time::Instant::now();
+        let owed = store.read(|conn| Ok(conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM erasures WHERE done = made)", [], |row| row.get(0))?))?;
+        if !(owed && store.erased()) {
+            flushed(&store.durable, store.durable.committed())?;
+        }
+        said("store_log", log);
+        Ok(store)
     }
 
     /// The warm set Calcifer's own jobs asked of `machine`: what ended ones left (`machine_warm`, cl-1028) and what those going ask.
@@ -2282,21 +2299,46 @@ impl Store {
         }
     }
 
-    /// The WAL emptied once a deletion took what must leave no trace (cl-984, cl-1031): on a reader's connection, every reader
-    /// held so none reads meanwhile. A reader outside Calcifer that holds an older snapshot, or a write in flight, leaves it owed,
-    /// said once, and the next write empties it (`write`), or the next start. When another program holds it, what a person is
-    /// told: what still holds the deleted rows' pages, and until when.
-    pub(crate) fn empty_wal(&self) -> Option<String> {
-        let readers = self.readers.all();
-        let emptied = readers.first().is_none_or(|reader| WAL.empty(reader));
-        drop(readers);
-        if emptied {
-            return None;
-        }
-        // Only a holder the OS names: with none (or off Linux), the emptying may wait on a write of Calcifer's own, which retries it.
-        let (pid, name) = platform::durable::wal::holder(&self.path)?;
-        let who = if name.is_empty() { format!(" (pid {pid})") } else { format!(" ({name}, pid {pid})") };
-        Some(format!("another program{who} has this computer's project index open, so the project's id stays in the index's write log until that program closes"))
+    /// `write`s a deletion of rows that must leave no trace (cl-984, cl-1031), then finishes it (`erased`). It's owed from the same
+    /// transaction until then: what a kill, or a reader outside Calcifer, cuts short is finished by the next write or the next start.
+    pub(crate) fn erase<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+        let value = self.write(|tx| {
+            tx.execute("INSERT INTO erasures (one, made, done) VALUES (1, 1, 0) ON CONFLICT (one) DO UPDATE SET made = made + 1", [])?;
+            f(tx)
+        })?;
+        self.erased();
+        Ok(value)
+    }
+
+    /// Finishes the erasures made so far; whether it did. The database is written anew, as pages keep parts of rows deleted from them: in
+    /// memory first (`temp_store`), then through the WAL, which is emptied last, on a reader's connection. No checkpoint, write or read of
+    /// Calcifer's own goes on meanwhile, so only another program can be in its way.
+    fn erased(&self) -> bool {
+        let erased = || -> Result<bool> {
+            let _checkpoint = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let made: rusqlite::Result<i64> = (|| {
+                let made: i64 = writer.query_row("SELECT COALESCE(MAX(made), 1) FROM erasures", [], |row| row.get(0))?;
+                if self.rewrote.load(Ordering::Acquire) != made {
+                    let _took = crate::took::Took::over("index_rewrite", std::time::Duration::from_millis(500));
+                    writer.execute_batch("VACUUM")?;
+                    self.rewrote.store(made, Ordering::Release);
+                }
+                Ok(made)
+            })();
+            let readers = self.readers.all();
+            let emptied = readers.first().is_some_and(|reader| self.wal.empty(reader));
+            drop(readers);
+            let made = made?;
+            if emptied {
+                writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, ?1, ?1) ON CONFLICT (one) DO UPDATE SET done = MAX(done, excluded.done)", [made])?;
+            }
+            Ok(emptied)
+        };
+        blocking(erased).unwrap_or_else(|e| {
+            tracing::warn!("state.db: a deletion from it is finished at the next start: {e}");
+            false
+        })
     }
 
     /// One transaction, durable when it returns. Its flush can wait seconds on a busy disk's
@@ -2307,7 +2349,7 @@ impl Store {
     }
 
     /// One transaction committed to the SQLite WAL without waiting for an `fdatasync` flush
-    /// (`Durable::wait`) or triggering `WAL.retry() -> empty_wal()` on the request path.
+    /// (`Durable::wait`) or triggering `wal.retry() -> erased()` on the request path.
     /// The commit is still ACID and immediately visible to all readers in WAL mode, and will
     /// be synced by the next durable write or WAL checkpoint. Use ONLY for non-critical,
     /// reconstructible UI/metadata state, or what a run's machine tells again (`journal_observe`).
@@ -2349,10 +2391,10 @@ impl Store {
                 (value, self.durable.committed())
             };
             flushed(&self.durable, commit)?;
-            // An emptying the WAL owes is tried now the writer let go (`empty_wal`): by the first write after it became owed, then
+            // An emptying the WAL owes is tried now the writer let go (`erased`): by the first write after it became owed, then
             // at most once a second.
-            if WAL.retry() {
-                self.empty_wal();
+            if self.wal.retry() {
+                self.erased();
             }
             Ok(value)
         };

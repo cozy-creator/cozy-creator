@@ -81,9 +81,9 @@ pub(crate) struct TestVault {
     _guard: CleanupRoot,
 }
 
-struct CleanupRoot {
-    id: String,
-    root: PathBuf,
+pub(super) struct CleanupRoot {
+    pub(super) id: String,
+    pub(super) root: PathBuf,
 }
 
 impl Drop for CleanupRoot {
@@ -97,7 +97,6 @@ impl Drop for CleanupRoot {
         LOCKING.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
         ASKED.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
         OWED_SAID.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
-        INDEX_SAID.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
         forget_said(&self.root);
     }
 }
