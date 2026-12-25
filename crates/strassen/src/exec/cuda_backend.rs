@@ -1189,6 +1189,16 @@ struct CudaExecState {
 
 #[cfg(feature = "cuda")]
 impl CudaExecState {
+    /// All scratch there will be once a step that plans `quant` bytes of it for activations is prepared.
+    fn scratch_bytes(&self, quant: u64) -> u64 {
+        let bytes = |buf: &Option<DeviceBuf>| buf.as_ref().map_or(0, |b| b.bytes() as u64);
+        bytes(&self.quant_act_scratch)
+            .max(quant)
+            .saturating_add(bytes(&self.fused_out_scratch))
+            .saturating_add(bytes(&self.kv_meta_scratch))
+            .saturating_add(self.f32_decode_scratch.as_ref().map_or(0, |f| f.buf.bytes() as u64))
+    }
+
     // A session lock excludes execution. A plan may own several independent scratch
     // allocations, so a small shortage need not evict the arena or any weights.
     fn idle_scratch_bytes(&self) -> usize {
@@ -1529,7 +1539,6 @@ impl LiveExecBackend {
     pub fn settle_request_keep_warm(&mut self) {
         #[cfg(feature = "cuda")]
         if self.retain_pinned_within_budget && self.engine.is_cuda() {
-            const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
             let usable_budget_bytes: u64 = self
                 .memory_limit()
                 .filter(|&b| b > 0)
@@ -1699,8 +1708,52 @@ impl LiveExecBackend {
         }
     }
 
+    /// What a step by `plan` needs beside the weights already there, if other steps hold up to `others` as [`step_bytes`].
+    pub(crate) fn bytes_beside_weights(
+        &self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        others: u64,
+    ) -> Result<u64, ExecError> {
+        let mut missing = BTreeMap::new();
+        for w in weights_held_by(graph, plan) {
+            let key = w.scoped_cache_key();
+            if !self.has_pinned_weight(&key) {
+                missing.insert(key, bytes_on_card(w));
+            }
+        }
+        let bytes = missing
+            .values()
+            .fold(step_bytes(plan)?.max(others), |sum, &bytes| sum.saturating_add(bytes));
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let quant = quant_act_scratch_reservation(plan)? as u64;
+            let scratch = self.cuda_state.as_ref().map_or(quant, |state| state.scratch_bytes(quant));
+            return Ok(bytes.saturating_add(scratch).saturating_add(CROSS_PLAN_HEADROOM_BYTES));
+        }
+        Ok(bytes)
+    }
+
+    fn has_pinned_weight(&self, key: &WeightKey) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.pinned.contains_key(key);
+        }
+        self.cpu_pinned.contains_key(key)
+    }
+
+    /// Whether all weights stay where they are when a step needs `bytes` beside them, as `prepare` decides it.
+    pub(crate) fn weights_stay_beside(&self, bytes: u64) -> bool {
+        !self.retain_pinned_within_budget
+            || self
+                .memory_limit()
+                .or_else(|| self.engine.mem_info().map(|(_, total)| total))
+                .filter(|&limit| limit > 0)
+                .is_none_or(|limit| self.resident_pinned_bytes().saturating_add(bytes) <= limit)
+    }
+
     /// The GPU bytes this backend may hold: its cap, less what the driver and its libraries take.
-    fn memory_limit(&self) -> Option<u64> {
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
         let cap = self.config.oom_limit_bytes.or_else(|| {
             self.engine
                 .is_cuda()
@@ -8236,6 +8289,27 @@ impl<'a> ActiveDecodeFusions<'a> {
     }
 }
 
+/// Free memory a step must leave for weights that it doesn't read to stay on the card.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The weights that are on the card for all of a step by `plan`.
+fn weights_held_by<'g>(graph: &'g OpGraph, plan: &CompiledPlan) -> impl Iterator<Item = &'g WeightRef> {
+    let blocks = graph.blocks.iter().take(plan.pinned_prefix_blocks);
+    graph.pinned_weights.iter().chain(blocks.flat_map(|block| &block.weights))
+}
+
+fn bytes_on_card(weight: &WeightRef) -> u64 {
+    let tail = if weight.encoding.is_ggml() { GGML_WEIGHT_TAIL_BYTES } else { 0 };
+    weight.bytes.saturating_add(tail).max(256)
+}
+
+/// What a step by `plan` holds for its activations and streamed weights.
+pub(crate) fn step_bytes(plan: &CompiledPlan) -> Result<u64, ExecError> {
+    let rings = ring_slot_reservations(plan)?;
+    Ok(rings.values().fold(arena_reservation(plan)? as u64, |sum, &slot| sum.saturating_add(slot as u64)))
+}
+
 /// Bytes of the plan's `ActivationArena` reservation, refusing an arena that outgrows it.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn arena_reservation(plan: &CompiledPlan) -> Result<usize, ExecError> {
@@ -8844,17 +8918,10 @@ impl ExecBackend for LiveExecBackend {
         // Collect all required pinned weights (non-block pinned + pinned prefix blocks 0..K),
         // keyed by `scoped_cache_key()` so `ops.slot_with` adapter subsets remain distinct (`A11`).
         let mut required_pinned: BTreeMap<WeightKey, WeightRef> = BTreeMap::new();
-        for w in &graph.pinned_weights {
+        for w in weights_held_by(graph, plan) {
             required_pinned
                 .entry(w.scoped_cache_key())
                 .or_insert_with(|| w.clone());
-        }
-        for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
-            for w in &block.weights {
-                required_pinned
-                    .entry(w.scoped_cache_key())
-                    .or_insert_with(|| w.clone());
-            }
         }
 
         // Compute required max capacity per streaming/staging slot from the verified schedule,
@@ -11853,12 +11920,7 @@ impl LiveExecBackend {
             .fold(0u64, |sum, r| sum.saturating_add(r.aligned_bytes));
         let mut missing_bytes = 0u64;
         for (key, weight) in required_pinned {
-            let tail = if weight.encoding.is_ggml() {
-                GGML_WEIGHT_TAIL_BYTES
-            } else {
-                0
-            };
-            let size = weight.bytes.saturating_add(tail).max(256);
+            let size = bytes_on_card(weight);
             mirror_room = mirror_room.saturating_sub(size);
             if !state.pinned.contains_key(key) {
                 missing_bytes = missing_bytes.saturating_add(size);
@@ -11909,34 +11971,11 @@ impl LiveExecBackend {
             .fold(0u64, |sum, r| sum.saturating_add(r.aligned_bytes))
             .saturating_sub(required_arena_bytes as u64);
         let planned_quant_scratch = quant_act_scratch_reservation(plan)?;
-        let cur_scratch_bytes = state
-            .quant_act_scratch
-            .as_ref()
-            .map_or(0u64, |b| b.bytes() as u64)
-            .max(planned_quant_scratch as u64)
-            .saturating_add(
-                state
-                    .fused_out_scratch
-                    .as_ref()
-                    .map_or(0u64, |b| b.bytes() as u64),
-            )
-            .saturating_add(
-                state
-                    .kv_meta_scratch
-                    .as_ref()
-                    .map_or(0u64, |b| b.bytes() as u64),
-            )
-            .saturating_add(
-                state
-                    .f32_decode_scratch
-                    .as_ref()
-                    .map_or(0u64, |f| f.buf.bytes() as u64),
-            );
+        let cur_scratch_bytes = state.scratch_bytes(planned_quant_scratch as u64);
         let usable_budget_bytes: u64 = usable_limit
             .filter(|&b| b > 0)
             .or_else(|| self.engine.mem_info().map(|(_, total)| total))
             .unwrap_or(0);
-        const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
         let retained_arena_bytes = cur_arena_bytes.max(required_arena_bytes) as u64;
         let pinned_plus_missing = state.pinned.total_bytes().saturating_add(missing_bytes);
@@ -11946,23 +11985,18 @@ impl LiveExecBackend {
         // - Level 2: keep ALL pinned weights (e.g. 18.4 GiB DiT) while shrinking the activation
         //   arena down to `required_arena_bytes` (e.g. 10.5 GiB -> 0.3 GiB for Audio VAE / Refiner)
         //   instead of unnecessarily evicting 18.4 GiB of DiT weights!
-        let can_retain_pinned_and_arena = self.retain_pinned_within_budget
-            && usable_budget_bytes > 0
-            && pinned_plus_missing
-                .saturating_add(retained_arena_bytes)
-                .saturating_add(ring_slots_bytes)
-                .saturating_add(cur_scratch_bytes)
-                .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
-                <= usable_budget_bytes;
-        let can_retain_pinned = can_retain_pinned_and_arena
-            || (self.retain_pinned_within_budget
+        let fits = |arena: u64| {
+            self.retain_pinned_within_budget
                 && usable_budget_bytes > 0
                 && pinned_plus_missing
-                    .saturating_add(required_arena_bytes as u64)
+                    .saturating_add(arena)
                     .saturating_add(ring_slots_bytes)
                     .saturating_add(cur_scratch_bytes)
                     .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
-                    <= usable_budget_bytes);
+                    <= usable_budget_bytes
+        };
+        let can_retain_pinned_and_arena = fits(retained_arena_bytes);
+        let can_retain_pinned = can_retain_pinned_and_arena || fits(required_arena_bytes as u64);
 
         // 1. Hold exactly this plan's reservations (#5331), unless cross-plan retention is enabled
         //    and all pinned weights + missing weights + required arena fit comfortably within VRAM budget.
