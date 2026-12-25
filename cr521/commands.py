@@ -19,5 +19,5 @@ for f in sys.argv[2:]:
         if a[0] == "run" and "--on" not in a: a += ["--on", "local"]
         code, out, took = cozy(*a, cwd=P); m = REFUSED.search(out); ok = bool(m) == bool(c.get("bad")); ok or wrong.append((c["from"], c["args"]))
         print(f"\n{'ok ' if ok else 'BAD'} {pathlib.Path(f).stem} {n} {c['from']}: {' '.join(c['args'])[:230]}\n    exit {code}, {took} s{', refused: ' + m[0] if m else ''}\n    " + "\n    ".join(l[:700] for l in out.strip().splitlines()[-(12 if os.environ.get("ALL") else 3):]), flush=True)
-        cozy("run", "cancel", "--all", "-y", cwd=P, most=20)
+        for r in set(re.findall(r"run-[0-9a-f]{24}", out)): cozy("run", "cancel", r, "-y", cwd=P, most=20)
 print("\nRULE:", "no: " + "; ".join(f"{a}: {b}" for a, b in wrong) if wrong else "yes, every command is taken and every bad one refused"); sys.exit(bool(wrong))
