@@ -1116,7 +1116,8 @@ impl Machines {
         if let Some(done) = begin {
             let going = LocalStart(self.clone());
             self.calcifer.machine_changed();
-            self.spawn(async move {
+            // Not among `close`'s tasks: an answer then would fail the runs that wait, which the next Calcifer takes up.
+            tokio::spawn(async move {
                 let me = going.0.clone();
                 let _starting = me.local.starting.lock().await;
                 let up = me.start_local().await;
@@ -1124,7 +1125,7 @@ impl Machines {
                 let _ = done.send(up);
             });
         }
-        start.await.unwrap_or_else(|_| Err(Error::new(Kind::Unavailable, "machine_start_stopped", "Calcifer stopped while this computer's machine was starting.")))
+        start.await.unwrap_or_else(|_| Err(Error::new(Kind::Internal, "machine_start_stopped", "Starting this computer's machine stopped unexpectedly.")))
     }
 
     async fn start_local(self: &Arc<Self>) -> Result<(), Error> {

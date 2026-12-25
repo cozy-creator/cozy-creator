@@ -587,7 +587,7 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Calcifer, machines::Machines, store::Sent};
+    use crate::{Calcifer, machines::Machines, store::{RunJournal as _, Sent}};
     use api::{ids::Digest, machine as v1};
     use sha2::{Digest as _, Sha256};
 
@@ -745,6 +745,49 @@ mod tests {
         assert!(machines.local.start.lock().unwrap().is_none());
         machines.close();
         calcifer.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_waiting_for_the_start_stays_queued_when_calcifer_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(dir.path().join("machine-root"));
+        cfg.machine.store = Some(dir.path().join("tensorfs-store"));
+        cfg.machine.visible_devices = Some(String::new());
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+
+        let _held = machines.local.starting.lock().await;
+        let submit = api::calcifer::SubmitRun {
+            project: None,
+            agreed: None,
+            stays: vec![],
+            placed: false,
+            on: api::calcifer::On::Machine("local".into()),
+            hub: String::new(),
+            kind: api::calcifer::Kind::Call,
+            target: "_/ideogram-4-6/image".into(),
+            spec: v1::RunSpec::default(),
+            inputs: vec![],
+            held: vec![],
+            out: None,
+            warnings: vec![],
+        };
+        let run = calcifer.submit("waits-for-local", submit, crate::store::Task::None).await.unwrap().run;
+        let waits = async {
+            while machines.local.start.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), waits).await.expect("the run asks for the start");
+        machines.close();
+        // Time for a wrong answer to reach the run.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        calcifer.close();
+        let run = calcifer.maintenance_store().run(run.id.as_str()).unwrap().unwrap();
+        assert_eq!(run.state, crate::store::State::Queued, "{:?}", run.reason);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
