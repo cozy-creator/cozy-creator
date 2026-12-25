@@ -66,6 +66,7 @@ pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
+mod draft_takes;
 mod values;
 mod vlm_routes;
 mod walker;
@@ -229,6 +230,8 @@ pub(crate) struct Project {
     unsent: Mutex<Vec<Error>>,
     /// The versions this person hasn't looked at, by box id (cl-928): `state.db`'s, held here.
     unseen: Mutex<unseen::Unseen>,
+    /// The drafts of its boxes, by box id.
+    draft_takes: Mutex<draft_takes::Kept>,
     /// Its folder watched while it's open, a plain one's (`Projects::look`).
     _watch: Option<platform::watch::Watcher>,
     /// What its boxes would run is guessed while it's open (`guess::keep`), since a page first showed it.
@@ -313,6 +316,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
+        .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
         .route("/v1/projects/{id}/nodes", get(nodes::read))
@@ -550,6 +554,7 @@ impl Projects {
             }
             None => {
                 let unseen=unseen::read(&folder,&id)?;
+                let draft_takes = draft_takes::read(&folder)?;
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
                 let project = Arc::new(Project {
                     id: id.clone(),
@@ -574,6 +579,7 @@ impl Projects {
                     said: Mutex::default(),
                     unsent: Mutex::default(),
                     unseen: Mutex::new(unseen),
+                    draft_takes: Mutex::new(draft_takes),
                     _watch: watch,
                     guessing: Default::default(),
                     drafts: Mutex::default(),
@@ -2794,6 +2800,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         }),
         rendering: None,
         unseen: vec![],
+        drafts: None,
     }
 }
 

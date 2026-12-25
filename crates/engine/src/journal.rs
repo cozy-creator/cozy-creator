@@ -2926,10 +2926,29 @@ impl Journal {
         Ok(())
     }
 
-    /// The runs started here and not ended, by their callers' ids: what a restart would end.
-    pub(crate) fn started(&self) -> io::Result<Vec<String>> {
-        let mut statement = self.connection.prepare("SELECT COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id").map_err(db_error)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?;
+    /// Active executions (`state IN ('starting','running')`, ordered by `id`) as `(id, caller_id)`
+    /// pairs: what a restart would end on an unscoped machine.
+    pub(crate) fn started_ids(&self) -> io::Result<Vec<(String, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT CAST(id AS TEXT), COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    /// Active execution row IDs (`state IN ('starting','running')`, ordered by `id`) without
+    /// reading caller `request_id`s or payloads (used by sealed-vault update drain).
+    pub(crate) fn started_execution_ids(&self) -> io::Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT CAST(id AS TEXT) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 

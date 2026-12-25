@@ -10,7 +10,10 @@ import { createRoot } from "react-dom/client"
 import { RouterProvider } from "react-router-dom"
 import { type Boot, type Connection, ConnectionProvider, connect } from "./app/Connection"
 import { theRouter } from "./app/routes"
+import { keepFieldsOut } from "./ui/fields"
 import { tabShown, useSignal } from "./ui/signal"
+
+keepFieldsOut(document.body)
 
 /** Only one `connect()` runs at a time so rapid visibility toggles never spawn duplicate connections. */
 let connecting: Promise<Boot> | null = null

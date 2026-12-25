@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useId, useRef, useState } from "react"
+import { type CSSProperties, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -16,7 +16,7 @@ import type { FocusReferenceItem } from "../referenceColumn"
 import { newTakeId, shownOf, takeScope, valueIn, viewedFailedVersion, watched } from "../shown"
 import { projectNodeTakes } from "../takeOrder"
 import { editLook, importRaws, removeRaw, update } from "./edit"
-import { rawPin } from "./references"
+import { characterReferences, rawTargetNames } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
 import "./CharacterFocus.css"
 
@@ -28,21 +28,24 @@ export function CharacterFocus(props: Props) {
   return <Focus {...props} character={character} />
 }
 
-/** Source media belongs to the Character even if the original file node is deleted. */
-function References({ name, view, character }: Props & { character: Character }) {
+function useWatchNames(names: string[]) {
+  const store = useCanvasStore()
+  const key = [...new Set(names)].sort().join("\0")
+  const rev = useRef(0)
+  const subscribe = useCallback((listener: () => void) => {
+    const on = () => {
+      rev.current += 1
+      listener()
+    }
+    const unsubs = key ? key.split("\0").map((target) => store.subscribe(target, on)) : []
+    return () => unsubs.forEach((off) => off())
+  }, [store, key])
+  useSyncExternalStore(subscribe, () => rev.current)
+}
+
+function References({ view, refs }: { view: NodeRecord; refs: FocusReferenceItem[] }) {
   const store = useCanvasStore()
   const pick = useRef<HTMLInputElement>(null)
-  useSignal(store.names)
-  const refs = character.raws.map((raw, i): FocusReferenceItem => {
-    const pin = character.rawPins[i]
-    const mention = raw.slice(1, -1)
-    const target = store.mentionOf(mention, name)
-    return {
-      key: pin.sha256, mention, displayName: mention, targetName: target?.name ?? mention,
-      sha256: pin.sha256, kind: "image", kindLabel: "Image", role: "reference",
-      missing: false, making: false, clickable: Boolean(rawPin(store, name, raw, pin)),
-    }
-  })
   return (
     <FocusReferences refs={refs} remove={(mention) => removeRaw(store, view.id, `<${mention}>`)}>
       <button type="button" className="tb" onClick={() => pick.current?.click()}>
@@ -102,6 +105,9 @@ function Sheet({ label, sha, path, knownPixels, defaultAspect, neighbors, neighb
 
 function Focus({ name, view, character }: Props & { character: Character }) {
   const store = useCanvasStore()
+  useSignal(store.names)
+  useWatchNames(rawTargetNames(store, name, character))
+  const refs = characterReferences(store, name, character)
   const descriptionId = useId()
   const setDraft = (value: boolean) =>
     store.patchUi(name, { characterDraft: value, ...(value ? { viewed: undefined } : {}) })
@@ -164,7 +170,9 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const watchingPending = Boolean(watch && watch.number === undefined)
   const waiting = Boolean(view.ui.waiting)
   const isBase = look.id === "default"
-  const canPrepare = isBase ? character.rawPins.length > 0 : Boolean(hasSource && look.prompt.trim())
+  const canPrepare = isBase
+    ? refs.length > 0 && refs.every((ref) => !ref.missing && Boolean(ref.sha256))
+    : Boolean(hasSource && look.prompt.trim())
   const save = () => void store.save(name)
   const change = (mutate: (current: Look) => Look, typing = false) =>
     update(store, view.id, editLook(look.id, mutate), typing)
@@ -209,7 +217,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
         e.stopPropagation()
         if (e.dataTransfer.files.length) importRaws(store, view, [...e.dataTransfer.files])
       }}>
-      <References name={name} view={view} character={character} />
+      <References view={view} refs={refs} />
 
       <main className="character-main canvas-control">
         <div className="character-tabs" role="tablist" aria-label="Looks">
