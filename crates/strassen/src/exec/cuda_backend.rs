@@ -9039,11 +9039,7 @@ impl ExecBackend for LiveExecBackend {
             && plan.peak_total_vram_bytes > *bytes
         {
             *tries -= 1;
-            return Err(ExecError::OutOfMemory {
-                location: "prepare".to_owned(),
-                requested_bytes: 1,
-                available_bytes: 0,
-            });
+            return Err(ExecError::past_limit("prepare".to_owned(), 1, 0));
         }
         #[cfg(feature = "cuda")]
         self.keep_experts(graph.expert_weights());

@@ -493,7 +493,7 @@ impl DeviceTensorStore {
 
     /// Whether host memory would take `bytes` more now.
     pub(crate) fn has_host_ram_for(&self, bytes: u64) -> bool {
-        usize::try_from(bytes).is_ok_and(|len| self.try_reserve_host_ram_tier(len, "has_host_ram_for").is_ok())
+        usize::try_from(bytes).is_ok_and(|len| self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "has_host_ram_for").is_ok())
     }
 
     fn try_reserve_host_ram_tier(

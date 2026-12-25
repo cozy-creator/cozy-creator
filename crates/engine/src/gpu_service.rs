@@ -6503,7 +6503,7 @@ impl Pool {
             let gpu = self.gpu_ids.get(start).filter(|_| degree > 0);
             short.tell_share(host_credit, self.host_budget.total_budget_bytes());
             short.tell_others(gpu.and_then(|gpu| self.tenants.others_hold(gpu.as_str())));
-            crate::private_io::out_of_memory(id, gpu, short);
+            crate::private_io::out_of_memory(request, gpu, short);
             if let Some(outcome) = &mut reply.outcome {
                 outcome.message = short.in_words();
             }

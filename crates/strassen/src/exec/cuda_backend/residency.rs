@@ -607,13 +607,13 @@ mod tests {
         // All working memory leaves before a weight does.
         let without_scratch = be.making_room(1024, &BTreeSet::new(), |be| match be.idle_scratch_bytes() {
             0 => Ok(be.resident_pinned_weight_count()),
-            held => Err(crate::Error::OutOfMemory(format!("{held} B of scratch"))),
+            held => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu(format!("{held} B of scratch")))),
         });
         assert_eq!(without_scratch.unwrap(), 9);
         // A card that has room once only so many weights are on it.
         let state_beside = |be: &mut LiveExecBackend, weights: usize| {
             be.making_room(1024, &BTreeSet::new(), |be| match be.resident_pinned_weight_count() {
-                held if held > weights => Err(crate::Error::OutOfMemory(format!("{held} weights"))),
+                held if held > weights => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu(format!("{held} weights")))),
                 held => Ok(held),
             })
         };
