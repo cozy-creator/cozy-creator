@@ -1,6 +1,7 @@
 //! Pure-Rust image resampling (Lanczos-3 with flat `AxisWeights`, bilinear, Catmull-Rom bicubic,
 //! area/box downsampling) with explicit [`RoundingMode`], plus crop/restore/replicate-pad helpers.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{MediaError, Result};
@@ -85,6 +86,7 @@ fn bilinear_kernel(x: f64) -> f64 {
 struct AxisWeights {
     starts: Vec<usize>,
     counts: Vec<usize>,
+    offsets: Vec<usize>,
     weights: Vec<f64>,
 }
 
@@ -100,6 +102,7 @@ fn build_axis_weights(
 
     let mut starts = Vec::with_capacity(dst_len);
     let mut counts = Vec::with_capacity(dst_len);
+    let mut offsets = Vec::with_capacity(dst_len);
     let mut weights = Vec::with_capacity(dst_len * ((2.0 * support).ceil() as usize + 2));
 
     for dst_i in 0..dst_len {
@@ -126,11 +129,13 @@ fn build_axis_weights(
         }
         starts.push(xmin);
         counts.push(count);
+        offsets.push(start_offset);
     }
 
     AxisWeights {
         starts,
         counts,
+        offsets,
         weights,
     }
 }
@@ -152,49 +157,50 @@ fn apply_separable_rgb8(
     rounding: RoundingMode,
 ) -> Vec<u8> {
     let mut horiz = vec![0.0_f64; src_h * dst_w * 3];
-    for r in 0..src_h {
-        let srow = &src[r * src_w * 3..(r + 1) * src_w * 3];
-        let drow = &mut horiz[r * dst_w * 3..(r + 1) * dst_w * 3];
-        let mut w_off = 0usize;
-        for c in 0..dst_w {
-            let start = wx.starts[c];
-            let count = wx.counts[c];
-            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for k in 0..count {
-                let w = wx.weights[w_off + k];
-                let idx = (start + k) * 3;
-                a0 += f64::from(srow[idx]) * w;
-                a1 += f64::from(srow[idx + 1]) * w;
-                a2 += f64::from(srow[idx + 2]) * w;
+    horiz
+        .par_chunks_mut(dst_w * 3)
+        .enumerate()
+        .for_each(|(r, drow)| {
+            let srow = &src[r * src_w * 3..(r + 1) * src_w * 3];
+            for c in 0..dst_w {
+                let start = wx.starts[c];
+                let count = wx.counts[c];
+                let w_off = wx.offsets[c];
+                let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for k in 0..count {
+                    let w = wx.weights[w_off + k];
+                    let idx = (start + k) * 3;
+                    a0 += f64::from(srow[idx]) * w;
+                    a1 += f64::from(srow[idx + 1]) * w;
+                    a2 += f64::from(srow[idx + 2]) * w;
+                }
+                drow[c * 3] = a0;
+                drow[c * 3 + 1] = a1;
+                drow[c * 3 + 2] = a2;
             }
-            w_off += count;
-            drow[c * 3] = a0;
-            drow[c * 3 + 1] = a1;
-            drow[c * 3 + 2] = a2;
-        }
-    }
+        });
 
     let mut dst = vec![0u8; dst_h * dst_w * 3];
-    let mut w_off = 0usize;
-    for r in 0..dst_h {
-        let start = wy.starts[r];
-        let count = wy.counts[r];
-        let drow = &mut dst[r * dst_w * 3..(r + 1) * dst_w * 3];
-        for c in 0..dst_w {
-            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for k in 0..count {
-                let w = wy.weights[w_off + k];
-                let idx = ((start + k) * dst_w + c) * 3;
-                a0 += horiz[idx] * w;
-                a1 += horiz[idx + 1] * w;
-                a2 += horiz[idx + 2] * w;
+    dst.par_chunks_mut(dst_w * 3)
+        .enumerate()
+        .for_each(|(r, drow)| {
+            let start = wy.starts[r];
+            let count = wy.counts[r];
+            let w_off = wy.offsets[r];
+            for c in 0..dst_w {
+                let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for k in 0..count {
+                    let w = wy.weights[w_off + k];
+                    let idx = ((start + k) * dst_w + c) * 3;
+                    a0 += horiz[idx] * w;
+                    a1 += horiz[idx + 1] * w;
+                    a2 += horiz[idx + 2] * w;
+                }
+                drow[c * 3] = rounding.round_f64_to_u8(a0);
+                drow[c * 3 + 1] = rounding.round_f64_to_u8(a1);
+                drow[c * 3 + 2] = rounding.round_f64_to_u8(a2);
             }
-            drow[c * 3] = rounding.round_f64_to_u8(a0);
-            drow[c * 3 + 1] = rounding.round_f64_to_u8(a1);
-            drow[c * 3 + 2] = rounding.round_f64_to_u8(a2);
-        }
-        w_off += count;
-    }
+        });
     dst
 }
 
@@ -230,37 +236,38 @@ pub fn resize_lanczos3_plane_u8(
     let wy = build_lanczos3_axis_weights(src_h, dst_h);
 
     let mut horiz = vec![0.0_f64; horiz_len];
-    for r in 0..src_h {
-        let srow = &src[r * src_w..(r + 1) * src_w];
-        let drow = &mut horiz[r * dst_w..(r + 1) * dst_w];
-        let mut w_off = 0usize;
-        for (c, out_px) in drow.iter_mut().enumerate().take(dst_w) {
-            let start = wx.starts[c];
-            let count = wx.counts[c];
-            let mut acc = 0.0_f64;
-            for k in 0..count {
-                acc += f64::from(srow[start + k]) * wx.weights[w_off + k];
+    horiz
+        .par_chunks_mut(dst_w)
+        .enumerate()
+        .for_each(|(r, drow)| {
+            let srow = &src[r * src_w..(r + 1) * src_w];
+            for (c, out_px) in drow.iter_mut().enumerate().take(dst_w) {
+                let start = wx.starts[c];
+                let count = wx.counts[c];
+                let w_off = wx.offsets[c];
+                let mut acc = 0.0_f64;
+                for k in 0..count {
+                    acc += f64::from(srow[start + k]) * wx.weights[w_off + k];
+                }
+                *out_px = acc;
             }
-            w_off += count;
-            *out_px = acc;
-        }
-    }
+        });
 
     let mut dst = vec![0u8; dst_len];
-    let mut w_off = 0usize;
-    for r in 0..dst_h {
-        let start = wy.starts[r];
-        let count = wy.counts[r];
-        let drow = &mut dst[r * dst_w..(r + 1) * dst_w];
-        for (c, out_px) in drow.iter_mut().enumerate().take(dst_w) {
-            let mut acc = 0.0_f64;
-            for k in 0..count {
-                acc += horiz[(start + k) * dst_w + c] * wy.weights[w_off + k];
+    dst.par_chunks_mut(dst_w)
+        .enumerate()
+        .for_each(|(r, drow)| {
+            let start = wy.starts[r];
+            let count = wy.counts[r];
+            let w_off = wy.offsets[r];
+            for (c, out_px) in drow.iter_mut().enumerate().take(dst_w) {
+                let mut acc = 0.0_f64;
+                for k in 0..count {
+                    acc += horiz[(start + k) * dst_w + c] * wy.weights[w_off + k];
+                }
+                *out_px = rounding.round_f64_to_u8(acc);
             }
-            *out_px = rounding.round_f64_to_u8(acc);
-        }
-        w_off += count;
-    }
+        });
     Ok(dst)
 }
 

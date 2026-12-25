@@ -126,7 +126,7 @@ pub fn tile_spans_1d(total: usize, tile: usize, overlap: usize) -> Vec<(usize, u
 /// and step `tile - overlap`. The final tile is clamped flush to `total` so every tile keeps
 /// full width `tile` whenever `total >= tile`.
 pub fn compute_tile_ranges(total: usize, tile: usize, overlap: usize) -> Vec<(usize, usize)> {
-    if total <= tile {
+    if total <= tile || tile == 0 {
         return vec![(0, total)];
     }
     tile_spans_1d(total, tile, overlap)
@@ -2160,6 +2160,7 @@ mod tests {
         let w = tile_feather_1d(8, true, true, 2);
         assert_eq!(w, vec![0.25, 0.75, 1.0, 1.0, 1.0, 1.0, 0.75, 0.25]);
         assert_eq!(tile_feather_1d(4, false, false, 2), vec![1.0; 4]);
+        assert_eq!(compute_tile_ranges(10, 0, 2), vec![(0, 10)]);
 
         let a = vec![crate::image::RgbImage::new(2, 2, vec![0; 12]).unwrap(); 3];
         let b = vec![crate::image::RgbImage::new(2, 2, vec![200; 12]).unwrap(); 3];

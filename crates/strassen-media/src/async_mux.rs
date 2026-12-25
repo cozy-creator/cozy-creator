@@ -5,7 +5,11 @@
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(feature = "ffmpeg")]
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 #[cfg(feature = "ffmpeg")]
 use std::thread;
 use serde::{Deserialize, Serialize};
@@ -102,6 +106,7 @@ impl AsyncVideoMuxer {
 pub struct ThreadedMp4Muxer {
     tx: Option<mpsc::SyncSender<Option<Vec<u8>>>>,
     handle: Option<thread::JoinHandle<Result<Vec<u8>>>>,
+    aborted: Arc<AtomicBool>,
     has_audio: bool,
     exact_fps: f64,
 }
@@ -171,10 +176,15 @@ impl ThreadedMp4Muxer {
 
         let mut writer = Mp4StreamWriter::start(mux_cfg)?;
         let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(channel_depth.max(1));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_w = Arc::clone(&aborted);
         let out_path = output_path.to_path_buf();
         let handle = thread::spawn(move || -> Result<Vec<u8>> {
             let mut commit = false;
             while let Ok(msg) = rx.recv() {
+                if aborted_w.load(Ordering::Acquire) {
+                    break;
+                }
                 match msg {
                     Some(rgb) => writer.push_rgb8_chunk_owned(rgb, 1)?,
                     None => {
@@ -183,7 +193,7 @@ impl ThreadedMp4Muxer {
                     }
                 }
             }
-            if !commit {
+            if !commit || aborted_w.load(Ordering::Acquire) {
                 drop(writer);
                 return Ok(Vec::new());
             }
@@ -197,6 +207,7 @@ impl ThreadedMp4Muxer {
         Ok(Self {
             tx: Some(tx),
             handle: Some(handle),
+            aborted,
             has_audio,
             exact_fps,
         })
@@ -241,6 +252,7 @@ impl ThreadedMp4Muxer {
     }
 
     fn abort_inner(&mut self) {
+        self.aborted.store(true, Ordering::Release);
         drop(self.tx.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();

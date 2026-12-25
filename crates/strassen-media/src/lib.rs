@@ -172,11 +172,11 @@ pub use tiling::{
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
-    DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames, extract_stereo_audio_window,
-    frames_shown, select_aac_sample_rate, trim_stereo_audio_to_frames,
+    DecodedPackedRgb8Video, DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames,
+    extract_stereo_audio_window, frames_shown, select_aac_sample_rate, trim_stereo_audio_to_frames,
 };
 #[cfg(feature = "ffmpeg")]
 pub use video::{
-    decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
-    decode_video_file_rgb8_with_audio,
+    decode_audio_file_stereo_f32, decode_video_file_packed_rgb8_with_audio,
+    decode_video_file_resampled_rgb8, decode_video_file_rgb8_with_audio,
 };

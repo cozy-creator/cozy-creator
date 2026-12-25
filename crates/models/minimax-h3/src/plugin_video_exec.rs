@@ -3991,7 +3991,7 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
             "input_not_staged: field `{field}` reference `{value}` was not staged"
         ))),
         MediaSource::Staged(path) => {
-            let mut decoded = strassen_media::video::decode_video_file_rgb8_with_audio(
+            let decoded = strassen_media::video::decode_video_file_packed_rgb8_with_audio(
                 path,
                 Some(H3_AUDIO_SAMPLING_RATE),
             )
@@ -4001,21 +4001,16 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
                     path.display()
                 ))
             })?;
-            let orig_width = decoded.width;
-            let orig_height = decoded.height;
-            let orig_frames = decoded.frames.len();
             let fps = decoded
                 .fps_rational
                 .unwrap_or((decoded.fps.round().clamp(1.0, 240.0) as u32, 1));
-            let audio_stereo = decoded.audio.take().map(|a| (a.left, a.right));
-            let rgb_frames = decoded.into_packed_rgb8();
             Ok(UpscaleSourceVideo {
-                orig_width,
-                orig_height,
-                orig_frames,
+                orig_width: decoded.width,
+                orig_height: decoded.height,
+                orig_frames: decoded.frame_count,
                 fps,
-                rgb_frames,
-                audio_stereo,
+                rgb_frames: decoded.data,
+                audio_stereo: decoded.audio.map(|a| (a.left, a.right)),
                 raw_mp4_bytes: fs::read(path).ok(),
             })
         }
