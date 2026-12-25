@@ -10,7 +10,7 @@ use std::{
 use api::{
     calcifer::StreamEvent,
     error::{Error, Kind},
-    calcifer::project::{Asset as Row, Cut, Standing as RowStanding, State as ProjectState, TakeNow, WorkNow},
+    calcifer::project::{Asset as Row, Cut, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
 };
 
 use super::{
@@ -72,18 +72,19 @@ struct Going {
     making: HashMap<String, Vec<u64>>,
     takes: HashMap<String, Vec<TakeNow>>,
     work: HashMap<String, Vec<WorkNow>>,
+    sums: HashMap<String, Vec<SumNow>>,
 }
 
 impl Going {
     fn now(project: &Project, walk: &WalkFile) -> Self {
         let rendering = project.rendering.lock().expect("rendering lock").clone();
-        Self { rendering, making: making_now(walk), takes: takes_now(project, walk), work: super::chat_work::works_now(walk) }
+        Self { rendering, making: making_now(walk), takes: takes_now(project, walk), work: super::chat_work::works_now(walk), sums: super::chat_fit::sums_now(project, walk) }
     }
 
     /// Whether asset `name` has the same going on `other`.
     fn same(&self, other: &Self, name: &str) -> bool {
         let key = name_key(name);
-        self.rendering.get(name) == other.rendering.get(name) && self.making.get(&key) == other.making.get(&key) && self.takes.get(&key) == other.takes.get(&key) && self.work.get(&key) == other.work.get(&key)
+        self.rendering.get(name) == other.rendering.get(name) && self.making.get(&key) == other.making.get(&key) && self.takes.get(&key) == other.takes.get(&key) && self.work.get(&key) == other.work.get(&key) && self.sums.get(&key) == other.sums.get(&key)
     }
 }
 
@@ -251,6 +252,7 @@ fn cuts_of(doc: &Doc, folder: &Folder, lock: &Lock, stand: &[Standing]) -> Vec<C
 fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, String>, unseen: &Unseen) {
     row.unseen = unseen_in(row, ids.get(&name_key(&row.name)).and_then(|id| unseen.get(id)));
     row.work = going.work.get(&name_key(&row.name)).cloned().unwrap_or_default();
+    row.sums = going.sums.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.rendering = going.rendering.get(&row.name).copied();
     if row.rendering.is_some() {
         row.standing = RowStanding::Making;
