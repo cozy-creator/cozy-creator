@@ -2591,10 +2591,15 @@ impl Folder {
         self.writing_canvas(change)
     }
 
-    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it.
+    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it, of the same commit.
     pub(crate) fn lock(&self) -> Result<Lock, Error> {
-        let mut lock = self.reading_bare_lock(Lock::clone)?;
-        let walk = self.reading_walk(WalkFile::clone)?;
+        let (mut lock, walk) = match acting(self.id()) {
+            Some(_) => (self.reading_bare_lock(Lock::clone)?, self.walk_now()?),
+            None => {
+                let now = self.node_snapshot()?;
+                (Lock::clone(&now.lock), WalkFile::clone(&now.walk))
+            }
+        };
         (lock.pending, lock.walk) = (walk.pending, walk.walk);
         Ok(lock)
     }

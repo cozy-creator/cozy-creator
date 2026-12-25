@@ -1,13 +1,13 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
 
-use api::{calcifer::project::{By, History, WorkNow}, error::Error};
+use api::{calcifer::{On, project::{By, History, WorkAsks, WorkNow}}, error::Error, machine as v1};
 use serde_json::{Map, Value, json};
 
 use super::{
     Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
-    folder::Version, functions, made_new, migrate_tests::build_test_api, plain_tests::rental,
+    folder::{Lock, Version}, functions, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental},
 };
-use crate::{api::Api, store::RunJournal as _};
+use crate::{api::Api, store::RunJournal as _, vlm::{ChatRequest, VlmBackend, complete_chat}};
 
 const IMAGE: &str = "qwen-image-2/image";
 
@@ -78,8 +78,9 @@ impl Chat {
         self.n += 1;
         let mut version = turn(self.n, u32::from(self.n), after, question);
         version.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
-        let key = sent(&self.project, version, false);
-        Walk::new(&self.api, &self.project).land(&key, &calling(calls)).unwrap();
+        // In one write: a walk going meanwhile takes away what's sent with no run of its own.
+        self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &calling(calls)).map(drop)).unwrap();
+        chat_work::go_on(&self.api, &self.project);
         id_of(self.n)
     }
 
@@ -103,8 +104,19 @@ impl Chat {
         });
     }
 
+    /// Run `number` is canceled.
+    async fn canceled(&self, number: u64) {
+        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+        self.till(|_| store.run_by_number(number).unwrap().is_some_and(|run| run.status == Some(RunStatus::Canceled))).await;
+    }
+
     fn turn(&self, answer: &str) -> Turn {
         self.project.folder.lock().unwrap().asset("chat").unwrap().by_id(answer).unwrap().turn.clone().unwrap()
+    }
+
+    /// What it waits for a person's yes to, if anything.
+    fn asked(&self) -> Option<WorkAsks> {
+        self.work().into_iter().find_map(|work| work.asks)
     }
 
     fn work(&self) -> Vec<WorkNow> {
@@ -537,7 +549,7 @@ fn a_render_is_a_persons_to_agree_to() {
         let render = |names: &[&str]| [("render", json!({"names": names}))];
         chat.answers("Render them", &render(&["shot_1", "shot_2"]));
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
-        let asks = |chat: &Chat| json!(chat.work()[0].asks);
+        let asks = |chat: &Chat| json!(chat.asked());
         assert_eq!(asks(&chat), json!({"call": "call_0", "what": "render shot_1 and shot_2", "takes": {"shot_1": 1, "shot_2": 1}}));
         // It has no tool any more: a yes to both is asked again, of the one.
         chat.edits("shot_1", json!({"tool": ""})).await;
@@ -1173,5 +1185,138 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             assert_eq!((kept(&dir), told(&chat.at).await), (Some(json!([saved])), 1), "{broken}");
             chat.api.down().await.unwrap();
         }
+    });
+}
+
+/// A person cancels the render its chat waits for: it ends at once, however far it had come, and the chat goes on.
+#[test]
+fn a_canceled_render_lets_its_chat_go_on() {
+    deep(async {
+        for rewriting in [false, true] {
+            let mut chat = Chat::new().await;
+            let answer = chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+            chat.till(|chat| chat.asked().is_some()).await;
+            let (status, now) = chat.says(json!({"say": "agree", "answer": answer, "asked": chat.asked()})).await;
+            assert_eq!(status, 200, "{now}");
+            // Its prompt is being rewritten, on a rental that has yet to start.
+            if rewriting {
+                let (target, _) = first_run(&chat.api, &chat.project).await;
+                assert!(target.contains("qwen4/ask"), "{target}");
+            }
+            let (status, canceled) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await;
+            assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");
+            chat.till(|chat| chat.went_on(&answer)).await;
+            let did = chat.turn(&answer).did["call_0"].clone();
+            assert!(did.failed && did.output == "shot_2 was canceled.", "{did:?}");
+            if rewriting {
+                chat.canceled(1).await;
+            }
+            chat.api.down().await.unwrap();
+        }
+    });
+}
+
+/// A cancel or a delete that couldn't be saved, another program writing the project's file, ends nothing: the render goes on until one is.
+#[test]
+fn a_cancel_that_isn_t_saved_leaves_its_render_going() {
+    deep(async {
+        let refused = async |method: reqwest::Method, path: &str, body: Value| {
+            let chat = Chat::new().await;
+            assert_eq!(chat.asks(reqwest::Method::POST, "runs", json!({"names": ["shot_2"], "on": ["rental"]})).await.0, 202);
+            first_run(&chat.api, &chat.project).await;
+            let other = rusqlite::Connection::open(chat.project.folder.db()).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (status, said) = chat.asks(method, path, body).await;
+            assert_eq!((status, &said["error"]["code"]), (503, &json!("file_held")), "{path}: {said}");
+            other.execute_batch("ROLLBACK").unwrap();
+            // Its machine ends the rewrite, and the render's own run is made.
+            let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+            let rewrite = store.run_by_number(1).unwrap().unwrap().id;
+            store.place(rewrite.as_str(), "rental").unwrap();
+            store.mark_sent(rewrite.as_str(), "rental").unwrap();
+            let running = v1::RunState { id: rewrite.to_string(), number: 1, state: "running".into(), ..Default::default() };
+            store.accept(rewrite.as_str(), "rental", &running).unwrap();
+            chat.api.calcifer.ended_here(&rewrite, Ok(json!({"text": "The fox sleeps in the snow"})));
+            let made = || store.run_by_number(2).unwrap();
+            chat.till(|chat| made().is_some() || chat.project.folder.walk_now().unwrap().walk.asks.is_empty()).await;
+            let why = chat.project.jobs.board().ended.and_then(|ended| ended.error);
+            assert!(made().is_some_and(|run| run.target.contains("/image@") && run.status.is_none()), "{path}: the render ended: {why:?}");
+            assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await.0, 200);
+            chat.canceled(2).await;
+            chat.api.down().await.unwrap();
+        };
+        tokio::join!(refused(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})), refused(reqwest::Method::DELETE, "assets/shot_2", json!({})));
+    });
+}
+
+/// What an answer calls for is read with the answer, never without it: that would be the work of one deleted since.
+#[test]
+fn an_answers_work_is_read_with_the_answer() {
+    deep(async {
+        let chat = Chat::new().await;
+        let (folder, id) = (&chat.project.folder, id_of(1));
+        let lands = |lock: &mut Lock| {
+            lock.asset_mut("chat", "text").versions.push(turn(1, 1, None, "Render it"));
+            lock.walk.works.insert(id.clone(), chat_work::Work { name: "chat".into(), target: Default::default(), waits: None });
+        };
+        let goes = |lock: &mut Lock| {
+            lock.asset_mut("chat", "text").versions.clear();
+            lock.walk.works.clear();
+        };
+        std::thread::scope(|threads| {
+            let writes = threads.spawn(|| for _ in 0..200 {
+                folder.update_lock(lands).unwrap();
+                folder.update_lock(goes).unwrap();
+            });
+            while !writes.is_finished() {
+                let lock = folder.lock().unwrap();
+                assert_eq!(lock.walk.works.contains_key(&id), lock.asset("chat").is_some_and(|held| held.by_id(&id).is_some()));
+            }
+        });
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Two boxes rendered at once go to their machine together. One canceled as it waits for the other's rewrite is canceled as it goes.
+#[test]
+fn a_canceled_render_never_runs_with_its_group() {
+    deep(async {
+        let chat = Chat::new().await;
+        chat.edits("shot_1", json!({"fields": {"rewriter": "off"}})).await;
+        let post = |path: &'static str, body: Value| chat.asks(reqwest::Method::POST, path, body);
+        assert_eq!(post("runs", json!({"names": ["shot_1", "shot_2"], "on": ["rental"]})).await.0, 202);
+        let (first, _) = first_run(&chat.api, &chat.project).await;
+        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "shot_1")).await;
+        assert_eq!(post("cancel", json!({"names": ["shot_1"]})).await.0, 200);
+        assert_eq!(post("cancel", json!({"names": ["shot_2"]})).await.0, 200);
+        // Where shot_2's quote came later, shot_1 went alone first, and shot_2 may have left before it sent anything.
+        for run in 1..=if first.contains("/image@") { 1 } else { 2 } {
+            chat.canceled(run).await;
+        }
+        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.is_empty()).await;
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// One that stops waiting for a rewrite just as its run is recorded leaves that run canceled, not queued with no one to follow it.
+#[test]
+fn a_run_no_one_waits_for_is_canceled_as_it_is_recorded() {
+    deep(async {
+        let chat = Chat::new().await;
+        let vlm = VlmBackend::resolve_with(&chat.api, Some(&chat.project.id), vec![On::Machine("rental".into())], String::new(), None).unwrap();
+        let ask = ChatRequest {
+            system: String::new(), user: "A fox".into(), plain: true, images: vec![], max_edge: None, max_tokens: 16, temperature: 0.0, top_p: None, top_k: None,
+            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, cancel: None,
+        };
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        let recorded = async { while store.run_by_number(1).unwrap().is_none() { tokio::task::yield_now().await } };
+        tokio::select! {
+            biased;
+            () = recorded => {}
+            said = complete_chat(&vlm, ask) => panic!("{said:?}"),
+        }
+        chat.canceled(1).await;
+        chat.api.down().await.unwrap();
     });
 }
