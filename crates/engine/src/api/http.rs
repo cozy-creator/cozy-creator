@@ -123,7 +123,6 @@ fn routes() -> Router<Machine> {
         .route(path::ARTIFACTS_LEASE, post(lease_artifact))
         .route(path::ARTIFACT_LEASE, delete(release_artifact_lease))
         .route(path::OUTPUTS_SAVED, post(mark_outputs_saved).layer(DefaultBodyLimit::max(4 << 20)))
-        .route(path::OUTPUTS_UNSAVED, get(list_unsaved_outputs))
         .route(path::VAULT_SCOPE_UNLOCK, post(unlock_vault_scope).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::VAULT_SCOPE_LOCK, post(lock_vault_scope))
         .route(path::OUTPUT, get(output))
@@ -1128,79 +1127,6 @@ async fn mark_outputs_saved(
         .await?;
     Ok(json(StatusCode::OK, &v1::SavedOutputsResponse { marked }))
 }
-
-/// `GET /v1/outputs/unsaved`: lists non-ephemeral completed run outputs across all accessible
-/// unlocked scopes that have not yet been marked durably saved via `POST /v1/outputs/saved`
-/// (`cl-1374`).
-///
-/// - With `Cozy-Project-Scope`, checks strictly that scope (returning `423 vault_locked` if locked
-///   or unauthorized, preserving `#4735`/`#4743` cryptographic isolation).
-/// - Without `Cozy-Project-Scope` on a sealed worker, aggregates across all unlocked `project:*`
-///   and `scratch:*` scopes the caller is authorized to access (`is_scope_accessible`). If zero
-///   accessible scopes are unlocked while locked scopes exist on disk, returns `423 vault_locked`
-///   so `cozy machine end` warns rather than silently assuming zero unsaved outputs; if zero
-///   scopes exist on disk at all (fresh unused worker), returns an empty list (`200 OK`).
-/// - Non-owner callers only see their own runs' unsaved outputs (`reader = Some(actor_id)`).
-async fn list_unsaved_outputs(State(m): State<Machine>, headers: HeaderMap) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    let actor = actor_id(caller.actor);
-    let reader = (!caller.actor.owner).then(|| actor.clone());
-    let explicit_scope = headers
-        .get(v1::PROJECT_SCOPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if explicit_scope {
-        m.require_scope_unlocked(&headers, &caller)?;
-        let outputs = m
-            .call(move |runs| {
-                runs.objects
-                    .unsaved_outputs(reader.as_deref())
-                    .map_err(|e| Error::internal("storage", e.to_string()))
-            })
-            .await?;
-        return Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }));
-    }
-    if let Some(vault) = m.runs.service.engine.sealed_vault() {
-        let accessible: Vec<String> = vault
-            .unlocked_scopes()
-            .into_iter()
-            .filter(|scope| vault.is_scope_accessible(scope, &actor))
-            .collect();
-        if accessible.is_empty() && vault.scope_statuses().iter().any(|s| s.locked) {
-            let err = Error::conflict(
-                "vault_locked",
-                "encrypted worker vault scopes are locked; unlock with a scope vault key to inspect unsaved outputs",
-            )
-            .with_status(Some(423));
-            return Err(Refusal(err, Some(StatusCode::LOCKED)));
-        }
-        let outputs = m
-            .call(move |runs| {
-                let mut merged = Vec::new();
-                for scope in accessible {
-                    let scoped = crate::sealed_vault::within_scope(scope, || {
-                        runs.objects.unsaved_outputs(reader.as_deref())
-                    })
-                    .map_err(|e| Error::internal("storage", e.to_string()))?;
-                    merged.extend(scoped);
-                }
-                Ok(merged)
-            })
-            .await?;
-        return Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }));
-    }
-    let outputs = m
-        .call(move |runs| {
-            runs.objects
-                .unsaved_outputs(reader.as_deref())
-                .map_err(|e| Error::internal("storage", e.to_string()))
-        })
-        .await?;
-    Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }))
-}
-
 
 /// `POST /v1/vault-scopes/{scope}/unlock`: unlocks or initializes an encrypted worker vault scope.
 async fn unlock_vault_scope(
@@ -4237,7 +4163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsaved_outputs_lists_across_clients_excludes_ephemeral_vlm_and_clears_on_saved() {
+    async fn the_clean_up_keeps_each_clients_outputs_until_saved_but_no_internal_runs() {
         let dir = tempfile::tempdir().unwrap();
         let worker_id = "worker-unsaved-list-1";
         let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x61u8; 32]).unwrap();
@@ -4251,23 +4177,6 @@ mod tests {
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
         let (mut app, runs) =
             test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
-
-        // Fresh sealed worker with zero scopes on disk returns 200 OK with empty list.
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_b)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let empty: v1::UnsavedOutputsResponse =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert!(empty.outputs.is_empty());
 
         // Both clients unlock a shared SPKI-bound scope (cl-1387 uniform vault model).
         let scratch_secret = [0x91u8; 32];
@@ -4331,8 +4240,7 @@ mod tests {
 
         // Also seed canonical ephemeral VLM & prompt-enhancer executions (`_/qwen4/ask`,
         // `_/qwen3/caption`, `_/qwen3.5/ask`, and `_/prompt-enhancer/enhance`) with published
-        // outputs — ALL MUST be excluded from `GET /v1/outputs/unsaved` so `cozy machine end`
-        // never hangs on VLM/official-rewriter/prompt-enhancer/router/caption runs (`cl-1496`).
+        // outputs: none of them is kept (`cl-1496`).
         crate::sealed_vault::within_scope(scope_id.clone(), || {
             for (run_id, digest_suffix, pkg, ep) in [
                 ("run-vlm-rewrite-1", "99", "_/qwen4", "ask"),
@@ -4420,26 +4328,10 @@ mod tests {
             }
         });
 
-        // Client B queries unscoped `GET /v1/outputs/unsaved` (as during `cozy machine end` from
-        // another computer): sees client A's unsaved video, and does NOT see the ephemeral
-        // `_/qwen4/ask` or `_/qwen3/caption` runs!
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_b)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let list: v1::UnsavedOutputsResponse =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert_eq!(list.outputs.len(), 1, "only non-ephemeral unsaved output should be listed");
-        assert_eq!(list.outputs[0].digest, digest_a);
-        assert_eq!(list.outputs[0].length, out_a.len() as u64);
+        let unsaved = || {
+            crate::sealed_vault::within_scope(scope_id.clone(), || runs.service.engine.read_journal(|j| j.unsaved_output_digests())).unwrap()
+        };
+        assert_eq!(unsaved().into_iter().map(|hex| format!("sha256:{hex}")).collect::<Vec<_>>(), [digest_a.clone()]);
 
         // Client A marks its output saved via `POST /v1/outputs/saved`.
         let resp = send(
@@ -4464,47 +4356,7 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Client B now sees zero unsaved outputs and can release the rental cleanly!
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_b)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let list: v1::UnsavedOutputsResponse =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert!(list.outputs.is_empty());
-
-        // Locking the scope causes unscoped `GET /v1/outputs/unsaved` to report 423 vault_locked
-        // rather than silently assuming zero unsaved outputs on locked vaults.
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/vault-scopes/{scope_id}/lock"))
-                .header(header::AUTHORIZATION, &auth_a)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_a)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::LOCKED);
+        assert!(unsaved().is_empty());
     }
 
     /// Regression for `cl-1430`:

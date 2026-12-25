@@ -538,6 +538,7 @@ impl Service {
                 }
             });
             errors.extend(self.dispatch_ready(&scopes).err());
+            self.engine.look_for_folders();
             let says = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
             if says != said && !says.is_empty() {
                 tracing::warn!("dispatch: {says}");
@@ -943,7 +944,7 @@ impl Service {
         // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
         let mut failed: Option<io::Error> = None;
         // Forward cancellations, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
-        // its claim wasn't written, so it goes again once the journal takes writes.
+        // its claim wasn't written, so it goes again once the journal takes writes and its project's folder is there.
         {
             let tracked: Vec<(RunKey, crate::gpu_service::Submitted)> =
                 self.submitted_gpu_jobs.lock().unwrap().iter().map(|(key, sent)| (key.clone(), sent.clone())).collect();
@@ -959,7 +960,7 @@ impl Service {
                         }
                         if rec.state.terminal() {
                             to_remove.push(key);
-                        } else if left && rec.state == crate::journal::State::Queued {
+                        } else if left && rec.state == crate::journal::State::Queued && !self.engine.is_away(rec.invocation.local_private.as_ref()) {
                             match crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || self.engine.writable(&key.id)) {
                                 Ok(()) => to_remove.push(key),
                                 Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
@@ -1027,6 +1028,12 @@ impl Service {
                 let key = RunKey::new(scope.clone(), &record.id);
                 let caller = record.invocation.parent.clone();
                 let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
+                    if self.engine.is_away(record.invocation.local_private.as_ref()) {
+                        let why = "waiting for its project's folder, which isn't there. Check the drive it's on";
+                        self.waits_for(&key, &record, why, false, &mut waiting);
+                        self.engine.waiting(&record.id, Some(why.into()))?;
+                        return Ok(false);
+                    }
                     let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {
                         Some(ready) => ready,
                         // An engine before this one prepared it, and what fetched its models ended with that one (cl-1576).
@@ -1061,7 +1068,10 @@ impl Service {
                     Ok(false) if !caller.is_empty() => calls_left.push((key, caller)),
                     Ok(false) => (),
                     Err(error) if crate::sealed_vault::downcast_locked(&error).is_some() => break,
-                    Err(error) => crate::journal::missed(&mut failed, &record.id, &error),
+                    Err(error) => {
+                        self.engine.folder_gone(&record.id, &error);
+                        crate::journal::missed(&mut failed, &record.id, &error);
+                    }
                 }
             }
         }
@@ -1188,6 +1198,7 @@ impl Service {
             });
             if let Err(error) = step {
                 if crate::sealed_vault::downcast_locked(&error).is_none() {
+                    self.engine.folder_gone(&key.id, &error);
                     crate::journal::missed(&mut failed, &key.id, &error);
                 }
             }
@@ -1334,8 +1345,7 @@ impl Service {
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
-        let scope = self.engine.private_storage(&record.id)?;
-        crate::private_io::within(scope, || self.plan_scoped(pool, record))
+        crate::private_io::within(Engine::project_of(record)?, || self.plan_scoped(pool, record))
     }
     fn plan_scoped(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
         let invocation = &record.invocation;
