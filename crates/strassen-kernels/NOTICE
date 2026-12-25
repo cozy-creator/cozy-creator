@@ -42,7 +42,7 @@ Website: https://github.com/NVIDIA/cudnn-frontend
 
 This product includes software developed at NVIDIA CORPORATION (https://www.nvidia.com/).
 The kernel libraries contain its C++ headers and nlohmann/json, Copyright (c) 2013-2022
-Niels Lohmann, under the MIT license.
+Niels Lohmann, under the MIT license, whose text stands under ggml.
 
 --------------------------------------------------------------------------------
 PyTorch
