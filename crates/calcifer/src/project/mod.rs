@@ -7532,7 +7532,7 @@ impl Walk {
     /// Whether `error` is the project refusing a write it may take later: a run is paid for and its bytes are here, so what's landing
     /// stays owed in `.runs/walk.json`, says so, and nothing runs again. A folder that's gone isn't that.
     fn held_up(&self, error: &Error) -> bool {
-        if !matches!(error.code.as_str(), "file_held" | "project_io") || !self.folder().dir.is_dir() {
+        if !matches!(error.code.as_str(), "file_held" | "project_io" | folder::DISK_FAILED) || !self.folder().dir.is_dir() {
             return false;
         }
         if self.folder().unsaved().is_none() {
