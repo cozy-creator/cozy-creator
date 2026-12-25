@@ -2814,7 +2814,8 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     // and what local ran in its view is owed a clean-up for when it answers.
     let unanswered = settle_unanswered(api, root, Some(transition))?;
     // Existing accepted work may drain while the key is retained, but no new viewing stream can read it.
-    forget(api, root, transition).or_else(|error| match stays_shut(api, root, &error) {
+    // It also locks while the disk refuses what it saved last: whoever opens it next takes from its log what is there.
+    forget(api, root, transition).or_else(|error| match error.code == super::folder::DISK_FAILED || stays_shut(api, root, &error) {
         true => forget_with(api, root, transition, false),
         false => Err(error),
     })?;
@@ -3783,11 +3784,18 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             if opened.id != id { return Err(error("vault_identity", "the unlocked project does not match its keybag")); }
             let store = api.projects.transition_store(api, &id, transition)?;
             drop(opened);
-            progress.admit_receipt(&store)?;
+            // What a disk that refuses each save has of the project can still be read.
+            let saves = match progress.admit_receipt(&store) {
+                Err(why) if why.code == super::folder::DISK_FAILED => {
+                    unfinished.get_or_insert_with(|| format!("The project is unlocked, but it can't save anything now: {}", why.message));
+                    false
+                }
+                admitted => admitted.map(|()| true)?,
+            };
             if unfinished.is_none() && receipt_path(root).is_file() { opens_all_the_same(finish_conversion(root), &mut unfinished)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
             if let Some(session) = held(root) { crate::events::project_vault(session.lock().expect("vault session").keybag.project_id(), "unlocked"); }
-            progress.finish_receipt(&store, "completed")?;
+            if saves { progress.finish_receipt(&store, "completed")?; }
         }
         "lock" => {
             if !encrypted(root) { return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked")); }
@@ -5375,7 +5383,7 @@ fn records(view: &FsPath) -> PathBuf { view.join(api::machine::project_area::DIR
 /// Whether `error` is that nothing can open this project, as its database can't be read or put right (cl-1535). Then
 /// nothing has it to save first, and it locks as it is.
 fn stays_shut(api: &Arc<Api>, root: &FsPath, error: &Error) -> bool {
-    matches!(error.code.as_str(), "project_db" | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
+    matches!(error.code.as_str(), "project_db" | super::db::SHUT | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
 }
 
 /// What to tell the person of each log in the open project at `view` whose last save was torn (`platform::durable::torn`), for as long as

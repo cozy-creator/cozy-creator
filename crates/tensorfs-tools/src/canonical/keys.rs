@@ -26,7 +26,7 @@ pub(crate) fn strip_wrapper_prefixes(raw: &str) -> String {
 
 /// Normalize a tensor key into its single canonical `cozytensors/2` key for `arch`.
 pub(crate) fn normalize_key_for_arch(arch: &str, raw: &str) -> String {
-    match arch {
+    match detect::without_experts(arch) {
         COZY_ARCH_QWEN3_LM
         | COZY_ARCH_QWEN3_VL_LM
         | COZY_ARCH_QWEN3_VL_VISION

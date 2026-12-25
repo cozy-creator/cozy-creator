@@ -205,7 +205,7 @@ pub mod path {
     /// `GET`: owner-only deterministic replay report over `Engine::NodeScheduler`'s WAL (`cl-1443`).
     pub const SCHEDULER_REPLAY: &str = "/v1/scheduler/replay";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
-    /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
+    /// does, at once or as the last of its runs here ends: 204. 409 while a folder still holds it.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
     /// `POST` a [`super::ViewGone`] by this computer's controller: what a lock that couldn't reach this machine owes it (cl-1064).
     /// Every project it ran in that vault view has its runs cancelled and its records retired, as a lock's close would have. 204.
@@ -1352,6 +1352,14 @@ pub struct Outcome {
     /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
+    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word only a newer cozy knows.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "known_priority")]
+    pub priority: Option<RequestPriority>,
+}
+
+/// A run's record is read whole though a newer cozy stored a priority this one has no word for.
+fn known_priority<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<RequestPriority>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// One request field served other than as sent.
@@ -2755,6 +2763,17 @@ mod tests {
         let parsed: RunSpec = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed.priority, RequestPriority::Interactive);
         assert!(parsed.priority > bg.priority);
+
+        // A word this cozy doesn't know refuses a request, and says nothing in a run's record, which is read with all else in it.
+        assert!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).is_err());
+        let outcome = |said: serde_json::Value| serde_json::from_value::<Outcome>(said).unwrap();
+        let read = |word: &str| outcome(serde_json::json!({"status": "succeeded", "gpu": "RTX 5090", "gpu_width": 2, "priority": word}));
+        let known = Outcome { status: "succeeded".into(), gpu: "RTX 5090".into(), gpu_width: Some(2), ..Default::default() };
+        assert_eq!(read("later"), known);
+        for (word, priority) in [("low", RequestPriority::Speculative), ("normal", RequestPriority::Background), ("interactive", RequestPriority::Interactive)] {
+            assert_eq!(read(word), Outcome { priority: Some(priority), ..known.clone() });
+        }
+        assert_eq!(outcome(serde_json::json!({})).priority, None);
     }
 
     #[test]

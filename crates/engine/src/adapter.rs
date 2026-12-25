@@ -1739,6 +1739,119 @@ mod pdd_compose_tests {
         assert_eq!(&Header::from_cbor(&hdr.to_cbor().unwrap()).unwrap(), hdr);
     }
 
+    /// A part of a LoRA is as strong as its source makes it: its own α over its rank, else the one α for all over its rank, else 1
+    /// (tfs-329). Read alike from the source imported, a `cozytensors/1` file and that file migrated, all on one model at once.
+    #[test]
+    fn each_part_of_a_lora_keeps_the_strength_its_source_gives_it() {
+        use serde_json::{json, Value};
+
+        type Tensors = Vec<(String, Vec<u64>, f32)>;
+        const PARTS: [(&str, u64); 3] = [("img_in", 2), ("blocks.0.to_q", 4), ("blocks.0.to_k", 1)];
+        let lora = |alphas: [Option<f32>; 3]| -> Tensors {
+            (PARTS.iter().zip(alphas))
+                .flat_map(|((part, rank), alpha)| {
+                    let a = (format!("{part}.lora_A.weight"), vec![*rank, 4], 0.5);
+                    let b = (format!("{part}.lora_B.weight"), vec![4, *rank], 0.5);
+                    [Some(a), Some(b), alpha.map(|alpha| (format!("{part}.alpha"), vec![], alpha))].into_iter().flatten()
+                })
+                .collect()
+        };
+        let mut dora = lora([None; 3]);
+        dora.extend(PARTS.map(|(part, _)| (format!("{part}.lora_magnitude_vector"), vec![4], 1.0)));
+        // A factor that is whole has no rank, so its α says nothing.
+        let mut lokr: Tensors = vec![("img_in.alpha".into(), vec![], 8.0), ("blocks.0.to_q.alpha".into(), vec![], 1.0)];
+        for (part, factors) in [("img_in", &["w1", "w2"][..]), ("blocks.0.to_q", &["w1", "w2_a", "w2_b"]), ("blocks.0.to_k", &["w1", "w2_a", "w2_b"])] {
+            lokr.extend(factors.iter().map(|f| (format!("{part}.lokr_{f}"), vec![2, 2], 0.5)));
+        }
+        let ranks = json!({"blocks.0.to_q": 4, "blocks.0.to_k": 1});
+        let root = 2f64.sqrt();
+        let rows: Vec<(&str, Value, Tensors, [f64; 3])> = vec![
+            ("no α", Value::Null, lora([None; 3]), [1.0, 1.0, 1.0]),
+            ("no α in PEFT's config", json!({"r": 2, "rank_pattern": ranks}), lora([None; 3]), [1.0, 1.0, 1.0]),
+            ("one α", json!({"r": 2, "lora_alpha": 4}), lora([None; 3]), [2.0, 1.0, 4.0]),
+            ("one α and a pattern", json!({"r": 2, "lora_alpha": 4, "alpha_pattern": {"blocks.0.to_q": 2}}), lora([None; 3]), [2.0, 0.5, 4.0]),
+            ("a pattern", json!({"r": 2, "alpha_pattern": {"blocks.0.to_q": 2}}), lora([None; 3]), [1.0, 0.5, 1.0]),
+            ("rsLoRA", json!({"r": 2, "lora_alpha": 4, "use_rslora": true}), lora([None; 3]), [2.0 * root, 2.0, 4.0]),
+            ("an α each", Value::Null, lora([Some(1.0), Some(2.0), Some(3.0)]), [0.5, 0.5, 3.0]),
+            ("an α on one", Value::Null, lora([Some(1.0), None, None]), [0.5, 1.0, 1.0]),
+            ("an α on one, none in PEFT's config", json!({"r": 2}), lora([Some(1.0), None, None]), [0.5, 1.0, 1.0]),
+            ("an α on one, and one for the others", json!({"r": 2, "lora_alpha": 4}), lora([Some(1.0), None, None]), [0.5, 1.0, 4.0]),
+            ("DoRA", Value::Null, dora, [1.0, 1.0, 1.0]),
+            ("LoKr", Value::Null, lokr, [1.0, 0.5, 1.0]),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
+        let (base, _, _) = make_v2_base(&store);
+        let mut read = Vec::new();
+        for (n, (what, config, tensors, wanted)) in rows.into_iter().enumerate() {
+            let source = dir.path().join(n.to_string());
+            std::fs::create_dir(&source).unwrap();
+            let (mut head, mut data, mut blob, mut held) = (serde_json::Map::new(), vec![], vec![], vec![]);
+            for (key, shape, value) in &tensors {
+                let bytes = value.to_le_bytes().repeat(shape.iter().product::<u64>() as usize);
+                head.insert(key.clone(), json!({"dtype": "F32", "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]}));
+                blob.resize(blob.len().next_multiple_of(4096), 0);
+                let at = Location { chunk: 0, offset: blob.len() as u64, length: bytes.len() as u64 };
+                held.push(Tensor { key: key.clone(), dtype: Dtype::F32, shape: shape.clone(), body: Body::Data(at) });
+                data.extend_from_slice(&bytes);
+                blob.extend(bytes);
+            }
+            let head = Value::from(head).to_string();
+            std::fs::write(source.join("adapter_model.safetensors"), [&(head.len() as u64).to_le_bytes()[..], head.as_bytes(), &data].concat()).unwrap();
+            if !config.is_null() {
+                std::fs::write(source.join("adapter_config.json"), config.to_string()).unwrap();
+            }
+            let request = tensorfs_tools::import::Request {
+                sources: &[source.display().to_string()],
+                // A LoKr in its base's own names, which no table converts.
+                converter: (what == "LoKr").then_some("as-is"),
+                source_variant: None,
+                trained_on: None,
+                to_run: false,
+                archs: &Default::default(),
+                access: &Default::default(),
+                tmp: &dir.path().join("tmp"),
+                progress: &|_, _, _| {},
+                stop: None,
+            };
+            read.push((format!("{what}, imported"), wanted, tensorfs_tools::import::into_store(&store, &request, None).unwrap().0));
+            // An import has always folded these, so no `cozytensors/1` file has them.
+            if ["alpha_pattern", "use_rslora"].iter().any(|field| config.get(field).is_some()) {
+                continue;
+            }
+            let config = config.as_object().cloned().unwrap_or_default();
+            let component = Component { name: "transformer".into(), config, tensors: held, ..Component::default() };
+            let old = Header::new(vec![store.put_bytes(&blob).unwrap()], None, vec![component], Metadata::new()).unwrap();
+            let old = store.put_bytes(&old.to_cbor().unwrap()).unwrap();
+            let new = tensorfs_tools::migrate_v2::migrate_checkpoint(&store.checkpoint(&old).unwrap(), &store, &Default::default()).unwrap();
+            read.push((format!("{what}, cozytensors/1"), wanted, old));
+            read.push((format!("{what}, migrated"), wanted, new.output_header.unwrap()));
+        }
+
+        let on = |checkpoint: &ObjectRef| Selection {
+            checkpoint: checkpoint.clone(),
+            component: "transformer".into(),
+            source_component: String::new(),
+            strength: 1.0,
+            runs: vec![],
+        };
+        let composed = compose(&store, &base, &read.iter().map(|(_, _, lora)| on(lora)).collect::<Vec<_>>()).unwrap();
+        let graph: Value = serde_json::from_slice(&composed.checkpoint.asset("transformer", GRAPH_FILE).unwrap()).unwrap();
+        let mut wrong = String::new();
+        for (n, (what, wanted, _)) in read.iter().enumerate() {
+            let got = PARTS.map(|(part, _)| {
+                let mut layers = graph["layers"].as_array().unwrap().iter();
+                let layer = layers.find(|l| l["adapter"] == format!("adapter_{n}") && l["target"] == part);
+                layer.map_or(f64::NAN, |l| l["alpha"].as_f64().unwrap() / l["rank"].as_f64().unwrap())
+            });
+            if !got.iter().zip(wanted).all(|(got, wanted)| (got - wanted).abs() < 1e-6) {
+                wrong += &format!("\n{what}: {got:?}, not {wanted:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong}");
+    }
+
     #[test]
     fn compose_v2_lora_onto_v2_base_preserves_ggml_row_tail_spill_chunk() {
         use tensorfs::format::{Encoding, Part, GROUP_PINNED_SHARED};

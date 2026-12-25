@@ -23,6 +23,9 @@ pub struct Durable {
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
     syncs: AtomicU64,
+    /// The log that its database's connections have open (`sealed::flushed_by`).
+    #[cfg(feature = "sqlite")]
+    log: Mutex<Option<std::sync::Arc<super::log::Log>>>,
 }
 
 impl Durable {
@@ -36,6 +39,8 @@ impl Durable {
             committed: AtomicU64::new(0),
             flushed: Mutex::new((0, false)),
             syncs: AtomicU64::new(0),
+            #[cfg(feature = "sqlite")]
+            log: Mutex::default(),
         }
     }
 
@@ -74,6 +79,45 @@ impl Durable {
         self.committed.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// The last commit, if it isn't known to be on disk.
+    pub fn owes(&self) -> Option<u64> {
+        let last = self.committed.load(Ordering::Acquire);
+        (self.flushes() && self.lock_flushed().0 < last).then_some(last)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(super) fn of(&self, log: Option<std::sync::Arc<super::log::Log>>) {
+        *self.log.lock().unwrap_or_else(|e| e.into_inner()) = log;
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn log(&self) -> Option<std::sync::Arc<super::log::Log>> {
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Why its database takes no save, if the disk refused a part of its log (`log`).
+    #[cfg(feature = "sqlite")]
+    pub fn refused(&self) -> Option<io::Error> {
+        self.log()?.refused()
+    }
+
+    /// Flushes the log through the one file that is asked for every error of it. False if no connection has it open.
+    fn settled(&self) -> io::Result<bool> {
+        #[cfg(feature = "sqlite")]
+        if let Some(log) = self.log() {
+            return super::sealed::settle(&log, &self.db);
+        }
+        Ok(false)
+    }
+
+    fn sync_folder(&self) -> io::Result<()> {
+        let folder = self.wal.parent().filter(|p| !p.as_os_str().is_empty());
+        folder.map_or(Ok(()), sync_dir).map_err(|e| match e {
+            crate::Error::Io { source, .. } => source,
+            other => io::Error::other(other.to_string()),
+        })
+    }
+
     /// Returns once `commit` is on disk: covered by a flush already made, or by one made now of
     /// every commit numbered so far.
     pub fn wait(&self, commit: u64) -> io::Result<()> {
@@ -85,16 +129,14 @@ impl Durable {
             return Ok(());
         }
         let covers = self.committed.load(Ordering::Acquire);
-        match OpenOptions::new().write(true).open(&self.wal) {
-            Ok(file) => {
-                file.sync_data()?;
+        let logged = match self.settled()? {
+            true => Ok(()),
+            false => OpenOptions::new().write(true).open(&self.wal).and_then(|file| file.sync_data()),
+        };
+        match logged {
+            Ok(()) => {
                 if !state.1 {
-                    if let Some(parent) = self.wal.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        sync_dir(parent).map_err(|e| match e {
-                            crate::Error::Io { source, .. } => source,
-                            other => io::Error::other(other.to_string()),
-                        })?;
-                    }
+                    self.sync_folder()?;
                     state.1 = true;
                 }
             }

@@ -585,6 +585,37 @@ async fn a_failed_unlock_leaves_the_project_locked() {
     }
 }
 
+/// The disk refuses each save of a project: it's unlocked all the same, to be read, and says so. It locks too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_is_unlocked_while_the_disk_refuses_its_saves() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    clocks_off(&vault.root);
+    let view = vault.mount.view.clone();
+    let of = [db::DB, "project.db-wal", "project.db-shm"].map(|name| view.join(name));
+    db::set_meta(&db::open(&of[0]).unwrap(), &of[0], "beside", Some("1")).unwrap();
+    let left = of.each_ref().map(|path| fs::read(path).unwrap());
+    let_go(&api, &vault);
+    // As a Calcifer that was killed left them. No new file can be made beside them, as on a full disk.
+    for (path, bytes) in of.iter().zip(left) { fs::write(path, bytes).unwrap(); }
+    let mode = |mode| fs::set_permissions(&view, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    let ask = |action: &str, id: &str| {
+        let (events, _) = tokio::sync::watch::channel(::api::calcifer::project::VaultEvent::Accepted { action: action.into() });
+        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked(action, Some("one")), &mut Progress::with_operation(events, id.into(), "binding".into())))
+    };
+    mark_closing(&mut held(&vault.root).unwrap().lock().unwrap());
+    let opened = ask("unlock", "first").unwrap();
+    assert!(opened.vault.state == "unlocked" && opened.unfinished.is_some_and(|why| why.contains("can't save anything now")));
+    assert_eq!(api.projects.open(&api, &vault.root).unwrap().folder.refusal().unwrap().code, super::super::folder::DISK_FAILED);
+    assert_eq!(ask("lock", "second").unwrap().vault.state, "locked");
+    mode(0o755);
+}
+
 /// A run that still writes into the project holds up its closing after an unlock that failed. Nothing reads it from then on, and it locks as
 /// the run ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

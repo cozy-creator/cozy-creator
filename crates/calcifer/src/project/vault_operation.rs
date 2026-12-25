@@ -263,7 +263,7 @@ pub(super) struct Progress {
 impl Progress {
     #[cfg(test)]
     fn new(events: watch::Sender<VaultEvent>) -> Self { Self { events: Some(events), ..Self::quiet() } }
-    fn with_operation(events: watch::Sender<VaultEvent>, id: String, binding: String) -> Self { Self { operation: Some((id, binding)), events: Some(events), ..Self::quiet() } }
+    pub(super) fn with_operation(events: watch::Sender<VaultEvent>, id: String, binding: String) -> Self { Self { operation: Some((id, binding)), events: Some(events), ..Self::quiet() } }
     pub(super) fn quiet() -> Self { Self { operation: None, events: None, phase: "preparing", files: 0, bytes: 0, files_total: 0, bytes_total: 0, last: Instant::now(), skipped: vec![], planned: vec![], read: vec![], readable: None, prepared: false } }
     pub(super) fn admit_receipt(&self, store: &super::journal::SealingStore<'_>) -> Result<(), Error> {
         let Some((id, binding)) = &self.operation else { return Ok(()) };
@@ -277,7 +277,7 @@ impl Progress {
             Ok(())
         }).map_err(|error| match error {
             crate::store::StoreError::Protected(code) if code.starts_with("vault_operation_") => Error::new(Kind::Conflict, code, "This operation has already started. Check the project's lock status before starting another change.").next("cozy vault status"),
-            _ => Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't read the record of this project's operation."),
+            _ => store.refusal().unwrap_or_else(|| Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't read the record of this project's operation.")),
         })
     }
     pub(super) fn finish_receipt(&self, store: &super::journal::SealingStore<'_>, state: &str) -> Result<(), Error> {
