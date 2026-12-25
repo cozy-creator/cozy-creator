@@ -636,11 +636,15 @@ impl Writer {
             .sum();
         let mut packed = 0;
         progress(packed, total);
+        if self.key.is_none() {
+            // Drop any speculative EOF preallocation (e.g. XFS delayed allocation) before packing.
+            let _ = self.spool.set_len(self.spool_len);
+        }
         for (chunk, mut slices) in packs {
             slices.sort_by_key(|s| s.dst_offset);
             let mut admit = self.dest.admit(self.hold.as_ref())?;
             let mut end = 0;
-            for slice in slices {
+            for slice in &slices {
                 write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
                 let mut spool = &self.spool;
                 spool
@@ -654,6 +658,11 @@ impl Writer {
             let object = admit.finish()?;
             debug_assert_eq!(object.length, plan.chunks[chunk]);
             chunks[chunk] = Some(object);
+            if self.key.is_none() {
+                for slice in &slices {
+                    punch_consumed_spool_range(&self.spool, slice.spool_offset, slice.length);
+                }
+            }
             progress(packed, total);
         }
 
@@ -796,6 +805,10 @@ impl Writer {
         let total: u64 = packs.values().flatten().map(|slice| slice.length).sum();
         let mut packed = 0u64;
         progress(packed, total);
+        if self.key.is_none() {
+            // Drop any speculative EOF preallocation (e.g. XFS delayed allocation) before packing.
+            let _ = self.spool.set_len(self.spool_len);
+        }
 
         let mut chunks: Vec<ObjectRef> = Vec::with_capacity(plan.chunks.len());
         for (chunk, &chunk_len) in plan.chunks.iter().enumerate() {
@@ -803,7 +816,7 @@ impl Writer {
             slices.sort_by_key(|s| s.dst_offset);
             let mut admit = self.dest.admit(self.hold.as_ref())?;
             let mut end = 0u64;
-            for slice in slices {
+            for slice in &slices {
                 write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
                 let mut spool = &self.spool;
                 spool
@@ -820,6 +833,11 @@ impl Writer {
             let object = admit.finish()?;
             debug_assert_eq!(object.length, chunk_len);
             chunks.push(object);
+            if self.key.is_none() {
+                for slice in &slices {
+                    punch_consumed_spool_range(&self.spool, slice.spool_offset, slice.length);
+                }
+            }
             progress(packed, total);
         }
 
@@ -1831,5 +1849,148 @@ fn sweep_anonymous(writers: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Best-effort reclamation of consumed spool blocks during a non-resumable commit.
+///
+/// Only strictly interior 4 KiB-aligned blocks (`[ceil_4k(offset) .. floor_4k(offset + length))`)
+/// are punched so adjacent unconsumed slices sharing a boundary block are never touched. Drops peak
+/// disk usage during `Writer::commit` / `commit_v2` on large checkpoints (e.g. 190 GB models) from
+/// `2x` (`spool + blobs`) to `1x` (`blobs`), keeping `tfs migrate-v2` within `2x` total disk.
+#[cfg(target_os = "linux")]
+fn punch_consumed_spool_range(spool: &File, offset: u64, length: u64) {
+    const BLOCK: u64 = 4096;
+    let Some(end) = offset.checked_add(length) else {
+        return;
+    };
+    let Some(start_aligned) = offset.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1)) else {
+        return;
+    };
+    let end_aligned = end & !(BLOCK - 1);
+    if end_aligned <= start_aligned {
+        return;
+    }
+    let _ = rustix::fs::fallocate(
+        spool,
+        rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
+        start_aligned,
+        end_aligned - start_aligned,
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_consumed_spool_range(_spool: &File, _offset: u64, _length: u64) {}
+
 #[cfg(test)]
 mod group_tests;
+
+#[cfg(test)]
+mod spool_reclaim_tests {
+    use super::*;
+    use crate::format::{ClassRef, Config, Dtype, GroupKind};
+    use crate::store::StoreWriter;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn punch_consumed_spool_range_preserves_boundary_bytes_and_reclaims_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.bin");
+        let mut file = open(&path, true, false).unwrap();
+
+        // 1 MiB file filled with deterministic non-zero sentinel bytes.
+        let total = 1024 * 1024usize;
+        let prefix_len = 4096 - 17;
+        let punched_len = 512 * 1024 + 30;
+        let mut data = vec![0xA5u8; total];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i % 251) + 1) as u8;
+        }
+        file.write_all(&data).unwrap();
+        file.sync_data().unwrap();
+        let blocks_before = file.metadata().unwrap().blocks();
+
+        punch_consumed_spool_range(&file, prefix_len as u64, punched_len as u64);
+
+        let mut after = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut after).unwrap();
+        assert_eq!(after.len(), total);
+
+        // Strictly interior 4 KiB-aligned range [4096 .. 4096 + 512*1024) was punched (reads as 0).
+        let start_aligned = 4096usize;
+        let end_aligned = (prefix_len + punched_len) & !4095;
+        assert!(end_aligned > start_aligned);
+        // Every byte outside the strictly interior aligned range MUST be 100% intact.
+        assert_eq!(&after[..start_aligned], &data[..start_aligned]);
+        assert_eq!(&after[end_aligned..], &data[end_aligned..]);
+        assert!(after[start_aligned..end_aligned].iter().all(|&b| b == 0));
+
+        let blocks_after = file.metadata().unwrap().blocks();
+        assert!(
+            blocks_after <= blocks_before,
+            "expected blocks_after ({blocks_after}) <= blocks_before ({blocks_before})"
+        );
+    }
+
+    #[test]
+    fn ephemeral_commit_v2_preserves_exact_bytes_across_unaligned_spool_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = StoreWriter::open_exclusive(dir.path()).unwrap();
+        handle
+            .complete_reconciliation(&Default::default(), &Default::default())
+            .unwrap();
+        let store = handle.store().clone();
+
+        // Write tensors with unaligned sizes sharing spool 4 KiB blocks and out-of-order groups so
+        // earlier-spooled and later-spooled tensors pack into different chunks.
+        let mut w = Writer::open(&store, None, None).unwrap();
+        w.set_format_version(format::HeaderVersion::V2);
+        let a_bytes: Vec<u8> = (0..10002).map(|i| (i % 251) as u8).collect(); // unaligned, group 2
+        let b_bytes: Vec<u8> = (0..20004).map(|i| ((i * 7) % 251) as u8).collect(); // unaligned, group 1
+        let c_bytes: Vec<u8> = (0..15006).map(|i| ((i * 13) % 251) as u8).collect(); // unaligned, group 0
+        w.component(
+            "model",
+            ClassRef::new("cozy", "1", "Test"),
+            Config::new(),
+            None,
+        )
+        .unwrap();
+        w.set_component_arch("model", "cozy.test/1").unwrap();
+        w.get("model")
+            .with_group(2, GroupKind::StreamedBlock { index: 1 })
+            .unwrap()
+            .put(
+                "blk.1.w",
+                &Dtype::BF16,
+                &[5001],
+                Data::Plain(Source::Read(&mut &a_bytes[..])),
+            )
+            .unwrap();
+        w.get("model")
+            .with_group(1, GroupKind::StreamedBlock { index: 0 })
+            .unwrap()
+            .put(
+                "blk.0.w",
+                &Dtype::BF16,
+                &[10002],
+                Data::Plain(Source::Read(&mut &b_bytes[..])),
+            )
+            .unwrap();
+        w.get("model")
+            .with_group(0, GroupKind::PinnedShared)
+            .unwrap()
+            .put(
+                "shared.w",
+                &Dtype::BF16,
+                &[7503],
+                Data::Plain(Source::Read(&mut &c_bytes[..])),
+            )
+            .unwrap();
+        let header_ref = w.commit().unwrap();
+        let ck = store.checkpoint(&header_ref).unwrap();
+        assert!(ck.header().is_v2());
+        assert_eq!(ck.read("model", "blk.1.w").unwrap(), a_bytes);
+        assert_eq!(ck.read("model", "blk.0.w").unwrap(), b_bytes);
+        assert_eq!(ck.read("model", "shared.w").unwrap(), c_bytes);
+    }
+}
