@@ -467,6 +467,8 @@ export class CanvasStore {
   private lastWords = new Map<NodeId, LastWord>()
   /** What was typed in a box and is on its way: the ask as it went, and what the fields said then. */
   private going = new Map<NodeId, { name: string; body: AssetPatch; action: string; said: Record<string, unknown> }>()
+  /** Each field's newest write, by what it was asked: a refused one gives back only the fields no later one carries. */
+  private newest = new Map<NodeId, Record<string, object>>()
   private aims = new Map<NodeId, string>()
   private draftTakes = new Map<NodeId, NodeDraftState>()
   /** Each box's drafts at Calcifer. */
@@ -857,6 +859,7 @@ export class CanvasStore {
     this.typedFrom.clear()
     this.lastWords.clear()
     this.going.clear()
+    this.newest.clear()
     this.thoughts.clear()
     this.aims.clear()
     this.draftTakes.clear()
@@ -4417,6 +4420,7 @@ export class CanvasStore {
     this.playbacks.get(id)?.attach(null)
     this.playbacks.delete(id)
     this.going.delete(id)
+    this.newest.delete(id)
     const word = this.lastWords.get(id)
     if (word) {
       this.lastWords.delete(id)
@@ -4578,9 +4582,10 @@ export class CanvasStore {
         base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
           ? wordsChanged(this.proseOf(id), field, base.value, local)
           : null
-      if (base && asking) base.sent = changed ? local : value
+      if (base && asking) base.sent = local
       if (!base || !changed) {
-        plain[field] = value
+        // What's typed goes with what the page heard since: a list as it was would take out a row that another window added.
+        plain[field] = base ? local : value
         continue
       }
       heads = base.heads
@@ -4595,7 +4600,7 @@ export class CanvasStore {
 
   private typedAnswered(
     id: NodeId,
-    answer: AssetPatched,
+    answer: Pick<AssetPatched, "fields" | "heads">,
     sentFields?: Record<string, unknown>,
     typed = false,
   ) {
@@ -4662,16 +4667,6 @@ export class CanvasStore {
       Object.assign(base, { value: said, heads })
     }
     return nextDrafts
-  }
-
-  /** What's typed, on the box as it became while a write was on its way: what comes next is typed on that, or it's refused for good. */
-  private draftsOntoNow(id: NodeId) {
-    const rec = this.getById(id)
-    const asset = rec?.serverAsset
-    if (!rec || !asset) return
-    for (const [field, value] of Object.entries(this.typedOver(id, rec, asset) ?? {})) {
-      this.applyOverlayEvent(id, { type: "user_draft", field, value, baseRev: asset.etag ?? null })
-    }
   }
 
   setDraft(name: string, field: string, value: unknown) {
@@ -4810,22 +4805,32 @@ export class CanvasStore {
       this.syncActiveDraftFromLive(id)
     }
     this.keepWords(id)
+    this.newest.set(id, { ...this.newest.get(id), ...Object.fromEntries(Object.keys(fields).map((field) => [field, fields])) })
     let asked: AssetPatch | undefined
+    let now: Pick<AssetPatched, "fields" | "heads"> | undefined
     return new Promise((settledPromise) => {
       this.act(id, {
-        send: (served, write) => {
+        send: async (served, write) => {
           if (!asked) {
             asked = this.body(id, fields, this.getById(id))
             const sent = sentFieldsOf(this.getById(id))
             if (opts.typed && write.action) this.going.set(id, { name: served, body: asked, action: write.action, said: { ...fields, ...sent } })
             this.keepWords(id)
           }
-          return this.client.patchAsset(
-            this.projectId!,
-            served,
-            asked,
-            opts.going ? { ...write, keepalive: lasts(asked) } : write,
-          )
+          try {
+            return await this.client.patchAsset(
+              this.projectId!,
+              served,
+              asked,
+              opts.going ? { ...write, keepalive: lasts(asked) } : write,
+            )
+          } catch (error) {
+            // One write goes at a time, so the box as it is now has all that was saved. What's typed goes onto that: what it was typed on may be gone.
+            if (asked.typed && error instanceof ApiError && error.status === 409) {
+              now = await this.client.readAssets(this.projectId!, [served], write.once).then(({ found, heads }) => found[0] && { fields: found[0].fields, heads }, () => undefined)
+            }
+            throw error
+          }
         },
         edit,
         done: (answer) => {
@@ -4841,17 +4846,19 @@ export class CanvasStore {
         },
         refused: (error) => {
           this.going.delete(id)
-          for (const field of Object.keys(fields)) delete this.typedFrom.get(id)?.get(field)?.sent
+          const from = this.typedFrom.get(id)
+          for (const [field, base] of from ?? []) if (now || field in fields) base.sent = now ? base.value : undefined
           const cur = this.getById(id)
           if (cur) {
             this.applyOverlayEvent(id, {
               type: "server_error",
               op: "write",
               error,
-              failedFields: fields,
+              // As they are by now: what others changed since is in them.
+              failedFields: Object.fromEntries(Object.entries({ ...fields, ...sentFieldsOf(cur) }).filter(([field]) => this.newest.get(id)?.[field] === fields)),
               fallbackSeq: nextProjectOrder(),
             })
-            this.draftsOntoNow(id)
+            if (now) this.typedAnswered(id, now, Object.fromEntries(from ?? []))
             this.note(`Couldn't ${what}`, error)
           }
           this.keepWords(id)
