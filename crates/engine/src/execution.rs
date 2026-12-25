@@ -3794,7 +3794,10 @@ impl Engine {
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
     /// journal purge. Caller MUST hold `self.object_custody`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
-        let run_root = self.run_data_root();
+        let run_root = match crate::private_io::current() {
+            Some(project) => crate::private_io::root(&project)?,
+            None => self.run_data_root().to_path_buf(),
+        };
         let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
             let key = RunKey::new(scope.clone(), exec_id);
@@ -4105,6 +4108,18 @@ impl Engine {
             _ => {}
         }
     }
+    /// What a stopped engine's runs left below `root`: all that belongs to no run still going. No row names a call's own (`RunTable`).
+    fn drop_left(&self, root: &Path) {
+        for entry in ["staging", "scratch"].iter().filter_map(|sub| fs::read_dir(root.join(sub)).ok()).flatten().flatten() {
+            let ended = match self.get(&entry.file_name().to_string_lossy()) {
+                Ok(record) => record.state.terminal(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            };
+            if let Some(error) = ended.then(|| fs::remove_dir_all(entry.path()).err()).flatten() {
+                tracing::warn!("what a stopped run left was not removed: {}", error.kind());
+            }
+        }
+    }
     /// Take the result's verified files into custody without publishing a terminal. A pooled
     /// executor returns to its idle pool before its caller can observe completion and call again.
     pub(crate) fn managed_result_record(
@@ -4194,6 +4209,11 @@ impl Engine {
             self.has_unowned_orphans.store(false, Ordering::Release);
         }
         drop(owned);
+        // Before `ended`, which lets other programs run in a project. A rental's folders were emptied as its engine started.
+        if self.backend.sealed_vault.is_none() {
+            let roots: BTreeSet<_> = settled.iter().filter_map(|record| self.custody_root(&record.id).ok()).collect();
+            roots.iter().for_each(|root| self.drop_left(root));
+        }
         settled.iter().for_each(|record| self.ended(record));
         if changed || !settled.is_empty() {
             self.active.lock().unwrap().retain(|key, _| {
@@ -5944,6 +5964,58 @@ mod tests {
             State::Failed,
             "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
         );
+    }
+
+    /// cl-1585: an engine that stops in the middle of a run and its call, in a project and in none.
+    #[test]
+    fn the_next_engine_drops_what_a_stopped_ones_runs_left_and_a_purge_what_is_left_of_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(dir.path()).unwrap();
+        let view = base.join("view");
+        fs::create_dir(&view).unwrap();
+        let open = || Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
+        let project = project_open(&crate::uuid::simple().to_string(), &view, 1);
+        let writes = |engine: &Engine, id: &str| {
+            let (staging, scratch) = (engine.staging(id).unwrap(), engine.scratch(id).unwrap());
+            fs::create_dir_all(&scratch).unwrap();
+            [staging, scratch].map(|folder| { fs::write(folder.join("frames.rgb"), "a frame").unwrap(); folder })
+        };
+        let goes = |engine: &Engine, name: &str, storage: Option<&api::machine::LocalPrivateStorage>| {
+            let mut run = accepted_in(name, &project);
+            run.invocation.local_private = storage.cloned();
+            let id = engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id;
+            engine
+                .with_journal(|j| {
+                    assert!(j.claim(&id, 0)?);
+                    j.register_process(&id, Birth::own()?)?;
+                    j.running(&id, None).map(drop)
+                })
+                .unwrap();
+            id
+        };
+
+        let engine = open();
+        let mut left = vec![];
+        for storage in [None, Some(&project)] {
+            let run = goes(&engine, if storage.is_some() { "in it" } else { "in none" }, storage);
+            let root = engine.get(&run).unwrap();
+            let invocation = Invocation { parent: run.clone(), root: run.clone(), local_private: storage.cloned(), ..Default::default() };
+            let call = engine.accept_child("actor", "call", "sha256:c", invocation, &root, None).unwrap().0.id;
+            left.extend([&run, &call].into_iter().flat_map(|id| writes(&engine, id)));
+        }
+        assert_eq!(left.iter().filter(|folder| folder.starts_with(&view)).count(), 4);
+        drop(engine);
+
+        let engine = open();
+        let going = goes(&engine, "going", Some(&project));
+        let kept = writes(&engine, &going);
+        engine.reconcile().unwrap();
+        assert_eq!(left.iter().filter(|folder| folder.exists()).collect::<Vec<_>>(), Vec::<&PathBuf>::new());
+        assert!(kept.iter().all(|folder| folder.exists()), "a run still going keeps its own");
+
+        ends(&engine, &going);
+        crate::private_io::within(Some(project.clone()), || assert!(engine.purge_run_artifacts(Some("actor"), "going").unwrap()));
+        assert!(!kept.iter().any(|folder| folder.exists()));
     }
 
     /// cl-1596: a machine that stops while a killed worker still exits ends its run at the next start, as it ended.

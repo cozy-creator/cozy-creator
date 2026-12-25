@@ -4916,6 +4916,7 @@ impl Pool {
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
             let _runs = runs;
             let result = pool.execute_standalone_worker(&engine, &id, held, plan, None, calls.as_ref());
+            engine.drop_scratch(&id);
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
             let settled = result.as_ref().map_or_else(|error| settle(&pool, &engine, &id, error), |()| Ok(()));
             if let Some(calls) = &calls {

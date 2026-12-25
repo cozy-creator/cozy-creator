@@ -2714,8 +2714,8 @@ mod tests {
         assert!(bad_rat.validate().is_err());
     }
 
-    #[cfg(feature = "ffmpeg")]
     /// Through both ffmpegs at once, a small picture with odd sides and one larger than a pipe holds: the size is kept and the look nearly so.
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn a_conditioning_picture_comes_back_at_its_size() {
         if !ffmpeg_available() {
@@ -2730,6 +2730,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn live_ffmpeg_bt709_mux_probe_read_and_security_guards() {
         if !ffmpeg_available() || !ffprobe_available() {

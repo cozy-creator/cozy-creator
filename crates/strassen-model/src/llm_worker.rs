@@ -1285,6 +1285,9 @@ mod tests {
 
     #[test]
     fn a_calls_videos_are_unpacked_one_at_a_time_in_its_folder() {
+        if !strassen_media::mux::ffmpeg_available() {
+            return;
+        }
         let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let staged_videos = [("a", 64), ("b", 32)].map(|(id, width)| {
             let path = dir.path().join(format!("{id}.mp4"));
