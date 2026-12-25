@@ -1,4 +1,4 @@
-//! The H3 six-section dialect maps two ordered sheets to a single subject.
+//! The H3 six-section dialect maps a face and optional body to a single subject.
 //! Both the project planner and H3 execution use the same media limits.
 pub const H3_MAX_IMAGE_REFERENCES: usize = 9;
 pub const H3_MAX_VIDEO_REFERENCES: usize = 3;
@@ -31,7 +31,7 @@ pub fn subject(n: usize) -> String {
 
 /// A rewriter may change the action. It may not renumber, exchange or split a
 /// subject's sheets. A label mentioned in another definition is ambiguous.
-pub fn keeps_groups(text: &str, groups: &[(&str, &str)]) -> bool {
+pub fn keeps_groups(text: &str, groups: &[(&str, Option<&str>)]) -> bool {
     let Some((defs, _)) = text
         .trim_start()
         .strip_prefix("subject_definitions:")
@@ -43,7 +43,7 @@ pub fn keeps_groups(text: &str, groups: &[(&str, &str)]) -> bool {
         let tag = subject(i + 1);
         let mut lines = defs
             .lines()
-            .filter(|s| s.contains(face) || s.contains(body) || s.contains(&tag));
+            .filter(|s| s.contains(face) || body.is_some_and(|b| s.contains(b)) || s.contains(&tag));
         let Some(line) = lines.next() else {
             return false;
         };
@@ -52,12 +52,14 @@ pub fn keeps_groups(text: &str, groups: &[(&str, &str)]) -> bool {
                 .trim_start_matches([' ', '\t', '-', '*'])
                 .starts_with(&tag)
             && line.matches(face).count() == 1
-            && line.matches(body).count() == 1
-            && line.find(face) < line.find(body)
+            && match body {
+                Some(b) => line.matches(b).count() == 1 && line.find(face) < line.find(b),
+                None => line.matches("<Picture ").count() == 1,
+            }
     })
 }
 
-pub fn render(text: &str, definitions: &[String]) -> String {
+pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
     let text = text.trim();
     let defs = definitions.join("\n");
     let rest = if let Some(body) = text.strip_prefix("subject_definitions:") {
@@ -95,10 +97,11 @@ pub fn render(text: &str, definitions: &[String]) -> String {
     } else {
         let keep = (1..=definitions.len())
             .map(|i| {
-                format!(
-                    "{}: fully_preserved - keep this person's appearance.",
-                    subject(i)
-                )
+                if faces.contains(&i) {
+                    format!("{}: partially_preserved - keep the facial identity only.", subject(i))
+                } else {
+                    format!("{}: fully_preserved - keep this person's appearance.", subject(i))
+                }
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -121,8 +124,8 @@ mod tests {
     #[test]
     fn rewritten_subjects_cannot_exchange_sheets_or_overwrite_the_binding() {
         let groups = [
-            ("<Picture 1>", "<Picture 2>"),
-            ("<Picture 3>", "<Picture 4>"),
+            ("<Picture 1>", Some("<Picture 2>")),
+            ("<Picture 3>", Some("<Picture 4>")),
         ];
         let text = "subject_definitions:\n<Subject 1> from <Picture 1> and <Picture 2>\n<Subject 2> from <Picture 3> and <Picture 4>\nsummary:\nWave.";
         assert!(keeps_groups(text, &groups));
@@ -137,6 +140,7 @@ mod tests {
         let result = render(
             text,
             &["<Subject 1> approved".into(), "<Subject 2> approved".into()],
+            &[],
         );
         assert_eq!(
             result,

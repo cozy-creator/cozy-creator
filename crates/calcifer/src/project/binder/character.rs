@@ -9,7 +9,7 @@ use api::canonical_prompt::six_section;
 pub(super) struct Subject {
     asset: usize,
     face: String,
-    body: String,
+    body: Option<String>,
     description: String,
 }
 
@@ -33,15 +33,16 @@ impl Binder<'_> {
         }
         let asset = &self.call.doc.assets[j];
         let take = asset.character_reference(mention, self.call.lock)?;
-        if let Some(other) = self.selected_looks.get(&j) {
-            if other != take.look {
-                return Err("two Looks for the same Character require separate shots".into());
+        let face_only = take.body.is_none();
+        if let Some((other, scope)) = self.selected_looks.get(&j) {
+            if other != take.look || *scope != face_only {
+                return Err("use one Look and either Face or full references for each Character".into());
             }
             if let Some(subject) = state.characters.iter().find(|s| s.asset == j) {
                 return Ok(subject.token());
             }
         }
-        self.selected_looks.insert(j, take.look.to_owned());
+        self.selected_looks.insert(j, (take.look.to_owned(), face_only));
         let mut add = |sheet: &str, hash: &str, description: &str| -> Result<String, String> {
             if self.call.gone.contains(hash) {
                 return Err(format!(
@@ -49,18 +50,22 @@ impl Binder<'_> {
                 ));
             }
             let key = format!("{} {sheet}", asset.name);
-            state.references.push(json!({
+            let mut reference = json!({
                 "key": key, "type": "image", "file": hash, "asset_type": "character",
                 "role": "reference", "description": description,
                 "metadata": {
                     "character_id": asset.id, "look_id": take.look, "take_id": take.take,
                     "sheet": sheet
                 }
-            }));
+            });
+            if face_only {
+                reference["metadata"]["scope"] = json!("face");
+            }
+            state.references.push(reference);
             Ok(key)
         };
         let face = add("face", &take.face, &take.description)?;
-        let body = add("body", &take.body, "")?;
+        let body = take.body.as_deref().map(|hash| add("body", hash, "")).transpose()?;
         let subject = Subject {
             asset: j,
             face,
@@ -89,8 +94,8 @@ impl PromptBindState {
             for subject in &mut self.characters {
                 let name = if key == subject.face {
                     &mut subject.face
-                } else if key == subject.body {
-                    &mut subject.body
+                } else if let Some(body) = subject.body.as_mut().filter(|b| key == b.as_str()) {
+                    body
                 } else {
                     continue;
                 };
@@ -124,8 +129,10 @@ impl PromptBindState {
         mut labels: HashMap<String, String>,
         six_section: bool,
         renders_description: bool,
+        editing: bool,
     ) -> String {
         let mut definitions = vec![];
+        let mut faces = vec![];
         for (i, subject) in self.characters.iter().enumerate() {
             let n = i + 1;
             let name = if six_section {
@@ -134,13 +141,23 @@ impl PromptBindState {
                 format!("Character {n}")
             };
             labels.insert(subject.token(), name.clone());
-            let mut line = if renders_description {
-                format!("{name}:")
+            let mut line = if let Some(body) = &subject.body {
+                if renders_description {
+                    format!("{name}:")
+                } else {
+                    format!(
+                        "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
+                        labels[&subject.face], labels[body]
+                    )
+                }
             } else {
-                format!(
-                    "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
-                    labels[&subject.face], labels[&subject.body]
-                )
+                faces.push(n);
+                let face = &labels[&subject.face];
+                let mut text = format!("{name} is one person. Use {face} for facial identity only. Show this person once, without the sheet layout.");
+                if editing {
+                    text.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");
+                }
+                text
             };
             if !subject.description.is_empty() {
                 line.push(' ');
@@ -155,10 +172,10 @@ impl PromptBindState {
                 let groups = self
                     .characters
                     .iter()
-                    .map(|s| (labels[&s.face].as_str(), labels[&s.body].as_str()))
+                    .map(|s| (labels[&s.face].as_str(), s.body.as_ref().map(|k| labels[k].as_str())))
                     .collect::<Vec<_>>();
                 if six_section::keeps_groups(&text, &groups) {
-                    return six_section::render(&text, &definitions);
+                    return six_section::render(&text, &definitions, &faces);
                 }
             } else if definitions.iter().all(|line| text.contains(line)) {
                 return text;
@@ -168,7 +185,7 @@ impl PromptBindState {
             text = render_tokenized_prompt(original, &labels);
         }
         if six_section {
-            six_section::render(&text, &definitions)
+            six_section::render(&text, &definitions, &faces)
         } else {
             format!("{}\n{text}", definitions.join("\n"))
         }
