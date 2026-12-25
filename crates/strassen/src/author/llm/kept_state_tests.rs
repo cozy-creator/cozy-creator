@@ -1374,16 +1374,21 @@ fn a_chat_that_grows_keeps_its_plan() {
     });
 }
 
-/// So long that a short answer needs more room.
-fn nearly_full() -> Vec<u32> {
-    (0..250).map(|i| 2 + (i * 5) % 29).collect()
+/// So long that a short answer needs more room, which `model` doesn't end before.
+fn nearly_full<'r>(model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
+    let mut prompts = (3..29).map(|k| (0..250).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
+    let goes_on = |ids: &Vec<u32>| {
+        let mut s = req.session("m");
+        say(model, req, &mut s, ids, 13, DraftPolicy::Off).unwrap().stop == StopReason::MaxTokens
+    };
+    prompts.find(goes_on).expect("a prompt with a long answer")
 }
 
 #[test]
 fn an_answer_goes_on_while_its_state_grows() {
     everywhere(|host, model| {
         with_request(host, |req| {
-            let prompt = nearly_full();
+            let prompt = nearly_full(model, req);
             let mut answers = [DraftPolicy::Off, DraftPolicy::Force(3)].map(|policy| {
                 let mut s = req.session("m");
                 let got = say(model, req, &mut s, &prompt, 13, policy).unwrap();
@@ -1457,10 +1462,11 @@ fn a_node_that_stays_as_it_was_is_noticed() {
         if !host.is_cuda_host() || !std::ptr::eq(model, &NO_ROWS) {
             return;
         }
+        let prompt = with_request(host, |req| nearly_full(model, req));
         host.session_mut().backend_mut().inject_node_left_as_it_was = true;
         with_request(host, |req| {
             let mut s = req.session("m");
-            let noticed = say(model, req, &mut s, &nearly_full(), 13, DraftPolicy::Off);
+            let noticed = say(model, req, &mut s, &prompt, 13, DraftPolicy::Off);
             let noticed = noticed.unwrap_err().to_string();
             assert!(noticed.contains("isn't what a new capture gives"), "{noticed}");
         });
