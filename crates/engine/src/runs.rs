@@ -2229,10 +2229,13 @@ impl Runs {
             memo,
             answer,
         );
-        if bound.is_err() {
+        if let Err(error) = bound {
             self.end(&self.service.engine.run_key(id));
+            // The machine stops: its next start prepares the run again (`Engine::interrupted`).
+            if !crate::journal::unwritten(&error) {
+                return Err(error.into());
+            }
         }
-        bound?;
         Ok(None)
     }
 
@@ -4891,9 +4894,11 @@ mod model_need_tests {
         // Trusted built-in catalog interactive entrypoints match identically at draft-time (`None`)
         // and bound-time (`Some(...)`).
         for (pkg, ep) in [
+            ("_/prompt-enhancer", "enhance"),
             ("_/qwen4", "ask"),
             ("_/qwen4", "caption"),
             ("_/qwen3.5", "ask"),
+            ("_/qwen3", "ask"),
         ] {
             assert_eq!(
                 effective_priority(RequestPriority::Interactive, pkg, ep, None),
@@ -5341,5 +5346,143 @@ mod model_need_tests {
             Source::Installation(alias) => assert_eq!(alias, "inst-local"),
             _ => panic!("local installation must win over Source::Release"),
         }
+
+        // 7. Native weightless built-in `_/prompt-enhancer/enhance` -> `_/qwen3.5/ask` defaults
+        //    `Source::Release.release` to the built-in's embedded release string (`cl-1496`,
+        //    `cl-1479`) and refuses undeclared built-ins.
+        let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
+        let pe_iface = pe.interface_value();
+        let gen_pe = "4".repeat(32);
+        write_wasm_gen(&gen_pe, "_/prompt-enhancer", pe.release, &pe_iface);
+        service
+            .engine
+            .bind_installation(Installation {
+                actor: "alice".into(),
+                alias: "inst-pe".into(),
+                generation: gen_pe.clone(),
+                package: "_/prompt-enhancer".into(),
+                release: pe.release.into(),
+                interface: serde_json::to_vec(&pe_iface).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        let pe_exec = {
+            let inv = crate::journal::Invocation {
+                package: "_/prompt-enhancer".into(),
+                generation: gen_pe.clone(),
+                module: pe.application.into(),
+                entrypoint: "enhance".into(),
+                input: json!({}),
+                parent: String::new(),
+                ..Default::default()
+            };
+            let accepted = service
+                .engine
+                .with_journal(|j| {
+                    j.accept_runs(
+                        "alice",
+                        vec![crate::journal::Accepting {
+                            id: "req-pe",
+                            digest: "req-pe",
+                            invocation: inv,
+                            objects: &[],
+                            spec: &[],
+                        }],
+                    )
+                })
+                .unwrap();
+            let exec = accepted.into_iter().next().unwrap().unwrap().0;
+            let key = service.engine.run_key(&exec.id);
+            runs.contexts.lock().unwrap().insert(
+                key,
+                RunContext {
+                    installation: "inst-pe".into(),
+                    ..Default::default()
+                },
+            );
+            exec
+        };
+        let q35_spec = runs
+            .child_spec(
+                "alice",
+                &pe_exec.id,
+                &ChildTarget {
+                    package: "_/qwen3.5".into(),
+                    application: "qwen3_5:app".into(),
+                    ..Default::default()
+                },
+                "ask",
+                json!({ "prompt": "a red panda" }),
+                vec![],
+                "d-pe-q35",
+                &[],
+            )
+            .expect("unpinned _/prompt-enhancer/enhance -> _/qwen3.5/ask must resolve cleanly");
+        let expected_q35_rel = api::builtins::find("_/qwen3.5").unwrap().release;
+        match q35_spec.source {
+            Source::Release { package, release, .. } => {
+                assert_eq!(package, "_/qwen3.5");
+                assert_eq!(release, expected_q35_rel);
+            }
+            _ => panic!("expected Source::Release for _/qwen3.5 child"),
+        }
+        let undeclared_err = runs
+            .child_spec(
+                "alice",
+                &pe_exec.id,
+                &ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() },
+                "image",
+                json!({}),
+                vec![],
+                "d-pe-bad",
+                &[],
+            )
+            .err()
+            .expect("undeclared built-in child from _/prompt-enhancer/enhance must be refused");
+        assert_eq!(undeclared_err.code, "child_undeclared");
+    }
+
+    #[test]
+    fn interactive_priority_allowlist_preserves_prompt_enhancer_and_child_llm_calls() {
+        use api::machine::RequestPriority;
+
+        let parent =
+            effective_priority(RequestPriority::Interactive, "_/prompt-enhancer", "enhance", None);
+        assert_eq!(parent, RequestPriority::Interactive);
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "prompt-enhancer@0.1.0",
+                "enhance",
+                None,
+            ),
+            RequestPriority::Interactive
+        );
+
+        // Child calls spawned from `_/prompt-enhancer/enhance` inherit `context.priority`
+        // and pass through `effective_priority(context.priority, callee_pkg, callee_ep, ...)`.
+        assert_eq!(
+            effective_priority(parent, "_/qwen4", "ask", None),
+            RequestPriority::Interactive
+        );
+        assert_eq!(
+            effective_priority(parent, "_/qwen3.5", "ask", None),
+            RequestPriority::Interactive
+        );
+
+        // Non-allowlisted packages still downgrade `Interactive` -> `Background`.
+        assert_eq!(
+            effective_priority(RequestPriority::Interactive, "_/flux.3-klein", "image", None),
+            RequestPriority::Background
+        );
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "acme/custom-enhancer",
+                "enhance",
+                None,
+            ),
+            RequestPriority::Background
+        );
     }
 }

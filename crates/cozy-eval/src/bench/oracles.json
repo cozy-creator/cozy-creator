@@ -53,10 +53,6 @@
     "supported_cases": ["birefnet", "remove_background"],
     "min_vram_gib": 8
   },
-  "upscale-models": {
-    "supported_cases": ["upscale", "upscale_image"],
-    "min_vram_gib": 8
-  },
   "qwen3": {
     "supported_cases": ["ask", "caption"],
     "min_vram_gib": 16

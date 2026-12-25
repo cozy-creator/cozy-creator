@@ -10,6 +10,7 @@ crates/platform/src/durable/private.rs
 crates/platform/src/durable/sealed.rs
 crates/platform/src/durable/sys/unix.rs
 crates/platform/src/durable/sys/windows.rs
+crates/platform/src/durable/torn/tests.rs
 crates/platform/src/gpu/apple.rs
 crates/platform/src/gpu/cuda.rs
 crates/platform/src/handles/unix.rs
@@ -34,6 +35,7 @@ crates/platform/src/watch/windows.rs
 crates/platform/tests/full_disk.rs
 crates/strassen-kernels/src/abi.rs
 crates/strassen/src/cuda_ffi.rs
+crates/strassen/src/cuda_ffi/graph_nodes.rs
 crates/strassen/src/metal_ffi.rs
 crates/strassen/src/nccl_ffi.rs
 crates/tensorfs/src/fetch/mod.rs

@@ -6,7 +6,7 @@ Demonstrates:
 3. Parallel candidate fan-out with `join_all` + typed `client.models.flux_3_klein.image(...)`
 4. Structured-JSON VLM judging (`ask_json`)
 5. Automatic RAII cleanup via `ScopedArtifact` (`with`) — host owns final cleanup
-6. Final 4K upscale (`upscale-models/upscale_image`)
+6. Final 4K upscale (`seedvr2/upscale_image`)
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def generate_hero_shot(
         [
             cozy.models.FLUX_3_KLEIN_IMAGE,
             cozy.models.QWEN4_ASK,
-            cozy.models.UPSCALE_MODELS_UPSCALE_IMAGE,
+            cozy.models.SEEDVR2_UPSCALE_IMAGE,
         ]
     )
 
@@ -92,11 +92,11 @@ def generate_hero_shot(
     if winning_ref is None:
         raise RuntimeError("Hero shot workflow produced no candidate drafts.")
 
-    upscale_req: cozy.models.UpscaleModelsUpscaleImageRequest = {
+    upscale_req: cozy.models.Seedvr2UpscaleImageRequest = {
         "image": winning_ref,
         "resolution": "2160p",
     }
-    with ctx.models.upscale_models.upscale_image(upscale_req, project=project) as final:
+    with ctx.models.seedvr2.upscale_image(upscale_req, project=project) as final:
         final.download(dest=output_path)
     return output_path
 

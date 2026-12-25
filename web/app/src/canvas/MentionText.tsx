@@ -4,14 +4,15 @@ import type { ToolField, Unused } from "../api/calcifer"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore } from "./CanvasStore"
+import { characterOf, resolveLook } from "./character/model"
 import { LET_GO, type LetGo } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { clampedSelectionPoint, dragScrollVelocity, findScrollContainer, wheelDeltaPx } from "./dragSelectScroll"
 import { Thumb } from "./Media"
 import { nameKey } from "./names"
-import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, stripRolePrefix, timecode } from "./ranges"
-import { chipWords, mentionsIn, slotDisplayLabel, slotFieldFor, withMentions } from "./text"
+import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, slotFieldKey, stripRolePrefix, timecode } from "./ranges"
+import { chipWords, isEditPlate, mentionsIn, slotDisplayLabel, slotFieldFor, withMentions } from "./text"
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
 import { isSelf, mentionFrom, NO_BARE_SELF } from "./versions"
@@ -512,6 +513,53 @@ interface Menu {
   range: Range
 }
 
+/** Hand-typed aliases can bypass the menu. Let Calcifer decide the final binding. */
+function targetWarning(store: CanvasStore, asset: string, text: string): string | undefined {
+  const fields = store.toolFieldsOf(asset)
+  const plate = fields.find(isEditPlate)
+  const targets = store.slotTargetsOf(asset)
+  const keyOf = (mention: string) => {
+    const raw = stripRolePrefix(normalizeAngleMention(mention))
+    const file = store.fileOf(mention, asset)
+    return file ? file.sha256 + raw.slice(rawBaseOf(raw).length) : nameKey(raw)
+  }
+  let edit: string | undefined
+  const selections = new Map<string, string>()
+  for (const mention of mentionsIn(text)) {
+    const role = mentionRoleOf(mention)
+    const face = role.kind === "slot" && role.key === "face" && !slotFieldFor(fields, "face")
+    if (face || role.kind === "reference") {
+      const said = store.mentionOf(mention, asset)
+      const character = said && characterOf(store.valueOf(said.name, "character"))
+      if (face && !character) return "Use Face with a Character that has a prepared Look."
+      if (said && character) {
+        const look = said.look ? resolveLook(character, said.look) : character.looks[0]
+        if (!look?.approved || said.number !== undefined || rangeOf(mention) || angleOf(mention)) return "Choose a prepared Look by name."
+        const selected = (face ? "face:" : "full:") + look.id
+        const previous = selections.get(said.name)
+        if (previous && previous !== selected) return "Choose one Look and use either Face or full references for " + said.name + "."
+        selections.set(said.name, selected)
+        continue
+      }
+    }
+    if (role.kind === "edit") {
+      if (edit && keyOf(edit) !== keyOf(mention)) return "Use one Edit target."
+      edit = mention
+    }
+    const slot = role.kind === "edit" ? plate : role.kind === "slot" ? slotFieldFor(fields, role.key) : undefined
+    if (!slot || slot.multiple) continue
+    const kind = store.kindOf(mention, asset)
+    const label = slotDisplayLabel(slot.field, fields)
+    if (kind && slot.accept && slot.accept !== "file" && slot.accept !== kind) {
+      return `${label} requires ${slot.accept === "video" ? "a video" : "an " + slot.accept}.`
+    }
+    const key = slotFieldKey(slot.field)
+    const bound = targets.get(key)
+    if (bound && keyOf(bound) !== keyOf(mention)) return `Choose one ${label} target. Remove the other selection or use the same take and range.`
+    targets.set(key, mention)
+  }
+}
+
 /**
  * Text with each `<name>` shown as a chip, and the file still holding plain text. Built with the DOM's text calls, so what anyone wrote
  * is never HTML. A chip means a name of this project, or a missing one when Calcifer says so; anything else in `<>` stays words.
@@ -572,6 +620,7 @@ export function MentionText({
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
   const told = useElement(asset)?.asset?.unused
   const unused = useMemo(() => (told ?? []).filter((one) => one.at === place), [told, place])
+  const warning = !literal && field?.type === "prompt" && value.includes("<") && targetWarning(store, asset, value)
   // Its box's LoRAs' trigger words, drawn where it says them, typed or appended (cl-968).
   const triggers = useTriggers(store, asset)
   const triggerKey = triggers.join("\u0000")
@@ -1273,6 +1322,7 @@ export function MentionText({
     const query = open ? (trailing ? `${open[1]}${trailing[1]}` : open[1]) : ""
     const roleKey = (mention: string) => nameKey(stripRolePrefix(normalizeAngleMention(mention)))
     const toolFields = store.toolFieldsOf(asset)
+    const plate = toolFields.find(isEditPlate)
     const currentMentions = mentionsIn(read(el))
     const existingEdit = currentMentions.find(isEditMention) ?? store.editTargetOf(asset)
     const existingEditKey = existingEdit ? roleKey(existingEdit) : null
@@ -1290,11 +1340,13 @@ export function MentionText({
             if (role.kind === "reference") return usable(field, kind)
             if (field?.type !== "prompt") return false
             if (role.kind === "edit") {
+              if (plate) return kind === "video" && !existingEdit && !existingSlots.has(plate.field)
               if (!usable(field, kind)) return false
               if (kind !== "image" && kind !== "video") return false
               return !existingEditKey || roleKey(name) === existingEditKey
             }
             const slot = slotFieldFor(toolFields, role.key)
+            if (role.key === "face" && !slot) return usable(field, "image")
             if (!slot) return false
             if (!kind || kind === "text") return false
             if (slot.accept && slot.accept !== "file" && kind !== slot.accept) return false
@@ -1681,6 +1733,7 @@ export function MentionText({
           onSave()
         }}
       />}
+      {warning && <p className="unsupported-note" role="alert">{warning}</p>}
       {!literal && <UnsupportedNote unused={unused} />}
     </>
   )

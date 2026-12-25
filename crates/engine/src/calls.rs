@@ -3343,6 +3343,37 @@ mod wasm_invocable_tests {
         )
         .expect("typed wasm child call to built-in package must pass schema_hash validation");
     }
+
+    #[test]
+    fn native_prompt_enhancer_exposes_declared_builtin_children_cl1496() {
+        let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
+        let pe_iface = pe.interface_value();
+        let native_gen = crate::catalog::Generation {
+            identity: "gen-pe-test".into(),
+            package: "_/prompt-enhancer".into(),
+            version: "0.1.0".into(),
+            application: "prompt_enhancer:app".into(),
+            native_executor: None,
+            dependencies: vec![],
+            interface: pe_iface.clone(),
+            source_digest: String::new(),
+            environment: String::new(),
+        };
+        let (_, callables) = invocables(&native_gen, "prompt_enhancer:app", &pe_iface, Some("enhance"), &[]);
+        let q4 = callables
+            .get(&("_/qwen4".into(), "ask".into()))
+            .and_then(Option::as_ref)
+            .expect("prompt-enhancer must expose declared _/qwen4.ask child");
+        assert_eq!(q4.application, "qwen4:app");
+        assert_eq!(q4.entrypoint, "ask");
+
+        let q35 = callables
+            .get(&("_/qwen3.5".into(), "ask".into()))
+            .and_then(Option::as_ref)
+            .expect("prompt-enhancer must expose declared _/qwen3.5.ask child");
+        assert_eq!(q35.application, "qwen3_5:app");
+        assert_eq!(q35.entrypoint, "ask");
+    }
 }
 
 #[cfg(test)]

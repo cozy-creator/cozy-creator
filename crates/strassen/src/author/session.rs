@@ -25,11 +25,11 @@ use crate::author::pipeline::{
 };
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
-use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
+use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::ExecTarget;
-use crate::exec::planner::{HardwareBudget, PlanLadder, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES};
+use crate::exec::planner::{CompiledPlan, HardwareBudget, PlanLadder, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES};
 use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
     SliceUndoRegion, StateSlot, StateSlotId,
@@ -604,6 +604,11 @@ pub struct AuthorSession {
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
+    /// What the last step held for activations and streamed weights, and the most that one of a language model did.
+    last_step_bytes: u64,
+    largest_lm_step_bytes: u64,
+    /// What the last step refused by [`Self::keep_loaded_weights`] needed beside the weights on the device.
+    lacked_room_bytes: Option<u64>,
     /// Strict leaf lock: never acquire `AuthorSession`/`DeviceTensorStore` locks while held.
     reusable_cache: Arc<Mutex<BoundedReusableCache>>,
     reusable_cache_hits: u64,
@@ -919,6 +924,9 @@ impl AuthorSession {
             executed_kernels: BTreeSet::new(),
             recorded_telemetry_plans: HashSet::new(),
             peak_plan_vram_bytes: 0,
+            last_step_bytes: 0,
+            largest_lm_step_bytes: 0,
+            lacked_room_bytes: None,
             reusable_cache,
             reusable_cache_hits: 0,
             reusable_cache_misses: 0,
@@ -1195,6 +1203,25 @@ impl AuthorSession {
         Ok(self.backend.alloc_zeroed_tensor(desc)?)
     }
 
+    /// [`Self::alloc_zeroed_tensor`] that [`Self::grow_tensor`] can make `reserve` bytes long.
+    pub fn alloc_zeroed_tensor_to_grow(
+        &mut self,
+        desc: TensorDesc,
+        reserve: u64,
+    ) -> AuthorResult<DeviceTensorId> {
+        Ok(self.backend.alloc_zeroed_tensor_to_grow(desc, reserve)?)
+    }
+
+    /// `handle`'s tensor with more rows along `axis`, zeros, where it lies; `None` if it can't.
+    pub fn grow_tensor(
+        &mut self,
+        handle: &DeviceTensorId,
+        desc: &TensorDesc,
+        axis: usize,
+    ) -> AuthorResult<Option<DeviceTensorId>> {
+        Ok(self.backend.grow_tensor(handle, desc, axis)?)
+    }
+
     pub fn readback_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<Vec<u8>> {
         Ok(self.backend.readback_tensor(handle)?)
     }
@@ -1463,6 +1490,10 @@ impl AuthorSession {
                 retained_pinned_bytes = summary.retained_pinned_bytes,
                 "AuthorSession::rebind_weights invalidated affected weight slots"
             );
+        }
+        if !same || rev != self.bound_store_revision {
+            self.largest_lm_step_bytes = 0;
+            self.lacked_room_bytes = None;
         }
         self.bound_store_revision = rev;
         self.bound_slot_revisions = new_slot_revs;
@@ -1769,6 +1800,7 @@ impl AuthorSession {
             output_bindings,
             allow_graph_capture,
             None,
+            false,
             None,
         )
     }
@@ -1782,6 +1814,7 @@ impl AuthorSession {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
         next: Option<usize>,
+        keep_weights: bool,
         parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
@@ -1796,7 +1829,7 @@ impl AuthorSession {
         });
         attentions.extend(ahead);
         if attentions.is_empty() {
-            return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent);
+            return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, keep_weights, parent);
         }
         let (engine, counters) = (Arc::clone(self.backend.engine()), telemetry::current_scope());
         std::thread::scope(|threads| {
@@ -1804,7 +1837,7 @@ impl AuthorSession {
                 let _counted = counters.as_ref().map(|counters| counters.enter());
                 build_plans(&engine, &attentions);
             });
-            self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent)
+            self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, keep_weights, parent)
         })
     }
 
@@ -1814,11 +1847,15 @@ impl AuthorSession {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
+        keep_weights: bool,
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
         let first_tier = start_tier.min(compiled.ladder.plans.len().saturating_sub(1));
+        if let Some(plan) = compiled.ladder.plans.get(first_tier).filter(|_| keep_weights) {
+            self.keep_loaded_weights(&compiled.graph, plan)?;
+        }
         if let Some(parent) = parent.as_deref_mut()
             && let Some(plan) = compiled.ladder.plans.get(first_tier)
         {
@@ -1862,6 +1899,9 @@ impl AuthorSession {
             Err(err) => return Err(err.into()),
         };
         self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
+        if let Some(plan) = compiled.ladder.plans.get(step_down.winning_tier_index) {
+            self.last_step_bytes = step_bytes(plan)?;
+        }
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
@@ -1875,6 +1915,32 @@ impl AuthorSession {
             step_down,
         };
         Ok((bound_out, receipt))
+    }
+
+    /// The last step was one of a language model's.
+    pub(super) fn note_lm_step(&mut self) {
+        self.largest_lm_step_bytes = self.largest_lm_step_bytes.max(self.last_step_bytes);
+    }
+
+    /// Refuses a step by `plan` if weights would have to leave the device for it, or for the language
+    /// model's other steps once its own are there.
+    fn keep_loaded_weights(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> AuthorResult<()> {
+        let bytes = self.backend.bytes_beside_weights(graph, plan, self.largest_lm_step_bytes)?;
+        if self.backend.weights_stay_beside(bytes) {
+            return Ok(());
+        }
+        self.lacked_room_bytes = Some(bytes);
+        Err(ExecError::OutOfMemory {
+            location: "a step that may push no weights off the device".to_owned(),
+            requested_bytes: self.backend.resident_pinned_bytes().saturating_add(bytes),
+            available_bytes: self.backend.memory_limit().unwrap_or(0),
+        }
+        .into())
+    }
+
+    /// Whether what [`Self::keep_loaded_weights`] last refused might fit by now.
+    pub(super) fn may_have_room_now(&self) -> bool {
+        self.lacked_room_bytes.is_none_or(|bytes| self.backend.weights_stay_beside(bytes))
     }
 
     /// Zero-allocation warm CUDA Graph single-token decode fast path: replays the exact last

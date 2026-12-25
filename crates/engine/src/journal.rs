@@ -647,6 +647,8 @@ pub(crate) struct Journal {
     durable: std::sync::Arc<platform::durable::Durable>,
     /// True in zero-trace mode where the journal lives exclusively in shared in-memory SQLite.
     in_memory: bool,
+    /// What its runs' histories have yet to take.
+    records: std::sync::Arc<crate::run_table::Records>,
 }
 
 /// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
@@ -703,25 +705,44 @@ pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
     use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
     let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
     match code {
-        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => io::Error::other(Unwritten(error.to_string())),
+        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => {
+            let why = match code {
+                Some(DiskFull) => FULL,
+                Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => HELD,
+                _ => FAILING,
+            };
+            io::Error::other(Unwritten { said: error.to_string(), why })
+        }
         _ => io::Error::other(error.to_string()),
     }
 }
 /// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later.
 #[derive(Debug)]
-pub(crate) struct Unwritten(String);
+pub(crate) struct Unwritten {
+    said: String,
+    /// What a run that waits for it waits for, in a person's words.
+    why: &'static str,
+}
+const HELD: &str = "waiting for another program, which has this machine's records open";
+const FULL: &str = "waiting for room: the disk is full";
+const FAILING: &str = "waiting for the disk, which can't be written to now";
 impl std::fmt::Display for Unwritten {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.said)
     }
 }
 impl std::error::Error for Unwritten {}
 pub(crate) fn unwritten(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<Unwritten>())
+    waits_for(error).is_some()
+}
+/// What a run waits for whose write was refused with `error`, if the same write may work later.
+pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
+    error.get_ref()?.downcast_ref::<Unwritten>().map(|unwritten| unwritten.why)
 }
 /// The error of a write that did not reach the journal's file.
 pub(crate) fn not_written(error: &io::Error) -> io::Error {
-    io::Error::other(Unwritten(error.to_string()))
+    let why = if error.kind() == io::ErrorKind::StorageFull { FULL } else { FAILING };
+    io::Error::other(Unwritten { said: error.to_string(), why })
 }
 /// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
@@ -732,7 +753,10 @@ pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error)
 /// `error`, said of `what`: [`Unwritten`] still, if it was.
 pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
     let said = format!("{what}: {error}");
-    if unwritten(error) { io::Error::other(Unwritten(said)) } else { io::Error::other(said) }
+    match waits_for(error) {
+        Some(why) => io::Error::other(Unwritten { said, why }),
+        None => io::Error::other(said),
+    }
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -1040,6 +1064,7 @@ impl Journal {
             workspace_id,
             durable: std::sync::Arc::new(durable),
             in_memory: false,
+            records: Default::default(),
         })
     }
 
@@ -1084,6 +1109,7 @@ impl Journal {
             workspace_id,
             durable: unflushed(),
             in_memory: true,
+            records: Default::default(),
         })
     }
 
@@ -1111,6 +1137,7 @@ impl Journal {
             workspace_id,
             durable: unflushed(),
             in_memory: true,
+            records: Default::default(),
         })
     }
 
@@ -1466,6 +1493,7 @@ impl Journal {
             workspace_id,
             durable: unflushed(),
             in_memory: true,
+            records: Default::default(),
         })
     }
 
@@ -1494,16 +1522,27 @@ impl Journal {
             workspace_id,
             durable: unflushed(),
             in_memory: true,
+            records: Default::default(),
         })
     }
 
     /// Whether run `id`'s record takes a write now, without waiting for a lock: found by a write that changes nothing.
     pub(crate) fn writable(&mut self, id: &str) -> io::Result<()> {
+        self.at_once(|journal| journal.connection.execute("UPDATE executions SET state=state WHERE id=?1", [id]).map(drop).map_err(db_error))
+    }
+    /// `f`, without waiting for a lock that another program has.
+    pub(crate) fn at_once<T>(&mut self, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         let wait: u64 = self.connection.pragma_query_value(None, "busy_timeout", |row| row.get(0)).map_err(db_error)?;
         self.connection.busy_timeout(std::time::Duration::ZERO).map_err(db_error)?;
-        let written = self.connection.execute("UPDATE executions SET state=state WHERE id=?1", [id]).map(drop).map_err(db_error);
+        let done = f(self);
         self.connection.busy_timeout(std::time::Duration::from_millis(wait)).map_err(db_error)?;
-        written
+        done
+    }
+    /// Its disk has room for 64 KiB more, or for all again.
+    #[cfg(test)]
+    pub(crate) fn full(&self, full: bool) -> io::Result<()> {
+        let pages: i64 = self.connection.pragma_query_value(None, "page_count", |row| row.get(0)).map_err(db_error)?;
+        self.connection.pragma_update_and_check(None, "max_page_count", if full { pages + 16 } else { 1 << 30 }, |_| Ok(())).map_err(db_error)
     }
     #[cfg(test)]
     pub(crate) fn give_up_after(&self, wait: std::time::Duration) -> io::Result<()> {
@@ -1520,7 +1559,7 @@ impl Journal {
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default() })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -2660,9 +2699,8 @@ impl Journal {
                 })
                 .collect::<io::Result<Vec<_>>>()
         });
-        let (accepted, committing) = (accepted?, std::time::Instant::now());
-        payloads.wait()?;
-        tx.commit().map_err(db_error)?;
+        let committing = std::time::Instant::now();
+        let accepted = Self::commit_naming(tx, accepted, payloads)?;
         // A slow acceptance, said by its parts (cl-1123): the database's write lock, its writes, or its payloads' wait for the disk.
         if began.elapsed() > std::time::Duration::from_millis(100) {
             tracing::info!(
@@ -3652,15 +3690,87 @@ impl Journal {
         change: impl FnOnce(&mut Execution) -> io::Result<bool>,
         also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
     ) -> io::Result<Execution> {
+        let (before, owed) = crate::project_objects::together(|| self.write_records(id));
+        let waits = before.is_ok();
+        // Its history takes nothing after its end, so the end isn't written before what it was asked to take.
+        let change = |record: &mut Execution| {
+            let ended = record.state.terminal();
+            let changed = change(record)?;
+            match before {
+                Err(unwritten) if !ended && record.state.terminal() => Err(unwritten),
+                _ => Ok(changed),
+            }
+        };
+        match waits {
+            true => self.commit(id, progress, change, also, owed),
+            false => self.at_once(|journal| journal.commit(id, progress, change, also, owed)),
+        }
+    }
+    /// Writes what run `id`'s history is yet to take (`Records`), in order, up to the first that can't be now.
+    pub(crate) fn write_records(&mut self, id: &str) -> io::Result<()> {
+        use crate::run_table::What;
+        let records = self.records.clone();
+        while let Some(record) = records.next(id) {
+            let (progress, at_ms) = (record.progress.as_ref(), record.at_ms);
+            let written = crate::private_io::within(record.private.clone(), || match &record.what {
+                What::Log(line) => self.append_log(id, progress, at_ms, line).map(drop),
+                What::PackageLog(line) => self.append_package_log(id, progress, at_ms, line).map(drop),
+                What::Call { child, body } => self.append_call(id, progress, at_ms, child, body).map(drop),
+                What::Measurements(bytes) => self.record_measurements(id, bytes),
+                What::Attention => self.apply_attention(id),
+            });
+            // Said in the machine's log, where nothing of a project's or an encrypted machine's goes (`private_io::warning`).
+            let why = |error: &io::Error| (!self.in_memory && record.private.is_none()).then(|| error.to_string());
+            match written {
+                Ok(()) => records.written(id, None),
+                Err(error) if unwritten(&error) => {
+                    let why = why(&error);
+                    records.back(id, record, why);
+                    return Err(error);
+                }
+                // The run is gone, or locked away with its project.
+                Err(error) if error.kind() == io::ErrorKind::NotFound || crate::sealed_vault::downcast_locked(&error).is_some() => records.written(id, None),
+                Err(error) => records.written(id, Some(why(&error))),
+            }
+        }
+        Ok(())
+    }
+    /// Where the records of its runs are asked for.
+    pub(crate) fn records(&self) -> std::sync::Arc<crate::run_table::Records> {
+        self.records.clone()
+    }
+    /// `update_with`'s transaction. `owed`: what was written for the run before it, on disk before this names more.
+    fn commit(
+        &mut self,
+        id: &str,
+        progress: Option<&ProgressSnapshot>,
+        change: impl FnOnce(&mut Execution) -> io::Result<bool>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
+        mut owed: crate::project_objects::Owed,
+    ) -> io::Result<Execution> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (record, payloads) = crate::project_objects::together(|| Self::transition(&tx, id, progress, change, also));
-        let record = record?;
-        payloads.wait()?;
-        tx.commit().map_err(db_error)?;
-        Ok(record)
+        Self::commit_naming(tx, record.and_then(|record| owed.wait().map(|()| record)), payloads)
+    }
+    /// `done`, once `tx` is committed. Its rows name `payloads`, which are on disk before them, and go again if the journal took no row.
+    fn commit_naming<T>(tx: rusqlite::Transaction<'_>, done: io::Result<T>, mut payloads: crate::project_objects::Owed) -> io::Result<T> {
+        let error = match done.and_then(|done| payloads.wait().map(|()| done)) {
+            Ok(done) => match tx.commit().map_err(db_error) {
+                Ok(()) => return Ok(done),
+                // A failing disk may have the rows all the same, and the next start would read them: their payloads stay.
+                Err(error) if !matches!(waits_for(&error), Some(HELD | FULL)) => return Err(error),
+                Err(error) => error,
+            },
+            Err(error) => {
+                drop(tx);
+                error
+            }
+        };
+        payloads.take_back();
+        Err(error)
     }
     fn transition(
         tx: &rusqlite::Transaction<'_>,
@@ -3770,9 +3880,10 @@ impl Journal {
         &mut self,
         id: &str,
         progress: Option<&ProgressSnapshot>,
+        at_ms: i64,
         line: &[u8],
     ) -> io::Result<u64> {
-        self.append_entry("INSERT INTO run_logs(execution,sequence,at_ms,record) VALUES(?1,?2,?3,?4)", id, progress, line)
+        self.append_entry("INSERT INTO run_logs(execution,sequence,at_ms,record) VALUES(?1,?2,?3,?4)", id, progress, at_ms, line)
     }
     /// A package's log line on a root run's log while the log holds fewer than
     /// `PACKAGE_LOG_LINES` lines and the line fits in `PACKAGE_LOG_BYTES`; past that, one
@@ -3781,6 +3892,7 @@ impl Journal {
         &mut self,
         root: &str,
         progress: Option<&ProgressSnapshot>,
+        at_ms: i64,
         line: &[u8],
     ) -> io::Result<bool> {
         let (lines, bytes): (u64, u64) = self
@@ -3792,7 +3904,7 @@ impl Journal {
             )
             .map_err(db_error)?;
         if lines < PACKAGE_LOG_LINES && bytes + line.len() as u64 <= PACKAGE_LOG_BYTES {
-            self.append_log(root, progress, line)?;
+            self.append_log(root, progress, at_ms, line)?;
             return Ok(true);
         }
         let noticed: bool = self
@@ -3806,7 +3918,7 @@ impl Journal {
         if noticed {
             return Ok(false);
         }
-        self.append_log(root, progress, PACKAGE_LOG_DROPPED)?;
+        self.append_log(root, progress, at_ms, PACKAGE_LOG_DROPPED)?;
         Ok(true)
     }
     /// A call of the run applied its attention pin: the pin is the root run's, whichever call
@@ -3833,6 +3945,7 @@ impl Journal {
         if pin.is_empty() || !record.invocation.parent.is_empty() || record.state.terminal() {
             return Ok(());
         }
+        self.write_records(id)?;
         let applied: bool = self
             .connection
             .query_row(
@@ -3846,13 +3959,14 @@ impl Journal {
         }
         let text = format!("attention pin {pin} was never applied");
         let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text}))?;
-        self.append_log(id, progress, &line).map(drop)
+        self.append_log(id, progress, timestamp(), &line).map(drop)
     }
     fn append_entry(
         &mut self,
         insert: &str,
         id: &str,
         progress: Option<&ProgressSnapshot>,
+        at_ms: i64,
         entry: &[u8],
     ) -> io::Result<u64> {
         let record = self.update_with(
@@ -3860,7 +3974,7 @@ impl Journal {
             progress,
             |record| Ok(!record.state.terminal()),
             |tx, record| {
-                tx.execute(insert, params![id, record.revision as i64, timestamp(), write_payload(tx, id, &format!("log:{}", record.revision), entry)?])
+                tx.execute(insert, params![id, record.revision as i64, at_ms, write_payload(tx, id, &format!("log:{}", record.revision), entry)?])
                     .map_err(db_error)?;
                 tx.execute("INSERT OR REPLACE INTO run_log_lengths(execution,sequence,length) VALUES(?1,?2,?3)", params![id, record.revision as i64, entry.len() as i64]).map_err(db_error)?;
                 if entry == PACKAGE_LOG_DROPPED { tx.execute("INSERT OR IGNORE INTO package_log_dropped(execution) VALUES(?1)", [id]).map_err(db_error)?; }
@@ -3876,6 +3990,7 @@ impl Journal {
         &mut self,
         id: &str,
         progress: Option<&ProgressSnapshot>,
+        at_ms: i64,
         call: &str,
         body: &[u8],
     ) -> io::Result<Option<u64>> {
@@ -3899,7 +4014,7 @@ impl Journal {
                 appended = true;
                 tx.execute(
                     "INSERT INTO run_calls(execution,sequence,at_ms,call,record) VALUES(?1,?2,?3,?4,?5)",
-                    params![id, record.revision as i64, timestamp(), call, write_payload(tx, id, &format!("call:{}", record.revision), body)?],
+                    params![id, record.revision as i64, at_ms, call, write_payload(tx, id, &format!("call:{}", record.revision), body)?],
                 )
                 .map_err(db_error)?;
                 Ok(())
@@ -4511,7 +4626,7 @@ mod tests {
         let flushed = project("SELECT MAX(sequence) FROM payloads");
         journal.connection.execute("VACUUM INTO ?1", [behind.join(FILE).to_str().unwrap()]).unwrap();
         assert!(journal.claim(&id, 1).unwrap());
-        let told = journal.append_log(&id, None, b"{}").unwrap();
+        let told = journal.append_log(&id, None, 0, b"{}").unwrap();
         drop(journal);
 
         // The machine journal behind its observers.
@@ -4875,5 +4990,76 @@ mod tests {
         let times_uncapped = journal.run_times(&fn_key, 5, 0).unwrap();
         assert_eq!(times_uncapped.len(), 1);
         assert_eq!(times_uncapped[0].ms, 12_000.0);
+    }
+
+    #[test]
+    fn is_ephemeral_execution_covers_vlm_official_rewriters_and_prompt_enhancer() {
+        let exec_of = |package: &str, entrypoint: &str| Execution {
+            id: "1".into(),
+            idempotency_key: "k".into(),
+            invocation: Invocation {
+                package: package.into(),
+                entrypoint: entrypoint.into(),
+                ..Invocation::default()
+            },
+            submission: None,
+            state: State::Completed,
+            revision: 1,
+            accepted_at_ms: 0,
+            finished_at_ms: 0,
+            acceptance_boot_id: String::new(),
+            revision_ceiling: 1,
+            attempt: 1,
+            waiting_reason: None,
+            waiting: None,
+            place: None,
+            process: None,
+            cancel_actor: None,
+            canceled_before_acceptance: false,
+            completed_units: 0,
+            progress: None,
+            progress_at_ms: 0,
+            running_revision: 1,
+            starting_at_ms: 0,
+            started_at_ms: 0,
+            executed_ms: 0,
+            width: 1,
+            fetched: None,
+            needs: None,
+            size: None,
+            executor: None,
+            result: None,
+            pending_completion: None,
+            failure: None,
+            memo: CallMemo::default(),
+        };
+
+        for (pkg, ep) in [
+            ("_/prompt-enhancer", "enhance"),
+            ("prompt-enhancer@0.1.0", "enhance"),
+            ("_/qwen3.5", "ask"),
+            ("qwen3.5@0.2.0", "ask"),
+            ("_/qwen3.5", "caption"),
+            ("_/qwen4", "ask"),
+            ("_/qwen3", "caption"),
+            ("_/flux.3-klein", "quantize"),
+        ] {
+            assert!(
+                is_ephemeral_execution(&exec_of(pkg, ep)),
+                "expected {pkg}/{ep} to be ephemeral"
+            );
+        }
+
+        for (pkg, ep) in [
+            ("_/flux.3-klein", "image"),
+            ("_/minimax-h3-image", "generate"),
+            ("_/qwen4", "write"),
+            ("_/qwen3.5", "write"),
+        ] {
+            assert!(
+                !is_ephemeral_execution(&exec_of(pkg, ep)),
+                "expected {pkg}/{ep} NOT to be ephemeral"
+            );
+        }
     }
 }

@@ -36,6 +36,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
     "qwen-image-2/image",
@@ -56,7 +57,6 @@ pub const ALL_TARGETS: &[&str] = &[
     "relayvsr/upscale",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
-    "upscale-models/upscale_image",
 ];
 
 /// Every canonical target with package/function/internal metadata (sorted).
@@ -200,6 +200,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         internal: false,
     },
     TargetSpec {
+        target: "prompt-enhancer/enhance",
+        package: "prompt-enhancer",
+        function: "enhance",
+        internal: false,
+    },
+    TargetSpec {
         target: "qwen-image-2/generate",
         package: "qwen-image-2",
         function: "generate",
@@ -319,12 +325,6 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         function: "upscale_image",
         internal: false,
     },
-    TargetSpec {
-        target: "upscale-models/upscale_image",
-        package: "upscale-models",
-        function: "upscale_image",
-        internal: false,
-    },
 ];
 
 /// Look up a built-in [`TargetSpec`] by its exact canonical `package/function` target string.
@@ -398,6 +398,12 @@ pub mod p_h3_image {
     pub const UPSCALE: &str = "p-h3-image/upscale";
 }
 
+/// Canonical endpoint targets for `_/prompt-enhancer`.
+pub mod prompt_enhancer {
+    pub const PACKAGE: &str = "prompt-enhancer";
+    pub const ENHANCE: &str = "prompt-enhancer/enhance";
+}
+
 /// Canonical endpoint targets for `_/qwen-image-2`.
 pub mod qwen_image_2 {
     pub const PACKAGE: &str = "qwen-image-2";
@@ -446,10 +452,4 @@ pub mod seedvr2 {
     pub const PACKAGE: &str = "seedvr2";
     pub const UPSCALE: &str = "seedvr2/upscale";
     pub const UPSCALE_IMAGE: &str = "seedvr2/upscale_image";
-}
-
-/// Canonical endpoint targets for `_/upscale-models`.
-pub mod upscale_models {
-    pub const PACKAGE: &str = "upscale-models";
-    pub const UPSCALE_IMAGE: &str = "upscale-models/upscale_image";
 }

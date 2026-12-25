@@ -22,7 +22,7 @@ import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
 import { makes, makingRun, valuesOf, watched } from "./shown"
 import { shouldShowRenderButton } from "./takeOrder"
-import { mentionsIn, type Row, rowsIn } from "./text"
+import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
 import { WhenOff, whenOff } from "./When"
 import "./FocusParameters.css"
@@ -827,7 +827,7 @@ export function ControlRow({ name, field, view, focus, named, framed }: { name: 
   const peers = lookupTool(tools, view.asset?.tool, view.asset?.kind)?.fields ?? []
   return (
     <WhenOff why={whenOff(field, peers, (peer) => store.valueOf(name, peer))}>
-      <FieldControl name={name} field={field} bound={topBound(store, name, field.field)} view={view} place={field.field} label={field.label} focus={focus} named={named} block={!framed} framed={framed} />
+      <FieldControl name={name} field={field} bound={topBound(store, name, field.field)} view={view} place={field.field} label={isEditPlate(field) ? "Edit source" : field.label} focus={focus} named={named} block={!framed} framed={framed} />
     </WhenOff>
   )
 }

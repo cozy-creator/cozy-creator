@@ -812,6 +812,7 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
         ));
     }
     api::calcifer::machine_set(&ask.on)?;
+    let _ = resolve_direct_run_enhancer_mode(ask, api.machines.prompt_enhancer())?;
     let candidates_machines = crate::placement::candidates(
         api,
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
@@ -895,8 +896,14 @@ async fn auto_jobs(api: &Arc<Api>, ask: &RunRequest, on: &On) -> Result<(Vec<Pla
     Ok((jobs, scoped.len()))
 }
 
-/// Keeps what the routing run under `route_key` rents for, beside its plan, before that run is asked: `kept_auto_jobs` reads it.
-async fn keep_auto_jobs(api: &Arc<Api>, project: Option<&str>, route_key: &str, jobs: &[Placing]) -> Result<(), Error> {
+/// Keeps what the routing or enhancer run under `route_key` rents for, beside its plan, before
+/// that run is asked: `kept_auto_jobs` reads it.
+pub(crate) async fn keep_auto_jobs(
+    api: &Arc<Api>,
+    project: Option<&str>,
+    route_key: &str,
+    jobs: &[Placing],
+) -> Result<(), Error> {
     let body = serde_json::to_vec(jobs).map_err(|e| Error::internal("auto_jobs_encode", e.to_string()))?;
     let answer = crate::store::Answer { digest: String::new(), status: 200, content_type: "application/json".into(), body };
     let key = auto_jobs_key(route_key);
@@ -906,9 +913,15 @@ async fn keep_auto_jobs(api: &Arc<Api>, project: Option<&str>, route_key: &str, 
     }
 }
 
-/// The jobs a routing run's rental serves, read from `runs`, where that run is; none for any other run.
+/// The jobs a routing or direct-run enhancer rental serves, read from `runs`, where that run is;
+/// none for any other run.
 pub(crate) fn kept_auto_jobs(runs: &crate::store::RunStore<'_>, run: &str) -> crate::store::Result<Option<Vec<Placing>>> {
-    let Some(key) = runs.key(run)?.filter(|key| key.starts_with(AUTO_ROUTE)) else { return Ok(None) };
+    let Some(key) = runs
+        .key(run)?
+        .filter(|key| key.starts_with(AUTO_ROUTE) || key.starts_with("vlm-"))
+    else {
+        return Ok(None);
+    };
     let kept = match runs {
         crate::store::RunStore::Maintenance(store) => store.answer(&auto_jobs_key(&key))?,
         crate::store::RunStore::Project(store) => store.answer(&auto_jobs_key(&key))?,
@@ -918,6 +931,32 @@ pub(crate) fn kept_auto_jobs(runs: &crate::store::RunStore<'_>, run: &str) -> cr
 
 fn auto_jobs_key(route_key: &str) -> String {
     format!("{route_key}:jobs")
+}
+
+/// Whether an internal `vlm-*` enhancer call under `key` already carries target-run rental specs
+/// (`keep_auto_jobs`) so `prepare_scoped` must NOT let weightless `instead_of_renting` divert an
+/// outer `--on new` / `--gpus N` run onto an unsuitable existing machine (`cl-1496`).
+async fn has_kept_vlm_jobs(api: &Arc<Api>, project: Option<&str>, key: &str) -> bool {
+    if !key.starts_with("vlm-") {
+        return false;
+    }
+    let jobs_key = auto_jobs_key(key);
+    match project {
+        Some(project) => api
+            .projects
+            .store(api, project)
+            .await
+            .ok()
+            .and_then(|store| store.answer(&jobs_key).ok().flatten())
+            .is_some(),
+        None => api
+            .calcifer
+            .maintenance_store()
+            .answer(&jobs_key)
+            .ok()
+            .flatten()
+            .is_some(),
+    }
 }
 
 enum AutoStep {
@@ -1180,6 +1219,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         store.admit_new_work().map_err(|error| refused(error.into()))?;
     }
     api::calcifer::machine_set(&ask.on)?;
+    // Validate `--rewriter` upfront for `For::Quote`, `For::Estimate`, and `For::Run` alike so
+    // an invalid rewriter flag refuses before placement, quoting, or rental provisioning (`cl-1496`).
+    let direct_enhancer_mode =
+        resolve_direct_run_enhancer_mode(ask, api.machines.prompt_enhancer())?;
     let candidates = crate::placement::candidates(
         api,
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
@@ -1345,6 +1388,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let mut placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
     let one = purpose == For::Run && matches!(on, On::Machine(_));
+    let consider_instead_of_renting = should_consider_instead_of_renting(&on, ask.gpus)
+        && !has_kept_vlm_jobs(api, ask.project.as_deref(), key).await;
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
@@ -1383,7 +1428,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             offers = offered;
         }
-        Resolved::Release { .. } if should_consider_instead_of_renting(&on, ask.gpus) => {
+        Resolved::Release { .. } if consider_instead_of_renting => {
             let run = Weighed { project: ask.project.as_deref(), hub: &hub, read: resolved.package(), function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
             if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
                 // Not what was asked: said as a warning, which every client shows.
@@ -1397,6 +1442,130 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     api::calcifer::local_usable(&submit.on.to_string())?;
     if purpose == For::Run && !remote_inputs.is_empty() {
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
+    }
+    // Bug 1 (`cl-1496`): honor `--rewriter` / `--no-enhance` (and Settings `calcifer.prompt_enhancer`)
+    // on direct `cozy run` invocations during execution (never during quotes, estimates, warming,
+    // quantize, or internal plain calls).
+    if purpose == For::Run
+        && ask.warm.is_none()
+        && !ask.recipes
+        && !ask.plain
+        && !interface.runs_recipes(callable)
+    {
+        if direct_enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
+            && !callable.no_enhance
+            && !crate::enhance::is_non_enhanced_package(package)
+            && crate::project::binder::primary_prompt_field(callable).is_some()
+        {
+            let eligible = ::api::builtins::find(package).is_some()
+                || interface.prompt_guide.is_some()
+                || ask.rewriter.is_some();
+            if eligible
+                && let Some(mut payload_map) = submit
+                    .spec
+                    .payload
+                    .as_ref()
+                    .and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok())
+                && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, &payload_map)
+            {
+                // Ensure any local-path reference images attached via `cozy run` (`submit.inputs`)
+                // are held in Calcifer's staged file store so the enhancer run can resolve their
+                // `sha256:...` digests even when they were not uploaded through `ask.paths`.
+                hold_staged_prompt_images(api, submit.project.as_deref(), &canonical, &submit.inputs)
+                    .await;
+                let made = direct_run_made_models(&submit.spec.models);
+                // When `--on new` is requested (and no existing machine beat renting above), pass
+                // `[submit.on]` + `submit.agreed` + `Placing::of(&submit.spec)` so Calcifer rents
+                // ONE pod sized for the target model, runs enhancement on it, and reuses that same
+                // pod for the target run instead of silently routing to an unintended machine.
+                let enhance_on = match &submit.on {
+                    On::Machine(_) | On::New(_) => vec![submit.on.clone()],
+                    _ => ask.on.clone(),
+                };
+                let (enhance_agreed, rent_for_jobs) = if matches!(submit.on, On::New(_)) {
+                    (
+                        submit.agreed.clone(),
+                        vec![Placing::of(&submit.spec)],
+                    )
+                } else {
+                    (None, Vec::new())
+                };
+                let outcome = api
+                    .enhancer
+                    .enhance_canonical(
+                        api,
+                        crate::enhance::EnhanceRequest {
+                            package,
+                            entrypoint: &callable.name,
+                            model_target: &named,
+                            callable,
+                            interface: Some(interface),
+                            made: &made,
+                            canonical: &canonical,
+                            mode: direct_enhancer_mode,
+                            project_id: submit.project.as_deref(),
+                            on: enhance_on,
+                            hub: hub.clone(),
+                            agreed: enhance_agreed,
+                            rent_for_jobs,
+                            speculative: false,
+                            force: false,
+                            hard_fail: false,
+                            cancel: None,
+                        },
+                    )
+                    .await?;
+                // Reuse a newly rented `--on new` pod on BOTH `Enhanced` and `Skipped` outcomes so
+                // a failed/empty enhancement never causes `submit` to double-rent a second GPU pod,
+                // while `rented_new` guarantees we never divert onto an unrelated existing machine.
+                let (rented_machine, rented_new) = match &outcome {
+                    crate::enhance::EnhanceOutcome::Enhanced(res) if !res.reused => {
+                        (res.executed_machine.as_deref(), res.rented_new)
+                    }
+                    crate::enhance::EnhanceOutcome::Skipped {
+                        executed_machine,
+                        rented_new,
+                        ..
+                    } => (executed_machine.as_deref(), *rented_new),
+                    _ => (None, false),
+                };
+                if matches!(submit.on, On::New(_))
+                    && rented_new
+                    && let Some(machine) = rented_machine
+                    && api.machines.gone(machine).is_none()
+                {
+                    submit.on = On::Machine(machine.to_owned());
+                    submit.spec.gpus = 0;
+                }
+                match outcome {
+                    crate::enhance::EnhanceOutcome::Enhanced(res) => {
+                        if crate::enhance::apply_enhanced_prompt_to_payload(
+                            callable,
+                            &mut payload_map,
+                            &res.prompt,
+                        ) {
+                            let canonical_json =
+                                bind::json_object(&payload_map);
+                            submit.spec.payload = Some(canonical_json);
+                            notes.push(Note {
+                                level: NoteLevel::Info,
+                                message: format!(
+                                    "Prompt enhanced by {} ({}).",
+                                    res.rewriter_label, res.rewriter
+                                ),
+                            });
+                        }
+                    }
+                    crate::enhance::EnhanceOutcome::Skipped { note, .. } => {
+                        notes.push(Note {
+                            level: NoteLevel::Warning,
+                            message: note,
+                        });
+                    }
+                    crate::enhance::EnhanceOutcome::Off => {}
+                }
+            }
+        }
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
     // for it, go where named, warned.
@@ -1485,6 +1654,115 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
         None => format!("{chosen} would finish it {here}, {than}, so the run goes there and nothing new is rented."),
     };
     Some((chosen, said, offers))
+}
+
+/// Resolves the effective prompt enhancer mode for a direct `cozy run` request, honoring
+/// `--no-enhance` first, then explicit `--rewriter <mode|target>`, then global Settings (`cl-1496`).
+pub(crate) fn resolve_direct_run_enhancer_mode(
+    ask: &RunRequest,
+    global: ::api::canonical_prompt::EnhancerMode,
+) -> Result<::api::canonical_prompt::EnhancerMode, Error> {
+    if ask.no_enhance {
+        return Ok(::api::canonical_prompt::EnhancerMode::Off);
+    }
+    if let Some(raw) = ask
+        .rewriter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ::api::canonical_prompt::EnhancerMode::parse_lenient(raw).ok_or_else(|| {
+            Error::new(
+                Kind::Usage,
+                "rewriter_invalid",
+                format!(
+                    "`--rewriter`: expected \"qwen4\", \"official\", \"native\", \"off\", or a package target \"<org>/<pkg>/<fn>\" (got {raw:?})"
+                ),
+            )
+        });
+    }
+    Ok(global)
+}
+
+/// Ensures any local-path image inputs bound into `submit.inputs` are held in Calcifer's staged
+/// file store before dispatching the enhancer run, so `_/prompt-enhancer/enhance` can resolve
+/// their `sha256:...` digests even when `cozy run` read local paths directly (`cl-1496`).
+async fn hold_staged_prompt_images(
+    api: &Arc<Api>,
+    project_id: Option<&str>,
+    canonical: &::api::canonical_prompt::CanonicalPrompt,
+    inputs: &[StagedInput],
+) {
+    let paths: Vec<(::api::ids::Digest, std::path::PathBuf)> = canonical
+        .media
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"))
+        .filter_map(|m| {
+            let digest: ::api::ids::Digest = m.asset.parse().ok()?;
+            let staged = inputs.iter().find(|s| s.digest == digest)?;
+            Some((digest, staged.path.clone()))
+        })
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let api_hold = api.clone();
+    let project = project_id.map(str::to_owned);
+    let scope_root = crate::private_io::current().map(|scope| scope.storage.view_root);
+    let _ = tokio::task::spawn_blocking(move || {
+        for (digest, path) in paths {
+            let already_held = match scope_root.as_deref() {
+                Some(root) => files::held_for(root, &digest).is_some(),
+                None => files::held(&digest).is_some(),
+            };
+            if already_held {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                let _ = match project.as_deref() {
+                    Some(proj) => files::hold_in(&api_hold, proj, &bytes),
+                    None => files::hold(&bytes),
+                };
+            }
+        }
+    })
+    .await;
+}
+
+/// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
+/// by `EnhancerService` for official upsampler slot overrides (`model.expander=...`).
+fn direct_run_made_models(
+    models: &[v1::ModelChoice],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut slot_map = serde_json::Map::new();
+    for choice in models {
+        let leaf = ::api::model_ref::slot_leaf(&choice.parameter);
+        if leaf.is_empty() {
+            continue;
+        }
+        let reference = if !choice.manifest.is_empty() {
+            choice.manifest.clone()
+        } else if !choice.model.is_empty() {
+            let base = if choice.release.is_empty() {
+                choice.model.clone()
+            } else {
+                format!("{}@{}", choice.model, choice.release)
+            };
+            if choice.components.is_empty() {
+                base
+            } else {
+                format!("{base}:{}", choice.components.join(","))
+            }
+        } else {
+            continue;
+        };
+        slot_map.insert(leaf.to_owned(), serde_json::Value::String(reference));
+    }
+    let mut made = serde_json::Map::new();
+    if !slot_map.is_empty() {
+        made.insert("models".into(), serde_json::Value::Object(slot_map));
+    }
+    made
 }
 
 /// Where a run that names no machine is resolved and described: this computer's, on an OS that runs models itself; on another, a
@@ -3241,6 +3519,8 @@ mod tests {
             ("sdxl/image", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
             ("SDXL/image@1.0.0", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
             ("flux-2/image", "http://127.0.0.1:9", "FLUX.2 Klein isn't in this version of Cozy; use flux.3-klein/image instead"),
+            ("upscale-models/upscale_image", hub_origin.as_str(), "DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"),
+            ("upscale-dat2/upscale_image@0.1.0", "http://127.0.0.1:9", "DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"),
         ] {
             let ask = RunRequest { target: target.into(), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
             let refused = priced(&api, ask).await.expect_err(target);
@@ -3300,6 +3580,110 @@ mod tests {
 
         machines.close();
         calcifer.close();
+    }
+
+    #[test]
+    fn direct_run_honors_rewriter_and_no_enhance_flags_cl1496() {
+        use ::api::canonical_prompt::EnhancerMode;
+        use super::resolve_direct_run_enhancer_mode;
+
+        // 1. `--no-enhance` always forces Off (even when global is Qwen4 or `--rewriter` is set).
+        let no_enh = RunRequest {
+            target: "flux.3-klein/image".into(),
+            no_enhance: true,
+            rewriter: Some("qwen4".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_direct_run_enhancer_mode(&no_enh, EnhancerMode::Qwen4).unwrap(),
+            EnhancerMode::Off
+        );
+
+        // 2. Explicit `--rewriter` overrides global setting across built-in and custom package targets.
+        for (raw, expected) in [
+            ("qwen4", EnhancerMode::Qwen4),
+            ("native", EnhancerMode::Official),
+            ("official", EnhancerMode::Official),
+            ("off", EnhancerMode::Off),
+            ("raw", EnhancerMode::Off),
+            (
+                "acme/my-enhancer/enhance",
+                EnhancerMode::Custom("acme/my-enhancer/enhance".into()),
+            ),
+        ] {
+            let ask = RunRequest {
+                target: "flux.3-klein/image".into(),
+                rewriter: Some(raw.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_direct_run_enhancer_mode(&ask, EnhancerMode::Off).unwrap(),
+                expected,
+                "rewriter={raw}"
+            );
+        }
+
+        // 3. Invalid `--rewriter` (including 2-segment Hub checkpoint refs) refuses loudly with `rewriter_invalid`.
+        for bad_raw in ["not-a-valid-rewriter", "qwen/qwen3.5-9b"] {
+            let bad = RunRequest {
+                target: "flux.3-klein/image".into(),
+                rewriter: Some(bad_raw.into()),
+                ..Default::default()
+            };
+            let err = resolve_direct_run_enhancer_mode(&bad, EnhancerMode::Qwen4).unwrap_err();
+            assert_eq!(err.code, "rewriter_invalid", "bad_raw={bad_raw}");
+        }
+
+        // 4. Absent flags inherit global `calcifer.prompt_enhancer`.
+        let default_ask = RunRequest {
+            target: "flux.3-klein/image".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_direct_run_enhancer_mode(&default_ask, EnhancerMode::Official).unwrap(),
+            EnhancerMode::Official
+        );
+
+        // 5. Structured prompt compilation + write-back preserves references on direct `cozy run`.
+        let klein_iface = ::api::builtins::find("flux.3-klein")
+            .expect("flux.3-klein builtin")
+            .interface();
+        let klein_call = klein_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .expect("image callable");
+        let mut payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "prompt": {
+                    "text": "Put image 1 on a skateboard",
+                    "references": [{
+                        "key": "hero",
+                        "role": "reference",
+                        "type": "image",
+                        "file": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    }]
+                },
+                "aspect_ratio": "16:9"
+            }),
+        )
+        .unwrap();
+        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload)
+            .expect("compile_bound_prompt extracts structured prompt");
+        assert_eq!(canonical.prompt, "Put image 1 on a skateboard");
+        assert_eq!(canonical.media.len(), 1);
+        assert_eq!(canonical.media[0].label, "image 1");
+        assert_eq!(canonical.aspect_ratio.as_deref(), Some("16:9"));
+        assert!(crate::enhance::apply_enhanced_prompt_to_payload(
+            klein_call,
+            &mut payload,
+            "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
+        ));
+        assert_eq!(
+            payload["prompt"]["text"],
+            "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
+        );
+        assert_eq!(payload["prompt"]["references"].as_array().unwrap().len(), 1);
     }
 }
 

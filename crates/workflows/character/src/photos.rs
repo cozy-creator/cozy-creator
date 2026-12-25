@@ -1,6 +1,7 @@
 use super::{CROP, CropInput, ask, invalid};
 use cozy_plugin_spec::StagedMedia;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::prelude::*;
 
 pub(super) struct Views {
@@ -12,7 +13,7 @@ pub(super) struct Views {
 
 const ONE_PERSON: &str = "Use photos of the same person with one clear foreground subject in each. Crop group photos before adding them.";
 const SELECT: &str = r#"Check every photo. Each must show one clear foreground person and all must show the same person. Ignore indistinct distant bystanders. If two people compete in a photo or identity is uncertain, set ambiguous to true. Otherwise choose the best clear face, the widest useful view for clothing and the clearest relaxed and smiling faces. Number photos from 1. Use 0 for missing expressions. Only JSON {"ambiguous":false,"face":1,"body":1,"neutral":0,"smile":1}."#;
-const LOCATE: &str = r#"Count prominent foreground people. Only if there is one give a tight rectangle around the head including hair and chin but not shoulders. Use coordinates from 0 to 1000 relative to image width and height. Report the visible expression as neutral, smile or other. Only JSON {"people":1,"head":[xmin,ymin,xmax,ymax],"expression":"smile"}."#;
+const LOCATE: &str = r#"Count prominent foreground people. If there is one, give a tight rectangle around the head including hair and chin but not shoulders. Otherwise use [0,0,0,0] and other. Use coordinates from 0 to 1000 relative to image width and height. Report the visible expression as neutral, smile or other. Only JSON {"people":1,"head":[xmin,ymin,xmax,ymax],"expression":"smile"}."#;
 
 #[derive(Deserialize)]
 struct Selection {
@@ -26,27 +27,39 @@ struct Selection {
 #[derive(Deserialize)]
 struct Head {
     people: usize,
-    head: Option<[f64; 4]>,
+    head: [f64; 4],
     expression: String,
 }
 
-// Some local vision models wrap a JSON response in a fence or one-element array.
+// The vision model also knows a generic bbox_2d dialect. Constrain decoding
+// to the fields the caller consumes, including count and expression.
+fn head_schema() -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "people":{"type":"integer","minimum":0},
+            "head":{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":4,"maxItems":4},
+            "expression":{"type":"string","enum":["neutral","smile","other"]}
+        },
+        "required":["people","head","expression"],"additionalProperties":false
+    })
+}
+
+fn selection_schema(count: usize) -> Value {
+    let index = json!({"type":"integer","minimum":0,"maximum":count});
+    json!({
+        "type":"object",
+        "properties":{
+            "ambiguous":{"type":"boolean"},
+            "face":index,"body":index,"neutral":index,"smile":index
+        },
+        "required":["ambiguous","face","body","neutral","smile"],"additionalProperties":false
+    })
+}
+
 fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
-    let text = text.trim();
-    let json = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text);
-    let mut reply =
-        serde_json::from_str::<serde_json::Value>(json).map_err(|_| invalid(ONE_PERSON))?;
-    if let Some(items) = reply.as_array_mut() {
-        if items.len() != 1 {
-            return Err(invalid(ONE_PERSON));
-        }
-        reply = items.remove(0);
-    }
-    serde_json::from_value(reply).map_err(|_| invalid(ONE_PERSON))
+    serde_json::from_str(text)
+        .map_err(|_| invalid("The vision model returned an incomplete photo analysis. Try again."))
 }
 
 fn crop_box(source: &Image, bounds: [f64; 4]) -> Result<CropInput> {
@@ -95,7 +108,7 @@ pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views>
     } else {
         req.stage("Checking the reference photos");
         let ids = sources.iter().map(Image::staged_ref).collect::<Vec<_>>();
-        parse(&ask(req, &ids, SELECT).await?)?
+        parse(&ask(req, &ids, SELECT, Some(selection_schema(count))).await?)?
     };
     if chosen.ambiguous
         || chosen.face == 0
@@ -115,11 +128,12 @@ pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views>
         }
         let photo = &sources[index - 1];
         req.stage("Locating the face");
-        let found: Head = parse(&ask(req, &[photo.staged_ref()], LOCATE).await?)?;
+        let found: Head =
+            parse(&ask(req, &[photo.staged_ref()], LOCATE, Some(head_schema())).await?)?;
         if found.people != 1 {
             return Err(invalid(ONE_PERSON));
         }
-        let region = crop_box(photo, found.head.ok_or_else(|| invalid(ONE_PERSON))?)?;
+        let region = crop_box(photo, found.head)?;
         let crop = req.spawn(CROP, region).await?;
         // The sharpest head may show a different smile from the selected expression.
         // Prefer a confirmed expression pick over an incidental match.

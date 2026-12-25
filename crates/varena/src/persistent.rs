@@ -4,7 +4,8 @@
 //! - **Small allocations (`<= 1 MiB`)**: size-classed 2 MiB VMM slabs (`4 KiB .. 1 MiB`).
 //!   Each slab holds one physical handle and a VA range.
 //! - **Large allocations (`> 1 MiB`, i.e. `>= 2 MiB` physical)**: dedicated VMM VA reservation
-//!   backed by exact 2 MiB physical handles (`align_up(bytes, 2 MiB)`).
+//!   backed by one physical handle (`align_up(bytes, 2 MiB)`). It may reserve more addresses than
+//!   it maps, to grow in place later, by one more handle each time.
 //! - A completed retirement may satisfy the next compatible allocation. Empty backing is
 //!   charged until trim, pressure, or a miss returns it to CUDA before expanding the pool.
 //! - **Stream-fenced `drop_on_stream(ptr, stream)`**: records a `CUevent` on `stream` (plus any
@@ -194,12 +195,35 @@ struct LiveSmallAlloc {
     extra_streams: Vec<u64>,
 }
 
-struct LiveLargeAlloc {
+/// Dedicated addresses, with memory mapped from their start on.
+struct LargeRange {
     va: u64,
-    physical_bytes: usize,
+    reserved_bytes: usize,
+    /// The handles mapped one after another, and the bytes of each.
+    parts: Vec<(u64, usize)>,
+}
+
+impl LargeRange {
+    fn physical_bytes(&self) -> usize {
+        self.parts.iter().map(|&(_, bytes)| bytes).sum()
+    }
+}
+
+struct LiveLargeAlloc {
+    range: LargeRange,
     requested_bytes: usize,
-    handles: Vec<u64>,
     extra_streams: Vec<u64>,
+}
+
+/// What a live allocation needs to hold more bytes at its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Growth {
+    /// It has the room, and now counts it.
+    Done,
+    /// This much more memory, mapped with [`PersistentPool::extend_large`].
+    Map(usize),
+    /// Another address.
+    Move,
 }
 
 enum PendingKind {
@@ -207,11 +231,7 @@ enum PendingKind {
         slab_id: u64,
         slot_idx: usize,
     },
-    Large {
-        va: u64,
-        physical_bytes: usize,
-        handles: Vec<u64>,
-    },
+    Large(LargeRange),
 }
 
 struct PendingFree {
@@ -256,7 +276,8 @@ pub struct PersistentPoolStats {
     pub idle_mapped_bytes: usize,
     /// Reuses of an empty slab or dedicated range without a new driver mapping.
     pub mapping_reuses: u64,
-    /// Physical handles installed since creation, counting each granule once.
+    /// Physical handles installed since creation: one for each slab and each dedicated range, and one
+    /// more each time a range grew.
     pub maps: u64,
     /// Physical handles unmapped since creation.
     pub unmaps: u64,
@@ -287,8 +308,8 @@ pub(crate) struct PersistentPool {
     slabs_by_class: [Vec<u64>; SIZE_CLASSES.len()],
     live_small: HashMap<u64, LiveSmallAlloc>,
     live_large: HashMap<u64, LiveLargeAlloc>,
-    /// Fenced VA and handles only. Never retain a prior owner's stream set or logical length.
-    idle_large: Vec<(u64, Vec<u64>)>,
+    /// Never retain a prior owner's stream set or logical length.
+    idle_large: Vec<LargeRange>,
     mapping_reuses: u64,
     maps: u64,
     unmaps: u64,
@@ -327,7 +348,7 @@ impl PersistentPool {
                 PendingKind::Small { slab_id, .. } => {
                     self.slabs.get(slab_id).map_or(0, |s| s.slot_size)
                 }
-                PendingKind::Large { physical_bytes, .. } => *physical_bytes,
+                PendingKind::Large(range) => range.physical_bytes(),
             })
             .fold(0usize, usize::saturating_add);
         let quarantined_bytes = self
@@ -343,12 +364,12 @@ impl PersistentPool {
                 .values()
                 .filter(|s| s.is_completely_free())
                 .count()
+                * self.granularity)
                 + self
                     .idle_large
                     .iter()
-                    .map(|(_, handles)| handles.len())
-                    .sum::<usize>())
-                * self.granularity,
+                    .map(LargeRange::physical_bytes)
+                    .sum::<usize>(),
             mapping_reuses: self.mapping_reuses,
             maps: self.maps,
             unmaps: self.unmaps,
@@ -369,6 +390,7 @@ impl PersistentPool {
     pub(crate) fn try_alloc_mapped(
         &mut self,
         bytes: usize,
+        reserve_bytes: usize,
         allow_idle: bool,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> Option<u64> {
@@ -378,20 +400,16 @@ impl PersistentPool {
                 return None;
             }
             let physical_bytes = align_up(req, self.granularity).ok()?;
-            let i = self.idle_large.iter().rposition(|(va, handles)| {
-                handles.len() * self.granularity == physical_bytes
-                    && !is_nccl_pinned(*va, physical_bytes)
+            let i = self.idle_large.iter().rposition(|range| {
+                range.physical_bytes() == physical_bytes
+                    && range.reserved_bytes >= reserve_bytes
+                    && !is_nccl_pinned(range.va, physical_bytes)
             })?;
-            let (va, handles) = self.idle_large.swap_remove(i);
+            let range = self.idle_large.swap_remove(i);
+            let va = range.va;
             self.live_large.insert(
                 va,
-                LiveLargeAlloc {
-                    va,
-                    physical_bytes,
-                    requested_bytes: req,
-                    handles,
-                    extra_streams: Vec::new(),
-                },
+                LiveLargeAlloc { range, requested_bytes: req, extra_streams: Vec::new() },
             );
             self.live_bytes = self.live_bytes.saturating_add(req);
             self.mapping_reuses += 1;
@@ -498,41 +516,79 @@ impl PersistentPool {
         Ok(va)
     }
 
-    /// Install a freshly allocated large allocation (`> 1 MiB`) backed by exact 2 MiB physical
-    /// handles mapped contiguously into a dedicated VMM VA reservation.
+    /// Install a freshly allocated large allocation (`> 1 MiB`) backed by ONE physical handle, mapped
+    /// into a dedicated VMM VA reservation of at least `reserve_bytes`. Ranges are only ever reused
+    /// and released whole, and each driver call costs about as much for 2 MiB as for 50 (`cr-519`).
     pub(crate) fn install_large_alloc(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         bytes: usize,
-        handles: Vec<u64>,
+        reserve_bytes: usize,
+        physical_bytes: usize,
+        handle: u64,
     ) -> Result<u64> {
-        let gran = self.granularity;
-        let physical_bytes = handles.len() * gran;
-        let va = backend.reserve_va(physical_bytes)?;
-        for (idx, &h) in handles.iter().enumerate() {
-            let chunk_va = va + (idx * gran) as u64;
-            if let Err(err) = backend.map(chunk_va, gran, h) {
-                for prev in 0..idx {
-                    let _ = backend.unmap(va + (prev * gran) as u64, gran);
-                }
-                let _ = backend.free_va(va, physical_bytes);
-                return Err(err);
-            }
+        let reserved_bytes = align_up(reserve_bytes, self.granularity)?.max(physical_bytes);
+        let va = backend.reserve_va(reserved_bytes)?;
+        if let Err(err) = backend.map(va, physical_bytes, handle) {
+            let _ = backend.free_va(va, reserved_bytes);
+            return Err(err);
         }
         self.mapped_bytes = self.mapped_bytes.saturating_add(physical_bytes);
-        self.maps += handles.len() as u64;
+        self.maps += 1;
         self.live_bytes = self.live_bytes.saturating_add(bytes);
         self.live_large.insert(
             va,
             LiveLargeAlloc {
-                va,
-                physical_bytes,
+                range: LargeRange { va, reserved_bytes, parts: vec![(handle, physical_bytes)] },
                 requested_bytes: bytes,
-                handles,
                 extra_streams: Vec::new(),
             },
         );
         Ok(va)
+    }
+
+    /// Lets the live allocation at `ptr` hold `bytes`, or says what that takes.
+    pub(crate) fn grow(&mut self, ptr: u64, bytes: usize) -> Result<Growth> {
+        let (room, reserved, requested) = if let Some(a) = self.live_small.get_mut(&ptr) {
+            let room = self.slabs.get(&a.slab_id).map_or(0, |s| s.slot_size);
+            (room, room, &mut a.requested_bytes)
+        } else if let Some(a) = self.live_large.get_mut(&ptr) {
+            (a.range.physical_bytes(), a.range.reserved_bytes, &mut a.requested_bytes)
+        } else {
+            return Err(Error::Invalid("grow on unknown persistent pointer"));
+        };
+        let physical = align_up(bytes, self.granularity)?;
+        if bytes <= room {
+            self.live_bytes += bytes.saturating_sub(*requested);
+            *requested = bytes.max(*requested);
+            Ok(Growth::Done)
+        } else if physical <= reserved {
+            Ok(Growth::Map(physical - room))
+        } else {
+            Ok(Growth::Move)
+        }
+    }
+
+    /// Maps `handle` right after what the allocation at `ptr` has.
+    pub(crate) fn extend_large(
+        &mut self,
+        backend: &Arc<dyn VmmBackend>,
+        ptr: u64,
+        handle: u64,
+        bytes: usize,
+    ) -> Result<()> {
+        let Some(LiveLargeAlloc { range, .. }) = self.live_large.get_mut(&ptr) else {
+            return Err(Error::Invalid("extend on unknown persistent pointer"));
+        };
+        let mapped = range.physical_bytes();
+        if mapped + bytes > range.reserved_bytes {
+            return Err(Error::Invalid("extend past the reserved addresses"));
+        }
+        backend.map(ptr + mapped as u64, bytes, handle)?;
+        range.parts.push((handle, bytes));
+        self.mapped_bytes = self.mapped_bytes.saturating_add(bytes);
+        self.maps += 1;
+        Ok(())
     }
 
     /// Record an additional consumer `stream` on a live allocation so `drop_on_stream` fences
@@ -560,7 +616,7 @@ impl PersistentPool {
             PendingKind::Small { slab_id, .. } => {
                 self.slabs.get(slab_id).map_or(0, |s| s.slot_size)
             }
-            PendingKind::Large { physical_bytes, .. } => *physical_bytes,
+            PendingKind::Large(range) => range.physical_bytes(),
         };
         // Note: For `Small`, `slab.outstanding_slots` intentionally stays > 0 and `slot_idx` is
         // never pushed back into `free_slots` so neither the slot nor its backing 2 MiB slab can
@@ -602,12 +658,12 @@ impl PersistentPool {
                 });
             }
         }
-        if let Some(alloc) = self.live_large.get(&ptr)
-            && is_nccl_pinned(alloc.va, alloc.physical_bytes)
+        if let Some(LiveLargeAlloc { range, .. }) = self.live_large.get(&ptr)
+            && is_nccl_pinned(range.va, range.physical_bytes())
         {
             return Err(Error::NcclPinned {
-                va: alloc.va,
-                bytes: alloc.physical_bytes,
+                va: range.va,
+                bytes: range.physical_bytes(),
             });
         }
 
@@ -622,14 +678,7 @@ impl PersistentPool {
             )
         } else if let Some(alloc) = self.live_large.remove(&ptr) {
             self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            (
-                PendingKind::Large {
-                    va: alloc.va,
-                    physical_bytes: alloc.physical_bytes,
-                    handles: alloc.handles,
-                },
-                alloc.extra_streams,
-            )
+            (PendingKind::Large(alloc.range), alloc.extra_streams)
         } else {
             return Err(Error::Invalid("free on unknown persistent pointer"));
         };
@@ -746,9 +795,7 @@ impl PersistentPool {
                 let ptr = s.va + (*slot_idx * s.slot_size) as u64;
                 is_nccl_pinned(ptr, s.slot_size)
             }),
-            PendingKind::Large {
-                va, physical_bytes, ..
-            } => is_nccl_pinned(*va, *physical_bytes),
+            PendingKind::Large(range) => is_nccl_pinned(range.va, range.physical_bytes()),
         }
     }
 
@@ -865,7 +912,7 @@ impl PersistentPool {
                         0
                     }
                 }
-                PendingKind::Large { physical_bytes, .. } => *physical_bytes,
+                PendingKind::Large(range) => range.physical_bytes(),
             };
             entry.waiters_in_flight = entry.waiters_in_flight.saturating_add(1);
             selected.push(PendingWaitEntry {
@@ -1023,7 +1070,7 @@ impl PersistentPool {
                     slab.free_slots.push(slot_idx);
                 }
             }
-            PendingKind::Large { va, handles, .. } => self.idle_large.push((va, handles)),
+            PendingKind::Large(range) => self.idle_large.push(range),
         }
     }
 
@@ -1031,27 +1078,23 @@ impl PersistentPool {
     fn release_idle_range(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
-        va: u64,
-        handles: Vec<u64>,
+        range: LargeRange,
     ) -> Result<()> {
-        let bytes = handles.len() * self.granularity;
         let release = || {
-            for (idx, &h) in handles.iter().enumerate() {
-                backend.unmap(va + (idx * self.granularity) as u64, self.granularity)?;
-                backend.release_physical(h)?;
+            let mut at = range.va;
+            for &(handle, bytes) in &range.parts {
+                backend.unmap(at, bytes)?;
+                backend.release_physical(handle)?;
+                at += bytes as u64;
             }
-            backend.free_va(va, bytes)
+            backend.free_va(range.va, range.reserved_bytes)
         };
         if let Err(err) = release() {
-            self.quarantine(PendingKind::Large {
-                va,
-                physical_bytes: bytes,
-                handles,
-            });
+            self.quarantine(PendingKind::Large(range));
             return Err(err);
         }
-        self.mapped_bytes -= bytes;
-        self.unmaps += handles.len() as u64;
+        self.mapped_bytes -= range.physical_bytes();
+        self.unmaps += range.parts.len() as u64;
         Ok(())
     }
 
@@ -1075,7 +1118,12 @@ impl PersistentPool {
             }
             if let Some(slab) = self.slabs.remove(&id) {
                 self.slabs_by_class[class_idx].retain(|&sid| sid != id);
-                if let Err(err) = self.release_idle_range(backend, slab.va, vec![slab.handle]) {
+                let range = LargeRange {
+                    va: slab.va,
+                    reserved_bytes: slab.physical_bytes,
+                    parts: vec![(slab.handle, slab.physical_bytes)],
+                };
+                if let Err(err) = self.release_idle_range(backend, range) {
                     first_err.get_or_insert(err);
                 }
             }
@@ -1083,18 +1131,18 @@ impl PersistentPool {
         // Prefer smaller ranges for a limited request. Full drains never need sorting.
         if target_bytes < before && before - self.mapped_bytes < target_bytes {
             self.idle_large
-                .sort_unstable_by_key(|(_, handles)| std::cmp::Reverse(handles.len()));
+                .sort_unstable_by_key(|range| std::cmp::Reverse(range.physical_bytes()));
         }
         for i in (0..self.idle_large.len()).rev() {
             if before - self.mapped_bytes >= target_bytes {
                 break;
             }
-            let (va, handles) = &self.idle_large[i];
-            if is_nccl_pinned(*va, handles.len() * self.granularity) {
+            let range = &self.idle_large[i];
+            if is_nccl_pinned(range.va, range.physical_bytes()) {
                 continue;
             }
-            let (va, handles) = self.idle_large.swap_remove(i);
-            if let Err(err) = self.release_idle_range(backend, va, handles) {
+            let range = self.idle_large.swap_remove(i);
+            if let Err(err) = self.release_idle_range(backend, range) {
                 first_err.get_or_insert(err);
             }
         }

@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
-use crate::cuda_ffi::{InitProof, PinnedCounter, RawUninitPinnedHostBuf, StreamHandle, UninitByteSlice};
-use crate::raw_weights::{global_pageable_bounce_pool, read_exact_at_uninit_via_pageable_bounce};
+use crate::cuda_ffi::{InitProof, PinnedCounter, RamToLock, StreamHandle, UninitByteSlice};
+use crate::exec::{cancel, dma_stage::READERS};
 
 /// Blocks the copy kernel runs on, as in SGLang.
 pub(super) const COPY_BLOCKS: i32 = 256;
@@ -21,18 +21,19 @@ pub(super) struct HostExperts {
     reported: AtomicU32,
 }
 
+fn refused(detail: String) -> ExecError {
+    ExecError::Backend { context: "experts in RAM".into(), detail }
+}
+
 fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Result<InitProof, ExecError> {
-    let refused = |detail: String| ExecError::Backend { context: "experts in RAM".into(), detail };
     let len = dst.len();
     let spans = match from {
         LoadedWeightBytes::ReadonlyArc(a) => return Ok(dst.copy_from(&(**a).as_ref()[at..][..len])),
-        LoadedWeightBytes::Owned(v) => return Ok(dst.copy_from(&v[at..][..len])),
         LoadedWeightBytes::Spans { adapters: Some(a), .. } => {
             return Err(refused(format!("{} is adapted, which only the card can do", a.name())));
         }
         LoadedWeightBytes::Spans { spans, .. } => spans,
     };
-    let mut bounce = global_pageable_bounce_pool().checkout(len);
     let (mut at, mut left, mut done) = (at, dst, InitProof::empty());
     for span in spans {
         if at >= span.len() {
@@ -43,8 +44,7 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
         let (now, rest) = left.split_at(n);
         let read = match span {
             WeightSpan::FileSlice { file, offset, .. } => {
-                read_exact_at_uninit_via_pageable_bounce(file, offset + at as u64, now, bounce.as_mut_vec())
-                    .map_err(|e| refused(e.to_string()))?
+                now.read_exact_at(file, offset + at as u64).map_err(|e| refused(e.to_string()))?
             }
             WeightSpan::Inline(bytes) => now.copy_from(&bytes[at..][..n]),
             WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
@@ -52,6 +52,49 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
         (at, left, done) = (0, rest, done.combine(read));
     }
     if left.is_empty() { Ok(done) } else { Err(refused("the file ends early".into())) }
+}
+
+/// Reads the experts from `first` on, as many as `left` holds with `stride` bytes for each. `parts` have a length for each
+/// expert.
+fn read_from(
+    first: usize,
+    parts: &[(LoadedWeightBytes, usize)],
+    stride: usize,
+    mut left: UninitByteSlice<'_>,
+) -> Result<InitProof, ExecError> {
+    let mut done = InitProof::empty();
+    for expert in first..first + left.len() / stride {
+        cancel::check()?;
+        let (mut slot, rest) = left.split_at(stride);
+        for (data, len) in parts {
+            let (part, after) = slot.split_at(*len);
+            done = done.combine(read_at(data, expert * len, part)?);
+            slot = after;
+        }
+        done = done.combine(slot.zero());
+        left = rest;
+    }
+    Ok(done)
+}
+
+/// [`read_from`] the first one, by several threads.
+fn fill(parts: &[(LoadedWeightBytes, usize)], stride: usize, all: UninitByteSlice<'_>) -> Result<InitProof, ExecError> {
+    let each = (all.len() / stride).div_ceil(READERS);
+    std::thread::scope(|threads| {
+        let (mut readers, mut left, mut first) = (Vec::new(), all, 0);
+        while !left.is_empty() {
+            let bytes = (each * stride).min(left.len());
+            let (now, rest) = left.split_at(bytes);
+            let read = cancel::carried(move || read_from(first, parts, stride, now));
+            let reader = std::thread::Builder::new().name("expert-reader".into()).spawn_scoped(threads, read);
+            readers.push(reader.map_err(|e| refused(e.to_string()))?);
+            (left, first) = (rest, first + each);
+        }
+        readers.into_iter().try_fold(InitProof::empty(), |done, reader| {
+            let read = reader.join().unwrap_or_else(|_| Err(refused("a reader panicked".into())))?;
+            Ok(done.combine(read))
+        })
+    })
 }
 
 /// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read. Idle page-locked weights go first.
@@ -70,10 +113,7 @@ pub(super) fn make_way_in_ram(bytes: usize) -> Result<(), ExecError> {
 fn no_ram(bytes: usize) -> ExecError {
     let budget = crate::raw_weights::global_pinned_host_budget();
     let (used, limit) = (budget.used_bytes(), budget.limit_bytes());
-    ExecError::Backend {
-        context: "experts in RAM".into(),
-        detail: format!("the experts need {bytes} bytes of page-locked RAM; {used} of {limit} are in use"),
-    }
+    refused(format!("the experts need {bytes} bytes of page-locked RAM; {used} of {limit} are in use"))
 }
 
 /// Reads all experts of a layer into page-locked RAM, and makes room for its slots, all empty. Returns the bytes on the
@@ -101,24 +141,9 @@ pub(super) fn load(
     let stride = slots.stride as usize;
     let bytes = stride * experts;
     let budget = crate::raw_weights::global_pinned_host_budget();
-    let raw = RawUninitPinnedHostBuf::try_alloc_budgeted(cuda.driver_arc(), bytes, budget)
-        .map_err(|e| map_strassen_err(name, bytes as u64, e))?
-        .ok_or_else(|| no_ram(bytes))?;
-    let (buf, ()) = raw.try_init_proven(|mut left| {
-        let mut done = InitProof::empty();
-        for expert in 0..experts {
-            crate::exec::cancel::check()?;
-            let (mut slot, rest) = left.split_at(stride);
-            for (data, len) in &parts {
-                let (part, after) = slot.split_at(*len);
-                done = done.combine(read_at(data, expert * len, part)?);
-                slot = after;
-            }
-            done = done.combine(slot.zero());
-            left = rest;
-        }
-        Ok::<_, ExecError>(((), done))
-    })?;
+    let mut ram = RamToLock::try_alloc(bytes, budget).ok_or_else(|| no_ram(bytes))?;
+    let filled = fill(&parts, stride, ram.as_uninit())?;
+    let buf = ram.lock(cuda.driver_arc(), filled).map_err(|e| map_strassen_err(name, bytes as u64, e))?;
 
     let stream = cuda.compute_stream();
     let err = |e| map_strassen_err(name, slots.room.bytes, e);
@@ -126,7 +151,7 @@ pub(super) fn load(
     let room = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), end + tail, stream).map_err(err)?;
     let at = room.ptr_at(end).map_err(err)?;
     cuda.driver_arc().memset_d8_on_stream(at, 0, tail, stream).map_err(err)?;
-    let mut held = PinnedWeightBuf::owned(room, None, false, None, None, None, false);
+    let mut held = PinnedWeightBuf::owned(Arc::new(room), None, false, None, None, None, false);
     let without_slot = PinnedCounter::new(cuda.driver_arc()).map_err(err)?;
     let (slots, stride) = (slots.count, slots.stride);
     held.experts = Some(HostExperts { buf, slots, experts, stride, without_slot, reported: AtomicU32::new(0) });

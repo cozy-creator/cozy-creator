@@ -47,7 +47,7 @@ pub const DEFAULT_CAPTION_PROMPT: &str = "Say what this shows, in one or two pla
 pub const DEFAULT_LLM_MODEL_SLOT: &str = "model";
 /// Default output token ceiling ("Adequate Output Length" across modern reasoning models) when a
 /// request leaves `max_tokens` unset.
-pub const DEFAULT_MAX_TOKENS: u32 = 32_768;
+pub const DEFAULT_MAX_TOKENS: u32 = strassen::author::llm::MAX_ANSWER_TOKENS;
 /// Canonical inline media placeholder token interleaved 1:1 with attached [`Media`] handles.
 pub const MEDIA_MARKER: &str = "<__media__>";
 

@@ -111,7 +111,7 @@
 .character-draft .tb {
   justify-self: start;
 }
-.character-focus :is(textarea, input:not([hidden]), select) {
+.character-focus :is(textarea, input:not([hidden])) {
   padding: 8px 10px;
   background: var(--well);
   border: 1px solid var(--line);

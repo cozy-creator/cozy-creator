@@ -44,6 +44,7 @@ pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod media_refs;
 mod character;
+mod video_timeline;
 #[cfg(test)]
 mod character_tests;
 mod view;
@@ -1358,15 +1359,23 @@ fn owes_work(root: &FsPath) -> bool {
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
 pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(), Error> {
     let project = store.project();
-    let mut walking = project.walking.lock().expect("walking lock");
-    if !*walking {
-        owe_unsent(store)?;
-    }
-    if project.folder.lock()?.owes() {
-        walk_under(api, project, &mut walking);
-    }
-    drop(walking);
+    carry_on(api, store, &mut project.walking.lock().expect("walking lock"))?;
     chat_work::go_on(api, project);
+    Ok(())
+}
+
+/// What `store`'s project owes goes on if no walk of it is going: its Calcifer was started since, or its last walk stopped with an error.
+/// The new walk takes each job in afresh, as nothing follows what the last one had begun.
+fn carry_on(api: &Arc<Api>, store: &journal::ProjectStore, walking: &mut bool) -> Result<(), Error> {
+    if *walking {
+        return Ok(());
+    }
+    let project = store.project();
+    owe_unsent(store)?;
+    *project.walker.lock().expect("walker lock") = Walker::default();
+    if project.folder.lock()?.owes() {
+        walk_under(api, project, walking);
+    }
     Ok(())
 }
 
@@ -2152,7 +2161,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
     state.covered = covered;
     state.unsent = project.unsent.lock().expect("unsent lock").clone();
     state.warnings.extend(project.said.lock().expect("said lock").drain(..).map(ProjectWarning::of_project));
-    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).map(ProjectWarning::of_project));
+    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).chain(vault::damaged_logs(&project.folder.dir)).map(ProjectWarning::of_project));
     copy_told(&project.root);
     Ok(Json(state))
 }
@@ -3555,7 +3564,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         !seen.is_disjoint(&asked_of)
     };
     let asked_as = |i: usize| {
-        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| api.machines.prompt_enhancer().as_str());
+        let default_rewriter = api.machines.prompt_enhancer();
+        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| default_rewriter.as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
         let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
@@ -3675,6 +3685,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     // The gate, then `walking`, then the writer: its read first, so the writes under `walking` are granted beside it and never queue.
     let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let mut walking = project.walking.lock().expect("walking lock");
+    let store = api.calcifer.project_store(&project.id)?;
+    carry_on(api, &store, &mut walking).map_err(Refusal)?;
     let joined = *walking;
     // Bind the receipt to concrete jobs under the admission lock. A new
     // same-name job on a later board must never be silently adopted.
@@ -3683,10 +3695,12 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     if receipt || join {
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
-        let store = api.calcifer.project_store(&project.id)?;
-        let stopping = |pending: &Pending| pending.run > 0 && store.run_by_number(pending.run).ok().flatten().is_none_or(|run| run.cancel_requested);
-        for (key, pending) in walk.pending.extract_if(.., |_, pending| stopping(pending)) {
-            board.jobs.retain(|job| job.id != pending.job_of(&key));
+        for (key, pending) in std::mem::take(&mut walk.pending) {
+            if pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested) {
+                board.jobs.retain(|job| job.id != pending.job_of(&key));
+            } else {
+                walk.pending.insert(key, pending);
+            }
         }
         takes = match receipt {
             true => actions::bind(&mut ask, &doc, &board, &walk, &mut lines).map_err(Refusal)?,
@@ -6814,6 +6828,7 @@ impl Walk {
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
                 && callable.allows_prompt_enhancement()
+                && !crate::enhance::is_non_enhanced_package(&package.name)
             {
                 let iface = package.interface();
                 let eligible = ::api::builtins::find(&package.name).is_some()
@@ -6862,6 +6877,7 @@ impl Walk {
                                         on: target.on.clone(),
                                         hub: target.hub.clone(),
                                         agreed: None,
+                                        rent_for_jobs: Vec::new(),
                                         speculative: false,
                                         force: false,
                                         hard_fail: false,
@@ -6881,7 +6897,7 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}

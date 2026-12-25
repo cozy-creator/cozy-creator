@@ -75,6 +75,7 @@ use strassen::DenoiseGeometry;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
 use strassen::{Error, Result};
+use strassen_model::LazyResource;
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -240,7 +241,6 @@ struct LoadFields {
     regime: &'static str,
     slots: usize,
     has_vae: bool,
-    has_tokenizer: bool,
     has_text_encoder: bool,
 }
 
@@ -269,7 +269,7 @@ struct LoadedSlot {
     #[allow(dead_code)]
     snapshot_path: Option<PathBuf>,
     store_path: Option<PathBuf>,
-    tokenizers: BTreeMap<String, Arc<Tokenizer>>,
+    tokenizers: BTreeMap<String, Arc<LazyResource<Tokenizer>>>,
 }
 
 /// Owned snapshot of a [`LoadedSlot`] passed into [`run_prepared_plugin_invoke`] (for both
@@ -280,7 +280,7 @@ struct OwnedBoundSlot {
     role: SlotRole,
     component: Option<String>,
     store_path: Option<PathBuf>,
-    tokenizers: BTreeMap<String, Arc<Tokenizer>>,
+    tokenizers: BTreeMap<String, Arc<LazyResource<Tokenizer>>>,
 }
 
 impl OwnedBoundSlot {
@@ -444,13 +444,12 @@ impl LoadedConstruction {
     /// Return the primary `"tokenizer"` discovered across bound slots in deterministic role
     /// priority order (`SlotRole::Primary` -> `SlotRole::TextEncoder` -> others), if any.
     #[cfg(test)]
-    fn primary_tokenizer(&self) -> Option<&Arc<Tokenizer>> {
+    fn primary_tokenizer(&self) -> Option<Arc<Tokenizer>> {
         self.slots
             .values()
             .filter_map(|s| {
-                s.tokenizers
-                    .get("tokenizer")
-                    .map(|tok| (s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
+                let tok = s.tokenizers.get("tokenizer")?.get()?;
+                Some((s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
             })
             .min_by_key(|(prio, name, _)| (*prio, *name))
             .map(|(_, _, tok)| tok)
@@ -3500,16 +3499,26 @@ impl ExecutorSession {
                 }
             }
 
-            // Capture per-slot tokenizers; selection across slots uses deterministic
-            // `SlotRole::tokenizer_priority()` order (`Primary` -> `TextEncoder` -> others) rather
-            // than `BTreeMap` slot-name order.
+            // Per-slot tokenizers, each read once a model asks for it, for most models build their
+            // own. Selection across slots uses deterministic `SlotRole::tokenizer_priority()` order
+            // (`Primary` -> `TextEncoder` -> others) rather than `BTreeMap` slot-name order.
             let mut slot_tokenizers = BTreeMap::new();
             if !is_optional_companion_slot(&slot_name) {
-                if let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding) {
-                    slot_tokenizers.insert("tokenizer".to_owned(), Arc::new(tok));
-                }
-                if let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding) {
-                    slot_tokenizers.insert("tokenizer_2".to_owned(), Arc::new(tok2));
+                type Read = fn(&Checkpoint, &executor_api::Binding) -> Option<Tokenizer>;
+                let reads: [(&str, Read); 2] = [
+                    ("tokenizer", load_tokenizer_from_checkpoint),
+                    ("tokenizer_2", load_second_tokenizer_from_checkpoint),
+                ];
+                // All they read of it; the whole can hold a LoRA's graph.
+                let from = Arc::new(executor_api::Binding {
+                    components: binding.components.clone(),
+                    snapshot: binding.snapshot.clone(),
+                    ..Default::default()
+                });
+                for (key, read) in reads {
+                    let (ck, from) = (Arc::clone(&ck), Arc::clone(&from));
+                    let tokenizer = LazyResource::new(move || read(&ck, &from).map(Arc::new));
+                    slot_tokenizers.insert(key.to_owned(), Arc::new(tokenizer));
                 }
             }
 
@@ -3737,9 +3746,6 @@ impl ExecutorSession {
             construction_interface.as_ref(),
         );
         let slot_count = slots.len();
-        let has_tokenizer = slots
-            .values()
-            .any(|s| s.tokenizers.contains_key("tokenizer"));
         let has_text_encoder = text_encoder_binding.is_some();
         // An LLM-encoded package resolves its text encoder now, from metadata alone, so a request
         // that needs it is refused with `llm_unavailable` before any GPU work (cr-445, cl-1499).
@@ -3843,7 +3849,6 @@ impl ExecutorSession {
             regime: execution_regime_name(load_regime.regime),
             slots: slot_count,
             has_vae,
-            has_tokenizer,
             has_text_encoder,
         })
         .unwrap_or(Value::Null);
@@ -5839,7 +5844,7 @@ impl ExecutorSession {
                 // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
                 // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
-                // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
+                // untouched. Non-VMM runners (`BiRefNet`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
@@ -6536,14 +6541,23 @@ impl ExecutorSession {
             )
             .with_scratch_base(work_base);
             if let Some(ref dispatcher) = self.child_dispatcher {
-                run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
-                if let Some(permit) = dispatcher.wait_permit() {
-                    run_ctx = run_ctx.with_wait_permit(permit);
-                }
+                // Weightless packages run deviceless (`degree == 0`, 0 GPU lease): wrap the
+                // dispatcher to suppress `wait_permit()` so `spawn_via_dispatcher` cannot fall
+                // back to `IpcGpuReleasePermit` and emit spurious `gpu-0` `ResidencyReport` /
+                // `gpu_release` (`no_grant_held`) IPC round-trips.
+                run_ctx = run_ctx.with_child_dispatcher(Arc::new(
+                    crate::child_dispatch::WeightlessChildDispatcher(Arc::clone(dispatcher)),
+                ));
             }
             let app_res = self
                 .plugin_host
-                .execute_weightless(&pkg_id, plugin_call, &mut run_ctx)
+                .execute_weightless(
+                    &pkg_id,
+                    plugin_call,
+                    &invoke.inputs,
+                    Some(&invoke.spool),
+                    &mut run_ctx,
+                )
                 .map_err(map_strassen_invoke_err);
             adjustments.extend(run_ctx.take_warnings());
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -12278,17 +12292,15 @@ fn load_tokenizer_from_checkpoint(
                     continue;
                 }
                 match checkpoint.asset(&comp.name, asset_name) {
-                    Ok(bytes) => {
-                        if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
-                            return Some(tok);
+                    Ok(bytes) => match Tokenizer::from_json_bytes(&bytes) {
+                        Ok(tok) => return Some(tok),
+                        Err(e) => {
+                            tracing::warn!(component = %comp.name, asset = %asset_name, "tokenizer refused: {e}")
                         }
-                    }
+                    },
                     Err(err) => {
                         let detail = strassen::internal::weights::describe_checkpoint_asset_error(
-                            checkpoint,
-                            &comp.name,
-                            asset_name,
-                            err,
+                            checkpoint, &comp.name, asset_name, err,
                         );
                         tracing::warn!(
                             component = %comp.name,
@@ -12332,18 +12344,17 @@ fn load_second_tokenizer_from_checkpoint(
                         continue;
                     }
                     match checkpoint.asset(&comp.name, asset_name) {
-                        Ok(bytes) => {
-                            if let Ok(tok) = Tokenizer::from_json_bytes(&bytes) {
-                                return Some(tok);
+                        Ok(bytes) => match Tokenizer::from_json_bytes(&bytes) {
+                            Ok(tok) => return Some(tok),
+                            Err(e) => {
+                                tracing::warn!(component = %comp.name, asset = %asset_name, "tokenizer refused: {e}")
                             }
-                        }
+                        },
                         Err(err) => {
-                            let detail = strassen::internal::weights::describe_checkpoint_asset_error(
-                                checkpoint,
-                                &comp.name,
-                                asset_name,
-                                err,
-                            );
+                            let detail =
+                                strassen::internal::weights::describe_checkpoint_asset_error(
+                                    checkpoint, &comp.name, asset_name, err,
+                                );
                             tracing::warn!(
                                 component = %comp.name,
                                 asset = %asset_name,
@@ -16911,12 +16922,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert!(spec.is_some(), "`{fam}` is not in the catalog");
             caps
         };
-        for fam in ["bi-ref-net", "upscale-dat2"] {
-            assert!(
-                !caps_of(fam).supports_host_ram_demotion,
-                "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
-            );
-        }
+        assert!(!caps_of("bi-ref-net").supports_host_ram_demotion, "a utility family must evict to Cold instead of stranding HostRam");
         for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
             assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }

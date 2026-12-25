@@ -20,7 +20,7 @@ use crate::backend::{
 use crate::chunk_slab::{ChunkSha256, ChunkSlabPool, SlabPoolStats};
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
-use crate::persistent::{PendingWaitEntry, PersistentPool, PersistentPoolStats};
+use crate::persistent::{Growth, PendingWaitEntry, PersistentPool, PersistentPoolStats};
 use crate::regime::{
     FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
     RegimeDecision, RegimeInput, select_regime as select_regime_pure,
@@ -2111,6 +2111,18 @@ impl GpuMemoryManager {
     /// Allocate uninitialized storage. A retired address is never evidence of valid contents.
     /// The normal caller must initialize its new logical allocation before reading it.
     pub fn alloc_persistent(&self, bytes: usize, stream: u64) -> Result<u64> {
+        self.alloc_persistent_to_grow(bytes, bytes, stream)
+    }
+
+    /// [`Self::alloc_persistent`] with addresses for `reserve_bytes`, so that
+    /// [`Self::grow_persistent`] can later put memory behind them. Up to 1 MiB nothing is reserved:
+    /// such an allocation shares its 2 MiB with others.
+    pub fn alloc_persistent_to_grow(
+        &self,
+        bytes: usize,
+        reserve_bytes: usize,
+        stream: u64,
+    ) -> Result<u64> {
         if bytes == 0 {
             return Ok(0);
         }
@@ -2132,7 +2144,7 @@ impl GpuMemoryManager {
                 return None;
             }
             st.persistent
-                .try_alloc_mapped(bytes, allow_idle, |va, len| {
+                .try_alloc_mapped(bytes, reserve_bytes, allow_idle, |va, len| {
                     self.is_va_range_nccl_pinned(va, len)
                 })
         };
@@ -2210,23 +2222,11 @@ impl GpuMemoryManager {
                 }
             }
         } else {
-            let count = phys_bytes / gran;
-            let mut handles = Vec::with_capacity(count);
-            for _ in 0..count {
-                match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
-                    Ok(h) => handles.push(h),
-                    Err(err) => {
-                        for h in handles {
-                            let _ = self.backend.release_physical(h);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
+            let handle = reservation.allocate_physical_slab(phys_bytes, ReclaimProtect::NONE)?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match st
                 .persistent
-                .install_large_alloc(&self.backend, bytes, handles.clone())
+                .install_large_alloc(&self.backend, bytes, reserve_bytes, phys_bytes, handle)
             {
                 Ok(ptr) => {
                     reservation.commit_to_persistent(phys_bytes);
@@ -2234,13 +2234,41 @@ impl GpuMemoryManager {
                 }
                 Err(err) => {
                     drop(st);
-                    for h in handles {
-                        let _ = self.backend.release_physical(h);
-                    }
+                    let _ = self.backend.release_physical(handle);
                     Err(err)
                 }
             }
         }
+    }
+
+    /// Makes the live allocation at `ptr` hold `bytes` without moving it, and says whether it could.
+    /// What was in it stays; the rest is uninitialized. Work that runs on it isn't waited for.
+    pub fn grow_persistent(&self, ptr: u64, bytes: usize, stream: u64) -> Result<bool> {
+        let lock = || self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let more = match lock().persistent.grow(ptr, bytes)? {
+            Growth::Done => return Ok(true),
+            Growth::Move => return Ok(false),
+            Growth::Map(more) => more,
+        };
+        *PERSISTENT_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((self.device_ordinal(), stream))
+            .or_insert(0) += 1;
+        let _vmm_guard = self.begin_stream_vmm_op(stream, more)?;
+        let mut reservation =
+            self.reserve_vram_with_reclaim_on_stream(more, ReclaimProtect::NONE, Some(stream))?;
+        let handle = reservation.allocate_physical_slab(more, ReclaimProtect::NONE)?;
+        let mut st = lock();
+        match st.persistent.extend_large(&self.backend, ptr, handle, more) {
+            Ok(()) => reservation.commit_to_persistent(more),
+            Err(err) => {
+                drop(st);
+                let _ = self.backend.release_physical(handle);
+                return Err(err);
+            }
+        }
+        Ok(st.persistent.grow(ptr, bytes)? == Growth::Done)
     }
 
     /// Record an additional consumer stream on a live persistent allocation.

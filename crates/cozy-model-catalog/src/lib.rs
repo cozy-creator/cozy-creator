@@ -50,7 +50,7 @@ pub use models::CATALOG;
 pub const ALL_SPECS: &[&ModelSpec] = CATALOG;
 
 /// Look up a built-in [`ModelSpec`] by canonical package id (`_/flux-2`), short name (`flux-2`),
-/// versioned ref (`_/flux-2@0.13.2`), or alias (`flux-3-klein`, `upscale-dat2`).
+/// versioned ref (`_/flux-2@0.13.2`), or alias (`flux-3-klein`, `seedvr2-7b`).
 pub fn find_spec(id_or_alias: &str) -> Option<&'static ModelSpec> {
     CATALOG
         .iter()
@@ -223,10 +223,6 @@ mod tests {
             find_spec("_/flux.3-klein@0.13.2").map(|s| s.id),
             Some("_/flux.3-klein")
         );
-        assert_eq!(
-            find_spec("upscale-dat2").map(|s| s.id),
-            Some("_/upscale-models")
-        );
         assert_eq!(find_spec("qwen-4").map(|s| s.id), Some("_/qwen4"));
         assert_eq!(
             find_spec_by_application("h3:app").map(|s| s.id),
@@ -324,11 +320,11 @@ mod tests {
         assert_eq!(targets::qwen_image_2::IMAGE, "qwen-image-2/image");
         assert_eq!(targets::qwen4::ASK, "qwen4/ask");
         assert_eq!(
-            targets::upscale_models::UPSCALE_IMAGE,
-            "upscale-models/upscale_image"
+            targets::seedvr2::UPSCALE_IMAGE,
+            "seedvr2/upscale_image"
         );
         assert!(targets::is_known_target(
-            targets::upscale_models::UPSCALE_IMAGE
+            targets::seedvr2::UPSCALE_IMAGE
         ));
         assert!(!targets::is_known_target("seedvr/upscale"));
         assert!(targets::find_target("flux.3-klein/image").is_some());
@@ -481,6 +477,7 @@ mod tests {
             &models::minimax_h3_image::SPEC,
             &models::orbit::SPEC,
             &models::p_h3_image::SPEC,
+            &models::prompt_enhancer::SPEC,
             &models::qwen3::SPEC,
             &models::qwen3_5::SPEC,
             &models::qwen4::SPEC,

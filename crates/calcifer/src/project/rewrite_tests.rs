@@ -1,11 +1,12 @@
 //! A box's prompt is what a person or an agent wrote. Its rewrite is the rewriter's: shown, never edited, and skipped when they say so (cl-1476).
 use std::{sync::Arc, time::Duration};
 
+use api::machine as v1;
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 
 use super::{Project, apply, assets, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
-use crate::{api::Api, store::RunJournal as _};
+use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -72,7 +73,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
             } else {
-                assert!(target.contains("qwen4/ask"), "{said}: {target}");
+                assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");
             }
             api.down().await.unwrap();
@@ -152,6 +153,7 @@ fn a_render_asked_again_joins_only_its_own_take() {
         let refused = asked(&api, &project, json!({"rewriter": "qwen/qwen3.5-9b"})).await.unwrap_err();
         assert!(refused.message.starts_with("rewriter is off, qwen4, native or null, not \"qwen/qwen3.5-9b\""), "{}", refused.message);
         assert!(asked(&api, &project, json!({"rewriter": "official"})).await.is_ok());
+        assert!(asked(&api, &project, json!({"rewriter": "acme/my-enhancer/enhance"})).await.is_ok());
         api.down().await.unwrap();
     });
 }
@@ -177,6 +179,32 @@ fn a_cancel_saved_as_its_walk_ends_ends_nothing_else() {
         }).unwrap();
         assert_eq!(asked(&api, &project, json!({})).await.unwrap().added, 1);
         all_sent(&project).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A take that is going is joined also while the board has no row of it, as when a picture of the walk from before it was asked is drawn last.
+/// Else the same is rendered twice, and paid for twice.
+#[test]
+fn a_render_asked_again_joins_a_take_the_board_lacks() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap();
+        all_sent(&project).await;
+        let lacks = || {
+            project.jobs.sync(project.jobs.active().unwrap(), vec![], vec![], vec![], |_| None);
+            assert!(project.jobs.board().jobs.is_empty());
+        };
+        lacks();
+        let again = asked(&api, &project, json!({})).await.unwrap();
+        assert_eq!((again.added, &again.takes), (0, &first.takes));
+        lacks();
+        let how = super::Terms { receipt: true, ..Default::default() };
+        let action = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
+        let bound = super::render_scoped(&api, &project.id, action, how).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        assert_eq!((bound.added, &bound.takes), (0, &first.takes));
         api.down().await.unwrap();
     });
 }
@@ -228,6 +256,63 @@ fn landing(root: &std::path::Path, take: &str) -> api::calcifer::OutputItem {
     std::fs::write(&path, take).unwrap();
     let output = json!({"id": "42/image", "name": "image", "index": 0, "rev": 1, "length": take.len(), "media_type": "image/png", "status": "completed"});
     api::calcifer::OutputItem { path: Some(path), ..serde_json::from_value(output).unwrap() }
+}
+
+/// A walk that stops with an error, as on a full disk, leaves the takes it had begun. Asked again, a render joins its take, or is refused as
+/// the box is busy with it, and the take is made: before, it was joined and nobody made it.
+#[test]
+fn what_a_stopped_walk_owes_goes_on_as_its_box_is_asked_again() {
+    deep(async {
+        for edited in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off"}}}).to_string());
+            let _ = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap();
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+            let first = asked(&api, &project, json!({})).await.unwrap();
+            let _ = first_run(&api, &project).await;
+            // While the shot's prompt is rewritten, the walk can't write that another render is over.
+            let other = rusqlite::Connection::open(project.folder.db()).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            let asks = |record: &str| format!("json_array_length({record}, '$.walk.asks')");
+            other.execute_batch(&format!("CREATE TRIGGER full BEFORE INSERT ON walk BEGIN SELECT RAISE(ABORT, 'full') WHERE {} < (SELECT {} FROM walk); END", asks("NEW.record"), asks("record"))).unwrap();
+            asked(&api, &project, json!({"names": ["Frame"]})).await.unwrap();
+            let _ = super::cancel(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"names": ["Frame"]}).to_string()))).await.unwrap();
+            let stops = async { while *project.walking.lock().unwrap() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), stops).await.expect("the walk goes on");
+            assert!(project.jobs.board().ended.is_some_and(|ended| ended.error.is_some()));
+            other.execute_batch("DROP TRIGGER full").unwrap();
+
+            if edited {
+                applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], TOOL: {"prompt": "An empty platform."}})).await;
+                let how = super::Terms { receipt: true, ..Default::default() };
+                let action = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
+                assert_eq!(super::render_scoped(&api, &project.id, action, how).await.err().unwrap().0.code, "render_action_busy");
+            } else {
+                let again = asked(&api, &project, json!({})).await.unwrap();
+                assert_eq!((again.added, &again.takes), (0, &first.takes));
+            }
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let mut ended = std::collections::HashSet::new();
+            let made = async {
+                while !project.folder.walk_now().unwrap().pending.get(&first.takes[0]).is_some_and(|pending| pending.run > 0) {
+                    let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
+                    for run in runs.into_iter().filter(|run| run.status.is_none() && run.target.contains("prompt-enhancer")) {
+                        if ended.insert(run.number) {
+                            store.place(run.id.as_str(), "rental").unwrap();
+                            store.mark_sent(run.id.as_str(), "rental").unwrap();
+                            let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+                            store.accept(run.id.as_str(), "rental", &running).unwrap();
+                            api.calcifer.ended_here(&run.id, Ok(json!({"text": REWRITTEN})));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), made).await.expect("nobody makes the take");
+            api.down().await.unwrap();
+        }
+    });
 }
 
 /// The rewrite a render saves in its box doesn't make the same render another one.

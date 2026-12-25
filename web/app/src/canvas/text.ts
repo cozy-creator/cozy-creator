@@ -3,7 +3,7 @@
 
 import type { ToolField } from "../api/calcifer"
 import { nameKey } from "./names"
-import { slotFieldKey, splitRolePrefix } from "./ranges"
+import { rolePrefixOf, slotFieldKey, slotPrefixOf, splitRolePrefix } from "./ranges"
 
 export type Row = Record<string, unknown>
 
@@ -67,9 +67,19 @@ export function slotFieldFor(fields: readonly ToolField[] | undefined, keyOrPref
   return toolSlotsOf(fields).find((field) => slotFieldKey(field.field) === key)
 }
 
+/** Only a required, single video plate also accepts an Edit mention. */
+export const isEditPlate = (f: ToolField): boolean =>
+  f.type === "slot" && f.field === "plate" && f.accept === "video" && !!f.required && !f.multiple && !f.list
+
+export const slotMentionPrefix = (field: ToolField) => isEditPlate(field) ? "Edit" : slotPrefixOf(field.field)
+
 /** Human-readable slot label derived from the tool's declared `ToolField.label`, falling back to title-casing the slot key (`first_frame` -> `First frame`). */
 export function slotDisplayLabel(rawOrKey: string, fields?: readonly ToolField[]): string {
   const declared = slotFieldFor(fields, rawOrKey)
+  if (declared && isEditPlate(declared)) return "Edit"
+  if (!declared && slotFieldKey(rawOrKey) === "face") return "Face"
+  const key = slotFieldKey(rawOrKey)
+  if (key === "first_frame" || key === "last_frame") return slotPrefixOf(key)
   if (declared?.label) return declared.label
   const words = rawOrKey.replace(/[_-]+/g, " ").trim()
   return words ? `${words.charAt(0).toUpperCase()}${words.slice(1).toLowerCase()}` : rawOrKey
@@ -113,13 +123,13 @@ export function took(ms: number): string {
 export function mentionsMoved(value: unknown, to: Map<string, string>): unknown {
   if (typeof value === "string") {
     return value.replace(/<([^<>\s]+)>/g, (said, inner: string) => {
-      const { role, rest } = splitRolePrefix(inner)
+      const { rest } = splitRolePrefix(inner)
       const match = /^([\p{L}\p{N}_-]+)((?:[.:][^<>\s]*)?)$/u.exec(rest)
       if (!match) return said
       const [, name, suffix] = match
       const next = to.get(nameKey(name))
       if (!next) return said
-      const prefix = role.kind === "edit" ? "edit:" : role.kind === "slot" ? `${role.raw}:` : ""
+      const prefix = rolePrefixOf(inner)
       return `<${prefix}${next}${suffix}>`
     })
   }
