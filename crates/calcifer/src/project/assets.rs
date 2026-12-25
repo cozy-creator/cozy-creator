@@ -210,6 +210,9 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
         let kept = canvas::pushed(folder, id, asked.moves.clone(), &asked.placed)?;
         let mut fields = asked.fields.clone();
         declared_checked(Some(asked.tool.as_str()), said.as_deref(), &mut fields)?;
+        if let Some(value) = fields.get(format::VIDEO_TIMELINE) {
+            super::video_timeline::check(folder, said.as_deref(), value)?;
+        }
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
         let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
         Ok(AssetMade { name, etag, kept })
@@ -665,6 +668,13 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
         let said = declared_checked(tool_now.as_deref(), existing_kind, &mut fields)?;
         let mut edited = written.clone();
         let mut warnings = edited.set(&name, &fields)?;
+        if let Some(held) = edited.get(&name)
+            && let Some(value) = held.get(format::VIDEO_TIMELINE)
+            && (fields.contains_key(format::VIDEO_TIMELINE) || fields.contains_key(format::NODE_KIND) || asked.tool.is_some())
+        {
+            let view = super::nodes::view(held, &folder.lock()?, folder);
+            super::video_timeline::check(folder, Some(&view.kind), value)?;
+        }
         warnings.extend(said);
         folder.edit(|now| {
             *now = edited;

@@ -44,6 +44,7 @@ pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod media_refs;
 mod character;
+mod video_timeline;
 #[cfg(test)]
 mod character_tests;
 mod view;
