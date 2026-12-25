@@ -1473,3 +1473,31 @@ fn a_node_that_stays_as_it_was_is_noticed() {
         });
     });
 }
+
+#[test]
+#[cfg(feature = "cuda")]
+fn kept_graphs_leave_before_weights_do() {
+    everywhere(|host, model| {
+        if !host.is_cuda_host() || !std::ptr::eq(model, &NO_ROWS) {
+            return;
+        }
+        let prompt: Vec<u32> = (0..20).map(|i| i * 7 % 29 + 2).collect();
+        let answer = |host: &mut SessionRequestHost<'_>| {
+            let said = with_request(host, |req| {
+                let mut s = req.session("m");
+                say(model, req, &mut s, &prompt, 6, DraftPolicy::Off).unwrap().tokens
+            });
+            (said, host.session().backend().stats().clone())
+        };
+        let (want, before) = answer(host);
+        assert!(before.captured_graph_count > 0);
+        // The prompt, which has no graph of its own, lacks memory.
+        let first = crate::exec::graph::NodeId(0);
+        host.session_mut().backend_mut().inject_oom_once_at_node = Some(first);
+        let (said, after) = answer(host);
+        assert_eq!(said, want);
+        assert!(after.cuda_graph_captures > before.cuda_graph_captures);
+        // Weights that had left would have been loaded again.
+        assert_eq!(after.pinned_bytes_uploaded_total, before.pinned_bytes_uploaded_total);
+    });
+}
