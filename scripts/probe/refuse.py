@@ -114,9 +114,10 @@ def put(side, kind):
     check(f"{tag}: a write was refused", refused); say("  logs:", logs(h, ERR)); drop(); files = list(walk(root, lambda f: f.stat().st_size == size + 44)); wrong = [str(f.relative_to(root)) for f in files if sha(f) != want]
     check(f"{tag}: exit {q.returncode}; {len(wrong)} of {len(files)} files have wrong bytes on the disk", not wrong, wrong); h.kill(); disk.end()
 
-for case in CASES:
-    for side in SIDES:
-        try: model(side) if case == "model" else (output if case.startswith("output") else put)(side, case.split("-")[1])
-        except Exception as e:
-            import traceback; check(f"{side}, {case}: the probe works", False, traceback.format_exc())
-finish()
+if __name__ == "__main__":
+    for case in CASES:
+        for side in SIDES:
+            try: model(side) if case == "model" else (output if case.startswith("output") else put)(side, case.split("-")[1])
+            except Exception as e:
+                import traceback; check(f"{side}, {case}: the probe works", False, traceback.format_exc())
+    finish()
