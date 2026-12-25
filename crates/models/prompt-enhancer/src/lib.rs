@@ -416,11 +416,11 @@ pub mod ops {
                             saved_files.push(saved);
                         }
                     }
-                    Err(why) => {
-                        // Fall back to forwarding the original digest with `max_edge: 1024` so
-                        // `qwen4/ask` / `qwen3.5/ask` still caps at decode time, surfacing the
-                        // CPU pre-cap failure as a structured warning instead of swallowing it.
-                        req.warn("images", format!("a picture is sent to the language model in full size: {why}"));
+                    Err(_) => {
+                        // `max_edge: 1024` goes with it, so `qwen4/ask` / `qwen3.5/ask` caps it at decode time. The error is
+                        // left out: it can name the file's path.
+                        let n = capped_images.len() + 1;
+                        req.warn("images", format!("picture {n} couldn't be made smaller beforehand, so the language model's run does it"));
                         capped_images.push(digest);
                     }
                 }
