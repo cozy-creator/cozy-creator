@@ -489,7 +489,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (252 slots)
+ * C-ABI kernel prototypes (254 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus

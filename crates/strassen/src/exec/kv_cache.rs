@@ -1635,14 +1635,10 @@ enum VramBacking {
 
 enum PinnedHostPayload {
     #[cfg(feature = "cuda")]
-    CudaPinned {
-        buf: PinnedHostBuf,
-        _host_pin: Option<varena::ledger::host::HostPinReservation>,
-    },
+    CudaPinned(PinnedHostBuf),
     BudgetedHost {
         bytes: Vec<u8>,
         _reservation: varena::PinnedHostReservation,
-        _host_pin: Option<varena::ledger::host::HostPinReservation>,
     },
     Empty,
 }
@@ -1652,7 +1648,7 @@ impl PinnedHostPayload {
     fn as_slice(&self) -> &[u8] {
         match self {
             #[cfg(feature = "cuda")]
-            Self::CudaPinned { buf, .. } => buf.as_slice(),
+            Self::CudaPinned(buf) => buf.as_slice(),
             Self::BudgetedHost { bytes, .. } => bytes.as_slice(),
             Self::Empty => &[],
         }
@@ -1722,7 +1718,7 @@ type CpuDiskPrefetchResult = Result<(Vec<u8>, Vec<u8>, u64), ExecError>;
 
 #[cfg(feature = "cuda")]
 struct CudaDiskPrefetchDone {
-    pinned: Option<(PinnedHostBuf, Option<varena::ledger::host::HostPinReservation>)>,
+    pinned: Option<PinnedHostBuf>,
     fallback_packed: Option<Vec<u8>>,
     read_bytes: u64,
 }
@@ -1731,7 +1727,7 @@ struct CudaDiskPrefetchDone {
 struct CudaDiskPrefetchPacket {
     result: Result<CudaDiskPrefetchDone, ExecError>,
     /// On error, still return any lent `PinnedHostBuf` so the slot reclaims or drops it cleanly.
-    returned_on_err: Option<(PinnedHostBuf, Option<varena::ledger::host::HostPinReservation>)>,
+    returned_on_err: Option<PinnedHostBuf>,
 }
 
 enum SlotPayload {
@@ -1805,8 +1801,6 @@ struct StagingSlot {
     #[cfg(feature = "cuda")]
     cuda_pinned_stage: Option<PinnedHostBuf>,
     #[cfg(feature = "cuda")]
-    cuda_pinned_stage_pin: Option<varena::ledger::host::HostPinReservation>,
-    #[cfg(feature = "cuda")]
     ready_event: Option<SyncEvent>,
     #[cfg(feature = "cuda")]
     free_event: Option<SyncEvent>,
@@ -1827,8 +1821,6 @@ impl StagingSlot {
             cuda_v_buf: None,
             #[cfg(feature = "cuda")]
             cuda_pinned_stage: None,
-            #[cfg(feature = "cuda")]
-            cuda_pinned_stage_pin: None,
             #[cfg(feature = "cuda")]
             ready_event: None,
             #[cfg(feature = "cuda")]
@@ -1979,13 +1971,11 @@ impl StagingSlot {
             SlotPayload::PendingDiskCuda { rx, .. } => {
                 if let Ok(pkt) = rx.recv() {
                     if let Ok(done) = pkt.result {
-                        if let Some((buf, pin)) = done.pinned {
+                        if let Some(buf) = done.pinned {
                             self.cuda_pinned_stage = Some(buf);
-                            self.cuda_pinned_stage_pin = pin;
                         }
-                    } else if let Some((buf, pin)) = pkt.returned_on_err {
+                    } else if let Some(buf) = pkt.returned_on_err {
                         self.cuda_pinned_stage = Some(buf);
-                        self.cuda_pinned_stage_pin = pin;
                     }
                 }
             }
@@ -2017,7 +2007,6 @@ impl StagingSlot {
             self.cuda_k_buf = None;
             self.cuda_v_buf = None;
             self.cuda_pinned_stage = None;
-            self.cuda_pinned_stage_pin = None;
         }
     }
 }
@@ -2854,7 +2843,8 @@ impl TieredKvStore {
 
         let (vram_ok, vram_avail) =
             self.vram_room_allows(ctx, layer, merged_vram_bytes, merged_vram_bytes);
-        let try_vram = match self.config.policy {
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut try_vram = match self.config.policy {
             KvResidencyPolicy::ForceVram => {
                 if !vram_ok {
                     return Err(ExecError::OutOfMemory {
@@ -2969,7 +2959,9 @@ impl TieredKvStore {
                     if matches!(err, ExecError::OutOfMemory { .. })
                         && self.config.policy == KvResidencyPolicy::Auto =>
                 {
-                    // Live VRAM allocator refused; fall through cleanly to host-side merge -> Tier 1/2!
+                    // Live VRAM allocator refused; skip redundant VRAM retry on host-merge fallback
+                    // and spill cleanly to Tier 1/2!
+                    try_vram = false;
                 }
                 Err(err) => return Err(err),
             }
@@ -3395,7 +3387,10 @@ impl TieredKvStore {
         if len == 0 {
             return Ok(Some(PinnedHostPayload::Empty));
         }
-        let Some((reservation, host_pin)) = ctx.store.reserve_kv_host_budget(len) else {
+        // N1: `_host_pin` guards ONLY in-flight `pending_pin_total()` during page allocation/touch
+        // (`crates/varena/src/ledger/host.rs`) and MUST drop here once pages are committed so
+        // `RS-10` never double-charges `pending_pin_total() + now.held` for Tier 1 residency.
+        let Some((reservation, _host_pin)) = ctx.store.reserve_kv_host_budget(len) else {
             return Ok(None);
         };
         #[cfg(feature = "cuda")]
@@ -3407,15 +3402,11 @@ impl TieredKvStore {
                 return Ok(None);
             };
             pinned.as_mut_slice().copy_from_slice(packed);
-            return Ok(Some(PinnedHostPayload::CudaPinned {
-                buf: pinned,
-                _host_pin: host_pin,
-            }));
+            return Ok(Some(PinnedHostPayload::CudaPinned(pinned)));
         }
         Ok(Some(PinnedHostPayload::BudgetedHost {
             bytes: packed.to_vec(),
             _reservation: reservation,
-            _host_pin: host_pin,
         }))
     }
 
@@ -3439,7 +3430,9 @@ impl TieredKvStore {
         let payload = if layout.total_bytes == 0 {
             PinnedHostPayload::Empty
         } else {
-            let Some((reservation, host_pin)) =
+            // N1: `_host_pin` guards ONLY `cuMemHostAlloc` + zero-touch in `RS-10` and drops
+            // immediately once pages are committed into `now.held`!
+            let Some((reservation, _host_pin)) =
                 ctx.store.reserve_kv_host_budget(layout.total_bytes)
             else {
                 return Ok(None);
@@ -3453,6 +3446,7 @@ impl TieredKvStore {
             else {
                 return Ok(None);
             };
+            drop(_host_pin);
 
             let k_buf = ctx.store.cuda_device_buf(k, "kv_write_host_cuda(k)")?;
             let v_buf = ctx.store.cuda_device_buf(v, "kv_write_host_cuda(v)")?;
@@ -3500,10 +3494,7 @@ impl TieredKvStore {
                     .download_at_to_pinned_sync(0, &mut pinned, layout.total_bytes, stream)
                     .map_err(|e| map_cuda_kv_err("kv_host_d2h_packed", layout.total_bytes as u64, e))?;
             }
-            PinnedHostPayload::CudaPinned {
-                buf: pinned,
-                _host_pin: host_pin,
-            }
+            PinnedHostPayload::CudaPinned(pinned)
         };
 
         Ok(Some(LayerEntry {
@@ -3992,7 +3983,7 @@ impl TieredKvStore {
         ctx: &KvExecContext<'_>,
         slot_idx: usize,
         bytes: usize,
-    ) -> Option<(PinnedHostBuf, Option<varena::ledger::host::HostPinReservation>)> {
+    ) -> Option<PinnedHostBuf> {
         if bytes == 0 {
             return None;
         }
@@ -4006,9 +3997,7 @@ impl TieredKvStore {
             .as_ref()
             .map_or(0, PinnedHostBuf::len);
         if existing_len >= bytes {
-            let buf = self.staging.slots[slot_idx].cuda_pinned_stage.take()?;
-            let pin = self.staging.slots[slot_idx].cuda_pinned_stage_pin.take();
-            return Some((buf, pin));
+            return self.staging.slots[slot_idx].cuda_pinned_stage.take();
         }
         // B11: Strictly enforce `config.host_budget_bytes` before allocating staging pinned RAM!
         if !self.staging_host_cap_allows(existing_len as u64, bytes as u64) {
@@ -4016,12 +4005,11 @@ impl TieredKvStore {
         }
         // Drop smaller existing staging buffer first so its reservation returns to `PinnedHostBudget`.
         self.staging.slots[slot_idx].cuda_pinned_stage = None;
-        self.staging.slots[slot_idx].cuda_pinned_stage_pin = None;
-        let (reservation, host_pin) = ctx.store.reserve_kv_host_budget(bytes)?;
-        let pinned = PinnedHostBuf::try_alloc_with_reservation(cuda.driver_arc(), bytes, reservation)
+        // N1: `_host_pin` drops immediately after `cuMemHostAlloc` commits pages into `now.held`.
+        let (reservation, _host_pin) = ctx.store.reserve_kv_host_budget(bytes)?;
+        PinnedHostBuf::try_alloc_with_reservation(cuda.driver_arc(), bytes, reservation)
             .ok()
-            .flatten()?;
-        Some((pinned, host_pin))
+            .flatten()
     }
 
     fn stage_layer_into_slot(
@@ -4059,13 +4047,11 @@ impl TieredKvStore {
                 SlotPayload::PendingDiskCuda { rx, .. } => {
                     if let Ok(pkt) = rx.recv() {
                         if let Ok(done) = pkt.result {
-                            if let Some((buf, pin)) = done.pinned {
+                            if let Some(buf) = done.pinned {
                                 slot.cuda_pinned_stage = Some(buf);
-                                slot.cuda_pinned_stage_pin = pin;
                             }
-                        } else if let Some((buf, pin)) = pkt.returned_on_err {
+                        } else if let Some(buf) = pkt.returned_on_err {
                             slot.cuda_pinned_stage = Some(buf);
-                            slot.cuda_pinned_stage_pin = pin;
                         }
                     }
                 }
@@ -4080,7 +4066,7 @@ impl TieredKvStore {
                 #[cfg(feature = "cuda")]
                 if let Some(cuda) = ctx.cuda {
                     let src = match &host.payload {
-                        PinnedHostPayload::CudaPinned { buf, .. } => CudaH2dSource::Pinned(buf),
+                        PinnedHostPayload::CudaPinned(buf) => CudaH2dSource::Pinned(buf),
                         PinnedHostPayload::BudgetedHost { bytes, .. } => {
                             CudaH2dSource::Fallback(bytes.as_slice())
                         }
@@ -4142,7 +4128,7 @@ impl TieredKvStore {
                         self.take_or_alloc_slot_pinned_stage(ctx, slot_idx, layout.total_bytes);
                     if allow_async_disk {
                         let lent_pinned_bytes =
-                            pinned_stage.as_ref().map_or(0, |(b, _)| b.len() as u64);
+                            pinned_stage.as_ref().map_or(0, |b| b.len() as u64);
                         let (tx, rx) = mpsc::sync_channel(1);
                         let k_desc_bg = k_desc.clone();
                         let v_desc_bg = v_desc.clone();
@@ -4164,12 +4150,12 @@ impl TieredKvStore {
                             );
                             let pkt = match auth_res {
                                 Ok((packed, read_bytes)) => {
-                                    if let Some((mut pbuf, pin)) = pinned_stage.take() {
+                                    if let Some(mut pbuf) = pinned_stage.take() {
                                         pbuf.as_mut_slice()[..layout.total_bytes]
                                             .copy_from_slice(packed);
                                         CudaDiskPrefetchPacket {
                                             result: Ok(CudaDiskPrefetchDone {
-                                                pinned: Some((pbuf, pin)),
+                                                pinned: Some(pbuf),
                                                 fallback_packed: None,
                                                 read_bytes,
                                             }),
@@ -4228,18 +4214,16 @@ impl TieredKvStore {
                     let (packed_slice, read_bytes) = match auth {
                         Ok(ok) => ok,
                         Err(err) => {
-                            if let Some((buf, pin)) = pinned_stage {
+                            if let Some(buf) = pinned_stage {
                                 self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
-                                self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
                             }
                             return Err(err);
                         }
                     };
                     self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
-                    if let Some((mut pbuf, pin)) = pinned_stage {
+                    if let Some(mut pbuf) = pinned_stage {
                         pbuf.as_mut_slice()[..layout.total_bytes].copy_from_slice(packed_slice);
                         self.staging.slots[slot_idx].cuda_pinned_stage = Some(pbuf);
-                        self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
                         return launch_cuda_slot_h2d_inner(
                             cuda,
                             &mut self.staging.slots[slot_idx],
@@ -4403,9 +4387,8 @@ impl TieredKvStore {
             let done = match pkt.result {
                 Ok(done) => done,
                 Err(err) => {
-                    if let Some((buf, pin)) = pkt.returned_on_err {
+                    if let Some(buf) = pkt.returned_on_err {
                         self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
-                        self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
                     }
                     return Err(err);
                 }
@@ -4415,9 +4398,8 @@ impl TieredKvStore {
                 context: "kv_consume_disk_cuda".to_owned(),
                 detail: "CUDA disk prefetch consumed without active CUDA engine".to_owned(),
             })?;
-            if let Some((buf, pin)) = done.pinned {
+            if let Some(buf) = done.pinned {
                 self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
-                self.staging.slots[slot_idx].cuda_pinned_stage_pin = pin;
                 launch_cuda_slot_h2d_inner(
                     cuda,
                     &mut self.staging.slots[slot_idx],

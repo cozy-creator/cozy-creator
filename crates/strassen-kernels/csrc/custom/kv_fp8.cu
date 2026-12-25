@@ -91,21 +91,30 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_quantize_fp8_e4m3_kernel(
 
     const int64_t num_groups = outer_count * heads;
     const int64_t group_elems = seq_len * head_dim;
+    [[maybe_unused]] const int64_t shd = seq_len * heads * head_dim;
+    [[maybe_unused]] const int64_t hd = heads * head_dim;
 
     for (int64_t g = static_cast<int64_t>(blockIdx.x);
          g < num_groups;
          g += static_cast<int64_t>(gridDim.x)) {
+        int64_t group_base;
+        if constexpr (kLayoutBhsd) {
+            group_base = g * group_elems;
+        } else {
+            const int64_t b = g / heads;
+            const int64_t h = g - b * heads;
+            group_base = b * shd + h * head_dim;
+        }
+
         float local_max = 0.0f;
         for (int64_t e = tid; e < group_elems; e += kKvFp8Threads) {
             int64_t idx;
             if constexpr (kLayoutBhsd) {
-                idx = g * group_elems + e;
+                idx = group_base + e;
             } else {
-                const int64_t b = g / heads;
-                const int64_t h = g - b * heads;
                 const int64_t s = e / head_dim;
                 const int64_t d = e - s * head_dim;
-                idx = ((b * seq_len + s) * heads + h) * head_dim + d;
+                idx = group_base + s * hd + d;
             }
             const float v = load_f32<SrcT>(src[idx]);
             if (is_finite_f32(v)) {
@@ -136,13 +145,11 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_quantize_fp8_e4m3_kernel(
         for (int64_t e = tid; e < group_elems; e += kKvFp8Threads) {
             int64_t idx;
             if constexpr (kLayoutBhsd) {
-                idx = g * group_elems + e;
+                idx = group_base + e;
             } else {
-                const int64_t b = g / heads;
-                const int64_t h = g - b * heads;
                 const int64_t s = e / head_dim;
                 const int64_t d = e - s * head_dim;
-                idx = ((b * seq_len + s) * heads + h) * head_dim + d;
+                idx = group_base + s * hd + d;
             }
             const float v = load_f32<SrcT>(src[idx]);
             dst_fp8[idx] = encode_e4m3_nearest(v * inv_scale);
@@ -161,6 +168,7 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_dequantize_fp8_e4m3_kernel(
     int64_t heads,
     int64_t head_dim) {
     const int64_t shd = seq_len * heads * head_dim;
+    [[maybe_unused]] const int64_t group_elems = seq_len * head_dim;
     const int64_t total = outer_count * shd;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * kKvFp8Threads;
     const bool single_scale = (outer_count == 1 && heads == 1);
@@ -172,7 +180,7 @@ __global__ void __launch_bounds__(kKvFp8Threads) kv_dequantize_fp8_e4m3_kernel(
         if (single_scale) {
             g = 0;
         } else if constexpr (kLayoutBhsd) {
-            g = idx / (seq_len * head_dim);
+            g = idx / group_elems;
         } else {
             const int64_t b = idx / shd;
             const int64_t rem = idx - b * shd;
