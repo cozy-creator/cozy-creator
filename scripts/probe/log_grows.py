@@ -1,0 +1,27 @@
+"""How large a project's log gets while edits come in bursts, or one after the other, and how much of it is in the database."""
+import os, struct
+os.environ.update(KINDS="none", SIDES="rc", KIND="encrypted")
+from pathlib import Path
+exec((Path(__file__).with_name("enc_many.py")).read_text().split('\nfor side in os.environ.get("SIDES"')[0])
+def index(p):
+    """The log's pages that count, and how many of them the database has, by SQLite's index beside it."""
+    try: b = open(p.dir / "project.db-shm", "rb").read(136)
+    except OSError: return None
+    return struct.unpack_from("<I", b, 16)[0], struct.unpack_from("<I", b, 96)[0]
+def log(p): f = p.dir / "project.db-wal"; return f.stat().st_size / 1e6 if f.exists() else 0
+most = {}
+for h in HOMES.values(): h.start(); installed(h, Project(h, f"{h.dir.name}-first", True))
+for how, burst, pause in (("bursts of ten", 10, .7), ("bursts of three", 3, .3), ("one after the other", 10, 0)):
+    PS = {side: Project(h, f"{side}-{how}".replace(" ", "-"), True) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; n = 0
+    while time.time() - began < 100:
+        n += 1
+        for side, p in PS.items():
+            for i in range(burst): code, why = note(p, f"note{n}x{i}", 300); assert code == 0, why
+        time.sleep(pause)
+        for side, p in PS.items(): sizes[side].append(log(p))
+        if n % 25 == 0: say(f"{how}, {n * burst} edits:", *[f"{side} log {log(p):.1f} MB, pages and copied {index(p)}, database {(p.dir / 'project.db').stat().st_size / 1e6:.1f} MB;" for side, p in PS.items()])
+    for side in PS: most[how, side] = max(sizes[side])
+    say(f"{how}: {n * burst} edits each; the log at most:", {side: f"{max(s):.1f} MB" for side, s in sizes.items()})
+say("at most, MB:", {f"{how}, {side}": round(size, 1) for (how, side), size in most.items()})
+for h in HOMES.values(): h.kill(signal.SIGTERM)
+finish()
