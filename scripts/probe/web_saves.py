@@ -40,6 +40,12 @@ for kind in os.environ.get("KINDS", "plain encrypted").split():
     page.goto(p.cozy("open", "--json").json()["url"]); page.wait_for_timeout(4000); page.goto(f"{page.url.split('?')[0].rstrip('/')}/nodes/n0"); typed("Before it goes from memory."); page.wait_for_timeout(2500); had = words(p); check(f"{tag}: typed again", "Before it goes" in had, had[-200:])
     bad = under(p, log, plain); disk.set(bad); typed("Gone from memory."); shown = pill(); drop(); page.wait_for_timeout(6000); disk.set([]); page.wait_for_timeout(9000); page.screenshot(path=str(SHOTS / f"{kind}-5-gone-from-memory.png")); said = bar(); say("  the bar says:", said, "the log:", ending(log)); w = warnings(f"{kind}-6-its-warnings.png"); say("  the warnings:", w)
     check(f"{tag}: what is gone isn't taken for saved, also on the sound disk", any("disk refused" in s for s in said) and "restart Cozy" in w, (said, w)); c, o = edit(h, p, "cli2"); say("  the CLI:", c, o); check(f"{tag}: nothing more is taken", c != 0, o)
+    if not plain:
+        torn, out = [], bytearray(); fd = os.open(log, os.O_RDONLY); n = os.fstat(fd).st_size
+        for at in range(0, n, 4096):
+            try: out += os.pread(fd, 4096, at)
+            except OSError: torn.append(at); out += bytes(min(4096, n - at))
+        os.close(fd); (SHOTS / "gone.db-wal").write_bytes(out); (SHOTS / "gone.db").write_bytes((root / "project.db").read_bytes()); (SHOTS / "gone.txt").write_text(repr(torn)); say("  the log as it is:", n, "torn", torn)
     plain or check(f"{tag}: it locks all the same", (q := p.lock()).code == 0 and '"locked"' in q.out, (q.code, (q.out + q.err)[-300:])); o = h.cozy("restart", timeout=120); say("  cozy restart:", o.code, (o.out + o.err)[-300:]); u = None if plain else p.unlock(); u and say("  unlock:", u.code, (u.out + u.err)[-1500:]); gone = pill(60000, True); page.wait_for_timeout(4000); page.screenshot(path=str(SHOTS / f"{kind}-7-restarted.png")); now = words(p); say("  the bar says:", bar(), "n0:", now[-260:])
     check(f"{tag}: after a restart it saves again, and the page sent what was typed", gone and "Gone from memory." in now, now[-200:]); c, o = edit(h, p, "cli3"); check(f"{tag}: and takes what comes", c == 0, o); say("  console:", [e for e in errors if "503" not in e][:6], "5xx:", {(s, m) for s, m, _ in other})
     check(f"{tag}: no other error in the page", not [e for e in errors if not re.search("50[0-9]|ERR_|Failed to fetch|EventSource", e)], errors[:6]); page.close(); h.kill(); disk.end()
