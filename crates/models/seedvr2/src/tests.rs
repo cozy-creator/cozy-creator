@@ -1,17 +1,16 @@
 //! Targeted mathematical & structural invariants for SeedVR2 7B on Strassen v2.
 
 use strassen::prelude::*;
+use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas, picture_size};
+use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
+use strassen_media::image::RgbImage;
+use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
 
-use crate::color::{ColorCorrection, correct_frame_chw};
 use crate::config::{
     SEEDVR2_DIT_EXPECTED_TENSOR_COUNT, SEEDVR2_VAE_EXPECTED_TENSOR_COUNT, SeedVr2Config,
 };
 use crate::dit::build_window_plan;
 use crate::entrypoints::package;
-use crate::pipeline::{
-    AspectRatio, Resolution, RgbFrame, blend_overlapping_frames, extend_frames, output_sizes,
-    picture_size,
-};
 
 #[test]
 fn canonical_weight_specs_match_exact_1128_and_250_counts() {
@@ -53,25 +52,39 @@ fn window_plan_bijection_and_per_window_rope_invariants() {
 #[test]
 fn geometry_temporal_extend_blend_and_color_invariants() {
     assert_eq!(
-        output_sizes(480, 270, Resolution::Hd1080p, None).unwrap(),
+        fit_video_canvas(
+            480,
+            270,
+            ResolutionTier::R1080p,
+            None,
+            CanvasOrientation::FixedLandscape
+        )
+        .unwrap(),
         ((1920, 1080), (1920, 1080))
     );
     assert_eq!(
-        output_sizes(480, 480, Resolution::Hd1080p, Some(AspectRatio::Ratio16x9)).unwrap(),
+        fit_video_canvas(
+            480,
+            480,
+            ResolutionTier::R1080p,
+            Some((16, 9)),
+            CanvasOrientation::FixedLandscape
+        )
+        .unwrap(),
         ((1080, 1080), (1920, 1080))
     );
-    assert_eq!(picture_size(225, 225, Resolution::Uhd2160p).unwrap(), (2160, 2160));
-    assert_eq!(picture_size(900, 1600, Resolution::Uhd2160p).unwrap(), (2160, 3840));
-    assert_eq!(extend_frames(&[0, 1, 2], 2, false), vec![0, 1, 2, 1, 0]);
-    assert_eq!(extend_frames(&[0, 1, 2], 2, true), vec![2, 1, 0, 1, 2]);
-    assert_eq!(extend_frames(&[7], 3, false), vec![7, 7, 7, 7]);
+    assert_eq!(picture_size(225, 225, ResolutionTier::R2160p).unwrap(), (2160, 2160));
+    assert_eq!(picture_size(900, 1600, ResolutionTier::R2160p).unwrap(), (2160, 3840));
+    assert_eq!(mirror_extend_slice(&[0, 1, 2], 2, false), vec![0, 1, 2, 1, 0]);
+    assert_eq!(mirror_extend_slice(&[0, 1, 2], 2, true), vec![2, 1, 0, 1, 2]);
+    assert_eq!(mirror_extend_slice(&[7], 3, false), vec![7, 7, 7, 7]);
 
-    let a = vec![RgbFrame::new(2, 2, vec![0; 12]).unwrap(); 3];
-    let b = vec![RgbFrame::new(2, 2, vec![200; 12]).unwrap(); 3];
-    let blended = blend_overlapping_frames(&a, &b);
-    assert_eq!(blended[0].rgb[0], 0);
-    assert_eq!(blended[1].rgb[0], 100);
-    assert_eq!(blended[2].rgb[0], 200);
+    let a = vec![RgbImage::new(2, 2, vec![0; 12]).unwrap(); 3];
+    let b = vec![RgbImage::new(2, 2, vec![200; 12]).unwrap(); 3];
+    let blended = crossfade_rgb8_overlap(&a, &b, TemporalFadeMode::HannThird).unwrap();
+    assert_eq!(blended[0].data[0], 0);
+    assert_eq!(blended[1].data[0], 100);
+    assert_eq!(blended[2].data[0], 200);
 
     // Constant frame is preserved under all 6 colour correction methods.
     let c = vec![0.25_f32; 3 * 16 * 16];
@@ -83,7 +96,7 @@ fn geometry_temporal_extend_blend_and_color_invariants() {
         ColorCorrection::Hsv,
         ColorCorrection::WaveletAdaptive,
     ] {
-        let out = correct_frame_chw(&c, &c, 16, 16, m);
+        let out = correct_frame_chw_f32(&c, &c, 16, 16, m);
         assert!(
             out.iter().all(|&v| (v - 0.25).abs() < 1e-2),
             "constant frame drifted under {m:?}"

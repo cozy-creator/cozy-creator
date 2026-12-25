@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod color;
 pub mod config;
 pub mod dit;
 pub mod entrypoints;
