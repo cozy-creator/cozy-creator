@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react"
+import { type CSSProperties, useState } from "react"
 import type { MainFile, Tool } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
@@ -11,9 +11,9 @@ import type { DraftTake } from "../draftTakes"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { makingShape, shownOf, toolName, viewedFailedVersion, watched } from "../shown"
+import { makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
-import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
+import { canDraftNewTake, orderTakes, projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
 import { rowsIn, took } from "../text"
 
@@ -100,11 +100,21 @@ function draftPromptSummary(
   return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
 }
 
+/** Collapse the rail without unmounting its queue, changing the selected take or moving a viewer. */
+function RailToggle() {
+  const [open, setOpen] = useState(true)
+  const label = open ? "Collapse takes" : "Expand takes"
+  return <button type="button" className="takes-toggle canvas-control" title={label} aria-label={label}
+    aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    <Icon name={open ? "forward" : "back"} />
+  </button>
+}
+
 /** Each take or version beside the box in Focus (`cl-1406`): a `+ New Take` button at the top, followed by
  *  independent non-rendering draft take slots and then queued/making/rendered takes strictly newest-queued first.
  *  A click previews or switches to it; a double tap approves an image. A drag up or down scrolls the column; a drag
  *  any other way carries a rendered take out. */
-export function TakesRail({ view, name, width }: { view: NodeRecord; name: string; width: number }) {
+export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; name: string; width: number; newTake?: () => void }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const asset = view.asset!
@@ -116,15 +126,26 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
       return from && version?.main ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
     },
   })
+  const { versions, look } = takeScope(view)
   const onWords = view.ui.hereWords && !(asset.timeline && !asset.pinned)
   const watch = watched(view)
   // Rendered from its words, what's being made is what's looked at.
-  const shown = onWords || watch ? null : shownOf(view)
+  const shown = look ? (view.ui.characterDraft ? null : shownOf(view)) : onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const { items, hasTakes } = projectNodeTakes(view, drafts)
-  const canDraft = canDraftNewTake(asset)
-  if (!hasTakes) return null
+  const projection = projectNodeTakes(view, look ? [] : drafts, drafts.length)
+  const items = look
+    ? orderTakes({
+        waiting: projection.waiting,
+        pending: projection.pending,
+        making: projection.making,
+        versions,
+        minNumber: projection.minNumber,
+        drafts: [],
+      })
+    : projection.items
+  const canDraft = newTake !== undefined || canDraftNewTake(asset)
+  if (!projection.hasTakes || (look && !items.length)) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
   const hasMediaRail = isImage || isVideo
@@ -163,7 +184,9 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
   }
   const rowEntryClass = `${hasMediaRail ? "media-version-entry" : ""} ${isImage ? "image-version-entry" : ""}`.trim()
   return (
-    <div ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
+    <>
+    <RailToggle />
+    <div aria-label="Takes" ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
       <div className="takes canvas-control">
         {canDraft && (
           <button
@@ -172,7 +195,7 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
             data-new-take-btn="true"
             aria-label="New Take"
             title="Create a new draft take copying the newest take"
-            onClick={() => void store.newDraftTake(name)}
+            onClick={() => newTake ? newTake() : void store.newDraftTake(name)}
           >
             <Icon name="plus" />
             <span>New Take</span>
@@ -344,17 +367,18 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
               </span>
             )
           }
+          const approved = look ? Boolean(version.id && version.id === look.approved) : asset.pinned && version.number === asset.approved
           const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
           return (
             <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
               {hasMediaRail && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
               <button
                 type="button"
-                className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
+                className={`take ${shown?.number === version.number ? "on" : ""} ${approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
                 aria-label={`${asset.noun} ${version.number}`}
                 aria-pressed={shown?.number === version.number}
-                aria-current={asset.pinned && version.number === asset.approved ? "true" : undefined}
-                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", version.number === asset.approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
+                aria-current={approved ? "true" : undefined}
+                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
                 data-take={version.number}
                 data-take-id={version.id || undefined}
                 data-portrait={hasMediaRail && isPortraitRatio(versionRatio) ? "true" : undefined}
@@ -373,9 +397,17 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
-              <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
-                <Icon name="trash" />
-              </button>
+              {look ? (
+                <button type="button" className="take-off" aria-label={approved ? "Selected take" : `Use take ${version.number}`}
+                  title={approved ? "Selected take" : "Use this take for the Look"} disabled={approved}
+                  onClick={() => store.toggleApproved(name, version.number)}>
+                  <Icon name="check" />
+                </button>
+              ) : (
+                <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
+                  <Icon name="trash" />
+                </button>
+              )}
             </span>
           )
         })}
@@ -386,5 +418,6 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
         ))}
       </div>
     </div>
+    </>
   )
 }

@@ -2,17 +2,17 @@ import { useRef, useState } from "react"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
-import { isRenderAsked, isRenderCanceling, type NodeRecord } from "../CanvasStore"
+import { isRenderAsked, type NodeRecord } from "../CanvasStore"
 import { Status } from "../card/FocusFooter"
 import { useCanvasStore } from "../context"
 import { FocusReferences } from "../FocusReferences"
-import { Thumb } from "../Media"
+import { TakesRail } from "../card/TakesRail"
 import { BufferedImage } from "../BufferedImage"
 import { FocusFrame } from "../FocusFrame"
 import { useAssetVersions } from "../useAssetVersions"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
-import { newTakeId, takingOf, valueIn } from "../shown"
+import { newTakeId, takeScope, takingOf, valueIn } from "../shown"
 import { editLook, importRaws, removeRaw, update } from "./edit"
 import { rawPin } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
@@ -77,15 +77,14 @@ function Sheet({ label, sha, path, active, activate }: {
 
 function Focus({ name, view, character }: Props & { character: Character }) {
   const store = useCanvasStore()
-  const [active, setActive] = useState("default")
+  const setDraft = (value: boolean) => store.patchUi(name, { characterDraft: value })
+  const setActive = (id: string) => store.patchUi(name, { characterLook: id, viewed: undefined, characterPreview: undefined, characterDraft: false })
   const [renaming, setRenaming] = useState<string>()
-  const [viewed, setViewed] = useState<Record<string, string>>({})
-  const [draft, setDraft] = useState(false)
-  const look = character.looks.find((l) => l.id === active) ?? character.looks[0]
+  const draft = view.ui.characterDraft
+  const { look: activeLook, take, selected, versions } = takeScope(view)
+  const look = activeLook ?? character.looks[0]
   const source = character.looks.find((l) => l.id === (look.sourceLookId ?? "default"))
   const hasSource = source?.takes.some((t) => t.id === (look.fromTakeId ?? source.approved))
-  const selected = look.takes.find((t) => t.id === look.approved)
-  const take = look.takes.find((t) => t.id === viewed[look.id]) ?? selected ?? look.takes.at(-1)
   const [sheet, setSheet] = useState<"face" | "body">("body")
   const { data } = useAssetVersions(name, view, take?.body, Boolean(take))
   // A Look can inherit its face from an earlier take. Match each file independently.
@@ -101,23 +100,12 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const save = () => void store.save(name)
   const change = (mutate: (current: Look) => Look, typing = false) =>
     update(store, view.id, editLook(look.id, mutate), typing)
-  const preview = (id: string) => {
-    setViewed((v) => ({ ...v, [look.id]: id }))
-    setDraft(false)
-  }
-  const approve = (id: string) => {
-    preview(id)
-    void change((l) => l.approved !== id && l.takes.some((t) => t.id === id)
-      ? { ...l, approved: id, description: undefined }
-      : l)
-  }
-
   function prepare() {
     if (busy || waiting) return
     // Calcifer attaches the result to the project even after this page is gone.
     // Only the preview of a newly requested take is local to the page.
     const id = newTakeId()
-    preview(id)
+    store.patchUi(name, { characterPreview: id, viewed: undefined, characterDraft: false })
     store.run(name, { characterLook: look.id, take: id })
   }
 
@@ -128,7 +116,6 @@ function Focus({ name, view, character }: Props & { character: Character }) {
     const next: Look = { id: crypto.randomUUID(), name: "Look" + index, prompt: "", takes: [], sourceLookId: look.id, fromTakeId: selected.id }
     void update(store, view.id, (c) => ({ ...c, looks: [...c.looks, next] }))
     setActive(next.id)
-    setDraft(false)
     setRenaming(next.id)
   }
 
@@ -145,16 +132,11 @@ function Focus({ name, view, character }: Props & { character: Character }) {
     })
   }
 
-  const progress = busy ? (
-    <div className="character-progress">
-      <span role="status">{isRenderCanceling(view) ? "Canceling…" : view.run?.progress?.stage || "Preparing…"}</span>
-      <button type="button" className="tb" disabled={isRenderCanceling(view)}
-        onClick={() => pending ? store.cancelTake(name, pending) : store.cancelRender(name)}>Cancel</button>
-    </div>
-  ) : waiting || view.asset?.failure ? <Status name={name} view={view} /> : null
+  const progress = !busy && (waiting || view.asset?.failure) ? <Status name={name} view={view} /> : null
+  const rail = Boolean(view.asset && (versions.length || busy || view.asset.making?.length))
 
   return (
-    <div className={`card here focus-card has-refs character-focus${look.takes.length < 2 ? " has-no-takes" : ""}`} data-asset={name} data-kind="character"
+    <div className={`card here focus-card has-refs character-focus${!rail ? " has-no-takes" : ""}`} data-asset={name} data-kind="character"
       onDragEnter={(e) => e.stopPropagation()}
       onDragOver={(e) => { e.preventDefault(); e.stopPropagation() }}
       onDrop={(e) => {
@@ -176,7 +158,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
               }} />
           ) : (
             <button type="button" key={item.id} className="tb" role="tab" aria-selected={look === item}
-              onClick={() => { setActive(item.id); setDraft(false) }}
+              onClick={() => setActive(item.id)}
               onDoubleClick={() => { if (item.id !== "default") setRenaming(item.id) }}>
               {item.name}
             </button>
@@ -195,11 +177,11 @@ function Focus({ name, view, character }: Props & { character: Character }) {
             </div>
             <div className="character-caption">
               <label htmlFor="look-description">Description</label>
-              {current ? (
-                <button type="button" className="tb" aria-label="New Take" disabled={busy || waiting}
-                  onClick={() => setDraft(true)}>New take</button>
-              ) : (
-                <button type="button" className="tb" onClick={() => approve(take.id)}>Use these sheets</button>
+              {!current && (
+                <button type="button" className="tb" onClick={() => {
+                  const number = versions.find(v => v.id === take.id)?.number
+                  if (number !== undefined) store.toggleApproved(name, number)
+                }}>Use these sheets</button>
               )}
               {invalidCaption && <span role="alert">Use plain text without brackets.</span>}
               <textarea id="look-description" aria-invalid={invalidCaption} key={take.id} value={caption} rows={3}
@@ -233,24 +215,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
         )}
       </main>
 
-      {look.takes.length > 1 && (
-        <div className="here-side image-history media-history canvas-control" aria-label="Takes">
-          <div className="takes canvas-control">
-            {look.takes.map((t, i) => (
-              <span key={t.id} className="take-at media-version-entry">
-                <span className="variant-number" aria-hidden="true">v{i + 1}</span>
-                <button type="button" data-take={i + 1} aria-label={`Take ${i + 1}`}
-                  aria-pressed={!draft && take?.id === t.id} aria-current={look.approved === t.id}
-                  title={look.approved === t.id ? "In use" : "Preview this take"}
-                  className={`take ${!draft && take?.id === t.id ? "on" : ""} ${look.approved === t.id ? "approved" : ""}`}
-                  onClick={() => preview(t.id)}>
-                  <span className="take-thumb"><Thumb sha256={t.body} cardWidth={192} /></span>
-                </button>
-              </span>
-            )).reverse()}
-          </div>
-        </div>
-      )}
+      {rail && <TakesRail view={view} name={name} width={192} newTake={() => setDraft(true)} />}
     </div>
   )
 }

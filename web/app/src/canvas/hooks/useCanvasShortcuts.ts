@@ -7,7 +7,7 @@ import { type CanvasStore, placingOf } from "../CanvasStore"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
 import type { Placer } from "../place"
-import { shownOf, viewedFailedVersion } from "../shown"
+import { shownOf, takeScope, viewedFailedVersion } from "../shown"
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -224,14 +224,14 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       ) {
         return false
       }
-      const row = asset.kind === "image" ? [...(asset.prefixes ?? [])] : [...(asset.prefixes ?? [])].reverse()
+      const row = asset.kind === "image" ? takeScope(view).versions : [...(asset.prefixes ?? [])].reverse()
       const currentNumber = shownOf(view)?.number ?? viewedFailedVersion(view)?.number
       const at = row.findIndex((version) => version.number === currentNumber)
       if (at < 0) return false
       event.preventDefault()
       if (event.key === "Enter") {
         if (row[at].failure) return true
-        if (asset.kind === "image") store.beginImageEdit(name)
+        if (asset.kind === "image" && !asset.fields?.character) store.beginImageEdit(name)
         else store.toggleApproved(name, row[at].number)
         return true
       }

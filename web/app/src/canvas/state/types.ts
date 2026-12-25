@@ -189,6 +189,9 @@ export interface NodeUiState {
   readonly noGpu?: NoGpu
   readonly warnings?: string[]
   readonly viewed?: number
+  readonly characterLook?: string
+  readonly characterDraft?: boolean
+  readonly characterPreview?: string
   readonly seek?: { readonly at: number; readonly ask: number }
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string

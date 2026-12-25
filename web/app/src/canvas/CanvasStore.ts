@@ -69,7 +69,8 @@ import {
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
-import { addPhotos } from "./character/edit"
+import { addPhotos, editLook, update as updateCharacter } from "./character/edit"
+import { takeScope } from "./shown"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
@@ -2874,6 +2875,10 @@ export class CanvasStore {
         ...(clearDraftMode ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
       },
     }))
+    if (asset.fields?.character) {
+      this.patchUi(rec.localName, { viewed: number, characterDraft: false, characterPreview: undefined })
+      return
+    }
     this.view(rec.localName, number === asset.version ? undefined : number)
   }
 
@@ -3877,7 +3882,17 @@ export class CanvasStore {
 
   toggleApproved(name: string, number: number) {
     this.looked(name)
-    const asset = this.get(name)?.asset
+    const rec = this.get(name)
+    const asset = rec?.asset
+    if (rec && asset?.fields?.character) {
+      const { versions, look } = takeScope(rec)
+      const id = versions.find(v => v.number === number)?.id
+      if (id && look && look.approved !== id) {
+        void updateCharacter(this, rec.id, editLook(look.id, current =>
+          current.takes.some(t => t.id === id) ? { ...current, approved: id, description: undefined } : current))
+      }
+      return
+    }
     if (asset?.prefixes?.find((held) => held.number === number)?.failure) return
     if (asset?.pinned && asset.approved === number) {
       this.unpin(name)

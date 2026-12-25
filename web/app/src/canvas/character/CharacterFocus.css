@@ -111,11 +111,6 @@
   max-height: 25vh;
   width: 100%;
 }
-.character-progress {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.character-caption > :is(.character-progress, [role=alert], .status) {
+.character-caption > :is([role=alert], .status) {
   grid-column: 1 / -1;
 }

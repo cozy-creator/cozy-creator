@@ -1,4 +1,5 @@
 import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/calcifer"
+import { characterOf } from "./character/model"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
 import type { Box } from "./graph"
@@ -60,6 +61,22 @@ export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failur
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
 }
 
+/** Use the same take IDs for the rail, shortcuts and preview. A Look selects a pair
+ * of files. Its approved take is independent of any other Look's approval. */
+export function takeScope(node: NodeRecord, selectedOnly = false) {
+  const versions = node.asset?.prefixes ?? []
+  if (!node.asset?.fields?.character) return { versions }
+  const character = characterOf(valueIn(node, "character"))
+  const focused = !selectedOnly && node.ui.here
+  const look = character?.looks.find(l => l.id === (focused ? node.ui.characterLook : "default")) ?? character?.looks[0]
+  if (!look) return { versions: [] }
+  const matching = versions.filter(v => look.takes.some(t => t.id === v.id))
+  const selected = look.takes.find(t => t.id === look.approved)
+  const previewId = focused && (matching.find(v => v.number === node.ui.viewed)?.id ?? node.ui.characterPreview)
+  const take = look.takes.find(t => t.id === previewId) ?? selected ?? look.takes.at(-1)
+  return { versions: matching, look, selected, take }
+}
+
 /**
  * What a card shows: the version being looked at, else its state (its approved version, else its newest), else its newest.
  * Failed versions are never returned as media output: selecting a failed version yields `null` here so Focus displays
@@ -69,6 +86,12 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
   const asset = node.asset
   const landed = landedOf(node)
   if (!asset) return landed ? { output: landed.field, path: "", sha256: landed.sha256, field: landed.field } : null
+  if (asset.fields?.character) {
+    const { versions, take } = takeScope(node, selectedOnly)
+    const row = versions.find(v => take && v.id === take.id)
+    if (!row?.main || !take || row.main.sha256 !== take.body) return null
+    return { ...row.main, number: row.number, run: row.run ?? undefined }
+  }
   const watch = selectedOnly ? undefined : watched(node)
   if (watch && watch.number === undefined) return null
   const versions = asset.prefixes ?? []
