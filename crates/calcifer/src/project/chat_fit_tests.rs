@@ -105,14 +105,14 @@ impl Model {
         self.heard().iter().filter(|heard| heard.summary && !heard.refused).count()
     }
 
-    /// How it ends a run of `target` that asks `input`. None: later.
-    fn answers(&self, target: &str, input: Map<String, Value>) -> Option<v1::Outcome> {
+    /// How it ends a run of `target` that asks `input`. None: later, as every summary while they `wait`.
+    fn answers(&self, target: &str, input: Map<String, Value>, wait: bool) -> Option<v1::Outcome> {
         let mut heard = Heard { target: target.to_owned(), summary: false, refused: false, input };
         let (all, sums) = (heard.all(), *self.sums.lock().unwrap());
         let said = || std::iter::once(words(heard.input.get("system").unwrap_or(&Value::Null))).chain(all.iter().map(|message| words(&message["text"])));
         let asked = all.last().map(|message| words(&message["text"]).to_owned()).unwrap_or_default();
         let summary = asked.contains(SUMS_UP);
-        if (summary && sums == Sums::Later) || (asked.contains("HOLD") && *self.holds.lock().unwrap()) {
+        if (summary && (wait || sums == Sums::Later)) || (asked.contains("HOLD") && *self.holds.lock().unwrap()) {
             return None;
         }
         let own = *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
@@ -149,6 +149,8 @@ impl Model {
 fn answering(api: Arc<Api>, project: String, model: Arc<Model>) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok(store) = api.projects.store(&api, &project).await {
+            // Asked before the runs are read: one of them may be over by the time summaries wait no more.
+            let wait = *model.sums.lock().unwrap() == Sums::Later;
             let waiting: Vec<_> = {
                 let ids = store.unsettled().unwrap_or_default();
                 ids.iter().filter_map(|id| store.run(id.as_str()).ok()?).filter(|run| run.state == Sent::Queued && !run.cancel_requested && run.machine.as_deref() == Some("rental")).collect()
@@ -156,7 +158,7 @@ fn answering(api: Arc<Api>, project: String, model: Arc<Model>) -> JoinHandle<()
             drop(store);
             for run in waiting {
                 let input = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
-                if let Some(outcome) = model.answers(&run.target, input) {
+                if let Some(outcome) = model.answers(&run.target, input, wait) {
                     follow_tests::answer(&api.calcifer, &run.id, outcome).await;
                 }
             }
