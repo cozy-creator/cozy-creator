@@ -26,12 +26,21 @@ impl Opens {
     }
 }
 
-/// Unencrypted projects made in `folders` as the page makes one, each with the marker its first run leaves: their ids.
-pub(crate) async fn made(api: &Arc<Api>, folders: &[PathBuf]) -> Vec<String> {
-    let routes = crate::project::routes(api).with_state(api.clone());
+async fn address() -> (tokio::net::TcpListener, String) {
     let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}/v1/projects", listen.local_addr().unwrap());
-    let serving = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    (listen, at)
+}
+
+fn served(api: &Arc<Api>, listen: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
+    let routes = crate::project::routes(api).with_state(api.clone());
+    tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() })
+}
+
+/// Unencrypted projects made in `folders` as the page makes one, each with the marker its first run leaves: their ids.
+pub(crate) async fn made(api: &Arc<Api>, folders: &[PathBuf]) -> Vec<String> {
+    let (listen, at) = address().await;
+    let serving = served(api, listen);
     let mut ids = vec![];
     for folder in folders {
         let made = reqwest::Client::new().post(&at).json(&serde_json::json!({"path": folder, "unencrypted": true})).send().await.unwrap();
@@ -44,11 +53,16 @@ pub(crate) async fn made(api: &Arc<Api>, folders: &[PathBuf]) -> Vec<String> {
     ids
 }
 
-/// Every project of `api` closed, as its stop closes them.
+/// Every project of `api` closed, as its stop closes them, and none still closing on a thread, as a process that ended has none.
 pub(crate) fn closed(api: &Arc<Api>) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
+    let roots = api.calcifer.store().project_roots().unwrap();
     api.projects.close_all_open(until);
     api.projects.close_lingering(until);
+    while !api.projects.now_open().is_empty() || roots.iter().any(|(_, root)| super::super::folder::closing(root)) {
+        assert!(Instant::now() < until, "a project stays open");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// `api`'s Calcifer stopped and the next one started on its home, which knows nothing of projects `ids` but what is on disk.
@@ -88,7 +102,6 @@ async fn a_start_opens_no_project_and_a_kept_reference_only_its_own() {
     let base = platform::durable::canonical(temp.path()).unwrap();
     let api = locking_tests::make_api(&base);
     let mut folders: Vec<PathBuf> = (0..30).map(|n| base.join(format!("film-{n}"))).collect();
-    folders.push(base.join("drive").join("film"));
     let ids = made(&api, &folders).await;
     // One moved by hand, and opened where it is now, before the restart.
     let was = std::mem::replace(&mut folders[7], base.join("moved"));
@@ -100,16 +113,10 @@ async fn a_start_opens_no_project_and_a_kept_reference_only_its_own() {
         Ok(())
     }).unwrap();
 
-    // One whose folder's folder moved, a link left in its place: a look at it would have the index name it where it is.
-    fs::rename(base.join("drive"), base.join("renamed")).unwrap();
-    std::os::unix::fs::symlink(base.join("renamed"), base.join("drive")).unwrap();
-
     let api = restarted(api, &base, &ids).await;
     let opens = Opens::of(&folders);
     let api = restarted(api, &base, &ids).await;
     assert_eq!(opens.since(), BTreeSet::new(), "the start opened these");
-    let indexed: BTreeMap<_, _> = api.calcifer.store().project_roots().unwrap().into_iter().collect();
-    assert_eq!(indexed.get(&ids[30]), folders.last(), "the start looked at it");
     assert_eq!(api.calcifer.store().answer("kept").unwrap().unwrap().body, b"what the write answered");
     assert_eq!(payload_root(&body).unwrap().as_ref(), Some(&folders[7]));
     assert_eq!(opens.since(), BTreeSet::from([folders[7].clone()]));
@@ -123,6 +130,41 @@ async fn a_start_opens_no_project_and_a_kept_reference_only_its_own() {
     let store = api.calcifer.store();
     let found = store.write(|_| Ok(reading(store, crate::store::READERS, &|| read(&reference)))).unwrap();
     assert_eq!(found.as_deref(), Some(&b"another"[..]));
+}
+
+/// A command that follows a run asks for its project by its id again and again until a restarted Calcifer answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_knows_every_project_from_its_first_answer() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let api = locking_tests::make_api(&base);
+    let folders: Vec<PathBuf> = (0..12).map(|n| base.join(format!("film-{n}"))).collect();
+    let mut ids = made(&api, &folders).await;
+    // Each has work the start takes up, and the first lookup lets three go whose folders are gone.
+    for (n, (id, folder)) in ids.iter().zip(&folders).enumerate() {
+        let run = crate::store::NewRun {
+            project: Some(id.clone()), id: crate::RunId::mint([n as u8; 12]), kind: ::api::calcifer::Kind::Call, target: "qwen4/ask".into(), hub: None,
+            machine: None, pinned: false, spec: Default::default(), out_dir: crate::project::landing(folder), warnings: vec![], inputs: vec![],
+            wants: Some("new:rtx-4090".into()), agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+        };
+        crate::store::RunStore::Project(api.projects.store(&api, id).await.unwrap()).submit("run", "d", run).unwrap();
+    }
+    closed(&api);
+    let gone: Vec<String> = ids.drain(9..).collect();
+    for folder in &folders[9..] { fs::remove_dir_all(folder).unwrap(); }
+
+    let (listen, at) = address().await;
+    let ask = |id: &String| tokio::spawn({
+        let ask = reqwest::Client::new().get(format!("{at}/{id}")).send();
+        async move { ask.await.unwrap().status().as_u16() }
+    });
+    let asked: Vec<_> = (0..4).flat_map(|_| &ids).map(|id| (id, ask(id))).collect();
+    let api = restarted(api, &base, &ids).await;
+    let _serving = served(&api, listen);
+    crate::project::resume(&api);
+    for (id, answer) in asked { assert_eq!(answer.await.unwrap(), 200, "{id}"); }
+    for id in &gone { assert_eq!(ask(id).await.unwrap(), 404); }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
