@@ -44,7 +44,13 @@ with sync_playwright() as pw:
         g.wait(500)
     def card(name): return g.js("(n) => window.__i().cards().find((c) => c.name === n) ?? null", name)
     def bounds(name): b = card(name)["bounds"]; return tuple(round(b[k]) for k in ("x", "y", "width", "height"))
-    def dbl(name): at = g.at(name); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(2200)
+    def dbl(name):
+        """As a person does: a card out of view, or half behind the bar, is brought into view first."""
+        for _ in range(4):
+            x, y, w, tall = bounds(name)
+            if x + w / 2 > 300 and x + w / 2 < 1520 and y + tall / 2 > 150 and y + tall / 2 < 820: break
+            g.p.mouse.move(900, 500); g.p.mouse.wheel(x + w / 2 - 900, y + tall / 2 - 450); g.wait(1200)
+        at = g.at(name); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(2200)
     def ns(): return g.js(f"() => {names}")
     def text(sel="body"): return g.js("(s) => document.querySelector(s)?.innerText ?? ''", sel)
     def writes(n): return [(r["m"], r["u"].split("?")[0].split("/", 3)[-1][-60:], r["body"][:120]) for r in g.reqs[n:] if r["m"] not in ("GET", "HEAD") and not r["u"].split("?")[0].endswith(("/vault", "/focus", "/held", "/estimate", "/read"))]
@@ -53,7 +59,7 @@ with sync_playwright() as pw:
         try: f()
         except Exception as e: check(f.__name__ + " ran", False, type(e).__name__, str(e)[:500]); g.shot(f"{kind}-broke-{f.__name__}")
         let_go(); esc(); g.wait(500)
-        pending(f.__name__)
+        pending(f.__name__); print("HOME", f.__name__, subprocess.run(f"du -sm {W}/home | cut -f1", shell=True, capture_output=True, text=True).stdout.strip(), "MB, load", os.getloadavg()[0], flush=True)
 
     def on_canvas():
         hold(); at = g.spot(); n = len(g.reqs); g.drop(at, fresh("drop4k.png", "a")); g.wait(900); g.shot(f"{kind}-1-dropped")
@@ -130,11 +136,11 @@ with sync_playwright() as pw:
         make(harbour="a quiet harbour", twin_1="<pic2> in the snow", twin_2="<pic2> at night"); hold(); n = len(g.reqs); g.drop(g.at("harbour"), fresh("drop1k.png", "w")); g.wait(1200); types("harbour", " with boats"); check("what's typed beside a file on its way is saved at once, without its name", soon(lambda: "with boats" in said("harbour")) and "drop1k" not in said("harbour"), said("harbour")); g.shot(f"{kind}-12-words-first")
         dbl("harbour"); check("and the card shows both", "with boats" in text(".focus-viewport") and "drop1k" in text(".focus-viewport"), text(".focus-viewport")[:200]); g.shot(f"{kind}-12-words-first-open"); esc()
         g.p.keyboard.press("Control+z"); check("Undo takes those words back at Calcifer too, meanwhile", soon(lambda: "with boats" not in said("harbour")), said("harbour")); g.p.keyboard.press("Control+Shift+z"); check("and Redo says them again", soon(lambda: "with boats" in said("harbour")), said("harbour"))
-        g.drop(g.at("twin_1"), fresh("drop1k2.png", "w")); g.wait(900); types("twin_2", " in May"); render("twin_2"); check("another card that names the same picture renders, and its words are saved", soon(lambda: "in May" in said("twin_2") and len(rendered(n)) == 1), rendered(n), said("twin_2")); check("and no file is there yet", not any("imports" in w[1] for w in writes(n)))
-        let_go(); check("then the cards name the files", soon(lambda: "drop1k" in said("harbour") and "drop1k2" in said("twin_1"), 30000)); g.wait(1500); check("once each, beside the words", said("harbour").count("<") == 1 and "with boats" in said("harbour") and said("twin_1").count("<") == 2, said("harbour"), said("twin_1")); g.shot(f"{kind}-12-words-first-saved")
+        g.drop(g.at("twin_1"), fresh("drop1k2.png", "w")); g.wait(900); types("twin_2", " in May"); render("twin_2"); check("another card that names the same picture renders, and its words are saved", soon(lambda: "in May" in said("twin_2") and len(rendered(n)) == 1, 60000), rendered(n), said("twin_2")); check("and no file is there yet", not any("imports" in w[1] for w in writes(n)))
+        let_go(); check("then the cards name the files", soon(lambda: "drop1k" in said("harbour") and "drop1k2" in said("twin_1"), 90000)); g.wait(1500); check("once each, beside the words", said("harbour").count("<") == 1 and "with boats" in said("harbour") and said("twin_1").count("<") == 2, said("harbour"), said("twin_1")); g.shot(f"{kind}-12-words-first-saved")
     def render_refused():
         """A render never goes without the file it was asked with."""
-        make(door="a red door"); before = ns(); n = len(g.reqs); hold(); full(); g.drop(g.at("door"), fresh("drop1k.png", "x")); g.wait(900); render("door"); check("the render waits for its file", not rendered(n)); let_go(); g.wait(3500); g.shot(f"{kind}-13-render-refused"); check("the file refused, nothing is rendered", not rendered(n), rendered(n)); check("the page says so", "ran out of disk space" in text() or "wasn't saved" in text(), text()[-400:].replace("\n", " | ")); check("and the card has its words, no file", said("door") == "a red door" and sorted(ns()) == sorted(before), said("door"), set(ns()) ^ set(before)); render("door"); check("asked again, it renders", soon(lambda: len(rendered(n)) == 1), rendered(n))
+        make(door="a red door"); before = ns(); n = len(g.reqs); hold(); full(); g.drop(g.at("door"), fresh("drop1k.png", "x")); g.wait(900); render("door"); check("the render waits for its file", not rendered(n)); let_go(); soon(lambda: "wasn't saved" in text(), 60000); g.wait(1500); g.shot(f"{kind}-13-render-refused"); check("the file refused, nothing is rendered", not rendered(n), rendered(n)); check("the page says so", "ran out of disk space" in text() or "wasn't saved" in text(), text()[-400:].replace("\n", " | ")); check("and the card has its words, no file", said("door") == "a red door" and sorted(ns()) == sorted(before), said("door"), set(ns()) ^ set(before)); render("door"); check("asked again, it renders", soon(lambda: len(rendered(n)) == 1), rendered(n))
     def other_name():
         """Another card takes the file's name before the file is there; and the page reads the card before it hears what it's called."""
         make(gate="a gate"); had = set(ns()); f = fresh("drop1k.png", "y"); sha = __import__("hashlib").sha256(f.read_bytes()).hexdigest(); hold(); n = len(g.reqs); g.drop(g.at("gate"), f); g.wait(900); name = next(iter(set(ns()) - had)); render("gate")

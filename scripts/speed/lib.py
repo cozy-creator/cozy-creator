@@ -108,7 +108,7 @@ class Page:
             if r := s.live.get(e["requestId"]): r.update(status=e["response"]["status"], cached=e["response"].get("fromDiskCache", False))
         def end(e):
             if r := s.live.get(e["requestId"]): r.update(ms=(e["timestamp"]-r["ts"])*1000, bytes=e["encodedDataLength"])
-        s.cdp.on("Network.requestWillBeSent", sent); s.cdp.on("Network.responseReceived", got); s.cdp.on("Network.loadingFinished", end)
+        s.cdp.on("Network.requestWillBeSent", sent); s.cdp.on("Network.responseReceived", got); s.cdp.on("Network.loadingFinished", end); s.cdp.on("Network.loadingFailed", lambda e: s.live.get(e["requestId"], {}).update(ms=-1, cut=e.get("errorText", "")))
         s.cdp.on("Network.requestServedFromCache", lambda e: s.live.get(e["requestId"], {}).update(cached=True))
         def frame(e): s.frames.append((e["metadata"]["timestamp"]*1000, e["data"])); s.cdp.send("Page.screencastFrameAck", {"sessionId": e["sessionId"]})
         s.cdp.on("Page.screencastFrame", frame)
