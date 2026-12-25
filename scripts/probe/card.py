@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""#5660 (records) against the RC it is on, with a real model on this machine's own card. Some ten minutes once the model is there.
+"""#5660 (records) against the RC it is on, with a real model on this machine's own card. Some six minutes once the model is there.
 
     python3 card.py <dir with the builds rc and records> <dir for the results>
 
 As an ordinary user of the machine, whose Calcifer it stops and starts. It rents nothing, and removes the projects it makes. Each build has a plain project; `--kinds "plain encrypted"` where the machine has /dev/fuse and fusermount3 (containers mostly lack them):
-  1. short answers, two of 400 tokens and one of 1,500: first word, tokens per second, the longest pause, memory (rc, records, records, rc, twice)
+  1. short answers, two of 400 tokens and one of 1,500: first word, tokens per second, the longest pause, memory (rc, records, records, rc)
   2. an answer of 400 tokens, Calcifer killed at half of it: what the run kept of what was read, and what the next answer in that conversation knows of it (rc, records)
   3. another program holds the project's records, before a run begins and in the middle of an answer (rc, records)
   4. another program writes to them whenever it can: from each answer's last word to its end, and a stop just after the last word; then a new run after a kill, the file still held (rc, records)
+Without `--parts`, only 1 and 4: what decides whether #5660 goes in.
 Every number goes to <results>/card.jsonl, the tables to <results>/card.md."""
 import argparse, http.client, json, os, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
 from pathlib import Path
 from urllib.parse import urlparse
 
-a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc apart rc records records rc apart"); a.add_argument("--kinds", default="plain")
+a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc"); a.add_argument("--parts", default="speed beside", help="also: held cut"); a.add_argument("--kinds", default="plain")
 a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
-A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); A.rounds = " ".join(b for b in A.rounds.split() if b != "apart" or (BINS / b).is_file()); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
+A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
 def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
 def keep(what, **v): print(json.dumps({"what": what, **v}), file=RAW, flush=True); return v
 def check(what, ok, detail=""): keep("check", name=what, ok=bool(ok), detail=str(detail)[:2000]); say("PASS" if ok else "FAIL", what, "" if ok else str(detail)[:900]); ok or BAD.append(what); return ok
@@ -159,12 +160,14 @@ def beside(b):
     build(b); say(f"== {b}, beside a program that writes whenever it can")
     for kind in A.kinds.split():
         p = project(b, kind); p.run(short(), 60); f = str(p.view / ".vault-machine/objects.sqlite3"); go = lambda s: subprocess.Popen([sys.executable, "-c", GREEDY, f, str(s)], stdout=subprocess.PIPE, text=True)
-        q = go(600); time.sleep(1.5); got = [p.run(short(), 60, bound=60) for _ in range(6)]; stops, ask = [], short(); whole = p.run(ask, 60, bound=60); n, has = whole["pieces"], {k for k, x in p.shown(whole["run"]).items() if x}
+        q = go(600); time.sleep(1.5)
+        with Peak() as peak: got = [p.run(short(), 60, bound=60) for _ in range(6)]
+        stops, ask = [], short(); whole = p.run(ask, 60, bound=60); n, has = whole["pieces"], {k for k, x in p.shown(whole["run"]).items() if x}
         for _ in range(4):
             # The same question gives as many pieces again, so the stop comes just after the last one.
             at = []; r = p.run(ask, 60, n, lambda: (at.append(time.time()), cozy("run", "cancel", p.rid, "--json", cwd=p.dir)), bound=60); v = p.shown(r["run"]); stops.append((r["status"], round(r["t"] + r["took"] - at[0], 2) if at else "not reached", "lacks " + ", ".join(sorted(has - {k for k, x in v.items() if x})) if has - {k for k, x in v.items() if x} else "nothing lacking", flat((v.get("result") or {}).get("text") or "") == flat(r["said"])))
         q.kill(); q.wait()
-        v = {"build": b, "kind": kind, "how": "beside a program that writes whenever it can", "statuses": [x["status"] for x in got], "first_s": [x["first"] and round(x["first"], 2) for x in got], "last_word_to_end_s": [x["tail"] and round(x["tail"], 2) for x in got], "stopped_just_after_the_last_word": "status, s to its end, what `run show` lacks beside one not stopped, whether its text is what was read", "stops": stops}; BESIDE.append(v); keep("beside", **v); say(v)
+        v = {"build": b, "kind": kind, "how": "beside a program that writes whenever it can", "gpu_mib": peak.most, "statuses": [x["status"] for x in got], "first_s": [x["first"] and round(x["first"], 2) for x in got], "last_word_to_end_s": [x["tail"] and round(x["tail"], 2) for x in got], "stopped_just_after_the_last_word": "status, s to its end, what `run show` lacks beside one not stopped, whether its text is what was read", "stops": stops}; BESIDE.append(v); keep("beside", **v); say(v)
         if b == "records": check(f"{b}, {kind}: beside a program that writes whenever it can, each answer completes and ends within 2 s of its last word", all(x["status"] == "completed" and x["tail"] is not None and x["tail"] < 2 for x in got), v)
         r = p.run(short(), 60); check(f"{b}, {kind}: after those stops the next run answers", r["status"] == "completed", r)
         q, more = [], []; others = [threading.Thread(target=lambda a=long(): more.append(p.run(a, 400, bound=30))) for _ in range(6)]
@@ -179,7 +182,7 @@ def beside(b):
         if b == "records": check(f"{b}, {kind}: each run that the kill cut ends, none refused its project", all(x in ("completed", "failed", "canceled", "not sent") and "scope" not in str(why) and "private" not in str(why) for x, why in ends), v)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
 def told():
-    md = ["The RC, #5660 (`records`) and cl-1541 on it (`apart`), medians; each turn on its own line.\n"]; rows = []
+    md = ["The RC and #5660 (`records`), medians; each turn on its own line.\n"]; rows = []
     for turn, b in enumerate(A.rounds.split(), 1):
         for kind in A.kinds.split():
             of = lambda path, k: [x[k] for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, path) and x.get(k)]; mid = lambda v: round(statistics.median(v), 1) if v else "none"; m = [x for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, "memory")]
@@ -201,7 +204,7 @@ def main():
         for b in need if not A.stand_in else ():
             build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); project(b, "plain").run(long(), 400); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
         if BAD: raise SystemExit("so nothing was measured")
-        t = time.time(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [f(b) for f in (beside, held, cut) for b in ("rc", "records")]
+        t = time.time(); parts = A.parts.split(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1) if "speed" in parts]; [f(b) for f in (beside, held, cut) if f.__name__ in parts for b in ("rc", "records")]
     finally:
         for (kind, n), l in WORDS.items(): say(f"question {n}, {kind}: {len({x for _, x in l})} different answers in {len(l)} turns", [(b, len(x), hex(hash(x) & 0xffff)) for b, x in l])
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")

@@ -103,3 +103,50 @@ sub('''                    Err(_) => json!({ "text": outcome.response_json }),
                 let doc = if said.is_empty() { doc } else { json!({ "text": said, "finish_reason": "stop" }) };
 ''')
 open(p, "w").write(s)
+# Since #5625 a package without a GPU runs inside the engine: the same there, with SAY and RECALL only.
+p = "crates/engine/src/wasm_exec.rs"
+if __import__("os").path.exists(p) and "struct EngineEventSink {" in open(p).read():
+    s = open(p).read()
+    sub("    run_id: String,\n    units: AtomicU64,\n}\n", "    run_id: String,\n    units: AtomicU64,\n    stop: CancelSignal,\n    said: Arc<Mutex<String>>,\n}\n")
+    sub("            WasmHostEvent::Log { level, msg } => {\n", '''            WasmHostEvent::Log { msg, .. } if msg.contains("SAY ") => {
+                fn words_of(value: &Value) -> String {
+                    match value {
+                        Value::String(words) => words.clone(),
+                        Value::Array(parts) => parts.iter().map(words_of).collect::<Vec<_>>().join(" "),
+                        Value::Object(parts) => parts.get("text").map_or_else(|| parts.values().map(words_of).collect::<Vec<_>>().join(" "), words_of),
+                        _ => String::new(),
+                    }
+                }
+                let told: Value = serde_json::from_str(&msg).unwrap_or_default();
+                let msg = match words_of(&told["prompt"]) { asked if asked.contains("SAY ") => asked, _ => msg };
+                let at = msg.rfind("SAY ").unwrap_or_default();
+                let mut numbers = msg[at + 4..].split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u64>().ok());
+                let (pieces, ms) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+                let given: Vec<String> = told["messages"].as_array().into_iter().flatten().map(|one| {
+                    let text = words_of(&one["text"]);
+                    let words: Vec<&str> = text.split_whitespace().collect();
+                    format!("{} said {} words, “{} … {}”.\\n\\n", one["role"].as_str().unwrap_or("?"), words.len(), words.iter().take(3).copied().collect::<Vec<_>>().join(" "), words.last().unwrap_or(&""))
+                }).collect();
+                let recall = msg.contains("RECALL");
+                let mut said = String::new();
+                for i in 0..if recall { given.len() as u64 } else { pieces } {
+                    if self.stop.is_cancelled() { break; }
+                    let word = if recall { given[i as usize].clone() } else { format!("w{i:05} ") };
+                    self.engine.observe_text(&self.run_id, &executor_api::TextFrame { output: "text".into(), delta: word.clone(), part_kind: "text".into(), sequence: i + 1, byte_offset: said.len() as u64, ..Default::default() });
+                    said.push_str(&word);
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                *self.said.lock().unwrap() = said;
+            }
+            WasmHostEvent::Log { level, msg } => {
+''')
+    sub("        units: AtomicU64::new(0),\n    });\n    let backend", "        units: AtomicU64::new(0),\n        stop: shared.cancel_signal.clone(),\n        said: said.clone(),\n    });\n    let backend")
+    sub("    let sink = Box::new(EngineEventSink {\n", "    let said = Arc::new(Mutex::new(String::new()));\n    let sink = Box::new(EngineEventSink {\n")
+    sub('''                Err(_) => json!({ "text": res.response_json }),
+            };
+''', '''                Err(_) => json!({ "text": res.response_json }),
+            };
+            let said = said.lock().unwrap().clone();
+            let value = if said.is_empty() { value } else { json!({ "text": said, "finish_reason": "stop" }) };
+''')
+    open(p, "w").write(s)
