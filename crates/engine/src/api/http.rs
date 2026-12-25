@@ -171,30 +171,10 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         Ok::<_, Error>((descriptor, token, actor_id(caller.actor)))
     })();
     let (descriptor, token, actor) = match proof { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
-    let selected = async {
-        let checked = descriptor.clone();
-        let fresh = tokio::task::spawn_blocking(move || crate::private_io::admit(&checked, &token, &actor)).await
-            .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
-            .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
-        if fresh {
-            let runs = m.runs.clone();
-            let scope = descriptor.clone();
-            let vault_scope = crate::sealed_vault::current_scope();
-            tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope.clone(), || crate::private_io::within(Some(scope.clone()), || {
-                runs.service.engine.reconcile()?;
-                if let Some(pool) = runs.service.pool() {
-                    let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
-                        &runs.service.engine,
-                        vault_scope.as_deref(),
-                    );
-                }
-                crate::runs::resume_private(&runs, &scope.project_id)
-            }))).await.map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
-                .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
-        }
-        Ok::<_, Error>(descriptor)
-    }.await;
-    let descriptor = match selected { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
+    let (runs, project, vault_scope) = (m.runs.clone(), descriptor.clone(), crate::sealed_vault::current_scope());
+    let opened = tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::runs::open_private(&runs, &project, &token, &actor))).await
+        .unwrap_or_else(|_| Err(Error::internal("private_storage_stopped", "opening the private workspace stopped")));
+    if let Err(error) = opened { return Refusal::from(error).into_response(); }
     if rest == "health" && request.method() == axum::http::Method::GET {
         return Json(v1::ProjectExecutionCapabilities { protected_journal: true, protected_objects_and_scratch: true,
             filesystem_write_confinement: false, quiescent_seal: true }).into_response();

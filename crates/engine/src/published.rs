@@ -371,7 +371,7 @@ pub(crate) struct Publisher {
     machine: Arc<Machine>,
     store: Arc<Store>,
     /// One maker per source: a second asker waits, then finds it held (runs 5393/5394).
-    making: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    making: crate::one_per::OnePer<String>,
     /// The run preparing each native generation identity, which a second run waits for.
     building: Mutex<HashMap<String, String>>,
     /// The held names being read again at their Hub (`resolve`), keyed per scope so distinct
@@ -454,7 +454,7 @@ impl Publisher {
         Arc::new(Self {
             store: machine.store().clone(),
             machine,
-            making: Mutex::new(HashMap::new()),
+            making: Default::default(),
             building: Mutex::new(HashMap::new()),
             refreshing: Arc::default(),
         })
@@ -633,16 +633,7 @@ impl Publisher {
         let mut sorted = profiles.to_vec();
         sorted.sort();
         let key = json!([source, sorted, trained_on]).to_string();
-        let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
-        let made = {
-            let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress)
-        };
-        let mut making = self.making.lock().unwrap();
-        if Arc::strong_count(&gate) == 2 {
-            making.remove(&key);
-        }
-        made
+        self.making.at(&key, || make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress))
     }
 
     /// `named` from its Hub into the store, its ref recording the pull: its tree and header (now: a

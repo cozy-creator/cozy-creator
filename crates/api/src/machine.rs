@@ -1187,7 +1187,8 @@ pub struct RunState {
     /// A list item's (`StatusFrame::ahead`): how ready its machine is for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readiness: Option<Readiness>,
-    /// Why a list's item failed (`StatusFrame::ahead`, cl-1104): what its caller decides by whether to send it again.
+    /// Why a list's item failed (`StatusFrame::ahead`, cl-1104): what its caller decides by whether to send it again. Or why a run that
+    /// ended comes without its outcome (cl-806).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
     /// Evidence-based liveness verdict from this machine's meters (`design/liveness.md` §2, xs-254).
