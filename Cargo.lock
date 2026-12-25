@@ -4129,6 +4129,7 @@ dependencies = [
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
+ "hashbrown 0.17.1",
  "libloading 0.9.0",
  "platform",
  "serde",
@@ -4198,6 +4199,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
  "varena",
 ]
 

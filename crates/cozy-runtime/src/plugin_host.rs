@@ -2690,24 +2690,19 @@ fn populate_bound_slots_and_tokenizers(
             );
         }
     }
-    // Populate tokenizers in deterministic role priority order (`SlotRole::Primary` ->
+    // A tokenizer is the first one found in deterministic role priority order (`SlotRole::Primary` ->
     // `SlotRole::TextEncoder` -> others) rather than lexicographical `BTreeMap` slot-name order.
     let mut tok_slots: Vec<&crate::host_binding::BoundSlot<'_>> = bind
         .active_bound_slots()
         .filter(|bs| bs.tokenizers.is_some())
         .collect();
     tok_slots.sort_by_key(|bs| (bs.role.tokenizer_priority(), bs.name));
-    for bs in tok_slots {
-        if let Some(toks) = bs.tokenizers {
-            for (tok_key, tok) in toks {
-                if load_weights
-                    .resource::<strassen::internal::tokenizer::Tokenizer>(tok_key)
-                    .is_none()
-                {
-                    load_weights.insert_resource(tok_key.clone(), Arc::clone(tok));
-                }
-            }
-        }
+    let mut tokenizers: BTreeMap<&String, Vec<_>> = BTreeMap::new();
+    for (tok_key, tok) in tok_slots.iter().filter_map(|bs| bs.tokenizers).flatten() {
+        tokenizers.entry(tok_key).or_default().push(Arc::clone(tok));
+    }
+    for (tok_key, in_order) in tokenizers {
+        load_weights.insert_resource(tok_key.clone(), Arc::new(in_order));
     }
 }
 
@@ -3915,12 +3910,23 @@ mod tests {
         let te_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["te_second"]));
         let comp_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_second"]));
 
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lazy = |tok: Option<&Arc<Tokenizer>>| {
+            let (tok, reads) = (tok.cloned(), Arc::clone(&reads));
+            Arc::new(strassen_model::LazyResource::new(move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tok.clone()
+            }))
+        };
         let comp_toks = BTreeMap::from([
-            ("tokenizer".to_owned(), Arc::clone(&comp_tok)),
-            ("tokenizer_2".to_owned(), Arc::clone(&comp_tok2)),
+            ("tokenizer".to_owned(), lazy(Some(&comp_tok))),
+            ("tokenizer_2".to_owned(), lazy(Some(&comp_tok2))),
         ]);
-        let primary_toks = BTreeMap::from([("tokenizer".to_owned(), Arc::clone(&primary_tok))]);
-        let te_toks = BTreeMap::from([("tokenizer_2".to_owned(), Arc::clone(&te_tok2))]);
+        let primary_toks = BTreeMap::from([
+            ("tokenizer".to_owned(), lazy(Some(&primary_tok))),
+            ("tokenizer_2".to_owned(), lazy(None)),
+        ]);
+        let te_toks = BTreeMap::from([("tokenizer_2".to_owned(), lazy(Some(&te_tok2)))]);
 
         let mut comp_slot = crate::host_binding::BoundSlot::new(
             "a_companion",
@@ -3962,6 +3968,8 @@ mod tests {
 
         let mut load_weights = strassen_model::WeightSlots::new();
         populate_bound_slots_and_tokenizers(&mut load_weights, &bind, &ck);
+        let read = || reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read(), 0, "a tokenizer is read once a model asks for it");
 
         // Pass 2 must NOT re-inject explicitly unbound `vae_encoder`, while keeping bound `audio_vae`.
         assert!(
@@ -3988,6 +3996,12 @@ mod tests {
         assert!(
             Arc::ptr_eq(&selected_tok2, &te_tok2),
             "SlotRole::TextEncoder tokenizer_2 must beat lexicographically earlier Companion slot"
+        );
+        load_weights.resource::<Tokenizer>("tokenizer_2");
+        assert_eq!(
+            read(),
+            4,
+            "one that's read is kept, a slot that had none is asked again"
         );
     }
 }
