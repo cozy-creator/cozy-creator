@@ -656,6 +656,7 @@ async fn resolve_install_input(
             ),
         ));
     }
+    crate::packages_store::refuse_removed(&canonical_pkg)?;
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let reader = api.machines.hubs.reader(&hub)?;
     let release = match asked

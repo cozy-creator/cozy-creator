@@ -23,7 +23,8 @@ const INSTRUCTIONS: &str = "instructions";
 const STRENGTH: &str = "strength";
 const DENOISE: &str = "denoise";
 /// Functions of removed models that re-noised a picture by `strength`, `denoise` since. `request_vocab` reads only the
-/// catalog, so a project may be stamped current with the old word in it.
+/// catalog, so a project may be stamped current with the old word in it. Kandinsky 6's `guidance_scale` stays: no video tool
+/// offered reads `guidance`.
 const DENOISED_BY_STRENGTH: [(&str, &str); 5] =
     [("_/anima", "generate"), ("_/anima", "image"), ("_/moss-image", "image_to_image"), ("_/sdxl", "generate"), ("_/sdxl", "image")];
 const LEGACY_H3_FIELDS: [&str; 4] = ["summary", "beats", "soundscape", "music"];
