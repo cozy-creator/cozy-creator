@@ -202,11 +202,14 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
         // A storage transition can revoke its own old view before discovering
         // that a native reader is still using it. Preserve the public error
         // category (especially Busy); redact only its private details.
-        error.message = match error.code.as_str() {
-            "project_busy" => "Close applications using the project, then retry the storage change.",
-            "project_locked" => "The project is locked.",
-            _ => "The vault operation could not finish after project access changed; check its protection state before retrying.",
-        }.into();
+        let used = operation.root.lock().expect("vault operation root").as_deref().and_then(super::vault::used_by);
+        error.message = match (error.code.as_str(), used) {
+            ("project_busy", Some(used)) => used,
+            ("project_busy", None) => "Close applications using the project, then retry the storage change.".into(),
+            ("project_locked", _) => "The project is locked or locking.".into(),
+            ("project_unlocked" | "project_storage_pending", _) => std::mem::take(&mut error.message),
+            _ => "The vault operation could not finish after project access changed; check its protection state before retrying.".into(),
+        };
         error.remedy = None;
         error.next = vec!["cozy vault status".into()];
         error.cause = None;
@@ -230,6 +233,7 @@ fn perform(api: &Arc<Api>, id: &str, operation: &Operation, mut ask: super::vaul
     *operation.root.lock().expect("vault operation root") = Some(root.clone());
     let mut progress = Progress::with_operation(operation.events.clone(), id.to_owned(), operation.binding.clone());
     let result = super::vault::operate(api, &root, &mut ask, &mut progress);
+    let result = if ask.action == "lock" { result.and_then(|changed| super::vault::once_locked(&root, changed)) } else { result };
     *operation.readable.lock().expect("vault result authority") = progress.readable;
     result
 }

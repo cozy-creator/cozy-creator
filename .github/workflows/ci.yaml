@@ -102,7 +102,7 @@ jobs:
             scripts/check-ptx-isolation.sh
           fi
           # cl-1063: Linux sends a parent-death signal when the thread that forked the child ends, not the process.
-          # Only platform::process::die_with_parent (linux.rs, called in a single-threaded fork) may arm one.
+          # Only platform::process may arm one, at one place in linux.rs, in a child that the parent's main thread forked.
           found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
           [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
             || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
