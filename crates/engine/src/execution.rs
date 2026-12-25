@@ -221,6 +221,8 @@ pub(crate) struct Engine {
     /// Processes whose exit is watched for.
     watched: Mutex<HashSet<Birth>>,
     owned: Watched<HashSet<RunKey>>,
+    /// Whether an update holds new runs back, once configured (`hold_while`).
+    held: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     progress: Watched<HashMap<RunKey, ProgressSnapshot>>,
     activity: Mutex<Cursor>,
     activity_changed: Condvar,
@@ -483,6 +485,7 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             watched: Mutex::default(),
             owned: Watched::default(),
+            held: OnceLock::new(),
             progress: Watched::default(),
             activity: Mutex::default(),
             activity_changed: Condvar::new(),
@@ -2467,6 +2470,8 @@ impl Engine {
     ///   ever reading or returning raw `request_id`s, `scope_id`s, `project_id`s, or package names,
     ///   emitting only opaque positional placeholders (`"sealed:1"`, `"sealed:2"`, ...).
     pub(crate) fn started_for_drain(&self) -> Vec<String> {
+        // A claim made before the hold on new runs (`held`) is in its journal once this lock is free.
+        drop(self.owned.lock());
         if let Some(vault) = &self.backend.sealed_vault {
             let mut active_by_scope: HashMap<Option<String>, HashSet<String>> = HashMap::new();
             for scope_id in vault.unlocked_scopes() {
@@ -2487,6 +2492,10 @@ impl Engine {
                             "update drain: unable to inspect active sealed runs: {}",
                             crate::private_io::kind(&err)
                         );
+                        // Those of it this process has in hand.
+                        let scope = Some(scope_id);
+                        let owned = self.owned.shown();
+                        active_by_scope.entry(scope.clone()).or_default().extend(owned.iter().filter(|key| key.scope == scope).map(|key| key.id.clone()));
                     }
                 }
             }
@@ -2713,6 +2722,13 @@ impl Engine {
         self.custody_inline(id, output_root, value, paths, &[], &HashMap::new())
     }
 
+    /// While `held`, no run starts but one that a started run calls.
+    pub(crate) fn hold_while(&self, held: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.held.set(Box::new(held));
+    }
+    pub(crate) fn held(&self) -> bool {
+        self.held.get().is_some_and(|held| held())
+    }
     /// Trusted adapters share one claim, supervisor reservation and journal. They
     /// register the exact process birth before authorizing any authored code. It takes `width` GPUs.
     pub(crate) fn dispatch_managed<F>(self: &Arc<Self>, id: &str, width: u32, run: F) -> io::Result<bool>
@@ -2740,6 +2756,9 @@ impl Engine {
         })? {
             pending_waiters = waiters;
             ok
+        } else if self.held() && self.read_journal(|j| j.get(id))?.invocation.parent.is_empty() {
+            // It stays in line, and is sent again once the hold ends.
+            false
         } else {
             self.with_journal_coalesced(|j| j.claim(id, width))?
         };

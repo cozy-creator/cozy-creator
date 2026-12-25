@@ -10546,6 +10546,38 @@ mod option_b_pool_tests {
         }
     }
 
+    /// cl-1562: a run that was sent before an update came, and can start only while it installs, stays in line until it has ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_sent_before_an_update_starts_after_it() {
+        const GIB: u64 = 1 << 30;
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), true, true, 900_000).unwrap();
+        let (holding, activity) = (lifecycle.clone(), Arc::downgrade(engine));
+        machine.service.hold_while(move || holding.holding());
+        lifecycle.on_change(move || activity.upgrade().iter().for_each(|engine| engine.notify_activity()));
+        machine.reads(12 * GIB, Some(0));
+        machine.short.lock().unwrap().push((GIB, 5 * GIB));
+        let run = machine.asks("short", OneGpu::GENERATION);
+        machine.waits(&run, "waiting for GPU memory: 1.0 GiB free, needs 5.0 GiB");
+        let attempts = engine.get(&run).unwrap().attempt;
+        let update = lifecycle.hold().unwrap();
+        assert!(engine.started_for_drain().is_empty(), "the update has nothing to wait for");
+        machine.reads(6 * GIB, Some(9 * GIB));
+        // The scheduler gives it the GPU, and it leaves the scheduler's queue.
+        let (key, until) = (engine.run_key(&run), Instant::now() + std::time::Duration::from_secs(10));
+        while machine.service.job(&key).is_some() {
+            assert!(Instant::now() < until, "it's still in the scheduler's queue");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let held = engine.get(&run).unwrap();
+        assert_eq!((held.state, held.attempt), (State::Queued, attempts));
+        machine.waits(&run, "waiting for this machine to finish updating");
+        drop(update);
+        machine.comes_to(&run, State::Completed);
+    }
+
     /// cr-506: another program takes the memory as a run is about to start. The run waits, says for what, and starts once it's back.
     #[cfg(unix)]
     #[test]
