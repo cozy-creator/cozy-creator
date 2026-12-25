@@ -2870,14 +2870,6 @@ impl<'r> Request<'r> {
                 op: "Request::finish_paused".into(),
                 detail: "host has no pause_checkpoint_path or work_dir configured".into(),
             })?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| AuthorError::InvalidOp {
-                op: "Request::finish_paused".into(),
-                detail: format!("create checkpoint dir {}: {e}", parent.display()),
-            })?;
-        }
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())

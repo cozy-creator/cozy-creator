@@ -413,12 +413,7 @@ pub fn decode_staged_video_rgb8(
 /// mux/splice files.
 pub fn resolve_work_dir(req: &Request<'_>) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
     if let Some(dir) = req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
-        let path = (*dir).clone();
-        std::fs::create_dir_all(&path).map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok((path, None))
+        Ok(((*dir).clone(), None))
     } else {
         let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
             op: "resolve_work_dir".into(),
