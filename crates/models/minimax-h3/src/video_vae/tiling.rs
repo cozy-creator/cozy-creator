@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 pub use strassen_components::fixture::DeterministicNormalRng;
 use strassen_media::tiling as media_tiling;
 pub use strassen_media::tiling::{
-    CausalTemporalEncodePlan as TemporalEncodePlan, CausalTemporalWindow as TemporalWindow,
-    LatentStats, TileGridPlan, TilePlan, blend_f32, concat_axis_f32, f16_bits_to_f32,
-    f32_to_f16_bits, linear_blend_weights, round_trip_f16_f32, round_trip_f16_slice,
-    sample_posterior_f32, slice_axis_f32, stitch_batched_tiles_16bit_to_ncthw_f32,
-    stitch_tiles_f32,
+    AxisTilePlan, CausalTemporalEncodePlan as TemporalEncodePlan,
+    CausalTemporalWindow as TemporalWindow, LatentStats, TileGridPlan, blend_f32, concat_axis_f32,
+    f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights, round_trip_f16_f32,
+    round_trip_f16_slice, sample_posterior_f32, slice_axis_f32,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
 };
 
 use crate::Result;
@@ -85,11 +85,16 @@ impl H3SpatialDecodePlan {
     }
 }
 
-pub fn split_tiles(length: usize, align: usize) -> Result<TilePlan> {
+pub fn split_tiles(length: usize, align: usize) -> Result<AxisTilePlan> {
     split_tiles_with(length, TILE_SIZE, MIN_OVERLAP, align)
 }
 
-pub fn split_tiles_with(length: usize, tile_size: usize, min_overlap: usize, align: usize) -> Result<TilePlan> {
+pub fn split_tiles_with(
+    length: usize,
+    tile_size: usize,
+    min_overlap: usize,
+    align: usize,
+) -> Result<AxisTilePlan> {
     media_tiling::split_tiles_aligned(length, tile_size, min_overlap, align).map_err(Into::into)
 }
 

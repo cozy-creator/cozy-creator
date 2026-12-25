@@ -196,6 +196,15 @@ jobs:
           COZY_D5_HOME="$(mktemp -d)"
           trap 'rm -rf "$COZY_D5_HOME"' EXIT
           HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }}
+      - name: Run strassen integration tests requiring test-hooks feature
+        if: matrix.shard == 'strassen-calcifer'
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          COZY_D5_HOME="$(mktemp -d)"
+          trap 'rm -rf "$COZY_D5_HOME"' EXIT
+          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast -p strassen --features test-hooks --tests
       - name: Run strassen-kernels CUDA C-ABI loader & tamper unit tests (cc only, no nvcc)
         if: matrix.shard == 'core'
         run: |

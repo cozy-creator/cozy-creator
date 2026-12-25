@@ -239,12 +239,14 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit |
 | `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |
 | `_/p-h3-image` | `minimax-h3` | P-H3 image generation and adapter stack |
-| `_/upscale-models` | `upscale-dat2` | Tiled 4× upscaling that keeps RGBA |
+| `_/upscale-models` | `upscale-dat2` | Tiled 4× image upscaling that keeps RGBA |
+| `_/relayvsr` | `relayvsr` | 4× video upscaling via Wan 2.1 + FlashVSR NA3D decoder (`kopper/relayvsr`) |
+| `_/seedvr2` | `seedvr2` | One-step 7B NaDiT + 3D Causal VAE video & RGBA image restoration (`bytedance-seed/seedvr2-7b`) |
 | `_/qwen3`, `_/qwen3.5`, `_/qwen4` | `qwen-lm` | LLM and VLM chat, prompt rewriting |
 
-*(Note: On `rc/0.30.0`, **11 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
+*(Note: On `rc/0.30.0`, **13 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), `_/relayvsr` (`#5689`), `_/seedvr2`, and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
 
-**Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image`, `relayvsr` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
+**Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
 
 `face-detailer` and `face-swap` build and run on the current engine, and `cozy-eval` uses them for face identity, but `_/face-identity` isn't registered. The catalog ([`crates/cozy-model-catalog`](../crates/cozy-model-catalog/), `ALL_SPECS`) still lists it, the parked packages and `_/qwen3.6`.
 
@@ -613,6 +615,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Greedy Sampling** | Multi-SM `strassen_argmax_f32` | `sk_exact` | Two-stage 152k-vocab argmax in `15.4 µs` inside the graph; 4 B D2H per step |
 
 - **Zero-Spill Hybrid Kernels (`cr-401` M2C):** The four Qwen4 hybrid kernels (`kv_scatter`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gather_conv_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
+- **Which form the weights have (`cr-526`):** llama.cpp's converter doesn't only rename Qwen3.5 and Qwen4: norms become `1 + w`, the delta net's value heads go round the key heads, the decay becomes `-exp(A_log)`. The checkpoint says which form it holds (`Component::gguf_values`: `cozy_gguf_canonical` in a v2 config, the `.gguf.json` record of an import), never the tensors' names, and the engine reads either as it is. A checkpoint whose norms contradict what it says is refused. Composed on another (`--base`), a component keeps saying it of the tensors it got. A LoRA for the delta net is refused on a GGUF's values, whose heads it doesn't match (`cr-537`).
 - **Tokenizer and rollback (`cr-417`, `cr-418`):**
   - `tokenizer.rs` implements HF-parity Split-regex and standalone GGUF BPE tokenization natively in Rust.
   - `llm.rs` decides a round of drafts before any of it shows: it is said and kept whole, or the state goes back to before it. Canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`); no snapshot while a token said hasn't been read.

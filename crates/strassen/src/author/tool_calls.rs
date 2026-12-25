@@ -66,46 +66,32 @@ fn yes() -> bool {
     true
 }
 
-/// How a checkpoint's own template writes functions, calls and results.
+/// Wire syntax used by a chat dialect to write functions, calls, and tool results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum CallForm {
-    /// Qwen3: a call is `{"name": …, "arguments": {…}}`.
+pub enum CallForm {
+    /// JSON object inside `<tool_call>...</tool_call>`: `{"name": …, "arguments": {…}}`.
     Json,
-    /// Qwen3.5 to Qwen3.8: `<function=…>` around a `<parameter=…>` each. Qwen3.5 writes `true` as Python does.
+    /// XML `<function=…>` around `<parameter=…>` each (`python`: Python bool/null literals).
     Xml { python: bool },
-    /// Qwen4: the same call, right after the words before it, and each result a turn of role `tool`.
-    Qwen4,
+    /// Compact XML calls right after words, with each result in its own `tool` turn.
+    XmlCompact,
 }
 
 const JSON_ABOUT: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const JSON_HOW: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 const XML_ABOUT: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const XML_HOW: &str = "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
-const QWEN4_HOW: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
-const QWEN4_EXAMPLE: &str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+const XML_COMPACT_HOW: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+const XML_COMPACT_EXAMPLE: &str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
 
 impl CallForm {
-    /// The form `template` writes. None: it writes no functions.
-    pub(crate) fn of(template: &str) -> Option<Self> {
-        let has = |needle: &str| template.contains(needle);
-        if has("<function={function-name}>") {
-            Some(Self::Qwen4)
-        } else if has("<function=example_function_name>") {
-            Some(Self::Xml { python: has("args_value is mapping or (args_value is sequence") })
-        } else if has(r#"{\"name\": <function-name>"#) || has(r#"{"name": <function-name>"#) {
-            Some(Self::Json)
-        } else {
-            None
-        }
-    }
-
     /// Whether the functions stand before what the app says in the system turn.
-    pub(crate) fn before_system(self) -> bool {
+    pub fn before_system(self) -> bool {
         matches!(self, Self::Xml { .. })
     }
 
     /// Writes `functions`, and how to call them.
-    pub(crate) fn write_functions(self, functions: &[Function], out: &mut PromptBuilder<'_>) {
+    pub fn write_functions(self, functions: &[Function], out: &mut PromptBuilder<'_>) {
         let told = functions.iter().map(|function| {
             let mut told = Map::from_iter([("name".to_owned(), Value::from(function.name.as_str()))]);
             if !function.description.is_empty() {
@@ -136,8 +122,8 @@ impl CallForm {
                     }
                 }
             }
-            // Its authors encode each of these apart, so `len` keeps their tokens from joining.
-            Self::Qwen4 => {
+            // Compact XML dialect encodes each segment apart so `len` keeps tokens from joining.
+            Self::XmlCompact => {
                 out.text(JSON_ABOUT);
                 out.text("\n");
                 out.len();
@@ -147,18 +133,18 @@ impl CallForm {
                     out.text("\n");
                     out.len();
                 }
-                out.text(QWEN4_HOW);
+                out.text(XML_COMPACT_HOW);
                 out.control(CALL);
                 out.text("\n");
                 out.len();
-                out.text(QWEN4_EXAMPLE);
+                out.text(XML_COMPACT_EXAMPLE);
                 out.control(CALL_END);
             }
         }
     }
 
     /// Writes the `n`th call of a turn. `words`: the turn says something before its calls.
-    pub(crate) fn write_call(self, n: usize, words: bool, name: &str, arguments: &str, out: &mut PromptBuilder<'_>) -> AuthorResult<()> {
+    pub fn write_call(self, n: usize, words: bool, name: &str, arguments: &str, out: &mut PromptBuilder<'_>) -> AuthorResult<()> {
         match self {
             Self::Json if n > 0 || words => out.text("\n"),
             Self::Xml { .. } if n > 0 => out.text("\n"),
@@ -180,7 +166,7 @@ impl CallForm {
                 detail: format!("the arguments of a call to '{name}' aren't a JSON object: {e}"),
             })?,
         };
-        if self == Self::Qwen4 {
+        if self == Self::XmlCompact {
             out.len();
         }
         out.text(&format!("<function={name}>\n"));
@@ -201,8 +187,8 @@ impl CallForm {
     }
 
     /// Opens the turn a result is in: its own, or that of the results before it.
-    pub(crate) fn open_result(self, first: bool, out: &mut PromptBuilder<'_>) {
-        if self == Self::Qwen4 {
+    pub fn open_result(self, first: bool, out: &mut PromptBuilder<'_>) {
+        if self == Self::XmlCompact {
             out.open("tool");
             out.len();
             return;
@@ -215,8 +201,8 @@ impl CallForm {
         out.text("\n");
     }
 
-    pub(crate) fn close_result(self, last: bool, out: &mut PromptBuilder<'_>) {
-        if self == Self::Qwen4 {
+    pub fn close_result(self, last: bool, out: &mut PromptBuilder<'_>) {
+        if self == Self::XmlCompact {
             out.len();
             out.text("\n");
             return out.close();
@@ -376,7 +362,7 @@ impl Calls {
                 serde_json::from_str::<Map<String, Value>>(&arguments).map_err(|_| Unread::NoCall)?;
                 Ok((call.name, arguments.into_owned()))
             }
-            CallForm::Xml { .. } | CallForm::Qwen4 if self.held() => {
+            CallForm::Xml { .. } | CallForm::XmlCompact if self.held() => {
                 let mut reading = self.begin(None);
                 reading.0[0].at = reading.0[0].then(Then::Call);
                 let read = reading.with(body.as_bytes(), false).ok_or(Unread::NoCall)?;
@@ -388,7 +374,7 @@ impl Calls {
                 }).collect();
                 Ok((function.name.clone(), python_json(&Value::Object(given))))
             }
-            CallForm::Xml { .. } | CallForm::Qwen4 => {
+            CallForm::Xml { .. } | CallForm::XmlCompact => {
                 let (name, mut rest) = body.trim_start().strip_prefix("<function=").and_then(|rest| rest.split_once('>')).ok_or(Unread::NoCall)?;
                 let function = self.tools.functions.iter().find(|function| function.name == name.trim());
                 let schema = function.map_or(&Value::Null, |function| &function.parameters);
@@ -924,18 +910,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::author::llm::{Chat, Kv, Lm, LmOut, Pos, Reasoning, Toks, Turn, UserPart, render_chat_template};
-    use crate::author::ops::Ops;
     use crate::tokenizer::Tokenizer;
 
-    fn forward<'g>(_: &Ops<'g>, _: &Toks<'g>, _: &Pos<'g>, _: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
-        Err(AuthorError::Unsupported { op: "forward".into(), detail: "nothing runs here".into() })
-    }
-
-    static MODEL: Lm = Lm { forward, media: None, draft: None };
-
-    const FORMS: [CallForm; 4] =
-        [CallForm::Json, CallForm::Xml { python: true }, CallForm::Xml { python: false }, CallForm::Qwen4];
+    const FORMS: [CallForm; 4] = [
+        CallForm::Json,
+        CallForm::Xml { python: true },
+        CallForm::Xml { python: false },
+        CallForm::XmlCompact,
+    ];
 
     fn function(name: &str, description: &str, parameters: Value, strict: Option<bool>) -> Function {
         Function { name: name.into(), description: description.into(), parameters, strict }
@@ -952,50 +934,13 @@ mod tests {
         Tools { functions, choice: ToolChoice::Auto, allowed: Vec::new(), parallel: true }
     }
 
-    /// The `.txt` beside each published template is this conversation, its results in the order of their calls, rendered by Jinja.
-    #[test]
-    fn each_checkpoint_is_given_functions_calls_and_results_as_its_own_template_writes_them() {
-        let call = |id: &str, name: &str, arguments: &str| Part::ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() };
-        let arguments = r#"{"city": "Zürich \"old\"\ntown", "days": 3, "tiny": 1e-05, "big": 1e+16, "exact": true, "none": null, "list": [1, "a", {"b": false}]}"#;
-        let looks = [Part::Thinking("I'll look.".into()), Part::Text("Let me look.".into()), call("a", "get_weather", arguments), call("b", "now", "{}")];
-        let clear = [Part::Thinking("Clear.".into()), Part::Text("It's clear.".into())];
-        let again = [Part::Thinking("Once more.".into()), call("c", "get_weather", r#"{"city": "Zürich"}"#)];
-        let turns = [
-            Turn::System("You are brief."),
-            Turn::User(&[UserPart::Text("Weather in Zürich?")]),
-            Turn::Assistant(&looks),
-            Turn::Tool { id: "b", content: &[UserPart::Text("12:00")] },
-            Turn::Tool { id: "a", content: &[UserPart::Text(r#"{"sky": "<clear>"}"#)] },
-            Turn::Assistant(&clear),
-            Turn::User(&[UserPart::Text("And tomorrow?")]),
-            Turn::Assistant(&again),
-            Turn::Tool { id: "c", content: &[UserPart::Text("rain")] },
-        ];
-        let tools = weather(None);
-        macro_rules! published {
-            ($($name:literal),*) => { [$(($name,
-                include_str!(concat!("../../tests/data/chat_templates/", $name, ".jinja")),
-                include_str!(concat!("../../tests/data/chat_templates/", $name, ".txt")))),*] };
-        }
-        for (name, template, expected) in published!["qwen3", "qwen3.5", "qwen3.8", "qwen4"] {
-            let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "<|im_start|>", "<|im_end|>"]).with_chat_template(template);
-            let chat = Chat { turns: &turns, generation_prompt: true, reasoning: Reasoning::On, tools: Some(&tools) };
-            let prompt = render_chat_template("llm", &MODEL, &tok, None, &chat).unwrap();
-            assert!(prompt.effective_prompt() == expected, "{name}:\n{}\nis not\n{expected}", prompt.effective_prompt());
-            let none = Tools { choice: ToolChoice::None, ..tools.clone() };
-            let chat = Chat { turns: &turns[..2], tools: Some(&none), ..chat };
-            let prompt = render_chat_template("llm", &MODEL, &tok, None, &chat).unwrap();
-            assert!(!prompt.effective_prompt().contains("get_weather"), "{name}");
-        }
-    }
-
     fn write(form: CallForm, calls: &[(&str, &str)]) -> String {
         let tok = Tokenizer::from_whitespace_vocab(&["<unk>"]);
         let mut out = PromptBuilder::new(&tok);
         for (n, (name, arguments)) in calls.iter().enumerate() {
             form.write_call(n, true, name, arguments, &mut out).unwrap();
         }
-        out.rendered
+        out.rendered().to_owned()
     }
 
     fn read(calls: &Arc<Calls>, answer: bool, pieces: &[&str]) -> Vec<Part> {

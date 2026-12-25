@@ -528,15 +528,14 @@ labels = [
 legacy_cfg = "Use `strength` instead."
 
 [prompting.stylize.default]
+dialect = "natural"
+capabilities = ["t2i", "edit"]
+styles = ["illustration"]
 rules = "Describe the stylized subject vividly."
-[prompting.stylize.default.rewriter]
-temperature = 0.7
-top_p = 0.9
-top_k = 20
-thinking = false
+supports_negative_prompt = false
 
 [[calls]]
-package = "_/flux-2"
+package = "_/flux.3-klein"
 function = "generate"
 "#;
 
@@ -544,7 +543,7 @@ function = "generate"
 version = 1
 
 [[call]]
-package = "_/flux-2"
+package = "_/flux.3-klein"
 function = "generate"
 release = "0.14.0"
 digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -585,10 +584,10 @@ digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             doc["functions"][0]["retired_fields"]["legacy_cfg"],
             "Use `strength` instead."
         );
-        let rewriter = &out1.manifest.prompting["stylize"]["default"].rewriter;
-        assert_eq!(rewriter.top_p, Some(0.9_f32));
-        assert_eq!(rewriter.top_k, Some(20));
-        assert_eq!(rewriter.thinking, Some(false));
+        let profile = &out1.manifest.prompting["stylize"]["default"];
+        assert_eq!(profile.dialect, "natural");
+        assert_eq!(profile.capabilities, vec!["t2i", "edit"]);
+        assert_eq!(profile.styles, vec!["illustration"]);
         assert!(out1.lock_toml.is_some());
     }
 

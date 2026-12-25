@@ -147,7 +147,7 @@ pub enum SlotMountKind {
     /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
     /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_for_depth`).
     /// When no native TE is present and `fallback_template` is set, configures the fallback
-    /// `RunCtx::text_encoder()` bridge template cleanly.
+    /// `InvocationEnv::text_encoder()` bridge template cleanly.
     NativeTextEncoder {
         max_layers: Option<usize>,
         fallback_template: Option<fn() -> TextEncodeRequest>,
@@ -191,7 +191,7 @@ pub struct EntrypointMountPlan {
     pub warm_key: Option<WarmSessionKeySpec>,
     /// Optional `(weight_slot, preferred_component)` checked for quant policy validation (`S4`).
     pub primary_quant_slot: Option<(String, Option<String>)>,
-    /// Optional `TextEncodeRequest` template applied to `RunCtx::text_encoder()` bridge calls
+    /// Optional `TextEncodeRequest` template applied to `InvocationEnv::text_encoder()` bridge calls
     /// (for models using host-managed `NativeTeAdapter` with VRAM-hygienic eviction).
     pub text_encode_template: Option<TextEncodeRequest>,
     /// When `true`, host this package on a cooperative single-worker multi-request
@@ -314,7 +314,7 @@ pub struct ResolvedRequestAdapters {
     pub fingerprint: Vec<String>,
     /// Combined [`LoraSet`] synced atomically onto the warm session's single weight store.
     pub loras: Arc<LoraSet>,
-    /// Companion immutable resources (e.g. `PddOutputHeads`, `AdalnPrunedHostTables`, receipts)
+    /// Companion immutable resources (e.g. model-specific adapter heads, baked tables, receipts)
     /// exposed to the `#[entrypoint]` via `req.host_resource::<T>(key)`.
     pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }

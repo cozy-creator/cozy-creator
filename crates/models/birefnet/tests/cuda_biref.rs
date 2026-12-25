@@ -40,10 +40,10 @@ fn cuda_biref_cold_warm_parity_and_zero_warm_upload() {
     let run_alpha =
         |engine: &Arc<Engine>, host: &mut HostAuthorSession, bytes: &[u8]| -> Vec<f32> {
             let mut harness = LocalRunHarness::new().with_engine(Arc::clone(engine));
-            let mut ctx = harness.ctx().expect("build LocalRunHarness ctx");
+            let mut env = harness.env();
             let cfg_run = cfg.clone();
             let input_bytes = bytes.to_vec();
-            host.run_request(&mut ctx, 1, move |req| {
+            host.run_request(&mut env, 1, move |req| {
                 Box::pin(async move {
                     let ht = HostTensor::from_raw(
                         TensorDesc::new(
@@ -120,11 +120,11 @@ fn cuda_biref_cold_warm_parity_and_zero_warm_upload() {
     // allocations (`Ready -> Running` enforced via `StreamAllocWitness`).
     let (alpha_warm, alpha_warm_repeat) = {
         let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&cuda_engine));
-        let mut ctx = harness.ctx().expect("build warm LocalRunHarness ctx");
+        let mut env = harness.env();
         let cfg_run = cfg.clone();
         let input_bytes = nchw_bf16.clone();
         cuda_host
-            .run_request(&mut ctx, 1, move |req| {
+            .run_request(&mut env, 1, move |req| {
                 Box::pin(async move {
                     let ht = HostTensor::from_raw(
                         TensorDesc::new(

@@ -1209,8 +1209,9 @@ impl<'g> Ops<'g> {
         self.net.gated_stream_add(x, y, gate, scale)
     }
 
+    /// QSA sparse lightning-indexer cache update + additive top-k attention mask builder.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qsa_index_mask(
+    pub fn qsa_index_mask(
         &self,
         name: &str,
         idx_q: Value<'g>,

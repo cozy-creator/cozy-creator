@@ -286,13 +286,13 @@ mod tests {
 
     #[test]
     fn offline_guides_filter_by_capability_style_lineage_and_keywords() {
-        let anime = offline_matching_guides(None, Some("t2i"), Some("anime"), None, 20);
-        assert!(!anime.is_empty());
-        assert!(anime.iter().any(|g| g.lineage == "sdxl:pony-v6"));
+        let editorial = offline_matching_guides(None, Some("t2i"), Some("editorial"), None, 20);
+        assert!(!editorial.is_empty());
+        assert!(editorial.iter().any(|g| g.lineage == "qwen-image-2"));
 
-        let pony = offline_matching_guides(None, None, None, Some("pony-v6"), 20);
-        assert_eq!(pony.len(), 1);
-        assert_eq!(pony[0].lineage, "sdxl:pony-v6");
+        let klein = offline_matching_guides(None, None, None, Some("flux-3-klein"), 20);
+        assert_eq!(klein.len(), 1);
+        assert_eq!(klein[0].lineage, "flux-3-klein");
 
         let typo = offline_matching_guides(Some("typography"), Some("t2i"), None, None, 20);
         assert!(!typo.is_empty());

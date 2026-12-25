@@ -4189,41 +4189,41 @@ mod tests {
     fn builtin_fallback_strictly_gates_error_codes_release_version_and_digest() {
         // Release fallback only triggers on `package_absent`, never on yanked `release_absent` or network errors.
         assert_eq!(
-            builtin_fallback_release("_/ideogram-4-6", ("package_absent", "no pkg".into())).unwrap(),
-            "0.1.0"
+            builtin_fallback_release("_/p-h3-image", ("package_absent", "no pkg".into())).unwrap(),
+            "0.6.1"
         );
-        assert!(builtin_fallback_release("_/ideogram-4-6", ("release_absent", "yanked".into())).is_err());
-        assert!(builtin_fallback_release("_/ideogram-4-6", ("catalog_read_failed", "503".into())).is_err());
+        assert!(builtin_fallback_release("_/p-h3-image", ("release_absent", "yanked".into())).is_err());
+        assert!(builtin_fallback_release("_/p-h3-image", ("catalog_read_failed", "503".into())).is_err());
         assert!(builtin_fallback_release("alice/unknown", ("package_absent", "no pkg".into())).is_err());
 
         // Card fallback requires absent package/release, empty digest, and matching release version.
-        let ok = builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("package_absent", "no pkg".into()))
+        let ok = builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("package_absent", "no pkg".into()))
             .expect("matching builtin card fallback");
         assert!(ok.wasm.is_none());
-        assert!(builtin_fallback_card("_/ideogram-4-6", "v0.1.0", "", ("release_absent", "no rel".into())).is_ok());
+        assert!(builtin_fallback_card("_/p-h3-image", "v0.6.1", "", ("release_absent", "no rel".into())).is_ok());
         // Mismatched version must fail loudly (never poison cache under 9.9.9).
-        assert!(builtin_fallback_card("_/ideogram-4-6", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
         // Non-empty pinned digest must never be bypassed.
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
         // Transient errors & integrity refusals must never be swallowed.
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("release_changed", "tampered".into())).is_err());
-        assert!(builtin_fallback_card("_/ideogram-4-6", "0.1.0", "", ("catalog_read_failed", "timeout".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("release_changed", "tampered".into())).is_err());
+        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("catalog_read_failed", "timeout".into())).is_err());
     }
 
     #[test]
-    fn renamed_moss_resolves_after_engine_promotes_real_child_models() {
-        let mut doc = api::builtins::find("_/moss-image").unwrap().interface_value();
+    fn renamed_minimax_h3_resolves_after_engine_promotes_real_child_models() {
+        let mut doc = api::builtins::find("_/minimax-h3").unwrap().interface_value();
         let package = "acme/preview";
         doc["package"] = json!(package);
         let native = NativeExecutor::Strassen("cozy-runtime".into());
-        assert_eq!(api::interface::application(&doc), Some("moss_image:app"));
+        assert_eq!(api::interface::application(&doc), Some("h3:app"));
         let promoted = execution_interface(package, &doc, Some(&native)).unwrap();
-        for function in ["generate", "image"] {
+        for function in ["generate", "edit"] {
             let entry = api::interface::entrypoint(&promoted, function).unwrap();
             let slots = api::interface::models(entry);
-            assert!(slots.iter().any(|s| s["slot"] == "model" && s["source_path"].is_string()));
+            assert!(slots.iter().any(|s| s["slot"] == "base_model" && s["source_path"].is_string()));
         }
-        assert_eq!(api::interface::application(&promoted), Some("moss_image:app"));
+        assert_eq!(api::interface::application(&promoted), Some("h3:app"));
     }
 
     #[test]
@@ -4918,14 +4918,14 @@ mod tests {
         // `Value::Null` (e.g. warm sets with no request input) skips nothing.
         assert!(unneeded_slots(&h3_iface, "generate", &Value::Null).is_empty());
 
-        // Fibo 2.0 default requests skip both `upsampler` and `edit_upsampler` on-demand slots.
-        let fibo = api::builtins::find("fibo-2").expect("fibo-2 builtin");
-        let fibo_iface = fibo.interface_value();
+        // Qwen-Image 2.1 default requests skip both `expander_t2i` and `expander_i2i` on-demand slots.
+        let qwen = api::builtins::find("qwen-image-2").expect("qwen-image-2 builtin");
+        let qwen_iface = qwen.interface_value();
         for ep in ["generate", "generate_turbo", "image"] {
-            let skipped = unneeded_slots(&fibo_iface, ep, &json!({}));
+            let skipped = unneeded_slots(&qwen_iface, ep, &json!({}));
             assert!(
-                skipped.contains("upsampler") && skipped.contains("edit_upsampler"),
-                "fibo-2/{ep} default request must skip upsampler and edit_upsampler: {skipped:?}"
+                skipped.contains("expander_t2i") && skipped.contains("expander_i2i"),
+                "qwen-image-2/{ep} default request must skip expander_t2i and expander_i2i: {skipped:?}"
             );
         }
     }

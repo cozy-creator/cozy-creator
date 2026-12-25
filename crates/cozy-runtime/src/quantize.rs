@@ -1044,16 +1044,65 @@ mod tests {
                 serde_json::from_slice(&read_frame(&mut engine_stream).unwrap().unwrap()).unwrap();
             assert_eq!(hello["ok"], true);
 
-            // FLUX.2 is a catalog package without a built-in runtime registration.
-            // Supply its real interface, including both dev_int8 and klein_int8 recipes.
-            let package_interface = tmp.path().join("flux2.json");
-            let manifest = cozy_model_catalog::models::flux_2::SPEC.to_package_manifest_json();
+            // Supply an external/renamed package interface without a built-in runtime registration
+            // containing both `dev_int8` and `klein_int8` quantization recipes.
+            let package_interface = tmp.path().join("flux_quant.json");
+            let mut manifest = cozy_model_catalog::models::p_h3_image::SPEC.to_package_manifest_json();
+            manifest["package"] = json!("acme/flux-quant-fixture");
+            manifest["family"] = json!("flux-quant-fixture");
+            manifest["recipes"] = json!([
+                {
+                    "name": "dev_int8",
+                    "lane": "int8",
+                    "export": "INT8",
+                    "model": {
+                        "class": "Flux2",
+                        "component_use": { "generate": ["transformer", "text_encoder", "vae"] }
+                    },
+                    "plan": {
+                        "kind": "quantization",
+                        "encoding": "int8.convrot",
+                        "components": ["transformer", "text_encoder"],
+                        "include": [
+                            "transformer.*blocks.*.attn.to_*.weight",
+                            "transformer.*blocks.*.attn.add_*_proj.weight",
+                            "transformer.*blocks.*.ff*.linear_*.weight",
+                            "text_encoder.language_model.model.layers.*_proj.weight",
+                            "text_encoder.language_model.lm_head.weight"
+                        ],
+                        "encodings": [{ "pattern": "text_encoder.*", "encoding": "ggml.q8_0" }],
+                        "output_precision": "preserve"
+                    }
+                },
+                {
+                    "name": "klein_int8",
+                    "lane": "int8",
+                    "export": "INT8",
+                    "model": {
+                        "class": "Flux2",
+                        "component_use": { "generate": ["transformer", "text_encoder", "vae"] }
+                    },
+                    "plan": {
+                        "kind": "quantization",
+                        "encoding": "int8.convrot",
+                        "components": ["transformer", "text_encoder"],
+                        "include": [
+                            "transformer.*blocks.*.attn.to_*.weight",
+                            "transformer.*blocks.*.attn.add_*_proj.weight",
+                            "transformer.*blocks.*.ff*.linear_*.weight",
+                            "text_encoder.model.layers.*_proj.weight"
+                        ],
+                        "encodings": [{ "pattern": "text_encoder.*", "encoding": "ggml.q8_0" }],
+                        "output_precision": "preserve"
+                    }
+                }
+            ]);
             std::fs::write(&package_interface, serde_json::to_vec(&manifest).unwrap()).unwrap();
             write_frame(
                 &mut engine_stream,
                 &Command::Start(Start {
                     devices: String::new(),
-                    application: "flux_2:app".into(),
+                    application: "flux_quant_fixture:app".into(),
                     package_interface,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -1102,7 +1151,7 @@ mod tests {
                     entrypoint: "quantize".into(),
                     payload: Json(json!({
                         "lane": "int8",
-                        "package": "_/flux-2",
+                        "package": "acme/flux-quant-fixture",
                         "release": "0.13.2",
                         "recipe": ""
                     })),
@@ -1243,7 +1292,7 @@ mod tests {
             let prov = quantized.header().metadata.get(Provenance::KEY).expect("provenance");
             let TfsValue::Map(pmap) = prov else { panic!("provenance must be a map") };
             assert_eq!(pmap.get("recipe").and_then(TfsValue::as_str), Some("klein_int8"));
-            assert_eq!(pmap.get("package").and_then(TfsValue::as_str), Some("_/flux-2"));
+            assert_eq!(pmap.get("package").and_then(TfsValue::as_str), Some("acme/flux-quant-fixture"));
             assert_eq!(pmap.get("release").and_then(TfsValue::as_str), Some("0.13.2"));
             assert_eq!(
                 pmap.get("source").and_then(TfsValue::as_str),
@@ -1673,12 +1722,32 @@ mod tests {
             }
             w.commit().await.unwrap()
         });
-        let iface = api::builtins::find("hidream-o1")
-            .expect("hidream-o1 builtin")
-            .interface_value();
+        let iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/hidream-fixture",
+            "release": "0.13.2",
+            "family": "hidream-o1",
+            "functions": [],
+            "recipes": [{
+                "name": "int8",
+                "lane": "int8",
+                "model": {
+                    "class": "HiDreamO1",
+                    "component_use": { "generate": ["model"] }
+                },
+                "plan": {
+                    "kind": "quantization",
+                    "encoding": "int8.convrot",
+                    "components": ["model"],
+                    "include": ["model.language_model.layers.*.self_attn.[qkvo]_proj.weight"],
+                    "exclude": [],
+                    "output_precision": "preserve"
+                }
+            }]
+        });
         let req = QuantizeRequest {
             lane: "int8".into(),
-            package: "_/hidream-o1".into(),
+            package: "acme/hidream-fixture".into(),
             release: "0.13.2".into(),
             recipe: String::new(),
         };

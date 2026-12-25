@@ -11,6 +11,9 @@
 //!   llama.cpp's `tensor_mapping.py` reversed): expert stacks split per expert and llama's
 //!   converter Q/K row permutation is undone, both lossless on block rows. Other files keep
 //!   their keys.
+//! - The values stay the converter's, also where they aren't what the Transformers key promises
+//!   (Qwen3.5's norms, delta-net heads and decay): the record below says so to what computes on
+//!   them ([`crate::format::Component::gguf_values`]).
 //! - The KV and the tensor table become `<file>.json` beside where the GGUF was; `export::gguf`
 //!   rebuilds the file from it.
 

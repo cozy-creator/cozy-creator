@@ -3619,6 +3619,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             forward: qwen3_5::MODEL.forward,
             media: None,
             draft: None,
+            chat_dialect: None,
         };
         assert_ne!(LM_NO_MEDIA, qwen3_5::MODEL);
     }
