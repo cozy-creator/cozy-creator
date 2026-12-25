@@ -586,15 +586,13 @@ mod tests {
         // Caption, chat, quantize, and non-enhancer LLM entrypoints must NOT display as "Prompt Enhancer".
         assert_eq!(for_run(RunKind::Call, "_/qwen4/caption", None), "Qwen4");
         assert_eq!(for_run(RunKind::Call, "_/qwen3.5/caption", None), "Qwen3.5");
-        assert_eq!(for_run(RunKind::Call, "_/qwen3.6/caption", None), "Qwen3.6");
         assert_eq!(for_run(RunKind::Call, "_/qwen3/ask", None), "Qwen3");
-        assert_eq!(for_run(RunKind::Call, "_/qwen3.6/ask", None), "Qwen3.6");
         assert_eq!(for_run(RunKind::Call, "_/qwen4/write", None), "Qwen4");
-        assert_eq!(for_run(RunKind::Call, "_/flux-2/image", None), "FLUX.2 Klein");
+        assert_eq!(for_run(RunKind::Call, "_/flux.3-klein/image", None), "FLUX.3 Klein");
         assert_eq!(for_run(RunKind::Call, "minimax-h3/generate", None), "MiniMax H3");
         for non_call in [RunKind::Warm, RunKind::Update, RunKind::Remove, RunKind::Here] {
             assert_eq!(
-                for_run(non_call, "_/flux-2/image", None),
+                for_run(non_call, "_/flux.3-klein/image", None),
                 "",
                 "non-call run kind {non_call:?} must leave display_label empty",
             );
@@ -709,7 +707,7 @@ mod tests {
     #[test]
     fn client_run_labels_respect_encrypted_runs_and_downloading_models() {
         assert_eq!(for_client_run("", &[], true, 0, None), "");
-        assert_eq!(for_client_run("_/flux-2/image", &[], true, 0, None), "FLUX.2 Klein");
+        assert_eq!(for_client_run("_/flux.3-klein/image", &[], true, 0, None), "FLUX.3 Klein");
         // Client runs name the underlying model ("Qwen4") for loading stages, not "Prompt Enhancer".
         assert_eq!(for_client_run("_/qwen4/ask", &[], true, 0, None), "Qwen4");
         assert_eq!(

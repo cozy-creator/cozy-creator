@@ -1700,8 +1700,8 @@ mod demand_tests {
             "MiniMax H3 Image PE"
         );
         assert_eq!(
-            human_preload_label("_/flux-2", "fal/flux-2-dev-turbo"),
-            "Flux 2 Dev Turbo LoRA"
+            human_preload_label("_/qwen-image-2", "alibaba-pai/qwen-image-2.1-fun-acc"),
+            "Qwen Image 2.1 Fun Acc LoRA"
         );
         assert_eq!(
             disambiguate_component_label("MiniMax H3 Image".into(), &["vae_encoder".into()]),
