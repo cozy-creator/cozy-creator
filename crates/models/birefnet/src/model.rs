@@ -7,12 +7,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
-use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use tensorfs::store::Checkpoint;
 
 use crate::config::{BiRefNetConfig, DecoderAttention, MulScaleInput, SqueezeBlock};
 
@@ -469,36 +465,6 @@ pub fn birefnet_alpha_forward<'g>(
 ) -> AuthorResult<Value<'g>> {
     let logits = birefnet_logits_forward(ops, x, cfg, abs_var)?;
     ops.sigmoid(ops.cast(logits, DType::F32)?)
-}
-
-// ============================================================================
-// Declarative `CheckpointWeightStore` Mounting
-// ============================================================================
-
-/// Mount a TensorFS `cozytensors/2` BiRefNet checkpoint component into `store` under `slot`.
-pub fn mount_birefnet_checkpoint(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    checkpoint: Arc<Checkpoint>,
-    component: &str,
-    key_prefix: &str,
-    cfg: &BiRefNetConfig,
-) -> Result<()> {
-    if !checkpoint.header().is_v2() {
-        return Err(Error::Weights(
-            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
-        ));
-    }
-    let specs = cfg.weight_specs()?;
-    strassen_model::mount_typed_checkpoint_component(
-        store,
-        slot,
-        checkpoint,
-        component,
-        key_prefix,
-        |k| !BiRefNetConfig::is_eval_unused_key(k),
-        &specs,
-    )
 }
 
 // ============================================================================
