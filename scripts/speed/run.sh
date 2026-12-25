@@ -9,4 +9,5 @@ curl -fsSL "$base/${name//+/%2B}" -o "$W/cozy"; echo "$sum  $W/cozy" | sha256sum
 sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg >/dev/null; }
 python3 -m venv "$W/venv"; "$W/venv/bin/pip" -q install playwright numpy pillow
 nproc; free -g | sed -n 2p; google-chrome --version
-for part in "$@"; do "$W/venv/bin/python" "$here/$part.py" || echo "PART $part ended $?"; done
+# A part is its script's name, with settings before it: HOLD=1,writes
+for part in "$@"; do set=(); case $part in *,*) IFS=, read -ra set <<< "${part%,*}" ;; esac; echo "PART $part"; env "${set[@]}" "$W/venv/bin/python" "$here/${part##*,}.py" || echo "PART $part ended $?"; done
