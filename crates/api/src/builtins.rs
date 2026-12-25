@@ -140,6 +140,7 @@ const REMOVED: &[Removed] = &[
     gone("_/qwen3.6", &[], "Qwen3.6", None),
     gone("_/rmbg-3", &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
     gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
+    gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
 ];
 
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].

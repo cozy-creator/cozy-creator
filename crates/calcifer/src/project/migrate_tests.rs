@@ -475,7 +475,8 @@ async fn a_removed_models_box_keeps_its_words_and_denoise_for_the_next_model() {
         let dir = tmp.path().join(format!("removed-{n}"));
         std::fs::create_dir(&dir).unwrap();
         let legacy = |name: &str, tool: &str| vocab_box(name, vec![("tool", json!(tool)), ("instructions", json!("A kelp forest")), ("image", json!(VOCAB_FILE)), ("strength", json!(0.6))]);
-        let saved = Written { head, boxes: vec![legacy("kelp", "anima/image"), legacy("barn", "_/stable-diffusion-xl/image@0.13.2"), legacy("own", "acme/anima/image"), legacy("face", "face-identity/swap_face")] };
+        let saved = Written { head, boxes: vec![legacy("kelp", "anima/image"), legacy("barn", "_/stable-diffusion-xl/image@0.13.2"), legacy("own", "acme/anima/image"), legacy("face", "face-identity/swap_face"),
+            vocab_box("big", vec![("tool", json!("upscale-models/upscale_image")), ("image", json!(VOCAB_FILE)), ("resolution", json!("1080p"))])] };
         new_database(&dir, &format!("project-removed-{n}"), "removed", saved.clone()).unwrap();
         let project = api.projects.open(&api, &dir).unwrap();
         let written = project.folder.written().unwrap();
@@ -487,7 +488,9 @@ async fn a_removed_models_box_keeps_its_words_and_denoise_for_the_next_model() {
         for name in ["own", "face"] {
             assert_eq!(written.get(name).unwrap().get("strength"), Some(&json!(0.6)), "{name}");
         }
-        assert_eq!(written.get("own"), saved.get("own"));
+        for name in ["own", "big"] {
+            assert_eq!(written.get(name), saved.get(name), "{name}");
+        }
 
         project.folder.edit(|written| {
             let to = |tool: &str| serde_json::Map::from_iter([("tool".to_owned(), json!(tool))]);

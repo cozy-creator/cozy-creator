@@ -3228,6 +3228,8 @@ mod tests {
             ("sdxl/image", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
             ("SDXL/image@1.0.0", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
             ("flux-2/image", "http://127.0.0.1:9", "FLUX.2 Klein isn't in this version of Cozy; use flux.3-klein/image instead"),
+            ("upscale-models/upscale_image", hub_origin.as_str(), "DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"),
+            ("_/upscale-dat2/upscale_image@0.1.0", "http://127.0.0.1:9", "DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"),
         ] {
             let ask = RunRequest { target: target.into(), hub: hub.into(), on: vec![On::New(None)], ..Default::default() };
             let refused = priced(&api, ask).await.expect_err(target);
