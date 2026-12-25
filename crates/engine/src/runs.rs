@@ -4416,12 +4416,14 @@ mod model_need_tests {
         let hub = writer.store().clone();
         let mut model = Model::new("acme/encoder");
         let [(header, weights), _] = [("q3_k", 256, 110), ("q8_0", 32, 34)].map(|(lane, block, size): (&str, u64, u64)| {
-            let weights = hub.put_bytes(lane.repeat(1024).as_bytes()).unwrap();
+            let weights = hub.put_bytes(lane.repeat(4096).as_bytes()).unwrap();
             let blocks = Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 512 / block, size], chunk: 0, offset: 0, length: 2 * 512 / block * size };
             let encoding = Encoding { scheme: format!("ggml.{lane}"), params: [("block_size".to_owned(), Param::Int(block.into()))].into() };
             let tensor = Tensor { key: "layers.0.mlp.up_proj.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Encoded { encoding, parts: vec![blocks] } };
-            let part = Component { name: "model".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
-            let header = Header::new(vec![weights.clone()], None, vec![part], Default::default()).unwrap();
+            // The part the run uses is one that runs: it's the other one that doesn't.
+            let used = Tensor { key: "embed.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Data(Location { chunk: 0, offset: 4096, length: 2048 }) };
+            let parts = [("drafter", tensor), ("text_encoder", used)].map(|(name, tensor)| Component { name: name.into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() });
+            let header = Header::new(vec![weights.clone()], None, parts.into(), Default::default()).unwrap();
             let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = hub.put_tree(&Tree::of(lane, header.clone(), &Default::default()).unwrap()).unwrap();
             model.set_lane("1.0", lane, tree.clone());
@@ -4435,7 +4437,8 @@ mod model_need_tests {
 
         let refused = ask("q3_k").unwrap_err();
         assert_eq!(refused.code, "model_encoding_unsupported");
-        assert!(refused.message.starts_with("acme/encoder@1.0 in q3_k can't run: it is stored as Q3_K, "), "{}", refused.message);
+        let says = "acme/encoder@1.0 in q3_k can't run: its drafter is stored as Q3_K, which this version of Cozy can't compute with. A model opens only when all its parts can run, also those this run doesn't use. ";
+        assert!(refused.message.starts_with(says), "{}", refused.message);
         let store = runs.publisher.store();
         assert!(store.holds(&header) && !store.holds(&weights));
         ask("q8_0").unwrap();

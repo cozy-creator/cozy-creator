@@ -6,7 +6,7 @@
 //! `scale_layout="cublas_128x4"`) or compressed-tensors reciprocal NVFP4
 //! (`global_scale="divide"`) — are loudly refused instead of silently corrupting inference.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::format::{Body, Dtype, Encoding, Error, Header, Metadata, Part, Result, Tensor, Value};
 
@@ -286,13 +286,15 @@ impl ExecLayout {
         Self::schemes().any(|known| known == scheme)
     }
 
-    /// The encodings of `header` that no kernel computes with, as a person knows them: `ggml.q3_k` is a GGUF's Q3_K.
-    pub fn foreign(header: &Header) -> BTreeSet<String> {
-        let schemes = header.tensors().filter_map(|(_, tensor)| match &tensor.body {
-            Body::Encoded { encoding, .. } => Some(encoding.scheme.as_str()),
-            Body::Data(_) => None,
-        });
-        schemes.filter(|scheme| !Self::computes(scheme)).map(Self::shown).collect()
+    /// By part, the encodings of `header` that no kernel computes with, as a person knows them: `ggml.q3_k` is a GGUF's Q3_K.
+    pub fn foreign(header: &Header) -> BTreeMap<String, BTreeSet<String>> {
+        let mut foreign = BTreeMap::<String, BTreeSet<String>>::new();
+        for (part, tensor) in header.tensors() {
+            if let Body::Encoded { encoding, .. } = &tensor.body && !Self::computes(&encoding.scheme) {
+                foreign.entry(part.to_owned()).or_default().insert(Self::shown(&encoding.scheme));
+            }
+        }
+        foreign
     }
 
     /// `scheme` as a person knows it.

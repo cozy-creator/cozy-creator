@@ -564,12 +564,14 @@ impl Publisher {
         if !lane.is_empty() {
             named = format!("{named} in {lane}");
         }
-        let foreign: Vec<String> = tensorfs::ExecLayout::foreign(read).into_iter().collect();
+        let stored = |(part, encodings): (String, BTreeSet<String>)| format!("its {part} is stored as {}", encodings.into_iter().collect::<Vec<_>>().join(" and "));
+        let foreign: Vec<String> = tensorfs::ExecLayout::foreign(read).into_iter().map(stored).collect();
         let why = match foreign.is_empty() {
             true => why.to_string(),
-            false => format!("it is stored as {}, which this version of Cozy can't compute with", foreign.join(", ")),
+            false => format!("{}, which this version of Cozy can't compute with", foreign.join(", ")),
         };
-        Err(("model_encoding_unsupported", format!("{named} can't run: {why}. {}", instead(published.as_ref(), lane))))
+        let whole = if read.components().len() > 1 { "A model opens only when all its parts can run, also those this run doesn't use. " } else { "" };
+        Err(("model_encoding_unsupported", format!("{named} can't run: {why}. {whole}{}", instead(published.as_ref(), lane))))
     }
 
     /// The component names a held checkpoint's header declares.
