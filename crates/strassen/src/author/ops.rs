@@ -482,6 +482,14 @@ impl DenseAttention {
     }
 }
 
+/// The only rows of keys and values that each group of tokens reads: `lists` is `[lists, n]` in I32, with places in the
+/// keys and values and -1 for none; `mask` is `[lists * group, n]`, 0 where a token reads the listed row, else -inf.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListedRows<'g> {
+    pub lists: Value<'g>,
+    pub mask: Value<'g>,
+}
+
 /// Unified paper-port attention specification (`A13`, `f0fb08ccc` §5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Attn<'g> {
@@ -494,7 +502,7 @@ pub struct Attn<'g> {
     pub key_len: Option<Value<'g>>,
     pub bias: Option<Bias<'g>>,
     pub query_rows: Option<Value<'g>>,
-    pub select: Option<Value<'g>>,
+    pub rows: Option<ListedRows<'g>>,
     pub approx: Approx,
     /// Explicit global unpadded sequence length for pre-sharded Ulysses Sequence Parallelism
     /// (`None` on single-GPU or when inputs are partitioned in-graph via `shard_sequence`).
@@ -513,7 +521,7 @@ impl<'g> Attn<'g> {
             key_len: None,
             bias: None,
             query_rows: None,
-            select: None,
+            rows: None,
             approx: Approx::Exact,
             sequence_parallel_global_seq: None,
         }
@@ -866,11 +874,10 @@ impl<'g> Ops<'g> {
                     .into(),
             });
         }
-        if p.select.is_some() {
+        if p.rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "attention".into(),
-                detail: "sparse attention select indices not yet supported on current backend"
-                    .into(),
+                detail: "listed rows are only supported over a cached prefix (`Kv::attend`)".into(),
             });
         }
         let batch = q_desc.shape[0];
@@ -1109,8 +1116,7 @@ impl<'g> Ops<'g> {
         mask: AttentionMask,
         scale: Option<CanonicalF32>,
         sliding_window: Option<u32>,
-        mask_bias: Option<Value<'g>>,
-        mask_dense_up_to: usize,
+        rows: Option<ListedRows<'g>>,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'g>> {
         self.net.kv_attention(
@@ -1131,8 +1137,7 @@ impl<'g> Ops<'g> {
             mask,
             scale,
             sliding_window,
-            mask_bias,
-            mask_dense_up_to,
+            rows,
             precision_override,
         )
     }
@@ -1209,9 +1214,9 @@ impl<'g> Ops<'g> {
         self.net.gated_stream_add(x, y, gate, scale)
     }
 
-    /// QSA sparse lightning-indexer cache update + additive top-k attention mask builder.
+    /// Qwen4's index: takes in the new tokens' keys, and lists the rows that attention with heads of `head_dim` reads.
     #[allow(clippy::too_many_arguments)]
-    pub fn qsa_index_mask(
+    pub fn qsa_rows(
         &self,
         name: &str,
         idx_q: Value<'g>,
@@ -1234,9 +1239,9 @@ impl<'g> Ops<'g> {
         eps: f32,
         zero_centered_k_norm: bool,
         in_place_cache: bool,
-        mask_dtype: DType,
-    ) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
-        self.net.qsa_index_mask(
+        head_dim: usize,
+    ) -> AuthorResult<(ListedRows<'g>, Option<(Value<'g>, Value<'g>)>)> {
+        self.net.qsa_rows(
             name,
             idx_q,
             idx_k_raw,
@@ -1258,7 +1263,7 @@ impl<'g> Ops<'g> {
             eps,
             zero_centered_k_norm,
             in_place_cache,
-            mask_dtype,
+            head_dim,
         )
     }
 

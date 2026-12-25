@@ -23,7 +23,11 @@ pub const EARLY_START_KERNELS: &[&str] = &[
     "dsv4_hc_pre",
     "dsv4_hc_weights_f32",
     "flash_attn_combine_results",
+    "flash_attn_ext_f16",
     "flash_attn_ext_vec",
+    "flash_attn_mask_to_KV_max",
+    "flash_attn_stream_k_fixup_general",
+    "flash_attn_stream_k_fixup_uniform",
     "gated_delta_net_cuda",
     "k_get_rows_float",
     "k_get_rows_float_vec",
@@ -43,13 +47,20 @@ pub const EARLY_START_KERNELS: &[&str] = &[
     "rope_neox",
     "ssm_conv_f32",
     "ssm_conv_state_f32",
+    "top_k_mask_kernel",
+    "top_k_rows_grouped_kernel",
+    "top_k_rows_kernel",
     "topk_moe_cuda",
 ];
 
 /// Launches through a variable: file, variable, the kernels it stands for.
 const LAUNCHED_AS: &[(&str, &str, &[&str])] = &[
     ("dsv4-hc.cu", "kernel", &["dsv4_hc_pre", "dsv4_hc_post"]),
-    ("fattn-common.cuh", "fattn_kernel", &["flash_attn_ext_vec"]),
+    (
+        "fattn-common.cuh",
+        "fattn_kernel",
+        &["flash_attn_ext_vec", "flash_attn_ext_f16"],
+    ),
     ("fattn_vec_launcher.cuh", "kernel", &["flash_attn_ext_vec"]),
 ];
 
@@ -166,7 +177,7 @@ const HARMLESS: &[&str] = &[
     // constants, own memory, the thread's place in the grid
     "LDC", "LDCU", "ULDC", "LDL", "STL", "LDS", "STS", "S2R", "CS2R", "GETLMEMBASE", "SETLMEMBASE", "LEPC",
     // letting the next kernel start, meeting and asking the other threads of the warp, nothing
-    "PREEXIT", "BSSY", "BMOV", "WARPSYNC", "YIELD", "VOTE", "VOTEU", "NOP",
+    "PREEXIT", "BMOV", "WARPSYNC", "YIELD", "VOTE", "VOTEU", "NOP",
 ];
 
 /// An instruction without its predicate, and whether it has one that can be false.
@@ -224,6 +235,8 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
             .map(str::to_string)
     };
     let (mut seen, mut todo, mut waits) = (vec![false; code.len()], vec![0], false);
+    // By barrier register: where the threads of each region entered so far meet, and whether one has gone there.
+    let mut regions: HashMap<String, (Vec<usize>, bool)> = HashMap::new();
     while let Some(i) = todo.pop() {
         if i >= code.len() || std::mem::replace(&mut seen[i], true) {
             continue;
@@ -244,14 +257,22 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
             "CALL" => todo.extend([target(body).ok_or_else(lost)?, i + 1]),
             "RET" | "EXIT" | "KILL" if !predicate => {}
             "RET" | "EXIT" | "KILL" => todo.push(i + 1),
-            // `BSSY` names the meeting point, a thread gets there through a `BSYNC` or `BREAK` on the same register
+            // `BSSY` names the meeting point, a thread gets there through a `BSYNC` or `BREAK` on the same register.
+            // Regions entered only after the wait use the same few registers and don't count.
+            "BSSY" => {
+                let (meet, gone) = regions
+                    .entry(barrier(body).ok_or_else(lost)?)
+                    .or_default();
+                meet.push(target(body).ok_or_else(lost)?);
+                todo.extend(meet.last().filter(|_| *gone));
+                todo.push(i + 1);
+            }
             "BSYNC" | "BREAK" => {
-                let register = barrier(body).ok_or_else(lost)?;
-                for (_, other) in code.iter().filter(|(_, t)| t.contains("BSSY")) {
-                    if barrier(other).as_ref() == Some(&register) {
-                        todo.push(target(other).ok_or_else(lost)?);
-                    }
-                }
+                let (meet, gone) = regions
+                    .entry(barrier(body).ok_or_else(lost)?)
+                    .or_default();
+                *gone = true;
+                todo.extend(meet.iter());
                 todo.push(i + 1);
             }
             // a barrier copied to another register: its `BSYNC` no longer names its `BSSY`
@@ -263,6 +284,15 @@ fn check_code(code: &[(u64, String)]) -> Result<(), String> {
                 ));
             }
         }
+    }
+    // Then the walk has missed where they go on.
+    if let Some((register, _)) = regions
+        .iter()
+        .find(|(_, (meet, gone))| *gone && meet.is_empty())
+    {
+        return Err(format!(
+            "threads meet on {register} before the wait, and no region was entered on it"
+        ));
     }
     if waits {
         Ok(())
@@ -506,6 +536,27 @@ mod tests {
                 .unwrap_err()
                 .contains("can't follow")
         );
+    }
+
+    #[test]
+    fn a_region_entered_after_the_wait_is_not_before_it() {
+        let check = |code: &[&str]| {
+            let code = code.iter().map(|t| t.to_string());
+            check_code(&(0..).zip(code).collect::<Vec<_>>())
+        };
+        let (enter, leave, write) = ("BSSY B0, 0x4", "BSYNC B0", "STG R0, R1");
+        // Two regions on one register, the second after the wait.
+        let code = [enter, "BRA P0, 0x3", "NOP", leave, "ACQBULK", "BSSY B0, 0x7", leave, write, "EXIT"];
+        assert_eq!(check(&code), Ok(()));
+        // The first one's threads meet at a write, whichever of the two the walk reaches first.
+        let code = ["BSSY B0, 0x5", "BRA P0, 0x3", "NOP", leave, "ACQBULK", write, "EXIT"];
+        assert!(check(&code).unwrap_err().contains("before the wait"));
+        let code = ["BRA P0, 0x2", "BRA 0x3", "BSSY B0, 0x5", leave, "ACQBULK", write, "EXIT"];
+        assert!(check(&code).unwrap_err().contains("before the wait"));
+        // Nothing says where these threads go on; a region on another register doesn't.
+        for code in [&[leave, "ACQBULK", "EXIT"][..], &["BSSY B1, 0x2", leave, "ACQBULK", "EXIT"]] {
+            assert!(check(code).unwrap_err().contains("no region was entered"));
+        }
     }
 
     #[test]

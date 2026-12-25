@@ -771,7 +771,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_ple_gate_value", OpTag::PleGateValue, EXACT),
     cpu("cpu_ref_gated_stream_sum", OpTag::GatedStreamSum, EXACT),
     cpu("cpu_ref_gated_stream_add", OpTag::GatedStreamAdd, EXACT),
-    cpu("cpu_ref_qsa_index_mask", OpTag::QsaIndexMask, EXACT),
+    cpu("cpu_ref_qsa_rows", OpTag::QsaRows, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
     KernelRow { activation: DTypeMask::ANY, effects: GGML_Q8_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_embedding", OpTag::Embedding, W_GGML_Q8_0) },
     KernelRow { activation: DTypeMask::ANY, effects: GGML_Q5_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5_0_embedding", OpTag::Embedding, W_GGML_Q5_0) },
@@ -789,7 +789,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::FLOAT, workspace: WorkspaceRule::Prepared { query: "ple_gate_value_workspace_bytes" }, ..backend("cuda_backend::ple_gate_value", OpTag::PleGateValue, NO_W) },
     KernelRow { activation: BF16_F32, ..backend("cuda_backend::gated_stream_sum", OpTag::GatedStreamSum, NO_W) },
     KernelRow { activation: BF16_F32, ..backend("cuda_backend::gated_stream_add", OpTag::GatedStreamAdd, NO_W) },
-    KernelRow { activation: DTypeMask::FLOAT, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "qsa_index_mask_workspace_bytes" }, ..backend("cuda_backend::qsa_index_mask", OpTag::QsaIndexMask, EncodingMatch::DenseFloat) },
+    KernelRow { activation: DTypeMask::FLOAT, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "qsa_rows_workspace_bytes" }, ..backend("cuda_backend::qsa_rows", OpTag::QsaRows, EncodingMatch::DenseFloat) },
     cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
 ];
@@ -1023,10 +1023,10 @@ pub fn select_kernel_from_table(
             }
             _ => false,
         }
-    } else if chosen.kernel_id == "cuda_backend::qsa_index_mask" {
+    } else if chosen.kernel_id == "cuda_backend::qsa_rows" {
         match (&node.op, input_descs.first()) {
             (
-                OpKind::QsaIndexMask {
+                OpKind::QsaRows {
                     has_cache: true,
                     in_place_cache: true,
                     has_scatter_pos: true,

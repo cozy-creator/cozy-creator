@@ -31,7 +31,8 @@ pub use crate::kernels::abi::{
     FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     SidecarError, SidecarKernelCapability, SidecarManifest,
-    StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
+    StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnRowsDesc, StrassenGgmlFattnVecDesc,
+    StrassenGgmlGdnDesc,
     StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
 };
@@ -5473,6 +5474,13 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
 /// Scratch of [`StrassenKernelOps::ggml_top_k_f32`]: for each row 128 bytes and up to 64 histograms of 1 KiB.
 pub(crate) fn ggml_top_k_scratch_bytes(ncols: usize, nrows: usize) -> usize {
     (nrows * 128).next_multiple_of(256) + nrows * ncols.div_ceil(1024).min(64) * 1024
+}
+
+/// Scratch of [`StrassenKernelOps::ggml_qsa_rows_from_topk`].
+pub(crate) fn ggml_qsa_rows_scratch_bytes(tokens: usize, pools: usize, kpool: usize, tokens_a_list: usize) -> usize {
+    let places = (pools * kpool + tokens * (kpool - 1)) * 4;
+    let read_by = if tokens_a_list > 1 { tokens.div_ceil(tokens_a_list) * pools * 4 } else { 0 };
+    places.next_multiple_of(256) + read_by.next_multiple_of(256)
 }
 
 pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
@@ -13332,11 +13340,27 @@ impl StrassenKernelOps {
         check_cu("strassen_ggml_lightning_indexer", unsafe { (g.lightning_indexer)(q as _, k_pooled as _, d_pos as _, scores_out as _, n_tokens, n_idx_heads, idx_dim, n_pools, kpool, stream.raw()) })
     }
 
+    /// For each `tokens_a_list` tokens the `list_len` rows of keys and values that any of them reads, -1 for none, and each token's F16 mask over its list.
     #[allow(clippy::too_many_arguments)]
-    pub fn ggml_qsa_build_mask_from_topk(&self, top_k_ids: CuDevicePtr, scores: CuDevicePtr, d_pos: CuDevicePtr, mask_out: CuDevicePtr, mask_dtype: i32, m: i32, n_pools: i32, n_top_pool: i32, top_k_stride: i32, kpool: i32, kv_len: i32, stream: StreamHandle) -> Result<()> {
+    pub fn ggml_qsa_rows_from_topk(&self, top_k_ids: CuDevicePtr, scores: CuDevicePtr, d_pos: CuDevicePtr, rows_out: CuDevicePtr, mask_out: CuDevicePtr, m: usize, n_pools: usize, n_top_pool: usize, kpool: usize, kv_len: usize, tokens_a_list: usize, list_len: usize, scratch: CuDevicePtr, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid I32/F32 inputs and typed `mask_out` `[m, kv_len]` device buffer.
-        check_cu("strassen_ggml_qsa_build_mask_from_topk", unsafe { (g.qsa_build_mask_from_topk)(top_k_ids as _, scores as _, d_pos as _, mask_out as _, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len, stream.raw()) })
+        // SAFETY: Caller supplies valid I32 and F32 inputs, `[lists, list_len]` I32, `[lists * tokens_a_list, list_len]` F16 and `ggml_qsa_rows_scratch_bytes` of 256-aligned scratch.
+        check_cu("strassen_ggml_qsa_rows_from_topk", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.qsa_rows_from_topk)(top_k_ids as _, scores as _, d_pos as _, rows_out as _, mask_out as _, m as i32, n_pools as i32, n_top_pool as i32, kpool as i32, kv_len as i32, tokens_a_list as i32, list_len as i32, scratch as _, ggml_qsa_rows_scratch_bytes(m, n_pools, kpool, tokens_a_list), stream) }))
+    }
+
+    pub fn ggml_fattn_rows_workspace_bytes(&self, desc: &StrassenGgmlFattnRowsDesc) -> Result<usize> {
+        let g = self.require_ggml()?;
+        let mut bytes = 0;
+        // SAFETY: `bytes` is a valid stack reference; pointers in `desc` are not dereferenced.
+        check_cu("strassen_ggml_fattn_rows_workspace_bytes", unsafe { (g.fattn_rows_workspace_bytes)(desc, &mut bytes) })?;
+        Ok(bytes)
+    }
+
+    /// Attention in which each 8 tokens share a list of the rows they read (`fattn-mma-f16`).
+    pub fn ggml_fattn_rows(&self, desc: &StrassenGgmlFattnRowsDesc, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: `desc` points to caller-validated device buffers and workspace capacity.
+        check_cu("strassen_ggml_fattn_rows", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.fattn_rows)(desc, stream) }))
     }
 
     /// Query required varena workspace bytes and split-K `parallel_blocks` for `fattn-vec`.
@@ -13739,6 +13763,7 @@ pub struct GgmlFattnVecLaunch {
     pub mask: Option<CuDevicePtr>,
     pub sinks: Option<CuDevicePtr>,
     pub kv_max: Option<CuDevicePtr>,
+    pub rows: Option<CuDevicePtr>,
     pub dst: CuDevicePtr,
     pub workspace: Option<CuDevicePtr>,
     pub workspace_bytes: usize,
@@ -13780,6 +13805,7 @@ impl GgmlFattnVecLaunch {
             mask: self.mask.map_or(std::ptr::null(), |p| p as *const c_void),
             sinks: self.sinks.map_or(std::ptr::null(), |p| p as *const f32),
             kv_max: self.kv_max.map_or(std::ptr::null(), |p| p as *const i32),
+            rows: self.rows.map_or(std::ptr::null(), |p| p as *const i32),
             dst: self.dst as *mut f32,
             workspace: self
                 .workspace

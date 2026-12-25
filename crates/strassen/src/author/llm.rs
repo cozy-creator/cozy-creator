@@ -1090,6 +1090,7 @@ impl<'g> Kv<'g> {
     /// Attend `q` over the layer's cached prefix plus optional new `(k, v)` rows (`f0fb08ccc` §4).
     ///
     /// - `kv` MUST be `None` iff `cache` is `Cache::Shared(owner)`.
+    /// - With `p.rows`, each group of tokens reads only the rows of its list ([`Ops::qsa_rows`]), and the cache is in F16.
     /// - In stateful generation mode, reads `k_prefix`/`v_prefix` directly without full-KV copies
     ///   and registers `(k, v)` for atomic in-place `write_slice` commit.
     pub fn attend(
@@ -1101,43 +1102,22 @@ impl<'g> Kv<'g> {
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
-        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0)
-    }
-
-    /// Attend `q` over cached prefix + optional new `(k, v)` with an optional additive mask bias
-    /// (`p.bias = Some(Bias::Key(mask))`) and dense-causal shortcut threshold `mask_dense_up_to`
-    /// (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn attend_with_dense_threshold(
-        &mut self,
-        ops: &Ops<'g>,
-        layer: usize,
-        cache: Cache,
-        q: Value<'g>,
-        kv: Option<(Value<'g>, Value<'g>)>,
-        p: &Attn<'g>,
-        mask_dense_up_to: usize,
-    ) -> AuthorResult<Value<'g>> {
-        let mask_bias = match p.bias {
-            None => None,
-            Some(crate::author::ops::Bias::Key(v)) => Some(v),
-            Some(crate::author::ops::Bias::Segment(_)) => {
-                return Err(AuthorError::Unsupported {
-                    op: "Kv::attend".into(),
-                    detail: "Bias::Segment is not supported in Kv::attend".into(),
-                });
-            }
+        if p.bias.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "Kv::attend".into(),
+                detail: "a bias is not supported in Kv::attend".into(),
+            });
+        }
+        // A step that writes into its own store converts the new rows on the way.
+        let in_half = p.rows.is_some() && (self.stateless || !self.scatter_into_prefix);
+        let kv = match kv {
+            Some((k, v)) if in_half => Some((ops.cast(k, DType::Fp16)?, ops.cast(v, DType::Fp16)?)),
+            kv => kv,
         };
         if p.query_rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "Kv::attend".into(),
                 detail: "query_rows subsetting not yet supported in Kv::attend".into(),
-            });
-        }
-        if p.select.is_some() {
-            return Err(AuthorError::Unsupported {
-                op: "Kv::attend".into(),
-                detail: "sparse select indices not yet supported in Kv::attend".into(),
             });
         }
         let mask = match p.causal {
@@ -1193,8 +1173,7 @@ impl<'g> Kv<'g> {
                     mask,
                     p.scale.map(CanonicalF32::new),
                     None,
-                    mask_bias,
-                    mask_dense_up_to,
+                    p.rows,
                     prec_override,
                 )
             }
@@ -1230,8 +1209,7 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
-                        mask_dense_up_to,
+                        p.rows,
                         prec_override,
                     )
                 } else {
@@ -1245,7 +1223,7 @@ impl<'g> Kv<'g> {
                     let batch = k_desc.shape[0];
                     let kv_heads = k_desc.shape[2];
                     let head_dim = k_desc.shape[3];
-                    let dtype = k_desc.dtype;
+                    let dtype = p.rows.map_or(k_desc.dtype, |_| DType::Fp16);
                     let rows = TensorDesc::new(
                         vec![batch, self.kv_cap, kv_heads, head_dim],
                         dtype,
@@ -1286,8 +1264,7 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
-                        mask_dense_up_to,
+                        p.rows,
                         prec_override,
                     )
                 }
@@ -4640,7 +4617,7 @@ pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
 /// The room a short step is planned for while a state has `cap`: one plan and one captured graph
 /// serve a chat that grows.
 fn planned_room(cap: usize) -> usize {
-    // More makes the arena larger for every chat. `QsaIndexMask` can't sort more groups of 4 yet.
+    // More makes the arena larger for every chat. `QsaRows` can't sort more groups of 4 yet.
     const SHORT_CHAT: usize = 32_768;
     cap.next_power_of_two().max(SHORT_CHAT)
 }

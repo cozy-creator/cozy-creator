@@ -23,6 +23,7 @@ use std::marker::PhantomData;
 use serde::{Deserialize, Serialize};
 
 use crate::author::needs::SlotConfig;
+use crate::author::ops::ListedRows;
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
@@ -5050,8 +5051,7 @@ impl<'p> Net<'p> {
         mask: crate::exec::graph::AttentionMask,
         scale: Option<CanonicalF32>,
         sliding_window: Option<u32>,
-        mask_bias: Option<Value<'p>>,
-        mask_dense_up_to: usize,
+        rows: Option<ListedRows<'p>>,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
@@ -5083,6 +5083,9 @@ impl<'p> Net<'p> {
             });
         }
         let mut inputs = vec![q.id];
+        // What lists name is in F16. A step that writes into the store converts its rows on the way there.
+        let half_if = |yes| if yes { DType::Fp16 } else { q_desc.dtype };
+        let (kept, new) = (half_if(rows.is_some()), half_if(rows.is_some() && !scatter_into_prefix));
         if let (Some(kn), Some(vn)) = (k_new, v_new) {
             let kn_d = self.desc(kn)?;
             let vn_d = self.desc(vn)?;
@@ -5090,8 +5093,8 @@ impl<'p> Net<'p> {
                 || kn_d.shape[2] != kv_heads
                 || kn_d.shape[3] != head_dim
                 || vn_d.shape != kn_d.shape
-                || kn_d.dtype != q_desc.dtype
-                || vn_d.dtype != q_desc.dtype
+                || kn_d.dtype != new
+                || vn_d.dtype != new
             {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
@@ -5111,8 +5114,8 @@ impl<'p> Net<'p> {
                 || kp_d.shape[2] != kv_heads
                 || kp_d.shape[3] != head_dim
                 || vp_d.shape != kp_d.shape
-                || kp_d.dtype != q_desc.dtype
-                || vp_d.dtype != q_desc.dtype
+                || kp_d.dtype != kept
+                || vp_d.dtype != kept
             {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
@@ -5139,19 +5142,24 @@ impl<'p> Net<'p> {
         if let Some(sp) = scatter_pos {
             inputs.push(sp.id);
         }
-        let has_mask_bias = mask_bias.is_some();
-        if let Some(mb) = mask_bias {
-            let mb_d = self.desc(mb)?;
-            if mb_d.shape.len() != 2 || mb_d.shape[0] != q_desc.shape[1] {
+        let has_rows = rows.is_some();
+        if let Some(rows) = rows {
+            let (lists, mask) = (self.desc(rows.lists)?.shape, self.desc(rows.mask)?.shape);
+            let fits = lists.len() == 2
+                && mask.len() == 2
+                && lists[1] == mask[1]
+                && mask[0].checked_rem(lists[0]) == Some(0)
+                && q_desc.shape[1].div_ceil(mask[0] / lists[0]) == lists[0];
+            if !fits {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "kv_attention mask_bias {:?} must be [{}, stride]",
-                        mb_d.shape, q_desc.shape[1]
+                        "kv_attention lists {lists:?} and mask {mask:?} don't fit {} tokens",
+                        q_desc.shape[1]
                     ),
                 });
             }
-            inputs.push(mb.id);
+            inputs.extend([rows.lists.id, rows.mask.id]);
         }
 
         let base_prec = precision_override
@@ -5172,8 +5180,7 @@ impl<'p> Net<'p> {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
-                has_mask_bias,
-                mask_dense_up_to,
+                has_rows,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
@@ -5422,9 +5429,8 @@ impl<'p> Net<'p> {
         if half { self.cast(out, dtype) } else { Ok(out) }
     }
 
-    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qsa_index_mask(
+    pub(crate) fn qsa_rows(
         &self,
         name: &str,
         idx_q: Value<'p>,
@@ -5447,8 +5453,8 @@ impl<'p> Net<'p> {
         eps: f32,
         zero_centered_k_norm: bool,
         in_place_cache: bool,
-        mask_dtype: DType,
-    ) -> AuthorResult<(Value<'p>, Option<(Value<'p>, Value<'p>)>)> {
+        head_dim: usize,
+    ) -> AuthorResult<(ListedRows<'p>, Option<(Value<'p>, Value<'p>)>)> {
         let iq_d = self.desc(idx_q)?;
         let ik_d = self.desc(idx_k_raw)?;
         let op_name = self.scoped_op_name(name);
@@ -5457,7 +5463,7 @@ impl<'p> Net<'p> {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "qsa_index_mask idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
+                        "qsa_rows idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
                         iq_d.shape
                     ),
                 });
@@ -5468,7 +5474,7 @@ impl<'p> Net<'p> {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "qsa_index_mask idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
+                        "qsa_rows idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
                         iq_d.shape
                     ),
                 });
@@ -5477,26 +5483,43 @@ impl<'p> Net<'p> {
         } else {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("qsa_index_mask idx_q must be 3D or 4D, got {:?}", iq_d.shape),
+                detail: format!("qsa_rows idx_q must be 3D or 4D, got {:?}", iq_d.shape),
             });
         };
         if ik_d.shape != [seq_q, idx_dim] || ik_d.dtype != iq_d.dtype {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "qsa_index_mask idx_k_raw {:?} {} incompatible with idx_q",
+                    "qsa_rows idx_k_raw {:?} {} incompatible with idx_q",
                     ik_d.shape, ik_d.dtype
                 ),
             });
         }
         let k_norm_weight = self.resolve_weight_checked(k_norm_key, Some(&[idx_dim]))?;
+        // ggml's attention for tiles of 8 tokens is built for heads of 256. Few tokens, and other heads, have a list each.
+        let tokens_a_list = if seq_q > 8 && head_dim == 256 { 8 } else { 1 };
+        let lists = seq_q.div_ceil(tokens_a_list);
+        let list_descs = |rows: usize| {
+            let blocks = (rows / kpool).max(1).min(tokens_a_list * top_k_blocks);
+            let len = (blocks * kpool + tokens_a_list * (kpool - 1)).next_multiple_of(256);
+            [
+                (
+                    format!("{op_name}.lists"),
+                    TensorDesc::contiguous(vec![lists, len], DType::I32),
+                ),
+                (
+                    format!("{op_name}.mask"),
+                    TensorDesc::contiguous(vec![lists * tokens_a_list, len], DType::Fp16),
+                ),
+            ]
+        };
         let has_cache = key_cache.is_some() && pooled_keys.is_some();
         let has_scatter_pos = scatter_pos.is_some();
         let mut inputs = vec![idx_q.id, idx_k_raw.id, pos_ids.id];
         let (out_descs, returns_cache_outs) = if has_cache {
             let pl = prefix_len.ok_or_else(|| AuthorError::InvalidOp {
                 op: op_name.clone(),
-                detail: "stateful qsa_index_mask requires prefix_len".into(),
+                detail: "stateful qsa_rows requires prefix_len".into(),
             })?;
             let kc = key_cache.expect("checked");
             let pk = pooled_keys.expect("checked");
@@ -5509,28 +5532,20 @@ impl<'p> Net<'p> {
             if let Some(sp) = scatter_pos {
                 inputs.push(sp.id);
             }
-            let mask_desc = TensorDesc::contiguous(vec![seq_q, kc_d.shape[0]], mask_dtype);
-            if in_place_cache {
-                (vec![(format!("{op_name}.mask"), mask_desc)], false)
-            } else {
-                (
-                    vec![
-                        (format!("{op_name}.mask"), mask_desc),
-                        (format!("{op_name}.key_cache"), kc_d),
-                        (format!("{op_name}.pooled_keys"), pk_d),
-                    ],
-                    true,
-                )
+            let mut outs = Vec::from(list_descs(kc_d.shape[0]));
+            if !in_place_cache {
+                outs.push((format!("{op_name}.key_cache"), kc_d));
+                outs.push((format!("{op_name}.pooled_keys"), pk_d));
             }
+            (outs, !in_place_cache)
         } else {
             inputs.push(valid_q_len.id);
-            let mask_desc = TensorDesc::contiguous(vec![seq_q, seq_q], mask_dtype);
-            (vec![(format!("{op_name}.mask"), mask_desc)], false)
+            (Vec::from(list_descs(seq_q)), false)
         };
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name,
-            OpKind::QsaIndexMask {
+            OpKind::QsaRows {
                 n_idx_heads,
                 idx_dim,
                 kpool,
@@ -5545,6 +5560,7 @@ impl<'p> Net<'p> {
                 has_cache,
                 in_place_cache,
                 has_scatter_pos,
+                tokens_a_list,
             },
             inputs,
             out_descs,
@@ -5552,14 +5568,12 @@ impl<'p> Net<'p> {
             &[],
             &[],
         );
-        if returns_cache_outs {
-            Ok((
-                self.wrap_val(outs[0]),
-                Some((self.wrap_val(outs[1]), self.wrap_val(outs[2]))),
-            ))
-        } else {
-            Ok((self.wrap_val(outs[0]), None))
-        }
+        let rows = ListedRows {
+            lists: self.wrap_val(outs[0]),
+            mask: self.wrap_val(outs[1]),
+        };
+        let caches = returns_cache_outs.then(|| (self.wrap_val(outs[2]), self.wrap_val(outs[3])));
+        Ok((rows, caches))
     }
 
     /// Sinusoidal timestep embedding (`review-5400-delta` §4 #10, spec §1 `TimeEmbed::FLUX`).

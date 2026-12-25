@@ -289,6 +289,7 @@ typedef struct StrassenGgmlFattnVecDesc {
     const void* mask STRASSEN_DEFAULT(nullptr);
     const float* sinks STRASSEN_DEFAULT(nullptr);
     const int32_t* kv_max STRASSEN_DEFAULT(nullptr);
+    const int32_t* rows STRASSEN_DEFAULT(nullptr); /* for each sequence of one token the `kv_capacity` rows of k and v (F16) it reads, -1 for none */
     float* dst STRASSEN_DEFAULT(nullptr);
     void* workspace STRASSEN_DEFAULT(nullptr);
     size_t workspace_bytes STRASSEN_DEFAULT(0);
@@ -320,6 +321,28 @@ typedef struct StrassenGgmlFattnVecDesc {
     int32_t mask_ne3 STRASSEN_DEFAULT(1);
     int32_t parallel_blocks STRASSEN_DEFAULT(0);
 } StrassenGgmlFattnVecDesc;
+
+/* Heads of 256, keys and values in F16. Each 8 tokens share a list of the rows they read. */
+STRASSEN_STRUCT(name = "StrassenGgmlFattnRowsDesc", default = true)
+typedef struct StrassenGgmlFattnRowsDesc {
+    const float* q STRASSEN_DEFAULT(nullptr);      /* [n_q][n_head_q][256] */
+    const void* k STRASSEN_DEFAULT(nullptr);
+    const void* v STRASSEN_DEFAULT(nullptr);
+    const int32_t* rows STRASSEN_DEFAULT(nullptr); /* [lists][n_rows], -1 for none */
+    const void* mask STRASSEN_DEFAULT(nullptr);    /* F16 [lists * 8][n_rows]: 0 where the token reads the listed row, else -inf */
+    float* dst STRASSEN_DEFAULT(nullptr);          /* [n_q][n_head_q][256] */
+    void* workspace STRASSEN_DEFAULT(nullptr);
+    size_t workspace_bytes STRASSEN_DEFAULT(0);
+    int64_t k_nb1 STRASSEN_DEFAULT(0);
+    int64_t k_nb2 STRASSEN_DEFAULT(0);
+    int64_t v_nb1 STRASSEN_DEFAULT(0);
+    int64_t v_nb2 STRASSEN_DEFAULT(0);
+    float scale STRASSEN_DEFAULT(1.0f);
+    int32_t n_q STRASSEN_DEFAULT(0);
+    int32_t n_head_q STRASSEN_DEFAULT(0);
+    int32_t n_head_kv STRASSEN_DEFAULT(0);
+    int32_t n_rows STRASSEN_DEFAULT(0);
+} StrassenGgmlFattnRowsDesc;
 
 STRASSEN_STRUCT(name = "StrassenGgmlGdnDesc", default = true)
 typedef struct StrassenGgmlGdnDesc {
@@ -461,7 +484,7 @@ typedef struct StrassenGgmlTopkMoeDesc {
 } StrassenGgmlTopkMoeDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (251 slots)
+ * C-ABI kernel prototypes (253 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -1071,6 +1094,12 @@ STRASSEN_EXPORT CuResult strassen_ggml_fattn_vec(const StrassenGgmlFattnVecDesc*
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlFattnVecWorkspaceBytes", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,f16,bf16,q8_0,q4_0,f8_e4m3", head_dims = "64,128,256", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_fattn_vec_workspace_bytes(const StrassenGgmlFattnVecDesc* desc, size_t* out_bytes, int32_t* out_parallel_blocks);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlFattnRows", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,f16,i32", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_fattn_rows(const StrassenGgmlFattnRowsDesc* desc, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlFattnRowsWorkspaceBytes", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "none", sm = "all", os = "all", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_fattn_rows_workspace_bytes(const StrassenGgmlFattnRowsDesc* desc, size_t* out_bytes);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlGdn", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32", head_dims = "16,32,64,128", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_gdn(const StrassenGgmlGdnDesc* desc, cudaStream_t stream);
 
@@ -1110,8 +1139,8 @@ STRASSEN_EXPORT CuResult strassen_ggml_qsa_scatter_and_pool_norm(const float* k_
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQsaScatterPooled", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "ieee", sm = "all", os = "all", domain = "f32,i32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_qsa_scatter_pooled(const float* new_pool_scratch, const int32_t* new_pool_ids, float* pooled_keys, int32_t m, int32_t idx_dim, int32_t max_pools, cudaStream_t stream);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQsaBuildMaskFromTopk", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "ieee", sm = "all", os = "all", domain = "f32,f16,bf16,i32", required_symbol = true)
-STRASSEN_EXPORT CuResult strassen_ggml_qsa_build_mask_from_topk(const int32_t* top_k_ids, const float* scores, const int32_t* d_pos, void* mask_out, int32_t mask_dtype, int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t top_k_stride, int32_t kpool, int32_t kv_len, cudaStream_t stream);
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQsaRowsFromTopk", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "ieee", sm = "all", os = "all", domain = "f32,f16,i32", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_qsa_rows_from_topk(const int32_t* top_k_ids, const float* scores, const int32_t* d_pos, int32_t* rows_out, void* mask_out, int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t kpool, int32_t kv_len, int32_t tokens_a_list, int32_t n_rows, void* scratch, size_t scratch_bytes, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQuantizeMmqQ81", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,bf16,q8_1", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_quantize_mmq_q8_1(const void* x, int32_t x_type, const int32_t* ids, void* vy, int32_t weight_type, int64_t ne00, int64_t s01, int64_t s02, int64_t s03, int64_t ne0_padded, int64_t ne1, int64_t ne2, int64_t ne3, int32_t scatter_dedup, int32_t n_expert_used, cudaStream_t stream);
@@ -1485,6 +1514,8 @@ STRASSEN_BUNDLE_END()
 
 STRASSEN_BUNDLE(name = "StrassenGgmlBundle", all_optional = false)
 STRASSEN_BUNDLE_FIELD(add_rms_norm_q8_1, strassen_ggml_add_rms_norm_q8_1, true)
+STRASSEN_BUNDLE_FIELD(fattn_rows, strassen_ggml_fattn_rows, true)
+STRASSEN_BUNDLE_FIELD(fattn_rows_workspace_bytes, strassen_ggml_fattn_rows_workspace_bytes, true)
 STRASSEN_BUNDLE_FIELD(fattn_vec, strassen_ggml_fattn_vec, true)
 STRASSEN_BUNDLE_FIELD(fattn_vec_workspace_bytes, strassen_ggml_fattn_vec_workspace_bytes, true)
 STRASSEN_BUNDLE_FIELD(gdn, strassen_ggml_gdn, true)
@@ -1499,7 +1530,7 @@ STRASSEN_BUNDLE_FIELD(mmq, strassen_ggml_mmq, true)
 STRASSEN_BUNDLE_FIELD(mmq_workspace_bytes, strassen_ggml_mmq_workspace_bytes, true)
 STRASSEN_BUNDLE_FIELD(mmvq, strassen_ggml_mmvq, true)
 STRASSEN_BUNDLE_FIELD(mul_mat_vec_f, strassen_ggml_mul_mat_vec_f, true)
-STRASSEN_BUNDLE_FIELD(qsa_build_mask_from_topk, strassen_ggml_qsa_build_mask_from_topk, true)
+STRASSEN_BUNDLE_FIELD(qsa_rows_from_topk, strassen_ggml_qsa_rows_from_topk, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_and_pool_norm, strassen_ggml_qsa_scatter_and_pool_norm, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_pooled, strassen_ggml_qsa_scatter_pooled, true)
 STRASSEN_BUNDLE_FIELD(quantize_mmq_q8_1, strassen_ggml_quantize_mmq_q8_1, true)

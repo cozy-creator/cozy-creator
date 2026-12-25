@@ -5,7 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::{CuDevicePtr, GgmlFattnVecLaunch, StrassenGgmlFattnRowsDesc, StreamHandle};
 use crate::engine::Engine;
+#[cfg(feature = "cuda")]
+use crate::engine::CudaEngineInner;
+#[cfg(feature = "cuda")]
+use crate::exec::ggml_types::GgmlType;
 use crate::exec::graph::{AttentionMask, DType, OpGraph, OpKind, OpNode, TensorDesc, ValId};
 use crate::exec::tensor_store::ExecInput;
 
@@ -78,8 +84,7 @@ fn cached_attention(
         mask,
         has_prefix: true,
         has_new_kv,
-        has_mask_bias,
-        mask_dense_up_to,
+        has_rows: false,
         ..
     } = &node.op
     else {
@@ -103,8 +108,7 @@ fn cached_attention(
         return None;
     }
     let causal = *mask == AttentionMask::Causal;
-    let masked = *has_mask_bias && !(causal && seq_k <= *mask_dense_up_to);
-    if seq_q < 2 || seq_k == 0 || masked {
+    if seq_q < 2 || seq_k == 0 {
         return None;
     }
     let int = |v: usize| i32::try_from(v).ok();
@@ -140,4 +144,175 @@ pub(crate) fn build_plans(engine: &Engine, attentions: &BTreeSet<CachedAttention
     }
     #[cfg(not(feature = "cuda"))]
     let _ = (engine, attentions);
+}
+
+/// Attention over a cached prefix in which each group of tokens reads only the rows its list names, by ggml's kernels: for 8
+/// tokens that share a list (`fattn-mma-f16`), or for a list each (`fattn-vec`). Keys and values are F16.
+#[cfg(feature = "cuda")]
+pub(super) struct RowsAttention {
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    tokens: usize,
+    /// Of the queries and the result.
+    dtype: DType,
+    tokens_a_list: usize,
+    list_len: usize,
+}
+
+/// Where its operands lie.
+#[cfg(feature = "cuda")]
+#[derive(Default, Clone, Copy)]
+pub(super) struct RowsAt {
+    pub q: CuDevicePtr,
+    pub k: CuDevicePtr,
+    pub v: CuDevicePtr,
+    pub lists: CuDevicePtr,
+    pub mask: CuDevicePtr,
+    pub out: CuDevicePtr,
+}
+
+#[cfg(feature = "cuda")]
+impl RowsAttention {
+    /// For the first `tokens` of an operation with lists, whose operands `cuda_bind` has checked.
+    pub(super) fn of(op: &OpKind, tokens: usize, [q, lists, mask]: [&TensorDesc; 3]) -> Self {
+        let OpKind::KvAttention {
+            heads,
+            kv_heads,
+            head_dim,
+            scale,
+            has_rows: true,
+            ..
+        } = *op
+        else {
+            unreachable!("only a cached attention reads rows by lists");
+        };
+        Self {
+            heads,
+            kv_heads,
+            head_dim,
+            scale: scale.map_or_else(|| 1.0 / (head_dim as f32).sqrt(), |s| s.to_f32()),
+            tokens,
+            dtype: q.dtype,
+            tokens_a_list: mask.shape[0] / lists.shape[0],
+            list_len: lists.shape[1],
+        }
+    }
+
+    fn query_bytes(&self) -> usize {
+        (self.tokens * self.heads * self.head_dim * 4).next_multiple_of(256)
+    }
+
+    /// For the queries and the result in F32, and what the kernel needs.
+    pub(super) fn workspace_bytes(&self, cuda: &CudaEngineInner) -> crate::Result<usize> {
+        let kernel = if self.tokens_a_list == 1 {
+            cuda.ops()
+                .ggml_fattn_vec_workspace_bytes(&self.one_token(RowsAt::default()))?
+                .workspace_bytes
+        } else {
+            cuda.ops()
+                .ggml_fattn_rows_workspace_bytes(&self.eight_tokens(RowsAt::default()))?
+        };
+        Ok(2 * self.query_bytes() + kernel)
+    }
+
+    pub(super) fn run(
+        &self,
+        cuda: &CudaEngineInner,
+        at: RowsAt,
+        (workspace, bytes): (CuDevicePtr, usize),
+        stream: StreamHandle,
+    ) -> crate::Result<()> {
+        let (q, out) = (workspace, workspace + self.query_bytes() as u64);
+        let own = out + self.query_bytes() as u64;
+        let left = bytes.saturating_sub(2 * self.query_bytes());
+        let values = (self.tokens * self.heads * self.head_dim) as i64;
+        let (f32, own_type) = (0, if self.dtype == DType::Bf16 { 1 } else { 2 });
+        cuda.ops().cast_dtype(at.q, q, values, own_type, f32, stream)?;
+        let in_f32 = RowsAt { q, out, ..at };
+        if self.tokens_a_list == 1 {
+            let mut launch = self.one_token(in_f32);
+            launch.parallel_blocks = cuda
+                .ops()
+                .ggml_fattn_vec_workspace_bytes(&launch)?
+                .parallel_blocks;
+            launch.workspace = Some(own);
+            launch.workspace_bytes = left;
+            cuda.ops().ggml_fattn_vec(&launch, stream)?;
+        } else {
+            let mut desc = self.eight_tokens(in_f32);
+            desc.workspace = own as _;
+            desc.workspace_bytes = left;
+            cuda.ops().ggml_fattn_rows(&desc, stream)?;
+        }
+        cuda.ops().cast_dtype(out, at.out, values, f32, own_type, stream)
+    }
+
+    fn one_token(&self, at: RowsAt) -> GgmlFattnVecLaunch {
+        let head = self.head_dim as i64;
+        let (token, row, list) = (self.heads as i64 * head * 4, self.kv_heads as i64 * head * 2, self.list_len as i64 * 2);
+        GgmlFattnVecLaunch {
+            q: at.q,
+            k: at.k,
+            v: at.v,
+            mask: Some(at.mask),
+            sinks: None,
+            kv_max: None,
+            rows: Some(at.lists),
+            dst: at.out,
+            workspace: None,
+            workspace_bytes: 0,
+            q_nb1: token,
+            q_nb2: head * 4,
+            q_nb3: token,
+            k_nb1: row,
+            k_nb2: head * 2,
+            k_nb3: 0,
+            v_nb1: row,
+            v_nb2: head * 2,
+            v_nb3: 0,
+            mask_nb1: list,
+            mask_nb2: 0,
+            mask_nb3: list,
+            scale: self.scale,
+            max_bias: 0.0,
+            logit_softcap: 0.0,
+            head_dim: self.head_dim as i32,
+            type_k: GgmlType::F16.as_raw(),
+            type_v: GgmlType::F16.as_raw(),
+            n_q: 1,
+            n_head_q: self.heads as i32,
+            n_head_kv: self.kv_heads as i32,
+            n_seqs: self.tokens as i32,
+            kv_capacity: self.list_len as i32,
+            mask_ne1: 1,
+            mask_ne2: 1,
+            mask_ne3: self.tokens as i32,
+            parallel_blocks: 0,
+        }
+    }
+
+    fn eight_tokens(&self, at: RowsAt) -> StrassenGgmlFattnRowsDesc {
+        let head = self.head_dim as i64 * 2;
+        let row = self.kv_heads as i64 * head;
+        StrassenGgmlFattnRowsDesc {
+            q: at.q as _,
+            k: at.k as _,
+            v: at.v as _,
+            rows: at.lists as _,
+            mask: at.mask as _,
+            dst: at.out as _,
+            k_nb1: row,
+            k_nb2: head,
+            v_nb1: row,
+            v_nb2: head,
+            scale: self.scale,
+            n_q: self.tokens as i32,
+            n_head_q: self.heads as i32,
+            n_head_kv: self.kv_heads as i32,
+            n_rows: self.list_len as i32,
+            ..Default::default()
+        }
+    }
 }

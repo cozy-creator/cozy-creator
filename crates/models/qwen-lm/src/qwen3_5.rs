@@ -528,28 +528,16 @@ pub(crate) fn gdn_body_with_gate<'g>(
 /// - Partial interleaved 3-axis M-RoPE (`rot_dim = c.partial_rotary_dim`, `sections = c.mrope_sections`).
 /// - `kv.attend(b, kv_layer, Cache::Full, q, Some((k, v)), &attn)`.
 /// - Multiply attention output by `sigmoid(gate)` BEFORE `attn_output`.
-fn gated_full_attn<'g>(
-    b: &Ops<'g>,
-    kv_layer: usize,
-    n: Value<'g>,
-    p: &Pos<'g>,
-    kv: &mut Kv<'g>,
-    c: &Qwen35Config,
-) -> AuthorResult<Value<'g>> {
-    gated_full_attn_with_bias(b, kv_layer, n, p, kv, c, None, 0)
-}
-
-/// Shared output-gated full attention with optional additive sparse mask bias (Qwen4Exp QSA).
+/// - `rows`: the only rows that each group of tokens reads (Qwen4).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gated_full_attn_with_bias<'g>(
+pub(crate) fn gated_full_attn<'g>(
     b: &Ops<'g>,
     kv_layer: usize,
     n: Value<'g>,
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
-    mask_bias: Option<Value<'g>>,
-    mask_dense_up_to: usize,
+    rows: Option<ListedRows<'g>>,
 ) -> AuthorResult<Value<'g>> {
     let n_shape = b.shape(n)?;
     let is_3d = n_shape.len() == 3;
@@ -608,19 +596,9 @@ pub(crate) fn gated_full_attn_with_bias<'g>(
     attn.scale = Some(1.0_f32 / (c.head_dim as f32).sqrt());
     attn.causal = Causal::BottomRight;
     attn.segments = Some((causal_seq, causal_seq));
-    if let Some(mb) = mask_bias {
-        attn.bias = Some(Bias::Key(mb));
-    }
+    attn.rows = rows;
 
-    let y = kv.attend_with_dense_threshold(
-        b,
-        kv_layer,
-        Cache::Full,
-        q,
-        Some((k, v)),
-        &attn,
-        mask_dense_up_to,
-    )?;
+    let y = kv.attend(b, kv_layer, Cache::Full, q, Some((k, v)), &attn)?;
     let gated_y = b.mul(y, b.sigmoid(gate)?)?;
     let flat = if is_3d {
         b.reshape(gated_y, [batch, seq_len, q_dim])?
@@ -759,7 +737,7 @@ pub fn forward<'g>(
             let a = if c.is_recurrent(i) {
                 gdn_body_with_gate(b, i, n, kv, &c, false)?
             } else {
-                gated_full_attn(b, i, n, p, kv, &c)?
+                gated_full_attn(b, i, n, p, kv, &c, None)?
             };
             let u = b.add(x, a)?;
             let fn_in = rms_norm_qwen(
@@ -849,7 +827,7 @@ pub fn draft_forward<'g>(
             let x = b.linear(eh_proj, eh, c.hidden_size)?;
             // Private draft KV cache at layer index `0` (never aliases target trunk KV layers!).
             let attn_in = rms_norm_qwen(b, "attn_norm", x, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
-            let u = b.add(x, gated_full_attn(b, 0, attn_in, p, kv, &c)?)?;
+            let u = b.add(x, gated_full_attn(b, 0, attn_in, p, kv, &c, None)?)?;
             let ffn_in = rms_norm_qwen(
                 b,
                 post_attn_norm_key(b),

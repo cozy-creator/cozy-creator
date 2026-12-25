@@ -1377,7 +1377,7 @@ pub enum OpTag {
     PleGateValue,
     GatedStreamSum,
     GatedStreamAdd,
-    QsaIndexMask,
+    QsaRows,
     TimestepEmbedding,
     Tap,
     Conv1d,
@@ -1448,7 +1448,7 @@ impl OpTag {
         Self::PleGateValue,
         Self::GatedStreamSum,
         Self::GatedStreamAdd,
-        Self::QsaIndexMask,
+        Self::QsaRows,
         Self::TimestepEmbedding,
         Self::Tap,
         Self::Conv1d,
@@ -1519,7 +1519,7 @@ impl OpTag {
             Self::PleGateValue => "ple_gate_value",
             Self::GatedStreamSum => "gated_stream_sum",
             Self::GatedStreamAdd => "gated_stream_add",
-            Self::QsaIndexMask => "qsa_index_mask",
+            Self::QsaRows => "qsa_rows",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
             Self::Conv1d => "conv1d",
@@ -1890,14 +1890,10 @@ pub enum OpKind {
         scatter_into_prefix: bool,
         #[serde(default)]
         has_scatter_pos: bool,
-        /// Optional additive attention mask bias `[seq_q, mask_stride]` appended as final input
-        /// (e.g. Qwen4 QSA sparse mask `0.0 / -inf`).
+        /// Each group of tokens reads only the rows of its list. The last two inputs are the lists `[lists, n]` in I32, with
+        /// places in the keys and values and -1 for none, and each token's mask over its list, `[lists * group, n]`.
         #[serde(default)]
-        has_mask_bias: bool,
-        /// When `has_mask_bias` is true and `mask == Causal`, key counts `<= mask_dense_up_to`
-        /// are guaranteed dense-causal so prefill may use fast cuDNN causal SDPA directly.
-        #[serde(default)]
-        mask_dense_up_to: usize,
+        has_rows: bool,
     },
     /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows, (state_snap?)]`,
     /// `outputs = [y, state_out]`, `cr-445` M3 Qwen3.5).
@@ -1932,8 +1928,9 @@ pub enum OpKind {
     GatedStreamAdd {
         scale: CanonicalF32,
     },
-    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
-    QsaIndexMask {
+    /// Qwen4's index: takes in the new tokens' keys, then lists the rows each `tokens_a_list` tokens read: those of the blocks
+    /// that score highest, and of each token's own unfinished block. The lists are what `KvAttention` takes.
+    QsaRows {
         n_idx_heads: usize,
         idx_dim: usize,
         kpool: usize,
@@ -1950,6 +1947,7 @@ pub enum OpKind {
         in_place_cache: bool,
         #[serde(default)]
         has_scatter_pos: bool,
+        tokens_a_list: usize,
     },
     /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
     TimestepEmbedding {
@@ -2068,7 +2066,7 @@ impl OpKind {
             Self::PleGateValue => OpTag::PleGateValue,
             Self::GatedStreamSum { .. } => OpTag::GatedStreamSum,
             Self::GatedStreamAdd { .. } => OpTag::GatedStreamAdd,
-            Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
+            Self::QsaRows { .. } => OpTag::QsaRows,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
             Self::Conv1d { .. } => OpTag::Conv1d,
@@ -2101,7 +2099,7 @@ impl OpKind {
             Self::KaiserSincResample1d { filter, .. } => Some(filter),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::GdnDecayGate { a_log, .. } => Some(a_log),
-            Self::QsaIndexMask { k_norm_weight, .. } => Some(k_norm_weight),
+            Self::QsaRows { k_norm_weight, .. } => Some(k_norm_weight),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Moe {
                 expert_weights,
@@ -2242,7 +2240,7 @@ impl OpKind {
                 out.push(a_log);
                 out.push(dt_bias);
             }
-            Self::QsaIndexMask { k_norm_weight, .. } => {
+            Self::QsaRows { k_norm_weight, .. } => {
                 out.push(k_norm_weight);
             }
             Self::WeightH2D { weight, .. }
@@ -2397,7 +2395,7 @@ impl OpKind {
             | Self::PleGateValue
             | Self::GatedStreamSum { .. }
             | Self::GatedStreamAdd { .. }
-            | Self::QsaIndexMask { .. }
+            | Self::QsaRows { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
             | Self::Snake1d { .. }
@@ -3231,8 +3229,7 @@ impl CanonicalHasher {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
-                has_mask_bias,
-                mask_dense_up_to,
+                has_rows,
             } => {
                 self.write_usize(*heads);
                 self.write_usize(*kv_heads);
@@ -3277,9 +3274,8 @@ impl CanonicalHasher {
                 if *has_scatter_pos {
                     self.write_u8(1);
                 }
-                if *has_mask_bias {
+                if *has_rows {
                     self.write_u8(2);
-                    self.write_usize(*mask_dense_up_to);
                 }
             }
             OpKind::DeltaNet {
@@ -3314,7 +3310,7 @@ impl CanonicalHasher {
             OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
                 self.write_u32(scale.to_bits());
             }
-            OpKind::QsaIndexMask {
+            OpKind::QsaRows {
                 n_idx_heads,
                 idx_dim,
                 kpool,
@@ -3329,8 +3325,9 @@ impl CanonicalHasher {
                 has_cache,
                 in_place_cache,
                 has_scatter_pos,
+                tokens_a_list,
             } => {
-                for &v in &[*n_idx_heads, *idx_dim, *kpool, *top_k_blocks, *rope_dim] {
+                for &v in &[*n_idx_heads, *idx_dim, *kpool, *top_k_blocks, *rope_dim, *tokens_a_list] {
                     self.write_usize(v);
                 }
                 self.write_u8(u8::from(*rope_interleaved));
@@ -3509,8 +3506,7 @@ impl OpGraph {
     /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
     /// stays as it is if an operation needs them all.
     pub fn with_growing(mut self, inputs: BTreeMap<ValId, usize>) -> Self {
-        let masks: BTreeSet<ValId> = self.row_masks().map(|(mask, _)| mask).collect();
-        let grows = |v: &ValId| inputs.contains_key(v) || masks.contains(v);
+        let grows = |v: &ValId| inputs.contains_key(v);
         let reads_the_rows_there_are = |op: &OpKind| {
             matches!(
                 op,
@@ -3520,7 +3516,7 @@ impl OpGraph {
                     has_kv_len: true,
                     scatter_into_prefix: true,
                     ..
-                } | OpKind::QsaIndexMask { in_place_cache: true, has_scatter_pos: true, .. }
+                } | OpKind::QsaRows { in_place_cache: true, has_scatter_pos: true, .. }
             )
         };
         let fits = !self.outputs.iter().any(grows)
@@ -3537,16 +3533,6 @@ impl OpGraph {
         self
     }
 
-    /// The masks over kept rows, each with the input that has these rows.
-    fn row_masks(&self) -> impl Iterator<Item = (ValId, ValId)> {
-        self.nodes.iter().filter_map(|n| match n.op {
-            OpKind::QsaIndexMask { in_place_cache: true, .. } => {
-                Some((*n.outputs.first()?, *n.inputs.get(5)?))
-            }
-            _ => None,
-        })
-    }
-
     /// The shape of input `val` in a run that binds `bound` to it.
     pub fn bound_desc<'a>(&'a self, val: ValId, bound: &'a TensorDesc) -> Option<&'a TensorDesc> {
         let whole = self.value_desc(val)?;
@@ -3559,24 +3545,10 @@ impl OpGraph {
         &'a self,
         bound: impl Fn(ValId) -> Option<&'a TensorDesc>,
     ) -> BTreeMap<ValId, TensorDesc> {
-        if self.growing.is_empty() {
-            return BTreeMap::new();
-        }
-        let mut live: BTreeMap<ValId, TensorDesc> = self
-            .growing
+        self.growing
             .keys()
             .filter_map(|&v| Some((v, self.bound_desc(v, bound(v)?)?.clone())))
-            .collect();
-        for (mask, rows) in self.row_masks().filter(|(_, rows)| self.growing.contains_key(rows)) {
-            if let (Some(rows), Some(desc)) = (live.get(&rows), self.value_desc(mask)) {
-                let (rows, mut desc) = (rows.shape[0], desc.clone());
-                if let Some(last) = desc.shape.last_mut() {
-                    *last = rows;
-                }
-                live.insert(mask, desc);
-            }
-        }
-        live
+            .collect()
     }
 
     /// Returns `true` when any attention node opts into Ulysses sequence parallelism.

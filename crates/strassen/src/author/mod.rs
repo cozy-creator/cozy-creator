@@ -86,7 +86,7 @@ pub use net::{
 };
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use ops::{
-    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
+    Approx, Attn, Bias, Buckets, Causal, ListedRows, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
     SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};

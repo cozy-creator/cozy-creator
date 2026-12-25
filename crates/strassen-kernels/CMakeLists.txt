@@ -156,7 +156,9 @@ set(_ggml_required
     "${GGML_CUDA_DIR}/dsv4-hc.cu"
     "${GGML_CUDA_DIR}/dsv4-hc.cuh"
     "${GGML_CUDA_DIR}/lightning-indexer.cu"
-    "${GGML_CUDA_DIR}/lightning-indexer.cuh")
+    "${GGML_CUDA_DIR}/lightning-indexer.cuh"
+    "${GGML_CUDA_DIR}/fattn-mma-f16.cuh"
+    "${GGML_CUDA_DIR}/top-k-mask.cu")
 foreach(_req ${_ggml_required})
     if(NOT EXISTS "${_req}")
         message(FATAL_ERROR "STRASSEN_LLAMA_CPP_DIR='${STRASSEN_LLAMA_CPP_DIR}' missing required upstream file: ${_req}")
@@ -384,6 +386,7 @@ set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/getrows.cu"
     "${GGML_CUDA_DIR}/dsv4-hc.cu"
     "${GGML_CUDA_DIR}/lightning-indexer.cu"
+    "${GGML_CUDA_DIR}/top-k-mask.cu"
     "${CSRC_DIR}/shims/ggml_cuda_stubs.cpp"
     "${CSRC_DIR}/shims/ggml/mmvf_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmvq_inst.cu"
@@ -396,6 +399,7 @@ set(GGML_CUDA_SOURCES
     "${CSRC_DIR}/shims/ggml/mmq_q4_k.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q5_k.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q6_k.cu"
+    "${CSRC_DIR}/shims/ggml/fattn_rows_inst.cu"
     "${CSRC_DIR}/shims/ggml/fattn_vec_d64.cu"
     "${CSRC_DIR}/shims/ggml/fattn_vec_d128.cu"
     "${CSRC_DIR}/shims/ggml/fattn_vec_d256.cu"

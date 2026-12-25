@@ -50,7 +50,7 @@ pub use author::{
     FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
     Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
     HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvRows, KvView, LeaderPrep,
-    LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
+    ListedRows, LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
     MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, MemoryPhase,
     MemorySnapshot, MemoryWeightResolver, Mod, Moe, MoeKeys, MultiStreamSampler, NdRope,

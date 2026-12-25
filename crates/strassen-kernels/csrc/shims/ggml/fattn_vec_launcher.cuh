@@ -52,7 +52,12 @@ static fattn_kernel_t select_fattn_vec_kernel_softcap(ggml_type kv_type, bool so
 }
 
 template <int D>
-static fattn_kernel_t select_fattn_vec_kernel(ggml_type kv_type, int ncols, bool softcap) {
+static fattn_kernel_t select_fattn_vec_kernel(ggml_type kv_type, int ncols, bool softcap, bool listed) {
+    if (listed) {
+        // Upstream has this for one token a list, without softcap.
+        return ncols == 1 && !softcap && kv_type == GGML_TYPE_F16
+            ? flash_attn_ext_vec<D, 1, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true> : nullptr;
+    }
     if (ncols == 1) {
         return select_fattn_vec_kernel_softcap<D, 1>(kv_type, softcap);
     }
@@ -63,8 +68,8 @@ static fattn_kernel_t select_fattn_vec_kernel(ggml_type kv_type, int ncols, bool
 }
 
 template <int D>
-static int fattn_vec_max_blocks_per_sm_typed(ggml_type kv_type, int ncols, bool softcap, int * out_blocks) {
-    fattn_kernel_t kernel = select_fattn_vec_kernel<D>(kv_type, ncols, softcap);
+static int fattn_vec_max_blocks_per_sm_typed(ggml_type kv_type, int ncols, bool softcap, bool listed, int * out_blocks) {
+    fattn_kernel_t kernel = select_fattn_vec_kernel<D>(kv_type, ncols, softcap, listed);
     if (!kernel) {
         return static_cast<int>(cudaErrorNotSupported);
     }
@@ -83,7 +88,7 @@ template <int D>
 static int launch_fattn_vec_typed(const StrassenGgmlFattnVecDesc & d, int parallel_blocks, cudaStream_t stream) {
     const int ncols = (d.n_q == 1) ? 1 : 2;
     const bool use_softcap = (d.logit_softcap != 0.0f);
-    fattn_kernel_t kernel = select_fattn_vec_kernel<D>(static_cast<ggml_type>(d.type_k), ncols, use_softcap);
+    fattn_kernel_t kernel = select_fattn_vec_kernel<D>(static_cast<ggml_type>(d.type_k), ncols, use_softcap, d.rows != nullptr);
     if (!kernel) {
         return static_cast<int>(cudaErrorNotSupported);
     }
@@ -129,7 +134,7 @@ static int launch_fattn_vec_typed(const StrassenGgmlFattnVecDesc & d, int parall
         d.mask ? static_cast<const half *>(d.mask) : nullptr,
         d.sinks,
         d.kv_max,
-        static_cast<const int *>(nullptr),
+        d.rows,
         (parallel_blocks > 1) ? dst_tmp_ptr : d.dst,
         dst_meta_ptr,
         scale, d.max_bias, m0, m1, n_head_log2, d.logit_softcap,

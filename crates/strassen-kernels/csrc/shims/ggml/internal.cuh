@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+struct ggml_backend_cuda_context;
 struct ggml_cuda_pool;
 
 namespace strassen_ggml {
@@ -28,12 +29,16 @@ int launch_mmq_q5_k(const StrassenGgmlMmqDesc & desc, int j_best, bool fallback,
 int launch_mmq_q6_k(const StrassenGgmlMmqDesc & desc, int j_best, bool fallback, int ntj, cudaStream_t stream);
 
 // Decode FlashAttention (`fattn_vec_d{64,128,256}.cu`, wraps upstream `fattn-vec.cuh`)
-int fattn_vec_max_blocks_per_sm_d64 (ggml_type kv_type, int ncols, bool softcap, int * out_blocks);
-int fattn_vec_max_blocks_per_sm_d128(ggml_type kv_type, int ncols, bool softcap, int * out_blocks);
-int fattn_vec_max_blocks_per_sm_d256(ggml_type kv_type, int ncols, bool softcap, int * out_blocks);
+int fattn_vec_max_blocks_per_sm_d64 (ggml_type kv_type, int ncols, bool softcap, bool listed, int * out_blocks);
+int fattn_vec_max_blocks_per_sm_d128(ggml_type kv_type, int ncols, bool softcap, bool listed, int * out_blocks);
+int fattn_vec_max_blocks_per_sm_d256(ggml_type kv_type, int ncols, bool softcap, bool listed, int * out_blocks);
 int launch_fattn_vec_d64 (const StrassenGgmlFattnVecDesc & desc, int parallel_blocks, cudaStream_t stream);
 int launch_fattn_vec_d128(const StrassenGgmlFattnVecDesc & desc, int parallel_blocks, cudaStream_t stream);
 int launch_fattn_vec_d256(const StrassenGgmlFattnVecDesc & desc, int parallel_blocks, cudaStream_t stream);
+
+// Attention over listed rows (`fattn_rows_inst.cu`, wraps upstream `fattn-mma-f16.cuh`). Its scratch comes from the context's pool.
+void launch_fattn_rows(ggml_backend_cuda_context & ctx, const StrassenGgmlFattnRowsDesc & desc);
+size_t fattn_rows_scratch_bytes(const StrassenGgmlFattnRowsDesc & desc);
 
 // Gated Delta Net & SSM Conv (`gdn_ssm_inst.cu`, wraps upstream `gated_delta_net.cu` + `ssm-conv.cu`)
 int launch_gdn(const StrassenGgmlGdnDesc & desc, cudaStream_t stream);

@@ -101,7 +101,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::ple_gate_value" => (OpTag::PleGateValue, DENSE),
         "cuda_backend::gated_stream_sum" => (OpTag::GatedStreamSum, BF16_F32),
         "cuda_backend::gated_stream_add" => (OpTag::GatedStreamAdd, BF16_F32),
-        "cuda_backend::qsa_index_mask" => (OpTag::QsaIndexMask, DENSE),
+        "cuda_backend::qsa_rows" => (OpTag::QsaRows, DENSE),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -2351,7 +2351,8 @@ fn check_operands(
             has_new_kv,
             has_kv_len,
             has_scatter_pos,
-            has_mask_bias,
+            scatter_into_prefix,
+            has_rows,
             ..
         } => {
             ensure(sliding_window.is_none(), || {
@@ -2368,7 +2369,7 @@ fn check_operands(
             let expected_ins = base_ins
                 + usize::from(*has_kv_len)
                 + usize::from(*has_scatter_pos)
-                + usize::from(*has_mask_bias);
+                + 2 * usize::from(*has_rows);
             arity(ins, outs, expected_ins, 1)?;
             let [b, seq_q, h, hd] = bshd(ins[0], "q")?;
             same(ins[0], outs[0], "kv_attention output vs q")?;
@@ -2385,6 +2386,9 @@ fn check_operands(
                     )
                 },
             )?;
+            // What lists name is in F16; new rows on their way there needn't be.
+            let store = if *has_rows { DType::Fp16 } else { ins[0].dtype };
+            let new = if *has_rows && !*scatter_into_prefix { DType::Fp16 } else { ins[0].dtype };
             let causal = kernel_id.contains("causal");
             ensure(
                 matches!(
@@ -2397,7 +2401,7 @@ fn check_operands(
                 let [kb, _, kh, khd] = bshd(ins[1], "k_new")?;
                 same(ins[1], ins[2], "v_new vs k_new")?;
                 ensure(
-                    (kb, kh, khd) == (b, *kv_heads, hd) && ins[1].dtype == ins[0].dtype,
+                    (kb, kh, khd) == (b, *kv_heads, hd) && ins[1].dtype == new,
                     || "kv_attention k_new incompatible with q".to_owned(),
                 )?;
             }
@@ -2406,7 +2410,7 @@ fn check_operands(
                 let [pb, _, ph, phd] = bshd(ins[off], "k_prefix")?;
                 same(ins[off], ins[off + 1], "v_prefix vs k_prefix")?;
                 ensure(
-                    (pb, ph, phd) == (b, *kv_heads, hd) && ins[off].dtype == ins[0].dtype,
+                    (pb, ph, phd) == (b, *kv_heads, hd) && ins[off].dtype == store,
                     || "kv_attention k_prefix incompatible with q".to_owned(),
                 )?;
                 let plen = ins[off + 2];
@@ -2439,20 +2443,19 @@ fn check_operands(
                     || format!("kv_attention scatter_pos must be {seq_q}-element I32"),
                 )?;
             }
-            if *has_mask_bias {
-                let mb = ins[base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos)];
-                ensure(
-                    mb.shape.len() == 2
-                        && mb.shape[0] == seq_q
-                        && mb.shape[1] > 0
-                        && matches!(mb.dtype, DType::F32 | DType::Fp16 | DType::Bf16),
-                    || {
-                        format!(
-                            "kv_attention mask_bias must be 2D [{seq_q}, stride] float, got {:?} {}",
-                            mb.shape, mb.dtype
-                        )
-                    },
-                )?;
+            if *has_rows {
+                let (lists, mask) = (ins[expected_ins - 2], ins[expected_ins - 1]);
+                // Lists of one token (`fattn-vec`) or of 8 (`fattn-mma-f16`, built for heads of 256).
+                let fits = matches!(
+                    (lists.shape.as_slice(), mask.shape.as_slice()),
+                    (&[l, n], &[t, m]) if n == m && n % 256 == 0 && seq_q <= t && (t == l || (t == 8 * l && hd == 256))
+                );
+                ensure(b == 1 && fits && (lists.dtype, mask.dtype) == (DType::I32, DType::Fp16), || {
+                    format!(
+                        "kv_attention can't read rows by lists {:?} {} and mask {:?} {}",
+                        lists.shape, lists.dtype, mask.shape, mask.dtype
+                    )
+                })?;
             }
             ensure(has_workspace, || {
                 "kv_attention requires a prepared workspace".to_owned()
@@ -2606,7 +2609,7 @@ fn check_operands(
             )?;
             shaped(ins[2], Some(&[t, s]), ins[0].dtype, "gated_stream_add gate")
         }
-        OpKind::QsaIndexMask {
+        OpKind::QsaRows {
             n_idx_heads,
             idx_dim,
             kpool,
@@ -2615,6 +2618,7 @@ fn check_operands(
             has_cache,
             in_place_cache,
             has_scatter_pos,
+            tokens_a_list,
             ..
         } => {
             let expected_ins = if *has_cache {
@@ -2622,36 +2626,36 @@ fn check_operands(
             } else {
                 4
             };
-            let expected_outs = if *has_cache && !*in_place_cache { 3 } else { 1 };
+            let expected_outs = if *has_cache && !*in_place_cache { 4 } else { 2 };
             arity(ins, outs, expected_ins, expected_outs)?;
             let iq = ins[0];
             let seq_q = if iq.shape.len() == 4 && iq.shape[0] == 1 {
                 ensure(iq.shape[2] == *n_idx_heads && iq.shape[3] == *idx_dim, || {
-                    format!("qsa_index_mask idx_q {:?} mismatch", iq.shape)
+                    format!("qsa_rows idx_q {:?} mismatch", iq.shape)
                 })?;
                 iq.shape[1]
             } else if iq.shape.len() == 3 {
                 ensure(iq.shape[1] == *n_idx_heads && iq.shape[2] == *idx_dim, || {
-                    format!("qsa_index_mask idx_q {:?} mismatch", iq.shape)
+                    format!("qsa_rows idx_q {:?} mismatch", iq.shape)
                 })?;
                 iq.shape[0]
             } else {
-                return Err(format!("qsa_index_mask idx_q must be 3D or 4D, got {:?}", iq.shape));
+                return Err(format!("qsa_rows idx_q must be 3D or 4D, got {:?}", iq.shape));
             };
             ensure(
                 seq_q > 0 && *n_idx_heads > 0 && *idx_dim > 0 && *kpool > 0 && *top_k_blocks > 0,
-                || "qsa_index_mask dimensions must be > 0".to_owned(),
+                || "qsa_rows dimensions must be > 0".to_owned(),
             )?;
             let ik = ins[1];
             ensure(
                 ik.shape == [seq_q, *idx_dim] && ik.dtype == iq.dtype,
-                || format!("qsa_index_mask idx_k_raw {:?} mismatch", ik.shape),
+                || format!("qsa_rows idx_k_raw {:?} mismatch", ik.shape),
             )?;
             let pos = ins[2];
             ensure(
                 pos.dtype == DType::I32
                     && (pos.shape == [seq_q] || pos.shape == [4, seq_q]),
-                || format!("qsa_index_mask pos_ids {:?} invalid", pos.shape),
+                || format!("qsa_rows pos_ids {:?} invalid", pos.shape),
             )?;
             if *has_cache {
                 ensure(
@@ -2659,7 +2663,7 @@ fn check_operands(
                         && ins[3].numel().ok() == Some(1)
                         && ins[4].dtype == DType::I64
                         && ins[4].numel().ok() == Some(1),
-                    || "qsa_index_mask prefix_len/valid_q_len must be scalar I64".to_owned(),
+                    || "qsa_rows prefix_len/valid_q_len must be scalar I64".to_owned(),
                 )?;
                 let kc = ins[5];
                 let pk = ins[6];
@@ -2674,7 +2678,7 @@ fn check_operands(
                         && pk.shape[0] == kc.shape[0] / *kpool,
                     || {
                         format!(
-                            "qsa_index_mask caches invalid: key_cache={:?} pooled={:?}",
+                            "qsa_rows caches invalid: key_cache={:?} pooled={:?}",
                             kc.shape, pk.shape
                         )
                     },
@@ -2683,32 +2687,28 @@ fn check_operands(
                     let sp = ins[7];
                     ensure(
                         sp.dtype == DType::I32 && sp.numel().ok() == Some(seq_q),
-                        || format!("qsa_index_mask scatter_pos must be {seq_q}-element I32"),
+                        || format!("qsa_rows scatter_pos must be {seq_q}-element I32"),
                     )?;
                 }
-                ensure(
-                    outs[0].shape == [seq_q, kc.shape[0]]
-                        && matches!(outs[0].dtype, DType::F32 | DType::Fp16 | DType::Bf16),
-                    || format!("qsa_index_mask mask output {:?} invalid", outs[0].shape),
-                )?;
                 if !*in_place_cache {
-                    same(kc, outs[1], "qsa_index_mask key_cache_out")?;
-                    same(pk, outs[2], "qsa_index_mask pooled_keys_out")?;
+                    same(kc, outs[2], "qsa_rows key_cache_out")?;
+                    same(pk, outs[3], "qsa_rows pooled_keys_out")?;
                 }
             } else {
                 ensure(
                     ins[3].dtype == DType::I64 && ins[3].numel().ok() == Some(1),
-                    || "qsa_index_mask valid_q_len must be scalar I64".to_owned(),
-                )?;
-                ensure(
-                    outs[0].shape == [seq_q, seq_q]
-                        && matches!(outs[0].dtype, DType::F32 | DType::Fp16 | DType::Bf16),
-                    || format!("qsa_index_mask stateless mask {:?} invalid", outs[0].shape),
+                    || "qsa_rows valid_q_len must be scalar I64".to_owned(),
                 )?;
             }
+            let lists = seq_q.div_ceil(*tokens_a_list);
+            ensure(
+                matches!((outs[0].shape.as_slice(), outs[1].shape.as_slice()), (&[l, n], &[t, m]) if l == lists && t == lists * tokens_a_list && n == m)
+                    && (outs[0].dtype, outs[1].dtype) == (DType::I32, DType::Fp16),
+                || format!("qsa_rows lists {:?} or mask {:?} invalid", outs[0].shape, outs[1].shape),
+            )?;
             check_weight_any_dense(k_norm_weight, *idx_dim)?;
             ensure(has_workspace, || {
-                "qsa_index_mask requires prepared workspace".to_owned()
+                "qsa_rows requires prepared workspace".to_owned()
             })
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers

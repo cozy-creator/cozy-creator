@@ -21,6 +21,7 @@
 #include "getrows.cuh"
 #include "dsv4-hc.cuh"
 #include "lightning-indexer.cuh"
+#include "top-k-mask.cuh"
 #include "ggml/exceptions.hpp"
 #include "ggml/internal.cuh"
 #include "launch.cuh"
@@ -157,9 +158,19 @@ struct ScratchPool final : ggml_cuda_pool {
     }
 };
 
+// Upstream's operations that take their pool from the context get this scratch while it's lent, and none otherwise.
+struct LentScratch {
+    std::unique_ptr<ggml_cuda_pool> & pool;
+
+    LentScratch(ggml_backend_cuda_context & ctx, void * scratch, size_t bytes) : pool(ctx.pools[ctx.device][0]) {
+        pool.reset(new ScratchPool(scratch, bytes));
+    }
+    LentScratch(const LentScratch &) = delete;
+    ~LentScratch() { pool.reset(); }
+};
+
 } // namespace
 
-// Upstream's operations that take their pool from the context get none.
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(
         ggml_backend_cuda_context & ctx, int device, int stream_no) {
     (void) ctx;
@@ -850,35 +861,20 @@ __global__ void __launch_bounds__(256, 2) strassen_qsa_scatter_pooled_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256, 2) strassen_qsa_build_mask_from_topk_kernel(
-    const int32_t * __restrict__ top_k_ids, const float * __restrict__ scores, const int32_t * __restrict__ d_pos,
-    void * __restrict__ mask_out, int32_t mask_dt, int32_t m, int32_t n_pools, int32_t n_top, int32_t tk_stride, int32_t kpool, int32_t kv_len) {
-    const int32_t n_take = (n_top < n_pools ? n_top : n_pools) < tk_stride ? (n_top < n_pools ? n_top : n_pools) : tk_stride;
-    const uint32_t ukpool = static_cast<uint32_t>(kpool);
-    const uint32_t top_cells = static_cast<uint32_t>(n_take) * ukpool;
-    for (int32_t t = static_cast<int32_t>(blockIdx.x); t < m; t += static_cast<int32_t>(gridDim.x)) {
-        const int64_t row_off = static_cast<int64_t>(t) * kv_len;
-        for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_len; k += 256) strassen_store_mask_val(mask_out, mask_dt, row_off + k, false);
-        __syncthreads();
-        const int32_t pos = d_pos[t];
-        if (pos >= 0) {
-            const int32_t * ids_row = top_k_ids + static_cast<int64_t>(t) * tk_stride;
-            const float * sc_row = scores + static_cast<int64_t>(t) * n_pools;
-            for (uint32_t i = threadIdx.x; i < top_cells; i += 256u) {
-                const uint32_t r = i / ukpool;
-                const int32_t p = ids_row[r];
-                if (p >= 0 && p < n_pools && sc_row[p] > -INFINITY) {
-                    const int32_t cell = p * kpool + static_cast<int32_t>(i - r * ukpool);
-                    if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
-                }
-            }
-            const int32_t n_tail = static_cast<int32_t>(static_cast<uint32_t>(pos + 1) % ukpool);
-            for (int32_t k = static_cast<int32_t>(threadIdx.x); k < n_tail; k += 256) {
-                const int32_t cell = pos - k;
-                if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
-            }
+// Where in the store the rows of each block lie, and those of each token's own unfinished block (-1 for none). Lists name
+// these places and never a token's number, though today both are the same.
+__global__ void __launch_bounds__(256, 2) strassen_qsa_places_kernel(
+    const int32_t * __restrict__ d_pos, int32_t * __restrict__ block_rows, int32_t * __restrict__ own_rows,
+    int32_t n_pools, int32_t kpool, int32_t m) {
+    const int64_t in_blocks = static_cast<int64_t>(n_pools) * kpool, total = in_blocks + static_cast<int64_t>(m) * (kpool - 1);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        if (i < in_blocks) {
+            block_rows[i] = static_cast<int32_t>(i);
+            continue;
         }
-        __syncthreads();
+        const int32_t at = static_cast<int32_t>((i - in_blocks) % (kpool - 1)), pos = d_pos[(i - in_blocks) / (kpool - 1)];
+        own_rows[i - in_blocks] = pos >= 0 && at < (pos + 1) % kpool ? pos - at : -1;
     }
 }
 
@@ -1101,11 +1097,11 @@ static int validate_fattn_vec_desc(
     int occ_rc = 0;
     const ggml_type kv_t = static_cast<ggml_type>(d.type_k);
     if (d.head_dim == 64) {
-        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d64(kv_t, ncols, use_softcap, &max_blocks_per_sm);
+        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d64(kv_t, ncols, use_softcap, d.rows != nullptr, &max_blocks_per_sm);
     } else if (d.head_dim == 128) {
-        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d128(kv_t, ncols, use_softcap, &max_blocks_per_sm);
+        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d128(kv_t, ncols, use_softcap, d.rows != nullptr, &max_blocks_per_sm);
     } else {
-        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d256(kv_t, ncols, use_softcap, &max_blocks_per_sm);
+        occ_rc = strassen_ggml::fattn_vec_max_blocks_per_sm_d256(kv_t, ncols, use_softcap, d.rows != nullptr, &max_blocks_per_sm);
     }
     if (occ_rc != 0) {
         return occ_rc;
@@ -1651,6 +1647,37 @@ STRASSEN_EXPORT int strassen_ggml_fattn_vec(const StrassenGgmlFattnVecDesc * des
     });
 }
 
+// Lists have at least 256 rows. With one that fits into a single tile of upstream's (up to 64 rows),
+// `flash_attn_stream_k_fixup_general` can end without having waited for the kernel before it, and it may start early (cr-522).
+static bool fattn_rows_fits(const StrassenGgmlFattnRowsDesc & d) {
+    const auto aligned = [](int64_t stride) { return stride > 0 && stride % 16 == 0; };
+    return d.n_q > 0 && d.n_head_kv > 0 && d.n_head_q > 0 && d.n_head_q % d.n_head_kv == 0 &&
+        d.n_rows > 0 && d.n_rows % 256 == 0 && aligned(d.k_nb1) && aligned(d.k_nb2) && aligned(d.v_nb1) && aligned(d.v_nb2) &&
+        ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_AMPERE;
+}
+
+STRASSEN_EXPORT int strassen_ggml_fattn_rows_workspace_bytes(const StrassenGgmlFattnRowsDesc * desc, size_t * out_bytes) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !out_bytes || !fattn_rows_fits(*desc)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        *out_bytes = strassen_ggml::fattn_rows_scratch_bytes(*desc);
+        return static_cast<int>(cudaSuccess);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_fattn_rows(const StrassenGgmlFattnRowsDesc * desc, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!desc || !desc->q || !desc->k || !desc->v || !desc->rows || !desc->mask || !desc->dst || !desc->workspace || !fattn_rows_fits(*desc)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        ggml_backend_cuda_context & ctx = borrow_ggml_cuda_ctx(ggml_cuda_get_device(), stream);
+        const LentScratch lent(ctx, desc->workspace, desc->workspace_bytes);
+        strassen_ggml::launch_fattn_rows(ctx, *desc);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
 STRASSEN_EXPORT int strassen_ggml_gdn(const StrassenGgmlGdnDesc * desc, cudaStream_t stream) {
     return guard_ffi([&]() -> int {
         if (!desc || !desc->q || !desc->k || !desc->v || !desc->g || !desc->beta ||
@@ -1963,15 +1990,41 @@ STRASSEN_EXPORT int strassen_ggml_qsa_scatter_pooled(
     });
 }
 
-STRASSEN_EXPORT int strassen_ggml_qsa_build_mask_from_topk(
-        const int32_t * top_k_ids, const float * scores, const int32_t * d_pos, void * mask_out, int32_t mask_dtype,
-        int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t top_k_stride, int32_t kpool, int32_t kv_len, cudaStream_t stream) {
+STRASSEN_EXPORT int strassen_ggml_qsa_rows_from_topk(
+        const int32_t * top_k_ids, const float * scores, const int32_t * d_pos, int32_t * rows_out, void * mask_out,
+        int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t kpool, int32_t kv_len, int32_t tokens_a_list, int32_t n_rows,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
     return guard_ffi([&]() -> int {
-        if (!top_k_ids || !scores || !d_pos || !mask_out || m <= 0 || n_pools <= 0 || n_top_pool <= 0 || top_k_stride <= 0 || kpool <= 0 || kv_len <= 0)
+        if (!top_k_ids || !scores || !d_pos || !rows_out || !mask_out || !scratch || m <= 0 || n_pools <= 0 || n_top_pool <= 0 ||
+            n_top_pool > n_pools || kpool < 2 || kv_len <= 0 || tokens_a_list < 1 || tokens_a_list > 32 ||
+            n_rows < std::min<int64_t>(n_pools, static_cast<int64_t>(tokens_a_list) * n_top_pool) * kpool + tokens_a_list * (kpool - 1))
             return static_cast<int>(cudaErrorInvalidValue);
-        if (!is_norm_w_dtype(mask_dtype)) return static_cast<int>(cudaErrorNotSupported);
-        strassen_qsa_build_mask_from_topk_kernel<<<static_cast<unsigned int>(std::min(m, 65535)), 256, 0, stream>>>(
-            top_k_ids, scores, d_pos, mask_out, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len);
+        ScratchPool room(scratch, scratch_bytes);
+        size_t got = 0;
+        const int64_t places = static_cast<int64_t>(n_pools) * kpool + static_cast<int64_t>(m) * (kpool - 1);
+        auto * block_rows = static_cast<int32_t *>(room.alloc(places * sizeof(int32_t), &got));
+        int32_t * own_rows = block_rows + static_cast<int64_t>(n_pools) * kpool;
+        strassen_qsa_places_kernel<<<grid_1d_256(places), 256, 0, stream>>>(d_pos, block_rows, own_rows, n_pools, kpool, m);
+
+        ggml_backend_cuda_context & ctx = borrow_ggml_cuda_ctx(ggml_cuda_get_device(), stream);
+        const LentScratch lent(ctx, room.base, room.left);
+        ggml_tensor picks = make_dense_tensor(GGML_TYPE_I32, n_top_pool, m, 1, 1, top_k_ids);
+        ggml_tensor score = make_dense_tensor(GGML_TYPE_F32, n_pools, m, 1, 1, scores);
+        ggml_tensor blocks = make_dense_tensor(GGML_TYPE_I32, kpool, n_pools, 1, 1, block_rows);
+        ggml_tensor own = make_dense_tensor(GGML_TYPE_I32, kpool - 1, m, 1, 1, own_rows);
+        const auto list = [&](ggml_type type, int64_t rows, void * out) {
+            ggml_tensor dst = make_dense_tensor(type, n_rows, rows, 1, 1, out);
+            dst.src[0] = &picks;
+            dst.src[1] = &score;
+            dst.src[2] = &blocks;
+            dst.src[3] = &own;
+            dst.op_params[GGML_INTERNAL_OP_PARAMS] = kv_len;
+            dst.op_params[GGML_INTERNAL_OP_PARAMS + 1] = tokens_a_list;
+            ggml_cuda_op_top_k_rows(ctx, &dst);
+        };
+        const int64_t lists = (m + tokens_a_list - 1) / tokens_a_list;
+        list(GGML_TYPE_I32, lists, rows_out);
+        list(GGML_TYPE_F16, lists * tokens_a_list, mask_out);
         return static_cast<int>(cudaGetLastError());
     });
 }

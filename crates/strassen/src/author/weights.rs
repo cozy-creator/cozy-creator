@@ -3085,7 +3085,7 @@ fn collect_op_weights<'a>(
                 out.push((&ew.down_proj, vec![*in_features, *hidden]));
             }
         }
-        OpKind::QsaIndexMask {
+        OpKind::QsaRows {
             idx_dim,
             k_norm_weight,
             ..
