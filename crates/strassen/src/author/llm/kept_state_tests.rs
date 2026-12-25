@@ -13,14 +13,52 @@ use crate::author::ops::Bias;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
 use crate::author::session::AuthorSession;
+use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
 use crate::exec::cuda_backend::attention::ASKED;
+use crate::exec::kernels::ExecTarget;
+use crate::exec::planner::compile_plan_ladder_prepared;
 use crate::{Engine, SmArch};
 
 const VOCAB: usize = 32;
 const D: usize = 64;
 const POOL: usize = 4;
+/// The words of the tokens, in the order the models would say them after an end of text. Not all fit where they come: a
+/// call's last tag needs a line of its own, and a number can't be `name`. Whatever is begun can be finished with them.
+const SCRIPT: [&str; VOCAB - 1] = [
+    "ok",
+    "so",
+    "arguments",
+    CALL,
+    "\n",
+    "{\"name\": \"",
+    "look",
+    "\", \"arguments\": {\"",
+    "at",
+    "\": \"",
+    "here",
+    "\"}}",
+    CALL_END,
+    "tags",
+    "{",
+    "\"name\"",
+    ": ",
+    "\"",
+    "x",
+    "b",
+    "é",
+    "\", ",
+    "\"tags\"",
+    ": [",
+    "1",
+    "2",
+    ", ",
+    "name",
+    "[",
+    "]",
+    "}",
+];
 
 thread_local! {
     /// Runs when a step of a new shape is recorded, before it computes.
@@ -259,6 +297,24 @@ fn picture_rows<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>>
     })
 }
 
+/// The token both models would say after `id`: from any of them this comes by all the others.
+fn next(id: usize) -> usize {
+    (id * 5 + 3) % VOCAB
+}
+
+/// The token of `SCRIPT[at]`.
+fn scripted(at: usize) -> usize {
+    (0..=at).fold(1, |id, _| next(id))
+}
+
+const BUDGET: HardwareBudget = HardwareBudget {
+    usable_vram_bytes: 4 << 30,
+    vram_cap_bytes: None,
+    pcie_h2d_gbps: 25.0,
+    steps: 1,
+    block_compute_ms_hint: 1.0,
+};
+
 /// Runs `check` with both models on the CPU, and on the GPU too in a build for one.
 fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     let store = Arc::new(CheckpointWeightStore::new());
@@ -273,7 +329,7 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     // Each token calls for another, unless what came before weighs more; the head is often right.
     let mut says = vec![0.0; VOCAB * D];
     for (i, row) in table(3).chunks(D).enumerate() {
-        says[(i * 5 + 3) % VOCAB * D..][..D].copy_from_slice(row);
+        says[next(i) * D..][..D].copy_from_slice(row);
     }
     let guesses: Vec<f32> = says
         .iter()
@@ -289,30 +345,17 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     store
         .insert_f32("m", "idx_norm.weight", [D], &[1.0; D])
         .unwrap();
-    let names: Vec<String> = (0..VOCAB)
-        .map(|i| {
-            if i == 1 {
-                "<|endoftext|>".into()
-            } else {
-                format!("t{i}")
-            }
-        })
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut names = ["<|endoftext|>"; VOCAB];
+    for (i, word) in SCRIPT.into_iter().enumerate() {
+        names[scripted(i)] = word;
+    }
 
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut engines = vec![Engine::cpu(SmArch::Sm120)];
     #[cfg(feature = "cuda")]
     engines.push(Engine::cuda(crate::EngineConfig::default()).expect("a GPU to test on"));
     let each = |engine: Arc<Engine>, model| {
-        let budget = HardwareBudget {
-            usable_vram_bytes: 4 << 30,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 1.0,
-        };
-        let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), budget);
+        let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
         let mut session = AuthorSession::new(engine, spec);
         session.rebind_weights(Arc::clone(&store));
         session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
@@ -352,7 +395,75 @@ fn say<'r>(
         draft,
         ..GenerateOptions::default()
     };
-    block_on(req.generate(s, &prompt.into().0, model, &opts))
+    answer(model, req, s, &prompt.into().0, &opts)
+}
+
+fn answer<'r>(
+    model: &'static Lm,
+    req: &mut Request<'r>,
+    s: &mut Session<'r>,
+    prompt: &Tokens,
+    opts: &GenerateOptions,
+) -> AuthorResult<Generated> {
+    let mut answer = req.generate(s, prompt, model, opts);
+    while answer.step_one() {
+        assert_rules_followed(&answer);
+    }
+    block_on(answer)
+}
+
+/// How far the answer got in its rules is what reading it from its start gives, and only its last word is unread.
+fn assert_rules_followed(answer: &Generating<'_, '_>) {
+    let Some(GeneratePhase::Decoding(st)) = answer.runner.as_ref().map(|runner| &runner.phase)
+    else {
+        return;
+    };
+    let legal = |mut held: Held<'_>| {
+        let mut logits = vec![0.0; VOCAB];
+        held.mask(&st.tok, &mut logits, &st.stream_acc, 0).unwrap();
+        (held.read, logits)
+    };
+    assert_eq!(legal(st.held.clone()), legal(Held::new(st.held.rules)));
+    let longest = SCRIPT.iter().map(|word| word.len()).max().unwrap();
+    assert!(
+        st.held.rules.is_none() || st.stream_acc.written().len() <= st.held.read + longest,
+        "it isn't read again at every word"
+    );
+}
+
+/// An object, and functions, that the script fits.
+fn forms() -> (Grammar, Arc<Calls>) {
+    let object = |properties: serde_json::Value| {
+        let required: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
+        serde_json::json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+    };
+    let form = object(serde_json::json!({
+        "name": {"type": "string", "maxLength": 4},
+        "tags": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 22}, "maxItems": 3},
+    }));
+    let look = Function {
+        name: "look".into(),
+        description: String::new(),
+        parameters: object(serde_json::json!({"at": {"type": "string", "maxLength": 8}})),
+        strict: None,
+    };
+    let tools = Tools {
+        functions: vec![look],
+        choice: ToolChoice::Auto,
+        allowed: Vec::new(),
+        parallel: false,
+    };
+    let calls = Arc::new(Calls::new(&tools, CallForm::Json).unwrap());
+    (Grammar::json_schema(form.to_string()), calls)
+}
+
+/// A prompt after which the models say the script from `word` on.
+fn before(word: &str, lead: &[u32], calls: Option<Arc<Calls>>) -> Tokens {
+    let at = SCRIPT.iter().position(|said| *said == word).unwrap();
+    let mut prompt = Tokens::from_ids(lead);
+    prompt.push(&[scripted(at - 1) as u32]).unwrap();
+    prompt.calls = calls;
+    prompt
 }
 
 /// Every value kept for the tokens read so far, the draft head's too.
@@ -481,6 +592,116 @@ fn a_prompt_of_more_rows_than_a_mask_is_copied_in_is_read_right() {
 }
 
 #[test]
+fn a_held_answer_is_drafted_to_the_same_words() {
+    let (schema, calls) = forms();
+    let free = Penalties::default();
+    let scarce = Penalties {
+        presence: 2.0,
+        frequency: 2.0,
+        ..free
+    };
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            let (mut drafted, mut kept_drafts) = (0, 0);
+            for lead in [&[2, 9, 4][..], &[15, 10, 7, 6, 22], &[30]] {
+                let mut said = Vec::new();
+                // An object, and a call after words. Each begins where the script does.
+                for (word, grammar, calls, penalties) in [
+                    ("{", Some(schema.clone()), None, free),
+                    ("so", None, Some(calls.clone()), free),
+                    ("{", Some(schema.clone()), None, scarce),
+                ] {
+                    let prompt = before(word, lead, calls);
+                    let greedy = |draft| GenerateOptions {
+                        max_tokens: 60,
+                        draft,
+                        penalties,
+                        grammar: grammar.clone(),
+                        ..GenerateOptions::default()
+                    };
+                    let mut plain = req.session("m");
+                    let want =
+                        answer(model, req, &mut plain, &prompt, &greedy(DraftPolicy::Off)).unwrap();
+                    said.push(want.tokens.clone());
+                    assert!(
+                        want.stop == StopReason::Eos || penalties == scarce,
+                        "{:?}",
+                        want.text
+                    );
+                    match &want.parts[..] {
+                        _ if penalties == scarce => {}
+                        [Part::Text(text)] if grammar.is_some() => {
+                            assert!(text.contains("tags"), "{text}")
+                        }
+                        [Part::Text(_), Part::ToolCall { name, .. }] if grammar.is_none() => {
+                            assert_eq!(name, "look")
+                        }
+                        parts => panic!("{parts:?}"),
+                    }
+
+                    for policy in [
+                        DraftPolicy::Force(1),
+                        DraftPolicy::Force(3),
+                        DraftPolicy::Auto,
+                    ] {
+                        let mut s = req.session("m");
+                        let got = answer(model, req, &mut s, &prompt, &greedy(policy)).unwrap();
+                        assert_eq!(
+                            (&got.tokens, &got.parts, &got.stop),
+                            (&want.tokens, &want.parts, &want.stop),
+                            "{policy:?}"
+                        );
+                        drafted += got.usage.drafted;
+                        kept_drafts += got.usage.accepted;
+                        assert_as_if_read_once(model, req, &s, "held and drafted");
+                    }
+                    // One right in each round, then an end that comes too early or a word that isn't the model's.
+                    let rounds = (1..want.tokens.len())
+                        .step_by(2)
+                        .map(|i| {
+                            vec![
+                                want.tokens[i],
+                                if i % 4 == 1 { 1 } else { want.tokens[i] },
+                                2,
+                            ]
+                        })
+                        .collect();
+                    let mut s = req.session("m").with_diagnostic_draft_rounds(rounds);
+                    let got = answer(model, req, &mut s, &prompt, &greedy(DraftPolicy::Force(3)))
+                        .unwrap();
+                    assert_eq!(got.tokens, want.tokens);
+                    assert!(0 < got.usage.accepted && got.usage.accepted < got.usage.drafted);
+                    assert_as_if_read_once(model, req, &s, "held, with partly right drafts");
+
+                    // `generate` refuses an answer that doesn't fit, or ends partway.
+                    for seed in 0..4 {
+                        let sampling = Sampling::Sample {
+                            temperature: 1.0,
+                            top_k: 0,
+                            top_p: 1.0,
+                            min_p: 0.0,
+                            seed,
+                        };
+                        let mut s = req.session("m");
+                        let opts = GenerateOptions {
+                            sampling,
+                            ..greedy(DraftPolicy::Force(3))
+                        };
+                        answer(model, req, &mut s, &prompt, &opts).unwrap();
+                        assert_as_if_read_once(model, req, &s, "held and sampled");
+                    }
+                }
+                assert_ne!(said[0], said[2], "the penalties count");
+            }
+            assert!(
+                0 < kept_drafts && kept_drafts < drafted,
+                "{kept_drafts} of {drafted}"
+            );
+        });
+    });
+}
+
+#[test]
 fn forks_of_one_prefix_go_their_own_ways() {
     everywhere(|host, model| {
         with_request(host, |req| {
@@ -550,66 +771,115 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
 
 #[test]
 fn a_step_that_fails_halfway_leaves_no_half() {
+    let (schema, calls) = forms();
+    let asked = [
+        (Tokens::from_ids(&[2, 9, 4, 11, 6, 13]), None, 12),
+        (before("{", &[2, 9, 4], None), Some(schema), 60),
+        (before("so", &[2, 9, 4], Some(calls)), None, 60),
+    ];
     everywhere(|host, model| {
         let fault = host.speculative_repair_fault_injector();
-        for stage in [
-            "step_halfway",
-            "draft_propose",
-            "target_verify_oom",
-            "recurrent_rollback",
-            "draft_repair",
-        ] {
-            for policy in [DraftPolicy::Force(2), DraftPolicy::Auto, DraftPolicy::Off] {
-                for rounds in 1..4 {
-                    with_request(host, |req| {
-                        let prompt = [2, 9, 4, 11, 6, 13];
-                        let opts = |max_tokens, draft| GenerateOptions {
-                            max_tokens,
-                            draft,
-                            ..GenerateOptions::default()
-                        };
-                        let mut plain = req.session("m");
-                        let want = say(model, req, &mut plain, &prompt, 12, DraftPolicy::Off)
-                            .unwrap()
-                            .tokens;
-                        let mut s = req.session("m");
-                        {
-                            let mut answer = req.generate(
-                                &mut s,
-                                &Tokens::from_ids(&prompt),
-                                model,
-                                &opts(12, policy),
-                            );
-                            for _ in 0..=rounds {
-                                answer.step_one();
+        for (prompt, grammar, max_tokens) in &asked {
+            let free = grammar.is_none() && prompt.calls.is_none();
+            let opts = |draft| GenerateOptions {
+                max_tokens: *max_tokens,
+                draft,
+                grammar: grammar.clone(),
+                ..GenerateOptions::default()
+            };
+            let want = with_request(host, |req| {
+                let mut plain = req.session("m");
+                answer(model, req, &mut plain, prompt, &opts(DraftPolicy::Off))
+            });
+            let want = want.unwrap().tokens;
+            // The model says the first word of each round, and no end after it.
+            let half_right = (1..want.len()).step_by(2).map(|i| vec![want[i], 1]);
+            let half_right: Vec<_> = half_right.collect();
+            for stage in [
+                "step_halfway",
+                "draft_propose",
+                "target_verify_oom",
+                "recurrent_rollback_oom",
+                "draft_repair",
+            ] {
+                for (policy, drafts) in [
+                    (DraftPolicy::Force(2), None),
+                    (DraftPolicy::Auto, None),
+                    (DraftPolicy::Auto, Some(&half_right)),
+                    (DraftPolicy::Off, None),
+                ] {
+                    for rounds in 1..4 {
+                        with_request(host, |req| {
+                            let mut s = req.session("m");
+                            if let Some(drafts) = drafts {
+                                s = s.with_diagnostic_draft_rounds(drafts.clone());
                             }
-                            *fault.lock().unwrap() = Some(stage);
-                            while answer.step_one() {}
-                            *fault.lock().unwrap() = None;
-                            if let Ok(got) = block_on(answer) {
-                                assert_eq!(
-                                    got.tokens,
-                                    want[..got.tokens.len()],
-                                    "{stage} {policy:?}"
+                            {
+                                let opts = opts(policy);
+                                let mut answer = req.generate(&mut s, prompt, model, &opts);
+                                for _ in 0..=rounds {
+                                    answer.step_one();
+                                }
+                                *fault.lock().unwrap() = Some(stage);
+                                while answer.step_one() {
+                                    assert_rules_followed(&answer);
+                                }
+                                *fault.lock().unwrap() = None;
+                                match block_on(answer) {
+                                    Ok(got) => {
+                                        assert_eq!(
+                                            got.tokens,
+                                            want[..got.tokens.len()],
+                                            "{stage} {policy:?}"
+                                        );
+                                        if drafts.is_some() && stage == "recurrent_rollback_oom" {
+                                            let (drafted, kept) =
+                                                (got.usage.drafted, got.usage.accepted);
+                                            assert_eq!(
+                                                drafted,
+                                                2 * kept + 2,
+                                                "a round that had kept a draft is dropped"
+                                            );
+                                        }
+                                    }
+                                    // `Auto` goes on without the draft head. Without it, an answer
+                                    // stops when memory runs out, and half an object is refused.
+                                    Err(err) => {
+                                        let said = err.to_string();
+                                        let half = stage.ends_with("_oom")
+                                            && said.contains("it ended partway");
+                                        assert!(
+                                            (said.contains("injected") || half)
+                                                && (policy != DraftPolicy::Auto
+                                                    || stage == "step_halfway"),
+                                            "{stage} {policy:?}: {said}"
+                                        );
+                                    }
+                                }
+                            }
+                            if s.consumed > 0 {
+                                assert_as_if_read_once(
+                                    model,
+                                    req,
+                                    &s,
+                                    &format!("{stage} {policy:?}"),
                                 );
                             }
-                        }
-                        if s.consumed > 0 {
-                            assert_as_if_read_once(model, req, &s, &format!("{stage} {policy:?}"));
-                        }
-                        // What was said so far still stands, and the rest follows from it.
-                        let said = s.tokens().to_vec();
-                        let left = (prompt.len() + want.len() - said.len()) as u32;
-                        if left > 0 {
-                            let rest = say(model, req, &mut s, &said, left, DraftPolicy::Force(2))
-                                .unwrap();
-                            assert_eq!(
-                                [&said[prompt.len()..], &rest.tokens].concat(),
-                                want,
-                                "{stage}"
-                            );
-                        }
-                    });
+                            // What was said so far still stands, and the rest follows from it.
+                            let said = s.tokens().to_vec();
+                            let left = (prompt.len() + want.len() - said.len()) as u32;
+                            if free && left > 0 {
+                                let rest =
+                                    say(model, req, &mut s, &said, left, DraftPolicy::Force(2))
+                                        .unwrap();
+                                assert_eq!(
+                                    [&said[prompt.len()..], &rest.tokens].concat(),
+                                    want,
+                                    "{stage}"
+                                );
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -907,4 +1177,33 @@ fn a_prompt_that_ends_halfway_leaves_the_session_as_it_was() {
             });
         }
     }
+}
+
+#[test]
+fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
+    everywhere(|host, model| {
+        let mut sizes = |cap: usize| {
+            let mut s = Session::new("m", 0, 0);
+            let step = Step {
+                ids: &[2],
+                positions: &[0],
+                out_rows: &[0],
+                logits: true,
+                ..Step::default()
+            };
+            let step = record_step(host, &mut s, model, &step, cap, true, true).unwrap();
+            let kept = step.kept.iter().map(|k| k.desc.byte_len().unwrap());
+            let ladder =
+                compile_plan_ladder_prepared(&step.graph, ExecTarget::Sm120, &BUDGET, |_, _| Ok(0))
+                    .unwrap();
+            let plan = ladder.primary().unwrap();
+            plan.verify(&step.graph).unwrap();
+            (kept.sum::<u64>(), plan.arena.total_arena_bytes)
+        };
+        let ((few, small), (many, large)) = (sizes(256), sizes(8192));
+        // The model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
+        let own = 2 * (8192 - 256) * (D * 4) as u64;
+        assert!(own < many - few);
+        assert!(large - small <= own, "{small} {large}, of {few} {many}");
+    });
 }

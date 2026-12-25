@@ -50,6 +50,7 @@ impl BuiltinRuntime {
 /// Re-add each model here as its `#[entrypoint]` port lands.
 pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
+    "_/character",
     "_/flux.3-klein",
     "_/qwen-image-2",
     "_/minimax-h3",
@@ -683,7 +684,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 13);
+        assert_eq!(BUILTINS.len(), 14);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -751,11 +752,12 @@ mod tests {
                 interface.unavailable
             );
             let tools = builtin.tools();
-            assert!(
-                !tools.is_empty(),
-                "{} must expose at least one canvas tool",
-                builtin.package
-            );
+            if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
+                // Workflow entrypoints are callable without pretending to be a single model tool.
+                assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+            } else {
+                assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
+            }
             for tool in &tools {
                 assert!(!tool.id.is_empty());
                 assert!(!tool.makes.is_empty());
@@ -1273,7 +1275,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 13);
+        assert_eq!(actual_servable.len(), 14);
 
         for target in [
             "_/birefnet",

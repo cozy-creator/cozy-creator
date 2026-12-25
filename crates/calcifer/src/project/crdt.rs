@@ -458,6 +458,7 @@ impl Document {
                     }
                     row_map.insert("deleted_ms".into(), json!(asset.deleted_ms));
                     row_map.insert("held".into(), json!(asset.held));
+                    put_media(&mut row_map, asset);
                     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
                         row_map.insert("tombstone".into(), Value::Bool(true));
                     } else {
@@ -1599,6 +1600,7 @@ pub(super) fn has_canonical_content(asset: &Asset) -> bool {
         || !asset.discarded.is_empty()
         || asset.deleted_ms.is_some()
         || asset.held.is_some()
+        || !asset.held_media.is_empty()
 }
 
 /// Canonical fingerprint of one version excluding host-local `run` and delta-compression layout.
@@ -1650,6 +1652,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
         "tombstone": key.contains(TOMBSTONE) || asset.deleted_ms.is_some(),
         "deleted_ms": asset.deleted_ms,
         "held": asset.held,
+        "held_media": asset.held_media,
         "versions": versions,
     })
 }
@@ -1837,11 +1840,21 @@ fn asset_doc_value(
     map.insert("kind".into(), Value::String(asset.kind.clone()));
     map.insert("deleted_ms".into(), json!(asset.deleted_ms));
     map.insert("held".into(), json!(asset.held));
+    put_media(&mut map, asset);
     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
         map.insert("tombstone".into(), Value::Bool(true));
     }
     map.insert("versions".into(), Value::Object(versions));
     Value::Object(map)
+}
+
+// Keep legacy rows unchanged unless a deleted node pins several project files.
+fn put_media(map: &mut Map<String, Value>, asset: &Asset) {
+    if asset.held_media.is_empty() {
+        map.remove("held_media");
+    } else {
+        map.insert("held_media".into(), json!(asset.held_media));
+    }
 }
 
 fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'a str>) {
@@ -1853,6 +1866,7 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         let needs_retire = present(row)
             || !row["deleted_ms"].is_null()
             || !row["held"].is_null()
+            || !row["held_media"].is_null()
             || object(row, "versions").is_some_and(|versions| {
                 versions.values().any(|v| !v["purged"].as_bool().unwrap_or(false))
             });
@@ -1863,6 +1877,7 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         row_mut["present"] = Value::Bool(false);
         row_mut["deleted_ms"] = Value::Null;
         row_mut["held"] = Value::Null;
+        row_mut.as_object_mut().expect("asset map").remove("held_media");
         if let Some(versions) = row_mut.get_mut("versions").and_then(Value::as_object_mut) {
             for v in versions.values_mut() {
                 if let Some(obj) = v.as_object_mut() {
@@ -1999,6 +2014,7 @@ struct RawAssetDoc {
     kind: String,
     deleted_ms: Option<i64>,
     held: Option<String>,
+    held_media: BTreeSet<String>,
     tombstone: bool,
     versions: BTreeMap<String, RawVersionDoc>,
 }
@@ -2106,6 +2122,12 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
             .iter()
             .rev()
             .find_map(|v| v.get("held").and_then(Value::as_str).map(str::to_owned));
+        let held_media = materialized_assets.iter()
+            .filter_map(|v| v.get("held_media")?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|digest| super::folder::valid_sha256(digest))
+            .map(str::to_owned).collect();
         let tombstone = materialized_assets
             .iter()
             .any(|v| v.get("tombstone").and_then(Value::as_bool).unwrap_or(false));
@@ -2206,6 +2228,7 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
                 kind,
                 deleted_ms,
                 held,
+                held_media,
                 tombstone,
                 versions,
             },
@@ -2228,6 +2251,9 @@ fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
         map.insert("kind".into(), Value::String(asset.kind));
         map.insert("deleted_ms".into(), json!(asset.deleted_ms));
         map.insert("held".into(), json!(asset.held));
+        if !asset.held_media.is_empty() {
+            map.insert("held_media".into(), json!(asset.held_media));
+        }
         if asset.tombstone && asset.deleted_ms.is_none() {
             map.insert("tombstone".into(), Value::Bool(true));
         }
@@ -2361,6 +2387,7 @@ fn project_assets_from_doc(
             failed: local.and_then(|l| l.failed.clone()),
             deleted_ms: raw.deleted_ms,
             held: raw.held,
+            held_media: raw.held_media,
         };
 
         if asset.deleted_ms.is_some() || raw.tombstone {

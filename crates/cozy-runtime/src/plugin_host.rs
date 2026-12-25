@@ -121,6 +121,8 @@ impl PluginRegistry {
     pub fn default_builtin() -> Self {
         crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
+        reg.register_package(character_workflow::package())
+            .expect("character workflow entrypoints must be unique");
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
@@ -2739,6 +2741,16 @@ fn convert_entrypoint_output(
 ) -> Result<AppOutputs> {
     if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
+    }
+    if !meta.named_image_outputs.is_empty() {
+        if meta.named_image_outputs.len() != emitted_images.len() || !raw_output.is_object() {
+            return Err(Error::Config("image outputs do not match the declared record".into()));
+        }
+        return Ok(AppOutputs::NamedImages {
+            images: meta.named_image_outputs.into_iter().zip(emitted_images).collect(),
+            document: raw_output,
+            peak_vram_bytes,
+        });
     }
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {

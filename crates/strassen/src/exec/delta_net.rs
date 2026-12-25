@@ -1264,6 +1264,16 @@ impl DeltaNetCudaPlan {
         }))
     }
 
+    /// Elements from one token to the next in q and k, and in v.
+    #[cfg(feature = "cuda")]
+    pub fn with_token_strides(self, qk: usize, v: usize) -> Self {
+        Self {
+            sq2: qk as i64,
+            sv2: v as i64,
+            ..self
+        }
+    }
+
     /// Construct the safe `cuda_ffi::GgmlGdnLaunch` descriptor for device pointers.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]

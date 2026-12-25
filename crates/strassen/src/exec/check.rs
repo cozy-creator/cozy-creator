@@ -292,6 +292,19 @@ fn check_slice_in_backing(
     Ok((start, end))
 }
 
+/// As [`check_slice_in_backing`], for what a step reads: an `in_place` input lies outside, which
+/// `verify_schedule` has checked for each value.
+fn check_input_in_backing(
+    slice: &ArenaSlice,
+    arena_backing_bytes: u64,
+    context: &str,
+) -> Result<(u64, u64), CheckError> {
+    match slice.is_outside() {
+        true => slice_range(slice, context),
+        false => check_slice_in_backing(slice, arena_backing_bytes, context),
+    }
+}
+
 /// The labels are written out only for an error: every output is compared with every live value.
 fn check_no_overlap(
     hazard: AliasHazard,
@@ -556,7 +569,12 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
-        let _ = check_slice_in_backing(
+        if slice.is_outside() != (graph.in_place.contains(&val_id) && graph.inputs.contains(&val_id)) {
+            return Err(CheckError::InvalidVmmReservation {
+                context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
+            });
+        }
+        let _ = check_input_in_backing(
             slice,
             arena_backing_bytes,
             &format!("plan.arena.value_slices[{val_id}]"),
@@ -991,12 +1009,12 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     ),
                 });
             }
-            let (_, end) = check_slice_in_backing(
+            let (_, end) = check_input_in_backing(
                 &slice,
                 arena_backing_bytes,
                 &format!("graph input {inp_val}"),
             )?;
-            if end > peak_verified_arena_bytes {
+            if !slice.is_outside() && end > peak_verified_arena_bytes {
                 peak_verified_arena_bytes = end;
             }
             for (&other_val, other_slice) in &live_slices {
@@ -1376,7 +1394,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             ),
                         });
                     }
-                    let _ = check_slice_in_backing(
+                    let _ = check_input_in_backing(
                         &slice,
                         arena_backing_bytes,
                         &format!("{ctx} input {expected_val}"),
@@ -2079,7 +2097,7 @@ fn verify_segment_opts(
                 &format!("{seg_ctx}.fused_act_prologues[{op_i}].out"),
             )?;
             for &(_, s) in &spec.input_vals {
-                let _ = check_slice_in_backing(
+                let _ = check_input_in_backing(
                     &s,
                     arena_backing_bytes,
                     &format!("{seg_ctx}.fused_act_prologues[{op_i}].in"),
@@ -2139,7 +2157,7 @@ fn verify_segment_opts(
         for (&val, segs) in &opt.segmented_broadcast {
             let total_rows: usize = segs.iter().map(|s| s.rows).sum();
             for s in segs {
-                let _ = check_slice_in_backing(
+                let _ = check_input_in_backing(
                     &s.src_slice,
                     arena_backing_bytes,
                     &format!("{seg_ctx}.segmented_broadcast[{val}]"),
@@ -2675,7 +2693,7 @@ fn verify_decode_fusions(
         {
             return Err(err(&sub, "x_val dtype or row count mismatch".to_owned()));
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &sw.x_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.x"),
@@ -3273,7 +3291,7 @@ fn verify_decode_fusions(
                 return Err(err(&sub, "op_slice_next is not matching tail Slice".to_owned()));
             }
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &cp.hist_in_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.hist_in"),
@@ -3291,7 +3309,8 @@ fn verify_decode_fusions(
             )?;
         }
         if let Some((_, sn)) = cp.snap_out {
-            let _ = check_slice_in_backing(
+            // The concat's third input, which it writes copies of the history to.
+            let _ = check_input_in_backing(
                 &sn,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.snap_out"),
@@ -3376,7 +3395,7 @@ fn verify_decode_fusions(
                 }
             }
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &dp.alpha_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.alpha"),
@@ -3387,7 +3406,7 @@ fn verify_decode_fusions(
             &format!("{seg_ctx}.decode_fusions.{sub}.gate_out"),
         )?;
         if let Some(bs) = dp.beta_in_slice {
-            let _ = check_slice_in_backing(
+            let _ = check_input_in_backing(
                 &bs,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.beta_in"),
@@ -3530,12 +3549,12 @@ fn verify_decode_fusions(
             }
             claim_anchor(g.op_mul, &sub)?;
             claim_skip(g.op_sig, &sub)?;
-            let _ = check_slice_in_backing(
+            let _ = check_input_in_backing(
                 &g.gate_plan.y_slice,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.gate_y"),
             )?;
-            let _ = check_slice_in_backing(
+            let _ = check_input_in_backing(
                 &g.gate_plan.gate_slice,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.gate_in"),
@@ -3574,36 +3593,53 @@ fn verify_decode_fusions(
         if gdn.op_gdn != op_gdn {
             return Err(err(&sub, "key != op_gdn".to_owned()));
         }
-        if let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) {
-            if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
-                return Err(err(
-                    &sub,
-                    "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
-                ));
-            }
-            for m in &sib.members {
-                if !gdn.f32_val_slots.iter().any(|&(v, _)| v == m.out_val) {
+        let rows = gdn.rows;
+        if !(1..=GGML_MMVQ_MAX_BATCH_SIZE).contains(&rows) || gdn.projections.is_empty() {
+            return Err(err(
+                &sub,
+                "F_GDN_F32 takes 1 to 8 tokens and their projections".to_owned(),
+            ));
+        }
+        let slot_of = |v: ValId| {
+            gdn.f32_val_slots
+                .iter()
+                .find(|&&(w, _)| w == v)
+                .map(|&(_, slot)| slot)
+        };
+        for &op in &gdn.projections {
+            if let Some(sib) = df.fused_sibling_linear.get(&op) {
+                if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
                     return Err(err(
                         &sub,
-                        format!(
-                            "sibling output {} is kept in F32 but has no slot",
-                            m.out_val
-                        ),
+                        "a sibling slab kept in F32 must have 2 or 4 members and keep_f32"
+                            .to_owned(),
                     ));
                 }
+                for m in &sib.members {
+                    if slot_of(m.out_val).is_none() {
+                        return Err(err(
+                            &sub,
+                            format!(
+                                "sibling output {} is kept in F32 but has no slot",
+                                m.out_val
+                            ),
+                        ));
+                    }
+                }
+                continue;
             }
-        } else {
-            if df.skip_ops.contains(&gdn.op_sib) {
-                return Err(err(&sub, "op_sib runs in another launch".to_owned()));
+            if df.skip_ops.contains(&op) {
+                return Err(err(&sub, format!("projection {op} runs in another launch")));
             }
-            let (n_lin, _, _, outs_lin, _, _) = compute_at(gdn.op_sib, &sub)?;
-            let wide = (outs_lin[0].0, F32DecodeSlot::Lin(0));
+            let (n_lin, _, _, outs_lin, _, _) = compute_at(op, &sub)?;
             if !matches!(&n_lin.op, OpKind::Linear { weight, bias: None, .. } if weight.encoding.is_ggml())
-                || !gdn.f32_val_slots.contains(&wide)
+                || !matches!(slot_of(outs_lin[0].0), Some(F32DecodeSlot::Lin(_)))
             {
                 return Err(err(
                     &sub,
-                    "op_sib must be a sibling slab or one GGML Linear held at Lin(0)".to_owned(),
+                    format!(
+                        "projection {op} must be a sibling slab or a GGML Linear with a Lin slot"
+                    ),
                 ));
             }
         }
@@ -3613,13 +3649,10 @@ fn verify_decode_fusions(
                 "op_conv_silu missing from fused_ssm_conv".to_owned(),
             ));
         };
-        if cp.seq_len != 1 {
-            return Err(err(&sub, "F_GDN_F32 requires conv seq_len == 1".to_owned()));
-        }
-        if cp.snap_out.is_some() {
+        if cp.seq_len != rows {
             return Err(err(
                 &sub,
-                "the step must leave a copy of the convolution's history, which F_GDN_F32 doesn't write".to_owned(),
+                format!("the convolution takes {} tokens, not {rows}", cp.seq_len),
             ));
         }
         let Some(dp) = df.fused_gdn_decay_beta.get(&gdn.op_decay) else {
@@ -3628,10 +3661,19 @@ fn verify_decode_fusions(
                 "op_decay missing from fused_gdn_decay_beta".to_owned(),
             ));
         };
-        if dp.rows != 1 {
-            return Err(err(&sub, "F_GDN_F32 requires decay rows == 1".to_owned()));
+        if dp.rows != rows {
+            return Err(err(
+                &sub,
+                format!("the decay takes {} tokens, not {rows}", dp.rows),
+            ));
         }
-        let (n_gdn, _, _, _, _, _) = compute_at(op_gdn, &sub)?;
+        if slot_of(dp.alpha_val).is_none() && gdn.op_decay >= gdn.op_conv_silu {
+            return Err(err(
+                &sub,
+                "the decay casts alpha where the convolution has already written".to_owned(),
+            ));
+        }
+        let (n_gdn, _, ins_gdn, _, _, _) = compute_at(op_gdn, &sub)?;
         let (n_ymul, _, _, _, _, _) = compute_at(gdn.op_ymul, &sub)?;
         let (n_so, _, _, _, _, _) = compute_at(gdn.op_ssm_out, &sub)?;
         if !matches!(
@@ -3645,7 +3687,7 @@ fn verify_decode_fusions(
         {
             return Err(err(&sub, "GDN F32 anchor op kind mismatch".to_owned()));
         }
-        if !(gdn.op_sib < gdn.op_conv_silu
+        if !(gdn.projections.iter().all(|&op| op < gdn.op_conv_silu)
             && gdn.op_conv_silu < gdn.op_l2_anchor
             && gdn.op_l2_anchor < op_gdn
             && op_gdn < gdn.op_ymul
@@ -3666,6 +3708,50 @@ fn verify_decode_fusions(
                     gdn.required_f32_attn_bytes
                 ),
             ));
+        }
+        if rows > 1 {
+            let row = (cp.channels * 4) as u64;
+            let all = row * rows as u64;
+            let apart = matches!(
+                slot_of(gdn.qk_l2.unit_val),
+                Some(F32DecodeSlot::Attn(at)) if at >= all && at + all <= gdn.required_f32_attn_bytes
+            );
+            let strided = ins_gdn[..3]
+                .iter()
+                .all(|&(v, _)| gdn.f32_strides.contains(&(v, cp.channels)));
+            if !apart || !strided {
+                return Err(err(
+                    &sub,
+                    "several tokens' q, k and v lie a convolution row apart, normalized ones on their own".to_owned(),
+                ));
+            }
+        }
+        let launches = [
+            gdn.op_conv_silu,
+            gdn.op_decay,
+            gdn.op_l2_anchor,
+            op_gdn,
+            gdn.op_ymul,
+            gdn.op_ssm_out,
+        ];
+        for &(v, _) in &gdn.f32_val_slots {
+            for &reader in consumers.get(&v).into_iter().flatten() {
+                if launches.contains(&reader)
+                    || opt.skip_ops.contains(&reader)
+                    || df.skip_ops.contains(&reader)
+                {
+                    continue;
+                }
+                let (n_reader, _, _, outs_reader, _, _) = compute_at(reader, &sub)?;
+                if !matches!(n_reader.op, OpKind::Slice { .. } | OpKind::Expand { .. })
+                    || slot_of(outs_reader[0].0).is_none()
+                {
+                    return Err(err(
+                        &sub,
+                        format!("op {reader} reads {v} from the arena, but it is only in F32"),
+                    ));
+                }
+            }
         }
         for &sk in &gdn.skipped_ops {
             let (ns, _, _, _, _, _) = compute_at(sk, &sub)?;
@@ -3698,19 +3784,24 @@ fn verify_decode_fusions(
                         format!("GDN F32 must not write Res slot for {v}"),
                     ));
                 }
-                F32DecodeSlot::Lin(off) if off >= gdn.required_f32_lin_bytes => {
-                    return Err(err(
-                        &sub,
-                        format!("Lin slot offset {off} exceeds required_f32_lin_bytes"),
-                    ));
+                F32DecodeSlot::Lin(off) | F32DecodeSlot::Attn(off) => {
+                    let room = match sl {
+                        F32DecodeSlot::Attn(_) => gdn.required_f32_attn_bytes,
+                        _ => gdn.required_f32_lin_bytes,
+                    };
+                    let elems = graph
+                        .value_desc(v)
+                        .and_then(|d| d.numel().ok())
+                        .unwrap_or(0);
+                    let stride = gdn.f32_strides.iter().find(|&&(w, _)| w == v);
+                    let elems = stride.map_or(elems, |&(_, s)| (rows - 1) * s + elems / rows);
+                    if off + (elems * 4) as u64 > room {
+                        return Err(err(
+                            &sub,
+                            format!("{v} at {sl:?} reaches past the {room} bytes required"),
+                        ));
+                    }
                 }
-                F32DecodeSlot::Attn(off) if off >= gdn.required_f32_attn_bytes => {
-                    return Err(err(
-                        &sub,
-                        format!("Attn slot offset {off} exceeds required_f32_attn_bytes"),
-                    ));
-                }
-                _ => {}
             }
             all_f32_slots.insert(v, sl);
         }
@@ -3733,12 +3824,12 @@ fn verify_decode_fusions(
             return Err(err(&sub, "op_sig is not Sigmoid".to_owned()));
         }
         claim_skip(sg.op_sig, &sub)?;
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &sg.y_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.y"),
         )?;
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &sg.gate_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.gate"),

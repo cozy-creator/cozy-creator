@@ -439,10 +439,14 @@ mod tests {
                 family == "llm",
                 "{pkg_id} runtime must follow family"
             );
-            assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
+            if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
+                assert!(builtin.interface().callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+            } else {
+                assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
+            }
         }
 
-        // Verify the single `api::registry::Registry::from_describe` parser against all 13
+        // Verify the single `api::registry::Registry::from_describe` parser against all 14
         // migrated built-in packages registered in `PluginRegistry::default_builtin()` (cr-426).
         let digest = format!("sha256:{}", "c".repeat(64));
         let reg_a = api::registry::Registry::from_describe(&described, &digest)
@@ -458,7 +462,7 @@ mod tests {
         let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
         let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
         assert_eq!(reg_ids, expected_ids);
-        assert_eq!(reg_ids.len(), 13);
+        assert_eq!(reg_ids.len(), 14);
         for entry in &reg_a.packages {
             assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
             for (pkg_id, op, hash) in entry.schema_hashes() {

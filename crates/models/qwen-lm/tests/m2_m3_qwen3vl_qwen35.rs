@@ -1635,7 +1635,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         assert!(matches!(stop_out.stop, StopReason::StopString(_)));
         assert!(stop_out.tokens.len() <= 3);
 
-        // 6. Grammar lockstep with forced draft: must honor allowed tokens cleanly.
+        // 6. A grammar with forced drafts: must honor allowed tokens cleanly.
         let alpha_id = make_vl_tokenizer().encode("alpha")[0];
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
@@ -3157,7 +3157,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                     &GenerateOptions {
                         sampling: Sampling::Greedy,
                         max_tokens: 4,
-                        grammar: Some(Grammar::JsonSchema(bad_schema.to_owned())),
+                        grammar: Some(Grammar::json_schema(bad_schema.to_owned())),
                         ..GenerateOptions::default()
                     },
                 ))
@@ -3219,7 +3219,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                     &GenerateOptions {
                         sampling: Sampling::Greedy,
                         max_tokens: tokens_seq.len() as u32,
-                        grammar: Some(Grammar::JsonSchema(schema.to_owned())),
+                        grammar: Some(Grammar::json_schema(schema.to_owned())),
                         ..GenerateOptions::default()
                     },
                 ))
@@ -3668,7 +3668,7 @@ fn cr451_failed_replacement_restores_target_and_draft_bytes_and_continuation() {
         assert_eq!(expected.len(), 4);
         let invalid = GenerateOptions {
             max_tokens: 0,
-            grammar: Some(Grammar::JsonSchema(r#"{"type":"object"}"#.into())),
+            grammar: Some(Grammar::json_schema(r#"{"type":"object"}"#)),
             ..GenerateOptions::default()
         };
         let error = block_on(req.generate(&mut s, &b, &MODEL, &invalid)).unwrap_err();
@@ -3731,7 +3731,7 @@ fn cr451_failed_prefill_publishes_no_reusable_prefix() {
         let mut s = req.session("qwen35").reusable();
         let mut opts = GenerateOptions {
             max_tokens: 0,
-            grammar: Some(Grammar::JsonSchema(r#"{"type":"object"}"#.into())),
+            grammar: Some(Grammar::json_schema(r#"{"type":"object"}"#)),
             ..GenerateOptions::default()
         };
         let error = block_on(req.generate(&mut s, &prompt, &MODEL, &opts)).unwrap_err();
