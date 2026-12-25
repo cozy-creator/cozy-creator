@@ -31,7 +31,7 @@ pub(super) type Kept = BTreeMap<String, Drafts>;
 fn rev() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let next = |last: u64| last.max(super::now_ms() as u64 - 1) + 1;
-    LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last))).map_or(0, next)
+    LAST.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last))).map_or(0, next)
 }
 
 fn unavailable() -> Error {
