@@ -560,6 +560,34 @@ async fn a_decrypted_project_keeps_its_id() {
     assert_eq!(names(), [moved.clone(), moved]);
 }
 
+/// A log names what's known to be unencrypted. A folder that's gone or empty, as a drive's is once it's out, doesn't tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_names_only_what_is_known_to_be_unencrypted() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    clocks_off(&vault.root);
+    let (plain, view) = (plain_backup(&vault, "plain"), vault.root.join(RUNTIME_DIR).join("one").join("view"));
+    let named = |dir: &FsPath| {
+        let named = crate::prefetch::named(dir);
+        assert_eq!(nameable(&dir.join(super::super::folder::RUNS)), named, "{}", dir.display());
+        named
+    };
+    assert!(named(&plain) && nameable(plain.parent().unwrap()));
+    assert!(!named(&vault.root) && !named(&vault.mount.view) && !named(&view), "open");
+
+    let_go(&api, &vault);
+    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("lock", None), &mut Progress::quiet())).unwrap();
+    assert!(!named(&vault.root) && !named(&view), "locked");
+    for gone in [&vault.root, &plain] {
+        fs::remove_dir_all(gone).unwrap();
+        assert!(!named(gone) && !named(&view), "removed: {}", gone.display());
+        fs::create_dir(gone).unwrap();
+        assert!(!named(gone), "empty: {}", gone.display());
+    }
+}
+
 /// What an unlock opened goes again if it fails: nothing mounted, no keys. One that was open before stays so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_unlock_leaves_the_project_locked() {

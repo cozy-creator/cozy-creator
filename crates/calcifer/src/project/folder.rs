@@ -1581,8 +1581,7 @@ impl Drop for Shared {
             super::vault::work_ended(&owner);
             platform::heap::give_back();
             tracing::info!(
-                "{} closed: resident {} → {} MiB, allocator committed {} → {} MiB, in use {} MiB",
-                dir.display(),
+                "a project closed: resident {} → {} MiB, allocator committed {} → {} MiB, in use {} MiB",
                 before.0,
                 resident(),
                 before.1,
@@ -2875,7 +2874,7 @@ impl Folder {
         if !elsewhere {
             return Ok(());
         }
-        warn!("{}: its walk is of another project or Calcifer, so it doesn't go on here", self.dir.display());
+        warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
             self.writing_walk(|walk| {
                 *walk = WalkFile::default();

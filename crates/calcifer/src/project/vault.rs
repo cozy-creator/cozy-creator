@@ -887,7 +887,7 @@ fn refused(root: &FsPath, code: &'static str, why: &'static str) -> impl FnOnce(
             crate::Error::Refused(refused) => refused.code.clone(),
             crate::Error::Invalid(_) | crate::Error::Input { .. } => "invalid".into(),
         };
-        tracing::warn!("{}: {why}: {met}", root.display());
+        tracing::warn!("a project: {why}: {met}");
         error(code, why)
     }
 }
@@ -1038,12 +1038,20 @@ pub(crate) fn register_plain_root(root: &FsPath, id: &str) -> Result<(), Error> 
     Ok(())
 }
 
-/// Logical registered path of an unlocked mount, including any relative subpath.
-/// Whether `path` is inside an encrypted project: what no log outside it may name a run of (cl-1060).
+/// Whether `path` is inside an encrypted project.
 pub(crate) fn encrypted_within(path: &FsPath) -> bool {
     logical(path).ancestors().any(encrypted)
 }
 
+/// Whether a log outside a project may name what's in `dir`, an existing folder or a project's landing one: only what's known to be in
+/// no encrypted project. A folder that's gone or can't be read doesn't tell.
+pub(crate) fn nameable(dir: &FsPath) -> bool {
+    let there = super::of_landing(dir).map_or_else(|| dir.is_dir(), |root| root.join(super::db::DB).is_file());
+    let unsealed = |at: &FsPath| at.join(KEYBAG_FILE).try_exists().is_ok_and(|sealed| !sealed) && !encrypted(at);
+    there && !in_a_view(dir) && logical(dir).ancestors().all(unsealed)
+}
+
+/// Logical registered path of an unlocked mount, including any relative subpath.
 pub(crate) fn logical(path: &FsPath) -> PathBuf {
     for (view, root) in ROOTS.lock().expect("vault roots").iter() {
         if let Ok(rest) = path.strip_prefix(view) { return root.join(rest); }
@@ -1356,7 +1364,7 @@ fn validate_authority(root: &FsPath, project: &super::Project) -> Result<(), Err
 
 /// A wait on a project's gate by what holds that gate already: it would wait on itself, so it's refused, and said as the bug it is.
 fn self_wait(root: &FsPath, what: &str) -> Error {
-    tracing::error!("{}: {what} of its gate was asked by what holds that gate already, so it would wait on itself; refused (a bug)", root.display());
+    tracing::error!("a project: {what} of its gate was asked by what holds that gate already, so it would wait on itself; refused (a bug)");
     Error::new(Kind::Internal, "gate_self_wait", format!("{what} of the project was asked by what holds it already"))
 }
 
@@ -1758,7 +1766,7 @@ impl Drop for ViewGoes<'_> {
 /// A deadline lock's close that failed (cl-1060's code alone, with the folder: what refused it can name a run, which no log outside the
 /// project carries): said once by its code, and its next commands shown by status until it locks. It tries again on the next stir.
 fn lock_failed(root: &FsPath, failure: &Error) {
-    once(root, "deadline lock", &failure.code, || format!("{} did not lock at its deadline yet: {}", root.display(), failure.code));
+    once(root, "deadline lock", &failure.code, || format!("a project did not lock at its deadline yet: {}", failure.code));
     let next = failure.next.iter().cloned().chain(["cozy vault lock".to_owned()]).collect();
     LOCK_NEXT.lock().expect("lock next").insert(root.to_owned(), next);
 }
@@ -2133,7 +2141,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let canonical_view = platform::durable::canonical(mounted.view()).map_err(provider)?;
     match mounted.ender() {
         Ok(ender) => { ENDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_owned(), ender); }
-        Err(e) => tracing::warn!("{}: a stop past its deadline can't end this view: {e}", root.display()),
+        Err(e) => tracing::warn!("a project: a stop past its deadline can't end this view: {e}"),
     }
     ROOTS.lock().expect("vault roots").insert(mounted.view().to_owned(), root.to_owned());
     ROOTS.lock().expect("vault roots").insert(canonical_view.clone(), root.to_owned());
@@ -2148,7 +2156,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     // A removal or a move of its folder is a delete (cl-1124): seen at once, not at the clock's next deadline.
     // Windows needs none: a removal there ends the view with its backing, and a move is refused while it serves.
     let folder = (!cfg!(windows)).then(|| platform::watch::Watcher::new("vault-folder", &[(root, platform::watch::Writes::None)], stir)
-        .inspect_err(|e| tracing::warn!("{}: its folder's removal is seen at its next deadline: {e}", root.display()))
+        .inspect_err(|e| tracing::warn!("a project: its folder's removal is seen at its next deadline: {e}"))
         .ok()).flatten();
     let serving = mounted.serving();
     let session = Session {
@@ -2179,7 +2187,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     forget_said(root);
     match serving {
         Ok(serving) => stir_as_they_end(serving),
-        Err(e) => tracing::warn!("{}: its mount's end is seen at its next deadline: {e}", root.display()),
+        Err(e) => tracing::warn!("a project: its mount's end is seen at its next deadline: {e}"),
     }
     stir();
     Ok(())
@@ -2321,7 +2329,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
             // Its folder moved while no Calcifer ran: its view ends where it is now.
             if !in_its_place(&record.runtime) && let Ok(Some(supervisor)) = platform::process::Exact::open(&record.supervisor_birth) {
                 project_mount::detach_moved(&record.view);
-                if supervisor.wait_for(LOCK_DRAIN).unwrap_or(false) { tracing::warn!("{}: its folder moved, so its encrypted view ended", record.root.display()); }
+                if supervisor.wait_for(LOCK_DRAIN).unwrap_or(false) { tracing::warn!("a project: its folder moved, so its encrypted view ended"); }
             }
             let Ok(keybag) = Keybag::load(&record.root.join(KEYBAG_FILE)) else {
                 reap_if_dead(&record, &record_path, &mut live_nonces);
@@ -2346,7 +2354,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
                 continue;
             }
             let Ok(engine) = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()) else {
-                tracing::warn!("{}: cannot discover mount provider to adopt live vault", record.root.display());
+                tracing::warn!("a project: cannot discover mount provider to adopt live vault");
                 live_nonces.insert(record.mount_nonce.clone());
                 continue;
             };
@@ -2388,7 +2396,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
                 None => {
                     let error = last_error.expect("adoption error");
                     if matches!(platform::process::Exact::open(&record.supervisor_birth), Ok(Some(_))) {
-                        tracing::warn!("{}: detached vault supervisor is alive but adoption failed ({error}); preserving mount record", record.root.display());
+                        crate::private_io::warn_of(&record.root, "detached vault supervisor is alive but adoption failed; preserving mount record", || error.to_string());
                         live_nonces.insert(record.mount_nonce.clone());
                     } else {
                         reap_if_dead(&record, &record_path, &mut live_nonces);
@@ -2490,12 +2498,12 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
             forget_said(&record.root);
             // Before anything opens it: a verified storage change that a stopped Calcifer left finishes here.
             if let Err(e) = recover_conversion(&record.root) {
-                tracing::warn!("{}: its last storage change isn't finished: {}", record.root.display(), e.message);
+                tracing::warn!("a project: its last storage change isn't finished: {}", e.code);
             }
             index_encrypted(api, &record.root);
             // Rehydrate private_io::SCOPES after SESSIONS is populated so work_view resolves.
             if let Err(e) = crate::private_io::of_output(&super::landing(&record.root)) {
-                tracing::warn!("{}: adopted vault execution scope not rehydrated: {}", record.root.display(), e.code);
+                tracing::warn!("a project: adopted vault execution scope not rehydrated: {}", e.code);
             }
             if let Ok(serving) = serving { stir_as_they_end(serving); }
             adopted_roots.insert(record.root);
@@ -2529,7 +2537,7 @@ fn index_encrypted(api: &Api, root: &FsPath) {
         Some(info) => store.project_opened(&info.project_id, "", root, None, Some(&*info.code).filter(|code| !code.is_empty())).map(drop),
         None => store.known_in(root).and_then(|known| known.map_or(Ok(()), |id| store.project_locked(&id, root))),
     };
-    if let Err(e) = kept { tracing::warn!("{}: {e}", root.display()); }
+    if let Err(e) = kept { tracing::warn!("a project: what the index has of it isn't kept: {e}"); }
 }
 
 /// A project of the index that's encrypted and wasn't adopted at the start (its detached supervisor timed out while Calcifer was down, or
@@ -2552,7 +2560,7 @@ pub(super) fn scrub_index(api: &Api, project: &crate::state::KnownProject, wait:
         let _ = recover_under_guards(&real(root), false);
     }
     if locked() {
-        if let Err(e) = api.calcifer.store().project_locked(&project.id, root) { tracing::warn!("{}: {e}", root.display()); }
+        if let Err(e) = api.calcifer.store().project_locked(&project.id, root) { tracing::warn!("a locked project may still be listed as open: {e}"); }
         let _ = retire_empty_views(root);
     }
     true
@@ -2653,7 +2661,7 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
             .map_err(|e| error("vault_database", format!("checkpoint project before storage transition: {e}")))?;
         // Every reader of Calcifer's has closed: one outside it holds the WAL, and can't be waited for.
         if busy != 0 {
-            once(root, "checkpoint", "busy", || format!("{}: a database reader outside Cozy keeps its project.db from being checkpointed", root.display()));
+            once(root, "checkpoint", "busy", || "a database reader outside Cozy keeps a project.db from being checkpointed".into());
             return Err(Error::new(Kind::Conflict, "project_busy", "a database reader is preventing its verified storage snapshot"));
         }
     }
@@ -2835,7 +2843,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     if matches!(sealed, crate::private_io::Sealed::Closed) && encrypted(root) && let Ok(view) = work_view(root) {
         let records = records(&view);
         if records.with_extension("sqlite3-wal").exists() && let Err(why) = super::db::connect(&records, false) {
-            tracing::warn!("{}: a project's records couldn't be opened as it closed: {}", root.display(), why.message);
+            tracing::warn!("a project's records couldn't be opened as it closed: {}", why.code);
         }
     }
     if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) { api.calcifer.retire_project(&id); }
@@ -2851,7 +2859,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
                 // Another program's open file can't be waited for: said once, with who holds it.
                 project_mount::Error::Busy(view) => {
                     let by = using(&view);
-                    once(root, "mount busy", "busy", || format!("{}: its view can't be unmounted while {by} has a file open in it", root.display()));
+                    once(root, "mount busy", "busy", || format!("a project's view can't be unmounted while {by} has a file open in it"));
                     holds_by(root, FILES, by.clone());
                     Error::new(Kind::Conflict, "project_busy", format!("{by} still has a file of the project open")).remedy("Close it, then try again.")
                 }
@@ -2983,7 +2991,7 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
     // Before its session goes: from then on it's said to be locked.
     if let Some(ender) = ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root) { ender.end(); }
     let Some(session) = SESSIONS.lock().expect("vault sessions").remove(root) else { return false };
-    tracing::warn!("{}: its folder moved or is gone, so its encrypted view ended", root.display());
+    tracing::warn!("a project: its folder moved or is gone, so its encrypted view ended");
     let (id, remote_lock_targets) = {
         let mut session = session.lock().expect("vault session");
         if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
@@ -3002,11 +3010,11 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
     // One that a link still finds is locked where it is.
     let now = real(root);
     if now != root && project_id(&now).as_ref() == Some(&id) && let Err(e) = api.calcifer.store().project_locked(&id, &now) {
-        tracing::warn!("{}: {e}", now.display());
+        tracing::warn!("a locked project may still be listed as open: {e}");
     }
     // Its index row and local's records of it go at once, as for any project whose folder is gone (cl-1031).
     if let Err(e) = super::let_go(api, std::slice::from_ref(&id)) {
-        tracing::warn!("{}: a project whose folder is gone stays in the index until the next start: {e}", root.display());
+        tracing::warn!("a project whose folder is gone stays in the index until the next start: {e}");
     }
     LOCK_NEXT.lock().expect("lock next").remove(root);
     forget_said(root);
@@ -3046,10 +3054,10 @@ static ENDERS: LazyLock<Mutex<BTreeMap<PathBuf, project_mount::Ender>>> = LazyLo
 /// killed by its handle and its view unmounted, its session closes, and it's said once, at
 /// `error!`, with what still held it.
 fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
-    tracing::error!("{}: its deadline lock had to force it closed after {} s; still holding it: {held_by}", root.display(), LOCK_FORCE.as_secs());
+    tracing::error!("a project: its deadline lock had to force it closed after {} s; still holding it: {held_by}", LOCK_FORCE.as_secs());
     if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
     vault_operation::revoke(root);
-    if let Err(failure) = end_work(api, root) { tracing::warn!("{}: a forced close couldn't end all its work: {}", root.display(), failure.code); }
+    if let Err(failure) = end_work(api, root) { tracing::warn!("a project: a forced close couldn't end all its work: {}", failure.code); }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
@@ -3063,7 +3071,7 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     if let (crate::private_io::Sealed::Owed(view), Some(session)) = (&sealed, &session) {
         let session = session.lock().expect("vault session");
         let (ended, _) = api.machines.end_executors(session.keybag.info().project_id.as_str(), session.keybag.info().generation, view);
-        if let Err(e) = api.machines.owe(view, root, ended) { tracing::warn!("{}: a forced close's clean-up isn't owed to its machine: {e}", root.display()); }
+        if let Err(e) = api.machines.owe(view, root, ended) { tracing::warn!("a project: a forced close's clean-up isn't owed to its machine: {e}"); }
         let _ = fs::write(session.runtime.join(OWED_MARK), b"");
     }
     if let Some(ender) = ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root) { ender.end(); }
@@ -3092,7 +3100,7 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     lock_remote_project_scopes(api, remote_lock_targets);
     if let Ok(keybag) = Keybag::load(&root.join(KEYBAG_FILE)) {
         crate::events::project_vault(&keybag.info().project_id, &status(root).state);
-        if let Err(e) = api.calcifer.store().project_locked(&keybag.info().project_id, root) { tracing::warn!("{}: {e}", root.display()); }
+        if let Err(e) = api.calcifer.store().project_locked(&keybag.info().project_id, root) { tracing::warn!("a locked project may still be listed as open: {e}"); }
     }
 }
 
@@ -3436,7 +3444,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
                     // This same lock has started already.
                     Err(why) if why.kind == Kind::Conflict && why.code.starts_with("vault_operation_") => return Err(why),
                     // It locks without its record too: whatever keeps that from being written, its files don't stay readable.
-                    Err(why) => tracing::warn!("{}: it locks without a record of this lock: {}", root.display(), why.message),
+                    Err(why) => tracing::warn!("a project locks without a record of this lock: {}", why.code),
                     Ok(()) => {}
                 }
                 None
@@ -3924,7 +3932,7 @@ fn say(root: &FsPath, what: &'static str, said: impl FnOnce() -> String) {
     let mut times = SAID.lock().expect("vault sayings");
     if times.get(&(root.to_owned(), what)).is_some_and(|at| now.duration_since(*at) < Duration::from_secs(10)) { return; }
     times.insert((root.to_owned(), what), now);
-    tracing::warn!("{}: {}", root.display(), said());
+    tracing::warn!("a project: {}", said());
 }
 
 /// Whether every run of the project at `root` has finished driving and settled in its journal.
@@ -4013,14 +4021,14 @@ pub(super) fn relocate(api: &Arc<Api>, root: &FsPath, to: &Relocation) -> Result
             store.project_moved(root, next).map_err(|e| error("vault_index", e.to_string()))?;
             if !encrypted(next) { crate::private_io::moved(root, next)?; }
             if let Some(id) = plain_project_id(next).or_else(|| project_id(next)) {
-                if let Err(e) = register_plain_root(next, &id) { tracing::warn!("{}: {}", next.display(), e.message); }
+                if let Err(e) = register_plain_root(next, &id) { tracing::warn!("a project: its new name isn't kept yet: {}", e.code); }
             }
             None
         }
         Relocation::Trash => {
             // What the machine holds open there keeps the folder in place on Windows; a run still ending is no reason to refuse.
             if !encrypted(root) && api.machines.local.running() {
-                if let Err(e) = tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root)) { tracing::warn!("{}: {}", root.display(), e.message); }
+                if let Err(e) = tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root)) { tracing::warn!("a project: its machine still has it open as it goes: {}", e.code); }
             }
             platform::trash::put(root).map_err(|e| Error::new(Kind::Unavailable, "project_trash", format!("Couldn't move {} to the trash: {e}", root.display())))?
         }
@@ -4389,7 +4397,7 @@ fn recover_internal(record: &Conversion) -> Result<(), Error> {
         // Open or unused, it no longer needs its source. Used and locked again, it keeps it until someone opens it. With its source gone,
         // the receipt goes at once: it names the source's files.
         if record.verified && (held(&record.root).is_some() || ends_closed(record)?) && let Err(why) = finish_conversion(&record.root) {
-            once(&record.root, "conversion", &why.code, || format!("{}: its last storage change isn't cleaned up yet: {}", record.root.display(), why.message));
+            once(&record.root, "conversion", &why.code, || format!("a project's last storage change isn't cleaned up yet: {}", why.code));
         }
         return Ok(());
     }
@@ -4425,7 +4433,7 @@ fn emptied(directory: &FsPath) -> Result<bool, Error> {
 
 /// After a storage change that failed, what it made goes at once, not at the next look.
 fn undo(root: &FsPath) {
-    if let Err(why) = recover_under_guards(root, false) { tracing::warn!("{}: a storage change that failed isn't cleaned up yet: {}", root.display(), why.message); }
+    if let Err(why) = recover_under_guards(root, false) { tracing::warn!("a project: a storage change that failed isn't cleaned up yet: {}", why.code); }
 }
 
 /// Ends a storage change whose source is in its place.
@@ -5397,7 +5405,7 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
     if copies.iter().any(|copy| copy.gone(root)) && let Some(_operation) = operating_now(root) && !receipt_path(root).exists() {
         let mut copies = kept(root);
         copies.retain(|copy| !copy.gone(root));
-        if let Err(why) = keep(root, &copies) { once(root, "kept", &why.code, || format!("{}: {}", root.display(), why.message)); }
+        if let Err(why) = keep(root, &copies) { once(root, "kept", &why.code, || format!("a project: copies of its files stay in its place: {}", why.code)); }
     }
     let inside = leftover(root).map(|record| {
         let unreadable = || work_view(root).is_ok_and(|view| super::kept_identity(&view).map(|(id, _)| id) != project_id(root));

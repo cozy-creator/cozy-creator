@@ -767,7 +767,7 @@ pub(crate) async fn project_list(State(api): State<Arc<Api>>, Path(project): Pat
 async fn list_scoped(api: &Arc<Api>, project: &str, listing: Listing) -> Result<Json<RunList>, Refusal> {
     let journal = crate::store::RunStore::Project(api.projects.store(api, project).await.map_err(|error| {
         if !matches!(error.code.as_str(), "project_locked" | "project_busy" | "project_unknown") {
-            warn!(project = %project, code = %error.code, "cannot open project for run listing: {}", error.message);
+            warn!(code = %error.code, "cannot open a project for run listing");
         }
         Refusal(error)
     })?);

@@ -1569,7 +1569,8 @@ impl Machines {
                     None
                 }
                 Ok(Err(error)) => {
-                    tracing::debug!(machine = %name, "it didn't lock a project: {error}");
+                    let code = match &error { LinkError::Refused { code, .. } => code.as_str(), _ => "machine_unreachable" };
+                    tracing::debug!(machine = %name, code, "it didn't lock a project");
                     Some(name)
                 }
                 Err(_) => {

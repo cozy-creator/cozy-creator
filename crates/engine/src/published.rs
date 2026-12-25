@@ -2513,7 +2513,7 @@ fn make_source(
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
         // Of a written file only the code: the error's text calls it by its name.
-        let why = if named == source { e.to_string() } else { e.code.as_str().to_owned() };
+        let why = match written { Some(_) => e.code.as_str().to_owned(), None => e.to_string().replace(source, named) };
         crate::storage::transport(store, "import-failed", named, &why);
         match e.code {
             tensorfs::err::Code::ENCODING_CANT_RUN => cant_run(tensorfs::fetch::shown(source), &e.detail, &instead(None, "")),

@@ -205,10 +205,10 @@ impl Projects {
                 Ok(Ok(true)) => return true,
                 Ok(Ok(false)) => {}
                 Ok(Err(e)) => {
-                    tracing::warn!(project = %id, "dropping old project measurements: {e}");
+                    tracing::warn!("dropping old project measurements: {e}");
                 }
                 Err(e) => {
-                    tracing::warn!(project = %id, "dropping old project measurements: {e}");
+                    tracing::warn!("dropping old project measurements: {e}");
                 }
             }
         }

@@ -544,15 +544,11 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
         Some(kept) => match read_rows(conn, at) {
             Ok((rows, read)) if read == kept => (rows, false),
             Ok(_) => {
-                tracing::warn!("{}: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again", at.display());
+                tracing::warn!("a project: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again");
                 (from_document(read_document(conn, at)?)?, true)
             }
             Err(error) => {
-                tracing::warn!(
-                    "{}: its cached rows couldn't be read ({}); rebuilding from its document",
-                    at.display(),
-                    error.message
-                );
+                crate::private_io::warn_of(at.parent().unwrap_or(at), &format!("its cached rows couldn't be read ({}); rebuilding from its document", error.code), || error.message.clone());
                 (from_document(read_document(conn, at)?)?, true)
             }
         },
@@ -577,10 +573,7 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
                 measured.insert(hash, entry);
             }
             Err(error) => {
-                tracing::warn!(
-                    "{}: skipping undecodable cached measurement for {hash} ({error})",
-                    at.display()
-                );
+                crate::private_io::warn_of(at.parent().unwrap_or(at), "skipping an undecodable cached measurement", || format!("{hash} ({error})"));
             }
         }
     }
@@ -1335,7 +1328,7 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
 pub(crate) fn checkpoint(path: &Path) {
     let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
     if let Err(error) = done {
-        tracing::warn!("{}: checkpoint: {error}", path.display());
+        tracing::warn!("a project: checkpoint: {error}");
     }
 }
 
