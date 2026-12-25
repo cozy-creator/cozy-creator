@@ -49,6 +49,12 @@ pub fn compute_host_cache_limit_bytes(
     usize::try_from(pct_cap.min(floor_cap)).unwrap_or(usize::MAX)
 }
 
+/// What a computer with `ram` bytes can page-lock when nothing else runs on it. Unlike the budget, it doesn't follow
+/// what other programs hold.
+pub fn most_pinned_bytes(ram: Option<u64>) -> usize {
+    compute_host_cache_limit_bytes(ram.map(|ram| ram.saturating_sub(host_ledger::idle_reserve(ram))), None)
+}
+
 /// Detect total host RAM from `varena::ledger::host::budget()` (with `/proc/meminfo` fallback).
 pub fn detect_total_host_ram_bytes() -> Option<u64> {
     let b = host_ledger::budget();
@@ -236,6 +242,14 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn an_idle_computer_can_lock_seventy_percent_of_what_its_reserve_leaves() {
+        const GIB: u64 = 1 << 30;
+        for (ram, reserve) in [(32, 8), (64, 16), (128, 16)] {
+            assert_eq!(most_pinned_bytes(Some(ram * GIB)) as u64, (ram - reserve) * GIB * 70 / 100, "{ram} GiB");
+        }
+    }
 
     #[test]
     fn set_limit_bytes_enforces_updated_ceilings() {
