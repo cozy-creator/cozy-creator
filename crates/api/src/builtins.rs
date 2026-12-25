@@ -7,7 +7,8 @@
 //! zero static JSON copies.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use cozy_model_catalog::CATALOG;
 use cozy_plugin_spec::{LlmUnavailable, ModelSpec, RuntimeKind};
@@ -49,6 +50,7 @@ impl BuiltinRuntime {
 /// Re-add each model here as its `#[entrypoint]` port lands.
 pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
+    "_/character",
     "_/flux.3-klein",
     "_/qwen-image-2",
     "_/minimax-h3",
@@ -178,6 +180,11 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
 }
 
 impl BuiltinPackage {
+    /// The family of its checkpoints as the Hub and their headers spell it (`flux-3-klein`).
+    pub fn checkpoint_family(&self) -> Option<&'static str> {
+        self.model_family.map(cozy_model_catalog::shared::canonical_tensorfs_family)
+    }
+
     /// Whether this build can run this specific built-in package natively.
     ///
     /// Matches the exact packages compiled and registered in `cozy-runtime`'s
@@ -228,6 +235,17 @@ impl BuiltinPackage {
         let mut doc = self.spec.to_package_manifest_json();
         stamp_interface_schema_hashes(&mut doc);
         doc
+    }
+
+    /// Return this built-in package's pre-cached normalized descriptor (`cl-1495`), performing
+    /// zero per-call JSON projection or serialization after first initialization per
+    /// [`schema_hash_epoch`].
+    pub fn cached_descriptor(&self) -> Arc<CachedBuiltinDescriptor> {
+        let all = cached_descriptors();
+        all.iter()
+            .find(|d| d.package == self.package)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(build_cached_descriptor(self)))
     }
 
     /// Look up the verified runtime `OperationDescriptor::schema_hash` (16 lowercase hex chars)
@@ -306,19 +324,92 @@ fn canonical_schema_package(raw: &str) -> String {
 type SchemaHashes = BTreeMap<(String, String), String>;
 
 static BUILT_IN: OnceLock<fn() -> Vec<(String, String, String)>> = OnceLock::new();
+static RUNTIME_SCHEMA_HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
 
 /// Where the hashes of the runtime built into this program come from: read at the first look-up, since building its registry takes
 /// tens of milliseconds and most commands look none up.
 pub fn schema_hashes_from(built_in: fn() -> Vec<(String, String, String)>) {
-    let _ = BUILT_IN.set(built_in);
+    if BUILT_IN.set(built_in).is_ok() {
+        if let Some(lock) = RUNTIME_SCHEMA_HASHES.get() {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            let (_, changed) = insert_schema_hashes(&mut map, built_in());
+            drop(map);
+            if changed {
+                SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+        } else {
+            // Bump epoch so any early `cached_descriptors()` snapshot taken before registration
+            // refreshes on next read (triggering lazy `BUILT_IN` initialization).
+            SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Pre-cached normalized descriptor for a built-in package (`cl-1495`).
+///
+/// Built once per [`schema_hash_epoch`] so child dispatch and Wasm invocable discovery incur
+/// zero per-call `to_package_manifest_json()` / `serde_json::to_vec` / `serde_json::from_slice`
+/// overhead.
+#[derive(Debug)]
+pub struct CachedBuiltinDescriptor {
+    pub package: &'static str,
+    pub application: &'static str,
+    pub interface: Arc<Value>,
+    pub interface_bytes: Arc<[u8]>,
+}
+
+fn build_cached_descriptor(builtin: &BuiltinPackage) -> CachedBuiltinDescriptor {
+    let value = builtin.interface_value();
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    CachedBuiltinDescriptor {
+        package: builtin.package,
+        application: builtin.application,
+        interface: Arc::new(value),
+        interface_bytes: Arc::from(bytes),
+    }
+}
+
+static SCHEMA_HASH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic epoch bumped whenever [`register_schema_hashes`] changes any built-in schema hash.
+pub fn schema_hash_epoch() -> u64 {
+    SCHEMA_HASH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Pre-cached descriptors for every built-in package (`cl-1495`), refreshed automatically if
+/// [`register_schema_hashes`] updates any schema hash.
+pub fn cached_descriptors() -> Arc<Vec<Arc<CachedBuiltinDescriptor>>> {
+    static CACHE: OnceLock<RwLock<(u64, Arc<Vec<Arc<CachedBuiltinDescriptor>>>)>> = OnceLock::new();
+    let epoch = schema_hash_epoch();
+    let lock = CACHE.get_or_init(|| {
+        let built: Vec<_> = BUILTINS
+            .iter()
+            .map(|b| Arc::new(build_cached_descriptor(b)))
+            .collect();
+        RwLock::new((epoch, Arc::new(built)))
+    });
+    if let Ok(guard) = lock.read()
+        && guard.0 == epoch
+    {
+        return Arc::clone(&guard.1);
+    }
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    let fresh_epoch = schema_hash_epoch();
+    if guard.0 != fresh_epoch {
+        let built: Vec<_> = BUILTINS
+            .iter()
+            .map(|b| Arc::new(build_cached_descriptor(b)))
+            .collect();
+        *guard = (fresh_epoch, Arc::new(built));
+    }
+    Arc::clone(&guard.1)
 }
 
 fn runtime_schema_hashes() -> &'static RwLock<SchemaHashes> {
-    static HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
-    HASHES.get_or_init(|| {
+    RUNTIME_SCHEMA_HASHES.get_or_init(|| {
         let mut hashes = SchemaHashes::new();
         if let Some(built_in) = BUILT_IN.get() {
-            insert_schema_hashes(&mut hashes, built_in());
+            let _ = insert_schema_hashes(&mut hashes, built_in());
         }
         RwLock::new(hashes)
     })
@@ -331,11 +422,24 @@ pub fn register_schema_hashes<I>(entries: I) -> usize
 where
     I: IntoIterator<Item = (String, String, String)>,
 {
-    insert_schema_hashes(&mut runtime_schema_hashes().write().unwrap_or_else(|e| e.into_inner()), entries)
+    let (inserted, changed) = {
+        let mut map = runtime_schema_hashes()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        insert_schema_hashes(&mut map, entries)
+    };
+    if changed {
+        SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    inserted
 }
 
-fn insert_schema_hashes(map: &mut SchemaHashes, entries: impl IntoIterator<Item = (String, String, String)>) -> usize {
+fn insert_schema_hashes(
+    map: &mut SchemaHashes,
+    entries: impl IntoIterator<Item = (String, String, String)>,
+) -> (usize, bool) {
     let mut inserted = 0usize;
+    let mut changed = false;
     for (pkg, ep, hash) in entries {
         let canonical = canonical_schema_package(&pkg);
         let ep_trimmed = ep.trim();
@@ -345,10 +449,13 @@ fn insert_schema_hashes(map: &mut SchemaHashes, entries: impl IntoIterator<Item 
         if canonical.is_empty() || ep_trimmed.is_empty() {
             continue;
         }
-        map.insert((canonical, ep_trimmed.to_owned()), norm_hash);
+        let prev = map.insert((canonical, ep_trimmed.to_owned()), norm_hash.clone());
+        if prev.as_deref() != Some(norm_hash.as_str()) {
+            changed = true;
+        }
         inserted += 1;
     }
-    inserted
+    (inserted, changed)
 }
 
 /// Number of built-in `(package, entrypoint)` schema hashes currently published in-process.
@@ -577,7 +684,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 13);
+        assert_eq!(BUILTINS.len(), 14);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -645,11 +752,12 @@ mod tests {
                 interface.unavailable
             );
             let tools = builtin.tools();
-            assert!(
-                !tools.is_empty(),
-                "{} must expose at least one canvas tool",
-                builtin.package
-            );
+            if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
+                // Workflow entrypoints are callable without pretending to be a single model tool.
+                assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+            } else {
+                assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
+            }
             for tool in &tools {
                 assert!(!tool.id.is_empty());
                 assert!(!tool.makes.is_empty());
@@ -1167,7 +1275,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 13);
+        assert_eq!(actual_servable.len(), 14);
 
         for target in [
             "_/birefnet",

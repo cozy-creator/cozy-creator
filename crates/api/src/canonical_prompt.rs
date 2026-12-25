@@ -7,6 +7,7 @@
 //! the model's declared official upsampler slot, validates the output invariants, and caches
 //! results by `(model_target, enhancer_mode, canonical_prompt, ordered_media_digests, guide_sha256)`.
 
+pub use cozy_model_catalog::models::minimax_h3::subjects as six_section;
 use std::{collections::HashSet, fmt};
 
 use serde::{Deserialize, Serialize};

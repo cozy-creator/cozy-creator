@@ -17,9 +17,10 @@ use crate::exec::graph::{
     QUANT_PART_ALIGN, ValId, WeightEncoding,
 };
 use crate::exec::kernels::ExecTarget;
-use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp};
+use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, view_offset};
 
 mod decode;
+mod late_reads;
 pub use decode::{
     DecodeFusionPlan, DecodeScratchPlan, F32DecodeSlot, F32FullAttnPlan, F32GatedAttnSpec,
     F32GdnLayerPlan, F32ResidualChainPlan, F32ResidualStepPlan, FusedAddRmsNormPlan,
@@ -30,7 +31,9 @@ pub use decode::{
     estimate_full_resident_decode_scratch, full_resident_decode_scratch, is_scratch_in_ptr_consumer,
     plan_decode_fusions, sibling_linear_output_consumers_max_use, weight_mirror,
 };
+pub(super) use decode::reads_raw_while_writing;
 pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
+pub(super) use late_reads::late_reads;
 
 /// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)
 /// aligned up to [`QUANT_PART_ALIGN`], followed by `m` F32 row scales.
@@ -52,6 +55,13 @@ pub fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
     let a_end = a_off.saturating_add(a_len);
     let b_end = b_off.saturating_add(b_len);
     a_off < b_end && b_off < a_end
+}
+
+/// Whether a merged step that writes `out` changes what it has yet to read of `input`. One that goes
+/// element by element may write exactly where it reads.
+pub(super) fn overwrites_unread(out: ArenaSlice, input: ArenaSlice, elementwise: bool) -> bool {
+    ranges_overlap(out.offset, out.len, input.offset, input.len)
+        && !(elementwise && out.offset == input.offset)
 }
 
 /// Compute the maximum non-arena `QuantActScratch` byte capacity needed across CUDA
@@ -725,7 +735,7 @@ pub(super) fn plan_analyzed_range(
         if opt.skip_ops.contains(&idx) {
             continue;
         }
-        let Some((node_gn, _, _, _, _)) = get_compute(idx) else {
+        let Some((node_gn, _, ins_gn, _, _)) = get_compute(idx) else {
             continue;
         };
         if !matches!(node_gn.op, OpKind::GroupNorm { .. }) {
@@ -756,7 +766,7 @@ pub(super) fn plan_analyzed_range(
             continue;
         }
         let silu_out_slice = outs_silu[0].1;
-        let mut safe = true;
+        let mut safe = !overwrites_unread(silu_out_slice, ins_gn[0].1, true);
         for mid in (idx + 1)..op_silu {
             if slice_overlaps_op_writes(
                 silu_out_slice,
@@ -804,42 +814,6 @@ pub(super) fn plan_analyzed_range(
             OpKind::Reshape { .. } => {
                 let (in_val, out_val) = (ins[0].0, outs[0].0);
                 if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
-                    continue;
-                }
-                let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
-                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
-                if lu >= end_op {
-                    continue;
-                }
-                let clobbered = ((idx + 1)..=lu).any(|mid| {
-                    slice_overlaps_op_writes(
-                        src,
-                        mid,
-                        &opt.skip_ops,
-                        &opt.fused_gn_silu,
-                        &opt.fused_mod_quant,
-                        &opt.fused_act_prologues,
-                    )
-                });
-                if !clobbered {
-                    opt.alias_slice.insert(out_val, src);
-                    opt.skip_ops.insert(idx);
-                }
-            }
-            OpKind::Expand { target_shape } => {
-                let (in_val, out_val) = (ins[0].0, outs[0].0);
-                if graph_outputs.contains(&out_val)
-                    || graph_inputs.contains(&in_val)
-                    || target_shape.len() == 2
-                {
-                    continue;
-                }
-                let (Some(in_d), Some(out_d)) =
-                    (graph.value_desc(in_val), graph.value_desc(out_val))
-                else {
-                    continue;
-                };
-                if in_d.dtype != out_d.dtype || in_d.numel().ok() != out_d.numel().ok() {
                     continue;
                 }
                 let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
@@ -911,28 +885,20 @@ pub(super) fn plan_analyzed_range(
                     opt.skip_ops.insert(idx);
                 }
             }
-            OpKind::Slice { axis, start, len } => {
+            OpKind::Slice { .. } | OpKind::Expand { .. } => {
                 let (in_val, out_val) = (ins[0].0, outs[0].0);
                 if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
                     continue;
                 }
-                let Some(in_d) = graph.value_desc(in_val) else {
+                let Some(offset) = view_offset(graph, node) else {
                     continue;
                 };
-                let outer: usize = in_d.shape[..*axis].iter().product();
-                if outer != 1 {
+                let Some(width) = graph.value_desc(out_val).and_then(|d| d.byte_len().ok()) else {
                     continue;
-                }
-                let inner: usize = in_d.shape[*axis + 1..].iter().product();
-                let eb = in_d.dtype.byte_size();
-                let x_off = (*start * inner * eb) as u64;
-                let width = (*len * inner * eb) as u64;
-                if !x_off.is_multiple_of(256) {
-                    continue;
-                }
+                };
                 let base = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
                 let src = ArenaSlice {
-                    offset: base.offset + x_off,
+                    offset: base.offset + offset,
                     len: width,
                     align: base.align,
                     first_def: outs[0].1.first_def,
@@ -2180,8 +2146,14 @@ mod tests {
 
         let opt = &plan.segment_opts[0].plan;
         // Pass D skipped both Reshapes (op 1 and op 6).
-        assert!(opt.skip_ops.contains(&1), "reshape_exp should be aliased by Pass D");
-        assert!(opt.skip_ops.contains(&6), "reshape_cat should be aliased by Pass D");
+        assert!(
+            opt.skip_ops.contains(&1),
+            "reshape_exp should be aliased by Pass D"
+        );
+        assert!(
+            opt.skip_ops.contains(&6),
+            "reshape_cat should be aliased by Pass D"
+        );
         // Pass E MUST NOT skip `exp_solo` (op 0) or `cat` (op 5) or `e0`/`e1` (ops 3/4)!
         assert!(
             !opt.skip_ops.contains(&0),
@@ -2192,6 +2164,46 @@ mod tests {
             "Concat whose consumer is an aliased Reshape must NOT be skipped!"
         );
         assert!(!opt.skip_ops.contains(&3) && !opt.skip_ops.contains(&4));
+    }
+
+    /// One token's slices, and an expand that repeats nothing, are read where they lie, also when
+    /// other values are written before their reader comes.
+    #[test]
+    fn small_values_stay_for_their_views() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 260], DType::Bf16));
+        let both = push_add(&mut gb, "both", x, x, vec![1, 260]);
+        let low = push_slice(&mut gb, "low", both, 1, 0, 256, vec![1, 256]);
+        let inject = push_slice(&mut gb, "inject", both, 1, 256, 4, vec![1, 4]);
+        let doubled = push_add(&mut gb, "doubled", low, low, vec![1, 256]);
+        let weight = push_reshape(&mut gb, "weight", doubled, vec![1, 4, 64]);
+        let same = push_expand(&mut gb, "same", weight, vec![1, 4, 64]);
+        let mut streams = push_reshape(&mut gb, "streams", low, vec![1, 4, 64]);
+        for i in 0..4 {
+            streams = push_add(
+                &mut gb,
+                &format!("between.{i}"),
+                streams,
+                streams,
+                vec![1, 4, 64],
+            );
+        }
+        let scaled = push_add(&mut gb, "scaled", streams, same, vec![1, 4, 64]);
+        let injected = push_add(&mut gb, "injected", inject, inject, vec![1, 4]);
+        gb.mark_output(scaled);
+        gb.mark_output(injected);
+        let graph = gb.finish().expect("finish graph");
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule");
+        let opt = &plan.segment_opts[0].plan;
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let view = matches!(node.op, OpKind::Slice { .. } | OpKind::Expand { .. });
+            assert!(
+                !view || opt.skip_ops.contains(&idx),
+                "{} is copied",
+                node.name
+            );
+        }
     }
 
     /// Edge Case #5 (`GEMINI-NEXT-9` §3.4):
@@ -2300,6 +2312,28 @@ mod tests {
         bad_skip.segment_opts[0].plan.skip_ops.insert(1);
         let err2 = verify_schedule(&graph, &bad_skip).expect_err("illegal skip_op");
         assert!(matches!(err2, CheckError::InvalidScheduleOpt { .. }), "got {err2:?}");
+    }
+
+    /// `cr-529`: a prompt paid for the merged output of a one-token step, once for each of its rows.
+    #[test]
+    fn only_a_one_token_step_has_room_for_merged_outputs() {
+        const D: usize = 256;
+        let scratch = |rows: usize| {
+            let mut gb = GraphBuilder::new();
+            let x = gb.input("x", TensorDesc::contiguous(vec![rows, D], DType::Bf16));
+            let w = ggml_q8_0_weight("llm", "ffn_up.weight", D, D);
+            let encoding = PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0);
+            let y = gb.linear("ffn_up", x, D, D, w, None, encoding);
+            gb.mark_output(y);
+            let graph = gb.finish().unwrap();
+            let plan = compile_cuda_plan(&graph);
+            verify_schedule(&graph, &plan).unwrap();
+            full_resident_decode_scratch(&graph, &plan.arena)
+        };
+        assert_eq!(scratch(1).fused_out_bytes, 4 * D as u64);
+        let prompt = scratch(4096);
+        assert_eq!(prompt.fused_out_bytes, 0);
+        assert!(prompt.ggml_quant_bytes > 0);
     }
 
     /// `GEMINI-NEXT-11` §2 #2: Planner plans decode fusions (Pass F1 sibling Linear, Pass F3/F3b

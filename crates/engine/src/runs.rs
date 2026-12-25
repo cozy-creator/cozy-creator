@@ -365,6 +365,10 @@ impl NeedFetchCoordinator {
 #[derive(Clone, Default)]
 pub(crate) struct RunContext {
     pub(crate) installation: String,
+    /// Pre-cached parent installation snapshot (`cl-1495`) so child dispatch avoids SQLite reads.
+    pub(crate) parent_installed: Option<Arc<Installation>>,
+    /// Pre-cached flag indicating whether the parent runs as a sandboxed `.wasm` generation.
+    pub(crate) parent_is_wasm: bool,
     pub(crate) hub: Option<hub::Source>,
     pub(crate) providers: Providers,
     pub(crate) tensorfs: Option<api::machine::TensorFSOptions>,
@@ -449,6 +453,16 @@ fn child_choices(
         let parameter = addressed(&choice.parameter, package, interface).filter(|path| path.starts_with(&prefix))?;
         Some(stored::ModelChoice { parameter, ..choice.clone() })
     }).collect()
+}
+
+/// A native child in another package must not inherit an unrelated parent
+/// slot just because both export the same function and parameter names.
+fn external_choices(
+    models: &[stored::ModelChoice], package: &str, interface: &Value, function: &str,
+) -> Vec<stored::ModelChoice> {
+    let scope = format!("{package}/");
+    let targeted: Vec<_> = models.iter().filter(|c| c.parameter.starts_with(&scope)).cloned().collect();
+    child_choices(&targeted, package, interface, function)
 }
 
 /// The root's own go to `Publisher::grants` as sent. For a same-package child, bare choices
@@ -1070,7 +1084,7 @@ impl Runs {
                         }
                     }
                 }
-                Ok(api::builtins::find(package).map(|builtin| builtin.interface_value()))
+                Ok(api::builtins::find(package).map(|builtin| (*builtin.cached_descriptor().interface).clone()))
             }
             Source::Models => Ok(None),
         }
@@ -2077,6 +2091,8 @@ impl Runs {
         };
         let (memo, answer) = match memo {
             Memo::Key(computation, basis) => {
+                // Always route through `objects.recall` so durable top-level runs honor disk
+                // custody and stale `BlobStore` entries are verified & pinned cleanly (`cl-1495`).
                 let answer = self.objects.recall(actor, &computation, id)?;
                 let basis = basis.name().into();
                 (CallMemo { memoized: answer.is_some(), computation, basis, ..Default::default() }, answer)
@@ -2088,6 +2104,12 @@ impl Runs {
         if answer.is_none() {
             let context = RunContext {
                 installation: installation.alias.clone(),
+                parent_installed: Some(Arc::new(installation.clone())),
+                parent_is_wasm: generation
+                    .record
+                    .native_executor
+                    .as_ref()
+                    .is_some_and(crate::native_executor::NativeExecutor::is_wasm),
                 hub,
                 providers: spec.providers.clone(),
                 tensorfs: spec.tensorfs.clone(),
@@ -2688,7 +2710,204 @@ impl Runs {
         }
         let spec =
             self.child_spec(&actor, &parent.id, target, entrypoint, input, inputs, intent, &passed)?;
-        self.submit(&actor, request, spec)
+        self.submit_child(parent, &actor, request, spec)
+    }
+
+    /// Ephemeral in-memory child admission (`cl-1495`): validates inputs against Engine's
+    /// zero-copy `BlobStore` first (falling back to `objects.stat` only for non-blob uploads),
+    /// inserts into `Engine::RunTable` via `accept_child` with ZERO synchronous SQLite writes,
+    /// and starts preparation immediately.
+    fn submit_child(
+        self: &Arc<Self>,
+        parent: &Execution,
+        actor: &str,
+        id: &str,
+        spec: Spec,
+    ) -> Result<Execution, Refused> {
+        if let Some(run) = self.existing(actor, id, &spec.digest)? {
+            return Ok(run);
+        }
+        if !spec.input.is_object() {
+            return Err(refused(
+                "invalid_request",
+                "the payload is a JSON object of the function's parameters",
+            ));
+        }
+        if let Some(ref private_scope) = parent.invocation.local_private {
+            crate::private_io::resolve(private_scope)?;
+        } else if self.service.engine.is_encrypted_fallback() {
+            let _ = self.service.engine.active_scope()?;
+        }
+        let blobs = self.service.engine.blobs();
+        let parent_blob_scope = self.service.engine.blob_scope_for_record(parent);
+        let mut blob_pins: Vec<crate::blob_store::BlobKey> = Vec::new();
+        let mut disk_refs = Vec::new();
+        let unwritten = |input: &str| {
+            refused(
+                "input_unwritten",
+                format!("input {input} was not written to this machine"),
+            )
+        };
+        for input in &spec.inputs {
+            // Only accept a `BlobStore` input if it lives in the parent's exact tenant scope AND
+            // is actively owned/pinned by `parent.id` (never bypassing `objects.stat` for arbitrary
+            // SHA-256 digests). Defer pinning until `accept_child` generates `record.id`!
+            let blob_hit = crate::blob_store::BlobId::from_digest_str(&input.digest).and_then(
+                |blob_id| {
+                    let bk = parent_blob_scope.key(blob_id);
+                    if blobs.is_owned_by(&bk, &parent.id)
+                        && blobs.meta(&bk).is_some_and(|meta| meta.length == input.length)
+                    {
+                        Some(bk)
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Some(bk) = blob_hit {
+                blob_pins.push(bk.clone());
+                if input.media_type == api::tree::MEDIA {
+                    let manifest = blobs.read_bytes(&bk)?;
+                    let files = crate::trees::parse(&manifest).map_err(|e| {
+                        refused("invalid_request", format!("input tree {}: {e}", input.input_id))
+                    })?;
+                    for (member, object) in files {
+                        let member_blob =
+                            crate::blob_store::BlobId::from_digest_str(&object.sha256).and_then(
+                                |m_id| {
+                                    let mbk = parent_blob_scope.key(m_id);
+                                    if blobs.is_owned_by(&mbk, &parent.id)
+                                        && blobs
+                                            .meta(&mbk)
+                                            .is_some_and(|m_meta| m_meta.length == object.length)
+                                    {
+                                        Some(mbk)
+                                    } else {
+                                        None
+                                    }
+                                },
+                            );
+                        if let Some(mbk) = member_blob {
+                            blob_pins.push(mbk);
+                        } else if self
+                            .objects
+                            .stat(actor, &format!("sha256:{}", object.sha256))?
+                            .is_none_or(|stat| stat.length != object.length)
+                        {
+                            return Err(unwritten(&format!("{}/{member}", input.input_id)));
+                        } else {
+                            disk_refs.push(object);
+                        }
+                    }
+                }
+                continue;
+            }
+            match self.objects.stat(actor, &input.digest)? {
+                Some(stat) if stat.length == input.length => {}
+                _ => return Err(unwritten(&input.input_id)),
+            }
+            disk_refs.push(ObjectRef {
+                sha256: input.digest.trim_start_matches("sha256:").into(),
+                length: input.length,
+            });
+            if input.media_type == api::tree::MEDIA {
+                let manifest = self
+                    .objects
+                    .read(actor, &input.digest)?
+                    .ok_or_else(|| unwritten(&input.input_id))?;
+                let files = crate::trees::parse(&manifest).map_err(|e| {
+                    refused("invalid_request", format!("input tree {}: {e}", input.input_id))
+                })?;
+                for (member, object) in files {
+                    if self
+                        .objects
+                        .stat(actor, &format!("sha256:{}", object.sha256))?
+                        .is_none_or(|stat| stat.length != object.length)
+                    {
+                        return Err(unwritten(&format!("{}/{member}", input.input_id)));
+                    }
+                    disk_refs.push(object);
+                }
+            }
+        }
+        if !disk_refs.is_empty() {
+            let _custody = self.objects.guard();
+            self.objects.retain(&disk_refs)?;
+        }
+        if !spec.warm && !spec.remove && spec.set.is_none() && !spec.entrypoint.is_empty() {
+            if let Some(interface) = self.draft_interface(actor, &spec)? {
+                if let Some(entry) = api::interface::entrypoint(&interface, &spec.entrypoint) {
+                    let package = match &spec.source {
+                        Source::Release { package, .. } => Some(package.as_str()),
+                        Source::Installation(alias) => Some(alias.as_str()),
+                        Source::Models => None,
+                    };
+                    inputs::validate_request_inputs_with_interface(
+                        Some(&interface),
+                        entry,
+                        package,
+                        &spec.input,
+                        &spec.inputs,
+                    )?;
+                }
+            }
+        }
+        let package = match &spec.source {
+            Source::Release { package, .. } => package.clone(),
+            Source::Installation(alias) => alias.clone(),
+            Source::Models => "models".into(),
+        };
+        let priority = effective_priority(spec.priority, &package, &spec.entrypoint, None);
+        let draft = crate::journal::Invocation {
+            local_private: spec.local_private.clone(),
+            package,
+            generation: String::new(),
+            module: String::new(),
+            entrypoint: spec.entrypoint.clone(),
+            input: spec.input.clone(),
+            attention_kernel: spec.attention_kernel.clone(),
+            attention_capture: spec.attention_capture.clone(),
+            verify_plan: spec.verify_plan,
+            project_scope: spec.project_scope.clone(),
+            gpus: spec.gpus,
+            lane: spec.lane.clone(),
+            inputs: spec.inputs.clone(),
+            parent: spec.parent.clone(),
+            prepares: false,
+            background: false,
+            priority,
+            ..Default::default()
+        };
+        let (record, is_new) = self
+            .service
+            .engine
+            .accept_child(
+                actor,
+                id,
+                &spec.digest,
+                draft,
+                parent,
+                Some(crate::journal::PREPARING),
+            )
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    refused("run_id_conflict", error.to_string())
+                } else {
+                    refused("invalid_run_id", error.to_string())
+                }
+            })?;
+        if is_new {
+            // Pin validated input blobs under `record.id` (matching `release_owner(&record.id)`
+            // on child termination/prune so zero `memfd` FDs ever leak).
+            for bk in &blob_pins {
+                blobs.pin_for_owner(bk, &record.id);
+            }
+            if let Err(err) = self.prepare_later(actor, &record.id, spec) {
+                blobs.release_owner(parent_blob_scope.vault_scope.as_deref(), &record.id);
+                return Err(err.into());
+            }
+        }
+        Ok(record)
     }
 
     /// Validates that `application` (if non-empty) matches `installed`'s generation application.
@@ -2794,8 +3013,19 @@ impl Runs {
         let context = self.contexts.lock().unwrap().get(&parent_key).cloned().ok_or_else(|| {
             refused("child_call_refused", "The parent run's setup context is no longer available. Retry the run.")
         })?;
-        let installed_parent = self.service.engine.installation(actor, &context.installation)?
-            .ok_or_else(|| refused("child_call_refused", "The parent run's package installation is no longer available. Retry the run."))?;
+        let installed_parent = if let Some(cached) = context.parent_installed {
+            (*cached).clone()
+        } else {
+            self.service
+                .engine
+                .installation(actor, &context.installation)?
+                .ok_or_else(|| {
+                    refused(
+                        "child_call_refused",
+                        "The parent run's package installation is no longer available. Retry the run.",
+                    )
+                })?
+        };
         let caller = installed_parent.package.clone();
         let caller_pkg = canonical_child_package(&caller);
         let parent_interface: Value = serde_json::from_slice(&installed_parent.interface)
@@ -2808,6 +3038,23 @@ impl Runs {
         } else {
             caller_pkg.clone()
         };
+
+        let compiled_caller = api::builtins::find(&caller_pkg)
+            .filter(|_| requested_pkg != caller_pkg);
+        if let Some(builtin) = compiled_caller {
+            let invocation = &parent_exec.invocation;
+            if installed_parent.generation != invocation.generation
+                || builtin.package != invocation.package
+                || builtin.application != invocation.module
+                || !crate::calls::declared_children(builtin, Some(&invocation.entrypoint))
+                    .contains(&(requested_pkg.as_str(), entrypoint))
+            {
+                return Err(refused("child_undeclared", format!(
+                    "{requested_pkg}/{entrypoint} is not a declared public child of {caller}/{}",
+                    invocation.entrypoint
+                )));
+            }
+        }
 
         // Enforce declared manifest `calls` allowlist/policy whenever the parent entrypoint
         // declares a `calls` array (explicit `"calls": []` permits 0 child calls; omit `"calls"`
@@ -2859,67 +3106,83 @@ impl Runs {
         self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
 
         // Resolve child uniformly across: (1) own package, (2) actor-installed package (`.wasm` or
-        // native), (3) built-in package, and (4) declared registered release.
+        // native), (3) built-in package (using pre-cached descriptor, `cl-1495`), and (4) declared
+        // registered release.
         let same_package = requested_pkg == caller_pkg
             && pinned_release
                 .as_deref()
                 .is_none_or(|rel| rel == installed_parent.release);
 
-        let (installed, child_source, child_application) = if same_package {
+        // An installation with the same name must not shadow a compiled dependency.
+        let installed = if same_package || compiled_caller.is_some() {
+            None
+        } else {
+            self.resolve_actor_installed_callee(
+                actor,
+                &requested_pkg,
+                entrypoint,
+                target.installation.as_deref(),
+                pinned_release.as_deref(),
+            )?
+        };
+        let (installed_package, callee_interface, child_source, child_application) = if same_package {
             let view = self.callee_view(installed_parent, &target.application)?;
             (
-                view,
+                view.package,
+                Arc::new(parent_interface),
                 Source::Installation(context.installation.clone()),
                 target.application.clone(),
             )
-        } else if let Some(found) = self.resolve_actor_installed_callee(
-            actor,
-            &requested_pkg,
-            entrypoint,
-            target.installation.as_deref(),
-            pinned_release.as_deref(),
-        )? {
+        } else if let Some(found) = installed {
+            let iface: Value = serde_json::from_slice(&found.interface).map_err(|_| {
+                refused(
+                    "package_interface_invalid",
+                    "The cached package metadata on this machine is corrupted. Retry the run to refresh it.",
+                )
+            })?;
             let alias = found.alias.clone();
-            (found, Source::Installation(alias), String::new())
+            (
+                found.package,
+                Arc::new(iface),
+                Source::Installation(alias),
+                String::new(),
+            )
         } else if let Some(builtin) = api::builtins::find(&requested_pkg)
             .or_else(|| api::builtins::find_by_application(&target.application))
         {
-            let iface_val = builtin.interface_value();
-            let entry = api::interface::entrypoint(&iface_val, entrypoint).ok_or_else(|| {
+            let cached = builtin.cached_descriptor();
+            let entry = api::interface::entrypoint(&cached.interface, entrypoint).ok_or_else(|| {
                 refused(
                     "invalid_entrypoint",
                     format!("{} has no function called {entrypoint:?}.", builtin.package),
                 )
             })?;
             public_root(entry)?;
-            let iface_bytes = serde_json::to_vec(&iface_val).map_err(io::Error::other)?;
-            let view = Installation {
-                package: builtin.package.to_owned(),
-                release: pinned_release.clone().unwrap_or_default(),
-                interface: iface_bytes,
-                ..Default::default()
-            };
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: pinned_release.unwrap_or_default(),
+                release: if compiled_caller.is_some() { builtin.release.to_owned() } else { pinned_release.unwrap_or_default() },
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
-            (view, src, String::new())
+            (
+                builtin.package.to_owned(),
+                Arc::clone(&cached.interface),
+                src,
+                String::new(),
+            )
         } else if matched_declared_call.is_some() {
-            let view = Installation {
-                package: requested_pkg.clone(),
-                release: pinned_release.clone().unwrap_or_default(),
-                interface: b"{}".to_vec(),
-                ..Default::default()
-            };
             let src = Source::Release {
-                package: requested_pkg,
+                package: requested_pkg.clone(),
                 release: pinned_release.unwrap_or_default(),
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
-            (view, src, String::new())
+            (
+                requested_pkg,
+                Arc::new(serde_json::json!({})),
+                src,
+                String::new(),
+            )
         } else {
             return Err(refused(
                 "child_undeclared",
@@ -2928,8 +3191,6 @@ impl Runs {
                 ),
             ));
         };
-        let callee_interface: Value = serde_json::from_slice(&installed.interface)
-            .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let prefix = format!("{entrypoint}.");
         let mut spec = Spec {
             local_private: self.service.engine.private_storage(parent)?,
@@ -2941,7 +3202,11 @@ impl Runs {
             entrypoint: entrypoint.into(),
             input,
             inputs,
-            models: child_choices(&context.models, &installed.package, &callee_interface, entrypoint),
+            models: if compiled_caller.is_some() {
+                external_choices(&context.models, &installed_package, &callee_interface, entrypoint)
+            } else {
+                child_choices(&context.models, &installed_package, &callee_interface, entrypoint)
+            },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
             verify_plan: context.verify_plan,
@@ -2954,10 +3219,10 @@ impl Runs {
             },
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
-            lane: if installed.package == caller { context.lane.clone() } else { String::new() },
+            lane: if installed_package == caller { context.lane.clone() } else { String::new() },
             priority: effective_priority(
                 context.priority,
-                &installed.package,
+                &installed_package,
                 entrypoint,
                 api::interface::entrypoint(&callee_interface, entrypoint),
             ),
@@ -2978,11 +3243,11 @@ impl Runs {
         // them after its LoRAs: the same LoRA again takes the new strength, and strength 0 drops
         // it. Declaration and data-access validation stay in the existing resolver.
         for choice in passed {
-            let Some(path) = addressed(&choice.parameter, &installed.package, &callee_interface)
+            let Some(path) = addressed(&choice.parameter, &installed_package, &callee_interface)
                 .filter(|path| path.starts_with(&prefix))
             else {
                 if spec.local_private.is_none() {
-                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed.package, choice.parameter);
+                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed_package, choice.parameter);
                 }
                 continue;
             };
@@ -3873,6 +4138,13 @@ mod model_need_tests {
         let predict = |models: &[stored::ModelChoice]| predicted_choices(&installation, "parent", "child", models).unwrap();
         assert!(predict(&models).is_empty());
         assert_eq!(child_choices(&models, "org/other", &interface, "child"), [choice("child.models.model", "external")]);
+        let mut inherited = models.clone();
+        inherited.push(choice("child.models.model", "same-slot-in-parent"));
+        assert_eq!(
+            external_choices(&inherited, "org/other", &interface, "child"),
+            [choice("child.models.model", "external")],
+        );
+        assert!(external_choices(&inherited, "org/else", &interface, "child").is_empty());
         models.push(choice("org/main/child.models.model", "override"));
         assert_eq!(predict(&models), [choice("child.models.model", "override")]);
     }
@@ -4422,7 +4694,6 @@ mod model_need_tests {
             ("_/qwen4", "ask"),
             ("_/qwen4", "caption"),
             ("_/qwen3.5", "ask"),
-            ("_/qwen3.6", "ask"),
         ] {
             assert_eq!(
                 effective_priority(RequestPriority::Interactive, pkg, ep, None),

@@ -1420,7 +1420,7 @@ pub trait RequestHost {
         false
     }
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
-    /// `first_to_host`, the rest stay on the device.
+    /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1428,6 +1428,7 @@ pub trait RequestHost {
         _inputs: &[FastGraphInput<'_>],
         _first_to_host: bool,
         _allow_graph_capture: bool,
+        _next: Option<usize>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -2849,14 +2850,14 @@ impl<'r> Request<'r> {
     }
 
     /// Execute lockstep or speculative native LLM generation over `s` using `model` and `opts`,
-    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows `s` (NOT `req`)
+    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows its arguments (NOT `req`)
     /// and yields committed [`TextDelta`]s as tokens are generated (`f0fb08ccc` §4).
     pub fn generate<'s>(
         &mut self,
         s: &'s mut Session<'r>,
-        prompt: &Tokens,
+        prompt: &'s Tokens,
         model: &'static Lm,
-        opts: &GenerateOptions,
+        opts: &'s GenerateOptions,
     ) -> Generating<'s, 'r> {
         if s.request_nonce != self.request_nonce || s.request_id != self.request_id {
             return Generating::ready(
@@ -5014,7 +5015,11 @@ impl<'r> Request<'r> {
         let cancel_token = h.cancel_token();
         let wait_permit = h.child_wait_permit();
         let dispatcher = h.child_dispatcher();
-        spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit)
+        let child = spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit);
+        match h.artifact_store() {
+            Ok(store) => child.attach_artifacts(&store),
+            Err(_) => child,
+        }
     }
 }
 
@@ -6190,7 +6195,7 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     /// Inject a one-shot speculative failure at `stage` (`"recurrent_rollback"`, `"draft_repair"`,
-    /// ...; out of memory when it ends in `_oom`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
+    /// ...; any of them out of memory with `_oom` after it) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_speculative_repair_fault(self, stage: &'static str) -> Self {
@@ -6744,6 +6749,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &input_map,
             &output_bindings,
             true,
+            None,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -6871,6 +6877,7 @@ impl RequestHost for SessionRequestHost<'_> {
         inputs: &[FastGraphInput<'_>],
         first_to_host: bool,
         allow_graph_capture: bool,
+        next: Option<usize>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -6907,6 +6914,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &input_map,
             &output_bindings,
             allow_graph_capture,
+            next,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -7000,11 +7008,11 @@ impl RequestHost for SessionRequestHost<'_> {
 
     #[cfg(any(test, feature = "test-hooks"))]
     fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()> {
+        let armed = |fault: &mut &str| *fault == stage || fault.strip_suffix("_oom") == Some(stage);
         if let Ok(mut guard) = self.speculative_repair_fault.lock()
-            && guard.is_some_and(|target| target == stage)
+            && let Some(fault) = guard.take_if(armed)
         {
-            *guard = None;
-            if stage.ends_with("_oom") {
+            if fault.ends_with("_oom") {
                 return Err(AuthorError::ResourceExhausted(format!(
                     "injected refusal at stage '{stage}'"
                 )));

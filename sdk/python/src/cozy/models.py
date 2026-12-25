@@ -54,6 +54,9 @@ class ModelSpecMeta(TypedDict):
 
 ModelTarget: TypeAlias = Literal[
     "birefnet/remove_background",
+    "character/crop",
+    "character/look",
+    "character/prepare",
     "flux.3-klein/generate",
     "flux.3-klein/generate_turbo",
     "flux.3-klein/image",
@@ -97,6 +100,9 @@ ModelTarget: TypeAlias = Literal[
 ]
 
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
+CHARACTER_CROP: Final[Literal["character/crop"]] = "character/crop"
+CHARACTER_LOOK: Final[Literal["character/look"]] = "character/look"
+CHARACTER_PREPARE: Final[Literal["character/prepare"]] = "character/prepare"
 FLUX_3_KLEIN_GENERATE: Final[Literal["flux.3-klein/generate"]] = "flux.3-klein/generate"
 FLUX_3_KLEIN_GENERATE_TURBO: Final[Literal["flux.3-klein/generate_turbo"]] = "flux.3-klein/generate_turbo"
 FLUX_3_KLEIN_IMAGE: Final[Literal["flux.3-klein/image"]] = "flux.3-klein/image"
@@ -140,6 +146,9 @@ UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal["upscale-models/upscale_image"]] = "
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     BIREFNET_REMOVE_BACKGROUND,
+    CHARACTER_CROP,
+    CHARACTER_LOOK,
+    CHARACTER_PREPARE,
     FLUX_3_KLEIN_GENERATE,
     FLUX_3_KLEIN_GENERATE_TURBO,
     FLUX_3_KLEIN_IMAGE,
@@ -191,6 +200,39 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "summary": "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
         "runtime": "strassen",
         "output": "image",
+        "internal": False,
+        "aliases": (),
+    },
+    CHARACTER_CROP: {
+        "target": CHARACTER_CROP,
+        "package": "character",
+        "function": "crop",
+        "title": "Character",
+        "summary": "Extract a rectangle from the original image as an image artifact.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": True,
+        "aliases": (),
+    },
+    CHARACTER_LOOK: {
+        "target": CHARACTER_LOOK,
+        "package": "character",
+        "function": "look",
+        "title": "Character",
+        "summary": "Edit an approved character sheet to give the same person a new outfit.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": (),
+    },
+    CHARACTER_PREPARE: {
+        "target": CHARACTER_PREPARE,
+        "package": "character",
+        "function": "prepare",
+        "title": "Character",
+        "summary": "Build a turnaround, expression sheet and description from photos of one person.",
+        "runtime": "strassen",
+        "output": "multi",
         "internal": False,
         "aliases": (),
     },
@@ -364,7 +406,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "orbit",
         "function": "orbit",
         "title": "Orbit",
-        "summary": "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.",
+        "summary": "Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -642,6 +684,32 @@ class BirefnetRemoveBackgroundRequest(TypedDict, total=False):
     image: MediaInput
     output_mode: Literal["rgba", "white", "mask"]
     output_format: Literal["webp", "png"]
+
+
+class CharacterCropRequest(TypedDict, total=False):
+    """Request payload for `character/crop` [internal]: Extract a rectangle from the original image as an image artifact."""
+
+    image: MediaInput
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+class CharacterLookRequest(TypedDict, total=False):
+    """Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit."""
+
+    body: MediaInput
+    face: MediaInput
+    instruction: str
+    seed: int | None
+
+
+class CharacterPrepareRequest(TypedDict, total=False):
+    """Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person."""
+
+    images: Sequence[MediaInput]
+    seed: int | None
 
 
 class Flux3KleinGenerateRegionsItem(TypedDict, total=False):
@@ -944,7 +1012,7 @@ class MinimaxH3ImageQuantizeRequest(TypedDict, total=False):
 
 
 class OrbitOrbitRequest(TypedDict, total=False):
-    """Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions."""
+    """Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began."""
 
     prompt: PromptInput
     aspect_ratio: str | None
@@ -1475,6 +1543,112 @@ class BirefnetModels:
         """Invoke `birefnet/remove_background`."""
         return self._client.run(
             BIREFNET_REMOVE_BACKGROUND,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class CharacterModels:
+    """Typed endpoint helpers for `_/character`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def crop(
+        self,
+        request: CharacterCropRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/crop`."""
+        return self._client.run(
+            CHARACTER_CROP,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def look(
+        self,
+        request: CharacterLookRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/look`."""
+        return self._client.run(
+            CHARACTER_LOOK,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def prepare(
+        self,
+        request: CharacterPrepareRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/prepare`."""
+        return self._client.run(
+            CHARACTER_PREPARE,
             request,
             project=project,
             on=on,
@@ -2899,6 +3073,7 @@ class CozyModels:
 
     def __init__(self, client: CozyClient) -> None:
         self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
+        self.character: Final[CharacterModels] = CharacterModels(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
@@ -2923,6 +3098,13 @@ __all__: list[str] = [
     "BIREFNET_REMOVE_BACKGROUND",
     "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
+    "CHARACTER_CROP",
+    "CHARACTER_LOOK",
+    "CHARACTER_PREPARE",
+    "CharacterCropRequest",
+    "CharacterLookRequest",
+    "CharacterModels",
+    "CharacterPrepareRequest",
     "CozyModels",
     "FLUX_3_KLEIN_GENERATE",
     "FLUX_3_KLEIN_GENERATE_TURBO",
