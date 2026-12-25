@@ -300,6 +300,12 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
         assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
     }
     assert!(some.keeps_experts_in_ram());
+    // They wait there while their layers are streamed, and need not once all are on the card.
+    for (streamed, left) in [(true, experts), (false, 0)] {
+        some.experts_streamed = streamed;
+        some.keep_experts(whole.expert_weights());
+        assert_eq!((counted(), some.expert_copies().unwrap().len()), (before + left, 0));
+    }
 }
 
 /// Fails if the lack is only noticed when a step loads its weights as if it had what it asked for.
