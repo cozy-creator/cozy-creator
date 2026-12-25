@@ -211,7 +211,7 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
         let mut fields = asked.fields.clone();
         declared_checked(Some(asked.tool.as_str()), said.as_deref(), &mut fields)?;
         if let Some(value) = fields.get(format::VIDEO_TIMELINE) {
-            super::video_timeline::check(folder, said.as_deref(), value)?;
+            super::video_timeline::check(folder, said.as_deref(), value, None)?;
         }
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
         let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
@@ -673,7 +673,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             && (fields.contains_key(format::VIDEO_TIMELINE) || fields.contains_key(format::NODE_KIND) || asked.tool.is_some())
         {
             let view = super::nodes::view(held, &folder.lock()?, folder);
-            super::video_timeline::check(folder, Some(&view.kind), value)?;
+            super::video_timeline::check(folder, Some(&view.kind), value, written.get(&name).and_then(|b| b.get(format::VIDEO_TIMELINE)))?;
         }
         warnings.extend(said);
         folder.edit(|now| {
