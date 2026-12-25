@@ -1648,8 +1648,8 @@ fn locked(root: &FsPath) -> Error {
     if !left_open(root).is_empty() {
         return Error::new(Kind::Conflict, "project_locked", "the project isn't locked yet: its files are still open from before Cozy last started").remedy("Lock it, then unlock it again.").next("cozy vault lock");
     }
-    Error::new(Kind::Conflict, "project_locked", "the project is locked")
-        .next("cozy vault unlock")
+    let said = if all_encrypted(root) { "the project is locked" } else { "the project is closed, but not everything in its folder is encrypted" };
+    Error::new(Kind::Conflict, "project_locked", said).next("cozy vault unlock")
 }
 
 /// Where the project a request names is. One whose folder moved while it was unlocked locks first.
@@ -1795,7 +1795,8 @@ fn status(root: &FsPath) -> VaultStatus {
     let left = state == "locked" && !left_open(root).is_empty();
     if left { state = "locking"; }
     // An open project is open, whatever its last storage change left (`kept`).
-    if receipt_path(root).exists() && (converting(root) || !matches!(state, "locking" | "unlocked") && !(state == "locked" && all_encrypted(root))) {
+    let unfinished = receipt_path(root).exists() && (converting(root) || !matches!(state, "locking" | "locked" | "unlocked"));
+    if unfinished || state == "locked" && !all_encrypted(root) {
         state = "storage_update_required";
         view = None;
         expires = None;
@@ -1961,9 +1962,9 @@ fn retire_orphaned_views(root: &FsPath) -> Result<(), Error> {
     retire_views(root, |view| set_aside(root, view, KeptCopy::opened))
 }
 
-/// The same at a start, unless its folder is a copy with an open project's files in it: those wait until someone opens it.
-fn retire_views_at_start(root: &FsPath) {
-    if copied_open(root).is_empty() { let _ = retire_orphaned_views(root); }
+/// The same with nobody there to unlock it. The files of an open project that a copy brought stay then: only its keys take them in.
+fn retire_empty_views(root: &FsPath) -> Result<(), Error> {
+    if copied_open(root).is_empty() { retire_orphaned_views(root) } else { Ok(()) }
 }
 
 /// The files a copy of a project's folder has where the view was mounted, if it was made while the project was open.
@@ -2028,13 +2029,19 @@ fn on_table(view: &FsPath) -> bool {
 fn end_left_open(root: &FsPath) -> Result<(), Error> {
     let left = left_open(root);
     for view in &left {
-        project_mount::end_left(view).map_err(|why| match why {
+        end_left(view).map_err(|why| match why {
             project_mount::Error::Busy(_) => Error::new(Kind::Conflict, "project_busy", format!("{} still has a file of the project open", using(view))).remedy("Close it, then lock the project again.").next("cozy vault lock"),
             other => provider(other),
         })?;
     }
-    if !left.is_empty() && let Some(id) = project_id(root) { crate::events::project_vault(&id, "locked"); }
+    if !left.is_empty() && let Some(id) = project_id(root) { crate::events::project_vault(&id, &status(root).state); }
     Ok(())
+}
+
+fn end_left(view: &FsPath) -> project_mount::Result<()> {
+    #[cfg(test)]
+    if locking_tests::ENDS.lock().unwrap().contains(view) { locking_tests::ON_TABLE.lock().unwrap().remove(view); return Ok(()); }
+    project_mount::end_left(view)
 }
 
 /// Retire only empty, detached runtime folders from earlier Calcifer versions.
@@ -2302,7 +2309,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
                     let _ = fs::remove_file(&record.socket_path);
                 }
                 if valid_record_paths(record) && held(&record.root).is_none() {
-                    retire_views_at_start(&record.root);
+                    let _ = retire_empty_views(&record.root);
                 }
             };
             if !valid_record_paths(&record) || !safe_socket_path(&mounts_dir, &record.socket_path) {
@@ -2544,7 +2551,7 @@ pub(super) fn scrub_index(api: &Api, project: &crate::state::KnownProject, wait:
     }
     if locked() {
         if let Err(e) = api.calcifer.store().project_locked(&project.id, root) { tracing::warn!("{}: {e}", root.display()); }
-        retire_views_at_start(root);
+        let _ = retire_empty_views(root);
     }
     true
 }
@@ -3197,6 +3204,8 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
         let prev_held = session.timer.held();
         let next_held = work.map_or(Hold::Nothing, |work| work.held);
         session.timer.hold(next_held);
+        // Its idle time begins again as the last of it ends, for what serves its view too.
+        if prev_held == Hold::Working { session.active_ms = super::now_ms(); }
         if let Some(work) = work.filter(|_| !session.closing) {
             session.active_ms = super::now_ms();
             if session.idle > 0 { say(&root, "held", || format!("its idle clock is held by {}", work.why)); }
@@ -3507,11 +3516,12 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
 /// A lock's answer once the project is locked: what it ended may still have been settling, and the vault clock locks it after that. Past
 /// `LOCK_FORCE` that's forced, so it ends.
 pub(super) fn once_locked(root: &FsPath, mut changed: VaultChanged) -> Result<VaultChanged, Error> {
-    if changed.vault.state == "locked" { return Ok(changed); }
-    stirred_until(Instant::now() + LOCK_FORCE + LOCK_DRAIN, || status(root).state != "locking");
-    changed.vault = status(root);
+    if changed.vault.state != "locked" {
+        stirred_until(Instant::now() + LOCK_FORCE + LOCK_DRAIN, || status(root).state != "locking");
+        changed.vault = status(root);
+    }
     Err(match changed.vault.state.as_str() {
-        "locked" => return Ok(changed),
+        "locked" => return readable_beside(root).map_or(Ok(changed), Err),
         "locking" => Error::new(Kind::Conflict, "project_busy", used_by(root).unwrap_or_else(|| "The project isn't locked yet: something still uses it.".into())),
         "storage_update_required" if held(root).is_none() && !converting(root) => return Err(storage_pending(root)),
         _ => Error::new(Kind::Conflict, "project_unlocked", "The project isn't locked: it was unlocked again while this lock waited."),
@@ -3667,7 +3677,7 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
 }
 
 fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Progress, transition: &ProjectTransition) -> Result<VaultChanged, Error> {
-    recover_under_guards(root, true)?;
+    recover_under_guards(root, ask.action != "lock")?;
     require_transition_ready(root, &ask.action)?;
     if ask.action == "encrypt" && encrypted(root) {
         return Err(Error::new(Kind::Conflict, "project_encrypted", "the project is already encrypted"));
@@ -3780,7 +3790,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         "lock" => {
             if !encrypted(root) { return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked")); }
             // Locking a locked project is a no-op, after retiring what a dead Calcifer's views left.
-            if held(root).is_some() { close(api, root, transition)?; } else { end_left_open(root)?; retire_orphaned_views(root)?; }
+            if held(root).is_some() { take_in_before_lock(api, root, progress); close(api, root, transition)?; } else { end_left_open(root)?; if let Err(why) = mark_own_projects(api, root) { not_in_yet(root, &why); } retire_empty_views(root)?; }
         }
         "passphrase" | "recovery" => {
             let session = held(root).ok_or_else(|| locked(root))?;
@@ -3812,6 +3822,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         }
         _ => return Err(Error::new(Kind::Usage, "vault_action", "unknown local vault action")),
     }
+    if matches!(ask.action.as_str(), "encrypt" | "unlock") && let Err(why) = take_in(api, root, progress) { not_in_yet(root, &why); }
     if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate" | "passphrase" | "recovery") {
         let recorded = project_id(root).or_else(|| plain_project_id(root)).ok_or_else(|| error("vault_identity", "the changed project has no verified identity")).and_then(|id| {
             // A conversion replaced the view its runs were owned under: the next open owns them again.
@@ -4238,6 +4249,23 @@ fn internal_target(record: &Conversion) -> Result<bool, Error> {
         && record.backing_id.is_some_and(|expected| directory_id(&record.root.join(BACKING)).ok() == Some(expected)))
 }
 
+/// Whether the change can end with its project closed: its source is gone already, or nothing was written to the replacement since it was
+/// read back, each of its files having last changed before its receipt did.
+fn ends_closed(record: &Conversion) -> Result<bool, Error> {
+    if record.copied { return Ok(false); }
+    if emptied(&record.saved)? { return Ok(true); }
+    if record.target_files.is_empty() { return Ok(false); }
+    let since = platform::durable::changed(&receipt_path(&record.root)).map_err(provider)?;
+    for (path, held) in &record.target_files {
+        let at = record.root.join(path);
+        if !exists(&at)? { return Ok(false); }
+        // The keybag itself was moved there.
+        let kept = if path == FsPath::new(KEYBAG_FILE) { hash(&at)? == *held } else { platform::durable::changed(&at).map_err(provider)? <= since };
+        if !kept { return Ok(false); }
+    }
+    Ok(true)
+}
+
 /// Project-contained transitions never rename the project root. A crash can
 /// leave members in either owned subdirectory; it cannot strand another project
 /// beside the directory the user copies or deletes.
@@ -4299,8 +4327,9 @@ fn recover_internal(record: &Conversion) -> Result<(), Error> {
     }
 
     if internal_target(record)? {
-        // Open, it no longer needs its source. Locked, it keeps it until someone opens it.
-        if record.verified && held(&record.root).is_some() && let Err(why) = finish_conversion(&record.root) {
+        // Open or unused, it no longer needs its source. Used and locked again, it keeps it until someone opens it. With its source gone,
+        // the receipt goes at once: it names the source's files.
+        if record.verified && (held(&record.root).is_some() || ends_closed(record)?) && let Err(why) = finish_conversion(&record.root) {
             once(&record.root, "conversion", &why.code, || format!("{}: its last storage change isn't cleaned up yet: {}", record.root.display(), why.message));
         }
         return Ok(());
@@ -4431,7 +4460,8 @@ fn recover(root: &FsPath, opening: bool) -> Result<(), Error> {
     // Now or not at all: it runs inside `view`, under its caller's own read of the project, and an operation going recovers it itself.
     let Some(_operation) = operating_now(root) else { return Ok(()) };
     let Some(_access) = try_transition(root) else { return Ok(()) };
-    recover_under_guards(root, opening)
+    // In one that's open already, what a copying left waits for its lock, which takes it in.
+    recover_under_guards(root, opening && held(root).is_none())
 }
 
 /// Called only while this root's operation mutex and exclusive ACCESS are owned.
@@ -4470,15 +4500,17 @@ fn finish_conversion(root: &FsPath) -> Result<(), Error> {
     if keybag.key_id != record.key_id { return Err(error("vault_recovery", "replacement keybag does not match the verified conversion")); }
     verify_owned_directories(&record)?;
     if record.internal {
-        let view = work_view(root)?;
-        if !record.verified || record.copied {
+        // Locked, nothing can be read in it. Its files are still those that were.
+        let closed = held(root).is_none() && record.verified && ends_closed(&record)?;
+        let view = if closed { None } else { Some(work_view(root)?) };
+        if let Some(view) = view.as_ref().filter(|_| !record.verified || record.copied) {
             // An earlier build's or a copy's: verified only now, if nothing has used the project yet.
-            let holds = record.verified || match snapshot_holds(&view, true) { Err(_) if record.copied => false, held => held? };
+            let holds = record.verified || match snapshot_holds(view, true) { Err(_) if record.copied => false, held => held? };
             if !holds || record.copied && !only_its_source(&record) { return Err(unverified(&record.saved)); }
             (record.verified, record.copied) = (true, false);
             save_conversion(&record)?;
         }
-        if super::kept_identity(&view).is_none_or(|(id, _)| id != keybag.project_id) {
+        if view.is_some_and(|view| super::kept_identity(&view).is_none_or(|(id, _)| id != keybag.project_id)) {
             return Err(error("vault_identity", format!("the project's database can't be read; the original is kept at {}", record.saved.display())));
         }
     }
@@ -4500,7 +4532,7 @@ fn finish_conversion(root: &FsPath) -> Result<(), Error> {
         // This private, already-verified manifest is harmless if a crash leaves
         // it behind. Retire the public intent first so recovery cannot require
         // a manifest that was removed just before its receipt.
-        let _ = fs::remove_file(work_view(root)?.join(TRANSITION_VERIFY));
+        if let Ok(view) = work_view(root) { let _ = fs::remove_file(view.join(TRANSITION_VERIFY)); }
     }
     platform::durable::sync_dir(root.parent().ok_or_else(|| error("vault_root", "project has no parent"))?).map_err(provider)
 }
@@ -4591,8 +4623,15 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     let side = record.settled.or_else(|| order.into_iter().find(whole)).or_else(|| order.into_iter().find(|side| opens(*side, &[&homes[*side]]))).ok_or_else(unopenable)?;
     if side == 0 {
         for (path, empty) in outdated(&homes[0], &lists[0], keys[0].is_some())? {
-            set_apart(&homes[0].join(&path), &homes[0], &path)?;
-            if let Some(empty) = empty { platform::durable::replace(&homes[0].join(&path), &empty, 0o600).map_err(provider)?; }
+            let at = homes[0].join(&path);
+            let Some(empty) = empty else { set_apart(&at, &homes[0], &path)?; continue };
+            // Never missing from where it was, wherever this stops.
+            let copy = apart(&homes[0], &path)?;
+            step()?;
+            fs::copy(&at, &copy).map_err(io)?;
+            sync_tree(&homes[0].join(TWICE))?;
+            step()?;
+            platform::durable::replace(&at, &empty, 0o600).map_err(provider)?;
         }
     }
     let (mut checked, mut other) = (!lists[side].is_empty(), vec![]);
@@ -4649,21 +4688,33 @@ fn gather(home: &FsPath, root: &FsPath, path: &FsPath, known: &BTreeMap<&FsPath,
 
 /// Moves `from` to [`TWICE`] in its side's folder `home`, as `path` of the project.
 fn set_apart(from: &FsPath, home: &FsPath, path: &FsPath) -> Result<(), Error> {
-    let mut to = FsPath::new(TWICE).join(path);
-    while exists(&home.join(&to))? { to.as_mut_os_string().push("-2"); }
-    place(from, home, &to)
+    let to = apart(home, path)?;
+    step()?;
+    fs::rename(from, to).map_err(io)
 }
 
-/// Moves `from` to `path` in `home`, with the folders on the way to it. None of those may be a link.
+/// Where [`set_apart`] puts it, its folder made.
+fn apart(home: &FsPath, path: &FsPath) -> Result<PathBuf, Error> {
+    let mut to = FsPath::new(TWICE).join(path);
+    while exists(&home.join(&to))? { to.as_mut_os_string().push("-2"); }
+    way(home, &to)
+}
+
 fn place(from: &FsPath, home: &FsPath, path: &FsPath) -> Result<(), Error> {
+    let to = way(home, path)?;
+    step()?;
+    fs::rename(from, to).map_err(io)
+}
+
+/// `path` in `home`, with the folders on the way to it made. None of those may be a link.
+fn way(home: &FsPath, path: &FsPath) -> Result<PathBuf, Error> {
     let mut on = home.to_owned();
     for part in path.parent().into_iter().flat_map(FsPath::components) {
         on.push(part);
         if !exists(&on)? { fs::create_dir(&on).map_err(io)?; }
         else if !fs::symlink_metadata(&on).map_err(io)?.is_dir() { return Err(no_storage(&on)); }
     }
-    step()?;
-    fs::rename(from, home.join(path)).map_err(io)
+    Ok(home.join(path))
 }
 
 /// Adds the files at or below `at`, a place of the project's storage. There, a copy may have only files and folders.
@@ -4701,7 +4752,8 @@ fn outdated(home: &FsPath, files: &[(PathBuf, [u8; 32])], encrypted: bool) -> Re
     }
     for file in files {
         let mut logs = vec![];
-        for end in ["-wal", "-shm", "-journal"] {
+        // Not a log's index (`-shm`), which a look at the database leaves too: whoever opens it first makes that anew.
+        for end in ["-wal", "-journal"] {
             let mut log = file.0.clone();
             log.as_mut_os_string().push(end);
             let empty = match listed.get(&*log) { Some(file) => was_empty(home, file, 0)?, None => None };
@@ -4846,7 +4898,7 @@ fn put_aside(root: &FsPath, from: &FsPath, files: &[(PathBuf, [u8; 32])], part: 
     if !holds_files(from)? { return remove_folders(from); }
     if !files.is_empty() { keep_lacks(from, Lacks::of(from, files, vec![]))?; }
     let unencrypted = ![from.to_owned(), from.join(TWICE)].iter().any(|at| at.join(KEYBAG_FILE).exists() || at.join(BACKING).exists());
-    set_aside(root, from, |path, id| KeptCopy { path, unencrypted, opened: false, part, id })
+    set_aside(root, from, |path, id| KeptCopy::new(path, id, unencrypted, part))
 }
 
 /// Moves `from`, a copy of the project inside its folder, out beside it, only this user's to read, and records it as the `copy` it is.
@@ -4863,6 +4915,7 @@ fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> K
         number += 1;
         copy.path = parent.join(format!("{}-{kind}-copy-{number}", name.to_string_lossy()));
     }
+    copy.of = Some(directory_id(root)?);
     let aside = copy.path.clone();
     // First, so that no stop and no lost reply leaves a copy the person isn't told of.
     let mut copies = kept(root);
@@ -4876,9 +4929,11 @@ fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> K
     platform::durable::sync_dir(root).map_err(provider)
 }
 
-/// A copy of the project that was inside its folder, moved out beside it by [`set_aside`].
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A copy of the project that was inside its folder, moved out beside it by [`set_aside`]. A readable one goes into the encrypted
+/// project from there ([`take_in`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct KeptCopy {
+    /// Taken in, its path in the project.
     path: PathBuf,
     unencrypted: bool,
     /// Of its open files, made with a copy of its folder; else from before a storage change.
@@ -4888,10 +4943,47 @@ struct KeptCopy {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     part: bool,
     id: [u64; 2],
+    /// The folder of the project it's of. A copy of that has this record too, but this isn't the copy's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    of: Option<[u64; 2]>,
+    /// Being taken in: its path in the project, and whether all of it is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    into: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    whole: bool,
+    /// Why it couldn't be taken in as the project was last opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stays: Option<String>,
+    /// Somebody has opened it as a project of its own since ([`mark_own_projects`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    own: bool,
 }
 
 impl KeptCopy {
-    fn opened(path: PathBuf, id: [u64; 2]) -> Self { Self { path, unencrypted: true, opened: true, part: false, id } }
+    fn new(path: PathBuf, id: [u64; 2], unencrypted: bool, part: bool) -> Self {
+        Self { path, unencrypted, opened: false, part, id, of: None, into: None, whole: false, stays: None, own: false }
+    }
+
+    fn opened(path: PathBuf, id: [u64; 2]) -> Self { Self { opened: true, ..Self::new(path, id, true, false) } }
+
+    fn is_in(&self) -> bool { self.path.is_relative() }
+
+    /// Whether its places in the project are folders of their own in [`TAKEN_IN`]: the record may have come with the project's folder.
+    fn sound(&self) -> bool {
+        let inside = |path: &PathBuf| path.parent() == Some(FsPath::new(TAKEN_IN)) && path.file_name().is_some();
+        self.into.as_ref().is_none_or(inside) && (self.path.is_absolute() || inside(&self.path))
+    }
+
+    /// Where it is if it's readable and the encrypted project's to take in.
+    fn to_take_in(&self, root: &FsPath) -> Option<PathBuf> { if self.own { None } else { self.readable_at(root) } }
+
+    fn readable_at(&self, root: &FsPath) -> Option<PathBuf> {
+        if !self.unencrypted || !encrypted(root) { return None; }
+        let found = self.found(root).filter(|at| at.file_name().is_some_and(|name| name.to_string_lossy().contains("-unencrypted-copy")))?;
+        let own = self.of.map_or(found.parent() == root.parent(), |[_, of]| directory_id(root).is_ok_and(|[_, id]| id == of));
+        // One found elsewhere than it was put was moved or copied with the project.
+        (own || found != self.path).then_some(found)
+    }
 
     /// What it is.
     fn what(&self) -> &'static str { if self.opened { COPIED_OPEN } else if self.part { COPIED_PART } else { earlier(self.unencrypted) } }
@@ -4899,12 +4991,13 @@ impl KeptCopy {
     /// Where it is now: where it was put, or still beside the project if the folder they share has moved. It's the folder moved
     /// there, or, both of them copied to another disk, one that holds this project; any other of its name isn't it.
     fn found(&self, root: &FsPath) -> Option<PathBuf> {
+        if self.is_in() { return None; }
         let project = |at: &FsPath| project_id(at).or_else(|| plain_project_id(at));
         let beside = self.path.file_name().map(|name| root.with_file_name(name));
-        [Some(self.path.clone()), beside].into_iter().flatten().find(|path| match exists(path) {
+        [beside, Some(self.path.clone())].into_iter().flatten().find(|path| match exists(path) {
             // Encrypted, it's no longer an unencrypted copy, or never was this one.
             Ok(there) => there && !(self.unencrypted && encrypted(path))
-                && (directory_id(path).ok() == Some(self.id) || project(path).is_some_and(|id| project(root) == Some(id))),
+                && (directory_id(path).is_ok_and(|[_, id]| id == self.id[1]) || project(path).is_some_and(|id| project(root) == Some(id))),
             // One that can't be looked at may be there.
             Err(_) => true,
         })
@@ -4912,29 +5005,254 @@ impl KeptCopy {
 
     /// Not where it was put, in a folder that can be looked in: a disk that isn't there now may still hold it.
     fn gone(&self, root: &FsPath) -> bool {
+        if self.is_in() { return work_view(root).is_ok_and(|view| !exists(&view.join(&self.path)).unwrap_or(true)); }
+        // The next opening says that it's in.
+        if self.whole { return false; }
         self.found(root).is_none() && self.path.parent().is_some_and(FsPath::is_dir)
     }
 }
 
 fn kept(root: &FsPath) -> Vec<KeptCopy> {
     let records: Vec<serde_json::Value> = read_record(&root.join(KEPT_COPIES)).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-    records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).collect()
+    records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).filter(KeptCopy::sound).collect()
 }
 
 fn keep(root: &FsPath, copies: &[KeptCopy]) -> Result<(), Error> {
+    step()?;
     let path = root.join(KEPT_COPIES);
     if copies.is_empty() { return fs::remove_file(path).map_err(io); }
     let bytes = serde_json::to_vec(copies).map_err(|why| error("vault_recovery", why))?;
     platform::durable::replace(&path, &bytes, 0o600).map_err(provider)
 }
 
+/// Where what was readable beside an encrypted project goes in it.
+const TAKEN_IN: &str = "kept-copies";
 const COPIED_OPEN: &str = "an unencrypted copy of the project's files, copied with its folder while it was open";
 const COPIED_PART: &str = "part of a storage change that was going as this folder was copied";
 
-/// The files that came with a copy of the project's folder made while it was open, still in it. Opening it moves them out.
+/// Marks the copies somebody has opened as projects of their own since: they're in use, unencrypted, and nothing Cozy left there.
+fn mark_own_projects(api: &Api, root: &FsPath) -> Result<(), Error> {
+    let (mut copies, mut changed) = (kept(root), false);
+    for copy in &mut copies {
+        let own = is_own(api, root, copy)?;
+        changed |= std::mem::replace(&mut copy.own, own) != own;
+    }
+    if changed { keep(root, &copies)?; }
+    Ok(())
+}
+
+fn is_own(api: &Api, root: &FsPath, copy: &KeptCopy) -> Result<bool, Error> {
+    let Some(at) = copy.readable_at(root) else { return Ok(false) };
+    let projects = api.calcifer.store().known_projects().map_err(|why| error("vault_index", why))?;
+    let this = project_id(root);
+    Ok(projects.iter().any(|project| project.path == at && this.as_ref() != Some(&project.id)) || this.zip(plain_project_id(&at)).is_some_and(|(this, other)| this != other))
+}
+
+/// Takes what's readable beside the project into it, now that it's open. All of a copy goes in and onto the disk before any of it goes
+/// outside, each file once the one in the project reads the same. One that was stopped goes on here, and one that can't go in stays and
+/// says why ([`kept_copies`]).
+fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Error> {
+    mark_own_projects(api, root)?;
+    let view = work_view(root)?;
+    let (mut copies, mut at) = (kept(root), 0);
+    while at < copies.len() {
+        if let Some(from) = copies[at].to_take_in(root) {
+            progress.phase("copying");
+            stay_open(root);
+            if let Err(why) = move_in(api, root, &view, &from, &mut copies, at, progress) {
+                copies[at].stays = Some(why.message.clone());
+                keep(root, &copies)?;
+            }
+        } else if copies[at].whole && (copies[at].own || copies[at].found(root).is_none()) {
+            let left = copies[at].readable_at(root);
+            all_in(root, &mut copies, at, left.as_deref())?;
+        }
+        at += 1;
+    }
+    Ok(())
+}
+
+/// Holds the project at `root` open for a copying in it, past its limits: that's work going. The clock looks again when it's done ([`look`]).
+fn stay_open(root: &FsPath) {
+    let Some(session) = held(root) else { return };
+    let mut session = session.lock().expect("vault session");
+    session.timer.hold(Hold::Working);
+    sync_supervisor(root, &mut session, true);
+}
+
+/// The same before a lock takes the keys away, for what a copying left in the folder while the project was open. The project is locked
+/// without what can't go in, and the lock's answer names that ([`readable_beside`]).
+fn take_in_before_lock(api: &Api, root: &FsPath, progress: &mut Progress) {
+    let took = copied_open(root).iter().try_for_each(|view| set_aside(root, view, KeptCopy::opened))
+        .and_then(|()| stray_parts(root).iter().filter(|part| readable_part(part)).try_for_each(|part| put_aside(root, part, &[], true)))
+        .and_then(|()| take_in(api, root, progress));
+    if let Err(why) = took { not_in_yet(root, &why); }
+}
+
+fn not_in_yet(root: &FsPath, why: &Error) {
+    once(root, "taking in", &why.code, || format!("{}: what is readable beside it isn't in it yet: {}", root.display(), why.message));
+}
+
+fn move_in(api: &Api, root: &FsPath, view: &FsPath, from: &FsPath, copies: &mut Vec<KeptCopy>, at: usize, progress: &mut Progress) -> Result<(), Error> {
+    let mut files = vec![];
+    files_to_keep(from, FsPath::new(""), &mut files)?;
+    // What shows whose it is goes last.
+    files.sort_by_key(|(path, _)| path == FsPath::new(super::db::DB));
+    let into = match &copies[at].into {
+        Some(into) => into.clone(),
+        None => {
+            let name = from.file_name().ok_or_else(|| error("vault_root", "a copy has no name"))?.to_string_lossy();
+            let mut into = FsPath::new(TAKEN_IN).join(&*name);
+            let mut number = 1;
+            while exists(&view.join(&into))? {
+                number += 1;
+                into = FsPath::new(TAKEN_IN).join(format!("{name}-{number}"));
+            }
+            copies[at].into = Some(into.clone());
+            keep(root, copies)?;
+            into
+        }
+    };
+    let to = view.join(&into);
+    // Cozy makes only folders and files there.
+    if exists(&view.join(TAKEN_IN))? && !fs::symlink_metadata(view.join(TAKEN_IN)).map_err(io)?.is_dir() || storage_files(&to, &mut vec![]).is_err() {
+        return Err(error("vault_copy_link", format!("{TAKEN_IN} in the project has a link in it")));
+    }
+    let take_back = || {
+        let _ = fs::remove_dir_all(&to);
+        let _ = fs::remove_dir(view.join(TAKEN_IN));
+    };
+    let copying = !copies[at].whole;
+    if copying {
+        if let Err(why) = copy_in(from, &to, &files, progress).and_then(|()| platform::durable::sync_dir(view).map_err(provider)) {
+            // Outside it's all there still.
+            take_back();
+            return Err(why);
+        }
+        copies[at].whole = true;
+        keep(root, copies)?;
+    }
+    // Held, nobody opens it as a project any more, which waits for this or is known by now. Without it, somebody reads it.
+    let alone = try_transition(from);
+    copies[at].own = is_own(api, root, &copies[at])?;
+    let goes = alone.is_some() && !copies[at].own;
+    let mut removed = goes && files.is_empty();
+    for (path, _) in files.iter().filter(|_| goes) {
+        if !same(&from.join(path), &to.join(path))? { continue; }
+        step()?;
+        fs::remove_file(from.join(path)).map_err(io)?;
+        removed = true;
+    }
+    if copying && !removed {
+        // Outside it's all there still, and may be another by now. Of one that was whole before, a part can be in the project alone.
+        copies[at].whole = false;
+        keep(root, copies)?;
+        take_back();
+        if copies[at].own { return Ok(()); }
+    }
+    if alone.is_none() && !copies[at].own || copying && !removed { return Err(error("vault_copy_changing", "its files are in use")); }
+    if goes { remove_emptied(from, FsPath::new(""))?; }
+    step()?;
+    all_in(root, copies, at, Some(from).filter(|_| exists(from).unwrap_or(true)))
+}
+
+/// All of a copy is in the project. What was changed outside since, or is in use there, is a copy of its own: what's `left`.
+fn all_in(root: &FsPath, copies: &mut Vec<KeptCopy>, at: usize, left: Option<&FsPath>) -> Result<(), Error> {
+    let left = left.map(directory_id).transpose()?;
+    let Some(path) = copies[at].into.take() else { return Ok(()) };
+    let rest = KeptCopy { whole: false, stays: None, ..copies[at].clone() };
+    copies[at] = KeptCopy { path, own: false, ..rest.clone() };
+    if let Some(id) = left { copies.push(KeptCopy { id, ..rest }); }
+    keep(root, copies)
+}
+
+/// Removes the folder `within` of a copy, with what Cozy makes again. One that has anything else in it stays.
+fn remove_emptied(copy: &FsPath, within: &FsPath) -> Result<(), Error> {
+    for entry in fs::read_dir(copy.join(within)).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let (path, kind) = (within.join(entry.file_name()), entry.file_type().map_err(io)?);
+        if made_again(&path) && kind.is_dir() { fs::remove_dir_all(entry.path()).map_err(io)?; }
+        else if kind.is_dir() { remove_emptied(copy, &path)?; }
+        else if made_again(&path) { fs::remove_file(entry.path()).map_err(io)?; }
+    }
+    match fs::remove_dir(copy.join(within)) {
+        Err(why) if why.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(io(why)),
+        _ => Ok(()),
+    }
+}
+
+/// Puts the `files` of `from` that aren't in `to` yet there, onto the disk, if they fit on it.
+fn copy_in(from: &FsPath, to: &FsPath, files: &[(PathBuf, u64)], progress: &mut Progress) -> Result<(), Error> {
+    let mut missing = vec![];
+    for (path, bytes) in files { if !same(&from.join(path), &to.join(path))? { missing.push((path, *bytes)); } }
+    progress.begin_inventory();
+    for (path, bytes) in &missing { progress.plan_file((*path).clone(), *bytes); }
+    progress.inventory_done();
+    fs::create_dir_all(to).map_err(io)?;
+    let (needs, free) = (missing.iter().map(|(_, bytes)| bytes).sum::<u64>(), platform::durable::space(to).map_err(provider)?.free);
+    // Encrypted, they're a little larger, and the disk isn't filled up.
+    if needs > free / 10 * 9 {
+        return Err(error("vault_copy_space", format!("the disk hasn't enough space: it takes {} MB, and {} MB are free", needs.div_ceil(1_000_000), free / 1_000_000)));
+    }
+    for (path, _) in missing {
+        step()?;
+        let target = to.join(path);
+        fs::create_dir_all(target.parent().unwrap_or(to)).map_err(io)?;
+        // By the handle that wrote it: that one is told if the disk refused a part.
+        copy_file(&from.join(path), &target, progress)?.sync_all().map_err(io)?;
+        progress.file_done();
+    }
+    sync_tree(to)?;
+    platform::durable::sync_dir(to.parent().unwrap_or(to)).map_err(provider)
+}
+
+/// The files of a copy beside the project, by their paths in it, with their sizes: all but what Cozy makes again.
+fn files_to_keep(copy: &FsPath, within: &FsPath, files: &mut Vec<(PathBuf, u64)>) -> Result<(), Error> {
+    for entry in fs::read_dir(copy.join(within)).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let (path, kind) = (within.join(entry.file_name()), entry.file_type().map_err(io)?);
+        if made_again(&path) { continue; }
+        if kind.is_dir() { files_to_keep(copy, &path, files)?; }
+        else if kind.is_file() { files.push((path, entry.metadata().map_err(io)?.len())); }
+        // Without its name: the reason is kept beside the project.
+        else { return Err(error("vault_file_type", "there's a link or another special file in it")); }
+    }
+    Ok(())
+}
+
+/// Whether both are files that hold the same.
+fn same(one: &FsPath, other: &FsPath) -> Result<bool, Error> {
+    Ok(exists(other)? && fs::symlink_metadata(other).map_err(io)?.is_file() && hash(one)? == hash(other)?)
+}
+
+/// What a write of the project's database or its log left at `path` as it was cut short (`durable::replace`): the old file is still there.
+fn cut_short(path: &FsPath) -> bool {
+    path.components().count() == 1 && path.to_str().and_then(|name| name.strip_prefix('.')).is_some_and(|name| name.starts_with(super::db::DB) && name.ends_with(".tmp"))
+}
+
+/// Whether Cozy makes the file at `path` in a project again: its caches, what this computer keeps in an open one, and a write cut short.
+fn made_again(path: &FsPath) -> bool {
+    use api::machine::project_area;
+    let mut parts = path.components().map(|part| part.as_os_str().to_str());
+    let (first, second) = (parts.next().flatten(), parts.next().flatten());
+    first == Some(api::machine::LOCAL_PRIVATE_MARKER) || first == Some(".vault-calcifer") || cut_short(path)
+        || (first == Some(project_area::DIR) && second.is_some_and(project_area::rebuildable))
+}
+
+/// The files that came with a copy of the project's folder made while it was open, still in it. Its own view, open, is mounted.
 fn copied_open(root: &FsPath) -> Vec<PathBuf> {
-    if held(root).is_some() { return vec![]; }
     fs::read_dir(root.join(RUNTIME_DIR)).into_iter().flatten().flatten().filter_map(|runtime| copied_view(&runtime.path())).collect()
+}
+
+fn readable_part(part: &FsPath) -> bool {
+    let sealed = part.join(BACKING).exists() || part.join(KEYBAG_FILE).exists();
+    (!sealed || !copied_open(part).is_empty()) && holds_files(part).unwrap_or(true)
+}
+
+/// What in the project's folder came with a copy of it and needs no keys, and what it is.
+fn copied_readable(root: &FsPath) -> Vec<(PathBuf, &'static str)> {
+    let parts = stray_parts(root).into_iter().filter(|part| readable_part(part)).map(|at| (at, COPIED_PART));
+    copied_open(root).into_iter().map(|at| (at, COPIED_OPEN)).chain(parts).collect()
 }
 
 /// What a copy from before a storage change is.
@@ -4950,19 +5268,30 @@ fn leftover(root: &FsPath) -> Option<Conversion> {
     (switched && !emptied(&record.saved).unwrap_or(false)).then_some(record)
 }
 
-/// Whether an encrypted project's storage change that didn't end left only files that need its keys: one that changed the keys, or one
-/// whose unencrypted original is gone.
+/// Whether all in a closed encrypted project's folder needs its keys: nothing readable came with a copy of it, and a storage change that
+/// didn't end was one of the keys, or its unencrypted original is gone and the names of its files too.
 fn all_encrypted(root: &FsPath) -> bool {
-    conversion(root).is_ok_and(|record| record.is_none_or(|record| record.plain.is_none() && (record.source_key.is_some() || emptied(&record.saved).unwrap_or(false))))
+    copied_readable(root).is_empty() && conversion(root).is_ok_and(|record| record.is_none_or(|record| record.plain.is_none() && (record.source_key.is_some() || record.source_files.is_empty() && emptied(&record.saved).unwrap_or(false))))
 }
 
 /// Why a project that nothing has open isn't locked, and what to do.
 fn storage_pending(root: &FsPath) -> Error {
+    let copied = copied_readable(root).into_iter().map(|(at, what)| format!("{what}, at {}", at.display())).collect::<Vec<_>>().join("; ");
     let left = match leftover(root) {
+        _ if !copied.is_empty() => format!("in its folder are files that can be read without its passphrase: {copied}. Unlock the project once and Cozy takes them in, encrypted"),
         Some(record) => format!("{} is still in its folder, at {}. Unlock the project and Cozy removes that, or moves it out if it can't be checked", earlier(record.source_key.is_none()), record.saved.display()),
         None => "its last storage change isn't finished. Unlock the project and Cozy finishes it".into(),
     };
     Error::new(Kind::Conflict, "project_storage_pending", format!("The project isn't locked: it's closed, but {left}.")).next("cozy vault unlock")
+}
+
+/// Why a lock isn't a success though the project is locked: files of it beside it can be read, as they aren't in it yet or can't go in.
+fn readable_beside(root: &FsPath) -> Option<Error> {
+    let left: Vec<_> = kept(root).iter().filter_map(|copy| {
+        let why = copy.stays.as_ref().map(|why| format!(" (it couldn't go in: {why})")).unwrap_or_default();
+        Some(format!("{}, at {}{why}", copy.what(), copy.to_take_in(root)?.display()))
+    }).collect();
+    (!left.is_empty()).then(|| Error::new(Kind::Conflict, "project_storage_pending", format!("The project is locked, but beside it are files of it that can be read without its passphrase: {}. When you next unlock the project, Cozy takes in what it can.", left.join("; "))).next("cozy vault unlock"))
 }
 
 /// What to tell the person of each copy from an earlier storage change, for as long as it's there: one still in the project's folder,
@@ -4983,29 +5312,49 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
             "The project holds everything it does, so you can delete it."
         } else if record.verified {
             "Unlock the project and Cozy removes it. If it then says the project's database can't be read, keep the copy."
+        } else if record.source_key.is_none() {
+            "Unlock the project and Cozy removes it, or takes it into the project if it can't be checked."
         } else {
             "Unlock the project and Cozy removes it, or moves it out beside the project if it can't be checked."
         };
         format!("Cozy hasn't yet removed {}: {}. {then}", earlier(record.source_key.is_none()), record.saved.display())
     });
-    let copied = copied_open(root).into_iter().map(|view| format!("In the project's folder is {COPIED_OPEN}: {}. Unlock the project and Cozy moves it out beside the project.", view.display()));
+    let takes_in = if held(root).is_some() { "Lock the project and Cozy takes it in, encrypted." } else { "Unlock the project and Cozy takes it in, encrypted." };
+    let copied = copied_open(root).into_iter().map(|view| format!("In the project's folder is {COPIED_OPEN}: {}. {takes_in}", view.display()));
     let strays = if converting(root) { vec![] } else { stray_parts(root) }.into_iter().map(|part| match holds_files(&part).unwrap_or(true) {
+        true if encrypted(root) && readable_part(&part) => format!("In the project's folder is {COPIED_PART}: {}. {takes_in}", part.display()),
         true => format!("In the project's folder is {COPIED_PART}: {}. Open the project and Cozy moves it out beside the project.", part.display()),
         false => format!("This folder was copied while the project's storage was being changed, and the copying may have missed files. If you still have the original, copy its folder again. To stop being told, delete {}.", part.display()),
     });
     let here = std::iter::once(root.to_owned()).chain(work_view(root)).find_map(|at| lacks(&at).map(|lacks| (at, lacks))).map(|(at, lacks)| {
         let said = [("missed", &lacks.missed), ("caught another version of", &lacks.other)].iter().filter_map(|(did, files)| missed(files).map(|names| format!("{did} {names}"))).collect::<Vec<_>>().join(" and ");
         let said = if said.is_empty() { "may have missed files" } else { said.as_str() };
-        format!("This folder was copied while the project's storage was being changed, and the copying {said}. If you still have the original, copy its folder again. To stop being told, delete {}.", at.join(TRANSITION_VERIFY).display())
+        // Its log can be older than it is.
+        let damaged = if lacks.other.iter().any(|path| path.starts_with(BACKING) || path == FsPath::new(super::db::DB)) { " The project's database may be damaged." } else { "" };
+        format!("This folder was copied while the project's storage was being changed, and the copying {said}.{damaged} If you still have the original, copy its folder again. To stop being told, delete {}.", at.join(TRANSITION_VERIFY).display())
     });
     // What the project lacks may be in what was moved out of it. In an encrypted one, only its view says.
     let (partial, locked) = (here.is_some(), encrypted(root) && work_view(root).is_err());
-    inside.into_iter().chain(here).chain(copied).chain(strays).chain(copies.iter().filter_map(|copy| copy.found(root).map(|path| {
+    let there = |copy: &KeptCopy| copy.found(root).or_else(|| {
+        let into = if copy.whole { copy.into.as_ref()? } else { Some(&copy.path).filter(|_| copy.is_in())? };
+        let Ok(view) = work_view(root) else { return Some(into.clone()) };
+        Some(view.join(into)).filter(|at| exists(at).unwrap_or(true))
+    });
+    inside.into_iter().chain(here).chain(copied).chain(strays).chain(copies.iter().filter_map(|copy| there(copy).map(|path| {
         let lacks = lacks(&path).and_then(|lacks| missed(&lacks.missed)).map(|names| format!(" It lacks {names}.")).unwrap_or_default();
         let then = if partial || copy.part { "It may hold what the project lacks, so look in it before you delete it." }
             else if locked { "Before you delete it, unlock the project: Cozy then says whether the project lacks files." }
             else { "Cozy can't tell whether the project holds everything it does. Check the project, then delete the copy." };
-        format!("Cozy kept {}: {}.{lacks} {then}", copy.what(), path.display())
+        if copy.own { return format!("{} is an unencrypted project with files of this one.", path.display()); }
+        if copy.to_take_in(root).is_some() {
+            let then = match &copy.stays {
+                Some(why) => format!("Cozy couldn't take it into the project: {why}. It tries again when you next unlock the project."),
+                None => takes_in.to_owned(),
+            };
+            return format!("Beside the project are readable files: {}, {}.{lacks} {then}", path.display(), copy.what());
+        }
+        let kept = if copy.is_in() || copy.whole { "took into the project, so that nobody else can read it," } else { "kept" };
+        format!("Cozy {kept} {}: {}.{lacks} {then}", copy.what(), path.display())
     }))).collect()
 }
 
@@ -5013,7 +5362,7 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
 pub(super) fn copies_left_by_deleting(root: &FsPath) -> Vec<String> {
     let inside = leftover(root).map(|record| format!("Also in the trash, in the project's folder: {}. Empty the trash to remove it.", earlier(record.source_key.is_none())));
     let copied = copied_open(root).into_iter().map(|_| format!("Also in the trash, in the project's folder: {COPIED_OPEN}. Empty the trash to remove it."));
-    inside.into_iter().chain(copied).chain(kept(root).iter().filter_map(|copy| copy.found(root).map(|path| {
+    inside.into_iter().chain(copied).chain(kept(root).iter().filter(|copy| !copy.own).filter_map(|copy| copy.found(root).map(|path| {
         format!("Not in the trash: {}. Cozy had kept it, {}. Delete it too if you don't want it.", path.display(), copy.what())
     }))).collect()
 }
@@ -5476,17 +5825,12 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
         // is retained; only known OS auxiliary directories may merge with fresh OS dirs.
         if apple_volume && relative.components().count() == 1 && matches!(top, Some(".fseventsd" | ".Spotlight-V100")) { continue; }
         let merge_os_directory = apple_volume && matches!(top, Some(".Trashes" | ".TemporaryItems" | ".DocumentRevisions-V100"));
-        if entry.file_name() == KEYBAG_FILE || (entry.file_name() == "project.db" && relative.parent().is_some_and(|parent| !parent.as_os_str().is_empty())) {
+        // A copy taken in is only files.
+        let kept = top == Some(TAKEN_IN);
+        if !kept && (entry.file_name() == KEYBAG_FILE || (entry.file_name() == "project.db" && relative.parent().is_some_and(|parent| !parent.as_os_str().is_empty()))) {
             return Err(Error::new(Kind::Conflict, "vault_nested_project", "storage conversion refuses a nested project's storage"));
         }
-        if managed {
-            let mut parts = relative.components();
-            let first = parts.next().and_then(|part| part.as_os_str().to_str());
-            let second = parts.next().and_then(|part| part.as_os_str().to_str());
-            use api::machine::project_area;
-            if first == Some(api::machine::LOCAL_PRIVATE_MARKER) || first == Some(".vault-calcifer")
-                || (first == Some(project_area::DIR) && second.is_some_and(project_area::rebuildable)) { continue; }
-        }
+        if cut_short(&relative) || managed && made_again(&relative) { continue; }
         if kind.is_symlink() {
             // Legacy media links with no bytes already represent missing media. Keep
             // that project record missing; following a live external link is never implied.
@@ -5498,7 +5842,7 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
             return Err(Error::new(Kind::Usage, "vault_symlink", format!("storage conversion cannot copy symbolic link {}; import its contents into the project first", relative.display())));
         }
         if !kind.is_dir() && !kind.is_file() { return Err(Error::new(Kind::Usage, "vault_file_type", format!("storage conversion accepts ordinary files and directories only: {}", relative.display()))); }
-        if kind.is_file() && (entry.file_name() == "project.db-wal" || entry.file_name() == "project.db-shm") { continue; }
+        if !kept && kind.is_file() && (entry.file_name() == "project.db-wal" || entry.file_name() == "project.db-shm") { continue; }
         let Some(target) = target else {
             if kind.is_dir() { walk_tree(&from, None, &relative, managed, frozen, progress)?; }
             else { progress.plan_file(relative, entry.metadata().map_err(io)?.len()); }
@@ -5515,7 +5859,7 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
             walk_tree(&from, Some(&to), &relative, managed, frozen, progress)?;
         }
         else if kind.is_file() {
-            if entry.file_name() == "project.db" {
+            if !kept && entry.file_name() == "project.db" {
                 if frozen {
                     if fs::metadata(from.with_file_name("project.db-wal")).is_ok_and(|meta| meta.len() > 0) { return Err(error("vault_database", "read-only project snapshot was not fully checkpointed")); }
                     // SQLite changes the copy next, so its line in the snapshot is made of the copy: of what the disk has taken.
