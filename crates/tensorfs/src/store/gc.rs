@@ -973,7 +973,7 @@ mod pin_gc_tests {
         let o4 = ObjectRef::of(&b4);
         let partial = store.partial(&o4).unwrap();
         partial.writer().write_at(0, &b4).unwrap();
-        let p4 = partial.commit_pinned().unwrap();
+        let p4 = partial.commit_pinned(false).unwrap();
 
         assert_eq!(store.room().unwrap().spare, 0, "pinned blobs must never count as spare");
         assert_eq!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().objects, 0);
@@ -1038,7 +1038,7 @@ mod pin_gc_tests {
                             _ => {
                                 let p = st.partial(&expected).unwrap();
                                 p.writer().write_at(0, &payload).unwrap();
-                                (expected.clone(), p.commit_pinned().unwrap())
+                                (expected.clone(), p.commit_pinned(false).unwrap())
                             }
                         };
                         assert_eq!(obj, expected);

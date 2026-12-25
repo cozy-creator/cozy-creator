@@ -1569,7 +1569,7 @@ impl Objects {
             .expect("only a settle takes it");
         let _pin = match backing {
             UploadBacking::Plain(partial) => {
-                let pin = partial.commit_pinned().map_err(store_refused)?;
+                let pin = partial.commit_pinned(false).map_err(store_refused)?;
                 after_commit();
                 storage::keep(&upload.storage, &upload.object)?;
                 after_keep();

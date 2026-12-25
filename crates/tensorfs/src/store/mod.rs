@@ -959,8 +959,8 @@ impl Store {
     }
 
     /// Names a finished temp `blob` of `object`, unless a whole copy is there already; a damaged
-    /// one is replaced.
-    fn install(&self, temp: &Path, blob: &Path, object: &ObjectRef) -> Result<()> {
+    /// one is replaced. `flush`: its name is on the disk too when this returns.
+    fn install(&self, temp: &Path, blob: &Path, object: &ObjectRef, flush: bool) -> Result<()> {
         if self.reuse(object)? {
             let _ = fs::remove_file(temp);
             return Ok(());
@@ -971,7 +971,7 @@ impl Store {
             fs::create_dir_all(shard).map_err(fail("create", shard))?;
         }
         fs::rename(temp, blob).map_err(fail("rename into", blob))?;
-        if !self.flushes() {
+        if !flush || !self.flushes() {
             return Ok(());
         }
         if created {
@@ -1088,7 +1088,7 @@ impl Admission {
     /// Hashes, checks, flushes and names the bytes written. Whatever the end, they stay nowhere else.
     pub fn finish(mut self) -> Result<ObjectRef> {
         let (got, blob) = self.prepare_install()?;
-        self.store.install(&self.temp, &blob, &got)?;
+        self.store.install(&self.temp, &blob, &got, true)?;
         Ok(got)
     }
 
@@ -1096,7 +1096,7 @@ impl Admission {
     pub fn finish_pinned(mut self) -> Result<(ObjectRef, StorePin)> {
         let (got, blob) = self.prepare_install()?;
         let _gc = self.store.gc_read();
-        self.store.install(&self.temp, &blob, &got)?;
+        self.store.install(&self.temp, &blob, &got, true)?;
         Ok((got.clone(), StorePin::new_locked(&self.store, [got.sha256])))
     }
 
@@ -1324,18 +1324,19 @@ impl Partial {
     /// Hashes what was written and installs it: only the object's digest lets it in.
     pub fn commit(mut self) -> crate::err::Result<()> {
         let (got, blob) = self.prepare_commit()?;
-        let installed = self.store.install(&self.temp, &blob, &got);
+        let installed = self.store.install(&self.temp, &blob, &got, true);
         if installed.is_err() {
             let _ = fs::remove_file(&self.temp);
         }
         installed.map_err(Error::refusal)
     }
 
-    /// Like [`Self::commit`], atomically acquiring a [`StorePin`] under `gc_read` on install.
-    pub fn commit_pinned(mut self) -> crate::err::Result<StorePin> {
+    /// Like [`Self::commit`], atomically acquiring a [`StorePin`] under `gc_read` on install. `resendable`: whoever sent it still has
+    /// it, so its bytes are flushed and its name isn't. A power cut can take the whole object then, never leave half of one.
+    pub fn commit_pinned(mut self, resendable: bool) -> crate::err::Result<StorePin> {
         let (got, blob) = self.prepare_commit()?;
         let _gc = self.store.gc_read();
-        if let Err(error) = self.store.install(&self.temp, &blob, &got) {
+        if let Err(error) = self.store.install(&self.temp, &blob, &got, !resendable) {
             let _ = fs::remove_file(&self.temp);
             return Err(error.refusal());
         }

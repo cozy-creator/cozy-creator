@@ -372,7 +372,8 @@ impl Upload {
         }
         let partial = self.partial.lock().expect("partial lock").take().expect("only a settle takes it");
         let object = object(&self.digest, self.length);
-        let named = partial.commit_pinned().and_then(|pin| {
+        // A project takes its upload into `files/` in a moment. One that a power cut took is `file_not_held`, and is sent again.
+        let named = partial.commit_pinned(self._uploading.is_some()).and_then(|pin| {
             after_commit();
             self.storage.store().used(&object.sha256, [&object]).map_err(|e| e.refusal())?;
             Ok(pin)
