@@ -431,10 +431,12 @@ fn one_model_gives_the_same_logits_from_either_form() {
 
     let original = imported(&at("hf"));
     // Verify legacy `cozytensors/1` headers are refused loudly (`tfs-324` Phase 3).
+    let mut v1_comp = original.header().components()[0].clone();
+    v1_comp.tensors.truncate(1);
     let v1_hdr = tensorfs::format::Header::new(
         original.header().chunks.clone(),
         None,
-        original.header().components().to_vec(),
+        vec![v1_comp],
         tensorfs::format::Metadata::new(),
     )
     .unwrap();
@@ -498,14 +500,8 @@ fn values_that_contradict_the_names_are_refused() {
     }
     write_hugging_face(&dir.path().join("hf"), &tensors, &vocab);
     let (_writer, store) = open_store(&dir.path().join("store"));
-    let (_v2_writer, v2) = open_store(&dir.path().join("v2"));
     let ck = import(&store, &dir.path().join("hf"), &dir.path().join("tmp"));
-    let v2_hdr = migrate_checkpoint(&ck, &v2, &MigrateOptions::default())
-        .unwrap()
-        .output_header
-        .unwrap();
-    let v2_ck = Arc::new(v2.checkpoint(&v2_hdr).unwrap());
-    let refused = mounted(&v2_ck, vocab.len()).unwrap_err().to_string();
+    let refused = mounted(&ck, vocab.len()).unwrap_err().to_string();
     assert!(refused.contains("blk.1.attn_q_norm.weight averages 1.") && refused.contains("import the original"), "{refused}");
 }
 
@@ -519,16 +515,10 @@ fn a_lora_for_the_delta_net_is_refused_on_a_gguf() {
     write_hugging_face(&at("hf"), &tensors, &vocab);
     write_gguf(&at("gguf/model.gguf"), &llama_cpp(&tensors, false), &vocab);
     let (_writer, store) = open_store(&at("store"));
-    let (_v2_writer, v2) = open_store(&at("v2"));
     // Whether the model has the weight, and whether a LoRA for it is refused.
     let lora = |source: &str, stem: &str| {
         let (weights, ck) = (CheckpointWeightStore::new(), import(&store, &at(source), &at("tmp")));
-        let v2_hdr = migrate_checkpoint(&ck, &v2, &MigrateOptions::default())
-            .unwrap()
-            .output_header
-            .unwrap();
-        let v2_ck = Arc::new(v2.checkpoint(&v2_hdr).unwrap());
-        let lm = mount_cozytensors_llm_into_store_with_registry(&registry(), &weights, "lm", &v2_ck, None, false).unwrap();
+        let lm = mount_cozytensors_llm_into_store_with_registry(&registry(), &weights, "lm", &ck, None, false).unwrap();
         (weights.contains("lm", &format!("{stem}.weight")), lm.spec.refuses_lora(&lm.config_json, stem).is_some())
     };
     for part in ["attn_qkv", "attn_gate", "ssm_alpha", "ssm_out"] {
