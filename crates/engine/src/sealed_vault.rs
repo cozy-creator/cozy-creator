@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex, RwLock, Weak,
+        Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
     },
     time::Duration,
 };
@@ -1283,6 +1283,15 @@ struct ScopeEntry {
     state: Mutex<ScopeEntryState>,
 }
 
+/// Engine lifecycle callbacks wired onto [`SealedVaultManager`] so vault lock/unlock coordinates
+/// atomically with `AsyncJournalWriter`, `RunTable`, and `BlobStore` (`cl-1495`).
+pub(crate) struct VaultLockHooks {
+    pub before_lock_flush: Box<dyn Fn() + Send + Sync>,
+    pub has_active_in_memory: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    pub after_lock_purge: Box<dyn Fn(&str) + Send + Sync>,
+    pub after_unlock: Box<dyn Fn() + Send + Sync>,
+}
+
 /// Manages all encrypted worker vault scopes under `<engine_root>/vault-scopes/` plus a private
 /// ephemeral scratch directory for transient per-run working files.
 pub(crate) struct SealedVaultManager {
@@ -1295,6 +1304,7 @@ pub(crate) struct SealedVaultManager {
     run_scopes: RwLock<HashMap<String, Vec<(String, String)>>>,
     flush_wake: Arc<FlushWake>,
     register_global: bool,
+    lock_hooks: OnceLock<VaultLockHooks>,
 }
 
 impl SealedVaultManager {
@@ -1372,6 +1382,7 @@ impl SealedVaultManager {
             run_scopes: RwLock::new(HashMap::new()),
             flush_wake: Arc::clone(&flush_wake),
             register_global,
+            lock_hooks: OnceLock::new(),
         });
         let weak_mgr: Weak<Self> = Arc::downgrade(&manager);
         let _ = std::thread::Builder::new()
@@ -1677,6 +1688,12 @@ impl SealedVaultManager {
         }
     }
 
+    /// Attach Engine callbacks for async journal flush, in-memory `RunTable` active checks,
+    /// and post-lock `RunTable` + `BlobStore` purge (`cl-1495`).
+    pub(crate) fn set_lock_hooks(&self, hooks: VaultLockHooks) {
+        let _ = self.lock_hooks.set(hooks);
+    }
+
     /// Unlocks an existing scope (verifying `key_bytes` against `keybag.key_check_mac` in constant
     /// time) or initializes a new client-key-only scope (`project:<opaque_id>` or
     /// `scratch:<opaque_id>`).
@@ -1749,6 +1766,10 @@ impl SealedVaultManager {
         if !actor_id.is_empty() {
             state.authorized_actors.insert(actor_id.to_owned());
         }
+        drop(state);
+        if let Some(hooks) = self.lock_hooks.get() {
+            (hooks.after_unlock)();
+        }
         Ok(VaultScopeResponse {
             scope: scope_id.to_owned(),
             locked: false,
@@ -1789,6 +1810,11 @@ impl SealedVaultManager {
         let Some(entry) = entry else {
             return Err(LockError::NotFound);
         };
+        // Flush any queued async journal writes BEFORE locking `entry.state` so trailing logs/calls
+        // are not dropped by vault close and flush never deadlocks on `entry.state`.
+        if let Some(hooks) = self.lock_hooks.get() {
+            (hooks.before_lock_flush)();
+        }
         let mut state = entry.state.lock().unwrap();
         if let Some(unlocked) = state.unlocked.as_ref() {
             if let Some(actor_id) = require_actor {
@@ -1796,10 +1822,20 @@ impl SealedVaultManager {
                     return Err(LockError::Forbidden);
                 }
             }
+            if self
+                .lock_hooks
+                .get()
+                .is_some_and(|hooks| (hooks.has_active_in_memory)(scope_id))
+            {
+                return Err(LockError::Busy);
+            }
             unlocked.close_and_flush(true)?;
             state.unlocked = None;
             state.authorized_actors.clear();
             self.unregister_scope_runs(scope_id);
+            if let Some(hooks) = self.lock_hooks.get() {
+                (hooks.after_lock_purge)(scope_id);
+            }
         }
         Ok(VaultScopeResponse {
             scope: scope_id.to_owned(),

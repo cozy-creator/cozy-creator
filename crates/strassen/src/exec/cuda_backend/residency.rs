@@ -67,6 +67,11 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
     #[inline] pub(super) fn get(&self, key: &WeightKey) -> Option<&V> { self.entries.get(key).map(|e| &e.buf) }
 
     #[cfg(feature = "cuda")]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&WeightKey, &V)> {
+        self.entries.iter().map(|(key, e)| (key, &e.buf))
+    }
+
+    #[cfg(feature = "cuda")]
     pub(super) fn keys_any(&self, mut pred: impl FnMut(&WeightKey) -> bool) -> bool {
         self.entries.keys().any(|k| pred(k))
     }

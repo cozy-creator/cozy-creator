@@ -1748,8 +1748,8 @@ mod tests {
                 .with_slot_config(VAE_SLOT, &cfg)
                 .unwrap();
             let (ta, tb, dec_host) = {
-                let mut ctx = harness.ctx().unwrap();
-                host.run_request(&mut ctx, 1, move |req| {
+                let mut env = harness.env();
+                host.run_request(&mut env, 1, move |req| {
                     Box::pin(async move {
                         let ht_a = bytes_to_vae_bf16_nchw(&img_a, 4, cfg.in_channels, 8, 8, "test::enc_a")?;
                         let ht_b = bytes_to_vae_bf16_nchw(&img_b, 4, cfg.in_channels, 8, 8, "test::enc_b")?;

@@ -5292,14 +5292,12 @@ impl<'p> Net<'p> {
         let has_state_snap = state_snap.is_some();
         if let Some(sn) = state_snap {
             let sd = self.desc(sn)?;
-            if sd.shape != [seq + 1, num_v_heads, head_dim, head_dim] || sd.dtype != DType::F32 {
+            if sd.shape != [seq, num_v_heads, head_dim, head_dim] || sd.dtype != DType::F32 {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "delta_net state_snap {:?} {} != expected [{}, {num_v_heads}, {head_dim}, {head_dim}] F32",
-                        sd.shape,
-                        sd.dtype,
-                        seq + 1
+                        "delta_net state_snap {:?} {} != expected [{seq}, {num_v_heads}, {head_dim}, {head_dim}] F32",
+                        sd.shape, sd.dtype
                     ),
                 });
             }
@@ -5799,6 +5797,7 @@ impl<'p> Net<'p> {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots: None,
                 shared_weights,
             },
             vec![x.id],

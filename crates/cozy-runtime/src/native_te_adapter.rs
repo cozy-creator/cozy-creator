@@ -2671,7 +2671,6 @@ mod tests {
             hidden_size: hidden,
             has_vision: false,
             has_output_norm: true,
-            uses_gguf_keys: true,
             approx_weight_bytes: 16 * 1024,
         };
         let svc = StrassenNativeTeService::from_mounted(
@@ -2756,7 +2755,6 @@ mod tests {
             hidden_size: hidden,
             has_vision: false,
             has_output_norm: false,
-            uses_gguf_keys: true,
             approx_weight_bytes: 16 * 1024,
         };
         let svc = StrassenNativeTeService::from_mounted(

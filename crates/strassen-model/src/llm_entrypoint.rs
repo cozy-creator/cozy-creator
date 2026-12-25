@@ -514,7 +514,7 @@ pub async fn run_llm_plan(
     let grammar = plan
         .schema
         .as_ref()
-        .map(|s| Grammar::JsonSchema(s.to_string()));
+        .map(|s| Grammar::json_schema(s.to_string()));
     let opts = GenerateOptions {
         sampling,
         penalties,
@@ -1510,7 +1510,6 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec::NONE,
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[cozy_plugin_spec::RetiredFieldSpec {

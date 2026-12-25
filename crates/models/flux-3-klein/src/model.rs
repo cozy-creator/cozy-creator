@@ -440,21 +440,28 @@ pub fn flux3_klein_cached_step_pair<'g>(
 }
 
 fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
+    record_graph(cfg, resolver, [1, 1, 1])
+}
+
+/// One step with that many image, text and reference tokens.
+fn record_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver, [img, txt, refs]: [usize; 3]) -> Result<OpGraph> {
     let half_hd = cfg.head_dim / 2;
     let mut descs = vec![
-        ("latent", TensorDesc::contiguous(vec![1, cfg.in_channels], DType::Bf16)),
-        ("text_embeds", TensorDesc::contiguous(vec![1, cfg.joint_attention_dim], DType::Bf16)),
+        ("latent", TensorDesc::contiguous(vec![img, cfg.in_channels], DType::Bf16)),
+        ("text_embeds", TensorDesc::contiguous(vec![txt, cfg.joint_attention_dim], DType::Bf16)),
         ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
         ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
-        ("cos_joint", TensorDesc::contiguous(vec![3, half_hd], DType::F32)),
-        ("sin_joint", TensorDesc::contiguous(vec![3, half_hd], DType::F32)),
+        ("cos_joint", TensorDesc::contiguous(vec![img + txt + refs, half_hd], DType::F32)),
+        ("sin_joint", TensorDesc::contiguous(vec![img + txt + refs, half_hd], DType::F32)),
     ];
     if cfg.flow_map {
         descs.push(("t_target_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)));
     }
-    descs.push(("ref_latents", TensorDesc::contiguous(vec![1, cfg.cond_in_channels], DType::Bf16)));
+    if refs > 0 {
+        descs.push(("ref_latents", TensorDesc::contiguous(vec![refs, cfg.cond_in_channels], DType::Bf16)));
+    }
     Ops::record(&descs, resolver, |ops, ins| {
-        let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), Some(ins[7])) } else { (None, Some(ins[6])) };
+        let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), ins.get(7).copied()) } else { (None, ins.get(6).copied()) };
         flux3_klein_forward(ops, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], t_target, ref_lat, &DenseAttention::default())
     })
 }
@@ -506,5 +513,28 @@ mod tests {
                 bind_cuda_plan(&g, plan).unwrap();
             }
         }
+    }
+
+    /// Shift, scale and gate of the single blocks are cut out of one small value, which has to stay until the last
+    /// block for none of the three to be written out for every token.
+    #[test]
+    fn a_step_at_its_real_width_writes_no_modulation_out() {
+        let cfg = Flux3KleinConfig::distilled();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().0 {
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 30, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0,
+        };
+        let streamed = [[1024, 512, 0], [4096, 512, 0], [1024, 512, 1024], [4096, 512, 1024]].map(|tokens| {
+            let g = record_graph(&cfg, &r, tokens).unwrap();
+            let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
+            ladder.plans[0].segment_opts.iter().map(|s| s.plan.segmented_broadcast.len()).sum::<usize>()
+        });
+        assert_eq!(streamed, [3; 4]);
     }
 }

@@ -35,6 +35,14 @@ used_by = [
     "csrc/custom/svdquant.cu",
 ]
 
+[pins.sglang]
+repo = "https://github.com/sgl-project/sglang"
+commit = "e5af336a468a79a041fceb286edbeea79764640d"
+license = "Apache-2.0"
+used_by = [
+    "csrc/custom/moe_expert_slots.cu",
+]
+
 [pins.cudnn_frontend]
 repo = "https://github.com/NVIDIA/cudnn-frontend"
 tag = "v1.35.1"

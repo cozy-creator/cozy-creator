@@ -119,6 +119,17 @@ gemm_base.cuh at 302e0e9): its tile shape, register pipeline, fragment layouts a
 block-scaled MMA call. The changes are stated in that file's header.
 
 --------------------------------------------------------------------------------
+SGLang
+--------------------------------------------------------------------------------
+Copyright 2023-2024 SGLang Team
+License: Apache-2.0
+Website: https://github.com/sgl-project/sglang
+
+csrc/custom/moe_expert_slots.cu adapts the decide and gather kernels of SGLang's paged
+experts (python/sglang/kernels/jit/csrc/moe/paged_experts.cuh at e5af336a). The changes
+are stated in that file's header.
+
+--------------------------------------------------------------------------------
 comfy-kitchen's MiniMax H3 VAE kernels
 --------------------------------------------------------------------------------
 Copyright (c) 2025 Comfy Org.

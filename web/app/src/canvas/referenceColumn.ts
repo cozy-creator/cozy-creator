@@ -1,3 +1,4 @@
+import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
 import { lookupTool } from "./autoRoute"
 import { isRenderAsked, placingOf, type CanvasStore, type NodeRecord } from "./CanvasStore"
@@ -97,7 +98,7 @@ function formatReferenceTitle(
 
 function mentionDedupKey(
   mention: string,
-  said: { name: string; number?: number } | null | undefined,
+  said: { name: string; number?: number; look?: string } | null | undefined,
   slotFieldKeyOverride?: string,
 ): string {
   const parsedRole = mentionRoleOf(mention)
@@ -115,7 +116,7 @@ function mentionDedupKey(
           ? `slot:${slotFieldKeyOverride}`
           : "ref"
   const spanTag = angled ? `a:${angled.from}-${angled.to ?? ""}` : ranged ? `r:${ranged.from}-${ranged.to ?? ""}` : ""
-  return `${roleKey}:${nameKey(targetName)}:${said?.number ?? ""}:${spanTag}`
+  return `${roleKey}:${nameKey(targetName)}:${said?.number ?? said?.look ?? ""}:${spanTag}`
 }
 
 /**
@@ -245,13 +246,17 @@ export function collectFocusReferences(
 
     const aspect = file?.width && file?.height ? file.width / file.height : targetView?.ui.aspect
     const displayName = formatReferenceTitle(
-      targetName,
+      said?.look ? targetName + "." + said.look : targetName,
       said?.number,
       mention,
       file?.fps ?? FPS,
       file?.duration_ms,
     )
 
+    // A historic run must never borrow the Character’s current portrait for an earlier take.
+    const character = characterOf(targetView?.asset?.fields?.character)
+    const look = character && (said?.look ? resolveLook(character, said.look) : character.looks[0])
+    const take = !isTakeScoped && !isMissing ? look?.takes.find((t) => t.id === look.approved) : undefined
     const item: FocusReferenceItem = {
       key: dedupKey,
       mention,
@@ -263,7 +268,7 @@ export function collectFocusReferences(
       ...(isEdit ? { isEditTarget: true } : {}),
       roleLabel,
       kindLabel: KIND_LABELS[kind],
-      sha256: file && !file.absent ? file.sha256 : undefined,
+      sha256: character ? take?.face : file && !file.absent ? file.sha256 : undefined,
       aspect,
       snippet,
       making,

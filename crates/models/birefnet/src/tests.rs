@@ -629,10 +629,10 @@ fn tiny_synthetic_birefnet_warm_cache_zero_movement_and_oom_step_down() {
 
     let mut run_alpha = |h: &mut HostAuthorSession| -> Vec<f32> {
         let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
         let cfg_run = cfg.clone();
         let bytes = nchw_bf16.clone();
-        h.run_request(&mut ctx, 1, move |req| {
+        h.run_request(&mut env, 1, move |req| {
             Box::pin(async move {
                 let ht = strassen::prelude::HostTensor::from_raw(
                     TensorDesc::new(
@@ -700,9 +700,9 @@ fn alternate_config_variants_adap_add_aspp_squeeze_run_cleanly() {
     let x_bf16 = encode_f32_slice(&x_vals, DType::Bf16).unwrap();
 
     let mut harness = LocalRunHarness::new().with_engine(engine);
-    let mut ctx = harness.ctx().unwrap();
+    let mut env = harness.env();
     let out = host
-        .run_request(&mut ctx, 1, |req| {
+        .run_request(&mut env, 1, |req| {
             Box::pin(async move {
                 let ht = strassen::prelude::HostTensor::from_raw(
                     TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw),
@@ -845,10 +845,10 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
         )
         .unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
-    let (raw_png, _) = host
+    let mut env = harness.env();
+    let out_png = host
         .run_entrypoint(
-            &mut ctx,
+            &mut env,
             &reg,
             "_/birefnet",
             &hints_png.canonical_entrypoint,
@@ -857,12 +857,12 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
             Default::default(),
         )
         .unwrap();
-    let img_png: Image = serde_json::from_value(raw_png).unwrap();
+    let img_png: Image = serde_json::from_value(out_png.value).unwrap();
     assert_eq!((img_png.width(), img_png.height()), (w, h));
-    assert!(ctx.run_meta().has_alpha);
-    assert!(ctx.run_meta().single_image_result);
-    assert_eq!(ctx.run_meta().extra_doc_fields["output_mode"], json!("rgba"));
-    let emitted_png = ctx.emitted_images();
+    assert!(out_png.meta.has_alpha);
+    assert!(out_png.meta.single_image_result);
+    assert_eq!(out_png.meta.extra_doc_fields["output_mode"], json!("rgba"));
+    let emitted_png = &out_png.emitted_images;
     assert_eq!(emitted_png.len(), 1);
     assert_eq!(emitted_png[0].artifact.format, ImageFormat::Png);
     assert_eq!(&emitted_png[0].bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -878,10 +878,10 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
         )
         .unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
-    let (raw_webp, _) = host
+    let mut env = harness.env();
+    let out_webp = host
         .run_entrypoint(
-            &mut ctx,
+            &mut env,
             &reg,
             "_/birefnet",
             &hints_webp.canonical_entrypoint,
@@ -890,10 +890,10 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
             Default::default(),
         )
         .unwrap();
-    let img_webp: Image = serde_json::from_value(raw_webp).unwrap();
+    let img_webp: Image = serde_json::from_value(out_webp.value).unwrap();
     assert_eq!((img_webp.width(), img_webp.height()), (w, h));
-    assert!(ctx.run_meta().has_alpha);
-    let emitted_webp = ctx.emitted_images();
+    assert!(out_webp.meta.has_alpha);
+    let emitted_webp = &out_webp.emitted_images;
     assert_eq!(emitted_webp[0].artifact.format, ImageFormat::Webp);
     assert_eq!(&emitted_webp[0].bytes[..4], b"RIFF");
     assert_eq!(&emitted_webp[0].bytes[8..12], b"WEBP");
@@ -919,10 +919,10 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
         )
         .unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
-    let _ = host
+    let mut env = harness.env();
+    let out_def = host
         .run_entrypoint(
-            &mut ctx,
+            &mut env,
             &reg,
             "_/birefnet",
             &hints_def.canonical_entrypoint,
@@ -931,10 +931,10 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
             Default::default(),
         )
         .unwrap();
-    assert!(!ctx.run_meta().has_alpha);
-    assert_eq!(ctx.run_meta().format, ImageFormat::Webp);
-    assert_eq!(ctx.run_meta().extra_doc_fields["output_mode"], json!("white"));
-    let emitted_def = ctx.emitted_images();
+    assert!(!out_def.meta.has_alpha);
+    assert_eq!(out_def.meta.format, ImageFormat::Webp);
+    assert_eq!(out_def.meta.extra_doc_fields["output_mode"], json!("white"));
+    let emitted_def = &out_def.emitted_images;
     let hdr_def = strassen_media::image::decode_webp_lossless_header(&emitted_def[0].bytes).unwrap();
     assert!(!hdr_def.alpha_is_used);
     let (white_rgba, _, _) =
@@ -958,10 +958,10 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
         )
         .unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
-    let _ = host
+    let mut env = harness.env();
+    let out_mask = host
         .run_entrypoint(
-            &mut ctx,
+            &mut env,
             &reg,
             "_/birefnet",
             &hints_mask.canonical_entrypoint,
@@ -970,9 +970,9 @@ fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
             Default::default(),
         )
         .unwrap();
-    assert!(!ctx.run_meta().has_alpha);
-    assert_eq!(ctx.run_meta().extra_doc_fields["output_mode"], json!("mask"));
-    let emitted_mask = ctx.emitted_images();
+    assert!(!out_mask.meta.has_alpha);
+    assert_eq!(out_mask.meta.extra_doc_fields["output_mode"], json!("mask"));
+    let emitted_mask = &out_mask.emitted_images;
     let (mask_rgba, _, _) =
         strassen_media::image::decode_webp_lossless_rgba(&emitted_mask[0].bytes).unwrap();
     for i in 0..(w as usize * h as usize) {
@@ -1412,10 +1412,10 @@ fn birefnet_accepts_transparent_rgba_input_and_emits_rgba_png_for_white_mode() {
         )
         .unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
-    let _ = host
+    let mut env = harness.env();
+    let out = host
         .run_entrypoint(
-            &mut ctx,
+            &mut env,
             &reg,
             "_/birefnet",
             &hints.canonical_entrypoint,
@@ -1424,7 +1424,7 @@ fn birefnet_accepts_transparent_rgba_input_and_emits_rgba_png_for_white_mode() {
             Default::default(),
         )
         .unwrap();
-    let emitted = ctx.emitted_images();
+    let emitted = &out.emitted_images;
     assert_eq!(emitted.len(), 1);
     assert_eq!(emitted[0].bytes[25], 6, "white-mode PNG must default to 4-channel RGBA (color_type=6)");
     let (dw, dh, dec) = strassen_media::image::decode_image_file_rgba(

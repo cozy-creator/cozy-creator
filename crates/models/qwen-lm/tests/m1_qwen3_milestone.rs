@@ -895,7 +895,7 @@ fn m1_stop_string_holdback_greedy_penalties_grammar_and_sampling() {
                     &qwen3::MODEL,
                     &GenerateOptions {
                         max_tokens: 2,
-                        grammar: Some(Grammar::JsonSchema(
+                        grammar: Some(Grammar::json_schema(
                             r#"{"type":"object","required":["ok"]}"#.to_owned(),
                         )),
                         ..GenerateOptions::default()
@@ -1854,10 +1854,10 @@ fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_devic
         .unwrap();
 
     let engine = Arc::clone(&harness.engine);
-    let mut ctx = harness.ctx().unwrap();
+    let mut env = harness.env();
     let mut host = HostAuthorSession::open_cpu(engine, Arc::clone(&ws)).unwrap();
     let mounted = host
-        .try_mount_native_text_encoder_from_ctx(&ctx, "text_encoder")
+        .try_mount_native_text_encoder_from_env(&env, "text_encoder")
         .unwrap();
     assert!(mounted.is_some());
     assert!(host.has_native_text_encoder("text_encoder"));
@@ -1865,7 +1865,7 @@ fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_devic
     assert!(ws.contains("text_encoder", "blk.0.attn_q.weight"));
 
     let (backend_id, shape, vals) = host
-        .run_request(&mut ctx, 1, |req| {
+        .run_request(&mut env, 1, |req| {
             Box::pin(async move {
                 let enc = req
                     .encode_text(

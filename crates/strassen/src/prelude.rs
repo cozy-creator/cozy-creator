@@ -206,15 +206,16 @@ pub use crate::author::facade::{
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::llm::{
-    Cache, Chat, DeltaNet, DetokenizeOpts, Draft, DraftFn, DraftMode, DraftPolicy, ForwardFn,
-    GenerateOptions, Generated, Generating, GeneratingFuture, Grammar, Kv, KvRows, KvView, Lm,
-    LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn,
-    MediaModel, MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid,
-    Patches, Penalties, PleEmbedSpec, Pos, QsaSpec, Reasoning, Sampling, Session, SlotFacts,
-    SourceRange, StopReason, Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
-    ple_ngram_hash_exact_u64,
+    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
+    DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
+    GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
+    KvRows, KvView, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,
+    MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan,
+    MediaTransform, Part, PatchGrid, Patches, Penalties, Pos, PromptBuilder, Reasoning, Sampling,
+    Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn, Tokens, Toks,
+    Turn, Usage, UserPart,
 };
-pub use crate::author::{Function, ToolChoice, Tools};
+pub use crate::author::{CallForm, Function, ToolChoice, Tools};
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
     EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat, Image,

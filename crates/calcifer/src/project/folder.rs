@@ -472,6 +472,9 @@ pub(crate) struct Asset {
     /// The file its box showed of its own when it was deleted, which no version holds: an imported picture's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Media held for Undo by a composite box, independent of the source boxes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held_media: BTreeSet<String>,
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -526,7 +529,7 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held)
+        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
     }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
@@ -707,6 +710,9 @@ pub(crate) struct WalkFile {
     pub pending: BTreeMap<String, Pending>,
     #[serde(default)]
     pub walk: Owed,
+    /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
+    #[serde(skip)]
+    pub unread: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -762,6 +768,28 @@ pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
 }
 
 impl WalkFile {
+    /// The walk `text` holds; one that can't be read is none, with all of `text` kept.
+    pub(super) fn read(text: String) -> Self {
+        #[derive(Deserialize)]
+        struct Whose { bound: Option<Bound> }
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            warn!("a project's saved walk couldn't be read, so it's kept aside: {error}");
+            let bound = serde_json::from_str::<Whose>(&text).ok().and_then(|whose| whose.bound);
+            Self { bound, unread: vec![text.into()], ..Self::default() }
+        })
+    }
+
+    /// What the project says of what's kept unread.
+    pub(super) fn unread_said(&self) -> Option<super::ProjectWarning> {
+        let said = "Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box. The queue is gone, and so is any question a chat was asking. Render again what you still need.";
+        (!self.unread.is_empty()).then(|| super::ProjectWarning::of_project(said.into()))
+    }
+
+    /// Of `here` while there's any of it.
+    fn bind(&mut self, here: Option<Bound>) {
+        self.bound = here.filter(|_| !self.is_empty() || !self.unread.is_empty());
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.walk.is_empty()
     }
@@ -877,6 +905,9 @@ pub(crate) struct Take {
     /// A chat's: how it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<super::chat::Next>,
+    /// The destination of a generated Character take, independent of later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -1071,7 +1102,7 @@ impl Lock {
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
-        let held = self.assets.values().filter_map(|row| row.held.as_deref());
+        let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
         self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
@@ -1098,6 +1129,7 @@ impl Lock {
         let at = latest(!id.is_empty()).or_else(|| latest(false));
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
+        held.held_media.clear();
         if held.on_record().next().is_some() {
             self.assets.insert(key, held);
         }
@@ -1105,13 +1137,14 @@ impl Lock {
     }
 
     /// Box `name` deleted now: its row and `pin`, the file it showed of its own, set aside for Undo under `id`, its box's.
-    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>) {
+    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>, media: BTreeSet<String>) {
         let key = self.row_of(name);
-        if pin.is_some() || self.assets.contains_key(&key) {
+        if pin.is_some() || !media.is_empty() || self.assets.contains_key(&key) {
             let row = self.asset_mut(name, "");
             if row.id.is_empty() {
                 id.clone_into(&mut row.id);
             }
+            row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
         self.bury(&key);
@@ -2591,7 +2624,7 @@ impl Folder {
                 let bound = self.bound();
                 self.writing_walk(|walk| {
                     (walk.pending, walk.walk) = (pending, owed);
-                    walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+                    walk.bind(bound);
                     Ok(())
                 })?;
             }
@@ -2609,7 +2642,7 @@ impl Folder {
         let bound = self.bound();
         self.writing_walk(|walk| {
             change(walk);
-            walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+            walk.bind(bound);
             Ok(())
         })
     }
@@ -2683,7 +2716,7 @@ impl Folder {
         let _ = self.extra(|extra| extra.asked.push((digest.to_owned(), None)));
     }
 
-    /// No render holds any.
+    /// No render holds any but what's kept of a walk unread.
     pub(crate) fn drop_snapshots(&self) {
         let _ = self.extra(|extra| {
             extra.asked.clear();
@@ -2823,8 +2856,8 @@ impl Folder {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
-        // sent (a pending one with no number yet) the walk can't say whose it is: it lands as before.
-        let unclaimed = |walk: &WalkFile| !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
+        // sent (a pending one with no number yet), or some of the walk couldn't be read, it can't say whose it is: it lands as before.
+        let unclaimed = |walk: &WalkFile| walk.unread.is_empty() && !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
@@ -3397,7 +3430,10 @@ impl Folder {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
-            let named = lock.recorded();
+            let mut named = lock.recorded();
+            if sha256s.iter().any(|digest| !named.contains(digest)) {
+                super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
+            }
             let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
                 return Ok(vec![]);
@@ -3982,7 +4018,7 @@ mod audit_tests {
         assert!(plain_json.get("routed").is_none());
 
         let routed = api::calcifer::project::AutoRouteProvenance {
-            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             tool: "sdxl/image".into(),
             checkpoint: Some("crody/nova-anime-xl".into()),
             loras: vec![api::calcifer::project::AutoRouteLora {

@@ -28,11 +28,11 @@ use strassen::{
     inspect_header_with_architecture,
 };
 use strassen_model::{
-    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, HostAuthorSession,
-    ModelError, PrepareMeta as PluginPrepareMeta, PreparedBoundaryState, RegisteredPackage,
-    RunCtx as PluginRunCtx, RunProgressSink, SupportedPolicies, TextEncoderService,
-    UlyssesContext, VramReliever, detect_component_quant_lane, validate_author_request_policy,
-    validate_quant_policy,
+    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, ExecOutcome,
+    HostAuthorSession, InvocationEnv, ModelError, PrepareMeta as PluginPrepareMeta,
+    PreparedBoundaryState, RegisteredPackage, RunProgressSink, SupportedPolicies,
+    TextEncoderService, UlyssesContext, VramReliever, detect_component_quant_lane,
+    validate_author_request_policy, validate_quant_policy,
 };
 use tensorfs::format::{Component, Header};
 use thiserror::Error;
@@ -121,6 +121,8 @@ impl PluginRegistry {
     pub fn default_builtin() -> Self {
         crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
+        reg.register_package(character_workflow::package())
+            .expect("character workflow entrypoints must be unique");
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
@@ -141,6 +143,8 @@ impl PluginRegistry {
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg.register_package(relayvsr::package())
             .expect("built-in relayvsr EntrypointPackage registration must never collide");
+        reg.register_package(seedvr2::package())
+            .expect("built-in seedvr2 EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
@@ -856,6 +860,14 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
             comp.name.clone(),
         )));
     }
+    if seedvr2::config::looks_like_seedvr2_dit_component(comp) {
+        let _ = seedvr2::SeedVr2DitConfig::from_component(comp, None)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "seedvr2",
+            "seedvr2-7b",
+            comp.name.clone(),
+        )));
+    }
     Ok(None)
 }
 
@@ -1346,24 +1358,6 @@ impl VramReliever for HostVramReliever<'_> {
     }
 }
 
-struct HostLoraLoader;
-
-impl strassen_model::LoraLoader for HostLoraLoader {
-    fn load_checkpoint_lora(
-        &self,
-        label: &str,
-        slot_name: &str,
-        checkpoint: &Arc<tensorfs::store::Checkpoint>,
-        strength: f32,
-    ) -> strassen_model::Result<Arc<LoraSet>> {
-        crate::lora_slots::load_model_lora_set(
-            label,
-            &[(slot_name.to_owned(), Arc::clone(checkpoint), strength)],
-        )
-        .map_err(ModelError::Strassen)
-    }
-}
-
 fn infer_media_kind(media_type: &str, path: &Path) -> MediaKind {
     let mt = media_type.trim().to_ascii_lowercase();
     if mt.starts_with("video/") {
@@ -1722,7 +1716,7 @@ impl PluginHost {
             resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
             pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
-        let work_dir = run_ctx.create_work_dir()?;
+        let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
         let child_dispatcher = run_ctx.child_dispatcher().cloned();
         let wait_permit = run_ctx.wait_permit().cloned();
@@ -1739,32 +1733,32 @@ impl PluginHost {
             Arc::clone(&cancel_token),
         );
         let fallback_te = strassen_model::NullTextEncoder;
-        let empty_staged = PluginStagedInputs::new();
-        let mut plugin_ctx = PluginRunCtx::new(
+        let mut env = InvocationEnv::new(
             Arc::clone(&engine),
             &weights,
             &fallback_te,
-            &empty_staged,
             &mut progress_sink,
             yield_gate,
             Arc::clone(&cancel_token),
         )
-        .with_work_dir(work_dir.path().to_path_buf())
         .with_policies(
             call.profile,
             call.attention_backend,
             strassen::adapter::QuantPolicy::auto(),
         )
         .with_invoke_meta(invoke_meta);
+        if let Some(ref wd) = work_dir {
+            env = env.with_work_dir(wd.path().to_path_buf());
+        }
         if let Some(dispatcher) = child_dispatcher {
-            plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+            env = env.with_child_dispatcher(dispatcher);
         }
         if let Some(permit) = wait_permit {
-            plugin_ctx = plugin_ctx.with_wait_permit(permit);
+            env = env.with_wait_permit(permit);
         }
 
         let run_res = host.run_entrypoint(
-            &mut plugin_ctx,
+            &mut env,
             self.registry.operations(),
             target_pkg,
             &call.hints.canonical_entrypoint,
@@ -1772,17 +1766,9 @@ impl PluginHost {
             &call.hints,
             Default::default(),
         );
-        let mut meta = plugin_ctx.run_meta().clone();
-        let emitted_images = plugin_ctx.take_emitted_images();
-        let emitted_videos = plugin_ctx.take_emitted_videos();
-        let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
-        let run_warnings = std::mem::take(&mut meta.warnings);
-        drop(plugin_ctx);
+        drop(env);
 
         let io_err = progress_sink.take_io_error();
-        for w in run_warnings {
-            run_ctx.warn(w);
-        }
         if let Some(io_err) = io_err {
             return Err(Error::Io(io_err));
         }
@@ -1803,15 +1789,20 @@ impl PluginHost {
             });
         }
         match run_res {
-            Ok((raw_output, peak_vram_bytes)) => convert_entrypoint_output(
-                raw_output,
-                emitted_images,
-                emitted_videos,
-                emitted_sidecars,
-                meta,
-                peak_vram_bytes,
-                false,
-            ),
+            Ok(mut outcome) => {
+                for w in std::mem::take(&mut outcome.meta.warnings) {
+                    run_ctx.warn(w);
+                }
+                convert_entrypoint_output(
+                    outcome.value,
+                    outcome.emitted_images,
+                    outcome.emitted_videos,
+                    outcome.emitted_sidecars,
+                    outcome.meta,
+                    outcome.peak_vram_bytes,
+                    false,
+                )
+            }
             Err(err) => Err(model_error_to_strassen(err)),
         }
     }
@@ -2381,7 +2372,6 @@ impl PluginHost {
             let vram_reliever = HostVramReliever {
                 native_te_cache: Some(&native_te_cache),
             };
-            let lora_loader = HostLoraLoader;
             let request_id = run_ctx.request_id().to_owned();
             let invoke_meta = strassen_model::InvokeMeta {
                 variant_name: bind.variant_name.to_owned(),
@@ -2394,7 +2384,7 @@ impl PluginHost {
                 resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
                 pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
-            let work_dir = run_ctx.create_work_dir()?;
+            let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
             let active_pg = run_ctx.process_group().cloned();
             let is_follower = active_pg
@@ -2432,7 +2422,7 @@ impl PluginHost {
             }
             let dense_attention = strassen::prelude::DenseAttention::from_policy(policy);
 
-            let run_warnings: Vec<Value>;
+            let mut run_warnings: Vec<Value> = Vec::new();
             let exec_outcome: Result<AppOutputs> = {
                 let mut progress_sink = IpcRunProgressSink::new(
                     &request_id,
@@ -2445,23 +2435,20 @@ impl PluginHost {
                     Some(enc) => enc,
                     None => &fallback_te,
                 };
-                let empty_staged = PluginStagedInputs::new();
                 let active_loras = Arc::clone(&lease.active_loras);
                 let vram_monitor = strassen_model::VramHighWaterMonitor::start(
                     Arc::clone(&primary_engine),
                     strassen_model::DEFAULT_VRAM_SAMPLING_INTERVAL_MS,
                 );
-                let mut plugin_ctx = PluginRunCtx::new(
+                let mut env = InvocationEnv::new(
                     Arc::clone(&primary_engine),
                     &run_weights,
                     te_ref,
-                    &empty_staged,
                     &mut progress_sink,
                     yield_gate,
                     Arc::clone(&cancel_token),
                 )
                 .with_vram_monitor(&vram_monitor)
-                .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(
                     call.profile,
@@ -2469,25 +2456,27 @@ impl PluginHost {
                     load_ctx.quant_policy.clone(),
                 )
                 .with_vram_reliever(&vram_reliever)
-                .with_lora_loader(&lora_loader)
                 .with_invoke_meta(invoke_meta);
+                if let Some(ref wd) = work_dir {
+                    env = env.with_work_dir(wd.path().to_path_buf());
+                }
                 if let Some(pg) = active_pg {
-                    plugin_ctx = plugin_ctx.with_ulysses(UlyssesContext::new(pg));
+                    env = env.with_ulysses(UlyssesContext::new(pg));
                 }
                 if let Some(dispatcher) = child_dispatcher {
-                    plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+                    env = env.with_child_dispatcher(dispatcher);
                 }
                 if let Some(permit) = wait_permit {
-                    plugin_ctx = plugin_ctx.with_wait_permit(permit);
+                    env = env.with_wait_permit(permit);
                 }
 
                 // Enforce full request policy validation BEFORE executing the entrypoint (`S4`).
                 let extra_resources = lease.custom_adapter_resources.clone();
                 let run_res =
-                    validate_author_request_policy(&plugin_ctx, spec.title, &supported_policies)
+                    validate_author_request_policy(&env, spec.title, &supported_policies)
                         .and_then(|()| {
                             lease.host.run_entrypoint_with_resources(
-                                &mut plugin_ctx,
+                                &mut env,
                                 self.registry.operations(),
                                 op_pkg,
                                 &call.hints.canonical_entrypoint,
@@ -2497,28 +2486,7 @@ impl PluginHost {
                                 &extra_resources,
                             )
                         });
-
-                let mut meta = plugin_ctx.run_meta().clone();
-                let callers: Vec<_> = lease
-                    .active_loras
-                    .adapters()
-                    .iter()
-                    .filter(|a| a.name.starts_with("caller:"))
-                    .map(|a| {
-                        serde_json::json!({
-                            "name": a.name, "strength": a.strength, "targets": a.len(),
-                        })
-                    })
-                    .collect();
-                if !callers.is_empty() {
-                    meta.extra_doc_fields
-                        .insert("caller_adapters".into(), Value::Array(callers));
-                }
-                let emitted_images = plugin_ctx.take_emitted_images();
-                let emitted_videos = plugin_ctx.take_emitted_videos();
-                let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
-                run_warnings = std::mem::take(&mut meta.warnings);
-                drop(plugin_ctx);
+                drop(env);
                 if let Err(err) = primary_engine.release_all_idle_run_leases() {
                     tracing::warn!(
                         package = spec.id,
@@ -2530,15 +2498,19 @@ impl PluginHost {
                 let io_err = progress_sink.take_io_error();
                 let cancelled = cancel_token.load(Ordering::Acquire)
                     || matches!(run_res, Err(ModelError::Cancelled));
-                let mut peak_vram_bytes = meta.peak_vram_bytes;
-                if let Some((used, _)) = primary_engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
+                // Sample strictly from this invocation's `vram_monitor` (stopping its sampler
+                // thread cleanly) so early cancel or policy refusal never leaks a prior request's
+                // stale `peak_vram_bytes`.
+                let fallback_peak_vram = vram_monitor
+                    .finish(lease.host.resident_pinned_bytes(), None)
+                    .peak_vram_bytes;
 
                 if let Some(io_err) = io_err {
                     Err(Error::Io(io_err))
                 } else if cancelled {
-                    Ok(AppOutputs::Cancelled { peak_vram_bytes })
+                    Ok(AppOutputs::Cancelled {
+                        peak_vram_bytes: fallback_peak_vram,
+                    })
                 } else if let Err(ModelError::Paused {
                     checkpoint_path,
                     next_step,
@@ -2549,19 +2521,44 @@ impl PluginHost {
                         checkpoint_path,
                         next_step: next_step as u32,
                         total_steps: total_steps as u32,
-                        peak_vram_bytes,
+                        peak_vram_bytes: fallback_peak_vram,
                     })
                 } else {
                     match run_res {
-                        Ok((raw_output, req_peak)) => convert_entrypoint_output(
-                            raw_output,
-                            emitted_images,
-                            emitted_videos,
-                            emitted_sidecars,
-                            meta,
-                            peak_vram_bytes.max(req_peak),
-                            is_follower,
-                        ),
+                        Ok(mut outcome) => {
+                            let callers: Vec<_> = lease
+                                .active_loras
+                                .adapters()
+                                .iter()
+                                .filter(|a| a.name.starts_with("caller:"))
+                                .map(|a| {
+                                    serde_json::json!({
+                                        "name": a.name, "strength": a.strength, "targets": a.len(),
+                                    })
+                                })
+                                .collect();
+                            if !callers.is_empty() {
+                                outcome
+                                    .meta
+                                    .extra_doc_fields
+                                    .insert("caller_adapters".into(), Value::Array(callers));
+                            }
+                            run_warnings = std::mem::take(&mut outcome.meta.warnings);
+                            let peak = outcome
+                                .meta
+                                .peak_vram_bytes
+                                .max(outcome.peak_vram_bytes)
+                                .max(fallback_peak_vram);
+                            convert_entrypoint_output(
+                                outcome.value,
+                                outcome.emitted_images,
+                                outcome.emitted_videos,
+                                outcome.emitted_sidecars,
+                                outcome.meta,
+                                peak,
+                                is_follower,
+                            )
+                        }
                         Err(err) => Err(model_error_to_strassen(err)),
                     }
                 }
@@ -2585,15 +2582,16 @@ impl PluginHost {
     }
 
     /// Execute a registered `#[entrypoint]` directly against an already-built [`HostAuthorSession`]
-    /// and [`PluginRunCtx`] (used by standalone tests and offline harnesses).
+    /// and [`InvocationEnv`] (used by standalone tests and offline harnesses).
     pub fn invoke_entrypoint(
         &self,
         host: &mut HostAuthorSession,
         id_or_alias: &str,
         entrypoint: &str,
         payload: Value,
-        ctx: &mut PluginRunCtx<'_>,
-    ) -> std::result::Result<Value, PluginHostError> {
+        staged_inputs: Option<&PluginStagedInputs>,
+        env: &mut InvocationEnv<'_>,
+    ) -> std::result::Result<ExecOutcome<Value>, PluginHostError> {
         let pkg = self
             .registry
             .resolve(id_or_alias)
@@ -2602,7 +2600,7 @@ impl PluginHost {
             })?;
         let spec = pkg.spec();
         let meta = PluginPrepareMeta::default();
-        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged_inputs()))?;
+        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, staged_inputs)?;
         let op_pkg = hints
             .target_package
             .or_else(|| {
@@ -2621,16 +2619,15 @@ impl PluginHost {
                 entrypoint: hints.canonical_entrypoint,
             });
         }
-        let (out, _) = host.run_entrypoint(
-            ctx,
+        Ok(host.run_entrypoint(
+            env,
             self.registry.operations(),
             op_pkg,
             &hints.canonical_entrypoint,
             expected_hash,
             &hints,
             Default::default(),
-        )?;
-        Ok(out)
+        )?)
     }
 }
 
@@ -2744,6 +2741,16 @@ fn convert_entrypoint_output(
 ) -> Result<AppOutputs> {
     if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
+    }
+    if !meta.named_image_outputs.is_empty() {
+        if meta.named_image_outputs.len() != emitted_images.len() || !raw_output.is_object() {
+            return Err(Error::Config("image outputs do not match the declared record".into()));
+        }
+        return Ok(AppOutputs::NamedImages {
+            images: meta.named_image_outputs.into_iter().zip(emitted_images).collect(),
+            document: raw_output,
+            peak_vram_bytes,
+        });
     }
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {
@@ -2999,10 +3006,8 @@ mod tests {
         prompting: PromptingSpec {
             dialect: "plain",
             edit_first: false,
-            native_rewriter: None,
-            supports_negative: false,
+            ..PromptingSpec::NONE
         },
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
@@ -3040,20 +3045,21 @@ mod tests {
             HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new()))
                 .unwrap();
         let mut harness = LocalRunHarness::new().with_engine(engine);
-        let mut ctx = harness.ctx().unwrap();
-        let out = host_runtime
+        let mut env = harness.env();
+        let outcome = host_runtime
             .invoke_entrypoint(
                 &mut author_host,
                 "synthetic-migrated-alias",
                 "generate",
                 json!({ "prompt": "a red kite", "steps": 6 }),
-                &mut ctx,
+                None,
+                &mut env,
             )
             .expect("pure #[entrypoint] invoke succeeds");
-        let img: Image = serde_json::from_value(out).expect("returns Image handle");
+        let img: Image = serde_json::from_value(outcome.value).expect("returns Image handle");
         assert_eq!((img.width(), img.height()), (8, 8));
-        assert_eq!(ctx.run_meta().extra_doc_fields["steps"], json!(6));
-        assert_eq!(ctx.take_emitted_images().len(), 1);
+        assert_eq!(outcome.meta.extra_doc_fields["steps"], json!(6));
+        assert_eq!(outcome.emitted_images.len(), 1);
     }
 
     #[test]
@@ -3076,7 +3082,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_serves_flux_3_klein_and_reports_unmigrated_models_cleanly() {
+    fn builtin_registry_serves_every_builtin_and_refuses_an_unknown_model_by_name() {
         let host = PluginHost::default_builtin();
         assert!(host.registry().contains("birefnet"));
         assert!(host.registry().contains("_/birefnet"));
@@ -3196,8 +3202,7 @@ mod tests {
             }
         }
 
-        // Unmigrated legacy family refuses loudly with `model_unmigrated`.
-        assert!(host.registry().is_known_unmigrated("sdxl"));
+        // A model without a crate is refused before a run, by its name.
         let meta = HostPrepareMeta {
             application: "sdxl:app",
             variant_name: "sdxl",
@@ -3209,11 +3214,8 @@ mod tests {
         let err = host
             .prepare_request("sdxl", "generate", &json!({"prompt": "hi"}), &meta)
             .err()
-            .expect("unmigrated sdxl must fail cleanly");
-        assert!(
-            err.contains("model_unmigrated"),
-            "expected model_unmigrated refusal, got: {err}"
-        );
+            .expect("sdxl has no crate");
+        assert_eq!(err, "no #[entrypoint] package registered for `sdxl`");
     }
 
     #[test]
@@ -3380,6 +3382,7 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 length: png.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         host.resolve_prepared_inputs("flux3-klein", &mut call, &inputs)

@@ -381,6 +381,7 @@ mod tests {
             join: false,
             pickup: None,
             question: None,
+            character_look: None,
             returned: vec![],
             seeds: vec![],
             takes: vec![],
