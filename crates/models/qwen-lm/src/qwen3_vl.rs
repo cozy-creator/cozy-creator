@@ -915,36 +915,21 @@ fn gelu_projector<'g>(
     scope.linear_bias(fc2_key, h, out_dim)
 }
 
-/// Qwen3-VL vision encoder tower (`MediaFn`, exact port of `tools/mtmd/models/qwen3vl.cpp`).
-pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
-    let c = o.config::<VisionConfigEnvelope>()?.into_vision();
-    c.validate()?;
-
-    let n_pairs = a.grid.temporal as usize;
-    let grid_h = a.grid.height as usize;
-    let grid_w = a.grid.width as usize;
-    if n_pairs == 0
-        || grid_h == 0
-        || grid_w == 0
-        || !grid_h.is_multiple_of(2)
-        || !grid_w.is_multiple_of(2)
-    {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen3_vl::vision_tower".into(),
-            detail: format!("invalid patch grid {:?}", a.grid),
-        });
-    }
-    let n_patches = n_pairs * grid_h * grid_w;
+/// Patch embedding: HF 5D Conv3d (`v.patch_embd.weight` `[hidden, 3, 2, p, p]`) OR GGUF dual
+/// Conv2d (`v.patch_embd.0` + `v.patch_embd.1` / stock llama.cpp `v.patch_embd.weight` +
+/// `v.patch_embd.weight.1`) on paired frames (or duplicated still image).
+fn patch_embed<'g>(
+    o: &Ops<'g>,
+    c: &Qwen3VlVisionConfig,
+    data: Value<'g>,
+    n_pairs: usize,
+    grid_h: usize,
+    grid_w: usize,
+) -> AuthorResult<Value<'g>> {
     let hidden = c.hidden_size;
-    let head_dim = c.head_dim();
-    let merged_dim = c.merged_dim();
     let p = c.patch_size;
-
-    // 1. Patch embedding: HF 5D Conv3d (`v.patch_embd.weight` [hidden, 3, 2, p, p]) OR GGUF dual
-    //    Conv2d (`v.patch_embd.0` + `v.patch_embd.1`) on paired frames (or duplicated still image).
-    let (f0, f1) = split_frame_pair_or_duplicate_still(o, a.data, n_pairs)?;
-    let e = if o
-        .weight_desc("v.patch_embd.weight")
+    let (f0, f1) = split_frame_pair_or_duplicate_still(o, data, n_pairs)?;
+    if o.weight_desc("v.patch_embd.weight")
         .is_some_and(|d| d.shape.len() == 5)
     {
         let f0_shape = o.shape(f0)?;
@@ -962,7 +947,7 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
             1,
             BiasMode::None,
         )?;
-        o.reshape(conv3d, [n_pairs, hidden, grid_h, grid_w])?
+        o.reshape(conv3d, [n_pairs, hidden, grid_h, grid_w])
     } else {
         // Support both stock llama.cpp b13235 (`v.patch_embd.weight` + `v.patch_embd.weight.1`)
         // and normalized (`v.patch_embd.0.weight` + `v.patch_embd.1.weight`) split temporal patch
@@ -1011,8 +996,36 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
             1,
             BiasMode::None,
         )?;
-        o.add(e0, e1)?
-    };
+        o.add(e0, e1)
+    }
+}
+
+/// Qwen3-VL vision encoder tower (`MediaFn`, exact port of `tools/mtmd/models/qwen3vl.cpp`).
+pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
+    let c = o.config::<VisionConfigEnvelope>()?.into_vision();
+    c.validate()?;
+
+    let n_pairs = a.grid.temporal as usize;
+    let grid_h = a.grid.height as usize;
+    let grid_w = a.grid.width as usize;
+    if n_pairs == 0
+        || grid_h == 0
+        || grid_w == 0
+        || !grid_h.is_multiple_of(2)
+        || !grid_w.is_multiple_of(2)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen3_vl::vision_tower".into(),
+            detail: format!("invalid patch grid {:?}", a.grid),
+        });
+    }
+    let n_patches = n_pairs * grid_h * grid_w;
+    let hidden = c.hidden_size;
+    let head_dim = c.head_dim();
+    let merged_dim = c.merged_dim();
+
+    // 1. Patch embedding (5D Conv3d or split dual-Conv2d).
+    let e = patch_embed(o, &c, a.data, n_pairs, grid_h, grid_w)?;
 
     // 2. `group_2x2` + optional `patch_bias`.
     let mut x = group_2x2(o, e, n_pairs, hidden, grid_h, grid_w)?;
@@ -1704,5 +1717,62 @@ mod tests {
             }
         }
         assert_eq!(span_count, 32);
+    }
+
+    #[test]
+    fn split_patch_embd_binds_distinct_llama_cpp_kernels_and_rejects_incomplete_pair() {
+        use std::collections::BTreeSet;
+
+        use strassen::author::{MemoryWeightResolver, WeightSlot};
+
+        let mut cfg = sample_vision_cfg();
+        cfg.hidden_size = 8;
+        cfg.patch_size = 2;
+        let in_desc = TensorDesc::contiguous(vec![2, 3, 4, 4], DType::F32);
+        let record_with = |keys: &[&str]| {
+            let mut res = MemoryWeightResolver::new().with_strict_slots(true);
+            for &k in keys {
+                res.insert_f32(WeightSlot::DEFAULT, k, vec![8, 3, 2, 2])
+                    .unwrap();
+            }
+            Ops::record(&[("pix", in_desc.clone())], &res, |ops, xs| {
+                patch_embed(ops, &cfg, xs[0], 1, 2, 2)
+            })
+        };
+
+        let llama = record_with(&["v.patch_embd.weight", "v.patch_embd.weight.1"])
+            .expect("stock llama.cpp split patch_embd pair must record cleanly");
+        let llama_keys: BTreeSet<&str> = llama
+            .pinned_weights
+            .iter()
+            .map(|w| w.key.as_str())
+            .collect();
+        assert_eq!(
+            llama_keys,
+            BTreeSet::from(["v.patch_embd.weight", "v.patch_embd.weight.1"])
+        );
+
+        let norm = record_with(&["v.patch_embd.0.weight", "v.patch_embd.1.weight"])
+            .expect("normalized split patch_embd pair must record cleanly");
+        let norm_keys: BTreeSet<&str> = norm
+            .pinned_weights
+            .iter()
+            .map(|w| w.key.as_str())
+            .collect();
+        assert_eq!(
+            norm_keys,
+            BTreeSet::from(["v.patch_embd.0.weight", "v.patch_embd.1.weight"])
+        );
+
+        let err = record_with(&["v.patch_embd.weight"])
+            .expect_err("incomplete split 4D patch_embd pair must fail loudly");
+        assert!(
+            matches!(
+                err,
+                AuthorError::MissingWeight { ref key, .. }
+                    if key.contains("incomplete split 4D vision patch embedding pair")
+            ),
+            "expected MissingWeight for incomplete pair, got {err:?}"
+        );
     }
 }
