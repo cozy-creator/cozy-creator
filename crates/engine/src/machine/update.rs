@@ -636,10 +636,6 @@ impl Updates {
         Ok(())
     }
 
-    fn running(&self) -> Vec<String> {
-        self.engine.read_journal(|journal| journal.started()).unwrap_or_default()
-    }
-
     /// Registers an in-process restart hook so update activation restarts the in-process local
     /// machine instead of exiting the host process.
     pub(crate) fn on_restart(&self, hook: Arc<dyn Fn(i32) + Send + Sync>) {
@@ -1681,7 +1677,7 @@ impl Updates {
         };
         let grace = self.lifecycle.as_ref().map_or(super::lifecycle::IDLE_GRACE_MS, |l| l.grace);
         let minutes = (grace / 60_000).max(1);
-        let idle = match self.running().len() {
+        let idle = match self.engine.started().len() {
             0 => format!("after {minutes} minutes idle (`cozy machine ls` shows when)"),
             1 => format!("{minutes} minutes after its run in flight ends"),
             runs => format!("{minutes} minutes after its {runs} runs in flight end"),
@@ -1746,7 +1742,7 @@ impl Updates {
         loop {
             // A run ending, an admission letting go (`Lifecycle::on_change`) or a cancel moves it.
             let activity = self.engine.activity_epoch();
-            let running = self.running();
+            let running = self.engine.started();
             if running.is_empty() && !closed {
                 activation.iter().for_each(super::lifecycle::Activation::close);
                 closed = true;
@@ -2723,6 +2719,45 @@ mod tests {
         assert!(lifecycle.holding());
         drop(activation);
         assert!(!lifecycle.holding());
+    }
+
+    /// cl-1562: on a rental each project has a journal of its own, and the update waits for the runs of all of them.
+    #[test]
+    fn an_update_waits_for_a_run_of_any_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let encrypt = api::config::EncryptObjects::Ephemeral;
+        let engine = crate::execution::Engine::open_with_options(&engine_dir, store, false, encrypt, false).unwrap();
+        for (scope, key) in [("project:a", [1; 32]), ("project:b", [2; 32])] {
+            engine.sealed_vault().unwrap().unlock_scope(scope, key, "actor").unwrap();
+        }
+        let in_b = |f: &dyn Fn()| crate::sealed_vault::within_scope("project:b".into(), f);
+        let run = std::cell::OnceCell::new();
+        in_b(&|| {
+            let accepting = crate::journal::Accepting { id: "B-1", digest: "sha256:b", invocation: Default::default(), objects: &[], spec: b"{}" };
+            let (accepted, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap();
+            assert!(engine.with_journal(|j| j.claim(&accepted.id, 1)).unwrap());
+            run.set(accepted.id).unwrap();
+        });
+        let updates = Updates::open(Paths::new(&engine_dir, dir.path()), engine.clone(), None, None).unwrap();
+        updates.state.lock().unwrap().status = Some(Status::default());
+        let waiting_on = || updates.state.lock().unwrap().status.as_ref().unwrap().waiting_on.clone();
+        std::thread::scope(|threads| {
+            let drained = threads.spawn(|| updates.drain().map(drop));
+            while !drained.is_finished() && waiting_on().is_empty() {
+                std::thread::yield_now();
+            }
+            let waited_on = waiting_on();
+            in_b(&|| {
+                let ended = crate::journal::Failure::executor("failed", "author", "test", "it ended");
+                engine.finish(run.get().unwrap(), crate::journal::Outcome::Failed(ended)).unwrap();
+            });
+            drained.join().unwrap().unwrap();
+            assert_eq!(waited_on, ["B-1"]);
+        });
+        assert!(waiting_on().is_empty());
     }
 
     #[test]

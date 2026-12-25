@@ -2422,6 +2422,18 @@ impl Engine {
         }
         self.active_in_current_scope(limit)
     }
+    /// The runs a restart would end, by their callers' ids, across every unlocked scope. Where a journal can't be read, those of
+    /// it this process has in hand.
+    pub(crate) fn started(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for scope in self.dispatch_scopes() {
+            let started = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.read_journal(|j| j.started()));
+            out.extend(started.unwrap_or_else(|_| {
+                self.owned.shown().iter().filter(|key| key.scope == scope).map(|key| key.id.clone()).collect()
+            }));
+        }
+        out
+    }
     fn active_in_current_scope(&self, limit: usize) -> io::Result<Vec<Execution>> {
         let scope = self.current_vault_scope();
         let owned = self.owned.shown();
