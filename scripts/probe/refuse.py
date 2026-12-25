@@ -1,0 +1,122 @@
+"""cl-1637: the disk refuses writes for a moment (device-mapper's `error` target) while Cozy downloads a model, brings a run's outputs or takes a file into a project. What does Cozy say, and what is on the disk under the right names?"""
+import array, hashlib, re
+from lib import *
+SIDES = os.environ.get("SIDES", "rc mine").split(); CASES = os.environ.get("CASES", "model output-plain output-encrypted put-plain put-encrypted").split(); MODEL = "fal/auraface"
+def sudo(*a, **k): return subprocess.run(["sudo", *map(str, a)], capture_output=True, text=True, **k)
+def must(o): o.returncode and check("the disk is made", False, f"{o.args} {o.stderr}"); return o.stdout.strip()
+class Disk:
+    def __init__(s, name, at):
+        s.name, s.at, image = name, at, T / f"{name}.ext4"; at.mkdir(parents=True, exist_ok=True); subprocess.run(["truncate", "-s", "4G", str(image)], check=True); s.loop = must(sudo("losetup", "-f", "--show", image)); s.size = (4 << 30) // 512
+        must(sudo("dmsetup", "create", name, "--table", s.table([]))); must(sudo("mkfs.ext4", "-q", "-m", "0", f"/dev/mapper/{name}")); must(sudo("mount", f"/dev/mapper/{name}", at)); must(sudo("chown", os.getuid(), at))
+    def table(s, bad):
+        at, rows = 0, []
+        for begin, end in sorted(bad): rows += [f"{at} {begin - at} linear {s.loop} {at}"] * (begin > at) + [f"{begin} {end - begin} error"]; at = end
+        return "\n".join(rows + [f"{at} {s.size - at} linear {s.loop} {at}"] * (at < s.size))
+    def set(s, bad): # nothing is written out for it, and the filesystem isn't told
+        must(sudo("dmsetup", "load", s.name, "--table", s.table(bad))); must(sudo("dmsetup", "suspend", "--noflush", "--nolockfs", s.name)); must(sudo("dmsetup", "resume", s.name))
+    def free(s): # where a new large file goes: free places of 4 MB and more, in sectors
+        o = must(sudo("dumpe2fs", f"/dev/mapper/{s.name}")); runs = [tuple(map(int, r.split("-"))) for l in o.splitlines() if l.strip().startswith("Free blocks:") for r in re.findall(r"\d+-\d+", l)]
+        return [(a * 8, (b + 1) * 8) for a, b in runs if b - a >= 1024]
+    def end(s): sudo("fuser", "-km", s.at); time.sleep(0.3); sudo("umount", "-l", s.at); sudo("dmsetup", "remove", "--force", s.name); sudo("losetup", "-d", s.loop); (T / f"{s.name}.ext4").unlink(missing_ok=True)
+def places(f, begin, end):
+    found = []
+    for l in must(sudo("filefrag", "-e", "-b512", f)).splitlines():
+        m = re.match(r"\s*\d+:\s*(\d+)\.\.\s*(\d+):\s*(\d+)\.\.\s*(\d+):", l)
+        if m:
+            a, b, c, _ = map(int, m.groups()); lo, hi = max(a, begin // 512), min(b + 1, end // 512)
+            if hi > lo: found.append((c + lo - a, c + hi - a))
+    return found
+def drop(): subprocess.run(["sync"]); must(sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"))
+def lost(): return [l for l in must(sudo("dmesg")).splitlines() if re.search(r"I/O error|lost async|lost page", l)]
+def sha(f):
+    h = hashlib.sha256()
+    with open(f, "rb") as r:
+        while b := r.read(1 << 20): h.update(b)
+    return h.hexdigest()
+def walk(root, want):
+    for d, _, names in os.walk(root):
+        for n in names:
+            f = Path(d) / n
+            try:
+                if f.is_file() and not f.is_symlink() and want(f): yield f
+            except OSError: pass
+def logs(h, words): # what Calcifer and the machine say of it in their logs
+    found = []
+    for f in walk(h.dir / ".cozy", lambda f: ".log" in f.name): found += [f"{f.name}: {l[-330:]}" for l in f.read_text(errors="replace").splitlines() if re.search(words, l)]
+    return found[-8:]
+ERR = r"nput/output error|os error 5|not made durable|disk failed|disk refused"
+
+def model(side):
+    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"dmodel{side}", h.dir / ".cozy"); h.start(); at = "?"
+    def install(break_it):
+        q = h.popen("model", "install", MODEL, "--on", "local", "--json"); t = time.time(); bad = None; seen = len(lost())
+        while q.poll() is None and time.time() - t < 240:
+            if break_it and not bad:
+                big = max(walk(h.dir / ".cozy", lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 48 << 20), key=lambda f: f.stat().st_size, default=None)
+                if big:
+                    size = big.stat().st_size; at = size * 3 // 4 // (16 << 20) * (16 << 20); bad = places(big, at, at + (64 << 10)); bad and disk.set(bad); say(f"  {big.name[:20]}… of {size} bytes: 64 KB from byte {at} are refused, {time.time() - t:.2f} s in: {bad}")
+            time.sleep(0.004)
+        q.poll() is None and q.kill(); out, err = q.communicate(); disk.set([]); return q.returncode, (out + err)[-700:].strip(), len(lost()) - seen
+    def stored():
+        drop(); blobs = list(walk(h.dir / ".cozy", lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name) and "blobs" in f.parts)); return len(blobs), [f"{f.name[:12]} ({f.stat().st_size} bytes)" for f in blobs if sha(f) != f.name]
+    for n in range(6):
+        code, said, refused = install(True); say(f"{side}, model, try {n}: exit {code}; {refused} lines of the kernel on refused writes\n    {said}")
+        if refused: break
+        say("  uninstall:", h.cozy("model", "uninstall", MODEL, "--on", "local", "--yes").code)
+    check(f"{side}, model: a write was refused", refused); count, wrong = stored(); say(f"  logs: {logs(h, ERR)}")
+    check(f"{side}, model: exit {code}; of {count} stored files {len(wrong)} have wrong bytes under their right name", not wrong, wrong)
+    code, said, _ = install(False); count, wrong = stored(); check(f"{side}, model, asked again on the sound disk: exit {code}; {len(wrong)} of {count} files wrong", code == 0 and not wrong, (said, wrong)); h.kill(); disk.end()
+
+def big(h):
+    d = T / f"big-{h.dir.name}"; d.mkdir(exist_ok=True); shutil.copy(HERE / "big.wasm", d / "module.wasm")
+    (d / "cozy.toml").write_text('[package]\nname = "journeys/big"\nversion = "0.1.0"\nsummary = "Answers with seven files of 32 MB"\n\n[[functions]]\nname = "big"\naccelerator = false\n[functions.request]\nfields = [{ name = "input", type = "str", wire = "required" }]\n[functions.result]\nfields = [' + ", ".join('{ name = "f%d", type = { asset = "video" } }' % i for i in range(7)) + "]\n")
+    o = h.cozy("package", "build", d, "--json"); o.code and check("the package builds", False, o); shutil.copy(d / "manifest.json", d / "interface.json"); return d
+def expected(n): return {hashlib.sha256(array.array("Q", range((n << 32) + (i << 22), (n << 32) + ((i + 1) << 22))).tobytes()).hexdigest() for i in range(7)}
+def project(side, case, kind):
+    h = Home(f"home-{case}-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"d{case}{side}{kind}", T / "projects"); h.start(); p = Project(h, f"{side}-{case}-{kind}", kind == "plain"); root = p.dir if kind == "plain" else p.view()
+    for i in range(12): subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'n{i}:\n  kind: text\n  text: "{"x" * 9000}"\n', text=True, capture_output=True, timeout=90)
+    subprocess.run(["sync"]); return h, disk, p, root
+def refuse(disk, q, root, least, late=60):
+    """While `q` works: from the moment a new file of `least` bytes is there until the kernel has lost a write, no large new file gets to the disk."""
+    seen, on, off = len(lost()), None, None; t = time.time()
+    while time.time() - t < late and (q.poll() is None or (on and not off)):
+        if not on and any(walk(root, lambda f: f.name.endswith(".part") and f.stat().st_size >= least)): disk.set(disk.free()); on = time.time() - t
+        if on and not off and len(lost()) > seen: time.sleep(0.2); disk.set([]); off = time.time() - t
+        time.sleep(0.004 if not on else 0.05)
+    disk.set([]); return len(lost()) - seen, on, off
+
+def output(side, kind):
+    h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"
+    for _ in range(5):
+        n += 1; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 32 << 20)
+        try: out, err = q.communicate(timeout=90)
+        except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
+        say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel")
+        if refused: break
+    check(f"{tag}: a write was refused", refused); want = expected(n); t = time.time()
+    def there(): return list(walk(root, lambda f: f.stat().st_size == 32 << 20 and not f.name.endswith(".part")))
+    while len(there()) < 7 and time.time() - t < 60: time.sleep(0.5)
+    time.sleep(3); r = (p.runs() or [{}])[0]; show = p.cozy("run", "show", r.get("number") or r.get("id") or "1", "--json").json() or {}; v = show.get("run", show); say("  the run says:", v.get("status"), v.get("warnings"), [o.get("export_error") for o in v.get("output") or []]); say("  the box or the project says:", str((p.cozy("status", "--json").json() or {}).get("warnings"))[:500]); say("  logs:", logs(h, ERR))
+    drop(); files = there(); right = {sha(f) for f in files}; wrong = [str(f.relative_to(root)) for f in files if sha(f) not in want]
+    check(f"{tag}: {len(wrong)} of {len(files)} files have wrong bytes on the disk", not wrong, wrong); check(f"{tag}: all seven are there in the end", want <= right, f"{len(want & right)} of 7"); h.kill(); disk.end()
+
+def put(side, kind):
+    h, disk, p, root = project(side, "put", kind); tag = f"{side}, a sound of 400 MB put into a project, {kind}"; src = T / "in.wav"; size = 400 << 20
+    for n in range(5):
+        with open(src, "wb") as f:
+            f.write(b"RIFF" + (size + 36).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (48000).to_bytes(4, "little") + (192000).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + size.to_bytes(4, "little"))
+            for _ in range(size >> 20): f.write(os.urandom(1 << 20))
+        want = sha(src); note = T / "put.yaml"; note.write_text(f'snd{n}:\n  kind: audio\n  takes:\n    - file: "{src}"\n'); q = p.h.popen("apply", "-f", note, "--json", cwd=p.dir); refused, on, off = refuse(disk, q, root, 1 << 20)
+        try: out, err = q.communicate(timeout=120)
+        except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
+        say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel\n    {(out + err)[-600:].strip()}")
+        if refused: break
+    check(f"{tag}: a write was refused", refused); say("  logs:", logs(h, ERR)); drop(); files = list(walk(root, lambda f: f.stat().st_size == size + 44)); wrong = [str(f.relative_to(root)) for f in files if sha(f) != want]
+    check(f"{tag}: exit {q.returncode}; {len(wrong)} of {len(files)} files have wrong bytes on the disk", not wrong, wrong); h.kill(); disk.end()
+
+for case in CASES:
+    for side in SIDES:
+        try: model(side) if case == "model" else (output if case.startswith("output") else put)(side, case.split("-")[1])
+        except Exception as e:
+            import traceback; check(f"{side}, {case}: the probe works", False, traceback.format_exc())
+finish()
