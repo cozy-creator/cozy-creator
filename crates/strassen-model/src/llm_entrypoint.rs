@@ -543,6 +543,13 @@ pub async fn run_llm_plan(
     req.stage("answering");
     for (idx, conversation) in plan.conversations.iter().enumerate() {
         req.set_stream_item(idx);
+        // One question's videos at a time: they can be many.
+        let parts = conversation.iter().flat_map(|message| &message.parts);
+        let videos: Vec<&str> = parts.filter_map(|part| match part {
+            PlanPart::Video { artifact_id, .. } => Some(artifact_id.as_str()),
+            _ => None,
+        }).collect();
+        req.release_staged_videos(&videos)?;
 
         let (system, conversation) = opened(
             &plan.system,

@@ -191,6 +191,10 @@ fn no_pass_over_a_prompt_writes_over_rows_it_still_reads() {
         let (graph, kept, ended) = planned(&weights, rows, room, in_place);
         let fused = &kept.segment_opts[0].plan.decode_fusions;
         let case = format!("{rows} tokens, room for {room}, state in place: {in_place}");
+        let skipped = &kept.segment_opts[0].plan.skip_ops;
+        let left = |at: &usize| !skipped.contains(at) && !fused.skip_ops.contains(at);
+        let copied = graph.nodes.iter().enumerate().filter(|(at, n)| matches!(n.op, OpKind::Expand { .. }) && left(at)).count();
+        assert_eq!(copied, 1, "{case}: only the embedding is copied out, to the streams (cr-540)");
         assert_eq!(fused.fused_ssm_conv.len(), DELTA_NETS, "{case}");
         assert_eq!(fused.fused_sigmoid_gate.len(), LAYERS, "{case}");
         assert_eq!(fused.fused_gdn_decay_beta.len(), DELTA_NETS, "{case}");

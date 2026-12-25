@@ -69,7 +69,8 @@ pub(crate) struct Status {
     pub to: Pair,
     #[serde(default)]
     pub pinned: bool,
-    /// While `waiting_activation`: the runs in flight it waits for, by their callers' ids.
+    /// While `waiting_activation`: the runs in flight it waits for, by their callers' ids
+    /// (or opaque `"sealed:<n>"` placeholders on sealed-vault workers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
     /// Every state it passed through: the update's run log.
@@ -89,7 +90,8 @@ pub(crate) struct Step {
     pub total: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub completed: u32,
-    /// A `waiting_activation` step's runs in flight, by their callers' ids.
+    /// A `waiting_activation` step's runs in flight, by their callers' ids
+    /// (or opaque `"sealed:<n>"` placeholders on sealed-vault workers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_for: Vec<String>,
 }
@@ -181,6 +183,9 @@ pub(crate) struct Request {
     /// bundle.
     #[serde(default)]
     pub strassen: Option<Choice>,
+    /// Its caller chose this software: this machine's next start doesn't replace it with the RC's newest.
+    #[serde(default)]
+    pub by_hand: bool,
     /// What its caller noted of the ask, for its outcome (`Status::notes`).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -254,8 +259,10 @@ struct Binary {
     version: String,
     /// The binary to put at the launch path; None when `cozy update` already renamed it there.
     staged: Option<PathBuf>,
-    /// A dev build the caller staged, not a release.
+    /// A dev build, not a release.
     dev: bool,
+    /// The caller staged or chose it: this machine's next start doesn't replace it with the RC's newest.
+    by_hand: bool,
 }
 
 /// In the engine directory while a committed dev binary runs.
@@ -524,6 +531,22 @@ struct SidecarContext {
     allow_unpinned_kernels: bool,
 }
 
+/// An update's thread at work (`Updates::working`), until this goes: a panic ends it too.
+struct Working(Arc<Updates>);
+
+impl Working {
+    fn on(updates: &Arc<Updates>) -> Self {
+        updates.working.store(true, std::sync::atomic::Ordering::Release);
+        Self(updates.clone())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.working.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 struct UpdateState {
     status: Option<Status>,
     /// True once this service has proved readiness and settled any boot activation (`pending.json`).
@@ -554,9 +577,9 @@ pub(crate) struct Updates {
     machine: Option<Arc<Machine>>,
     /// The running update's stop: its cancel ends the download in flight.
     stop: Mutex<Stop>,
-    /// Cancellation publishes a terminal state before the compiler exits. Keep
-    /// the source workspace exclusively owned until the worker thread leaves.
-    building: std::sync::atomic::AtomicBool,
+    /// An update's thread is at work. A cancel ends the update before its thread has left the files both would write: the next one
+    /// waits for that.
+    working: std::sync::atomic::AtomicBool,
     /// Optional restart callback for in-process hosting (replaces `supervise::leave` so an update
     /// never calls `std::process::exit` inside Calcifer).
     on_restart: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>>,
@@ -616,7 +639,7 @@ impl Updates {
             lifecycle,
             machine,
             stop: Mutex::default(),
-            building: Default::default(),
+            working: Default::default(),
             on_restart: std::sync::OnceLock::new(),
             on_retire_native: std::sync::OnceLock::new(),
             sidecar_context: std::sync::OnceLock::new(),
@@ -637,7 +660,7 @@ impl Updates {
     }
 
     fn running(&self) -> Vec<String> {
-        self.engine.read_journal(|journal| journal.started()).unwrap_or_default()
+        self.engine.started_for_drain()
     }
 
     /// Registers an in-process restart hook so update activation restarts the in-process local
@@ -1121,7 +1144,7 @@ impl Updates {
         // Another update runs, or waits to, or the service has not settled boot readiness yet:
         // this one waits behind them and starts once `commit_and_ready` or the active update ends.
         if !state.ready
-            || self.building.load(std::sync::atomic::Ordering::Acquire)
+            || self.working.load(std::sync::atomic::Ordering::Acquire)
             || state.status.as_ref().is_some_and(|s| !s.terminal())
             || queued.iter().any(|q| !q.status.terminal())
         {
@@ -1152,7 +1175,7 @@ impl Updates {
 
     fn next_locked(self: &Arc<Self>, state: &mut UpdateState, exit: fn(i32)) {
         if !state.ready
-            || self.building.load(std::sync::atomic::Ordering::Acquire)
+            || self.working.load(std::sync::atomic::Ordering::Acquire)
             || state.status.as_ref().is_some_and(|s| !s.terminal())
         {
             return;
@@ -1241,8 +1264,7 @@ impl Updates {
         *current = Some(status.clone());
         *self.stop.lock().unwrap() = Stop::default();
         let updates = self.clone();
-        let building = request.source.is_some();
-        self.building.store(building, std::sync::atomic::Ordering::Release);
+        let working = Working::on(self);
         std::thread::Builder::new()
             .name("runtime-update".into())
             .spawn(move || {
@@ -1264,12 +1286,9 @@ impl Updates {
                     }
                 }
                 // Ended without a restart (one that activates never returns here).
-                if building {
-                    updates.building.store(false, std::sync::atomic::Ordering::Release);
-                }
+                drop(working);
                 updates.next(exit);
             })
-            .inspect_err(|_| self.building.store(false, std::sync::atomic::Ordering::Release))
             .map_err(server)?;
         crate::activity::status_changed();
         Ok(status)
@@ -1493,7 +1512,7 @@ impl Updates {
             status: self.state.lock().unwrap().status.clone().unwrap_or_default(),
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
-            manual_engine: binary.as_ref().is_some_and(|b| b.dev),
+            manual_engine: binary.as_ref().is_some_and(|b| b.by_hand),
             manual_strassen: explicit_strassen_sha256.is_some(),
             strassen: strassen_backups.clone(),
         };
@@ -1651,7 +1670,7 @@ impl Updates {
         if let Some(named) = request.cozy.as_ref().filter(|named| **named != version) {
             return Err(coded("binary_mismatch", format!("{} is cozy {version}, not {named}", launch.path.display())));
         }
-        Ok(Some(Binary { launch: launch.path.clone(), version, staged: None, dev: false }))
+        Ok(Some(Binary { launch: launch.path.clone(), version, staged: None, dev: false, by_hand: false }))
     }
 
     /// That the launch path, holding a binary `cozy update` did not place, has a binary to roll
@@ -1712,7 +1731,8 @@ impl Updates {
             let placed = super::binary::version(&launch.path).ok();
             let release = choice.file.is_empty() && choice.url.is_empty();
             if let Some(version) = placed.filter(|placed| release && *placed == choice.version) {
-                return Ok(Binary { launch: launch.path.clone(), version, staged: None, dev: false });
+                let dev = ::api::prerelease::dev(&version);
+                return Ok(Binary { launch: launch.path.clone(), version, staged: None, dev, by_hand: request.by_hand });
             }
         }
         self.set(|s| s.enter("preparing"))?;
@@ -1727,7 +1747,9 @@ impl Updates {
         if let Some(named) = named.filter(|named| **named != version) {
             return Err(coded("binary_mismatch", format!("the binary is cozy {version}, not {named}")));
         }
-        Ok(Binary { launch: launch.path.clone(), version, staged: Some(staged), dev: choice.version.is_empty() })
+        let dev = choice.version.is_empty() || ::api::prerelease::dev(&version);
+        let by_hand = choice.version.is_empty() || request.by_hand;
+        Ok(Binary { launch: launch.path.clone(), version, staged: Some(staged), dev, by_hand })
     }
 
     /// Whether this machine runs a dev binary: one a committed dev update activated.
@@ -1812,6 +1834,8 @@ impl Updates {
         let stop = self.stop.lock().unwrap().clone();
         let downloads = self.paths.update("downloads");
         match distribution {
+            "cozy" if ::api::prerelease::dev(&choice.version) => super::rc_autoupdate::candidate(&choice.version, &downloads, machine, &stop)
+                .map_err(|e| io::Error::other(Coded { code: e.code, message: e.message })),
             "cozy" => super::release::cozy(&choice.version, &downloads, machine, &stop),
             other => Err(invalid(&format!("`{other}` has no release download: stage its file instead"))),
         }
@@ -2273,6 +2297,7 @@ mod tests {
             binary: None,
             source: None,
             strassen: None,
+            by_hand: false,
             notes: vec![],
         }
     }
@@ -2988,5 +3013,341 @@ mod tests {
         let pending: Pending = serde_json::from_value(raw).expect("legacy pending.json must deserialize");
         assert_eq!(pending.status.operation, "op-legacy");
         assert!(pending.binary.is_none());
+    }
+
+    #[test]
+    fn sealed_vault_drain_waits_for_active_runs_and_redacts_status_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = crate::service::Service::open_with_options(
+            &dir.path().join("service"),
+            &dir.path().join("generations"),
+            1,
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .unwrap();
+        let engine = service.engine.clone();
+        let vault = engine
+            .sealed_vault()
+            .expect("EncryptObjects::Ephemeral must enable sealed vault");
+
+        let worker_spki = [0x42u8; 32];
+        let (scope_a, key_a) = project_vault::wrap::worker_project_root_from_raw(
+            &[0x11u8; 32],
+            "canary_proj_alpha_secret",
+            1,
+        )
+        .unwrap()
+        .derive_scope(&worker_spki)
+        .unwrap();
+        let (scope_b, key_b) = project_vault::wrap::worker_project_root_from_raw(
+            &[0x22u8; 32],
+            "canary_proj_beta_secret",
+            1,
+        )
+        .unwrap()
+        .derive_scope(&worker_spki)
+        .unwrap();
+
+        let actor_a = "actor-canary-alpha";
+        let actor_b = "actor-canary-beta";
+        vault.unlock_scope(&scope_a, *key_a.as_bytes(), actor_a).unwrap();
+        vault.unlock_scope(&scope_b, *key_b.as_bytes(), actor_b).unwrap();
+
+        let req_a = "req-canary-secret-alpha-998877";
+        let req_b = "req-canary-secret-beta-665544";
+        let req_child = "req-canary-secret-child-332211";
+        let pkg_a = "acme/canary-secret-pkg-alpha";
+        let pkg_b = "acme/canary-secret-pkg-beta";
+
+        let exec_a = crate::sealed_vault::within_scope(scope_a.clone(), || {
+            let accepted = engine
+                .accept_runs(
+                    actor_a,
+                    vec![crate::journal::Accepting {
+                        id: req_a,
+                        digest: "sha256:canary-a",
+                        invocation: crate::journal::Invocation {
+                            package: pkg_a.into(),
+                            entrypoint: "generate".into(),
+                            ..Default::default()
+                        },
+                        objects: &[],
+                        spec: b"{}",
+                    }],
+                    false,
+                )
+                .unwrap();
+            let rec = accepted.into_iter().next().unwrap().unwrap().0;
+            assert!(engine.claim_for_test(&rec.id).unwrap());
+            rec
+        });
+
+        let exec_b = crate::sealed_vault::within_scope(scope_b.clone(), || {
+            let accepted = engine
+                .accept_runs(
+                    actor_b,
+                    vec![crate::journal::Accepting {
+                        id: req_b,
+                        digest: "sha256:canary-b",
+                        invocation: crate::journal::Invocation {
+                            package: pkg_b.into(),
+                            entrypoint: "generate".into(),
+                            ..Default::default()
+                        },
+                        objects: &[],
+                        spec: b"{}",
+                    }],
+                    false,
+                )
+                .unwrap();
+            let rec = accepted.into_iter().next().unwrap().unwrap().0;
+            assert!(engine.claim_for_test(&rec.id).unwrap());
+            rec
+        });
+
+        // Also start an ephemeral child in RunTable under `exec_a`: while `exec_a` is active, it
+        // must NOT double-count `exec_a`, and if `exec_a` finishes before the child unwinds, the
+        // unwinding child must STILL keep `running()` non-empty.
+        let child_a = crate::sealed_vault::within_scope(scope_a.clone(), || {
+            let (child, _) = engine
+                .accept_child(
+                    actor_a,
+                    req_child,
+                    "sha256:canary-child",
+                    crate::journal::Invocation {
+                        package: pkg_a.into(),
+                        entrypoint: "child_step".into(),
+                        parent: exec_a.id.clone(),
+                        ..Default::default()
+                    },
+                    &exec_a,
+                    None,
+                )
+                .unwrap();
+            assert!(engine.claim_for_test(&child.id).unwrap());
+            child
+        });
+
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        let lifecycle = super::super::lifecycle::Lifecycle::open(
+            engine_dir.join("idle.json"),
+            true,
+            true,
+            super::super::lifecycle::IDLE_GRACE_MS,
+        )
+        .unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+        let updates = Updates::open(paths.clone(), engine.clone(), Some(lifecycle), None).unwrap();
+        {
+            let mut initial = Status {
+                operation: "op-sealed-drain-test".into(),
+                ..Default::default()
+            };
+            initial.enter("waiting");
+            updates.record("status.json", &initial).unwrap();
+            updates.state.lock().unwrap().status = Some(initial);
+        }
+
+        // Unscoped caller (just like the `"runtime-update"` background thread) sees both active
+        // sealed runs via opaque placeholders — and NEVER raw request/scope/package strings.
+        assert_eq!(updates.running(), vec!["sealed:1", "sealed:2"]);
+        // Even if called inside an enclosing scope, machine-wide drain still counts every scope.
+        assert_eq!(
+            crate::sealed_vault::within_scope(scope_a.clone(), || updates.running()),
+            vec!["sealed:1", "sealed:2"]
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let updates_bg = updates.clone();
+        let drainer = std::thread::spawn(move || {
+            let res = updates_bg.drain().map(|_| ());
+            let _ = done_tx.send(res);
+        });
+
+        // Wait until `drain()` persists `waiting_activation` into `update/status.json`.
+        let status_path = paths.update("status.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mid_raw = loop {
+            if let Ok(raw) = fs::read_to_string(&status_path) {
+                if let Ok(st) = serde_json::from_str::<Status>(&raw) {
+                    if st.state == "waiting_activation" && st.waiting_on == vec!["sealed:1", "sealed:2"] {
+                        break raw;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "drain did not enter waiting_activation with 2 sealed placeholders"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err(),
+            "drain MUST block while sealed-vault runs are active"
+        );
+
+        let forbidden_secrets = [
+            req_a,
+            req_b,
+            req_child,
+            scope_a.as_str(),
+            scope_b.as_str(),
+            "canary_proj_alpha_secret",
+            "canary_proj_beta_secret",
+            pkg_a,
+            pkg_b,
+            actor_a,
+            actor_b,
+        ];
+        for secret in forbidden_secrets {
+            assert!(
+                !mid_raw.contains(secret),
+                "plaintext status.json leaked sealed metadata {secret:?}: {mid_raw}"
+            );
+        }
+
+        // Requesting cancellation on a `Starting` run keeps it draining until it settles.
+        crate::sealed_vault::within_scope(scope_b.clone(), || {
+            let canceling = engine.cancel(&exec_b.id, actor_b).unwrap();
+            assert_eq!(canceling.state, crate::journal::State::Starting);
+        });
+        assert_eq!(updates.running(), vec!["sealed:1", "sealed:2"]);
+
+        // Settle run B: count drops from 2 -> 1, drain MUST stay blocked on run A (+ child A).
+        crate::sealed_vault::within_scope(scope_b.clone(), || {
+            let settled = engine
+                .fail_unstarted(&exec_b.id, "canceled", "run b settled")
+                .unwrap();
+            assert_eq!(settled.state, crate::journal::State::Canceled);
+        });
+        assert_eq!(updates.running(), vec!["sealed:1"]);
+        let mid_one_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&status_path) {
+                if let Ok(st) = serde_json::from_str::<Status>(&raw) {
+                    if st.state == "waiting_activation"
+                        && st.waiting_on == vec!["sealed:1"]
+                        && st.history.last().is_some_and(|step| step.total == 2 && step.completed == 1)
+                    {
+                        for secret in forbidden_secrets {
+                            assert!(
+                                !raw.contains(secret),
+                                "mid-drain status.json leaked sealed metadata {secret:?}: {raw}"
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < mid_one_deadline,
+                "drain did not update status.json after run B settled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err(),
+            "drain MUST stay blocked while 1 sealed-vault run remains active"
+        );
+
+        // Settle root A while its in-memory RunTable child is STILL active: drain MUST stay blocked
+        // until the unwinding ephemeral child also finishes!
+        crate::sealed_vault::within_scope(scope_a.clone(), || {
+            engine.fail_unstarted(&exec_a.id, "canceled", "root stopped").unwrap();
+        });
+        assert_eq!(updates.running(), vec!["sealed:1"]);
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err(),
+            "drain MUST stay blocked while an in-memory sealed RunTable child is still active"
+        );
+
+        // Settle the unwinding child: running() becomes empty and drain() completes cleanly!
+        crate::sealed_vault::within_scope(scope_a.clone(), || {
+            engine.fail_unstarted(&child_a.id, "canceled", "child unwound").unwrap();
+        });
+        assert!(updates.running().is_empty());
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("drain must complete once all sealed runs settle")
+            .expect("drain must succeed");
+        drainer.join().unwrap();
+
+        let final_raw = fs::read_to_string(&status_path).unwrap();
+        let final_status: Status = serde_json::from_str(&final_raw).unwrap();
+        assert!(final_status.waiting_on.is_empty());
+        assert_eq!(
+            final_status.history.last().map(|s| s.state.as_str()),
+            Some("activating")
+        );
+        for secret in forbidden_secrets {
+            assert!(
+                !final_raw.contains(secret),
+                "post-drain plaintext status.json leaked sealed metadata {secret:?}: {final_raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn unscoped_running_preserves_caller_ids_and_drains_unwinding_run_table_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
+        let updates = Updates::open(Paths::new(&engine_dir, dir.path()), engine.clone(), None, None).unwrap();
+
+        let accepted = engine
+            .accept_runs(
+                "actor-public",
+                vec![crate::journal::Accepting {
+                    id: "run-public-123",
+                    digest: "sha256:public-123",
+                    invocation: crate::journal::Invocation {
+                        package: "acme/public-pkg".into(),
+                        entrypoint: "generate".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap();
+        let root = accepted.into_iter().next().unwrap().unwrap().0;
+        assert!(updates.running().is_empty(), "queued runs must not appear in running()");
+
+        assert!(engine.claim_for_test(&root.id).unwrap());
+        assert_eq!(updates.running(), vec!["run-public-123"]);
+
+        let (child, _) = engine
+            .accept_child(
+                "actor-public",
+                "run-public-123/0",
+                "sha256:public-child",
+                crate::journal::Invocation {
+                    package: "acme/public-pkg".into(),
+                    entrypoint: "step".into(),
+                    parent: root.id.clone(),
+                    ..Default::default()
+                },
+                &root,
+                None,
+            )
+            .unwrap();
+        assert!(engine.claim_for_test(&child.id).unwrap());
+        // Active child of an active root must not double-count or churn `waiting_on`.
+        assert_eq!(updates.running(), vec!["run-public-123"]);
+
+        // Once the root settles, an active unwinding child in RunTable still blocks drain.
+        engine.fail_unstarted(&root.id, "canceled", "root ended").unwrap();
+        assert_eq!(updates.running(), vec!["run-public-123/0"]);
+
+        engine.fail_unstarted(&child.id, "canceled", "child ended").unwrap();
+        assert!(updates.running().is_empty());
     }
 }

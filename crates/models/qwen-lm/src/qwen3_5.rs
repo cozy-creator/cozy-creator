@@ -496,17 +496,7 @@ pub(crate) fn gdn_body_with_gate<'g>(
     )?;
 
     // 7. Per-head plain RMSNorm (`ssm_norm`, NEVER zero-centered) * `silu(z)` -> `ssm_out`.
-    let y_norm = if b
-        .weight_desc("ssm_norm.weight")
-        .is_some_and(|wd| wd.dtype != n_dtype)
-    {
-        let base = b.rms_norm("ssm_norm", y, c.rms_norm_eps)?;
-        let w = b.weight_tensor("ssm_norm.weight", &[d], n_dtype)?;
-        let w_exp = b.expand(b.reshape(w, [1, 1, 1, d])?, &[batch, seq_len, hv, d])?;
-        b.mul(base, w_exp)?
-    } else {
-        b.rms_norm_weighted("ssm_norm", y, c.rms_norm_eps)?
-    };
+    let y_norm = b.rms_norm_weighted("ssm_norm", y, c.rms_norm_eps)?;
     let z_heads = b.reshape(z, [batch, seq_len, hv, d])?;
     let z_gate = if use_sigmoid_gate {
         b.sigmoid(z_heads)?

@@ -108,7 +108,8 @@ pub fn write_frame_bytes<W: std::io::Write>(mut writer: W, bytes: &[u8]) -> std:
 
 // --------------------------------------------------------------------------- Option B identity & protocol types
 
-/// Machine-global monotonic job identifier assigned by `Engine::NodeScheduler` (`cl-1443`).
+/// Machine-global monotonic job identifier assigned by `Engine::NodeScheduler` (`cl-1443`). Its text (`job-7`) is the
+/// `request_id` of every command, frame and reply between the engine and its workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobId(pub u64);
@@ -650,9 +651,6 @@ pub struct Invoke {
     /// caches (`cl-1416` / RB-3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
-    /// Machine-global job ID assigned by `Engine::NodeScheduler` (`cl-1443`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<JobId>,
     /// Monotonic attempt ID for fencing retries/preemption (`cl-1443` / `cl-1445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<AttemptId>,
@@ -1376,7 +1374,67 @@ pub struct Frame {
     pub resident_models: Option<Vec<ResidentModel>>,
 }
 
+/// One request field an executor served other than as sent: a row of [`Frame::adjustments`], which
+/// the engine keeps with the run.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Adjustment {
+    /// The request field's path: `steps`, `assets.2.asset`.
+    pub field: String,
+    pub kind: AdjustmentKind,
+    pub requested: String,
+    pub applied: String,
+    pub reason: String,
+    /// `handler`, or what the Runtime applied: `policy`, `checkpoint:…`, `adapter:…`.
+    pub source: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjustmentKind {
+    Adjusted,
+    Clamp,
+    Warn,
+    /// An input the function has no use for, left out.
+    Ignored,
+}
+
+impl AdjustmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adjusted => "adjusted",
+            Self::Clamp => "clamp",
+            Self::Warn => "warn",
+            Self::Ignored => "ignored",
+        }
+    }
+}
+
+impl From<Adjustment> for Value {
+    fn from(row: Adjustment) -> Self {
+        serde_json::json!(row)
+    }
+}
+
 impl Frame {
+    /// The rows of `adjustments`, each read by itself. The error of a malformed one names its field and kind, and never a value:
+    /// somebody typed those.
+    pub fn adjustment_rows(&self) -> impl Iterator<Item = Result<Adjustment, String>> {
+        let rows: &[Value] = match &self.adjustments {
+            Value::Null => &[],
+            Value::Array(rows) => rows.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        rows.iter().map(|row| {
+            Adjustment::deserialize(row).map_err(|_| {
+                let said = |key: &str| row[key].as_str().unwrap_or("?");
+                let lacking: Vec<_> = ["field", "kind", "requested", "applied", "reason", "source"]
+                    .into_iter().filter(|key| !row[*key].is_string()).collect();
+                let why = if lacking.is_empty() { "unknown kind".into() } else { format!("no text in {}", lacking.join(", ")) };
+                format!("field {}, kind {}: {why}", said("field"), said("kind"))
+            })
+        })
+    }
+
     /// A `log` observation (`Telemetry.log`) as its log line: the level (debug, info, warning or
     /// error) and the message followed by ` key=value` for each field.
     pub fn log(&self) -> Option<(&'static str, String)> {
@@ -1874,6 +1932,23 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn a_malformed_adjustment_is_named_without_its_values() {
+        let row = |change: Value| {
+            let mut row = serde_json::json!({"field": "prompt", "kind": "ignored", "requested": "a secret", "applied": "", "reason": "", "source": "policy"});
+            row.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            row
+        };
+        let rows = serde_json::json!([row(serde_json::json!({})), row(serde_json::json!({"kind": "else"})), row(serde_json::json!({"applied": ["a secret"]})), "a secret"]);
+        let said: Vec<_> = Frame { adjustments: rows, ..Frame::default() }.adjustment_rows().map(|row| row.map(|row| row.requested)).collect();
+        assert_eq!(said, [
+            Ok("a secret".into()),
+            Err("field prompt, kind else: unknown kind".into()),
+            Err("field prompt, kind ignored: no text in applied".into()),
+            Err("field ?, kind ?: no text in field, kind, requested, applied, reason, source".into()),
+        ]);
+    }
+
+    #[test]
     fn frame_and_reply_types_round_trip_through_wire_helpers() {
         let mut sealed = BTreeMap::new();
         sealed.insert("CUDA_VISIBLE_DEVICES".into(), "0".into());
@@ -2221,12 +2296,11 @@ mod tests {
 
         // Invoke carries Option B fields + resume_checkpoint cleanly with defaults for backward compatibility.
         let gang_invoke = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","job_id":9,"attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
+            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
         )
         .expect("decode gang invoke");
         match gang_invoke {
             Command::Invoke(inv) => {
-                assert_eq!(inv.job_id, Some(JobId(9)));
                 assert_eq!(inv.attempt_id, Some(AttemptId(2)));
                 assert_eq!(inv.scope_id, Some(ScopeId(3)));
                 assert_eq!(inv.worker_incarnation, 5);

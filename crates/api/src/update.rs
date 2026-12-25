@@ -226,10 +226,10 @@ pub async fn install_rc(
         .await
         .map_err(|e| unavailable(&url, e))?;
     let required_sms = host_required_kernel_sms();
-    let installed = verify_and_install_rc_file_with(
+    verify_and_install_rc_file_with(
         home,
         release,
-        archive,
+        tempfile::NamedTempFile::from_parts(archive, part),
         &sha256,
         &url,
         binary,
@@ -239,9 +239,7 @@ pub async fn install_rc(
         download_url,
         fetch_kernel_blob,
     )
-    .await;
-    drop(part);
-    installed
+    .await
 }
 
 /// Where release `wanted` (none: the Latest) is served: `download_url`'s, else GitHub's.
@@ -414,17 +412,10 @@ fn unpack(release: &Release, archive: File, binary: &Path) -> io::Result<tempfil
         .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(binary.parent().unwrap_or(Path::new(".")))?;
     release.unpack(archive, &mut file)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    }
-    // Closed: neither OS runs a file another handle still writes.
-    Ok(file.into_temp_path())
+    staged(file)
 }
 
-/// Copies a verified raw `cozy` binary beside `binary` with executable permissions and closes
-/// the write handle before probing and swapping.
+/// A copy of the program or kernel library `src` beside `binary`, ready to take its place.
 fn stage_binary(mut src: File, binary: &Path) -> io::Result<tempfile::TempPath> {
     src.rewind()?;
     let folder = binary
@@ -436,13 +427,18 @@ fn stage_binary(mut src: File, binary: &Path) -> io::Result<tempfile::TempPath> 
         .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(folder)?;
     io::copy(&mut src, &mut file)?;
-    file.as_file().sync_all()?;
+    staged(file)
+}
+
+/// `file`, executable, on the disk and closed: neither OS runs a file another handle still writes.
+fn staged(file: tempfile::NamedTempFile) -> io::Result<tempfile::TempPath> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
+    file.as_file().sync_all()?;
     Ok(file.into_temp_path())
 }
 
@@ -503,7 +499,7 @@ async fn fetch_kernel_blob(url: String, part_path: PathBuf) -> Result<(File, Str
 async fn verify_and_install_rc_file_with<F, Fut>(
     home: &platform::paths::Home,
     release: &RcRelease,
-    downloaded: File,
+    downloaded: tempfile::NamedTempFile,
     actual_sha256: &str,
     url: &str,
     binary: &Path,
@@ -528,7 +524,7 @@ where
             ),
         ));
     }
-    let new = stage_binary(downloaded, binary)
+    let new = staged(downloaded)
         .map_err(|e| unwritable(binary, "stage the update next to", e))?;
     let version = &release.version;
     let runs = platform::process::run_staged_command(std::process::Command::new(&new).arg("--version"))
@@ -805,9 +801,8 @@ where
                     ),
                 ));
             }
-            let staged = stage_binary(downloaded, &dest)
+            let staged = staged(tempfile::NamedTempFile::from_parts(downloaded, part))
                 .map_err(|e| local("stage pinned kernel sidecar", e))?;
-            drop(part);
             validate_pinned_kernel_file(candidate_binary, &staged, is_metal, &probe_lib_dirs)?;
             staged_items.push(StagedKernelItem {
                 local_name: pin.local_name.clone(),
@@ -1030,7 +1025,7 @@ fn swap_staged_kernels_with_backups(
     backups: &[KernelBackup],
 ) -> Result<(), Error> {
     for (idx, item) in items.iter().enumerate() {
-        if let Err(e) = platform::durable::replace_program(&item.dest, &item.staged) {
+        if let Err(e) = platform::durable::place_program(&item.dest, &item.staged) {
             restore_kernel_backups(&backups[..=idx]);
             cleanup_kernel_backups(&backups[idx + 1..]);
             return Err(local(&format!("install {}", item.dest.display()), e));
@@ -1115,7 +1110,7 @@ fn activate_binary_and_kernels(
         return Err(err);
     }
 
-    if let Err(e) = platform::durable::replace_program(binary, new_binary) {
+    if let Err(e) = platform::durable::place_program(binary, new_binary) {
         restore_kernel_backups(&backups);
         clear_recovery_record(home);
         return Err(unwritable(binary, "replace", e));
@@ -1295,13 +1290,13 @@ fn unwritable(binary: &Path, op: &str, error: io::Error) -> Error {
     }
 }
 
-/// A unique temporary `.part` path in `folder` so concurrent updates never collide on one name,
-/// automatically removed when dropped.
+/// A unique temporary path in `folder` so concurrent updates never collide on one name, automatically removed when dropped.
+/// What's downloaded there may be run from there.
 fn part_file(folder: &Path, sha256: &str) -> io::Result<tempfile::TempPath> {
     let prefix = format!(".cozy-{}-", sha256.get(..12).unwrap_or_default());
     Ok(tempfile::Builder::new()
         .prefix(&prefix)
-        .suffix(".part")
+        .suffix(&format!(".part{}", std::env::consts::EXE_SUFFIX))
         .tempfile_in(folder)?
         .into_temp_path())
 }
@@ -1462,7 +1457,7 @@ mod tests {
         let target = dir.path().join("cozy");
         std::fs::write(&target, b"original-binary").unwrap();
 
-        let mut downloaded = tempfile::tempfile().unwrap();
+        let mut downloaded = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         downloaded.write_all(b"tampered-bytes").unwrap();
         downloaded.rewind().unwrap();
 
@@ -1509,7 +1504,7 @@ mod tests {
         // Wrong --version output must be rejected without touching the installed binary.
         let wrong_script = b"#!/bin/sh\necho \"cozy 0.28.0\"\n";
         let wrong_sha = hex::encode(Sha256::digest(wrong_script));
-        let mut wrong_file = tempfile::tempfile().unwrap();
+        let mut wrong_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         wrong_file.write_all(wrong_script).unwrap();
         wrong_file.rewind().unwrap();
         let wrong_release = RcRelease {
@@ -1542,9 +1537,11 @@ mod tests {
         // Matching SHA-256 and --version swaps atomically and backs up to .cozy-previous.
         let good_script = b"#!/bin/sh\necho \"cozy 0.29.0-dev+gdeadbeef\"\n";
         let good_sha = hex::encode(Sha256::digest(good_script));
-        let mut good_file = tempfile::tempfile().unwrap();
+        let mut good_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         good_file.write_all(good_script).unwrap();
         good_file.rewind().unwrap();
+        let ino = |path: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap());
+        let written = ino(good_file.path());
         let good_release = RcRelease {
             rc: "0.29.0".into(),
             version: "0.29.0-dev+gdeadbeef".into(),
@@ -1575,6 +1572,7 @@ mod tests {
         assert_eq!(installed.signer, "rc-dev.yaml@refs/heads/rc/0.29.0");
         assert!(installed.kernels.is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), good_script);
+        assert_eq!(ino(&target), written, "the download itself is installed, no copy of it");
         assert_eq!(
             std::fs::read(dir.path().join(".cozy-previous")).unwrap(),
             b"old-cozy-binary"
@@ -1704,7 +1702,7 @@ JSON\n\
 
         // 1. First GPU kernel (sm89) downloads & verifies, second GPU kernel (sm90) download fails!
         //    The update MUST fail cleanly, leaving old `cozy` AND prior sm89 kernel 100% untouched!
-        let mut downloaded = tempfile::tempfile().unwrap();
+        let mut downloaded = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         downloaded.write_all(&cand_script).unwrap();
         downloaded.rewind().unwrap();
         let sm89_blob_clone = sm89_blob.clone();
@@ -1721,12 +1719,12 @@ JSON\n\
                 TARGET,
                 &["sm89".into(), "sm90".into()],
                 None,
-                move |url: String, _part: PathBuf| {
+                move |url: String, part: PathBuf| {
                     let sm89_blob = sm89_blob_clone.clone();
                     let sm89_sha = sm89_sha_clone.clone();
                     async move {
                         if url == sm89_url {
-                            let mut f = tempfile::tempfile().unwrap();
+                            let mut f = File::options().read(true).write(true).open(&part).unwrap();
                             f.write_all(&sm89_blob).unwrap();
                             f.rewind().unwrap();
                             Ok((f, sm89_sha))
@@ -1749,7 +1747,7 @@ JSON\n\
         assert!(!target_sidecars_dir.join("libstrassen_kernels_sm90.so").exists());
 
         // 2. When BOTH GPU kernels succeed, BOTH kernels and the new binary activate together!
-        let mut downloaded_ok = tempfile::tempfile().unwrap();
+        let mut downloaded_ok = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         downloaded_ok.write_all(&cand_script).unwrap();
         downloaded_ok.rewind().unwrap();
         let sm89_blob_ok = sm89_blob.clone();
@@ -1768,7 +1766,7 @@ JSON\n\
                 TARGET,
                 &["sm89".into(), "sm90".into()],
                 None,
-                move |url: String, _part: PathBuf| {
+                move |url: String, part: PathBuf| {
                     let sm89_blob = sm89_blob_ok.clone();
                     let sm89_sha = sm89_sha_ok.clone();
                     let sm90_blob = sm90_blob_ok.clone();
@@ -1779,7 +1777,7 @@ JSON\n\
                         } else {
                             (sm90_blob, sm90_sha)
                         };
-                        let mut f = tempfile::tempfile().unwrap();
+                        let mut f = File::options().read(true).write(true).open(&part).unwrap();
                         f.write_all(&bytes).unwrap();
                         f.rewind().unwrap();
                         Ok((f, sha))
@@ -1818,7 +1816,7 @@ JSON\n\
             index: "SHA256SUMS".into(),
             builds: vec![next_version.into()],
         };
-        let mut next_downloaded = tempfile::tempfile().unwrap();
+        let mut next_downloaded = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         next_downloaded.write_all(&next_script).unwrap();
         next_downloaded.rewind().unwrap();
         let offline_installed = test_rt()
@@ -1919,7 +1917,7 @@ JSON\n\
             echo \"error: unexpected argument '--print-kernel-pins' found\" >&2\n\
             exit 2\n";
         let sha = hex::encode(Sha256::digest(no_pins_script));
-        let mut downloaded = tempfile::tempfile().unwrap();
+        let mut downloaded = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         downloaded.write_all(no_pins_script).unwrap();
         downloaded.rewind().unwrap();
 

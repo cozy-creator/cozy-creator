@@ -2123,7 +2123,6 @@ enum H3InputPreparation<'r> {
 struct H3LeaderLocal<'a, 'r> {
     h3_req: Cow<'a, MinimaxH3Request>,
     work_dir: PathBuf,
-    _tmp_dir: Option<tempfile::TempDir>,
     encoded_hidden: Option<Tensor<'r>>,
     post_meta: H3PostDenoiseMeta,
 }
@@ -3343,7 +3342,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
         .leader_prepare_then_run(
             async |req| {
                 let h3_req = prepare_req()?;
-                let (work_dir, _tmp_dir) = strassen_model::resolve_work_dir(req)?;
+                let work_dir = strassen_model::resolve_work_dir(req)?;
                 let prepared = match prepare_or_resume_h3_inputs(
                     req,
                     &h3_req,
@@ -3382,7 +3381,6 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     leader_local: H3LeaderLocal {
                         h3_req,
                         work_dir,
-                        _tmp_dir,
                         encoded_hidden: prepared.encoded_hidden,
                         post_meta: prepared.post_meta,
                     },
@@ -3885,7 +3883,6 @@ async fn encode_upscale_draft_video_on_request(
 struct H3UpscaleLeaderLocal<'r> {
     src: UpscaleSourceVideo,
     work_dir: PathBuf,
-    _tmp_dir: Option<tempfile::TempDir>,
     hs_dev: Option<Tensor<'r>>,
     effective_prompt: String,
     seed: u64,
@@ -3903,7 +3900,7 @@ async fn prepare_h3_upscale_on_request<'r>(
     let seed = up_req.effective_seed();
     let mut warnings = up_req.warnings.clone();
     let src = decode_upscale_source_video(&up_req.video)?;
-    let (work_dir, _tmp_dir) = strassen_model::resolve_work_dir(req)?;
+    let work_dir = strassen_model::resolve_work_dir(req)?;
 
     let target_short = target_short_edge_for_resolution(up_req.resolution);
     if target_short > 0 && src.orig_width.min(src.orig_height) >= target_short {
@@ -4018,7 +4015,7 @@ async fn prepare_h3_upscale_on_request<'r>(
     Ok(LeaderPrep::Proceed {
         plan: dplan,
         leader_local: H3UpscaleLeaderLocal {
-            src, work_dir, _tmp_dir, hs_dev: Some(hs_dev), effective_prompt, seed, warnings,
+            src, work_dir, hs_dev: Some(hs_dev), effective_prompt, seed, warnings,
         },
     })
 }
@@ -4262,7 +4259,7 @@ pub async fn execute_orbit_on_request(
     }
     let plan =
         orbit_plan.ok_or_else(|| invalid_op("execute_orbit", "missing rank-0 orbit plan"))?;
-    let (work_dir, _tmp_dir) = strassen_model::resolve_work_dir(req)?;
+    let work_dir = strassen_model::resolve_work_dir(req)?;
 
     let raw_mp4_path = work_dir.join("orbit_raw_h3.mp4");
     fs::write(&raw_mp4_path, &h3_out.mp4_bytes).map_err(|e| invalid_op("orbit_write_raw", e))?;

@@ -50,9 +50,10 @@ const MOST = 8
  *  orbit, whose drag turns it, a Shift-drag or a middle-button drag (as 3D viewers pan); a double-click or Fit goes back to the fit, and
  *  at the fit a player's double-click is full screen. A video plays and scrubs on as it's zoomed. Zoomed in past one screen pixel to each
  *  of its own, its pixels are drawn as they are (`pixels`: its own size).
- *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `full`: it plays, and goes full screen (cl-1080),
- *  letterboxed on black at its own aspect, what's `under` it over its bottom. */
-export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, full: plays = !zooms, cropping = false, under, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; cropping?: boolean; under?: ReactNode; children: ReactNode }) {
+ *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `wheelZoom` `"modifier"` requires Ctrl/Meta
+ *  (pinch or Ctrl/Cmd+wheel) to zoom so plain wheel scrolling passes through to an enclosing scroll container. `full`: it plays, and goes
+ *  full screen (cl-1080), letterboxed on black at its own aspect, what's `under` it over its bottom. */
+export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; children: ReactNode }) {
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
@@ -280,6 +281,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     const wheel = (event: WheelEvent) => {
       // Its own controls: the wheel there is theirs, not the frame's. A video and an orbit are what's looked at, so they zoom.
       if (isControl(event.target)) return
+      if (wheelZoom === "modifier" && !event.ctrlKey && !event.metaKey) return
       event.preventDefault()
       event.stopPropagation()
       // About the pointer: from the middle of the frame as fitted, which a video's transport under it moves off the viewer's.
@@ -289,7 +291,7 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     }
     held.addEventListener("wheel", wheel, { passive: false })
     return () => held.removeEventListener("wheel", wheel)
-  }, [zoomable, zoom])
+  }, [zoomable, wheelZoom, zoom])
   // F toggles full screen, but in a field of words; Esc leaves it, and only it (cl-1080).
   const offering = player && offered
   useEffect(() => {

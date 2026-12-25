@@ -214,12 +214,15 @@ async fn native_presence_fixture() {
         assert!(response.status().is_success(), "{}", response.text().await.unwrap());
         let _ = response.bytes().await.unwrap();
         let wanted = revision(FsPath::new(opened["path"].as_str().unwrap()));
+        // A telling reads the revision first and the project after it: a write in between is told under the revision before it.
+        let mut told = vec![];
         let event = loop {
             let event = changed(&mut events, &mut buffered, id).await;
+            told.push(event["assets"].clone());
             if event["rev"].as_str().is_some_and(|rev| rev.starts_with(&wanted)) { break event }
         };
-        if read_first { assert!(event["assets"].is_null(), "{event}") }
-        else { assert!(event["assets"].as_array().unwrap().iter().any(|name| name == "words"), "{event}") }
+        if read_first { assert!(told.iter().any(|assets| assets.is_null()), "{told:?} {event}") }
+        else { assert!(told.iter().filter_map(|assets| assets.as_array()).flatten().any(|name| name == "words"), "{told:?} {event}") }
         assert!(event["cursor"]["sequence"].as_u64().unwrap() > full["covered"]["sequence"].as_u64().unwrap(), "snapshot covered a later write");
         println!("{}", serde_json::json!({"schedule": if read_first { "GET-close-show-write" } else { "show-GET-write" }, "event": event}));
     }

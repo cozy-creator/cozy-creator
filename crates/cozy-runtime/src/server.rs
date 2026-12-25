@@ -1061,8 +1061,8 @@ pub struct ExecutorSession {
     answer_rx: Option<mpsc::Receiver<DeliveredAnswer>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
-    stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
-    child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
+    stage_memo_ipc: Option<crate::stage_memo::StageMemoIpcTransport>,
+    child_dispatcher: Option<crate::child_dispatch::IpcChildDispatcher>,
     /// Test-only hooks (simulated VRAM, workspace resolver, parallel caps, admission snapshot).
     #[cfg(test)]
     test_hooks: tests::ExecutorTestHooks,
@@ -1552,12 +1552,15 @@ impl ExecutorSession {
 
     fn set_stage_memo_ipc(
         &mut self,
-        ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
+        ipc: Option<crate::stage_memo::StageMemoIpcTransport>,
     ) {
         self.stage_memo_ipc = ipc;
     }
 
-    pub fn set_child_dispatcher(&mut self, d: Option<Arc<dyn strassen::author::ChildDispatcher>>) { self.child_dispatcher = d; }
+    /// What `request_id` calls its children through.
+    fn child_dispatcher_of(&self, request_id: &str) -> Option<Arc<dyn strassen::author::ChildDispatcher>> {
+        self.child_dispatcher.as_ref().map(|dispatcher| Arc::new(dispatcher.of_request(request_id)) as Arc<dyn strassen::author::ChildDispatcher>)
+    }
 
     fn has_quantize_entrypoint_for(&self, iface: Option<&Value>) -> bool {
         iface.or(self.package_interface.as_ref()).is_some_and(|iface| {
@@ -1590,11 +1593,13 @@ impl ExecutorSession {
     fn send_checkpoint_item<W: Write + Send>(
         &mut self,
         writer: &mut W,
+        request_id: &str,
         item: &CheckpointItem,
     ) -> std::result::Result<(), String> {
         let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let wire = json!({
             "event": "request",
+            "request_id": request_id,
             "seq": seq,
             "kind": "checkpoint_item",
             "output": item.output,
@@ -3028,6 +3033,7 @@ impl ExecutorSession {
                     weights_fingerprint: text_encoder_weights_fingerprint,
                     model_name: text_encoder_model_name,
                     stage_memo: crate::stage_memo::StageMemoHandle(None),
+                    folder: None,
                 })
                 .unwrap_or_default();
             let bound: Vec<(&str, &Arc<Checkpoint>)> =
@@ -3545,7 +3551,7 @@ impl ExecutorSession {
             Arc::clone(&self.cancelled_ids),
             invoke.request_id.clone(),
         );
-        let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+        let _model_need_cancel_guard = self.active_fetcher.serving(&invoke.request_id, Some(Arc::clone(&cancel_flag)));
         let entrypoint = if !invoke.entrypoint.is_empty() {
             invoke.entrypoint.clone()
         } else {
@@ -4128,7 +4134,8 @@ impl ExecutorSession {
         };
 
         let request_id = invoke.request_id.clone();
-        let child_dispatcher = self.child_dispatcher.clone();
+        let child_dispatcher = self.child_dispatcher_of(&request_id);
+        let wait_permit = child_dispatcher.as_ref().and_then(|d| d.wait_permit());
         let spool_for_backend = invoke.spool.clone();
         let builtin_handler = self.config.builtin_handler.clone();
         let call_interfaces = self.call_interfaces.clone();
@@ -4245,10 +4252,7 @@ impl ExecutorSession {
         // Reacquire any GPU wait permit and surface sticky `gpu_reacquire` failures before
         // returning quiescent to Engine (matching native `on_invoke`, `P1-1`).
         let reacquire_res = if holds_gpu {
-            self.child_dispatcher
-                .as_ref()
-                .and_then(|d| d.wait_permit())
-                .map_or(Ok(()), |p| p.ensure_device_ready())
+            wait_permit.map_or(Ok(()), |p| p.ensure_device_ready())
         } else {
             Ok(())
         };
@@ -5520,7 +5524,7 @@ impl ExecutorSession {
                 tag: String::new(),
                 variant: String::new(),
             };
-            if let Err(detail) = self.send_checkpoint_item(writer, &item) {
+            if let Err(detail) = self.send_checkpoint_item(writer, &invoke.request_id, &item) {
                 return Ok(Some(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -5634,13 +5638,13 @@ impl ExecutorSession {
                 policies,
             )
             .with_scratch_base(work_base);
-            if let Some(ref dispatcher) = self.child_dispatcher {
+            if let Some(dispatcher) = self.child_dispatcher_of(&invoke.request_id) {
                 // Weightless packages run deviceless (`degree == 0`, 0 GPU lease): wrap the
                 // dispatcher to suppress `wait_permit()` so `spawn_via_dispatcher` cannot fall
                 // back to `IpcGpuReleasePermit` and emit spurious `gpu-0` `ResidencyReport` /
                 // `gpu_release` (`no_grant_held`) IPC round-trips.
                 run_ctx = run_ctx.with_child_dispatcher(Arc::new(
-                    crate::child_dispatch::WeightlessChildDispatcher(Arc::clone(dispatcher)),
+                    crate::child_dispatch::WeightlessChildDispatcher(dispatcher),
                 ));
             }
             let app_res = self
@@ -6241,7 +6245,7 @@ impl ExecutorSession {
             stage_memo: crate::stage_memo::StageMemoHandle(Some(Arc::new(
                 crate::stage_memo::StageMemoClient::for_invoke(
                     self.worker_state.stage_memo_cache(),
-                    self.stage_memo_ipc.clone(),
+                    self.stage_memo_ipc.as_ref().map(|ipc| Arc::new(ipc.of_request(&invoke.request_id))),
                     Some(invoke.spool.clone()),
                     self.stage_memo_settings,
                     crate::stage_memo::te_numerics_tag(
@@ -6252,6 +6256,7 @@ impl ExecutorSession {
                 )
                 .with_project_scope(invoke_project_scope.clone()),
             ))),
+            folder: Some(invoke.scratch.as_deref().unwrap_or(&invoke.spool).to_path_buf()).filter(|dir| !dir.as_os_str().is_empty()),
             ..te.binding.clone()
         });
         let (plugin_call, adjustments, active_variant_override) = (
@@ -6335,7 +6340,7 @@ impl ExecutorSession {
             active_comm_gen,
             resume_checkpoint_bytes,
             pause_checkpoint_path,
-            child_dispatcher: self.child_dispatcher.clone(),
+            child_dispatcher: self.child_dispatcher_of(&req_id),
             mode,
         };
 
@@ -6346,7 +6351,7 @@ impl ExecutorSession {
                 let _cancel_flag_guard =
                     CancelFlagGuard::new(Arc::clone(&self.cancelled_ids), req_id.clone());
                 let _model_need_cancel_guard =
-                    self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+                    self.active_fetcher.serving(&req_id, Some(Arc::clone(&cancel_flag)));
                 let _stage_step_clock_guard = StageStepClockGuard(req_id);
                 let mut frame = run_prepared_plugin_invoke(exec, writer);
                 if frame.poisoned.is_empty()
@@ -6383,8 +6388,9 @@ impl ExecutorSession {
                 let thread_sink = Arc::clone(&async_sink);
                 let worker_state = Arc::clone(&self.worker_state);
                 let cancelled_ids = Arc::clone(&self.cancelled_ids);
+                let serving = self.active_fetcher.serving(&req_id, None);
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard);
+                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
                     let _cancel_flag_guard =
                         CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id);
                     let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
@@ -6402,7 +6408,7 @@ impl ExecutorSession {
                         }),
                     };
                     let frame = run_prepared_plugin_invoke(exec, &mut output);
-                    // Whoever waits for the last answer to end finds its memory free to take.
+                    // Whoever waits for the last answer to end finds its memory free to take, and nothing is asked for in an answered call's name.
                     drop(held);
                     active_guard.finish(|last| {
                         // A poisoned worker's reply says so itself.
@@ -10822,22 +10828,22 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
     let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
-    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::with_cancel_slot(
+    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::for_served(
         shared_writer.frame_sink(),
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
-        session.active_fetcher.cancel_slot(),
+        session.active_fetcher.served(),
     ));
-    let stage_memo_ipc = Arc::new(crate::stage_memo::StageMemoIpcTransport::new(
+    let stage_memo_ipc = crate::stage_memo::StageMemoIpcTransport::new(
         shared_writer.frame_sink(),
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
-    ));
+    );
     let wait_ws_release = session.worker_state();
     let wait_sink_release = shared_writer.frame_sink();
     let wait_ws_reacquire = session.worker_state();
     let wait_sink_reacquire = shared_writer.frame_sink();
-    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(
+    let wait_permit = Arc::new(
         crate::child_dispatch::IpcGpuReleasePermit::new(
             shared_writer.frame_sink(),
             Arc::clone(&demux),
@@ -10863,16 +10869,16 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
             }),
         ),
     );
-    let child_dispatcher: Arc<dyn strassen::author::ChildDispatcher> = Arc::new(crate::child_dispatch::IpcChildDispatcher::new(
+    let child_dispatcher = crate::child_dispatch::IpcChildDispatcher::new(
         shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
-    ).with_wait_permit(wait_permit));
+    ).with_wait_permit(wait_permit);
     session.set_stage_memo_ipc(Some(stage_memo_ipc));
-    session.set_child_dispatcher(Some(child_dispatcher));
+    session.child_dispatcher = Some(child_dispatcher);
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
     let yield_sink = shared_writer.frame_sink();
     let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux, Some(yield_sink), recv_slab);
     session.set_stage_memo_ipc(None);
-    session.set_child_dispatcher(None);
+    session.child_dispatcher = None;
     res
 }
 
@@ -11628,6 +11634,8 @@ mod tests {
     };
     use tensorfs::store::Store;
 
+    use strassen::prelude::{ModelInputs, Request, entrypoint};
+
     use super::*;
     use flux_3_klein::Flux3KleinModel;
 
@@ -11703,6 +11711,15 @@ mod tests {
             .unwrap()
             .to_cbor()
             .unwrap()
+    }
+
+    #[test]
+    fn a_checkpoints_request_carries_its_calls_id() {
+        let item = CheckpointItem { output: "model".into(), model_id: "a/b".into(), revision: String::new(), tag: String::new(), variant: String::new() };
+        let mut sent = Vec::new();
+        ExecutorSession::new(ServerConfig::default()).send_checkpoint_item(&mut sent, "job-7", &item).unwrap();
+        let sent: Value = serde_json::from_slice(&read_frame(&mut sent.as_slice()).unwrap().unwrap()).unwrap();
+        assert_eq!((&sent["kind"], &sent["request_id"]), (&json!("checkpoint_item"), &json!("job-7")));
     }
 
     #[test]
@@ -11833,7 +11850,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -12454,7 +12470,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -12643,6 +12658,62 @@ mod tests {
             encode_only: false,
         };
         host.prepare_request(family, entrypoint, payload, &meta)
+    }
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "warns", summary = "Answers with a warning")]
+    struct WarnsInputs {
+        prompt: String,
+    }
+
+    #[entrypoint(package = "_/test-warns")]
+    async fn warns(req: &mut Request<'_>, _args: WarnsInputs) -> strassen::AuthorResult<Value> {
+        req.warn("images", "one is too dark to read");
+        Ok(json!({"text": "ok"}))
+    }
+
+    /// What a request asked for in vain reaches the engine: a field its function doesn't use, and
+    /// what a language model says from its worker thread.
+    #[test]
+    fn an_ignored_field_and_a_models_warning_reach_the_engine() {
+        let request = json!({"prompt": "test", "lora_mode": "bake"});
+        let prepared = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b-distilled", &request).unwrap();
+
+        let mut registry = strassen::author::OperationRegistry::new();
+        registry.register(&WARNS_REGISTRATION).unwrap();
+        let engine = strassen::Engine::cpu(strassen::SmArch::Sm120);
+        let store = Arc::new(strassen::author::CheckpointWeightStore::new());
+        let worker = strassen_model::WorkerLlmHost::open_mounted(engine, None, store, "model", BTreeMap::new(), BTreeMap::new(), None).unwrap();
+        let job = strassen_model::LlmWorkerJob {
+            request_id: 1,
+            package: "_/test-warns".into(),
+            entrypoint: "warns".into(),
+            expected_schema_hash: Some(WARNS_REGISTRATION.schema_hash()),
+            payload: json!({"prompt": "test"}),
+            decoded_input: None,
+            registry: Arc::new(registry),
+            authority_scope: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            loras: strassen::adapter::LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
+            folder: None,
+        };
+        let mut rows = prepared.adjustments;
+        rows.extend(worker.submit_and_stream(job, |_| {}).unwrap().warnings);
+
+        let line = serde_json::to_vec(&attach_frame_adjustments(Frame::default(), &rows)).unwrap();
+        let read: Frame = serde_json::from_slice(&line).unwrap();
+        let read: Vec<_> = read.adjustment_rows().map(|row| row.unwrap()).collect();
+        let said: Vec<_> = read.iter().map(|row| (row.field.as_str(), row.kind.as_str(), row.requested.as_str(), row.reason.as_str())).collect();
+        assert_eq!(said, [
+            ("lora_mode", "ignored", "bake", "`flux3-klein/generate` doesn't use this field"),
+            ("images", "warn", "", "one is too dark to read"),
+        ]);
     }
 
     #[test]
@@ -13525,7 +13596,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -14458,7 +14528,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,

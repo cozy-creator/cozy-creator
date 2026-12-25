@@ -857,6 +857,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     for name in done.iter().flat_map(|entry| &entry.names) {
         project.walker.lock().expect("walker lock").moved(name);
     }
+    super::draft_takes::boxes_moved(&project);
     project.asked.notify_one();
     match (stopped, done.is_empty()) {
         (Some(why), true) => Err(why),

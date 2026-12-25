@@ -228,7 +228,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
             _ => Error::conflict("private_storage_busy", error.to_string()),
         })?;
         if let Some(pool) = runs.service.pool() {
-            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {error}"); }
+            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error)); }
         }
         runs.purge_private_wasm_memo(&project);
         Ok(())
@@ -253,7 +253,7 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
             // Its executors go first, so its stopped runs end; while they don't close, the clean-up isn't done and Calcifer asks again.
             if let Some(pool) = runs.service.pool() {
                 pool.close_project_namespace(&project).map_err(|error| {
-                    tracing::warn!("a vault view a lock ended: its executors: {error}");
+                    tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
                     Error::conflict("private_storage_busy", "the project's executors there didn't close; asked again")
                 })?;
             }
@@ -4640,16 +4640,12 @@ mod tests {
             (root_exec.id, child_exec.id)
         });
 
-        // 1. Calling `slowed::ran` from a completely unscoped background OS thread (like NVML's
-        //    `Peak::watch` thread) MUST resolve the unlocked vault scope and record `gpu_throttled`
-        //    on the root run's log!
+        // 1. `slowed::ran` on a thread of its own, in the run's scope as the GPU monitor's calls are,
+        //    records `gpu_throttled` on the root run's log.
         let engine_for_bg = runs.service.engine.clone();
         let child_for_bg = child_id.clone();
+        let scope_for_bg = scope_id.clone();
         std::thread::spawn(move || {
-            assert!(
-                crate::sealed_vault::current_scope().is_none(),
-                "background thread must start with no vault scope bound"
-            );
             let used = platform::gpu::Used {
                 gpu: 1,
                 before_bytes: 0,
@@ -4667,7 +4663,7 @@ mod tests {
                 power_limit_w: 350,
                 power_default_w: 350,
             };
-            crate::slowed::ran(&engine_for_bg, &child_for_bg, &[used], true, false);
+            crate::sealed_vault::within_scope(scope_for_bg, || crate::slowed::ran(&engine_for_bg, &child_for_bg, &[used], true, false));
         })
         .join()
         .unwrap();
@@ -4681,7 +4677,7 @@ mod tests {
                     .ok()
                     .is_some_and(|v| v["code"] == "gpu_throttled")
             }),
-            "gpu_throttled coded warning must be recorded on the root run from an unscoped thread"
+            "gpu_throttled coded warning must be recorded on the root run"
         );
 
         // 2. `origin::watched` must propagate `sealed_vault::current_scope()` into its reporter
