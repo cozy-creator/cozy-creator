@@ -327,11 +327,7 @@ function normalizeToolIdForEnhanced(raw?: string | null): string {
 
 function matchesToolKey(normKey: string, normTool: string): boolean {
   if (!normTool) return false
-  return (
-    normKey === normTool ||
-    normKey.startsWith(`${normTool}@`) ||
-    normKey.startsWith(`${normTool}/`)
-  )
+  return normKey === normTool || normKey.startsWith(`${normTool}@`)
 }
 
 function formatRewriterLabel(entry: Record<string, unknown>): string | null {
@@ -407,7 +403,7 @@ export function extractEnhancedPrompt(
   }> = []
 
   for (const [key, value] of Object.entries(rawEnhanced)) {
-    if (!isPlainObject(value)) continue
+    if (!isPlainObject(value) || value.active === false) continue
     const text = typeof value.prompt === "string" ? value.prompt.trim() : ""
     if (!text) continue
     candidates.push({
@@ -427,40 +423,36 @@ export function extractEnhancedPrompt(
 
   let selected: (typeof candidates)[number] | undefined
 
-  // 1. Prefer entries whose key matches or starts with the normalized effectiveToolId (preferring active === true).
   if (normTool) {
+    // 1. When the take's concrete tool is known, strictly match that tool only (never cross-contaminate across models).
     const toolMatches = candidates.filter((candidate) => matchesToolKey(candidate.normKey, normTool))
-    if (toolMatches.length > 0) {
-      const checkpointKeys = normCheckpoint
-        ? new Set([`${normTool}@${normCheckpoint}`, `${normTool}@${plainCheckpoint}`])
-        : null
+    if (toolMatches.length === 0) return null
+
+    if (normCheckpoint) {
+      // With a known checkpoint, accept only the exact checkpoint key or bare tool key (never a different @checkpoint).
+      const checkpointKeys = new Set([
+        `${normTool}@${normCheckpoint}`,
+        `${normTool}@${plainCheckpoint}`,
+      ])
       selected =
-        (checkpointKeys
-          ? toolMatches.find((candidate) => candidate.active && checkpointKeys.has(candidate.normKey)) ??
-            toolMatches.find((candidate) => checkpointKeys.has(candidate.normKey))
-          : undefined) ??
-        toolMatches.find(
-          (candidate) =>
-            candidate.active &&
-            (candidate.normKey === normTool || candidate.normKey.startsWith(`${normTool}@`)),
-        ) ??
+        toolMatches.find((candidate) => candidate.active && checkpointKeys.has(candidate.normKey)) ??
+        toolMatches.find((candidate) => checkpointKeys.has(candidate.normKey)) ??
+        toolMatches.find((candidate) => candidate.active && candidate.normKey === normTool) ??
+        toolMatches.find((candidate) => candidate.normKey === normTool)
+    } else {
+      // Without a checkpoint override, strictly prefer exact `<tool>` over `<tool>@<checkpoint>`.
+      selected =
+        toolMatches.find((candidate) => candidate.active && candidate.normKey === normTool) ??
+        toolMatches.find((candidate) => candidate.normKey === normTool) ??
         toolMatches.find((candidate) => candidate.active) ??
-        toolMatches.find(
-          (candidate) =>
-            candidate.normKey === normTool || candidate.normKey.startsWith(`${normTool}@`),
-        ) ??
-        toolMatches[0]
+        (toolMatches.length === 1 ? toolMatches[0] : undefined)
     }
-  }
-
-  // 2. Else fall back to an entry with active === true and non-empty prompt.
-  if (!selected) {
+  } else {
+    // 2. Only when tool provenance is absent: fall back to an active entry, else sole non-empty entry.
     selected = candidates.find((candidate) => candidate.active)
-  }
-
-  // 3. Else if exactly one entry has a non-empty prompt, use it.
-  if (!selected && candidates.length === 1) {
-    selected = candidates[0]
+    if (!selected && candidates.length === 1) {
+      selected = candidates[0]
+    }
   }
 
   if (!selected) return null

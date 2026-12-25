@@ -148,8 +148,83 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
     })
   })
 
-  it("prefers matching checkpoint key and active entry for the same tool, including Auto-routed takes", () => {
-    const take = {
+  it("never cross-contaminates across different models, checkpoints, or inactive (active: false) entries", () => {
+    // 1. Different model with active: true MUST NOT leak onto minimax-h3-image/generate.
+    const crossModel = extractTakeDetails(
+      {
+        number: 30,
+        state: "done",
+        origin: "generated",
+        tool: "_/minimax-h3-image/generate@0.2.0",
+        fields: {
+          prompt: "A stormy lighthouse",
+          enhanced: {
+            "qwen-image-2/image": {
+              prompt: "Qwen-only expanded prompt",
+              active: true,
+              rewriter: "qwen4",
+              rewriter_label: "Qwen-4",
+            },
+          },
+        },
+      },
+      TOOLS,
+    )
+    assert.ok(crossModel)
+    assert.equal(crossModel.enhancedPrompt, null)
+
+    // 2. active: false MUST be skipped even on an exact tool match.
+    const inactiveEntry = extractTakeDetails(
+      {
+        number: 31,
+        state: "done",
+        origin: "generated",
+        tool: "_/minimax-h3-image/generate",
+        fields: {
+          prompt: "A stormy lighthouse",
+          enhanced: {
+            "minimax-h3-image/generate": {
+              prompt: "Disabled draft rewrite",
+              active: false,
+              rewriter: "qwen4",
+            },
+          },
+        },
+      },
+      TOOLS,
+    )
+    assert.equal(inactiveEntry?.enhancedPrompt, null)
+
+    // 3. Wrong checkpoint MUST NOT leak when the take explicitly ran on checkpoint v2.
+    const wrongCheckpoint = extractTakeDetails(
+      {
+        number: 32,
+        state: "done",
+        origin: "generated",
+        tool: "cozy/auto",
+        routed: {
+          tool: "_/minimax-h3-image/generate@0.2.0",
+          checkpoint: "_/minimax-h3-v2@1.0",
+          loras: [],
+        },
+        fields: {
+          prompt: "Sunset skyline",
+          enhanced: {
+            "minimax-h3-image/generate@_/minimax-h3-v1": {
+              prompt: "Old v1 enhanced prompt",
+              active: true,
+              rewriter: "qwen4",
+            },
+          },
+        },
+      },
+      TOOLS,
+    )
+    assert.equal(wrongCheckpoint?.enhancedPrompt, null)
+  })
+
+  it("prefers matching checkpoint key for Auto-routed takes and strictly prefers exact tool key over @ckpt when no checkpoint is set", () => {
+    const routedTake = {
       number: 12,
       state: "done",
       origin: "generated",
@@ -176,23 +251,52 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
       },
     }
 
-    const details = extractTakeDetails(take, TOOLS)
+    const details = extractTakeDetails(routedTake, TOOLS)
     assert.deepEqual(details?.enhancedPrompt, {
       text: "Golden hour skyline with warm clouds and glass reflections.",
       rewriterLabel: "Qwen-4",
     })
+
+    // Without a checkpoint override, bare `<tool>` strictly beats `<tool>@<checkpoint>` even if `@ckpt` comes first.
+    const defaultCkptDetails = extractTakeDetails(
+      {
+        number: 13,
+        state: "done",
+        origin: "generated",
+        tool: "_/minimax-h3-image/generate",
+        fields: {
+          prompt: "Sunset skyline",
+          enhanced: {
+            "minimax-h3-image/generate@_/minimax-h3-v1": {
+              prompt: "Checkpoint override prompt",
+              active: true,
+              rewriter: "qwen4",
+            },
+            "minimax-h3-image/generate": {
+              prompt: "Exact default-tool enhanced prompt",
+              active: true,
+              rewriter: "official",
+            },
+          },
+        },
+      },
+      TOOLS,
+    )
+    assert.deepEqual(defaultCkptDetails?.enhancedPrompt, {
+      text: "Exact default-tool enhanced prompt",
+      rewriterLabel: "Official",
+    })
   })
 
-  it("falls back to active entry or sole non-empty entry when tool key does not match, and refuses ambiguous inactive maps", () => {
+  it("falls back to active or sole entry ONLY when take tool provenance is absent, and refuses ambiguous maps", () => {
     const activeFallback = extractTakeDetails({
       number: 1,
       state: "done",
       origin: "generated",
-      tool: "custom/unknown/run",
       fields: {
         prompt: "A fox",
         enhanced: {
-          "other-a/gen": { prompt: "Inactive draft", active: false, rewriter: "qwen4" },
+          "other-a/gen": { prompt: "Legacy draft", rewriter: "qwen4" },
           "other-b/gen": { prompt: "Active expanded fox prompt", active: true, rewriter: "official" },
         },
       },
@@ -206,7 +310,6 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
       number: 2,
       state: "done",
       origin: "generated",
-      tool: "custom/unknown/run",
       fields: {
         prompt: "A fox",
         enhanced: {
@@ -223,12 +326,11 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
       number: 3,
       state: "done",
       origin: "generated",
-      tool: "custom/unknown/run",
       fields: {
         prompt: "A fox",
         enhanced: {
-          "a/gen": { prompt: "One", active: false },
-          "b/gen": { prompt: "Two", active: false },
+          "a/gen": { prompt: "One" },
+          "b/gen": { prompt: "Two" },
         },
       },
     })
@@ -372,8 +474,9 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     assert.doesNotMatch(html, /solitary red fox pauses/)
   })
 
-  it("expands on toggle to reveal full enhanced prompt + copy button, swaps cleanly with Take details, and collapses on take switch", () => {
+  it("expands on toggle, swaps cleanly with Take details, and never resurrects state on v7 -> v8 -> v7 round-trip", () => {
     const scopeA = "fox:7"
+    const scopeB = "fox:8"
     const expanded = reduceTakeDetailsUiState(createTakeDetailsUiState(scopeA), {
       type: "toggle_expanded",
       scope: scopeA,
@@ -405,26 +508,37 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     assert.match(detailsHtml, /data-detail-section="negative-prompt"/)
     assert.equal(detailsHtml.match(/data-detail-section="original-prompt"/g)?.length, 1)
 
-    // Switching takes synchronously resets Expanded prompt and Take details back to collapsed.
-    const afterSwitch = resolveTakeDetailsUiState(expanded, "fox:8")
-    assert.deepEqual(afterSwitch, {
-      scope: "fox:8",
+    // Switching fox:7 (expanded) -> fox:8 -> fox:7 MUST stay collapsed and never resurrect fox:7's old state.
+    const onTakeB = reduceTakeDetailsUiState(expanded, { type: "sync_scope", scope: scopeB })
+    assert.deepEqual(onTakeB, {
+      scope: scopeB,
       mode: "closed",
       originalExpanded: false,
     })
-    const switchedHtml = renderView(afterSwitch)
-    assert.doesNotMatch(switchedHtml, /data-detail-section="enhanced-prompt"/)
+    const backOnTakeA = reduceTakeDetailsUiState(onTakeB, { type: "sync_scope", scope: scopeA })
+    assert.deepEqual(backOnTakeA, {
+      scope: scopeA,
+      mode: "closed",
+      originalExpanded: false,
+    })
+    assert.deepEqual(resolveTakeDetailsUiState(backOnTakeA, scopeA), {
+      scope: scopeA,
+      mode: "closed",
+      originalExpanded: false,
+    })
+    const roundTripHtml = renderView(backOnTakeA)
+    assert.doesNotMatch(roundTripHtml, /data-detail-section="enhanced-prompt"/)
   })
 
-  it("omits Expanded prompt toggle when enhancedPrompt is null and supports Show more on long original prompts", () => {
-    const longOriginal = "A".repeat(190)
-    assert.equal(isLongOriginalPrompt(longOriginal), true)
+  it("omits Expanded prompt toggle when enhancedPrompt is null, handles 110+ char truncation, and collapses originalExpanded when opening a popover", () => {
+    const mediumLongOriginal = "A".repeat(120)
+    assert.equal(isLongOriginalPrompt(mediumLongOriginal), true)
     assert.equal(isLongOriginalPrompt("Short prompt"), false)
 
     const scope = "fox:9"
     const html = renderView(createTakeDetailsUiState(scope), {
       ...sampleDetails,
-      originalPrompt: longOriginal,
+      originalPrompt: mediumLongOriginal,
       enhancedPrompt: null,
     })
     assert.match(html, /data-detail-section="original-prompt"/)
@@ -435,12 +549,28 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
       type: "toggle_original",
       scope,
     })
+    assert.equal(expandedOriginal.originalExpanded, true)
     const expandedOriginalHtml = renderView(expandedOriginal, {
       ...sampleDetails,
-      originalPrompt: longOriginal,
+      originalPrompt: mediumLongOriginal,
       enhancedPrompt: null,
     })
     assert.match(expandedOriginalHtml, /Show less/)
     assert.match(expandedOriginalHtml, /data-original-expanded="true"/)
+
+    // Opening a popover collapses originalExpanded to preserve viewport headroom.
+    const openedDetails = reduceTakeDetailsUiState(expandedOriginal, {
+      type: "toggle_details",
+      scope,
+    })
+    assert.equal(openedDetails.mode, "details")
+    assert.equal(openedDetails.originalExpanded, false)
+
+    const openedExpanded = reduceTakeDetailsUiState(expandedOriginal, {
+      type: "toggle_expanded",
+      scope,
+    })
+    assert.equal(openedExpanded.mode, "expanded")
+    assert.equal(openedExpanded.originalExpanded, false)
   })
 })

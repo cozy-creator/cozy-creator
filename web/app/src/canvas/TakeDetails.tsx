@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { type RefObject, type SyntheticEvent, useId, useRef, useState } from "react"
+import { type RefObject, type SyntheticEvent, useEffect, useId, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
@@ -16,7 +16,7 @@ import {
 } from "./takeDetailsData"
 import "./TakeDetails.css"
 
-const LONG_ORIGINAL_PROMPT_CHARS = 160
+const LONG_ORIGINAL_PROMPT_CHARS = 90
 
 export type TakeDetailsPanelMode = "closed" | "details" | "expanded"
 
@@ -27,6 +27,7 @@ export interface TakeDetailsUiState {
 }
 
 export type TakeDetailsUiAction =
+  | { readonly type: "sync_scope"; readonly scope: string }
   | { readonly type: "toggle_details"; readonly scope: string }
   | { readonly type: "toggle_expanded"; readonly scope: string }
   | { readonly type: "toggle_original"; readonly scope: string }
@@ -55,10 +56,24 @@ export function reduceTakeDetailsUiState(
 ): TakeDetailsUiState {
   const current = resolveTakeDetailsUiState(state, action.scope)
   switch (action.type) {
-    case "toggle_details":
-      return { ...current, mode: current.mode === "details" ? "closed" : "details" }
-    case "toggle_expanded":
-      return { ...current, mode: current.mode === "expanded" ? "closed" : "expanded" }
+    case "sync_scope":
+      return current
+    case "toggle_details": {
+      const nextMode: TakeDetailsPanelMode = current.mode === "details" ? "closed" : "details"
+      return {
+        ...current,
+        mode: nextMode,
+        originalExpanded: nextMode === "closed" ? current.originalExpanded : false,
+      }
+    }
+    case "toggle_expanded": {
+      const nextMode: TakeDetailsPanelMode = current.mode === "expanded" ? "closed" : "expanded"
+      return {
+        ...current,
+        mode: nextMode,
+        originalExpanded: nextMode === "closed" ? current.originalExpanded : false,
+      }
+    }
     case "toggle_original":
       return { ...current, originalExpanded: !current.originalExpanded }
     case "close":
@@ -66,9 +81,9 @@ export function reduceTakeDetailsUiState(
   }
 }
 
-/** Whether an original prompt benefits from an inline "Show more / Show less" expansion toggle. */
+/** SSR / pre-measurement heuristic for whether an original prompt may wrap past 2 lines. */
 export function isLongOriginalPrompt(prompt: string): boolean {
-  return prompt.length > LONG_ORIGINAL_PROMPT_CHARS || prompt.split("\n").length > 2
+  return prompt.length > LONG_ORIGINAL_PROMPT_CHARS || prompt.includes("\n")
 }
 
 const stopEvent = (event: SyntheticEvent) => {
@@ -145,7 +160,38 @@ export function TakeDetailsView({
   const originalPrompt = details?.originalPrompt ?? null
   const enhancedPrompt = details?.enhancedPrompt ?? null
   const hasOriginalBar = Boolean(originalPrompt)
-  const isLongOriginal = Boolean(originalPrompt && isLongOriginalPrompt(originalPrompt))
+  const originalTextRef = useRef<HTMLParagraphElement>(null)
+  const [measuredOverflow, setMeasuredOverflow] = useState<{
+    text: string
+    overflows: boolean
+  } | null>(null)
+
+  useEffect(() => {
+    const el = originalTextRef.current
+    if (!el || !originalPrompt || originalExpanded) return
+    const measure = () => {
+      const overflows = el.scrollHeight > el.clientHeight + 1
+      setMeasuredOverflow((prev) =>
+        prev && prev.text === originalPrompt && prev.overflows === overflows
+          ? prev
+          : { text: originalPrompt, overflows },
+      )
+    }
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [originalPrompt, originalExpanded])
+
+  const hasMeasured = Boolean(
+    originalPrompt && measuredOverflow && measuredOverflow.text === originalPrompt,
+  )
+  const isLongOriginal = Boolean(
+    originalPrompt &&
+      (originalExpanded ||
+        (hasMeasured ? measuredOverflow!.overflows : isLongOriginalPrompt(originalPrompt))),
+  )
   const hasDetailsBody = Boolean(
     details &&
       (details.model || details.loras.length > 0 || details.seed !== null || details.negativePrompt),
@@ -181,7 +227,7 @@ export function TakeDetailsView({
       className="take-details-toggle take-details-info-toggle canvas-control"
       aria-expanded={open}
       aria-controls={panelId}
-      title={open ? "Hide take details" : "Inspect model, LoRAs, prompts, and seed for this take"}
+      title={open ? "Hide take details" : "Inspect model, LoRAs, negative prompt, and seed for this take"}
       onClick={onToggleDetails}
     >
       <span className="take-details-chevron" aria-hidden="true">
@@ -226,6 +272,7 @@ export function TakeDetailsView({
               </div>
             </div>
             <p
+              ref={originalTextRef}
               className={`take-prompt-original-text${originalExpanded ? " is-expanded" : ""}`}
               data-original-expanded={originalExpanded ? "true" : undefined}
             >
@@ -243,6 +290,7 @@ export function TakeDetailsView({
           className="take-details-pill-row canvas-control"
           onPointerDown={stopEvent}
           onClick={stopEvent}
+          onWheel={stopEvent}
         >
           {expandedToggleButton}
           {detailsToggleButton}
@@ -462,6 +510,10 @@ export function TakeDetails({
   const [rawUiState, setRawUiState] = useState<TakeDetailsUiState>(() =>
     createTakeDetailsUiState(scope),
   )
+  // Persist scope reset in state (not just derived) so round-tripping vA -> vB -> vA never resurrects vA's old open state.
+  if (rawUiState.scope !== scope) {
+    setRawUiState(createTakeDetailsUiState(scope))
+  }
   const uiState = resolveTakeDetailsUiState(rawUiState, scope)
   const wrapRef = useRef<HTMLDivElement>(null)
   const panelId = useId()
