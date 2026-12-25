@@ -266,7 +266,7 @@ def scrolled(g, name, n):
     def over(what): at = what.bounding_box(); page.mouse.move(at["x"] + at["width"] / 2, at["y"] + at["height"] / 2)
     top = lambda sel: page.evaluate("(s) => document.querySelector(s).scrollTop", sel); BODY = '[data-detail-section="enhanced-prompt"] .is-enhanced'
     over(g.bar); page.mouse.wheel(0, 240); page.wait_for_timeout(250); check(f"{where}: the wheel over the closed bar moves nothing", g.state() == rest, (rest, g.state()))
-    g.click(g.toggle); expect(g.panel).to_be_visible(); open_at = g.state(); over(g.panel.locator(".is-enhanced")); a = top(BODY); page.mouse.wheel(0, 120); page.wait_for_timeout(300); b = top(BODY); say("  text scrolled:", a, b, page.evaluate("(s) => { const e = document.querySelector(s); return [e.clientHeight, e.scrollHeight] }", BODY)); check(f"{where}: the wheel over the rewrite scrolls it", b > a, (a, b)); g.shot(f"{name}{n}-wheeled")
+    g.click(g.toggle); expect(g.panel).to_be_visible(); open_at = g.state(); over(g.panel.locator(".is-enhanced")); page.wait_for_timeout(300); a = top(BODY); page.mouse.wheel(0, 120); page.wait_for_timeout(300); b = top(BODY); say("  text scrolled:", a, b, page.evaluate("(s) => { const e = document.querySelector(s); return [e.clientHeight, e.scrollHeight] }", BODY)); check(f"{where}: the wheel over the rewrite scrolls it", b > a, (a, b)); g.shot(f"{name}{n}-wheeled")
     for _ in range(12): page.mouse.wheel(0, 300); page.wait_for_timeout(30)
     page.wait_for_timeout(300); check(f"{where}: also past its end, the canvas and the picture stay", g.state() == open_at, (open_at, g.state())); check(f"{where}: its last words can be read", page.evaluate("(s) => { const e = document.querySelector(s); return e.scrollTop + e.clientHeight >= e.scrollHeight - 2 }", BODY)); g.shot(f"{name}{n}-wheeled-end")
     for _ in range(12): page.mouse.wheel(0, -300); page.wait_for_timeout(30)
@@ -309,6 +309,15 @@ def corner(g):
     for width in (560, 600, 700, 760, 800, 860, 900, 940, 1000, 1080, 1160, 1280):
         g.page.set_viewport_size(dict(width=width, height=800)); g.page.wait_for_timeout(400); r = g.page.evaluate(RECTS); check(f"{width} wide: the bell covers none of the bar's buttons", not over(r["bell"], r["pills"]), (r["bell"], r["pills"], r["bar"])); say("   ", width, "bell", r["bell"], "first button", r["pills"], "bar", r["bar"]); width in (600, 900, 1000) and g.shot(f"corner-{width}")
     g.page.set_viewport_size(dict(width=1440, height=900)); g.clean("the corner")
+
+def wheels(g):
+    """The wheel over a rewrite just opened, at once and a moment later."""
+    page = g.page; g.focus("clip"); g.pick(1, original("clip", 1)); page.wait_for_timeout(700); BODY = '[data-detail-section="enhanced-prompt"] .take-details-prompt'
+    for after in (0, 50, 300):
+        went = []
+        for _ in range(12):
+            g.click(g.toggle); expect(g.panel).to_be_visible(); at = g.panel.locator(".is-enhanced").bounding_box(); page.mouse.move(at["x"] + at["width"] / 2, at["y"] + at["height"] / 2); page.wait_for_timeout(after); page.mouse.wheel(0, 120); page.wait_for_timeout(300); went.append(page.evaluate("(s) => document.querySelector(s).scrollTop", BODY)); page.keyboard.press("Escape"); expect(g.panel).to_have_count(0)
+        say(f"  the wheel {after} ms after it opened:", went); after == 300 and check("the wheel scrolls a rewrite that's been open for a moment, each time", all(went), went)
 
 def watched(g):
     """A film played, stopped and searched while its rewrite lies over it."""
@@ -355,7 +364,7 @@ with sync_playwright() as pw:
     g = Page(pw); g.open(); g.project = re.search(r"/v1/projects/([^/?]+)", " ".join(g.page.evaluate("() => performance.getEntriesByType('resource').map((e) => e.name)"))).group(1); say("project:", g.project)
     o = g.fetch("POST", "/v1/packages/install", {"package": "journeys/pic", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}); check("the package installs", o[0] < 300, o)
     g.bad.clear(); rendered(g); g.page.reload(); g.ready(); g.clean("making the takes")
-    steps = {"basics-pic": lambda: basics(g, "pic", 2), "basics-pic-long": lambda: basics(g, "pic", 1), "basics-clip": lambda: basics(g, "clip", 1), "long-pic": lambda: long_original(g, "pic", 1), "long-clip": lambda: long_original(g, "clip", 2), "narrower": lambda: narrower(g), "arrows-pic": lambda: arrows(g, "pic"), "arrows-clip": lambda: arrows(g, "clip"), "slow-pic": lambda: arrows(g, "pic", 500), "slow-clip": lambda: arrows(g, "clip", 500), "sizes": lambda: sizes(g), "spaced": lambda: spaced(g), "without": lambda: without(g), "scrolled-pic": lambda: scrolled(g, "pic", 1), "scrolled-clip": lambda: scrolled(g, "clip", 1), "small": lambda: small(g, 1280, 720), "middling": lambda: small(g, 1000, 700), "big": lambda: small(g, 1920, 1080), "corner": lambda: corner(g), "watched": lambda: watched(g), "plays-small": lambda: plays(g, 1280, 720), "plays": lambda: plays(g, 1440, 900), "by-hand": lambda: by_hand(g)}
+    steps = {"basics-pic": lambda: basics(g, "pic", 2), "basics-pic-long": lambda: basics(g, "pic", 1), "basics-clip": lambda: basics(g, "clip", 1), "long-pic": lambda: long_original(g, "pic", 1), "long-clip": lambda: long_original(g, "clip", 2), "narrower": lambda: narrower(g), "arrows-pic": lambda: arrows(g, "pic"), "arrows-clip": lambda: arrows(g, "clip"), "slow-pic": lambda: arrows(g, "pic", 500), "slow-clip": lambda: arrows(g, "clip", 500), "sizes": lambda: sizes(g), "spaced": lambda: spaced(g), "without": lambda: without(g), "scrolled-pic": lambda: scrolled(g, "pic", 1), "scrolled-clip": lambda: scrolled(g, "clip", 1), "small": lambda: small(g, 1280, 720), "middling": lambda: small(g, 1000, 700), "big": lambda: small(g, 1920, 1080), "corner": lambda: corner(g), "watched": lambda: watched(g), "wheels": lambda: wheels(g), "plays-small": lambda: plays(g, 1280, 720), "plays": lambda: plays(g, 1440, 900), "by-hand": lambda: by_hand(g)}
     for name, step in steps.items():
         if STEPS and name not in STEPS: continue
         say(f"==== {name}")

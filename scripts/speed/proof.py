@@ -244,7 +244,7 @@ with sync_playwright() as pw:
                 dirs[:] = [x for x in dirs if not os.path.ismount(os.path.join(at, x)) and os.path.join(at, x) not in (str(d), str(W/"venv"))]
                 for f in files:
                     path = os.path.join(at, f)
-                    if path in seen or os.path.islink(path) or (at == str(W) and re.search(r"-(long|big\w*)\.mp4$", f)): continue
+                    if path in seen or not os.path.isfile(path) or os.path.islink(path) or (at == str(W) and re.search(r"-(long|big\w*)\.mp4$", f)): continue
                     seen.add(path)
                     try:
                         with open(path, "rb") as h_:
