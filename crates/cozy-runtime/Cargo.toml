@@ -76,6 +76,7 @@ tracing-subscriber.workspace = true
 varena.workspace = true
 
 [dev-dependencies]
+strassen-components.workspace = true
 tempfile.workspace = true
 tensorfs-tools = { workspace = true, features = ["import"] }
 wat = "1.264.0"
