@@ -615,14 +615,14 @@ async fn a_rotated_project_leaves_the_copy_of_another_computer() {
     assert_eq!(box_prompts(&copy), box_prompts(&f.a));
 }
 
-/// Decrypted and encrypted again, a project has new keys, and its copy is still its own.
+/// Decrypted and encrypted again, a project has new keys, its code, and its copy is still its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_encrypted_again_replaces_its_copy() {
     let f = Fixture::new().await;
     f.sync(&f.a).await;
     let password = || SecretString::from(NEW.to_owned());
-    let (again, copies) = first_generation(&f.a, f.created.keybag.project_id(), 2, password()).unwrap();
-    assert_eq!(copies, ["nas"]);
+    let (again, copies) = first_generation(&f.a, f.created.keybag.project_id(), "RMJ6YQHWB", 2, password()).unwrap();
+    assert_eq!((copies, again.keybag.info().code), (vec!["nas".to_owned()], "RMJ6YQHWB".to_owned()));
     let keys = Arc::new(SyncKeys::derive(&again.secret).unwrap());
     let synced = sync_project_dir(&f.a, keys.clone(), &again.keybag.to_bytes().unwrap(), "nas", &f.client).await.unwrap();
     assert_eq!((synced.generation, json!(synced.keys)), (2, current()));

@@ -41,6 +41,13 @@ pub(crate) const TABLES: &str = "
         at_ms INTEGER NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS steps_done (step TEXT PRIMARY KEY) STRICT;
+    -- How many deletions there were that leave no trace (`Store::erase`), and how many of them are finished. No row, as in an index from
+    -- before this was kept: not known, so it's owed.
+    CREATE TABLE IF NOT EXISTS erasures (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        made INTEGER NOT NULL,
+        done INTEGER NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS hub_listings (
         hub TEXT PRIMARY KEY,
         listing TEXT NOT NULL
@@ -78,7 +85,7 @@ pub(crate) const TABLES: &str = "
     ) STRICT, WITHOUT ROWID;";
 
 /// A project Calcifer opened, by its id: its name, and where it last was.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct KnownProject {
     pub id: String,
     pub code: String,
@@ -87,6 +94,29 @@ pub(crate) struct KnownProject {
     pub name: String,
     pub path: PathBuf,
     pub used_at_ms: i64,
+}
+
+/// A project's keys here (cl-987): each it has or had, oldest first, and the one it goes by now.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Keys {
+    all: Vec<String>,
+    now: Option<String>,
+}
+
+impl Keys {
+    fn add(&mut self, key: &str) {
+        if !self.all.iter().any(|held| held == key) { self.all.push(key.to_owned()); }
+    }
+}
+
+/// An encrypted project while it's unlocked: what the index holds of a plain one is only in memory of this one (`Store::unlocked`).
+/// Its row is the same as when it's locked (`Store::stands_in`).
+#[derive(Clone, Debug)]
+pub(crate) struct Unlocked {
+    id: String,
+    path: String,
+    code: String,
+    keys: Keys,
 }
 
 fn known(row: &rusqlite::Row) -> rusqlite::Result<KnownProject> {
@@ -99,28 +129,11 @@ fn known(row: &rusqlite::Row) -> rusqlite::Result<KnownProject> {
 /// `known`'s columns, from `projects`.
 const KNOWN: &str = "SELECT id, path, used_at_ms, 0, '', code, (SELECT key FROM project_keys WHERE project_keys.id = projects.id AND current = 1) FROM projects";
 
-/// Whether project `id` may take `key` here: no reserved key, and none another project this index knows has, now or before (cl-987).
-/// A key of a project the index let go of is free.
-fn key_free(conn: &Connection, id: &str, key: &str) -> rusqlite::Result<bool> {
-    if api::calcifer::project::RESERVED_KEYS.contains(&key) { return Ok(false); }
-    let taken: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM project_keys JOIN projects ON projects.id = project_keys.id
-        WHERE key = ?1 AND project_keys.id <> ?2)", [key, id], |row| row.get(0))?;
-    Ok(!taken)
-}
-
-/// `key` project `id`'s here: its key now when `current`.
-fn key_kept(conn: &Connection, id: &str, key: &str, current: bool) -> rusqlite::Result<()> {
-    if current {
-        conn.execute("UPDATE project_keys SET current = 0 WHERE id = ?1 AND key <> ?2", [id, key])?;
-    }
-    conn.execute("INSERT INTO project_keys (key, id, current) VALUES (?1, ?2, ?3)
-        ON CONFLICT (key) DO UPDATE SET id = excluded.id, current = MAX(excluded.current, CASE WHEN project_keys.id = excluded.id THEN project_keys.current ELSE 0 END)",
-        params![key, id, current])?;
-    Ok(())
-}
-
-fn project_code(conn: &Connection, id: &str, preferred: Option<&str>, mut generate: impl FnMut() -> String) -> Result<String> {
-    let existing = conn.query_row("SELECT code FROM projects WHERE id = ?1 AND code <> ''", [id], |row| row.get::<_, String>(0)).optional()?;
+fn project_code(conn: &Connection, unlocked: &[Unlocked], id: &str, preferred: Option<&str>, mut generate: impl FnMut() -> String) -> Result<String> {
+    let existing = match unlocked.iter().find(|one| one.id == id) {
+        Some(one) => Some(one.code.clone()),
+        None => conn.query_row("SELECT code FROM projects WHERE id = ?1 AND code <> ''", [id], |row| row.get::<_, String>(0)).optional()?,
+    };
     if let Some(code) = preferred {
         if crate::project::code::parse(code).as_deref() != Some(code) {
             return Err(StoreError::ProjectCode(format!("project {id} has an invalid public code {code:?}")));
@@ -135,7 +148,7 @@ fn project_code(conn: &Connection, id: &str, preferred: Option<&str>, mut genera
     for _ in 0..8 {
         let code = preferred.map(str::to_owned).unwrap_or_else(&mut generate);
         let taken: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM projects WHERE code = ?1)", [&code], |row| row.get(0))?;
-        if !taken {
+        if !taken && unlocked.iter().all(|one| one.code != code) {
             return Ok(code);
         }
         if preferred.is_some() {
@@ -155,11 +168,11 @@ mod project_code_tests {
         conn.execute_batch(TABLES).unwrap();
         conn.execute("INSERT INTO projects (id, path, used_at_ms, code) VALUES ('old', '/old', 1, 'ABCD12345')", []).unwrap();
         let mut candidates = ["ABCD12345", "EFGH12345"].into_iter();
-        assert_eq!(project_code(&conn, "new", None, || candidates.next().unwrap().into()).unwrap(), "EFGH12345");
-        assert!(project_code(&conn, "new", Some("ABCD12345"), || unreachable!()).is_err());
-        assert!(project_code(&conn, "old", Some("EFGH12345"), || unreachable!()).is_err());
-        assert_eq!(project_code(&conn, "old", None, || unreachable!()).unwrap(), "ABCD12345");
-        assert!(project_code(&conn, "new", None, || "ABCD12345".into()).is_err());
+        assert_eq!(project_code(&conn, &[], "new", None, || candidates.next().unwrap().into()).unwrap(), "EFGH12345");
+        assert!(project_code(&conn, &[], "new", Some("ABCD12345"), || unreachable!()).is_err());
+        assert!(project_code(&conn, &[], "old", Some("EFGH12345"), || unreachable!()).is_err());
+        assert_eq!(project_code(&conn, &[], "old", None, || unreachable!()).unwrap(), "ABCD12345");
+        assert!(project_code(&conn, &[], "new", None, || "ABCD12345".into()).is_err());
     }
 }
 
@@ -171,6 +184,13 @@ fn strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
 /// Your tool list as it's kept: the packages you added, and the tools you took off.
 fn tool_list_in(conn: &Connection) -> Result<ToolList> {
     Ok(ToolList { packages: strings(conn, "SELECT package FROM tool_list ORDER BY ord")?, without: strings(conn, "SELECT tool FROM tools_off ORDER BY ord")? })
+}
+
+/// A row's id that says nothing of its project.
+fn handle(kind: &str) -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the OS gives random bytes");
+    format!("{kind}-{}", hex::encode(bytes))
 }
 
 /// An ask's step is kept by its key's digest, as its file was named.
@@ -186,8 +206,32 @@ fn folder(path: &Path) -> String {
 }
 
 impl Store {
+    fn unlocked(&self) -> std::sync::MutexGuard<'_, Vec<Unlocked>> {
+        self.unlocked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The unlocked encrypted project that `is` says.
+    fn unlocked_by(&self, is: impl Fn(&Unlocked) -> bool) -> Option<Unlocked> {
+        self.unlocked().iter().find(|one| is(one)).cloned()
+    }
+
+    /// A write of project `id`'s: of an unlocked encrypted one only memory changes, one write at a time all the same, and no disk waits.
+    fn write_of<T>(&self, id: &str, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
+        if self.unlocked_by(|one| one.id == id).is_some() { self.write_ephemeral(f) } else { self.write(f) }
+    }
+
     pub(crate) fn known_project(&self, id: &str) -> Result<Option<KnownProject>> {
-        self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE id = ?1"), [id], known).optional()?)).map(|entry| entry.map(|entry| self.settled(entry)))
+        let unlocked = self.unlocked_by(|one| one.id == id);
+        let (by, named) = unlocked.as_ref().map_or(("id", id), |one| ("path", &one.path));
+        self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE {by} = ?1"), [named], known).optional()?)).map(|entry| entry.map(|entry| self.settled(self.named(entry))))
+    }
+
+    /// `entry`, a row of the index: with its id, code and key if it's an unlocked encrypted project's.
+    fn named(&self, entry: KnownProject) -> KnownProject {
+        match self.unlocked_by(|one| Path::new(&one.path) == entry.path) {
+            Some(one) => KnownProject { id: one.id, code: one.code, key: one.keys.now.unwrap_or_default(), ..entry },
+            None => entry,
+        }
     }
 
     /// Every known project's id and folder as the index has them, with no look at the folders (`known_projects` resolves each).
@@ -207,11 +251,12 @@ impl Store {
         })
     }
 
-    /// `project`'s next due time as the purger keeps it: the time, or none to take it out.
+    /// `project`'s next due time as the purger keeps it: the time, of one the index names by its id, or none to take it out.
     pub(crate) fn keep_purge_due(&self, project: &str, at_ms: Option<i64>) -> Result<()> {
         self.write(|tx| {
             match at_ms {
-                Some(at) => tx.execute("INSERT INTO purge_due (project, at_ms) VALUES (?1, ?2) ON CONFLICT (project) DO UPDATE SET at_ms = ?2", params![project, at])?,
+                Some(at) => tx.execute("INSERT INTO purge_due (project, at_ms) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?1)
+                    ON CONFLICT (project) DO UPDATE SET at_ms = ?2", params![project, at])?,
                 None => tx.execute("DELETE FROM purge_due WHERE project = ?1", [project])?,
             };
             Ok(())
@@ -220,50 +265,57 @@ impl Store {
 
     /// Every project opened here, last used first.
     pub(crate) fn known_projects(&self) -> Result<Vec<KnownProject>> {
-        self.read(|conn| {
+        let read = || self.read(|conn| {
             let mut statement = conn.prepare(&format!("{KNOWN} ORDER BY used_at_ms DESC, id"))?;
             Ok(statement.query_map([], known)?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }).map(|entries| entries.into_iter().map(|entry| self.settled(entry)).collect())
+        }).map(|entries| entries.into_iter().map(|entry| self.named(entry)).collect::<Vec<_>>());
+        let entries = read()?;
+        let settled: Vec<_> = entries.iter().map(|entry| self.settled(entry.clone())).collect();
+        // One that changed may have taken another's place: read again.
+        if settled == entries { Ok(entries) } else { read() }
     }
 
     /// `entry` by its folder's real path, kept so: a folder above it that moved, a link left in its place, has the index name the
     /// folder as every request for it does. While it's unlocked, and when the index can't be written, it's as it was, which the link
-    /// still finds.
-    fn settled(&self, entry: KnownProject) -> KnownProject {
+    /// still finds. One encrypted no more is known by its own id again (`plain_again`).
+    pub(crate) fn settled(&self, mut entry: KnownProject) -> KnownProject {
         let path = crate::project::vault::real(&entry.path);
-        if path == entry.path || crate::project::vault::unlocked(&entry.path) { return entry; }
-        match self.project_moved(&entry.path, &path) {
-            Ok(()) => KnownProject { path, ..entry },
-            Err(why) => { tracing::warn!("{} is {} now, which the index couldn't keep: {why}", entry.path.display(), path.display()); entry }
+        if path != entry.path && !crate::project::vault::unlocked(&entry.path) {
+            match self.project_moved(&entry.path, &path) {
+                Ok(()) => entry.path = path,
+                Err(why) => tracing::warn!("{} is {} now, which the index couldn't keep: {why}", entry.path.display(), path.display()),
+            }
         }
+        crate::project::plain_again(self, &entry).unwrap_or(entry)
     }
 
     /// These left the index: their folders are gone (cl-1031). Only where each was stays, as a locked project's folder does: not its
-    /// id, code or KEY-N names, their pages overwritten and the WAL emptied. Opened again from its folder, it registers again from its
-    /// own project.db.
+    /// id, code or KEY-N names (`erase`). Opened again from its folder, it registers again from its own project.db.
     pub(crate) fn projects_gone(&self, ids: &[String]) -> Result<()> {
-        self.write(|tx| {
-            tx.pragma_update(None, "secure_delete", "ON")?;
+        self.erase(|tx| {
             let mut paths = tx.prepare("SELECT path FROM projects WHERE id = ?1")?;
             for id in ids {
-                let Some(path) = paths.query_row([id], |row| row.get::<_, String>(0)).optional()? else { continue };
-                let mut bytes = [0u8; 16];
-                getrandom::fill(&mut bytes).expect("the OS gives random bytes");
+                let path = match self.unlocked_by(|one| one.id == *id) {
+                    Some(one) => Some(one.path),
+                    None => paths.query_row([id], |row| row.get::<_, String>(0)).optional()?,
+                };
+                let Some(path) = path else { continue };
                 tx.execute("DELETE FROM projects_gone WHERE path = ?1", [&path])?;
-                tx.execute("INSERT INTO projects_gone (id, code, path) VALUES (?1, '', ?2)", params![format!("gone-{}", hex::encode(bytes)), path])?;
-                tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+                tx.execute("INSERT INTO projects_gone (id, code, path) VALUES (?1, '', ?2)", params![handle("gone"), path])?;
+                tx.execute("DELETE FROM projects WHERE id = ?1 OR path = ?2", params![id, path])?;
                 tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
                 tx.execute("DELETE FROM purge_due WHERE project = ?1", [id])?;
             }
             Ok(())
         })?;
-        // A reader's snapshot keeps the old pages a moment: emptied by the next write, never a refused listing.
-        self.empty_wal();
+        self.unlocked().retain(|one| !ids.contains(&one.id));
         Ok(())
     }
 
     /// `id`, called `name`, in `path`, opened at `used_at_ms` (none: when it was last, or now if it's new here); whether it was walking stands.
+    /// The index holds nothing of an encrypted one but its folder (`stands_in`).
     pub(crate) fn project_opened(&self, id: &str, _name: &str, path: &Path, used_at_ms: Option<i64>, preferred: Option<&str>) -> Result<String> {
+        if crate::project::vault::encrypted(path) { return self.unlocked_opened(id, folder(path), used_at_ms, preferred); }
         let path = folder(path);
         // Already so, as at nearly every open: read, the writer untouched (cl-1010: each open wrote it, and waited on whatever held the writer).
         let kept = self.read(|conn| {
@@ -281,13 +333,12 @@ impl Store {
             return Ok(code);
         }
         self.write(|tx| {
-            // What it retires leaves no page behind (cl-984): a locked project's handle row among them.
-            tx.pragma_update(None, "secure_delete", "ON")?;
-            // Its locked handle there was this project: its last use stays.
+            self.unlocked().retain(|one| one.id != id && one.path != path);
+            // What stood in for it there while it was encrypted was this project: its last use stays.
             let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", params![id, path], |row| row.get(0))?;
             tx.execute("DELETE FROM projects WHERE path = ?2 AND id <> ?1", params![id, path])?;
             tx.execute("DELETE FROM projects_gone WHERE id = ?1 OR path = ?2", params![id, path])?;
-            let code = project_code(tx, id, preferred, crate::project::code::generate)?;
+            let code = project_code(tx, &self.unlocked(), id, preferred, crate::project::code::generate)?;
             tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, ?3, ?4)
                 ON CONFLICT(id) DO UPDATE SET path = excluded.path, code = excluded.code, used_at_ms = excluded.used_at_ms",
                 params![id, path, code, used_at_ms.unwrap_or(was).max(was)])?;
@@ -295,10 +346,58 @@ impl Store {
         })
     }
 
+    /// The encrypted project `id` in `path`, unlocked: from here on memory names it, by what the index held of it if it was plain.
+    fn unlocked_opened(&self, id: &str, path: String, used_at_ms: Option<i64>, preferred: Option<&str>) -> Result<String> {
+        let kept = self.unlocked_by(|one| one.id == id && one.path == path).map(|one| one.code);
+        if let Some(code) = kept.filter(|code| preferred.is_none_or(|preferred| preferred == code)) {
+            return Ok(code);
+        }
+        let code = self.write_ephemeral(|tx| {
+            let keys = self.keys(tx, id)?;
+            let mut unlocked = self.unlocked();
+            let code = project_code(tx, &unlocked, id, preferred, || crate::project::code::derived(id))?;
+            unlocked.retain(|one| one.id != id && one.path != path);
+            unlocked.push(Unlocked { id: id.to_owned(), path: path.clone(), code: code.clone(), keys });
+            Ok(code)
+        })?;
+        // Not registered if the index can't be written: its next open tries again.
+        self.stands_in(id, &path, used_at_ms).inspect_err(|_| self.unlocked().retain(|one| one.id != id))?;
+        Ok(code)
+    }
+
+    /// Encrypted project `id` in `path` has one row here, locked or not (cl-984): a handle that says nothing and its folder, so a list
+    /// offers Unlock. What the index held of it as a plain project goes (`erase`). The handle never leaves Calcifer: a locked project
+    /// is listed by its keybag's id and code (cl-1171).
+    fn stands_in(&self, id: &str, path: &str, used_at_ms: Option<i64>) -> Result<()> {
+        let (there, named): (bool, bool) = self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM projects WHERE path = ?2 AND id GLOB 'locked-*') = 1,
+                    EXISTS (SELECT 1 FROM projects WHERE (id = ?1 OR path = ?2) AND id NOT GLOB 'locked-*')
+                    OR EXISTS (SELECT 1 FROM project_keys WHERE id = ?1) OR EXISTS (SELECT 1 FROM purge_due WHERE project = ?1)",
+                [id, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })?;
+        if there && !named { return Ok(()); }
+        let replaced = |tx: &rusqlite::Transaction| {
+            // When it was last used stays, so the list keeps its place.
+            let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", [id, path], |row| row.get(0))?;
+            tx.execute("DELETE FROM projects WHERE id = ?1 OR path = ?2", [id, path])?;
+            tx.execute("DELETE FROM projects_gone WHERE id = ?1 OR path = ?2", [id, path])?;
+            tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM purge_due WHERE project = ?1", [id])?;
+            tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, '', ?3)", params![handle("locked"), path, used_at_ms.unwrap_or(was).max(was)])?;
+            Ok(())
+        };
+        if named { self.erase(replaced) } else { self.write(replaced) }
+    }
+
     /// Project `from`'s folder is `to` now (cl-1097): renamed, it's the same project, its row and its time where they were.
     pub(crate) fn project_moved(&self, from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (folder(from), folder(to));
         self.write(|tx| {
+            // An encrypted project's stand-in says only where it is, which the row there says already. Any other row goes through `erase`.
+            tx.execute("DELETE FROM projects WHERE path = ?1 AND ?1 <> ?2 AND id GLOB 'locked-*' AND EXISTS (SELECT 1 FROM projects WHERE path = ?2)", params![from, to])?;
             tx.execute("UPDATE projects SET path = ?2 WHERE path = ?1", params![from, to])?;
             Ok(())
         })
@@ -317,7 +416,8 @@ impl Store {
 
     /// Project `id` used now: a page shows it. Reconstructible MRU timestamp, so no synchronous fsync.
     pub(crate) fn project_used(&self, id: &str, at_ms: i64) -> Result<()> {
-        self.write_ephemeral(|tx| Ok(tx.execute("UPDATE projects SET used_at_ms = MAX(used_at_ms, ?2) WHERE id = ?1", params![id, at_ms]).map(drop)?))
+        let folder = self.unlocked_by(|one| one.id == id).map(|one| one.path);
+        self.write_ephemeral(|tx| Ok(tx.execute("UPDATE projects SET used_at_ms = MAX(used_at_ms, ?2) WHERE id = ?1 OR path = ?3", params![id, at_ms, folder]).map(drop)?))
     }
 
     /// The key project `id`, in `path`, goes by here (cl-987), given `held`, the keys its project.db keeps, its key now last: that one
@@ -325,72 +425,104 @@ impl Store {
     /// proposes first by its name, a locked one's too (`key::name_key`): a run's `KEY-N` never reads as another project's (cl-1075).
     /// `review`: a key it holds that another folder's name proposes first, and none of `own` (its own name's and folder's), goes, with
     /// every key it had: true. Each other held key free here names it too.
-    pub(crate) fn project_keyed(&self, id: &str, path: &Path, held: &[String], own: &[String], review: bool, mut proposed: impl Iterator<Item = String>) -> Result<(String, bool)> {
-        // Already so, as at nearly every open (one not under review): its key now is its project.db's, and each other key it keeps names
-        // it or another project here. Read, the writer untouched (cl-1010).
-        let kept = if review { None } else {
-            self.read(|conn| {
-                let Some(last) = held.last() else { return Ok(None) };
-                let ours = |key: &str, current: bool| {
-                    conn.query_row("SELECT EXISTS (SELECT 1 FROM project_keys WHERE key = ?1 AND id = ?2 AND current >= ?3)", params![key, id, current], |row| row.get::<_, bool>(0))
-                };
-                for key in held.iter().filter(|key| api::calcifer::project::key(key).as_ref() == Some(*key)) {
-                    if !ours(key, false)? && key_free(conn, id, key)? { return Ok(None); }
-                }
-                Ok(ours(last, true)?.then(|| last.clone()))
-            })?
-        };
-        if let Some(key) = kept {
-            return Ok((key, false));
-        }
-        self.write(|tx| {
-            let mut statement = tx.prepare("SELECT path FROM projects WHERE id <> ?1")?;
+    pub(crate) fn project_keyed(&self, id: &str, path: &Path, held: &[String], own: &[String], review: bool, proposed: impl Iterator<Item = String> + Clone) -> Result<(String, bool)> {
+        let others = |conn: &Connection| -> Result<std::collections::HashSet<String>> {
+            let mut statement = conn.prepare("SELECT path FROM projects WHERE id <> ?1")?;
             let paths = statement.query_map([id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(statement);
-            let others: std::collections::HashSet<String> = paths.iter().map(Path::new).filter(|other| *other != path)
+            Ok(paths.iter().map(Path::new).filter(|other| *other != path)
                 .filter_map(Path::file_name).map(|folder| crate::project::key::name_key(&folder.to_string_lossy()))
-                .filter(|key| !own.contains(key)).collect();
-            let goes = |key: &String| review && others.contains(key);
-            for key in held.iter().filter(|key| api::calcifer::project::key(key).as_ref() == Some(*key) && !goes(*key)) {
-                if key_free(tx, id, key)? { key_kept(tx, id, key, false)?; }
+                .filter(|key| !own.contains(key)).collect())
+        };
+        let settled = |conn: &Connection| -> Result<(Keys, String, bool)> {
+            let mut keys = self.keys(conn, id)?;
+            let goes = if review { others(conn)? } else { Default::default() };
+            for key in held.iter().filter(|key| api::calcifer::project::key(key).as_ref() == Some(*key) && !goes.contains(*key)) {
+                if self.key_free(conn, id, key)? { keys.add(key); }
             }
-            let mine = |key: &String| tx.query_row("SELECT EXISTS (SELECT 1 FROM project_keys WHERE key = ?1 AND id = ?2)", [key, id], |row| row.get::<_, bool>(0));
             let wanted = match held.last() {
-                Some(key) if mine(key)? => Some(key.clone()),
-                _ => tx.query_row("SELECT key FROM project_keys WHERE id = ?1 AND current = 1", [id], |row| row.get(0)).optional()?
-                    .filter(|key: &String| key_free(tx, id, key).unwrap_or(false)),
+                Some(key) if keys.all.contains(key) => Some(key.clone()),
+                _ => keys.now.clone().filter(|key| self.key_free(conn, id, key).unwrap_or(false)),
             };
-            let rekeyed = wanted.as_ref().is_some_and(goes) || held.last().is_some_and(goes);
-            if rekeyed {
-                tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
-            }
+            let rekeyed = wanted.iter().chain(held.last()).any(|key| goes.contains(key));
+            if rekeyed { keys = Keys::default(); }
             let key = match wanted.filter(|_| !rekeyed) {
                 Some(key) => key,
-                None => loop {
-                    let key = proposed.next().ok_or_else(|| StoreError::ProjectKey("no free project key".into()))?;
-                    if !others.contains(&key) && key_free(tx, id, &key)? { break key; }
-                },
+                None => {
+                    let (others, mut proposed) = (others(conn)?, proposed.clone());
+                    loop {
+                        let key = proposed.next().ok_or_else(|| StoreError::ProjectKey("no free project key".into()))?;
+                        if !others.contains(&key) && self.key_free(conn, id, &key)? { break key; }
+                    }
+                }
             };
-            key_kept(tx, id, &key, true)?;
+            keys.add(&key);
+            keys.now = Some(key.clone());
+            Ok((keys, key, rekeyed))
+        };
+        // Already so, as at nearly every open: read, the writer untouched (cl-1010).
+        let kept = self.read(|conn| {
+            let (keys, key, rekeyed) = settled(conn)?;
+            Ok((keys == self.keys(conn, id)?).then_some((key, rekeyed)))
+        })?;
+        if let Some(kept) = kept { return Ok(kept); }
+        self.write_of(id, |tx| {
+            let (keys, key, rekeyed) = settled(tx)?;
+            self.keep_keys(tx, id, keys)?;
             Ok((key, rekeyed))
         })
     }
 
+    /// Whether project `id` may take `key` here: no reserved key, and none another project this index knows has, now or before (cl-987).
+    /// A key of a project the index let go of is free.
+    fn key_free(&self, conn: &Connection, id: &str, key: &str) -> Result<bool> {
+        if api::calcifer::project::RESERVED_KEYS.contains(&key) { return Ok(false); }
+        let taken: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM project_keys JOIN projects ON projects.id = project_keys.id
+            WHERE key = ?1 AND project_keys.id <> ?2)", [key, id], |row| row.get(0))?;
+        Ok(!taken && self.unlocked_by(|one| one.id != id && one.keys.all.iter().any(|held| held == key)).is_none())
+    }
+
+    fn keys(&self, conn: &Connection, id: &str) -> Result<Keys> {
+        if let Some(one) = self.unlocked_by(|one| one.id == id) { return Ok(one.keys); }
+        let mut statement = conn.prepare("SELECT key, current FROM project_keys WHERE id = ?1 ORDER BY rowid")?;
+        let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
+        let now = rows.iter().find(|(_, now)| *now).map(|(key, _)| key.clone());
+        Ok(Keys { all: rows.into_iter().map(|(key, _)| key).collect(), now })
+    }
+
+    /// Project `id`'s keys are `keys` now, kept in the index only of one it names by its id: never of an encrypted one that just locked.
+    fn keep_keys(&self, tx: &Connection, id: &str, keys: Keys) -> Result<()> {
+        if let Some(one) = self.unlocked().iter_mut().find(|one| one.id == id) {
+            one.keys = keys;
+            return Ok(());
+        }
+        tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
+        for key in &keys.all {
+            tx.execute("INSERT OR REPLACE INTO project_keys (key, id, current) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?2)", params![key, id, keys.now.as_ref() == Some(key)])?;
+        }
+        Ok(())
+    }
+
     /// Project `id`'s key is `key` now (cl-987); the one it had names it still. Refused when another project here has or had it.
     pub(crate) fn project_key_changed(&self, id: &str, key: &str) -> Result<()> {
-        self.write(|tx| {
+        self.write_of(id, |tx| {
             if api::calcifer::project::RESERVED_KEYS.contains(&key) {
                 return Err(StoreError::ProjectKey(format!("{key} is Calcifer's own: its runs are {key}-N")));
             }
-            if !key_free(tx, id, key)? {
+            if !self.key_free(tx, id, key)? {
                 return Err(StoreError::ProjectKey(format!("another project on this computer has the key {key}")));
             }
-            Ok(key_kept(tx, id, key, true)?)
+            let mut keys = self.keys(tx, id)?;
+            keys.add(key);
+            keys.now = Some(key.to_owned());
+            self.keep_keys(tx, id, keys)
         })
     }
 
     /// The project `key` names here, now or before (cl-987): none of a locked one.
     pub(crate) fn key_owner(&self, key: &str) -> Result<Option<String>> {
+        if let Some(one) = self.unlocked_by(|one| one.keys.all.iter().any(|held| held == key)) {
+            return Ok((!crate::project::vault::locked_now(Path::new(&one.path))).then_some(one.id));
+        }
         let owner: Option<(String, String)> = self.read(|conn| Ok(conn.query_row("SELECT projects.id, path FROM project_keys JOIN projects ON projects.id = project_keys.id WHERE key = ?1",
             [key], |row| Ok((row.get(0)?, row.get(1)?))).optional()?))?;
         Ok(owner.filter(|(_, path)| !crate::project::vault::locked_now(Path::new(path))).map(|(id, _)| id))
@@ -398,33 +530,25 @@ impl Store {
 
     /// The keys project `id` had here, which name it still: oldest first.
     pub(crate) fn former_keys(&self, id: &str) -> Result<Vec<String>> {
-        self.read(|conn| {
-            let mut statement = conn.prepare("SELECT key FROM project_keys WHERE id = ?1 AND current = 0 ORDER BY rowid")?;
-            Ok(statement.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
-        })
+        let keys = self.read(|conn| self.keys(conn, id))?;
+        Ok(keys.all.into_iter().filter(|key| keys.now.as_ref() != Some(key)).collect())
     }
 
-    /// A locked encrypted project keeps only where it is here (cl-984): an opaque handle and its folder, so a list offers Unlock.
-    /// Its id, code and anything else go, their pages overwritten and the WAL emptied; unlocking opens it, which registers it again
-    /// from its own project.db. The handle keys its row and never leaves Calcifer: the list says its keybag's id and code (cl-1171).
-    /// What the lock tells a person when another program holds the index open (`empty_wal`).
-    pub(crate) fn project_locked(&self, id: &str, path: &Path) -> Result<Option<String>> {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-        let handle = format!("locked-{}", hex::encode(bytes));
+    /// The project in `path` by its id, if Calcifer knows more of it than its folder: open, or by its row from before it was encrypted.
+    pub(crate) fn known_in(&self, path: &Path) -> Result<Option<String>> {
         let path = folder(path);
-        self.write(|tx| {
-            tx.pragma_update(None, "secure_delete", "ON")?;
-            // When it was last used stays, so the list keeps its place.
-            let used: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", params![id, path], |row| row.get(0))?;
-            tx.execute("DELETE FROM projects WHERE id = ?1 OR path = ?2", params![id, path])?;
-            tx.execute("DELETE FROM projects_gone WHERE id = ?1 OR path = ?2", params![id, path])?;
-            // Its keys too (cl-987): its project.db keeps them, its next open registers them again, and its KEY-N is unknown here meanwhile.
-            tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
-            tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, '', ?3)", params![handle, path, used])?;
-            Ok(())
-        })?;
-        Ok(self.empty_wal())
+        if let Some(open) = self.unlocked_by(|one| one.path == path) { return Ok(Some(open.id)); }
+        self.read(|conn| Ok(conn.query_row("SELECT id FROM projects WHERE path = ?1 AND id NOT GLOB 'locked-*'", [&path], |row| row.get(0)).optional()?))
+    }
+
+    /// Calcifer has encrypted project `id` in `path` open no more, locked or not yet (cl-1595): it knows only its folder (`stands_in`),
+    /// and its KEY-N is unknown here (cl-987). Unlocking opens it, which registers it again from its own project.db.
+    pub(crate) fn project_locked(&self, id: &str, path: &Path) -> Result<()> {
+        let path = folder(path);
+        let was = self.unlocked_by(|one| one.id == id && one.path != path);
+        self.unlocked().retain(|one| one.id != id && one.path != path);
+        if let Some(was) = was { self.project_moved(Path::new(&was.path), Path::new(&path))?; }
+        self.stands_in(id, &path, None)
     }
 
     /// A machine's clean-up a lock owes (cl-1064): the lock couldn't reach `machine`, so what it held of the project at `folder`,
@@ -447,13 +571,7 @@ impl Store {
 
     /// `machine` did the clean-up owed for `view`.
     pub(crate) fn paid(&self, machine: &str, view: &Path) -> Result<()> {
-        self.write(|tx| {
-            tx.pragma_update(None, "secure_delete", "ON")?;
-            tx.execute("DELETE FROM machine_owed WHERE machine = ?1 AND view = ?2", params![machine, view.to_string_lossy()])?;
-            Ok(())
-        })?;
-        self.empty_wal();
-        Ok(())
+        self.erase(|tx| Ok(tx.execute("DELETE FROM machine_owed WHERE machine = ?1 AND view = ?2", params![machine, view.to_string_lossy()]).map(drop)?))
     }
 
     /// Whether each project is being walked, which the next start walks again.

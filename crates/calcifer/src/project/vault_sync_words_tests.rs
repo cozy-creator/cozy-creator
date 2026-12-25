@@ -1,15 +1,11 @@
 //! One text that computers change apart, each through a Calcifer of its own, and then sync (cl-1660).
-use super::*;
+use super::{*, undo::{Computer, Dice, ask}};
 use crate::project::edits::edits;
 use serde_json::{Value, json};
 
-/// A computer: the project open in a Calcifer of its own, its folder, and where it answers.
-type Computer = (Arc<crate::project::Project>, PathBuf, String);
-
 async fn save(of: &Computer, name: &str, body: Value) -> Value {
-    let said = reqwest::Client::new().patch(format!("{}/assets/{name}", of.2)).json(&body).send().await.unwrap();
-    let (status, said) = (said.status(), said.text().await.unwrap());
-    assert!(status.is_success(), "{said}");
+    let (status, said) = ask("PATCH", of, &format!("assets/{name}"), body).await;
+    assert_eq!(status, 200, "{said}");
     serde_json::from_str(&said).unwrap()
 }
 
@@ -51,17 +47,6 @@ async fn two_saves_of_a_text_merge() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) as usize % sides.max(1)
-    }
-}
-
 /// The words of a text: each is a letter that no other word has.
 fn letters(text: &str) -> Vec<char> {
     text.chars().filter(|letter| letter.is_alphabetic()).collect()
@@ -101,6 +86,7 @@ impl Saves {
 /// same on all, each word is there once unless it was taken out, and in the order of each save.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_word_is_there_once_and_in_its_place() {
+    const RUNS: u64 = 8;
     let mut wrong = vec![];
     for seed in 1..=RUNS {
         let mut dice = Dice(seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
@@ -157,5 +143,3 @@ async fn each_word_is_there_once_and_in_its_place() {
     }
     assert!(wrong.is_empty(), "{} of {RUNS} runs\n{}", wrong.len(), wrong[0]);
 }
-
-const RUNS: u64 = 8;

@@ -758,7 +758,7 @@ impl Document {
         beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
     }
 
-    /// Only what a person set, and can set again: a box's field or name, or the project's. Not of a box that is gone.
+    /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.
     fn told(&self, Beside { path, stands, others }: &Beside) -> Option<String> {
         if others.is_empty() {
             return None;
@@ -769,7 +769,6 @@ impl Document {
             ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
             ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
             ["boxes", id, "fields", field, .., part] => Some(format!("More than one computer set {} of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", if part.parse::<usize>().is_ok() { format!("`{field}`") } else { format!("`{part}` in `{field}`") }, name(id)?)),
-            ["head", key] => Some(format!("More than one computer set this project's `{key}` before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.")),
             _ => None,
         }
     }
@@ -811,6 +810,12 @@ impl Document {
         let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
         purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
         Ok(purged)
+    }
+
+    /// The name and the fields of box `id`, also of one that is deleted.
+    pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
+        let held = root_records(&self.projection, "boxes")?.get(id)?;
+        Some((text(held, "name"), object(held, "fields")?.clone()))
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -1013,7 +1018,7 @@ fn ops_in(projection: &Projection) -> Result<Vec<OpRow>, Error> {
         row.uid.clone_from(uid);
         rows.push(row);
     }
-    rows.sort_by(|a, b| (&a.id, &a.uid).cmp(&(&b.id, &b.uid)));
+    rows.sort_by(|a, b| (a.id, a.at_ms, &a.uid).cmp(&(b.id, b.at_ms, &b.uid)));
     Ok(rows)
 }
 
@@ -1620,6 +1625,50 @@ fn alike(was: &Value, is: &Value) -> bool {
     match (was, is) {
         (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
         _ => std::mem::discriminant(was) == std::mem::discriminant(is),
+    }
+}
+
+/// `now` in `field` with the step from `found` to `wanted` taken where all is still as `found` has it: a whole text, an entry of a map, an item of a
+/// list. What was changed since stays, and so does a text with something new inside it.
+pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    let fits = |value: &Value| value.is_null() || alike(value, now);
+    let items = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let named = |item: &Value| item.get("id").or(item.get("ref")).is_some();
+    match (now, found, wanted) {
+        _ if now == found => wanted.clone(),
+        (Value::String(text), Value::String(mine), Value::String(was)) if prose.has(field) => {
+            // In a field that was empty before, another computer can have written the same words. And it can have put back what both took out.
+            let unsure = was.is_empty() || text.find(mine) != text.rfind(mine) || was.contains(mine) && text.contains(was);
+            if unsure { now.clone() } else { text.replace(mine, was).into() }
+        }
+        (Value::Object(held), ..) if fits(found) && fits(wanted) => {
+            let mut is = held.clone();
+            for key in [found, wanted].into_iter().filter_map(Value::as_object).flat_map(serde_json::Map::keys) {
+                let at = |of: &Value| of.get(key).cloned().unwrap_or_default();
+                match taken_back(prose, key, &at(found), &at(wanted), &at(now)) {
+                    Value::Null => is.remove(key),
+                    value => is.insert(key.clone(), value),
+                };
+            }
+            is.into()
+        }
+        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
+            let (found, wanted) = (items(found), items(wanted));
+            let made = same_items(&wanted, &found);
+            let stands = |(item, mine): (&Value, Option<usize>)| match (mine.and_then(|mine| made[mine]), mine.is_some_and(|mine| found[mine] == *item)) {
+                (was, true) => was.map(|was| (Some(was), wanted[was].clone())),
+                (was, false) => Some((was, item.clone())),
+            };
+            let mut is: Vec<_> = held.iter().zip(same_items(&found, held)).filter_map(stands).collect();
+            for (at, item) in wanted.iter().enumerate().filter(|(at, _)| !made.contains(&Some(*at))) {
+                if !is.iter().any(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
+                    let after = is.iter().rposition(|(was, _)| was.is_some_and(|was| was < at)).map_or(0, |last| last + 1);
+                    is.insert(after, (Some(at), item.clone()));
+                }
+            }
+            is.into_iter().map(|(_, item)| item).collect()
+        }
+        _ => now.clone(),
     }
 }
 

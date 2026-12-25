@@ -400,9 +400,6 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     if let Some(unfinished) = &changed.unfinished {
         output::warn(unfinished);
     }
-    if let Some(index) = &changed.index {
-        output::warn(index);
-    }
     // Calcifer keeps a new recovery secret until it was shown here, or saved.
     if ctx.json {
         print_json(&changed, changed.recovery_secret.is_some())?;
