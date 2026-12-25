@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Restarts this home's Calcifer (its systemd user unit) once it is idle, as `scripts/dev-local.sh` does after it installs a
-# build (cl-962): while Calcifer serves a request (an upload, a publish, a run's submission, a page's write) or runs one of its own
-# (`here`: an upload, a publish), it waits, asking `GET /v1/activity` every `--every` seconds, for at most `--wait` seconds; then it
-# restarts it anyway and says so. `--wait inf`, as dev-local.sh asks (cl-1029), never restarts it busy. Each line goes to stdout,
-# which is the journal under systemd.
+# build (cl-962): while Calcifer serves a request (an upload, a publish, a run's submission, a page's write) or a run goes in it
+# (`here`: an upload, a publish, a render on this computer), it waits, asking `GET /v1/activity` every `--every` seconds, for at
+# most `--wait` seconds; then it restarts it anyway and says so. `--wait inf`, as dev-local.sh asks (cl-1029), never restarts it
+# busy. Each line goes to stdout, which is the journal under systemd.
 #
 #     restart-calcifer-when-idle.sh [--wait 600|inf] [--every 2] [--service cozy-calcifer.service]
 set -euo pipefail
@@ -182,7 +182,7 @@ busy() {
         if type != "object" then ""
         else [
             (if (.requests | truthy) then "\(.requests) request(s) in flight" else empty end),
-            (if (.here | truthy) then "\(.here) of its own run(s) going (an upload, a publish)" else empty end)
+            (if (.here | truthy) then "\(.here) run(s) going on this computer (`cozy run ls --all`)" else empty end)
         ] | join(", ")
         end
     ' <<< "$body" 2>/dev/null || true

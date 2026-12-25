@@ -891,8 +891,11 @@ async fn provision_sidecars(
 async fn activity(State(api): State<Arc<Api>>, headers: axum::http::HeaderMap) -> Result<Json<CalciferActivity>, Refusal> {
     // Calcifer's own runs and each open project's, from their journals.
     let counts = api.calcifer.each_store(|store| Ok((store.unsettled()?.len(), store.unsettled_here()?.len()))).map_err(store_refusal)?;
-    let here: usize = counts.iter().map(|(_, here)| here).sum();
-    let runs = counts.iter().map(|(runs, _)| runs).sum::<usize>() + here;
+    let own: usize = counts.iter().map(|(_, here)| here).sum();
+    let runs = counts.iter().map(|(runs, _)| runs).sum::<usize>() + own;
+    // `local`'s engine runs in this process. A run not sent to it yet outlives a restart.
+    let local: u32 = api.calcifer.each_store(|store| store.working("local")).map_err(store_refusal)?.into_iter().sum();
+    let here = own + local as usize;
     let asker = headers.get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     Ok(Json(CalciferActivity {
         version: ::api::VERSION.into(),
