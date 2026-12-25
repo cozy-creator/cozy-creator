@@ -26,6 +26,7 @@ import { pressBeganOutside } from "../ui/press"
 import { tabShown, useSignal } from "../ui/signal"
 import { shown as lookShown, showAppearance } from "../ui/theme"
 import { useConnection } from "./Connection"
+import { useCoveredTyping } from "./coveredTyping"
 import { reloadWhenSafe, useReloadHold } from "./reload"
 import { order as rentalOrder } from "../panels/machines/order"
 import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
@@ -531,9 +532,10 @@ export function Shell() {
   }, [readable])
   // Opened here: used now, as Calcifer records it when it's shown.
   useEffect(() => { if (id && readable) opened(id) }, [id, readable])
+  // Not as the stream comes back: what the vault said before that is old by then, and the next effect asks it anew.
   useEffect(() => {
     if (checked && document.visibilityState === "visible" && (live || !vault.data?.encrypted)) setChecking(false)
-  }, [id, vault.dataUpdatedAt, vault.isFetchedAfterMount, checked, live, vault.data?.encrypted])
+  }, [id, vault.dataUpdatedAt, vault.isFetchedAfterMount, checked, vault.data?.encrypted])
   // An encrypted project's page is covered while its stream is down: a Calcifer that crashed said no `locking`, and the page shows nothing
   // of it until the stream is back and the vault still says unlocked (cl-1067).
   useEffect(() => {
@@ -733,6 +735,8 @@ export function Shell() {
       window.removeEventListener("keydown", key)
     }
   }, [open, navigate, to])
+  const unsure = !readable && Boolean(id) && !between && (checking || !checked || uncertain)
+  const meanwhile = useCoveredTyping(readable ? "shown" : unsure ? "covered" : revoked ? "locked" : "gone")
   const reserveHistory = !revoked && (!id || heldCanvas || Boolean(between) || waiting)
   const host = between
     ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null }
@@ -767,7 +771,7 @@ export function Shell() {
         </div>
       )}
       <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>
-      {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>{vault.data?.state === "locked" ? "This project is locked." : vault.data?.state === "locking" && vault.data.holding !== "left" ? "Locking this project…" : "This project isn't locked yet."}</p></main> : <ProjectLocked id={id} />)}
+      {!readable && id && !between && (unsure ? <main className="gate">{meanwhile}{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate">{meanwhile}<p>{vault.data?.state === "locked" ? "This project is locked." : vault.data?.state === "locking" && vault.data.holding !== "left" ? "Locking this project…" : "This project isn't locked yet."}</p></main> : <ProjectLocked id={id}>{meanwhile}</ProjectLocked>)}
       <AnimatePresence>
         {handle?.drawer && (
           <m.aside

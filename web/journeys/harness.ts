@@ -157,13 +157,15 @@ export function cleanupScratchDir(projectDir: string, supportDir: string): void 
   }
 }
 
+const NO_ANSWER = "net::ERR_"
+
 /** Captures console errors, CSP violations, uncaught pageerrors, and unexpected HTTP 5xx responses on `page`. */
 export class PageHealthGuard {
   readonly consoleErrors: string[] = []
   readonly cspViolations: string[] = []
   readonly pageErrors: string[] = []
   readonly http5xx: string[] = []
-  private expectedNetworkStatuses = new Set<number>()
+  private expected = new Set<string>()
 
   constructor(private readonly page: Page) {
     // Bridge DOM SecurityPolicyViolationEvents into console.error so CSP blocks (including
@@ -178,10 +180,7 @@ export class PageHealthGuard {
     page.on("console", (msg) => {
       if (msg.type() === "error") {
         const text = msg.text()
-        const isExpectedNetwork = [...this.expectedNetworkStatuses].some((status) =>
-          text.includes(`status of ${status}`),
-        )
-        if (!isExpectedNetwork) {
+        if (![...this.expected].some((expected) => text.includes(expected))) {
           this.consoleErrors.push(text)
           if (
             text.includes("[CSP violation]") ||
@@ -196,7 +195,7 @@ export class PageHealthGuard {
       this.pageErrors.push(String(err))
     })
     page.on("response", (res) => {
-      if (res.status() >= 500) {
+      if (res.status() >= 500 && !(res.status() === 503 && this.expected.has(NO_ANSWER))) {
         this.http5xx.push(`${res.status()} ${res.request().method()} ${res.url()}`)
       }
     })
@@ -207,11 +206,20 @@ export class PageHealthGuard {
     if (status >= 500) {
       throw new Error(`PageHealthGuard never permits HTTP 5xx (${status})`)
     }
-    this.expectedNetworkStatuses.add(status)
+    return this.expecting(`status of ${status}`, fn)
+  }
+
+  /** Temporarily permit requests that reach no Calcifer, or one on its way out (503), as it restarts. */
+  expectNoAnswer<T>(fn: () => Promise<T>): Promise<T> {
+    return this.expecting(NO_ANSWER, () => this.expecting("status of 503", fn))
+  }
+
+  private async expecting<T>(text: string, fn: () => Promise<T>): Promise<T> {
+    this.expected.add(text)
     try {
       return await fn()
     } finally {
-      this.expectedNetworkStatuses.delete(status)
+      this.expected.delete(text)
     }
   }
 
