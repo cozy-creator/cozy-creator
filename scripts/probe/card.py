@@ -194,7 +194,7 @@ def large(b):
             try: v = json.loads(l); r = v.get("run")
             except (ValueError, AttributeError): continue
             now = round(time.time() - t, 2); kinds.setdefault(str(v.get("type")), [now, now, 0])[1:] = [now, kinds.get(str(v.get("type")), [0, 0, 0])[2] + 1]
-            if not at and str(v.get("type")).endswith("output_item.done"): files.append(time.time())
+            if not at and str(v.get("type")).endswith("output_item.added"): files.append(time.time())
             if isinstance(r, dict):
                 rid = rid or r.get("id")
                 if r.get("status") in ("completed", "failed", "canceled") and not at: end, at = r, time.time()
