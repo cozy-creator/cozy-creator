@@ -1687,6 +1687,13 @@ impl LiveExecBackend {
     }
 
     #[inline]
+    pub(crate) fn tensor_store_and_engine_mut(
+        &mut self,
+    ) -> (&mut DeviceTensorStore, &Arc<Engine>) {
+        (&mut self.tensor_store, &self.engine)
+    }
+
+    #[inline]
     pub fn tensor_generation(&self) -> u64 {
         self.tensor_store.generation()
     }
@@ -14906,7 +14913,10 @@ impl LiveExecBackend {
                                 } => (sink_tokens, tau.to_f32()),
                                 _ => (0, 1.0_f32),
                             };
-                            let prefix = (sink_tokens.min(sq as usize).min(sk as usize)) as i32;
+                            let (sink_q_u, sink_k_u) =
+                                sol_asymmetric_sink_tokens(sink_tokens, sq as usize, sk as usize);
+                            let sink_q = sink_q_u as i32;
+                            let sink_k = sink_k_u as i32;
                             cuda.ops()
                                 .attn_fwd(
                                     q_p,
@@ -14925,8 +14935,8 @@ impl LiveExecBackend {
                                     head_dim,
                                     crate::kernels::abi::StrassenAttnDesc::MODE_SOL_INT8,
                                     0,
-                                    prefix,
-                                    prefix,
+                                    sink_q,
+                                    sink_k,
                                     qs,
                                     kvs,
                                     kvs,
@@ -14938,7 +14948,7 @@ impl LiveExecBackend {
                                 .or_else(|_| {
                                     cuda.ops().attn_sol_bf16(
                                         q_p, k_p, v_p, o_p, None, wp, wl, b, h, sq, sk, head_dim,
-                                        qs, kvs, kvs, qs, scale, tau, prefix, prefix, None, None,
+                                        qs, kvs, kvs, qs, scale, tau, sink_q, sink_k, None, None,
                                         stream,
                                     )
                                 })
@@ -33315,4 +33325,81 @@ mod qwen4_primitives_tests {
         assert_eq!(compute_growth_arena_bytes(1234 * MIB, 40 * GIB, false), 1234 * MIB);
         assert_eq!(compute_growth_arena_bytes(32 * MIB, 40 * GIB, true), 32 * MIB);
     }
+
+    #[test]
+    fn sol_asymmetric_sink_and_diagonal_alignment_match_kv_prefix_geometry() {
+        // 1. Symmetric case (`sq == sk`): identical sink_q == sink_k and `abs(qi - j) <= 1`.
+        assert_eq!(sol_asymmetric_sink_tokens(256, 1024, 1024), (256, 256));
+        assert_eq!(sol_asymmetric_sink_tokens(2048, 1024, 1024), (1024, 1024));
+        assert_eq!(sol_diagonal_key_block_range(0, 1024, 1024, 64), (0, 1));
+        assert_eq!(sol_diagonal_key_block_range(5, 1024, 1024, 64), (4, 6));
+        assert_eq!(sol_diagonal_key_block_range(15, 1024, 1024, 64), (14, 15));
+
+        // 2. Asymmetric KV-prefix (`kv_prefix_len = 512`, `sq = 256`, `sk = 768`):
+        //    - sink_tokens < kv_prefix_len: all sink tokens live in K_prefix -> Q_live gets 0!
+        assert_eq!(sol_asymmetric_sink_tokens(128, 256, 768), (0, 128));
+        //    - sink_tokens == kv_prefix_len: exact boundary -> K gets 512, Q_live gets 0!
+        assert_eq!(sol_asymmetric_sink_tokens(512, 256, 768), (0, 512));
+        //    - sink_tokens > kv_prefix_len: excess spills into Q_live, clamped to sq!
+        assert_eq!(sol_asymmetric_sink_tokens(640, 256, 768), (128, 640));
+        assert_eq!(sol_asymmetric_sink_tokens(1000, 256, 768), (256, 768));
+
+        //    - Aligned prefix (`kv_prefix_len = 512 = 8 * 64`):
+        //      qi = 0 covers keys [512..575] (block 8) -> protects [7, 9], NOT [0, 1]!
+        assert_eq!(sol_diagonal_key_block_range(0, 256, 768, 64), (7, 9));
+        //      qi = 3 covers keys [704..767] (block 11, last block) -> protects [10, 11]!
+        assert_eq!(sol_diagonal_key_block_range(3, 256, 768, 64), (10, 11));
+
+        // 3. Non-64-aligned prefix (`kv_prefix_len = 100`, `sq = 256`, `sk = 356`, num_k_blk = 6):
+        //    qi = 0 covers keys [100..163] -> spans key blocks 1 and 2 -> protects [0, 3].
+        assert_eq!(sol_diagonal_key_block_range(0, 256, 356, 64), (0, 3));
+        //    qi = 1 covers keys [164..227] -> spans key blocks 2 and 3 -> protects [1, 4].
+        assert_eq!(sol_diagonal_key_block_range(1, 256, 356, 64), (1, 4));
+    }
+}
+
+/// Compute asymmetric Sol `(sink_q_tokens, sink_k_tokens)` for query length `seq_q` attending
+/// over `[K_prefix, K_live]` of total length `seq_k` (`cr-577` B7).
+///
+/// Leading `kv_prefix_len = seq_k.saturating_sub(seq_q)` tokens reside exclusively in `K_prefix`,
+/// so `sink_k_tokens = sink_tokens.min(seq_k)` while `sink_q_tokens` receives only the remainder
+/// extending into `Q_live`: `sink_tokens.saturating_sub(kv_prefix_len).min(seq_q)`.
+#[inline]
+pub(crate) const fn sol_asymmetric_sink_tokens(
+    sink_tokens: usize,
+    seq_q: usize,
+    seq_k: usize,
+) -> (usize, usize) {
+    let kv_prefix_len = seq_k.saturating_sub(seq_q);
+    let sink_k = if sink_tokens < seq_k { sink_tokens } else { seq_k };
+    let rem_q = sink_tokens.saturating_sub(kv_prefix_len);
+    let sink_q = if rem_q < seq_q { rem_q } else { seq_q };
+    (sink_q, sink_k)
+}
+
+/// Inclusive key-block range `[lo, hi]` protected by the Sol diagonal locality band for query
+/// block `qi` (block size `block_size`, typically `64`) when `Q_live` begins at global key offset
+/// `kv_prefix_len = seq_k.saturating_sub(seq_q)` (matches `block_sparse_select.cu`).
+#[cfg(test)]
+#[inline]
+pub(crate) const fn sol_diagonal_key_block_range(
+    qi: usize,
+    seq_q: usize,
+    seq_k: usize,
+    block_size: usize,
+) -> (usize, usize) {
+    let q_key_offset = seq_k.saturating_sub(seq_q);
+    let k_lo = (q_key_offset + qi * block_size) / block_size;
+    let k_hi = (q_key_offset + (qi + 1) * block_size - 1) / block_size;
+    let num_k_blk = seq_k.div_ceil(block_size);
+    let lo = k_lo.saturating_sub(1);
+    let hi_unclamped = k_hi.saturating_add(1);
+    let hi = if num_k_blk == 0 {
+        0
+    } else if hi_unclamped >= num_k_blk {
+        num_k_blk - 1
+    } else {
+        hi_unclamped
+    };
+    (lo, hi)
 }
