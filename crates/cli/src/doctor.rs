@@ -561,6 +561,11 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
             ),
         ));
     }
+    // A GPU that Cozy supports, but no folder to look in.
+    if status.probe.backend.is_some() {
+        let dir = ctx.home.sidecars();
+        return Some(Check::bad("gpu sidecars", format!("can't create the folder for the GPU's libraries in {}", dir.display())));
+    }
 
     if !status.probe.unsupported_sm_arches.is_empty() {
         return Some(Check::bad(
@@ -582,15 +587,12 @@ fn cudnn_check(ctx: &Context) -> Option<Check> {
     let exe = installed(&ctx.home).ok();
     let status = api::sidecars::inspect_local(&ctx.home, exe.as_deref());
     if !matches!(status.probe.backend, Some(api::sidecars::GpuBackend::Cuda(_)))
-        || status.completeness.as_ref().is_some_and(|c| !c.missing_runtime_items.is_empty())
+        || !status.completeness?.missing_runtime_items.is_empty()
     {
         return None;
     }
-    let lib_dirs = status
-        .dirs
-        .as_ref()
-        .map(api::sidecars::SidecarDirs::all_lib_dirs)
-        .unwrap_or_default();
+    let dirs = status.dirs?;
+    let lib_dirs = dirs.all_lib_dirs();
     match platform::gpu::probe_cudnn_version(&lib_dirs) {
         Some((major, minor, patch)) => {
             Some(Check::ok("cudnn", format!("cuDNN {major}.{minor}.{patch}")))
