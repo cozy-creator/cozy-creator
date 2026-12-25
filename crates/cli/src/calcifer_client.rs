@@ -21,7 +21,8 @@ use platform::{
 };
 use api::{
     calcifer::{
-        CalciferActivity, Down, Event, Heard, Holder, LogEvent, MachineList, News, PROCESS_HEADER, Run, RunList, StreamEvent,
+        CalciferActivity, Down, Event, Heard, Holder, LogEvent, MachineKind, MachineList, MachineState, News, PROCESS_HEADER, Run,
+        RunList, StreamEvent,
         project::{VaultAsk, VaultChanged, VaultEvent},
     },
     error::{Envelope, Error, Kind, STOPPING},
@@ -209,16 +210,11 @@ impl Client {
 
     /// What this home's lock says of its Calcifer, starting nothing.
     pub(crate) fn lock_state(&self) -> Lock {
-        let path = self.0.home.calcifer_lock();
-        if !path.exists() {
-            return Lock::Free;
-        }
         let alive = |pid: u32| {
             process::Birth::of(pid).and_then(|birth| birth.state()).is_ok_and(|s| s != process::State::Gone)
         };
-        let lock = LockFile::new(&path);
-        let free = matches!(lock.try_lock(LockKind::Shared), Ok(Some(_)));
-        if free {
+        let lock = LockFile::new(self.0.home.calcifer_lock());
+        if matches!(lock.taken(), Ok(false)) {
             return Lock::Free;
         }
         match lock.holder().ok().flatten().map(|raw| serde_json::from_slice::<Holder>(&raw)) {
@@ -951,11 +947,8 @@ impl Client {
         self.record().as_ref() == Some(holder) && !self.lock_free()
     }
 
-    /// Checks whether `calcifer.lock` is free using a shared lock probe so this never unlinks
-    /// `calcifer.lock.holder` or conflicts with other readers.
     fn lock_free(&self) -> bool {
-        let path = self.0.home.calcifer_lock();
-        !path.exists() || matches!(LockFile::new(path).try_lock(LockKind::Shared), Ok(Some(_)))
+        matches!(LockFile::new(self.0.home.calcifer_lock()).taken(), Ok(false))
     }
 
     /// Starts Calcifer and waits for its record or its refusal. Concurrent CLI startups serialize
@@ -1238,8 +1231,8 @@ impl Client {
     }
 
     /// `answer`, awaited as long as it takes; once Calcifer `pid` has said nothing for `quiet` since
-    /// `since`, every few seconds it says so (`unanswered`). A Calcifer that exits closes its
-    /// connections, which ends the wait at once; a live one is its user's to judge.
+    /// `since`, every few seconds it says so (`unanswered`), or that this computer's machine is starting. A Calcifer
+    /// that exits closes its connections, which ends the wait at once; a live one is its user's to judge.
     async fn heard<T>(&self, pid: u32, since: Instant, quiet: Duration, answer: impl Future<Output = T>) -> T {
         tokio::pin!(answer);
         let first = (since + quiet).max(Instant::now());
@@ -1247,9 +1240,32 @@ impl Client {
         loop {
             tokio::select! {
                 out = &mut answer => return out,
-                _ = report.tick() => self.say(&unanswered(pid, since.elapsed())),
+                _ = report.tick(), if !self.0.json => {
+                    let starting = tokio::select! {
+                        out = &mut answer => return out,
+                        starting = self.local_starting() => starting,
+                        // Calcifer doesn't answer that either.
+                        _ = report.tick() => None,
+                    };
+                    self.say(&match starting {
+                        Some(starting) => format!("waited {}s; {starting}", since.elapsed().as_secs()),
+                        None => unanswered(pid, since.elapsed()),
+                    });
+                }
             }
         }
+    }
+
+    /// That this computer's machine is starting, and how far that is, while it does: what an answer mostly waits for.
+    async fn local_starting(&self) -> Option<String> {
+        let holder = self.record()?;
+        let request = self.0.http.get(format!("http://{}/v1/machines", holder.address)).bearer_auth(&holder.token);
+        let listed: MachineList = request.send().await.ok()?.json().await.ok()?;
+        let local = listed.machines.into_iter().find(|m| m.kind == MachineKind::Local && m.state == MachineState::Booting)?;
+        Some(match local.boot {
+            Some(words) => format!("this computer's machine is starting: {words}"),
+            None => "this computer's machine is starting".into(),
+        })
     }
 }
 

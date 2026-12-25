@@ -1032,12 +1032,19 @@ impl Engine {
         None
     }
 
-    /// Root directory for transient per-run working files (`staging/`, `scratch/`, `tmp/`, `executors/`).
+    /// The machine's own working folder (`tmp/`, `executors/`). A run's files are below `run_root`.
     pub(crate) fn run_data_root(&self) -> &Path {
         self.backend
             .sealed_vault
             .as_ref()
             .map_or(self.root.as_path(), |vault| vault.scratch_root())
+    }
+
+    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`).
+    pub(crate) fn run_root(&self) -> io::Result<PathBuf> {
+        let Some(vault) = &self.backend.sealed_vault else { return Ok(self.root.clone()) };
+        let scope = crate::sealed_vault::current_scope().ok_or_else(crate::sealed_vault::missing_scope_io_error)?;
+        Ok(vault.run_root(&scope))
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights
@@ -1167,7 +1174,10 @@ impl Engine {
     }
     /// Filesystem custody is scoped independently of the machine's one GPU admission root.
     pub(crate) fn custody_root(&self, id: &str) -> io::Result<PathBuf> {
-        Ok(self.private_root(id)?.unwrap_or_else(|| self.run_data_root().to_path_buf()))
+        match self.private_root(id)? {
+            Some(root) => Ok(root),
+            None => self.run_root(),
+        }
     }
     pub(crate) fn root_objects_for(&self, id: &str, objects: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
         match self.private_storage(id)? {
@@ -1588,6 +1598,13 @@ impl Engine {
         let guard = self.backend.reader.as_ref().expect("local reader").lock().unwrap();
         f(&guard)
     }
+    /// See `Journal::as_it_reads`; `then` has the journal, not its readers' connection.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(self: &Arc<Self>, table: &'static str, then: impl FnOnce(&mut Journal) -> io::Result<()> + Send + 'static) {
+        let engine = Arc::downgrade(self);
+        let then = move || engine.upgrade().unwrap().with_journal(then).unwrap();
+        self.backend.reader.as_ref().unwrap().lock().unwrap().as_it_reads(table, then);
+    }
     pub(crate) fn bind_installation(
         &self,
         record: crate::journal::Installation,
@@ -1729,7 +1746,7 @@ impl Engine {
         let key = self.run_key(id);
         let progress = self.progress.lock();
         let sequence = self.with_journal_coalesced(|journal| {
-            let Some(product) = decide(&journal.products(id)?)? else {
+            let Some(product) = decide(&journal.products(id, 0)?)? else {
                 return Ok(0);
             };
             journal.append_product(id, progress.get(&key), &product)
@@ -1739,9 +1756,6 @@ impl Engine {
             self.notify_observed();
         }
         Ok(sequence)
-    }
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.read_journal(|j| j.products(id))
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
@@ -1935,9 +1949,19 @@ impl Engine {
         }
         self.with_journal_coalesced(|j| j.apply_attention(id))
     }
+    /// What is stored of run `id` after sequence `after`: its outputs, its settled calls and its log lines. Who wants those too that
+    /// are yet to be written flushes first (`flush_journal`); a run that has ended has none.
+    pub(crate) fn history(&self, id: &str, after: u64) -> io::Result<[Vec<crate::journal::StoredProduct>; 3]> {
+        let key = self.run_key(id);
+        if self.run_table.is_ephemeral_child(&key) {
+            return Ok([vec![], self.run_table.call_events(&key).unwrap_or_default(), vec![]]);
+        }
+        self.read_journal(|j| Ok([j.products(id, after)?, j.calls(id, after)?, j.logs(id, after)?]))
+    }
+    #[cfg(test)]
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
         self.flush_journal();
-        self.read_journal(|j| j.logs(id))
+        self.history(id, 0).map(|[_, _, logs]| logs)
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     /// Keeps the event in `RunTable` for fast duplicate suppression and flushes to SQLite
@@ -1959,13 +1983,10 @@ impl Engine {
         self.notify_observed();
         Ok(Some(seq))
     }
+    #[cfg(test)]
     pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
-            return Ok(self.run_table.call_events(&key).unwrap_or_default());
-        }
         self.flush_journal();
-        self.read_journal(|j| j.calls(id))
+        self.history(id, 0).map(|[_, calls, _]| calls)
     }
     pub(crate) fn commit_public_terminal(
         &self,
@@ -2458,6 +2479,99 @@ impl Engine {
             overlay_observation(scope.as_deref(), record, &owned, &progress);
         }
         Ok(records)
+    }
+
+    /// Active (`Starting | Running`) runs across the machine for runtime-update draining
+    /// (`Updates::running`).
+    ///
+    /// - On unscoped engines: returns caller IDs from the local SQLite journal (where
+    ///   `local_private` runs are already stored as `p:<sha256>`) plus any active in-memory
+    ///   `RunTable` runs (`cl-1495`) not already covered by an active parent/root.
+    /// - On sealed-vault engines (`zero_trace || encrypt_objects == Ephemeral`): aggregates active
+    ///   runs across every unlocked vault scope's in-memory SQLite journal and `RunTable` without
+    ///   ever reading or returning raw `request_id`s, `scope_id`s, `project_id`s, or package names,
+    ///   emitting only opaque positional placeholders (`"sealed:1"`, `"sealed:2"`, ...).
+    pub(crate) fn started_for_drain(&self) -> Vec<String> {
+        if let Some(vault) = &self.backend.sealed_vault {
+            let mut active_by_scope: HashMap<Option<String>, HashSet<String>> = HashMap::new();
+            for scope_id in vault.unlocked_scopes() {
+                let Ok(unlocked) = vault.unlocked_scope(&scope_id) else {
+                    continue;
+                };
+                match unlocked.read_journal(|j| j.started_execution_ids()) {
+                    Ok(ids) if !ids.is_empty() => {
+                        active_by_scope
+                            .entry(Some(scope_id))
+                            .or_default()
+                            .extend(ids);
+                    }
+                    Ok(_) => {}
+                    Err(err) if crate::sealed_vault::downcast_locked(&err).is_some() => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "update drain: unable to inspect active sealed runs: {}",
+                            crate::private_io::kind(&err)
+                        );
+                    }
+                }
+            }
+            for (scope, rec) in self.run_table.active_all() {
+                let covered = active_by_scope.get(&scope).is_some_and(|set| {
+                    set.contains(&rec.id)
+                        || (!rec.invocation.root.is_empty() && set.contains(&rec.invocation.root))
+                        || (!rec.invocation.parent.is_empty()
+                            && set.contains(&rec.invocation.parent))
+                });
+                if !covered {
+                    let dedup_id = if !rec.invocation.root.is_empty() {
+                        rec.invocation.root
+                    } else {
+                        rec.id
+                    };
+                    active_by_scope.entry(scope).or_default().insert(dedup_id);
+                }
+            }
+            let count: usize = active_by_scope.values().map(HashSet::len).sum();
+            return (1..=count).map(|n| format!("sealed:{n}")).collect();
+        }
+
+        let mut started_exec_ids: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        if let Ok(rows) = self.read_journal(|journal| journal.started_ids()) {
+            for (exec_id, caller_id) in rows {
+                if started_exec_ids.insert(exec_id) {
+                    out.push(caller_id);
+                }
+            }
+        }
+        for (scope, rec) in self.run_table.active_all() {
+            if scope.is_some() {
+                continue;
+            }
+            let covered = started_exec_ids.contains(&rec.id)
+                || (!rec.invocation.root.is_empty()
+                    && started_exec_ids.contains(&rec.invocation.root))
+                || (!rec.invocation.parent.is_empty()
+                    && started_exec_ids.contains(&rec.invocation.parent));
+            if !covered {
+                let dedup_id = if !rec.invocation.root.is_empty() {
+                    rec.invocation.root.clone()
+                } else {
+                    rec.id.clone()
+                };
+                if started_exec_ids.insert(dedup_id) {
+                    let caller_id = match rec.submission.as_ref() {
+                        Some(sub) if !sub.request_id.is_empty() => crate::journal::stored_id(
+                            rec.invocation.local_private.as_ref(),
+                            &sub.request_id,
+                        ),
+                        _ => rec.id.clone(),
+                    };
+                    out.push(caller_id);
+                }
+            }
+        }
+        out
     }
     fn select(
         &self,
@@ -3814,7 +3928,7 @@ impl Engine {
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
     /// journal purge. Caller MUST hold `self.object_custody`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
-        let run_root = self.run_data_root();
+        let run_root = self.run_root()?;
         let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
             let key = RunKey::new(scope.clone(), exec_id);
@@ -5452,7 +5566,7 @@ mod tests {
             .commit_public_terminal(&exec_id, b"terminal-events".to_vec())
             .unwrap();
         assert!(
-            !engine.run_data_root().join("results").join(&exec_id).exists(),
+            !engine.custody_root(&exec_id).unwrap().join("results").join(&exec_id).exists(),
             "results/<id>/ must be unlinked immediately after commit_public_terminal"
         );
 
@@ -5954,6 +6068,49 @@ mod tests {
             assert_eq!(res.artifacts.len(), 1);
             assert!(!engine.custody_root(&rec.id).unwrap().join("results").join(&rec.id).exists());
         });
+    }
+
+    /// cl-1612: on a rental each project counts its runs from 1.
+    #[test]
+    fn two_projects_runs_of_one_number_keep_their_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_zero_trace(&dir.path().join("exec"), store, true, false).unwrap();
+        let projects = ["project:alpha", "project:beta"];
+        let start = |scope: &str, request: &str| {
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let invocation = Invocation { package: "org/a".into(), entrypoint: "generate".into(), ..Invocation::default() };
+                let accepting = crate::journal::Accepting { id: request, digest: request, invocation, objects: &[], spec: b"{}" };
+                let (run, _) = engine.accept_runs("actor-a", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+                let spool = Spool(engine.staging(&run.id).unwrap());
+                fs::write(spool.0.join("image.png"), scope).unwrap();
+                (run.id, spool)
+            })
+        };
+        let runs = projects.map(|scope| {
+            engine.sealed_vault().unwrap().unlock_scope(scope, [0x77; 32], "actor-a").unwrap();
+            // Made by the unlock alone: a run makes its folders only below one that is there.
+            assert!(crate::sealed_vault::within_scope(scope.into(), || engine.run_root()).unwrap().is_dir());
+            start(scope, "first")
+        });
+        assert_eq!(runs[0].0, runs[1].0);
+        let results = [0, 1].map(|at| {
+            let (id, spool) = &runs[at];
+            crate::sealed_vault::within_scope(projects[at].into(), || engine.custody(id, &spool.0, serde_json::json!({}), vec!["image.png".into()])).unwrap().artifacts[0].sha256.clone()
+        });
+
+        // The end of one, and a sweep: a run that the other project doesn't have, and a folder whose run is gone.
+        let [(_, alpha), (_, beta)] = runs;
+        drop(beta);
+        let (_, second) = start("project:alpha", "second");
+        let left = crate::sealed_vault::within_scope("project:beta".into(), || engine.run_root()).unwrap().join("staging/2");
+        fs::create_dir_all(&left).unwrap();
+        assert_eq!((left.file_name(), left.parent() == second.0.parent()), (second.0.file_name(), false));
+        let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap();
+        let disk = || Ok(crate::reclaim::Disk { capacity: 100 << 30, available: 50 << 30, inodes: 0, available_inodes: 0 });
+        crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk }).unwrap();
+        let own = projects.map(|scope| tensorfs::sha256::hex_digest(scope.as_bytes()));
+        assert_eq!((results, alpha.0.exists(), second.0.exists(), left.exists()), (own, true, true, false));
     }
 
     #[test]

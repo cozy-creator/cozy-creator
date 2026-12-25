@@ -15,7 +15,7 @@ use std::{
 
 use platform::{
     durable,
-    lock::{Kind as LockKind, LockFile},
+    lock::{Held, LockFile},
     paths::Home,
     process,
     service::Services,
@@ -270,6 +270,33 @@ async fn listen(asked: Option<u16>, default: u16) -> std::io::Result<TcpListener
 }
 
 #[cfg(test)]
+mod home_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Every `cozy` looks at Calcifer's lock: one that looks while Calcifer starts isn't another Calcifer.
+    #[test]
+    fn a_cozy_that_looks_ends_no_starting_calcifer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path());
+        drop(hold(&home).unwrap().expect("a free home"));
+        let (lock, looking) = (LockFile::new(home.calcifer_lock()), AtomicBool::new(true));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while looking.load(Ordering::Relaxed) {
+                    let _ = lock.taken();
+                }
+            });
+            let ended = (0..2_000).filter(|_| !matches!(hold(&home), Ok(Some(_)))).count();
+            looking.store(false, Ordering::Relaxed);
+            assert_eq!(ended, 0, "a starting Calcifer took a look for another Calcifer");
+        });
+        let _calcifer = hold(&home).unwrap().expect("a free home");
+        assert!(hold(&home).unwrap().is_none(), "two Calcifers on one home");
+    }
+}
+
+#[cfg(test)]
 mod port_tests {
     use super::*;
 
@@ -304,6 +331,14 @@ mod port_tests {
     }
 }
 
+/// Takes the home for this Calcifer; `None`: another has it.
+fn hold(home: &Home) -> platform::Result<Option<Held>> {
+    home.open()?;
+    durable::private_dir(&home.calcifer())?;
+    durable::private_dir(&home.runtime_dir())?;
+    LockFile::new(home.calcifer_lock()).claim()
+}
+
 /// Serves `loaded.home` on `127.0.0.1`, at [`listen`]'s port, until `POST /v1/down`.
 pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     // What Calcifer makes is its account's alone: a project's database and files, and what its children write (calcifer-access.md).
@@ -313,13 +348,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     crate::project::purge::set_window(loaded.config.calcifer.undo_seconds);
     let (began, mut steps) = (Instant::now(), Steps(Instant::now()));
     let failed = |error| refuse(home, error);
-    let lock = LockFile::new(home.calcifer_lock());
-    let held = home
-        .open()
-        .and_then(|()| durable::private_dir(&home.calcifer()))
-        .and_then(|()| durable::private_dir(&home.runtime_dir()))
-        .and_then(|()| lock.try_lock(LockKind::Exclusive))
-        .map_err(|e| failed(Error::new(Kind::Internal, "calcifer_home", e.to_string())))?;
+    let held = hold(home).map_err(|e| failed(Error::new(Kind::Internal, "calcifer_home", e.to_string())))?;
     let Some(held) = held else {
         info!("another Calcifer holds this home");
         return Ok(Stopped::AnotherHolds);
