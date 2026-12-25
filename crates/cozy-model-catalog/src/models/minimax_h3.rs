@@ -3,8 +3,8 @@
 pub mod subjects;
 
 use cozy_plugin_spec::{
-    AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelInputs,
-    ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelChoice,
+    ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
     StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
@@ -329,7 +329,7 @@ impl InputFieldSchema for H3SegmentProvenance {
     }
 }
 
-/// Typed `held` / `suffix` clip anchor on `minimax-h3/ref2va_segment`.
+/// Typed `held` clip anchor on `minimax-h3/ref2va_segment`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct H3SegmentClipRef {
     pub video: StagedMedia,
@@ -508,6 +508,46 @@ const H3_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\
 const H3_TAKE_TYPE_JSON: &str = "{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}";
 const H3_CLIP_REF_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"file\"}]},\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"at\",\"type\":\"int\"}]}]}";
 
+/// Built-in video-edit LoRA mode for `_/minimax-h3/edit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum H3EditMode {
+    #[cozy(
+        label = "Character swap",
+        description = "Replace the main guide subject with the character in a reference image while following the guide performance"
+    )]
+    CharacterSwap,
+    #[cozy(
+        label = "Head swap",
+        description = "Experimental reference-image head replacement over an aligned source video"
+    )]
+    HeadSwap,
+    #[cozy(
+        label = "Motion transfer",
+        description = "The character in the reference performs the guide video's motion"
+    )]
+    MotionTransfer,
+    #[cozy(
+        label = "Style transfer",
+        description = "Transfer a visual style from an image or text description onto a video"
+    )]
+    StyleTransfer,
+    #[default]
+    #[cozy(
+        label = "VFX edit",
+        description = "General prompt-directed VFX editing with an aligned source video"
+    )]
+    VfxEdit,
+}
+
+/// Sampling quality preset for MiniMax-H3 entrypoints (`draft`, `standard`, `full`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum H3Quality {
+    Draft,
+    #[default]
+    Standard,
+    Full,
+}
+
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "edit",
@@ -523,18 +563,20 @@ const H3_CLIP_REF_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"asset_
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choices("character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"), default = "vfx_edit", inferable, extra_json = "{\"label\":\"Edit\",\"options\":{\"character_swap\":{\"description\":\"Replace the main guide subject with the character in a reference image while following the guide performance\",\"words\":\"Character swap\"},\"head_swap\":{\"description\":\"Experimental reference-image head replacement over an aligned source video\",\"words\":\"Head swap\"},\"motion_transfer\":{\"description\":\"The character in the reference performs the guide video's motion\",\"words\":\"Motion transfer\"},\"style_transfer\":{\"description\":\"Transfer a visual style from an image or text description onto a video\",\"words\":\"Style transfer\"},\"vfx_edit\":{\"description\":\"General prompt-directed VFX editing with an aligned source video\",\"words\":\"VFX edit\"}}}")]
-    pub edit: String,
-    #[cozy(choices("original", "generate", "mute"), default = "original", inferable, extra_json = "{\"label\":\"Audio\",\"options\":{\"original\":{\"description\":\"Keep the source video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"generate\":{\"description\":\"Synthesize new synchronized audio from the prompt\",\"words\":\"Generate new\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
-    pub audio: String,
+    #[cozy(choice, default, inferable, extra_json = "{\"label\":\"Edit\"}")]
+    pub edit: H3EditMode,
+    #[cozy(default = true, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
+    pub hear_source_audio: bool,
+    #[cozy(default = false, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
+    pub generate_audio: bool,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub duration_s: Option<f64>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(choices("draft", "standard", "full"), default = "standard")]
-    pub quality: String,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
     pub seed: Option<u64>,
 }
 
@@ -549,8 +591,8 @@ pub struct Fl2vaSegmentInput {
     #[cozy(type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
     pub turbo: bool,
-    #[cozy(choices("draft", "standard", "full"), default = "standard")]
-    pub quality: String,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
     #[cozy(staged_media(image))]
     pub first_frame: Option<StagedMedia>,
     #[cozy(staged_media(image))]
@@ -589,10 +631,12 @@ pub struct GenerateInput {
     pub last_frame: Option<StagedMedia>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(choices("generate", "original", "mute"), default = "generate", inferable, extra_json = "{\"label\":\"Audio\",\"options\":{\"generate\":{\"description\":\"Synthesize synchronized audio from the prompt\",\"words\":\"Generate\"},\"original\":{\"description\":\"Keep the reference video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
-    pub audio: String,
-    #[cozy(choices("draft", "standard", "full"), default = "standard")]
-    pub quality: String,
+    #[cozy(default = false, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
+    pub hear_source_audio: bool,
+    #[cozy(default = true, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
+    pub generate_audio: bool,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
     #[cozy(range(1..=100), advanced, extra_json = "{\"visible_when\":\"!turbo\"}", type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
     #[cozy(choices(22, 39, 56), default = 22)]
@@ -603,7 +647,7 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "ref2va_segment", summary = "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's.")]
+#[cozy(entrypoint = "ref2va_segment", summary = "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's.")]
 pub struct Ref2vaSegmentInput {
     pub prompt: String,
     #[cozy(type_json = "\"int\"")]
@@ -633,12 +677,6 @@ pub struct Ref2vaSegmentInput {
     pub held: Option<H3SegmentClipRef>,
     #[cozy(range(1..=362), type_json = OPT_INT_TYPE_JSON)]
     pub new_frames: Option<i64>,
-    #[cozy(type_json = H3_CLIP_REF_TYPE_JSON)]
-    pub suffix: Option<H3SegmentClipRef>,
-    #[cozy(choices(0, 22, 39, 56), default = 0)]
-    pub suffix_frames: i64,
-    #[cozy(default = false)]
-    pub suffix_audio: bool,
     #[cozy(default = 0, ge = 0)]
     pub tail: i64,
     #[cozy(default = false)]
@@ -659,8 +697,8 @@ pub struct Ref2vaSegmentInput {
     pub earlier_latents: Vec<H3StagedFileInput>,
     #[cozy(staged_media(video), default)]
     pub earlier_videos: Vec<StagedMedia>,
-    #[cozy(choices("draft", "standard", "full"), default = "standard")]
-    pub quality: String,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
     #[cozy(min_length = 1, max_length = 12, type_json = "{\"list\":{\"fields\":[{\"name\":\"asset\",\"type\":{\"asset\":\"file\"}},{\"name\":\"label\",\"type\":\"str\",\"wire\":\"optional\"},{\"name\":\"fidelity\",\"type\":{\"literal\":[\"auto\",\"high\",\"low\",\"medium\"]},\"wire\":\"optional\"}]}}")]
     pub assets: Vec<H3SegmentAssetInput>,
 }
@@ -679,8 +717,8 @@ pub struct RegenerateShotInput {
     pub denoise: f64,
     #[cozy(type_json = "\"int\"")]
     pub seed: u64,
-    #[cozy(choices("draft", "standard", "full"), default = "standard")]
-    pub quality: String,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -696,8 +734,8 @@ pub struct RetakeInput {
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(choices("draft", "standard", "full"), default = "standard")]
-    pub quality: String,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
     pub seed: Option<u64>,
 }
 

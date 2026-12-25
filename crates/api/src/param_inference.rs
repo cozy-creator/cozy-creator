@@ -790,7 +790,8 @@ mod tests {
         let explicit_crop = collect_explicit_fields(&raw_crop);
         assert!(collect_inferable_params(qwen_image, &raw_crop, &explicit_crop).is_empty());
 
-        // 6. MiniMax H3 generate & edit: `audio` + `duration_s` / `edit` inferable, duration alias locks duration_s.
+        // 6. MiniMax H3 generate & edit: `hear_source_audio` + `generate_audio` + `duration_s` / `edit`
+        //    inferable, duration alias locks duration_s.
         let h3 = crate::builtins::find("minimax-h3").expect("minimax-h3");
         let h3_iface = h3.interface();
         let h3_gen = h3_iface
@@ -806,12 +807,13 @@ mod tests {
         );
         assert_eq!(
             specs_h3.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["duration_s", "audio"]
+            vec!["duration_s", "hear_source_audio", "generate_audio"]
         );
         let raw_h3_alias = Map::from_iter([
             ("prompt".into(), json!("a 10 second sunset")),
             ("duration".into(), json!(5.0)),
-            ("audio".into(), json!("mute")),
+            ("hear_source_audio".into(), json!(false)),
+            ("generate_audio".into(), json!(false)),
         ]);
         assert!(
             collect_inferable_params(
@@ -835,11 +837,12 @@ mod tests {
         );
         assert_eq!(
             specs_h3_edit.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["edit", "audio"]
+            vec!["edit", "hear_source_audio", "generate_audio"]
         );
         let raw_h3_edit_locked = Map::from_iter([
             ("prompt".into(), json!("keep original audio")),
-            ("audio".into(), json!("mute")),
+            ("hear_source_audio".into(), json!(false)),
+            ("generate_audio".into(), json!(false)),
         ]);
         let specs_h3_edit_locked = collect_inferable_params(
             h3_edit,
@@ -852,6 +855,22 @@ mod tests {
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["edit"]
+        );
+        let raw_h3_edit_partial = Map::from_iter([
+            ("prompt".into(), json!("keep original audio")),
+            ("generate_audio".into(), json!(false)),
+        ]);
+        let specs_h3_edit_partial = collect_inferable_params(
+            h3_edit,
+            &raw_h3_edit_partial,
+            &collect_explicit_fields(&raw_h3_edit_partial),
+        );
+        assert_eq!(
+            specs_h3_edit_partial
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["edit", "hear_source_audio"]
         );
     }
 }

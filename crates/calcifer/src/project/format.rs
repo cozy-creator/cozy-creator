@@ -1104,8 +1104,11 @@ impl Doc {
         if let Some(dur) = written.get("duration").filter(|v| !v.is_null()) {
             payload.insert("duration".to_owned(), dur.clone());
         }
-        if let Some(audio) = written.get("audio").filter(|v| !v.is_null()) {
-            payload.insert("audio".to_owned(), audio.clone());
+        if let Some(hear) = written.get("hear_source_audio").filter(|v| !v.is_null()) {
+            payload.insert("hear_source_audio".to_owned(), hear.clone());
+        }
+        if let Some(gen_audio) = written.get("generate_audio").filter(|v| !v.is_null()) {
+            payload.insert("generate_audio".to_owned(), gen_audio.clone());
         }
         if let Some(tool) = asset.tool.as_deref().filter(|s| !s.trim().is_empty()) {
             payload.insert("tool".to_owned(), json!(tool));
