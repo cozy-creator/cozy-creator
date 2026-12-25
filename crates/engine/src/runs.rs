@@ -4474,7 +4474,7 @@ mod model_need_tests {
         ];
         let [(header, weights), ..] = releases.map(|(release, parts)| {
             let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
-            let parts = parts.iter().enumerate().map(|(chunk, (name, arch, filled))| {
+            let parts = (0..).zip(parts).map(|(chunk, (name, arch, filled))| {
                 let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
                 let component = Component { name: (*name).into(), class: ClassRef::new("test", "1", "Weights"), tensors: filled.then_some(tensor).into_iter().collect(), ..Default::default() };
                 let groups = filled.then_some((0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })).into_iter().collect();
