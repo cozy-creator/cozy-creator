@@ -10,7 +10,16 @@ with sync_playwright() as pw:
     for _ in range(3): g.p.keyboard.press("ArrowLeft"); g.wait(2000)
     urls = list(dict.fromkeys("/" + r["u"] for r in g.reqs[n:] if "pieces=true" in r["u"])); say(len(urls), "videos")
     for _ in range(4): g.p.keyboard.press("Escape"); g.wait(700)
-    TRY = "([url, preload]) => new Promise((done) => { const v = document.createElement('video'); v.muted = true; v.preload = preload; v.style.cssText = 'position:fixed;left:300px;top:200px;width:800px'; const t = performance.now(); let meta; v.onloadedmetadata = () => { meta = performance.now() - t }; v.onloadeddata = () => { const at = performance.now() - t; v.requestVideoFrameCallback?.(() => {}); setTimeout(() => { v.removeAttribute('src'); v.load(); v.remove(); done([Math.round(meta), Math.round(at)]) }, 1200) }; v.onerror = () => done(['error', v.error?.message]); document.body.append(v); v.src = url })"
-    for name, change, preload in (("as now: pieces, auto", lambda u: u, "auto"), ("pieces, metadata only", lambda u: u, "metadata"), ("one answer, auto", lambda u: u.replace("pieces=true", "x=1"), "auto"), ("one answer, metadata only", lambda u: u.replace("pieces=true", "x=1"), "metadata")):
-        for u in urls: n = len(g.reqs); got = g.js(TRY, [change(u), preload]); rs = g.reqs[n:]; print("FIRST", name, "metadata/frame ms", got, "requests", len(rs), "kB", round(sum(r.get("bytes", 0) for r in rs) / 1000), flush=True)
+    TRY = """([url, preload]) => new Promise((done) => {
+      const v = document.createElement('video'), c = document.createElement('canvas'), x = c.getContext('2d', { willReadFrequently: true }); c.width = c.height = 8
+      v.muted = true; v.preload = preload; v.style.cssText = 'position:fixed;left:300px;top:200px;width:800px;z-index:9999'
+      const t = performance.now(), out = {}, now = () => Math.round(performance.now() - t)
+      v.onloadedmetadata = () => { out.meta = now() }; v.onloadeddata = () => { out.data = now() }
+      v.requestVideoFrameCallback(() => { out.shown = now() })
+      const look = () => { x.drawImage(v, 0, 0, 8, 8); if (out.pixels === undefined && x.getImageData(0, 0, 8, 8).data.some((b, i) => i % 4 !== 3 && b)) out.pixels = now(); if (now() < 2500) requestAnimationFrame(look); else play() }
+      const play = () => { const at = performance.now(); v.play(); const go = () => { if (v.currentTime > 0.02) { out.plays = Math.round(performance.now() - at); v.removeAttribute('src'); v.load(); v.remove(); done(out) } else requestAnimationFrame(go) }; go() }
+      document.body.append(v); v.src = url; look() })"""
+    for name, preload in (("as now: auto", "auto"), ("metadata", "metadata"), ("as now: auto", "auto"), ("metadata", "metadata")):
+        for u in urls: n = len(g.reqs); g.js("([a, b]) => { window.__r = undefined; setTimeout(() => {}, 0) }", [0, 0]); got = g.js(TRY, [u, preload]); rs = g.reqs[n:]; print("FIRST", name, got, "requests", len(rs), "kB", round(sum(r.get("bytes", 0) for r in rs) / 1000), flush=True)
+    shot = g.p.evaluate("(url) => { const v = document.createElement('video'); v.id = 'still'; v.muted = true; v.preload = 'metadata'; v.style.cssText = 'position:fixed;left:300px;top:200px;width:800px;z-index:9999'; document.body.append(v); v.src = url }", urls[0]); g.wait(1500); g.shot("metadata-only")
     g.close()
