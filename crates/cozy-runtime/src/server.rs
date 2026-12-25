@@ -8349,6 +8349,18 @@ pub fn send_stage_frame<W: Write + ?Sized>(
     write_frame(writer, &frame)
 }
 
+/// The run's `done`th sign that it goes on. It names no stage, step or phase, so it changes nothing of what a page or the scheduler knows.
+pub fn send_sign_frame<W: Write + ?Sized>(writer: &mut W, request_id: &str, done: u64) -> io::Result<()> {
+    let substep = SubstepProgress { kind: "heartbeat".to_owned(), done, ..SubstepProgress::default() };
+    write_frame(writer, &Frame {
+        event: Some(Event::Progress),
+        kind: Kind::Progress,
+        request_id: request_id.to_owned(),
+        substep: Some(substep),
+        ..Frame::default()
+    })
+}
+
 /// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately. `phase` is `Denoise` only for the steps of a
 /// loop that can pause: the machine's scheduler counts them against the run's own to tell how much is left.
 #[allow(clippy::too_many_arguments)]
