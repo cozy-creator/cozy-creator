@@ -1472,15 +1472,14 @@ fn owing(api: &Api, entry: &crate::state::KnownProject) -> Option<crate::state::
 /// open recovers it, or says why not.
 fn owes_work(root: &FsPath) -> bool {
     let Ok(view) = vault::view(root) else { return false };
-    let read = || -> rusqlite::Result<bool> {
-        let conn = rusqlite::Connection::open_with_flags(view.join(db::DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED),
-            [],
-            |row| row.get(0),
-        )
-    };
-    read().unwrap_or_else(|_| view.join(db::DB).exists())
+    let asked = format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED);
+    let at = view.join(db::DB);
+    // A stop in the middle of a write left that: `connect` would take the write back, and this only looks.
+    if at.with_extension("db-journal").exists() {
+        return true;
+    }
+    let read = db::connect(&at, true).ok().and_then(|conn| conn.query_row(&asked, [], |row| row.get(0)).ok());
+    read.unwrap_or_else(|| at.exists())
 }
 
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
@@ -7719,7 +7718,7 @@ impl Walk {
     /// Whether `error` is the project refusing a write it may take later: a run is paid for and its bytes are here, so what's landing
     /// stays owed in `.runs/walk.json`, says so, and nothing runs again. A folder that's gone isn't that.
     fn held_up(&self, error: &Error) -> bool {
-        if !matches!(error.code.as_str(), "file_held" | "project_io") || !self.folder().dir.is_dir() {
+        if !matches!(error.code.as_str(), "file_held" | "project_io" | folder::DISK_FAILED) || !self.folder().dir.is_dir() {
             return false;
         }
         if self.folder().unsaved().is_none() {
