@@ -1021,7 +1021,6 @@ impl DeviceExecutor {
             Some(launcher) => launcher.spawn(command)?,
             None => command.spawn()?,
         };
-        crate::process::record_executor_pid(child.id());
         // Move the native executor child into its containment scope immediately after spawn.
         let child = match scope.as_deref().map(|scope| scope.adopt(child.id())) {
             Some(Err(error)) => {

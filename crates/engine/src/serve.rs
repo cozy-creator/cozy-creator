@@ -52,6 +52,11 @@ fn run(
     // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
     let pre_warnings = ::api::env::sanitize_daemon_process("machine", lifetime == Lifetime::Rental)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message.clone()))?;
+    // The machine holds projects' data: it writes no core.
+    #[cfg(unix)]
+    if let Err(error) = platform::private_exec::limit_own_cores() {
+        eprintln!("cannot turn off core files: {error}");
+    }
     // Where this binary was started from, before anything can rename another over it.
     if let Err(error) = platform::exe::record(::api::VERSION) {
         eprintln!("cannot record this binary's launch path ({error}): it never activates another");

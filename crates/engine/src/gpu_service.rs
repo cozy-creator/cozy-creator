@@ -1642,7 +1642,6 @@ impl Pool {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
         platform::process::raise_fd_limit();
-        crate::process::keep_cores();
         let envelope = config.envelope();
         let incarnation = crate::uuid::simple();
         crate::launch_identity::remove_stale_jit(root, &incarnation);
@@ -7365,9 +7364,6 @@ fn with_end(
     #[cfg(not(unix))]
     let oom = false;
     let crash = signal.and_then(|signal| crashed(signal, stderr));
-    if crash.is_some() {
-        crate::process::kept_core(&ended.status);
-    }
     let why = match (oom, &crash, daemon_fault) {
         (true, _, _) => host_out_of_memory(),
         (false, Some(crash), Some(cause)) => format!("{crash} (shared daemon fault: {cause})"),

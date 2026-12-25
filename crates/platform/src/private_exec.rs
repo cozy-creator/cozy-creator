@@ -5,7 +5,7 @@
 use crate::Result;
 use std::process::Command;
 
-/// Set a trusted parent's core limit to zero before it handles secrets (Windows: no fault dialog, no heap in its error
+/// No core of a trusted parent, set before it handles secrets (Windows: no fault dialog, no heap in its error
 /// reports). The compiled parent never restores it. This does not constrain an external host administrator or OS snapshots.
 pub fn disable_project_parent_dumps() -> Result<()> {
     imp::parent_cores()
@@ -45,23 +45,30 @@ mod imp {
     use super::*;
     use std::{io, os::unix::process::CommandExt};
 
-    pub(super) fn parent_cores() -> Result<()> {
-        // SAFETY: native resource structure and scalar arguments are valid for these syscalls.
+    /// Neither a core file nor, on Linux, a crash handler: 1 is the one value at which the kernel starts none. An inherited hard limit of 0
+    /// stays, as only root raises one.
+    fn no_core() -> io::Result<()> {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: plain syscalls that fill or read `limit`; a child may make them before its exec.
         unsafe {
-            if libc::setrlimit(
-                libc::RLIMIT_CORE,
-                &libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                },
-            ) < 0
-            {
-                return Err(io::Error::last_os_error().into());
+            if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) < 0 {
+                return Err(io::Error::last_os_error());
             }
-            #[cfg(target_os = "linux")]
-            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) < 0 {
-                return Err(io::Error::last_os_error().into());
+            limit.rlim_max = limit.rlim_max.min(if cfg!(target_os = "linux") { 1 } else { 0 });
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_CORE, &limit) < 0 {
+                return Err(io::Error::last_os_error());
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn parent_cores() -> Result<()> {
+        no_core()?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: scalar arguments only.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } < 0 {
+            return Err(io::Error::last_os_error().into());
         }
         Ok(())
     }
@@ -71,16 +78,7 @@ mod imp {
         // SAFETY: callback uses only async-signal-safe native syscalls.
         unsafe {
             command.pre_exec(|| {
-                if libc::setrlimit(
-                    libc::RLIMIT_CORE,
-                    &libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    },
-                ) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
+                no_core()?;
                 #[cfg(target_os = "linux")]
                 if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) < 0 {
                     return Err(io::Error::last_os_error());
@@ -92,39 +90,12 @@ mod imp {
     }
 
     pub(super) fn own_cores() -> Result<()> {
-        // SAFETY: setrlimit reads only this constant structure.
-        if unsafe {
-            libc::setrlimit(
-                libc::RLIMIT_CORE,
-                &libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                },
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(())
+        Ok(no_core()?)
     }
 
     pub(super) fn limit_cores(command: &mut Command) -> Result<()> {
-        // SAFETY: setrlimit is async-signal-safe and reads only this constant structure.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setrlimit(
-                    libc::RLIMIT_CORE,
-                    &libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    },
-                ) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // SAFETY: `no_core` makes only plain syscalls.
+        unsafe { command.pre_exec(no_core) };
         Ok(())
     }
 
@@ -222,5 +193,34 @@ mod imp {
     }
     pub(super) fn quiescent(scope: &crate::contain::Scope) -> Result<bool> {
         Ok(scope.processes()? == 0)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// The limit a child starts under, soft and hard, when it's prepared where the hard one is `inherited`.
+    fn left(inherited: u64) -> Vec<String> {
+        let mut child = Command::new("cat");
+        // SAFETY: a plain syscall that reads a constant.
+        unsafe {
+            child.arg("/proc/self/limits").pre_exec(move || {
+                let limit = libc::rlimit { rlim_cur: inherited, rlim_max: inherited };
+                if libc::setrlimit(libc::RLIMIT_CORE, &limit) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+            });
+        }
+        limit_cores(&mut child).unwrap();
+        let said = String::from_utf8(child.output().unwrap().stdout).unwrap();
+        let line = said.lines().find_map(|line| line.strip_prefix("Max core file size")).unwrap();
+        line.split_whitespace().take(2).map(str::to_owned).collect()
+    }
+
+    /// 1 is the one value at which Linux starts no crash handler either. Where only 0 is allowed, the child still starts.
+    #[test]
+    fn a_child_is_left_a_limit_that_starts_no_crash_handler() {
+        assert_eq!(left(4096), ["1", "1"]);
+        assert_eq!(left(0), ["0", "0"]);
     }
 }
