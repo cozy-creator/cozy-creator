@@ -2045,6 +2045,7 @@ mod tests {
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
+            item: None,
         };
 
         // 1. Success path stores real PNG bytes in `cache/blobs/<sha256>.png` and populates record
@@ -2177,6 +2178,7 @@ mod tests {
             expect_scene_change: true,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
+            item: None,
         };
         let runner = ComfyRunner::new(PathBuf::from("cozy"), 1, false, true);
         for t2i_only in ["p-h3-image", "minimax-h3-image"] {

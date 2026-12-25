@@ -1301,11 +1301,6 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         self.max_tokens
     }
 
-    pub fn with_max_side(mut self, max_side: usize) -> Self {
-        self.max_side = max_side;
-        self
-    }
-
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
         self

@@ -383,6 +383,9 @@ struct BenchReportArgs {
     /// Recompute `cozy-eval` scores even when already cached in `cache/eval/`.
     #[arg(long)]
     rescore: bool,
+    /// Also write `<out>/blind/`: the cases every prompt arm finished, under letters. Which is which is in `<out>/blind-key.json`.
+    #[arg(long)]
+    blind: bool,
     #[command(flatten)]
     vlm: VlmBackendArgs,
     /// Model name sent to `--vlm-url`.
@@ -722,7 +725,7 @@ impl BenchRcArgs {
         let mut cozy_guard = ConsecutiveFailureGuard::new(self.max_consecutive_failures, "rc:cozy");
         for model in &models {
             for case in &cases {
-                if !model.supports_case(&case.id) {
+                if !model.supports_case(case) {
                     continue;
                 }
                 for arm in &arms {
@@ -777,6 +780,7 @@ impl BenchRcArgs {
             old_version: self.old_version,
             skip_eval: self.dry_run,
             rescore: self.rescore,
+            blind: false,
             cases,
         };
         let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
@@ -890,7 +894,7 @@ impl BenchRunArgs {
                 ConsecutiveFailureGuard::new(self.max_consecutive_failures, "fal");
             for model in &models {
                 for case in &cases {
-                    if !model.supports_case(&case.id) {
+                    if !model.supports_case(case) {
                         continue;
                     }
                     let cell_label = format!("{}/{}", model.id, case.id);
@@ -958,7 +962,7 @@ impl BenchRunArgs {
                 ConsecutiveFailureGuard::new(self.max_consecutive_failures, "cozy");
             for model in &models {
                 for case in &cases {
-                    if !model.supports_case(&case.id) {
+                    if !model.supports_case(case) {
                         continue;
                     }
                     for arm in &arms {
@@ -1144,7 +1148,7 @@ impl BenchRunArgs {
                 );
                 for model in &models {
                     for case in &cases {
-                        if !model.supports_case(&case.id) {
+                        if !model.supports_case(case) {
                             continue;
                         }
                         let cell_label = format!("{}/{}", model.id, case.id);
@@ -1312,7 +1316,7 @@ impl KernelSweepArgs {
 
         for model in &models {
             for case in &cases {
-                if !model.supports_case(&case.id) {
+                if !model.supports_case(case) {
                     continue;
                 }
 
@@ -1504,6 +1508,7 @@ impl KernelSweepArgs {
                 old_version: None,
                 skip_eval: self.dry_run,
                 rescore: false,
+                blind: false,
                 cases,
             };
             let summary = generate_report(&cache, out_dir, &cfg, &scorers)?;
@@ -1550,6 +1555,7 @@ impl BenchReportArgs {
             old_version: self.old_version,
             skip_eval: self.skip_eval,
             rescore: self.rescore,
+            blind: self.blind,
             cases,
         };
 
@@ -1569,6 +1575,14 @@ impl BenchReportArgs {
             summary.evals_computed,
             summary.assets_copied,
         );
+        if self.blind {
+            println!(
+                "{} case(s) without their arms' names in {}; the key is {}",
+                summary.blind_cases,
+                out_dir.join("blind/index.html").display(),
+                out_dir.join("blind-key.json").display()
+            );
+        }
         Ok(ExitCode::SUCCESS)
     }
 }

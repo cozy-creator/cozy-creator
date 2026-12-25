@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::manifest::{
-    EvalItem, EvalTrack, ModelModality, PromptStyle, ReferenceAsset, canonical_model_name,
-    default_model_catalog, discover_calcifer_base_and_token, pull_hub_dataset_via_calcifer,
+    BenchmarkSuite, EvalItem, EvalTrack, ModelModality, ModelSpec, PromptStyle, ReferenceAsset,
+    canonical_model_name, default_model_catalog, discover_calcifer_base_and_token,
+    pull_hub_dataset_via_calcifer, verify_suite_references_inner,
 };
-use crate::prompt_expander::official_pe_for_model;
+use crate::runner::bind_reference_tags;
 use crate::{EvalError, Result};
 
 /// Default TensorHub benchmark suite dataset (`suite.json` + reference assets).
@@ -425,6 +426,9 @@ pub struct PromptCase {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub expected_outputs: Vec<String>,
+    /// The item of a public dataset this case was read from, with what its graders ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<EvalItem>,
 }
 
 fn default_media_kind() -> String {
@@ -436,9 +440,45 @@ fn default_seed() -> u64 {
 }
 
 impl PromptCase {
+    /// A public dataset's item as a case: its words and pictures as `cozy-eval run` sends them.
+    fn from_dataset_item(mut item: EvalItem, dataset_dir: &Path) -> Result<Self> {
+        if item.video_path().is_some() {
+            return Err(EvalError::Manifest(format!("item `{}` starts from a video, which `cozy-eval run` takes and the bench doesn't", item.id)));
+        }
+        let at = |path: &str| dataset_dir.join(path).to_string_lossy().into_owned();
+        for asset in item.reference.iter_mut().chain(&mut item.extra_references) {
+            asset.path = asset.path.as_deref().map(at);
+        }
+        item.input_image = item.input_image.as_deref().map(at);
+        let ref_paths: Vec<String> = item.all_reference_paths().into_iter().map(str::to_owned).collect();
+        let prompt = item.effective_prompt_plain().to_owned();
+        let sent = bind_reference_tags(&item.prompt, ref_paths.len(), item.track == EvalTrack::ImageEdit, false);
+        Ok(Self {
+            id: item.id.clone(),
+            title: item.id.clone(),
+            category: item.category.clone(),
+            media_kind: item.track.modality().as_str().to_owned(),
+            cozy_prompt: (sent != prompt).then_some(sent),
+            prompt,
+            ref_paths,
+            ref_roles: Vec::new(),
+            seed: item.seed.unwrap_or_else(default_seed),
+            width: None,
+            height: None,
+            aspect_ratio: item.aspect_ratio.clone(),
+            duration_s: item.duration_s.map(|seconds| seconds as f32),
+            expect_audio: item.expect_audio,
+            is_human: item.is_human,
+            expect_scene_change: item.expect_scene_change,
+            expected_text: item.expected_text.clone(),
+            expected_outputs: Vec::new(),
+            item: Some(item),
+        })
+    }
+
     /// The runner and the image copy guard must agree on which inputs require an edit.
     pub(crate) fn is_edit_reference(&self, index: usize) -> bool {
-        (index == 0 && self.category.eq_ignore_ascii_case("edit"))
+        (index == 0 && self.eval_track() == EvalTrack::ImageEdit)
             || self.ref_roles.get(index).is_some_and(|role| role.eq_ignore_ascii_case("edit"))
     }
 
@@ -448,6 +488,9 @@ impl PromptCase {
 
     /// Map this case's category/media kind to the canonical [`EvalTrack`] used by `cozy-eval`.
     pub fn eval_track(&self) -> EvalTrack {
+        if let Some(item) = &self.item {
+            return item.track;
+        }
         if self.media_kind.eq_ignore_ascii_case("video")
             || self.category.eq_ignore_ascii_case("video")
         {
@@ -468,6 +511,9 @@ impl PromptCase {
 
     /// Convert into an [`EvalItem`] so `cozy-eval`'s VLM / OCR / FaceID / SSIM scorers can run directly.
     pub fn to_eval_item(&self) -> EvalItem {
+        if let Some(item) = &self.item {
+            return item.clone();
+        }
         let track = self.eval_track();
         let primary_ref = self.ref_paths.first().map(|p| ReferenceAsset {
             path: Some(p.clone()),
@@ -517,6 +563,9 @@ impl PromptCase {
     }
     /// Whether this case's category or prompt tags require at least one input reference image.
     pub fn requires_references(&self) -> bool {
+        if let Some(item) = &self.item {
+            return item.track == EvalTrack::ImageEdit || !self.ref_paths.is_empty();
+        }
         let base_prompt = self.cozy_prompt.as_deref().unwrap_or(&self.prompt);
         matches!(
             self.category.to_ascii_lowercase().as_str(),
@@ -527,7 +576,7 @@ impl PromptCase {
 }
 
 /// Load a prompt suite from JSON (accepts a JSON array of [`PromptCase`], `{ "cases": [...] }`,
-/// or `{ "items": [...] }`). Relative `ref_paths` and `expected_outputs` are resolved against the
+/// or `{ "items": [...] }`), or a public dataset's manifest ([`BenchmarkSuite`], whose items each name their track). Relative `ref_paths` and `expected_outputs` are resolved against the
 /// suite file's parent directory.
 pub fn load_prompt_suite(path: &Path) -> Result<Vec<PromptCase>> {
     load_prompt_suite_inner(path, true)
@@ -536,6 +585,12 @@ pub fn load_prompt_suite(path: &Path) -> Result<Vec<PromptCase>> {
 fn load_prompt_suite_inner(path: &Path, allow_absolute_paths: bool) -> Result<Vec<PromptCase>> {
     let raw = fs::read_to_string(path)?;
     let val: Value = serde_json::from_str(&raw)?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    if val.pointer("/items/0/track").is_some() {
+        let suite = BenchmarkSuite::load_from_path(path)?;
+        verify_suite_references_inner(&suite, base_dir, allow_absolute_paths)?;
+        return suite.items.into_iter().map(|item| PromptCase::from_dataset_item(item, base_dir)).collect();
+    }
     let mut cases: Vec<PromptCase> = if val.is_array() {
         serde_json::from_value(val)?
     } else if let Some(arr) = val.get("cases") {
@@ -548,7 +603,6 @@ fn load_prompt_suite_inner(path: &Path, allow_absolute_paths: bool) -> Result<Ve
             path.display()
         )));
     };
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let resolve_list = |case_id: &str, field: &str, list: &mut [String]| -> Result<()> {
         for raw_path in list.iter_mut() {
             let p = Path::new(raw_path.as_str());
@@ -738,7 +792,7 @@ impl ModelBenchSpec {
 
     /// Whether the tool that runs `case` declares a prompt enhancer of its own, which is the `official` arm.
     pub fn has_official_pe(&self, case: &PromptCase) -> bool {
-        official_pe_for_model(self.cozy_target_for_case(case)).is_some()
+        api::builtins::tool_of(self.cozy_target_for_case(case)).is_some_and(|tool| tool.native_rewriter.is_some())
     }
 
     /// Resolve the fal.ai endpoint for a given prompt case.
@@ -750,15 +804,18 @@ impl ModelBenchSpec {
         }
     }
 
-    /// Whether this model supports the given case ID.
-    pub fn supports_case(&self, case_id: &str) -> bool {
-        self.supported_cases.iter().any(|c| c == case_id)
+    /// Whether this model runs `case`: one of the bench's own by its ID, a public dataset's item as the catalog says.
+    pub fn supports_case(&self, case: &PromptCase) -> bool {
+        match &case.item {
+            Some(item) => catalog().iter().any(|spec| spec.name == self.id && spec.supports_item(item)),
+            None => self.supported_cases.contains(&case.id),
+        }
     }
 
     /// Whether this model has a verified ComfyUI recipe for `case_id` (requires both general
     /// case support and explicit membership in `comfyui_cells`).
     pub fn supports_comfyui_case(&self, case_id: &str) -> bool {
-        self.supports_case(case_id) && self.comfyui_cells.iter().any(|c| c == case_id)
+        self.supported_cases.iter().any(|c| c == case_id) && self.comfyui_cells.iter().any(|c| c == case_id)
     }
 
     /// Resolve the matched Cozy `--lane` for `gpu_sku` (falling back from `fp8` to `bf16` on
@@ -852,6 +909,11 @@ fn oracle_overlays() -> &'static BTreeMap<String, BenchOracleOverlay> {
     })
 }
 
+fn catalog() -> &'static [ModelSpec] {
+    static CATALOG: OnceLock<Vec<ModelSpec>> = OnceLock::new();
+    CATALOG.get_or_init(default_model_catalog)
+}
+
 /// Built-in catalog of all active servable benchmark models, projected directly from
 /// [`crate::manifest::default_model_catalog`] (`api::builtins`) and merged with data-only
 /// external Fal / ComfyUI oracle overlays from `bench/oracles.json`.
@@ -867,9 +929,10 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
         ]
     };
 
-    default_model_catalog()
-        .into_iter()
+    catalog()
+        .iter()
         .filter(|spec| spec.primary)
+        .cloned()
         .map(|spec| {
             let overlay = overlays.get(&spec.name).cloned().unwrap_or_default();
             let display_name = api::builtins::find(&spec.name)
@@ -1527,6 +1590,12 @@ pub struct BenchEvalScore {
     /// PSNR (dB) against desired/expected output image (`expected_outputs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_psnr: Option<f64>,
+    /// GenEval item score: 1 when the judge finds every object, count, colour and place asked for, else 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geneval: Option<f64>,
+    /// DPG-Bench item score: the share of its questions the judge answers as expected (`[0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpg: Option<f64>,
     /// Exact OCR phrase match fraction (`[0, 1]`).
     #[serde(default)]
     pub ocr_exact: Option<f64>,
@@ -2147,6 +2216,7 @@ mod tests {
             expect_scene_change: true,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
+            item: None,
         };
         assert!(validate_prompt_suite_assets(&[missing_ref]).is_err());
 
@@ -2169,6 +2239,7 @@ mod tests {
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: vec!["/nonexistent/desired_output.png".to_owned()],
+            item: None,
         };
         assert!(validate_prompt_suite_assets(&[missing_expected]).is_err());
     }

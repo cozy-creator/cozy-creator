@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
+use super::arms::{self, ArmsCase};
 use super::cache::{BenchCache, CacheStatus, eval_cache_key, kernel_ref_cache_key};
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
@@ -33,6 +34,7 @@ use super::schema::{
     default_model_specs, find_kernel_setting, gpu_profile, normalize_gpu_id,
     normalize_kernel_setting_id,
 };
+use crate::manifest::EvalItem;
 use crate::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use crate::metrics::dinov2::NativeDinov2Scorer;
 use crate::metrics::edit_probe::verbatim_input_copy;
@@ -45,7 +47,7 @@ use crate::metrics::video::{
     compute_video_face_id_report_multi_ref, compute_video_motion_amplitude, extract_video_data,
 };
 use crate::metrics::vlm_judge::{VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend};
-use crate::protocols::{grade_ocr_item, score_ocr_targets};
+use crate::protocols::{grade_dpg_item, grade_geneval_item, grade_ocr_item, resolve_dpg_questions, score_ocr_targets};
 use crate::{EvalError, Result};
 
 /// Optional native & VLM scorers plugged directly into [`generate_report`] to populate
@@ -147,6 +149,8 @@ pub struct BenchReportConfig {
     pub old_version: Option<String>,
     pub skip_eval: bool,
     pub rescore: bool,
+    /// Also write the page that shows the arms without their names.
+    pub blind: bool,
     pub cases: Vec<PromptCase>,
 }
 
@@ -158,6 +162,7 @@ impl Default for BenchReportConfig {
             old_version: None,
             skip_eval: false,
             rescore: false,
+            blind: false,
             cases: Vec::new(),
         }
     }
@@ -179,6 +184,8 @@ pub struct GeneratedReportSummary {
     pub kernel_alerts: usize,
     pub kernel_sweep_groups: usize,
     pub kernel_sweep_runs: usize,
+    #[serde(default)]
+    pub blind_cases: usize,
     #[serde(default)]
     pub integrity_warnings: Vec<String>,
 }
@@ -283,6 +290,11 @@ pub fn score_record_if_needed(
     let expect_ocr = !is_video
         && case.is_some_and(|c| !c.expected_text.is_empty())
         && (scorers.vlm_judge.is_some() || seeded.is_some());
+    let asks = |questions: fn(&EvalItem) -> bool| {
+        !is_video && scorers.vlm_judge.is_some() && case.and_then(|c| c.item.as_ref()).is_some_and(questions)
+    };
+    let expect_geneval = asks(|item| !item.geneval_constraints.is_empty());
+    let expect_dpg = asks(|item| !resolve_dpg_questions(item).is_empty());
     let judge_tag = json!({
         "scorers": scorers.judge_tag(), "case": case, "media": rec.media_kind,
         "targets": target_shas, "seeded_ocr": seeded,
@@ -293,6 +305,8 @@ pub fn score_record_if_needed(
     let complete = |s: &BenchEvalScore| {
         (scorers.vlm_judge.is_none() || (s.viescore_o.is_some() && s.viescore_sc.is_some()))
             && (!expect_ocr || (s.ocr_exact.is_some() && s.ocr_fuzzy.is_some()))
+            && (!expect_geneval || s.geneval.is_some())
+            && (!expect_dpg || s.dpg.is_some())
             && (!is_human_case
                 || scorers.face_id.is_none()
                 || !has_refs
@@ -408,6 +422,7 @@ pub fn score_record_if_needed(
                         expect_scene_change: false,
                         expected_text: Vec::new(),
                         expected_outputs: Vec::new(),
+                        item: None,
                     };
                     &synthetic_case
                 }
@@ -609,6 +624,7 @@ pub fn score_record_if_needed(
                     expect_scene_change: false,
                     expected_text: Vec::new(),
                     expected_outputs: Vec::new(),
+                    item: None,
                 };
                 &synthetic_case
             }
@@ -645,6 +661,16 @@ pub fn score_record_if_needed(
             score.ocr_exact = Some(round4(ocr.exact_match_accuracy));
             score.ocr_fuzzy = Some(round4(ocr.normalized_levenshtein));
             score.ocr_text = Some(ocr.extracted_text);
+        }
+        if expect_geneval
+            && let Ok(Some(geneval)) = grade_geneval_item(judge.backend(), &eval_item, &out_img, judge.max_side())
+        {
+            score.geneval = Some(geneval.item_score);
+        }
+        if expect_dpg
+            && let Ok(Some(dpg)) = grade_dpg_item(judge.backend(), &eval_item, &out_img, judge.max_side())
+        {
+            score.dpg = Some(round4(dpg.item_score));
         }
     }
 
@@ -1130,6 +1156,7 @@ pub fn generate_report(
         }
     }
     let mut reg_rows: Vec<Value> = Vec::new();
+    let mut arms_cases: Vec<ArmsCase<'_>> = Vec::new();
     for (model, case_id) in &reg_pairs {
         let old_raw = if old_version.is_empty() || old_version == "none" {
             None
@@ -1207,10 +1234,11 @@ pub fn generate_report(
             continue;
         };
         let case = case_map.get(case_id);
-        let refs = {
-            let resolved_refs = resolve_record_ref_paths(cache, sample, case);
-            copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets)
-        };
+        let prompt = Some(sample.prompt_original.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| case.map(|c| c.prompt.as_str()).unwrap_or(""));
+        let resolved_refs = resolve_record_ref_paths(cache, sample, case);
+        let refs = copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets);
         let old_asset =
             old_raw.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
         let cur_asset =
@@ -1226,14 +1254,26 @@ pub fn generate_report(
             "case_id": case_id,
             "case_title": case_display_title(case_id, case),
             "category": case.map(|c| c.category.as_str()).unwrap_or("t2i"),
-            "prompt": Some(sample.prompt_original.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| case.map(|c| c.prompt.as_str()).unwrap_or("")),
+            "prompt": prompt,
             "refs": refs,
             "old_raw": old_raw.map(|r| record_to_report_json(r, old_asset, eval_by_record_key.get(&r.cache_key))),
             "cur_raw": cur_raw.map(|r| record_to_report_json(r, cur_asset, eval_by_record_key.get(&r.cache_key))),
             "official_pe": official_pe.map(|r| record_to_report_json(r, off_asset, eval_by_record_key.get(&r.cache_key))),
             "qwen4_pe": qwen4_pe.map(|r| record_to_report_json(r, q4_asset, eval_by_record_key.get(&r.cache_key))),
         }));
+        let finished = |rec: &&CacheRecord| {
+            rec.status == "ok" && rec.output_blob.as_deref().is_some_and(|blob| cache.blob_abs_path(blob).is_file())
+        };
+        arms_cases.push(ArmsCase {
+            model,
+            case_id,
+            prompt,
+            refs: resolved_refs,
+            arms: [cur_raw, official_pe, qwen4_pe].map(|rec| rec.filter(finished)),
+        });
     }
+    let arm_averages = arms::averages(&arms_cases, &eval_by_record_key);
+    let blind_cases = if cfg.blind { arms::write_blind(cache, out_dir, &arms_cases)? } else { 0 };
 
     // ---- Tab 4: Cozy vs ComfyUI (7 GPUs + PRO 6000) ----
     let mut comfy_cells_map: BTreeMap<(String, String, String), &CacheRecord> = BTreeMap::new();
@@ -1630,6 +1670,7 @@ pub fn generate_report(
         "kernel_alerts": kernel_alerts,
         "fal_rows": fal_rows,
         "reg_rows": reg_rows,
+        "arm_averages": arm_averages,
         "comfy_rows": comfy_rows,
         "kernel_rows": kernel_rows,
     });
@@ -1657,6 +1698,7 @@ pub fn generate_report(
         kernel_alerts: kernel_alerts.len(),
         kernel_sweep_groups: kernel_rows.len(),
         kernel_sweep_runs,
+        blind_cases,
         integrity_warnings,
     })
 }
@@ -1835,7 +1877,7 @@ fn escape_json_for_script_tag(json: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-fn escape_html_text(s: &str) -> String {
+pub(super) fn escape_html_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1846,7 +1888,7 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn round4(v: f64) -> f64 {
+pub(super) fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
@@ -1990,6 +2032,8 @@ function renderEvalChips(ev) {
   if (ev.face_id != null) chips.push(`<span class="chip">FaceID: <b>${fmtNum(ev.face_id,3)}</b></span>`);
   if (ev.dinov2_i != null) chips.push(`<span class="chip">DINOv2: <b>${fmtNum(ev.dinov2_i,3)}</b></span>`);
   if (ev.clip_i != null) chips.push(`<span class="chip">CLIP-I: <b>${fmtNum(ev.clip_i,3)}</b></span>`);
+  if (ev.geneval != null) chips.push(`<span class="chip">GenEval: <b>${fmtNum(ev.geneval,0)}</b></span>`);
+  if (ev.dpg != null) chips.push(`<span class="chip">DPG: <b>${fmtNum(ev.dpg,3)}</b></span>`);
   if (ev.ocr_exact != null) chips.push(`<span class="chip">OCR: <b>${Math.round(ev.ocr_exact*100)}%</b></span>`);
   if (ev.ssim != null) chips.push(`<span class="chip">SSIM: <b>${fmtNum(ev.ssim,3)}</b></span>`);
   if (ev.target_ssim != null) chips.push(`<span class="chip">Target SSIM: <b>${fmtNum(ev.target_ssim,3)}</b></span>`);
@@ -2107,9 +2151,17 @@ function renderArmCard(label, rec) {
   const el = document.getElementById('tab-regression');
   el.innerHTML = `<div class="filters">
     <select id="reg-model"><option value="">All models (${models.length})</option>${models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}</select>
-  </div><div id="reg-list"></div>`;
+  </div><div id="reg-averages"></div><div id="reg-list"></div>`;
+  function averages(a) {
+    return `<div class="card">
+      <div class="card-head"><h3>${esc(a.model)} — averages over the ${a.cases} case(s) every arm finished</h3></div>
+      <table><thead><tr><th></th>${a.arms.map(x => `<th>${esc(x.label)}<br><span class="sub">${x.finished} finished</span></th>`).join('')}<th>Cases</th></tr></thead>
+      <tbody>${a.scores.map(s => `<tr><td>${esc(s.name)}</td>${s.means.map(m => `<td>${fmtNum(m, 3)}</td>`).join('')}<td>${s.cases}</td></tr>`).join('')}</tbody></table>
+    </div>`;
+  }
   function draw() {
     const mf = document.getElementById('reg-model').value;
+    document.getElementById('reg-averages').innerHTML = DATA.arm_averages.filter(a => !mf || a.model === mf).map(averages).join('');
     const rows = DATA.reg_rows.filter(r => !mf || r.model === mf);
     document.getElementById('reg-list').innerHTML = rows.length ? rows.map(r => `
       <div class="card">
@@ -2333,6 +2385,7 @@ function renderArmCard(label, rec) {
 mod tests {
     use super::*;
     use crate::bench::schema::KernelTelemetry;
+    mod arms;
     mod qualification;
 
     fn make_test_png(seed: u8) -> Vec<u8> {
@@ -2472,6 +2525,7 @@ mod tests {
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: vec![expected_path.to_string_lossy().into_owned()],
+            item: None,
         };
 
         let cfg = BenchReportConfig {
@@ -2480,6 +2534,7 @@ mod tests {
             old_version: Some("v0.1.0".to_owned()),
             skip_eval: false,
             rescore: false,
+            blind: false,
             cases: vec![t2i_case],
         };
 
@@ -2638,6 +2693,7 @@ mod tests {
             old_version: None,
             skip_eval: true,
             rescore: false,
+            blind: false,
             cases: Vec::new(),
         };
         let summary = generate_report(&cache, &out_dir, &cfg, &BenchScorers::none()).unwrap();
