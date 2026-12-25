@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react"
+import { type CSSProperties, useEffect, useId, useRef, useState } from "react"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -58,35 +58,42 @@ function References({ name, view, character }: Props & { character: Character })
   )
 }
 
-function Sheet({ label, sha, path, neighbors, neighborPaths, active, activate }: {
+function Sheet({ label, sha, path, knownPixels, defaultAspect, neighbors, neighborPaths, active, activate }: {
   label: string
   sha: string
   path?: string
+  knownPixels?: { width: number; height: number }
+  defaultAspect: number
   neighbors: string[]
   neighborPaths: Record<string, string>
   active: boolean
   activate(): void
 }) {
-  const [pixels, setPixels] = useState<{ width: number; height: number }>()
+  const [measured, setMeasured] = useState<{ sha: string; size: { width: number; height: number } }>()
+  const pixels = (measured?.sha === sha ? measured.size : undefined) ?? knownPixels ?? measured?.size
+  const aspect = pixels && pixels.width > 0 && pixels.height > 0 ? pixels.width / pixels.height : defaultAspect
   return (
     <section
       className="character-sheet canvas-control"
       data-looked-at=""
       data-active={active || undefined}
       aria-label={label}
+      style={{ "--sheet-aspect": String(aspect) } as CSSProperties}
       onPointerDownCapture={activate}
       onFocusCapture={activate}
-      onWheelCapture={activate}
+      onWheelCapture={(event) => {
+        if (event.ctrlKey || event.metaKey) activate()
+      }}
       onContextMenuCapture={activate}
     >
       <h3>{label}</h3>
-      <FocusFrame aspect={pixels ? pixels.width / pixels.height : 1} pixels={pixels} active={active}>
+      <FocusFrame aspect={aspect} pixels={pixels} active={active} wheelZoom="modifier">
         <BufferedImage
           sha256={sha}
           originalPath={path}
           neighbors={neighbors}
           neighborPaths={neighborPaths}
-          onSize={(_, size) => setPixels(size)}
+          onSize={(_, size) => setMeasured({ sha, size })}
         />
       </FocusFrame>
     </section>
@@ -142,12 +149,12 @@ function Focus({ name, view, character }: Props & { character: Character }) {
       if (take && v.face.sha256 !== take.face) faceNeighbors.push(v.face.sha256)
     }
   }
-  const bodyPath =
-    (take && row?.main && row.main.sha256 === take.body && !row.main.absent ? row.main.path : undefined) ??
-    (take ? fallbackPath(take.body) : undefined)
-  const facePath =
-    (take && row?.face && row.face.sha256 === take.face && !row.face.absent ? row.face.path : undefined) ??
-    (take ? fallbackPath(take.face) : undefined)
+  const bodyMain = take && row?.main && row.main.sha256 === take.body && !row.main.absent ? row.main : undefined
+  const faceMain = take && row?.face && row.face.sha256 === take.face && !row.face.absent ? row.face : undefined
+  const bodyPath = bodyMain?.path ?? (take ? fallbackPath(take.body) : undefined)
+  const facePath = faceMain?.path ?? (take ? fallbackPath(take.face) : undefined)
+  const bodyKnownPixels = bodyMain?.width && bodyMain.height ? { width: bodyMain.width, height: bodyMain.height } : undefined
+  const faceKnownPixels = faceMain?.width && faceMain.height ? { width: faceMain.width, height: faceMain.height } : undefined
 
   const current = take && selected === take
   const caption = (current && look.description !== undefined ? look.description : take?.description) ?? ""
@@ -243,12 +250,14 @@ function Focus({ name, view, character }: Props & { character: Character }) {
             <Status name={name} view={view} />
           </>
         ) : take && !draft && !watchingPending ? (
-          <>
+          <div className="character-scroll">
             <div className="character-sheets">
               <Sheet
                 label="Character sheet"
                 sha={take.body}
                 path={bodyPath}
+                knownPixels={bodyKnownPixels}
+                defaultAspect={1}
                 neighbors={bodyNeighbors}
                 neighborPaths={bodyNeighborPaths}
                 active={sheet === "body"}
@@ -258,6 +267,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                 label="Facial expression sheet"
                 sha={take.face}
                 path={facePath}
+                knownPixels={faceKnownPixels}
+                defaultAspect={2}
                 neighbors={faceNeighbors}
                 neighborPaths={faceNeighborPaths}
                 active={sheet === "face"}
@@ -280,7 +291,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                 }} />
               <Status name={name} view={view} />
             </div>
-          </>
+          </div>
         ) : (
           <div className="character-draft">
             <h2>{isBase ? "Prepare Character" : look.name}</h2>
