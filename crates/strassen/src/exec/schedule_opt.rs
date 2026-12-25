@@ -2752,8 +2752,8 @@ mod tests {
         assert_eq!(
             plan_4090.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 2,
-                tail_ring_slots: 2,
+                resident_blocks: 2,
+                ring_slots: 2,
             }
         );
         assert_eq!(plan_4090.quant_act_scratch_bytes, need_h);
@@ -2767,8 +2767,8 @@ mod tests {
         assert_eq!(
             plan_full_tight.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 3,
-                tail_ring_slots: 2,
+                resident_blocks: 3,
+                ring_slots: 2,
             }
         );
         assert_eq!(plan_full_tight.quant_act_scratch_bytes, need_h);

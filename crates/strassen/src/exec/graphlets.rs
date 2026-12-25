@@ -256,13 +256,10 @@ pub fn digest_plan_layout(plan: &CompiledPlan, exec_generation: u64) -> [u8; 32]
     }
     match plan.residency_mode {
         ResidencyMode::FullResident => mix_u64(&mut state, 1),
-        ResidencyMode::PartialResidentPin {
-            pinned_prefix_blocks,
-            tail_ring_slots,
-        } => {
+        ResidencyMode::PartialResidentPin { resident_blocks, ring_slots } => {
             mix_u64(&mut state, 2);
-            mix_u64(&mut state, pinned_prefix_blocks as u64);
-            mix_u64(&mut state, tail_ring_slots as u64);
+            mix_u64(&mut state, resident_blocks as u64);
+            mix_u64(&mut state, ring_slots as u64);
         }
         ResidencyMode::FullDoubleBuffered { ring_slots } => {
             mix_u64(&mut state, 3);
@@ -680,13 +677,13 @@ mod tests {
         let partial = ladder
             .plans
             .iter()
-            .find(|p| p.pinned_prefix_blocks == 2 && p.ring_slots == 2)
+            .find(|p| p.streamed_blocks == [2, 3, 4] && p.ring_slots == 2)
             .unwrap();
         assert!(matches!(
             partial.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 2,
-                tail_ring_slots: 2
+                resident_blocks: 2,
+                ring_slots: 2
             }
         ));
         let pr = runs_of(partial, &g);
@@ -707,7 +704,7 @@ mod tests {
         let full = ladder
             .plans
             .iter()
-            .find(|p| p.pinned_prefix_blocks == 0 && p.ring_slots == 2)
+            .find(|p| p.streamed_blocks.len() == 5 && p.ring_slots == 2)
             .unwrap();
         assert!(matches!(
             full.residency_mode,

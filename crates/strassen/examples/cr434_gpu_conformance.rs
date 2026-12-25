@@ -4142,8 +4142,8 @@ fn shift_plan_activation_slices(plan: &CompiledPlan, delta: u64) -> CompiledPlan
 
 fn case_7_streaming_graphlets(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
     // 10 transformer-like blocks (~4 MiB each = 40 MiB total), distinct weights per block!
-    // Under a 22 MiB cap, planner picks `PartialResidentPin` with >= 1 pinned prefix + >= 7 streamed
-    // tail blocks -> >= 8 ComputeRun segments per run (>= 7 graphlet replays on a single replay!).
+    // Under a 22 MiB cap, planner picks `PartialResidentPin` with >= 1 resident + >= 7 streamed
+    // blocks -> >= 8 ComputeRun segments per run (>= 7 graphlet replays on a single replay!).
     let (num_blocks, seq, dim) = (10usize, 16usize, 1024usize);
     let mut resolver = MemoryWeightResolver::new();
     for i in 0..num_blocks {
@@ -5265,13 +5265,13 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
     let plan_moe = ladder_moe
         .plans
         .iter()
-        .find(|p| p.pinned_prefix_blocks == 0)
+        .find(|p| p.resident_blocks(&g_moe).next().is_none())
         .or_else(|| ladder_moe.primary())
         .ok_or("empty moe plan")?
         .clone();
-    if plan_moe.pinned_prefix_blocks > 0 {
+    if plan_moe.resident_blocks(&g_moe).next().is_some() {
         return Err(format!(
-            "expected nonresident streamed MoE block (pinned_prefix_blocks == 0), got {:?}",
+            "expected a streamed MoE block, got {:?}",
             plan_moe.residency_mode
         ));
     }
@@ -5551,7 +5551,7 @@ fn case_10_pinned_dma_and_fence(
     backend.bind_weight_source(Arc::new(PreloadedDmaSource { blocks: dma_blocks }));
 
     let mut tracker = CompileTracker::default();
-    // 140 MiB cap on 4×64 MiB blocks forces streaming (`FullDoubleBuffered`, pinned_prefix_blocks == 0)!
+    // 140 MiB cap on 4×64 MiB blocks forces streaming (`FullDoubleBuffered`)!
     let ladder = tracker
         .compile_plan(&graph, &backend, &default_budget(140 << 20))
         .map_err(|e| format!("dma plan: {e}"))?;
@@ -5559,7 +5559,7 @@ fn case_10_pinned_dma_and_fence(
     let plan = ladder
         .plans
         .iter()
-        .find(|p| p.pinned_prefix_blocks == 0)
+        .find(|p| p.resident_blocks(&graph).next().is_none())
         .or_else(|| ladder.primary())
         .ok_or("empty DMA plan")?
         .clone();

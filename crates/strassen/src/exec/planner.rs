@@ -11,9 +11,8 @@
 //!    cannot fit under cap. Otherwise emits an ordered [`PlanLadder`] ranked by lowest latency and
 //!    lowest memory movement:
 //!    - `FullResident` (0 B/step, 0 B warm-to-warm)
-//!    - `PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }` (pins prefix `0..K`
-//!      permanently across steps and warm requests; streams only tail `K..B` on an async 2-slot
-//!      double-buffered ring, eliminating naive LRU Belady thrashing!)
+//!    - `PartialResidentPin { resident_blocks: K, ring_slots: 2 }` (keeps `K` blocks across steps and
+//!      warm requests; the others, spread over the step, are copied ahead of their use into two slots)
 //!    - `FullDoubleBuffered { ring_slots: 2 }`
 //!    - `SingleSlot`
 //!    - `ActivationStriped { stripes: 2 | 4 }` (when graph ops are stripeable)
@@ -32,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
-    BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
+    BlockId, BlockSummary, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
     TensorDesc, ValId, WeightRef,
 };
 use crate::exec::graphlets::{ScheduleSegment, partition_schedule_slice_into_segments};
@@ -651,11 +650,11 @@ impl HardwareBudget {
 pub enum ResidencyMode {
     /// All weights + activations fit resident (`0 B/step`, `0 B` warm-to-warm).
     FullResident,
-    /// Prefix blocks `0..pinned_prefix_blocks` stay permanently pinned across steps and warm
-    /// requests; tail blocks `K..B` stream asynchronously through a double-buffered ring.
+    /// `resident_blocks` stay on the card across steps and warm requests; the others, spread over the step
+    /// (`leaving_order`), are copied in turn through a ring of slots, each ahead of its use.
     PartialResidentPin {
-        pinned_prefix_blocks: usize,
-        tail_ring_slots: usize,
+        resident_blocks: usize,
+        ring_slots: usize,
     },
     /// All blocks stream asynchronously through a 2-slot double-buffered ring.
     FullDoubleBuffered { ring_slots: usize },
@@ -810,7 +809,8 @@ pub struct CompiledPlan {
     pub warm_request_bytes_moved: u64,
     pub estimated_transfer_stall_ms: f64,
     pub peak_total_vram_bytes: u64,
-    pub pinned_prefix_blocks: usize,
+    /// The graph's blocks that are copied in every step, in the order they run.
+    pub streamed_blocks: Vec<usize>,
     pub ring_slots: usize,
     /// Per-rank Ulysses SP collective & comm-scratch accounting (`None` when `world_size == 1` or no SP ops).
     #[serde(default)]
@@ -825,6 +825,14 @@ pub struct CompiledPlan {
     pub schedule: Vec<ScheduleOp>,
     #[serde(skip)]
     pub verified: Verified,
+}
+
+impl CompiledPlan {
+    /// The blocks whose weights stay on the card.
+    pub fn resident_blocks<'g>(&self, graph: &'g OpGraph) -> impl Iterator<Item = &'g BlockSummary> {
+        let blocks = graph.blocks.iter().enumerate();
+        blocks.filter(|(at, _)| self.streamed_blocks.binary_search(at).is_err()).map(|(_, block)| block)
+    }
 }
 
 /// The receipt of a plan's first [`verify_schedule`], kept with the plan so that running it again
@@ -1141,10 +1149,31 @@ pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LookaheadResidencyDecision {
     pub mode: ResidencyMode,
-    pub pinned_prefix_blocks: usize,
+    pub resident_blocks: usize,
     pub ring_slots: usize,
     pub peak_total_vram_bytes: u64,
     pub min_floor_bytes: u64,
+}
+
+/// The order in which blocks of these `bytes` leave the card as memory gets short. Blocks of one size: the last, the
+/// middle, the middles of the halves, and so on, so that however many are off it, they lie evenly over the step and the
+/// card computes others while each is copied. Smaller ones go before larger ones, sizes taken in quarters of the largest,
+/// since the largest copied block sets the size of every slot. A plan with more room keeps every block that a plan with
+/// less keeps.
+fn leaving_order(bytes: &[u64]) -> Vec<usize> {
+    let Some(largest) = bytes.iter().max() else { return Vec::new() };
+    let blocks = bytes.len();
+    let mut left = BTreeSet::new();
+    let halvings = (0..blocks.next_power_of_two() as u32).map(|i| (u64::from(i.reverse_bits()) * blocks as u64) >> 32);
+    let mut order: Vec<usize> =
+        halvings.map(|from_end| blocks - 1 - from_end as usize).filter(|&at| left.insert(at)).collect();
+    order.sort_by_key(|&at| (4.0 * bytes[at] as f64 / (*largest).max(1) as f64).round() as u32);
+    order
+}
+
+/// `bytes` of each block in the order blocks stay: the first `k` are the ones a plan with `k` resident blocks keeps.
+fn staying_order(bytes: &[u64]) -> Vec<u64> {
+    leaving_order(bytes).into_iter().rev().map(|at| bytes[at]).collect()
 }
 
 /// Evaluate the nonmonotonic suffix-max lookahead residency decision and minimum viable floor for
@@ -1157,6 +1186,7 @@ pub fn select_lookahead_residency_mode(
     min_activation_vmm: u64,
     hw_budget: &HardwareBudget,
 ) -> Result<LookaheadResidencyDecision, PlanError> {
+    let block_vmm_bytes = &staying_order(block_vmm_bytes);
     let cap = hw_budget.effective_cap_bytes();
     let largest_block_vmm = block_vmm_bytes.iter().copied().max().unwrap_or(0);
     let min_floor_bytes = checked_add_u64(
@@ -1194,18 +1224,18 @@ pub fn select_lookahead_residency_mode(
     if full_peak <= cap {
         return Ok(LookaheadResidencyDecision {
             mode: ResidencyMode::FullResident,
-            pinned_prefix_blocks: num_blocks,
+            resident_blocks: num_blocks,
             ring_slots: 0,
             peak_total_vram_bytes: full_peak,
             min_floor_bytes,
         });
     }
 
-    // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 } using full
+    // Tier 2: PartialResidentPin { resident_blocks: K, ring_slots: 2 } using full
     // suffix-max scan (no early break on nonmonotonic block sizes).
     if num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
-        let max_k = find_max_pinned_prefix(block_vmm_bytes, block_budget, 2)?;
+        let max_k = find_max_resident(block_vmm_bytes, block_budget, 2)?;
         if max_k >= 1 && num_blocks - max_k >= 2 {
             let peak = compute_tier_peak_vram(
                 unstriped_arena_vmm,
@@ -1218,10 +1248,10 @@ pub fn select_lookahead_residency_mode(
             if peak <= cap {
                 return Ok(LookaheadResidencyDecision {
                     mode: ResidencyMode::PartialResidentPin {
-                        pinned_prefix_blocks: max_k,
-                        tail_ring_slots: 2,
+                        resident_blocks: max_k,
+                        ring_slots: 2,
                     },
-                    pinned_prefix_blocks: max_k,
+                    resident_blocks: max_k,
                     ring_slots: 2,
                     peak_total_vram_bytes: peak,
                     min_floor_bytes,
@@ -1243,7 +1273,7 @@ pub fn select_lookahead_residency_mode(
         if peak <= cap {
             return Ok(LookaheadResidencyDecision {
                 mode: ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
-                pinned_prefix_blocks: 0,
+                resident_blocks: 0,
                 ring_slots: 2,
                 peak_total_vram_bytes: peak,
                 min_floor_bytes,
@@ -1264,7 +1294,7 @@ pub fn select_lookahead_residency_mode(
         if peak <= cap {
             return Ok(LookaheadResidencyDecision {
                 mode: ResidencyMode::SingleSlot,
-                pinned_prefix_blocks: 0,
+                resident_blocks: 0,
                 ring_slots: 1,
                 peak_total_vram_bytes: peak,
                 min_floor_bytes,
@@ -1276,7 +1306,7 @@ pub fn select_lookahead_residency_mode(
     let ring_slots = usize::from(num_blocks >= 1);
     Ok(LookaheadResidencyDecision {
         mode: ResidencyMode::ActivationStriped { stripes: 4 },
-        pinned_prefix_blocks: 0,
+        resident_blocks: 0,
         ring_slots,
         peak_total_vram_bytes: min_floor_bytes,
         min_floor_bytes,
@@ -1288,27 +1318,27 @@ fn compute_tier_peak_vram(
     pinned_non_block_vmm: u64,
     explicit_slots_vmm: u64,
     block_vmm_bytes: &[u64],
-    pinned_prefix: usize,
+    resident: usize,
     ring_slots: usize,
 ) -> Result<u64, PlanError> {
     let num_blocks = block_vmm_bytes.len();
     let mut pinned_blocks_vmm: u64 = 0;
-    for &b_bytes in block_vmm_bytes.iter().take(pinned_prefix) {
-        pinned_blocks_vmm = checked_add_u64(pinned_blocks_vmm, b_bytes, "pinned prefix VMM bytes")?;
+    for &b_bytes in block_vmm_bytes.iter().take(resident) {
+        pinned_blocks_vmm = checked_add_u64(pinned_blocks_vmm, b_bytes, "resident block VMM bytes")?;
     }
-    let max_tail_vmm = block_vmm_bytes
+    let largest_streamed_vmm = block_vmm_bytes
         .iter()
-        .skip(pinned_prefix)
+        .skip(resident)
         .copied()
         .max()
         .unwrap_or(0);
-    let effective_ring_slots = if pinned_prefix < num_blocks {
-        ring_slots.min(num_blocks - pinned_prefix)
+    let effective_ring_slots = if resident < num_blocks {
+        ring_slots.min(num_blocks - resident)
     } else {
         0
     };
     let ring_vmm = checked_mul_u64(
-        max_tail_vmm,
+        largest_streamed_vmm,
         effective_ring_slots as u64,
         "tail ring slot VMM bytes",
     )?;
@@ -1519,6 +1549,7 @@ pub fn plan_residency_ladder_with_policy(
     }
 
     let num_blocks = graph.blocks.len();
+    let staying_vmm = staying_order(&block_vmm_bytes);
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
         fixed_extra_vmm,
@@ -1538,7 +1569,7 @@ pub fn plan_residency_ladder_with_policy(
     // lower in `peak_total_vram_bytes` than every previously emitted rung. Returns
     // `Ok(Some(peak_total))` when pushed, or `Ok(None)` when skipped.
     let mut try_push_tier = |mode: ResidencyMode,
-                             pinned_prefix: usize,
+                             resident: usize,
                              ring_slots: usize,
                              striped: Option<usize>|
      -> Result<Option<u64>, PlanError> {
@@ -1548,10 +1579,7 @@ pub fn plan_residency_ladder_with_policy(
         }
         let mode_key = match mode {
             ResidencyMode::FullResident => (0, 0, 0),
-            ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks,
-                tail_ring_slots,
-            } => (1, pinned_prefix_blocks, tail_ring_slots),
+            ResidencyMode::PartialResidentPin { resident_blocks, ring_slots } => (1, resident_blocks, ring_slots),
             ResidencyMode::FullDoubleBuffered { ring_slots } => (2, 0, ring_slots),
             ResidencyMode::SingleSlot => (3, 0, 1),
             ResidencyMode::ActivationStriped { stripes } => (4, stripes, ring_slots),
@@ -1562,14 +1590,14 @@ pub fn plan_residency_ladder_with_policy(
         candidates_evaluated = candidates_evaluated.saturating_add(1);
         let (tier_arena, tiles) = arena_of(striped);
 
-        let max_tail_vmm = block_vmm_bytes
+        let largest_streamed_vmm = staying_vmm
             .iter()
-            .skip(pinned_prefix)
+            .skip(resident)
             .copied()
             .max()
             .unwrap_or(0);
-        let effective_ring_slots = if pinned_prefix < num_blocks {
-            ring_slots.min(num_blocks - pinned_prefix)
+        let effective_ring_slots = if resident < num_blocks {
+            ring_slots.min(num_blocks - resident)
         } else {
             0
         };
@@ -1577,8 +1605,8 @@ pub fn plan_residency_ladder_with_policy(
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
             fixed_extra_vmm,
-            &block_vmm_bytes,
-            pinned_prefix,
+            &staying_vmm,
+            resident,
             effective_ring_slots,
         )?;
         if base_peak > cap {
@@ -1626,9 +1654,9 @@ pub fn plan_residency_ladder_with_policy(
         tiers.push(Tier {
             striped,
             mode,
-            pinned_prefix,
+            resident,
             ring_slots: effective_ring_slots,
-            max_tail_vmm,
+            largest_streamed_vmm,
             peak_total,
             quant_scratch_bytes: tier_quant_scratch_bytes,
             quant_scratch_vmm: tier_quant_scratch_vmm,
@@ -1660,7 +1688,7 @@ pub fn plan_residency_ladder_with_policy(
             .checked_sub(base_fixed_unstriped)
             .and_then(|b| b.checked_sub(untiled_quant_scratch_vmm))
     {
-        let k = find_max_pinned_prefix(&block_vmm_bytes, scratch_block_budget, 2)?;
+        let k = find_max_resident(&staying_vmm, scratch_block_budget, 2)?;
         (k >= 1 && num_blocks - k >= 2).then_some(k)
     } else {
         None
@@ -1673,7 +1701,7 @@ pub fn plan_residency_ladder_with_policy(
                 arena.vmm_window_bytes,
                 pinned_non_block_vmm,
                 fixed_extra_vmm,
-                &block_vmm_bytes,
+                &staying_vmm,
                 0,
                 2,
             )?;
@@ -1695,7 +1723,7 @@ pub fn plan_residency_ladder_with_policy(
             arena.vmm_window_bytes,
             pinned_non_block_vmm,
             fixed_extra_vmm,
-            &block_vmm_bytes,
+            &staying_vmm,
             num_blocks,
             0,
         )?;
@@ -1717,11 +1745,11 @@ pub fn plan_residency_ladder_with_policy(
         None
     };
 
-    // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
-    // Scans ALL candidate prefix lengths K using precomputed suffix maxima (no early break on
-    // nonmonotonic block sizes!). Reserves `untiled_quant_scratch_vmm` first so greedy prefix
+    // Tier 2: PartialResidentPin { resident_blocks: K, ring_slots: 2 }.
+    // Scans ALL candidate counts K using precomputed suffix maxima (no early break on
+    // nonmonotonic block sizes!). Reserves `untiled_quant_scratch_vmm` first so greedy
     // pinning never drops `QuantActScratch` (and Pass B `fused_mod_quant`) just to pin one extra
-    // block when a scratch-preserving prefix or double-buffered tier fits.
+    // block when a scratch-preserving count or double-buffered tier fits.
     if policy.allow_partial_resident_pin && num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
         let skip_scratchless_partial = full_resident_peak.is_none()
@@ -1731,11 +1759,11 @@ pub fn plan_residency_ladder_with_policy(
         if !skip_scratchless_partial {
             let max_k = match partial_max_k_with_scratch {
                 Some(k) => k,
-                None => find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?,
+                None => find_max_resident(&staying_vmm, block_budget, 2)?,
             };
             if let Some(full_peak) = full_resident_peak {
                 // FullResident already fits; emit BOTH a high-pinning (~80%) AND a mid-pinning (~50%)
-                // step-down rung so runtime OOM under tight VRAM pins the maximum prefix that fits
+                // step-down rung so runtime OOM under tight VRAM keeps the most blocks that fit
                 // instead of dropping straight to 50% and leaving multi-GiB idle VRAM.
                 if num_blocks >= 4 {
                     let mut pushed_partial = false;
@@ -1749,8 +1777,8 @@ pub fn plan_residency_ladder_with_policy(
                         if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
                             if try_push_tier(
                                 ResidencyMode::PartialResidentPin {
-                                    pinned_prefix_blocks: stepdown_k,
-                                    tail_ring_slots: 2,
+                                    resident_blocks: stepdown_k,
+                                    ring_slots: 2,
                                 },
                                 stepdown_k,
                                 2,
@@ -1765,14 +1793,14 @@ pub fn plan_residency_ladder_with_policy(
                     }
                     if !pushed_partial && full_peak > base_fixed_unstriped {
                         // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,
-                        // search ALL prefix lengths strictly cheaper than FullResident.
+                        // search ALL counts strictly cheaper than FullResident.
                         let strict_block_budget = (full_peak - base_fixed_unstriped).saturating_sub(1);
-                        let alt_k = find_max_pinned_prefix(&block_vmm_bytes, strict_block_budget, 2)?;
+                        let alt_k = find_max_resident(&staying_vmm, strict_block_budget, 2)?;
                         if alt_k >= 1 && num_blocks - alt_k >= 2 {
                             let _ = try_push_tier(
                                 ResidencyMode::PartialResidentPin {
-                                    pinned_prefix_blocks: alt_k,
-                                    tail_ring_slots: 2,
+                                    resident_blocks: alt_k,
+                                    ring_slots: 2,
                                 },
                                 alt_k,
                                 2,
@@ -1795,8 +1823,8 @@ pub fn plan_residency_ladder_with_policy(
                     if cand_k >= 1 && num_blocks - cand_k >= 2 {
                         if try_push_tier(
                             ResidencyMode::PartialResidentPin {
-                                pinned_prefix_blocks: cand_k,
-                                tail_ring_slots: 2,
+                                resident_blocks: cand_k,
+                                ring_slots: 2,
                             },
                             cand_k,
                             2,
@@ -1861,13 +1889,13 @@ pub fn plan_residency_ladder_with_policy(
             tier_arena,
             hw_budget,
             tier.mode,
-            tier.pinned_prefix,
+            tier.resident,
             tier.ring_slots,
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
             &explicit_slot_vmm,
             &block_vmm_bytes,
-            tier.max_tail_vmm,
+            tier.largest_streamed_vmm,
             tier.peak_total,
             tier.quant_scratch_bytes,
             tier.quant_scratch_vmm,
@@ -1891,14 +1919,13 @@ pub fn plan_residency_ladder_with_policy(
     })
 }
 
-/// Find the largest prefix `K` (`0 <= K <= B - tail_slots`) such that
+/// Find the most blocks `K` (`0 <= K <= B - tail_slots`), of blocks in the order they stay, such that
 /// `sum(blocks[0..K]) + tail_slots * max(blocks[K..B]) <= block_budget`.
 ///
-/// Uses precomputed suffix maxima and evaluates **all** candidate prefix lengths `K` without
-/// breaking early so nonmonotonic block sequences (e.g., `[2, 16, 2, 2, 2]` MiB in a `22 MiB`
-/// weight window) discover fits past an initial giant-tail spike (`K = 1` costs `34 MiB`,
-/// `K = 2` costs `22 MiB`).
-pub fn find_max_pinned_prefix(
+/// Uses precomputed suffix maxima and evaluates **all** candidates `K` without breaking early so
+/// nonmonotonic block sequences (e.g., `[2, 16, 2, 2, 2]` MiB in a `22 MiB` weight window) discover
+/// fits past an initial giant-tail spike (`K = 1` costs `34 MiB`, `K = 2` costs `22 MiB`).
+fn find_max_resident(
     block_vmm_bytes: &[u64],
     block_budget: u64,
     tail_slots: usize,
@@ -1940,11 +1967,11 @@ pub fn find_max_pinned_prefix(
 /// A rung the search kept, before its plan is built.
 struct Tier {
     mode: ResidencyMode,
-    pinned_prefix: usize,
+    resident: usize,
     ring_slots: usize,
     /// Which tiled candidate's arena it runs in, if not the graph's own.
     striped: Option<usize>,
-    max_tail_vmm: u64,
+    largest_streamed_vmm: u64,
     peak_total: u64,
     quant_scratch_bytes: u64,
     quant_scratch_vmm: u64,
@@ -1957,13 +1984,13 @@ fn build_compiled_plan(
     arena: &ArenaLayout,
     hw_budget: &HardwareBudget,
     mode: ResidencyMode,
-    pinned_prefix_blocks: usize,
+    resident_blocks: usize,
     ring_slots: usize,
     arena_vmm: u64,
     pinned_non_block_vmm: u64,
     explicit_slot_vmm: &BTreeMap<SlotId, u64>,
     block_vmm_bytes: &[u64],
-    max_tail_vmm: u64,
+    largest_streamed_vmm: u64,
     peak_total_vram_bytes: u64,
     quant_act_scratch_bytes: u64,
     quant_act_scratch_vmm: u64,
@@ -1972,6 +1999,9 @@ fn build_compiled_plan(
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
     let num_blocks = graph.blocks.len();
+    let mut streamed_blocks = leaving_order(block_vmm_bytes);
+    streamed_blocks.truncate(num_blocks - resident_blocks);
+    streamed_blocks.sort_unstable();
     let steps = hw_budget.steps.max(1) as u64;
     let tile_multiplier = tiles.map_or(1u64, |t| t.len().max(1) as u64);
 
@@ -1979,7 +2009,8 @@ fn build_compiled_plan(
     let mut bytes_moved_per_step: u64 = 0;
     let mut estimated_transfer_stall_ms: f64 = 0.0;
 
-    for (idx, block) in graph.blocks.iter().enumerate().skip(pinned_prefix_blocks) {
+    for &idx in &streamed_blocks {
+        let block = &graph.blocks[idx];
         let block_moved = checked_mul_u64(
             block.weight_bytes,
             tile_multiplier,
@@ -1994,11 +2025,11 @@ fn build_compiled_plan(
         let overlap_ms = match mode {
             ResidencyMode::FullResident => xfer_ms,
             ResidencyMode::PartialResidentPin { .. } => {
-                // Pinned prefix block K-1 overlaps prefetch of block K, and ring overlaps K+1..B.
-                hw_budget.block_compute_ms_hint.max(0.0)
+                // The card computes the blocks between two streamed ones while the next is copied.
+                hw_budget.block_compute_ms_hint.max(0.0) * num_blocks as f64 / streamed_blocks.len() as f64
             }
             ResidencyMode::FullDoubleBuffered { .. } => {
-                if idx == pinned_prefix_blocks {
+                if idx == 0 {
                     0.0 // Cold start for block 0 on step 0.
                 } else {
                     hw_budget.block_compute_ms_hint.max(0.0)
@@ -2078,9 +2109,9 @@ fn build_compiled_plan(
         });
         next_handle += 1;
     }
-    for (idx, block) in graph.blocks.iter().enumerate().take(pinned_prefix_blocks) {
+    for (idx, block) in graph.blocks.iter().enumerate() {
         let aligned = block_vmm_bytes[idx];
-        if aligned > 0 {
+        if aligned > 0 && streamed_blocks.binary_search(&idx).is_err() {
             vmm_reservations.push(VmmReservation {
                 handle_id: next_handle,
                 role: VmmHandleRole::PinnedBlock(block.id),
@@ -2100,11 +2131,11 @@ fn build_compiled_plan(
         }
     }
     for s in 0..ring_slots {
-        if max_tail_vmm > 0 {
+        if largest_streamed_vmm > 0 {
             vmm_reservations.push(VmmReservation {
                 handle_id: next_handle,
                 role: VmmHandleRole::RingSlot(SlotId(ring_slot_base + s as u32)),
-                aligned_bytes: max_tail_vmm,
+                aligned_bytes: largest_streamed_vmm,
             });
             next_handle += 1;
         }
@@ -2139,18 +2170,15 @@ fn build_compiled_plan(
             graph,
             arena,
             row_tiles,
-            pinned_prefix_blocks,
             ring_slots,
             ring_slot_base,
-            num_blocks,
         )?,
         None => emit_two_stream_schedule(
             graph,
             arena,
-            pinned_prefix_blocks,
+            &streamed_blocks,
             ring_slots,
             ring_slot_base,
-            num_blocks,
         )?,
     };
 
@@ -2191,7 +2219,7 @@ fn build_compiled_plan(
         warm_request_bytes_moved,
         estimated_transfer_stall_ms,
         peak_total_vram_bytes,
-        pinned_prefix_blocks,
+        streamed_blocks,
         ring_slots,
         ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
         quant_act_scratch_bytes,
@@ -2202,7 +2230,8 @@ fn build_compiled_plan(
 }
 
 struct StreamedBlockPlan {
-    block_idx: usize,
+    /// Its place among the streamed blocks.
+    at: usize,
     slot_ref: SlotRef,
     ready_event: EventId,
     free_event: EventId,
@@ -2220,10 +2249,9 @@ struct ExplicitSlotState {
 fn emit_two_stream_schedule(
     graph: &OpGraph,
     arena: &ArenaLayout,
-    pinned_prefix_blocks: usize,
+    streamed: &[usize],
     ring_slots: usize,
     ring_slot_base: u32,
-    num_blocks: usize,
 ) -> Result<Vec<ScheduleOp>, PlanError> {
     let mut schedule = Vec::new();
     let mut next_event_id: u32 = 0;
@@ -2233,46 +2261,28 @@ fn emit_two_stream_schedule(
         ev
     };
 
-    // Assign ring slots, generations, and ready/free event IDs to streamed tail blocks K..B.
+    // Each streamed block's slot in the ring, its generation and its events.
     let mut streamed_blocks: BTreeMap<BlockId, StreamedBlockPlan> = BTreeMap::new();
-    let mut tail_plans: Vec<(BlockId, StreamedBlockPlan)> = Vec::new();
-    if ring_slots > 0 && pinned_prefix_blocks < num_blocks {
-        for block_idx in pinned_prefix_blocks..num_blocks {
-            let block = &graph.blocks[block_idx];
-            let tail_pos = block_idx - pinned_prefix_blocks;
-            let slot = SlotId(ring_slot_base + (tail_pos % ring_slots) as u32);
-            let generation = (tail_pos / ring_slots) as u64 + 1;
-            let ready_event = alloc_event();
-            let free_event = alloc_event();
-            let plan = StreamedBlockPlan {
-                block_idx,
-                slot_ref: SlotRef { slot, generation },
-                ready_event,
-                free_event,
-            };
-            streamed_blocks.insert(
-                block.id,
-                StreamedBlockPlan {
-                    block_idx: plan.block_idx,
-                    slot_ref: plan.slot_ref,
-                    ready_event: plan.ready_event,
-                    free_event: plan.free_event,
-                },
-            );
-            tail_plans.push((block.id, plan));
+    if ring_slots > 0 {
+        for (at, &block_idx) in streamed.iter().enumerate() {
+            let slot = SlotId(ring_slot_base + (at % ring_slots) as u32);
+            let slot_ref = SlotRef { slot, generation: (at / ring_slots) as u64 + 1 };
+            let plan = StreamedBlockPlan { at, slot_ref, ready_event: alloc_event(), free_event: alloc_event() };
+            streamed_blocks.insert(graph.blocks[block_idx].id, plan);
         }
     }
 
     // Track the most recent Copy-stream SignalCopyReady event for terminal drain.
     let mut last_copy_ready_event: Option<EventId> = None;
 
-    // Issue initial lookahead prefetches for the first `ring_slots` tail blocks on Copy stream.
-    for (block_id, plan) in tail_plans.iter().take(ring_slots) {
-        let block = &graph.blocks[plan.block_idx];
+    // Issue initial lookahead prefetches for the first `ring_slots` streamed blocks on Copy stream.
+    for &block_idx in streamed.iter().take(ring_slots) {
+        let block = &graph.blocks[block_idx];
+        let plan = &streamed_blocks[&block.id];
         schedule.push(ScheduleOp::WeightH2D {
             stream: StreamKind::Copy,
             node_id: None,
-            block: Some(*block_id),
+            block: Some(block.id),
             weights: block.weights.clone(),
             slot: plan.slot_ref,
             bytes: block.weight_bytes,
@@ -2415,7 +2425,7 @@ fn emit_two_stream_schedule(
                         slot: plan.slot_ref,
                     });
                     active_streamed_block =
-                        Some((*block_id, plan.slot_ref, plan.free_event, plan.block_idx));
+                        Some((*block_id, plan.slot_ref, plan.free_event, plan.at));
                 }
                 schedule.push(ScheduleOp::ComputeNode {
                     stream: StreamKind::Compute,
@@ -2437,7 +2447,7 @@ fn emit_two_stream_schedule(
                     workspace_slice: None,
                     weight_slot: None,
                 });
-                if let Some((active_id, slot_ref, free_ev, block_idx)) = active_streamed_block {
+                if let Some((active_id, slot_ref, free_ev, at)) = active_streamed_block {
                     if active_id == *block_id {
                         schedule.push(ScheduleOp::SignalCopyFree {
                             stream: StreamKind::Compute,
@@ -2446,31 +2456,29 @@ fn emit_two_stream_schedule(
                         });
                         active_streamed_block = None;
 
-                        // Lookahead prefetch `block_idx + ring_slots` into the newly freed slot.
-                        let next_block_idx = block_idx + ring_slots;
-                        if next_block_idx < num_blocks {
-                            let next_block = &graph.blocks[next_block_idx];
-                            if let Some(next_plan) = streamed_blocks.get(&next_block.id) {
-                                schedule.push(ScheduleOp::WaitCopyFree {
-                                    stream: StreamKind::Copy,
-                                    event: free_ev,
-                                    slot: slot_ref,
-                                });
-                                schedule.push(ScheduleOp::WeightH2D {
-                                    stream: StreamKind::Copy,
-                                    node_id: None,
-                                    block: Some(next_block.id),
-                                    weights: next_block.weights.clone(),
-                                    slot: next_plan.slot_ref,
-                                    bytes: next_block.weight_bytes,
-                                });
-                                schedule.push(ScheduleOp::SignalCopyReady {
-                                    stream: StreamKind::Copy,
-                                    event: next_plan.ready_event,
-                                    slot: next_plan.slot_ref,
-                                });
-                                last_copy_ready_event = Some(next_plan.ready_event);
-                            }
+                        // The slot is free for the streamed block that is next to use it.
+                        if let Some(&next) = streamed.get(at + ring_slots) {
+                            let next_block = &graph.blocks[next];
+                            let next_plan = &streamed_blocks[&next_block.id];
+                            schedule.push(ScheduleOp::WaitCopyFree {
+                                stream: StreamKind::Copy,
+                                event: free_ev,
+                                slot: slot_ref,
+                            });
+                            schedule.push(ScheduleOp::WeightH2D {
+                                stream: StreamKind::Copy,
+                                node_id: None,
+                                block: Some(next_block.id),
+                                weights: next_block.weights.clone(),
+                                slot: next_plan.slot_ref,
+                                bytes: next_block.weight_bytes,
+                            });
+                            schedule.push(ScheduleOp::SignalCopyReady {
+                                stream: StreamKind::Copy,
+                                event: next_plan.ready_event,
+                                slot: next_plan.slot_ref,
+                            });
+                            last_copy_ready_event = Some(next_plan.ready_event);
                         }
                     }
                 }
@@ -2576,10 +2584,8 @@ fn emit_tiled_two_stream_schedule(
     graph: &OpGraph,
     arena: &ArenaLayout,
     tiles: &[RowTile],
-    pinned_prefix_blocks: usize,
     ring_slots: usize,
     ring_slot_base: u32,
-    num_blocks: usize,
 ) -> Result<Vec<ScheduleOp>, PlanError> {
     let mut schedule = Vec::new();
     let mut next_event_id: u32 = 0;
@@ -2777,12 +2783,9 @@ fn emit_tiled_two_stream_schedule(
                 OpKind::BlockEnter(block_id) => {
                     if let Some(&b_idx) = block_index_by_id.get(block_id)
                         && ring_slots > 0
-                        && b_idx >= pinned_prefix_blocks
-                        && b_idx < num_blocks
                     {
                         let block = &graph.blocks[b_idx];
-                        let tail_pos = b_idx - pinned_prefix_blocks;
-                        let slot = SlotId(ring_slot_base + (tail_pos % ring_slots) as u32);
+                        let slot = SlotId(ring_slot_base + (b_idx % ring_slots) as u32);
                         if let Some(&(prev_ref, prev_free_ev)) = slot_last_free.get(&slot) {
                             schedule.push(ScheduleOp::WaitCopyFree {
                                 stream: StreamKind::Copy,
@@ -2954,6 +2957,37 @@ fn emit_tiled_two_stream_schedule(
 #[cfg(test)]
 mod host_ram_tier_tests {
     use super::*;
+
+    #[test]
+    fn blocks_leave_evenly_spread() {
+        for blocks in 1..=80usize {
+            let order = leaving_order(&vec![1; blocks]);
+            assert_eq!(order.iter().copied().collect::<BTreeSet<_>>(), (0..blocks).collect(), "{blocks} blocks");
+            for off in 1..=blocks {
+                let mut at = order[..off].to_vec();
+                at.sort_unstable();
+                // The step after the last block is the first again.
+                let around = at[0] + blocks - at[off - 1];
+                let widest = at.windows(2).map(|two| two[1] - two[0]).fold(around, usize::max);
+                assert!(widest <= 2 * blocks.div_ceil(off), "{off} of {blocks} off the card lie {widest} apart");
+            }
+        }
+    }
+
+    #[test]
+    fn small_blocks_leave_before_large_ones() {
+        // FLUX's shape: 8 blocks of 2, then 24 of 1.
+        let bytes: Vec<u64> = (0..32).map(|at| if at < 8 { 2 } else { 1 }).collect();
+        assert!(leaving_order(&bytes)[..24].iter().all(|&at| at >= 8));
+        // With room for 90, 75, 50 and 30% of them, no more is copied than if the first blocks stayed.
+        let copied = |order: &[u64], room| {
+            let stay = find_max_resident(order, room, 2).unwrap();
+            order[stay..].iter().sum::<u64>()
+        };
+        for (room, want) in [(36, 6), (30, 12), (20, 22), (12, 32)] {
+            assert_eq!((copied(&staying_order(&bytes), room), copied(&bytes, room)), (want, want), "room for {room} of 40");
+        }
+    }
 
     #[test]
     fn plan_persistent_tensor_host_ram_tier_computes_exact_offload_for_oversized_ref_kv() {
