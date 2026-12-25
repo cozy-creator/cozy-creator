@@ -86,8 +86,10 @@ fn assemble_v2(sources: &[&Header], taken: Vec<Taken<'_>>) -> Result<(Vec<Object
             ))
         })?;
         let mut touched: BTreeSet<usize> = BTreeSet::new();
-        for (_, at) in from.tensors.iter().flat_map(|t| t.locations()) {
-            touched.extend(sources[source].spans(&at).into_iter().map(|s| s.chunk));
+        for tensor in &from.tensors {
+            for span in sources[source].tensor_reserved_spans(tensor)? {
+                touched.insert(span.chunk);
+            }
         }
         let mut map: BTreeMap<u64, u64> = BTreeMap::new();
         for chunk in touched {
@@ -515,5 +517,161 @@ mod v2_preserve_tests {
         assert!(adapted.is_v2());
         assert_eq!(adapted.component_arch("transformer"), Some("cozy.lora/1"));
         assert_eq!(Header::from_cbor(&adapted.to_cbor().unwrap()).unwrap(), adapted);
+    }
+
+    #[test]
+    fn inherit_preserves_v2_and_mixed_v1_v2_refuses_loudly() {
+        let asset = ObjectRef::of(br#"{"vocab":{}}"#);
+        let base_tf = make_v2_header("transformer", "cozy.minimax_h3.dit/1", "img_in.weight", 0x11);
+        let base_vae = make_v2_header("vae", "cozy.autoencoder_kl.vae/1", "dec.weight", 0x22);
+        let base_v2 = with_assets(
+            &compose(
+                &base_tf,
+                &[Supply {
+                    name: "vae".into(),
+                    header: &base_vae,
+                    component: "vae".into(),
+                }],
+                Metadata::new(),
+            )
+            .unwrap(),
+            &[("transformer".into(), "extra.json".into(), asset.clone())],
+        )
+        .unwrap();
+
+        // v2 child missing `vae` and missing `transformer/extra.json` inherits both from v2 base.
+        let child_v2 = make_v2_header("transformer", "cozy.minimax_h3.dit/1", "img_in.weight", 0x44);
+        let child_ref = ObjectRef::of(&child_v2.to_cbor().unwrap());
+        let (inherited, gave) = inherit(&child_v2, &child_ref, &base_v2, BTreeMap::new())
+            .unwrap()
+            .expect("v2 inherit must take missing vae and extra.json");
+        assert!(inherited.is_v2());
+        assert_eq!(gave.components, vec!["vae".to_owned()]);
+        assert_eq!(gave.files, vec!["transformer/extra.json".to_owned()]);
+        assert_eq!(inherited.component_arch("transformer"), Some("cozy.minimax_h3.dit/1"));
+        assert_eq!(inherited.component_arch("vae"), Some("cozy.autoencoder_kl.vae/1"));
+        assert_eq!(inherited.tensor_group_id("vae", "dec.weight"), Some(GROUP_PINNED_SHARED));
+        assert_eq!(Header::from_cbor(&inherited.to_cbor().unwrap()).unwrap(), inherited);
+
+        // Mixed v1 + v2 in compose AND inherit MUST refuse loudly rather than downgrade.
+        let v1_chunk = ObjectRef::of(&vec![0x55u8; 32]);
+        let v1_hdr = Header::new(
+            vec![v1_chunk],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("cozy", "1", "Toy"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "img_in.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 4],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 32 }),
+                }],
+                ..Component::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        let err = compose(
+            &base_v2,
+            &[Supply {
+                name: "transformer".into(),
+                header: &v1_hdr,
+                component: "transformer".into(),
+            }],
+            Metadata::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot mix cozytensors/1 and cozytensors/2"), "got: {err}");
+
+        let v1_ref = ObjectRef::of(&v1_hdr.to_cbor().unwrap());
+        let err = inherit(&v1_hdr, &v1_ref, &base_v2, BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("cannot mix cozytensors/1 and cozytensors/2"), "got: {err}");
+    }
+
+    #[test]
+    fn assemble_v2_compose_and_only_preserve_ggml_row_tail_spill_chunk() {
+        use crate::format::{Encoding, Part};
+        use crate::GgmlQuant;
+
+        // Group 1 (StreamedBlock 0): BF16 @ 0 + GGML Q8_0 [2, 256] @ 256 whose 544-byte `blocks`
+        // fills chunk 0 to byte 800 and spills its 272-byte 512-elem zeroed row tail into chunk 1 (480 B).
+        let mut c0 = vec![0u8; 800];
+        c0[..32].fill(0x3f);
+        c0[256..800].fill(0x66);
+        let c0_ref = ObjectRef::of(&c0);
+        let c1_tail_ref = ObjectRef::of(&vec![0u8; 480]);
+
+        let lm_comp = ComponentV2 {
+            component: Component {
+                name: "language_model".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "blk.0.norm.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 4],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 32 }),
+                    },
+                    Tensor {
+                        key: "blk.0.attn_q.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2, 256],
+                        body: Body::Encoded {
+                            encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                            parts: vec![Part {
+                                role: "blocks".into(),
+                                dtype: Dtype::U8,
+                                shape: vec![2, 8, 34],
+                                chunk: 0,
+                                offset: 256,
+                                length: 544,
+                            }],
+                        },
+                    },
+                ],
+                ..Component::default()
+            },
+            arch: "cozy.qwen4.lm/1".into(),
+            groups: BTreeMap::from([(
+                1,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: 0 },
+                    aligned_bytes: c0_ref.length + c1_tail_ref.length,
+                },
+            )]),
+            tensor_groups: vec![1, 1],
+        };
+        let lm_hdr = Header::new_v2(
+            vec![c0_ref, c1_tail_ref.clone()],
+            None,
+            vec![lm_comp],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        let base_vae = make_v2_header("vae", "cozy.autoencoder_kl.vae/1", "dec.weight", 0x22);
+        let composed = compose(
+            &base_vae,
+            &[Supply {
+                name: "language_model".into(),
+                header: &lm_hdr,
+                component: "language_model".into(),
+            }],
+            Metadata::new(),
+        )
+        .expect("compose must retain GGML row-tail spill chunk");
+        assert!(composed.is_v2());
+        assert!(composed.chunks.contains(&c1_tail_ref));
+        assert_eq!(Header::from_cbor(&composed.to_cbor().unwrap()).unwrap(), composed);
+
+        let cut_hdr = only(&composed, &["language_model".into()])
+            .expect("only() must retain GGML row-tail spill chunk");
+        assert!(cut_hdr.is_v2());
+        assert!(cut_hdr.chunks.contains(&c1_tail_ref));
+        assert_eq!(Header::from_cbor(&cut_hdr.to_cbor().unwrap()).unwrap(), cut_hdr);
     }
 }

@@ -42,6 +42,11 @@ pub const GROUP_PINNED_SHARED: u32 = 0;
 /// Starting `group_id` namespace for stage-only / transient groups (`GroupKind::StageOnly`).
 pub const GROUP_STAGE_ONLY_BASE: u32 = 0x8000_0000;
 
+/// Starting `group_id` namespace reserved for runtime-grafted adapter overlay `StageOnly`
+/// groups inside composed adapter views (`model_adapters.json`), strictly above base static
+/// `StageOnly` slots (`0x8000_0000..=0x8000_0FFF`).
+pub const GROUP_ADAPTER_STAGE_BASE: u32 = GROUP_STAGE_ONLY_BASE + 0x1000;
+
 pub const HEADER_FORMAT: &str = "cozytensors/1";
 pub const HEADER_FORMAT_V2: &str = "cozytensors/2";
 pub const MODEL_FORMAT: &str = "cozytensors.model/1";

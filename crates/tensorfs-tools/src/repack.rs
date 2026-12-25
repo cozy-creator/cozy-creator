@@ -1604,4 +1604,79 @@ mod tests {
         assert_eq!(repacked.read("transformer", "norm.weight").unwrap(), w1);
         assert_eq!(repacked.read("transformer", "blocks.0.to_q.weight").unwrap(), b0);
     }
+
+    #[test]
+    fn repack_v2_preserves_ggml_512_elem_zeroed_row_tail() {
+        use crate::format::{GroupKind, Metadata, SLAB_ALIGN};
+        use crate::GgmlQuant;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let (_ws, src_store) = open_test_store(src_dir.path());
+        let (_wd, dst_store) = open_test_store(dst_dir.path());
+
+        // GGML Q8_0 shape [2, 256]: row_bytes = 8 * 34 = 272, data_bytes = 544,
+        // zeroed_tail_bytes = 8 * 34 = 272 -> total reserved = 816, rounded to 1024 B.
+        let blocks_bytes = pattern_bytes(77, 544);
+        let mut src_chunk = vec![0u8; 1024];
+        src_chunk[..544].copy_from_slice(&blocks_bytes);
+        let src_chunk_ref = src_store.put_bytes(&src_chunk).unwrap();
+
+        let ggml_tensor = Tensor {
+            key: "blk.0.attn_q.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![2, 256],
+            body: Body::Encoded {
+                encoding: Encoding::ggml(GgmlQuant::Q8_0),
+                parts: vec![Part {
+                    role: "blocks".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![2, 8, 34],
+                    chunk: 0,
+                    offset: 0,
+                    length: 544,
+                }],
+            },
+        };
+        let comp_v2 = ComponentV2 {
+            component: Component {
+                name: "lm".into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors: vec![ggml_tensor],
+                ..Component::default()
+            },
+            arch: "cozy.qwen4.lm/1".into(),
+            groups: BTreeMap::from([(
+                1,
+                GroupMeta {
+                    kind: GroupKind::StreamedBlock { index: 0 },
+                    aligned_bytes: src_chunk_ref.length,
+                },
+            )]),
+            tensor_groups: vec![1],
+        };
+        let hdr = Header::new_v2(vec![src_chunk_ref], None, vec![comp_v2], Metadata::new()).unwrap();
+        let hdr_ref = src_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let src_ck = src_store.checkpoint(&hdr_ref).unwrap();
+
+        let report = repack_checkpoint(&dst_store, &src_ck).expect("v2 GGML repack must succeed");
+        let repacked = dst_store.checkpoint(&report.header).unwrap();
+        let rh = repacked.header();
+        assert!(rh.is_v2());
+        assert_eq!(rh.component_arch("lm"), Some("cozy.qwen4.lm/1"));
+        assert_eq!(rh.tensor_group_id("lm", "blk.0.attn_q.weight"), Some(1));
+
+        let repacked_tensor = rh.tensor("lm", "blk.0.attn_q.weight").unwrap();
+        let placement = crate::ExecLayout::ggml_placement(repacked_tensor).unwrap();
+        assert_eq!(placement.data_bytes, 544);
+        assert_eq!(placement.zeroed_tail_bytes, 272);
+        let blocks_part = repacked_tensor.part("blocks").unwrap();
+        let chunk_bytes = dst_store.read(&rh.chunks[blocks_part.chunk as usize]).unwrap();
+        assert_eq!(chunk_bytes.len() as u64 % SLAB_ALIGN, 0);
+        let start = blocks_part.offset as usize;
+        assert_eq!(&chunk_bytes[start..start + 544], blocks_bytes.as_slice());
+        cozytensors::validate_ggml_row_tail_zeroed(&placement, &chunk_bytes[start..])
+            .expect("repacked GGML chunk must reserve zeroed 512-element row tail");
+    }
 }
