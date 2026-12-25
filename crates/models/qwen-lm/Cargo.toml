@@ -30,6 +30,7 @@ tracing.workspace = true
 strassen = { path = "../../strassen", features = ["test-hooks"] }
 strassen-kernels = { workspace = true, default-features = false }
 tempfile.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
 varena = { workspace = true }
 
 [lints]

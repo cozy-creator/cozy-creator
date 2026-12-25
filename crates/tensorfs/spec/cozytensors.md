@@ -952,6 +952,7 @@ A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layou
 3. **Pre-folded `weight_norm` & runtime constants:** `weight_g`/`weight_v` pairs are folded into `weight` (`F32`,
    dim-0 L2 normalization), `audio_vae` QKV biases are pre-concatenated into `pre_block.attn.qkv.bias`, and GDN
    `ssm_a` decay constants are pre-converted to `ssm_a_log = ln(-ssm_a)` (`F32`).
+   An LLM's config MUST say in `cozy_gguf_canonical` whether its tensors hold the values llama.cpp's converter writes (`true`) or Hugging Face's (`false`), whatever their names: for Qwen3.5 and later the norms are `1 + w` and the delta net's value heads go round the key heads in the first, `w` and grouped by key head in the second. Neither is converted into the other: a quantized block can't be.
 4. **Kernel-exact dtypes & shapes:** 1D block norm/bias dtypes are aligned to the kernel's expected dtype; 2D
    depthwise `conv1d` weights `[C, K]` are reshaped to 3D `[C, 1, K]`.
 5. **Pre-zeroed 512-element GGML row tails:** For every `ggml.*` tensor whose row width `ne0` is not divisible by 512,
