@@ -1147,9 +1147,10 @@ async fn a_project_whose_disk_stalls_holds_up_no_other() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
     let (stalled, other) = (Replacing::new(false), Replacing::new(false));
     let api = stalled.api.clone();
-    let asks: [(&str, Box<dyn Fn(&FsPath) + Send + Sync>); 6] = [
+    let asks: [(&str, Box<dyn Fn(&FsPath) + Send + Sync>); 7] = [
         ("a read", Box::new(|root| drop(try_read_gate(root)))),
         ("a change", Box::new(|root| drop(try_transition(root)))),
+        ("a wait for its reads", Box::new(reads_ended)),
         ("a conversion", Box::new(|root| drop(Converting::begin(root)))),
         ("an upload", Box::new(|root| { lock_waiting(root); })),
         ("whether it's converting", Box::new(|root| { converting(root); })),
