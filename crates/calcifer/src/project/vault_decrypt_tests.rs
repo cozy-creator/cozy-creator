@@ -1243,14 +1243,18 @@ async fn a_copy_with_an_older_log_of_a_database_has_its_last_edits() {
     conn.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE edits (n INTEGER PRIMARY KEY, text TEXT)").unwrap();
     let edit = |rows: std::ops::Range<i32>, text: &str| for n in rows { conn.execute("INSERT OR REPLACE INTO edits VALUES (?1, ?2)", rusqlite::params![n, text.repeat(30)]).unwrap(); };
     edit(0..200, "early");
-    let logs = ["project.db-wal", "project.db-shm"].map(|name| (name, fs::read(project.root.join(name)).unwrap()));
+    // The engine's log, unlike the project's, is listed.
+    let engines = "objects.sqlite3-wal";
+    let logs = [("project.db-wal", "project.db-wal"), ("project.db-shm", "project.db-shm"), (engines, "project.db-wal")].map(|(name, from)| (name, fs::read(project.root.join(from)).unwrap()));
     let early = fs::read(&at).unwrap();
     edit(100..2000, "late");
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     drop(conn);
     for (name, _) in &logs { let _ = fs::remove_file(project.root.join(name)); }
+    for (name, held) in [("objects.sqlite3", &b"the engine's"[..]), (engines, b"")] { fs::write(project.root.join(name), held).unwrap(); }
     let mut record = project.record.clone();
     record.source_files.iter_mut().find(|(path, _)| path == FsPath::new(db::DB)).unwrap().1 = hash(&at).unwrap();
+    record.source_files.extend(["objects.sqlite3", engines].map(|name| (name.into(), hash(&project.root.join(name)).unwrap())));
     save_conversion(&record).unwrap();
     let copy = project.copied();
     for (name, held) in &logs { fs::write(copy.root.join(name), held).unwrap(); }
@@ -1261,24 +1265,55 @@ async fn a_copy_with_an_older_log_of_a_database_has_its_last_edits() {
     let (late, kept) = (holds(&copy, "late"), kept_copies(&copy.root));
     assert!(late == 1900 && copy.cleaned_up() && kept.len() == 1 && kept[0].contains(copy.aside().to_str().unwrap()), "{late} {kept:?}");
     for (name, held) in &logs { assert_eq!(fs::read(copy.aside().join(TWICE).join(name)).unwrap(), *held, "{name}"); }
+    assert_eq!(fs::read(copy.root.join(engines)).unwrap(), b"");
+
+    // Empty logs are as a closed project has them.
+    let copy = project.copied();
+    for name in ["project.db-wal", "objects.sqlite3-shm"] { fs::write(copy.root.join(name), "").unwrap(); }
+    recover_opening(&copy.root).unwrap();
+    assert!(holds(&copy, "late") == 1900 && kept_copies(&copy.root).is_empty() && !copy.aside().exists(), "{:?}", kept_copies(&copy.root));
 
     // With the database it belongs to, it stays: together they are an earlier version, and that's said.
     let copy = project.copied();
     for (name, held) in logs.iter().map(|(name, held)| (*name, held)).chain([(db::DB, &early)]) { fs::write(copy.root.join(name), held).unwrap(); }
     recover_opening(&copy.root).unwrap();
     assert!(holds(&copy, "early") == 200 && kept_copies(&copy.root)[0].contains(db::DB), "{:?}", kept_copies(&copy.root));
+}
 
-    // The names of encrypted files don't say what they are.
-    let changing = Changing::new("decrypt");
-    let root = changing.home.path().join("copy/film");
-    copy_all(&changing.record.root, &root, FsPath::new(""));
-    let root = platform::durable::canonical(&root).unwrap();
-    fs::write(root.join(BACKING).join("older"), "a log").unwrap();
-    recover_opening(&root).unwrap();
-    let aside = root.with_file_name("film-encrypted-copy");
-    assert!(!receipt_path(&root).exists() && Changing::whole(&[&root], &changing.record.source_files) && !root.join(BACKING).join("older").exists());
-    assert_eq!(fs::read(aside.join(TWICE).join(BACKING).join("older")).unwrap(), b"a log");
-    assert!(kept_copies(&root).iter().any(|line| line.contains(aside.to_str().unwrap())));
+/// The names of encrypted files don't say what they are: a log is one that isn't listed, or that was empty then, which leaves its header.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_copy_with_an_older_log_has_its_last_edits() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let [database, log] = ["k3v9", "p8d2"].map(|name| FsPath::new(BACKING).join(name));
+    let header = b"sixteen bytes...";
+    for (emptied, both) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("listed as empty: {emptied}, with its database: {both}");
+        let changing = Changing::new("decrypt");
+        let mut record = changing.record.clone();
+        fs::write(record.root.join(&database), "the database").unwrap();
+        if emptied { fs::write(record.root.join(&log), header).unwrap(); }
+        for path in [Some(&database), emptied.then_some(&log)].into_iter().flatten() { record.source_files.push((path.clone(), hash(&record.root.join(path)).unwrap())); }
+        save_conversion(&Conversion { ready: false, verified: false, target_files: vec![], ..record.clone() }).unwrap();
+        let root = changing.home.path().join("copy/film");
+        copy_all(&record.root, &root, FsPath::new(""));
+        let root = platform::durable::canonical(&root).unwrap();
+        let held = [&header[..], b"a log"].concat();
+        fs::write(root.join(&log), &held).unwrap();
+        if both { fs::write(root.join(&database), "as it was").unwrap(); }
+        recover_opening(&root).unwrap();
+        let (aside, kept) = (root.with_file_name("film-encrypted-copy"), kept_copies(&root));
+        let read = |at: PathBuf| fs::read(at).ok();
+        if both {
+            // Together they are an earlier version, and that's said.
+            assert!(read(root.join(&log)) == Some(held) && read(root.join(&database)).unwrap() == b"as it was" && kept[0].contains(&format!("another version of {} of its encrypted files", 1 + usize::from(emptied))), "{case}: {kept:?}");
+        } else {
+            assert!(!receipt_path(&root).exists() && Changing::whole(&[&root], &record.source_files), "{case}");
+            assert_eq!(read(root.join(&log)), emptied.then(|| header.to_vec()), "{case}");
+            assert_eq!(read(aside.join(TWICE).join(&log)), Some(held), "{case}");
+            assert!(kept.len() == 1 && kept[0].contains(aside.to_str().unwrap()), "{case}: {kept:?}");
+        }
+    }
 }
 
 /// A program that keeps the folder on two computers may still be at it, and would take what a start moved for deleted.

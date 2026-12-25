@@ -4400,7 +4400,12 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
         && (!lists[*side].is_empty() && absent(&[&homes[*side]], &lists[*side]).is_empty() || used(*side));
     let order = if switched { [1, 0] } else { [0, 1] };
     let side = record.settled.or_else(|| order.into_iter().find(whole)).or_else(|| order.into_iter().find(|side| opens(*side, &[&homes[*side]]))).ok_or_else(unopenable)?;
-    if side == 0 { for path in outdated(&homes[0], &lists[0], keys[0].is_some())? { set_apart(&homes[0].join(&path), &homes[0], &path)?; } }
+    if side == 0 {
+        for (path, empty) in outdated(&homes[0], &lists[0], keys[0].is_some())? {
+            set_apart(&homes[0].join(&path), &homes[0], &path)?;
+            if let Some(empty) = empty { platform::durable::replace(&homes[0].join(&path), &empty, 0o600).map_err(provider)?; }
+        }
+    }
     let (mut checked, mut other) = (!lists[side].is_empty(), vec![]);
     for file in &lists[side] {
         let same = unchanged(&homes[side], file)?;
@@ -4487,22 +4492,46 @@ fn no_storage(at: &FsPath) -> Error {
         .remedy("copy the project's folder again")
 }
 
-/// The source's files in `home` that are older than its list. The project was closed when that was made, so a database that is as listed
-/// needs no log, and one the list doesn't have would undo its last edits. Encrypted, a log can't be told by its name: there, it's every
-/// file that isn't listed.
-fn outdated(home: &FsPath, files: &[(PathBuf, [u8; 32])], encrypted: bool) -> Result<Vec<PathBuf>, Error> {
-    let listed: BTreeSet<&FsPath> = files.iter().map(|(path, _)| &**path).collect();
+/// The source's files in `home` that are older than its list: logs of a database that is as listed. It was closed as that was made, so its
+/// log was gone or empty, and another one would undo its last edits. With each, what it's empty as, if it's listed so. Encrypted, a log
+/// can't be told by its name. There it's every file that isn't listed, or listed as empty, if all the others are as listed: if one isn't,
+/// nothing shows what belongs together.
+fn outdated(home: &FsPath, files: &[(PathBuf, [u8; 32])], encrypted: bool) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>, Error> {
+    let listed: BTreeMap<&FsPath, &(PathBuf, [u8; 32])> = files.iter().map(|file| (&*file.0, file)).collect();
     let mut found = vec![];
     if encrypted && !files.is_empty() {
-        storage_files(&home.join(BACKING), &mut found)?;
-        found = found.iter().filter_map(|at| at.strip_prefix(home).ok()).filter(|path| !listed.contains(path)).map(FsPath::to_owned).collect();
+        let mut stored = vec![];
+        storage_files(&home.join(BACKING), &mut stored)?;
+        for path in stored.iter().filter_map(|at| at.strip_prefix(home).ok()) {
+            let empty = match listed.get(path) { Some(file) => was_empty(home, file, SEALED_EMPTY)?, None => None };
+            if empty.is_some() || !listed.contains_key(path) { found.push((path.to_owned(), empty)); }
+        }
+        let others: Vec<_> = files.iter().filter(|(path, _)| path.starts_with(BACKING) && !found.iter().any(|(log, _)| log == path)).collect();
+        if !found.is_empty() { for file in others { if unchanged(home, file)? == Some(false) { return Ok(vec![]); } } }
+        return Ok(found);
     }
-    for file in files.iter().filter(|_| !encrypted) {
-        let logs = ["-wal", "-shm", "-journal"].map(|end| { let mut log = file.0.clone(); log.as_mut_os_string().push(end); log });
-        let logs: Vec<_> = logs.into_iter().filter(|log| !listed.contains(&**log) && there(home, log).is_some()).collect();
+    for file in files {
+        let mut logs = vec![];
+        for end in ["-wal", "-shm", "-journal"] {
+            let mut log = file.0.clone();
+            log.as_mut_os_string().push(end);
+            let empty = match listed.get(&*log) { Some(file) => was_empty(home, file, 0)?, None => None };
+            if empty.is_some() || !listed.contains_key(&*log) && there(home, &log).is_some_and(|meta| meta.len() > 0) { logs.push((log, empty)); }
+        }
         if !logs.is_empty() && unchanged(home, file)? == Some(true) { found.extend(logs); }
     }
     Ok(found)
+}
+
+/// How long an empty file is in an encrypted project's storage: its header is all of it.
+const SEALED_EMPTY: u64 = 16;
+
+/// What that file in `home` was, if it was `empty` bytes long as it was listed and has more behind them now.
+fn was_empty(home: &FsPath, (path, held): &(PathBuf, [u8; 32]), empty: u64) -> Result<Option<Vec<u8>>, Error> {
+    if !there(home, path).is_some_and(|meta| meta.is_file() && meta.len() > empty) { return Ok(None); }
+    let mut start = vec![];
+    readable(&home.join(path))?.take(empty).read_to_end(&mut start).map_err(io)?;
+    Ok((Sha256::digest(&start)[..] == held[..]).then_some(start))
 }
 
 /// Removes the folder `at`, in which there are only folders: one with a file in it stays, and is an error.
