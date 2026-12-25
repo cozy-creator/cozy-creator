@@ -12,8 +12,7 @@
   background: transparent;
   box-shadow: none;
 }
-.focus-card > .image-controls.take-details[data-open="true"],
-.focus-card > .image-controls.take-details[data-expanded-open="true"] {
+.focus-card > .image-controls.take-details:has(> .take-details-room) {
   z-index: 30;
 }
 
@@ -79,17 +78,10 @@
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
-}
-.take-prompt-original-text:not(.is-expanded) {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
-}
-.take-prompt-original-text.is-expanded {
-  max-height: 160px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .take-details-bar-controls {
@@ -98,6 +90,12 @@
   flex-wrap: wrap;
   gap: 6px 8px;
   padding-top: 2px;
+}
+/* A narrow window: the messages' bell is at the corner the bar comes down to. */
+@media (max-width: 900px) {
+  .take-details-bar-controls {
+    padding-inline-start: calc(var(--zoom-h) + 4px);
+  }
 }
 .take-details-bar-controls > .take-details-info-toggle {
   margin-inline-start: auto;
@@ -157,13 +155,34 @@
   transform: rotate(90deg);
 }
 
-.take-details-panel {
+/* The room a panel opens in: over the picture, above a video's controls, so the picture keeps its size and the video is played and
+   searched with the text open. */
+.take-details-room {
   position: absolute;
-  bottom: calc(100% + 8px);
-  left: 50%;
-  translate: -50% 0;
-  width: min(640px, 100%);
-  max-height: min(50vh, 420px);
+  inset: auto 0 calc(100% + 8px);
+  height: min(50vh, 420px);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+@supports (bottom: anchor(top)) {
+  .focus-card > .image-controls.take-details {
+    position: static;
+    anchor-name: --take-details;
+  }
+  .focus-stack > .focus-under {
+    anchor-name: --player-controls;
+  }
+  .take-details-room {
+    inset: 0 anchor(--take-details right) anchor(--player-controls top, anchor(--take-details top)) anchor(--take-details left);
+    height: auto;
+    margin-bottom: 8px;
+  }
+}
+.take-details-panel {
+  pointer-events: auto;
+  max-height: min(420px, 100%);
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 14px;
@@ -176,10 +195,14 @@
   flex-direction: column;
   gap: 10px;
   text-align: left;
-  z-index: 12;
 }
-.take-expanded-panel .take-details-prompt.is-enhanced {
-  max-height: min(38vh, 320px);
+/* Its text scrolls, its head stays. */
+.take-expanded-panel {
+  overflow: hidden;
+}
+.take-expanded-panel .take-details-prompt {
+  min-height: 0;
+  max-height: none;
 }
 
 .take-details-head {

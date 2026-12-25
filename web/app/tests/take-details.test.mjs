@@ -462,9 +462,7 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
         uiState,
         panelId: "take-panel",
         expandedPanelId: "expanded-panel",
-        onToggleDetails() {},
-        onToggleExpanded() {},
-        onToggleOriginal() {},
+        onToggle() {},
         onClose() {},
         onPinAutoSetup() {},
       }),
@@ -494,13 +492,13 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     const scopeA = "fox:7"
     const scopeB = "fox:8"
     const expanded = reduceTakeDetailsUiState(createTakeDetailsUiState(scopeA), {
-      type: "toggle_expanded",
+      type: "toggle",
+      panel: "expanded",
       scope: scopeA,
     })
-    assert.equal(expanded.mode, "expanded")
+    assert.equal(expanded.panel, "expanded")
 
     const expandedHtml = renderView(expanded)
-    assert.match(expandedHtml, /data-expanded-open="true"/)
     assert.match(expandedHtml, /data-detail-section="enhanced-prompt"/)
     assert.match(expandedHtml, /A solitary red fox pauses along a wet cobblestone Kyoto alley/)
     assert.match(expandedHtml, /aria-label="Copy expanded prompt"/)
@@ -510,12 +508,12 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
 
     // Opening Take details closes Expanded prompt and preserves Model / LoRA / Seed / Pin setup / Negative prompt without duplicating Original prompt.
     const detailsOpen = reduceTakeDetailsUiState(expanded, {
-      type: "toggle_details",
+      type: "toggle",
+      panel: "details",
       scope: scopeA,
     })
-    assert.equal(detailsOpen.mode, "details")
+    assert.equal(detailsOpen.panel, "details")
     const detailsHtml = renderView(detailsOpen)
-    assert.match(detailsHtml, /data-open="true"/)
     assert.doesNotMatch(detailsHtml, /data-detail-section="enhanced-prompt"/)
     assert.match(detailsHtml, /Pin setup/)
     assert.match(detailsHtml, /data-detail-row="model"/)
@@ -528,25 +526,22 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     const onTakeB = reduceTakeDetailsUiState(expanded, { type: "sync_scope", scope: scopeB })
     assert.deepEqual(onTakeB, {
       scope: scopeB,
-      mode: "closed",
-      originalExpanded: false,
+      panel: null,
     })
     const backOnTakeA = reduceTakeDetailsUiState(onTakeB, { type: "sync_scope", scope: scopeA })
     assert.deepEqual(backOnTakeA, {
       scope: scopeA,
-      mode: "closed",
-      originalExpanded: false,
+      panel: null,
     })
     assert.deepEqual(resolveTakeDetailsUiState(backOnTakeA, scopeA), {
       scope: scopeA,
-      mode: "closed",
-      originalExpanded: false,
+      panel: null,
     })
     const roundTripHtml = renderView(backOnTakeA)
     assert.doesNotMatch(roundTripHtml, /data-detail-section="enhanced-prompt"/)
   })
 
-  it("omits Expanded prompt toggle when enhancedPrompt is null, handles 110+ char truncation, and collapses originalExpanded when opening a popover", () => {
+  it("omits Expanded prompt toggle when enhancedPrompt is null, handles 110+ char truncation, and opens one panel at a time", () => {
     const mediumLongOriginal = "A".repeat(120)
     assert.equal(isLongOriginalPrompt(mediumLongOriginal), true)
     assert.equal(isLongOriginalPrompt("Short prompt"), false)
@@ -562,31 +557,25 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     assert.doesNotMatch(html, /data-expanded-prompt-toggle/)
 
     const expandedOriginal = reduceTakeDetailsUiState(createTakeDetailsUiState(scope), {
-      type: "toggle_original",
+      type: "toggle",
+      panel: "original",
       scope,
     })
-    assert.equal(expandedOriginal.originalExpanded, true)
+    assert.equal(expandedOriginal.panel, "original")
     const expandedOriginalHtml = renderView(expandedOriginal, {
       ...sampleDetails,
       originalPrompt: mediumLongOriginal,
       enhancedPrompt: null,
     })
     assert.match(expandedOriginalHtml, /Show less/)
-    assert.match(expandedOriginalHtml, /data-original-expanded="true"/)
+    assert.match(expandedOriginalHtml, /data-detail-section="whole-prompt"/)
 
-    // Opening a popover collapses originalExpanded to preserve viewport headroom.
+    // One panel at a time.
     const openedDetails = reduceTakeDetailsUiState(expandedOriginal, {
-      type: "toggle_details",
+      type: "toggle",
+      panel: "details",
       scope,
     })
-    assert.equal(openedDetails.mode, "details")
-    assert.equal(openedDetails.originalExpanded, false)
-
-    const openedExpanded = reduceTakeDetailsUiState(expandedOriginal, {
-      type: "toggle_expanded",
-      scope,
-    })
-    assert.equal(openedExpanded.mode, "expanded")
-    assert.equal(openedExpanded.originalExpanded, false)
+    assert.equal(openedDetails.panel, "details")
   })
 })
