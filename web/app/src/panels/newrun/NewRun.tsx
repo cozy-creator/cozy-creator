@@ -7,7 +7,7 @@ import { useProjectId, useTo } from "../../app/Shell"
 import type { AskedPrompt, RunRequest, Submitted, Target } from "../../api/calcifer"
 import type { TargetInterface, TargetRequest } from "../../types"
 import { say } from "../../ui/notes"
-import { Failure } from "../common"
+import { AsWritten, Failure, useRewriterSetting } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { DropZone, FileRow, useFiles } from "../FileDrop"
 import { shown } from "../format"
@@ -80,7 +80,11 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
   const [lane, setLane] = useState("")
   const wasPlain = asked?.rewriter === "off"
   const [plain, setPlain] = useState(wasPlain)
-  const rewriter = plain ? "off" : wasPlain ? undefined : asked?.rewriter
+  // One the run named itself: it rewrites with Settings off too, and for a package that has no prompt guide.
+  const own = wasPlain ? undefined : asked?.rewriter
+  const rewritable = resolved.rewrites || typedOf(asked).length > 0
+  const settingsOff = useRewriterSetting() === "off" && rewritable && !own
+  const rewriter = plain || settingsOff ? "off" : own
   const [switchNote, setSwitchNote] = useState("")
   const initialValues = useMemo(() => JSON.stringify(startInput ?? {}), [startInput])
   const hasUnsentInput =
@@ -214,11 +218,7 @@ function Asking({ target, resolved, id, startInput, asked }: { target: string; r
           <p className="muted">Fields the function doesn't take are dropped, with a warning on the run.</p>
         </>
       )}
-      {(asked?.rewriter || typedOf(asked).length > 0) && (
-        <label className="row center">
-          <input type="checkbox" checked={!plain} onChange={(event) => setPlain(!event.target.checked)} /> Rewrite the prompt before it runs
-        </label>
-      )}
+      {rewritable && <AsWritten checked={rewriter === "off"} fixed={settingsOff} onChange={setPlain} />}
       <details className="sect">
         <summary>Models and precision</summary>
         <div className="stack">

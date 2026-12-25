@@ -3802,6 +3802,10 @@ contract?: string | null,
  */
 request?: JsonValue | null,
 /**
+ * Whether a run of the named function has its prompt rewritten first, unless Settings or the run say otherwise.
+ */
+rewrites?: boolean,
+/**
  * Commands to run next.
  */
 next?: Array<string>, };

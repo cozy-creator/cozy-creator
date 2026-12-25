@@ -319,6 +319,9 @@ pub struct Target {
     /// The named function's request schema (`--describe --json`), with the release and why when it is a published one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<serde_json::Value>,
+    /// Whether a run of the named function has its prompt rewritten first, unless Settings or the run say otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrites: bool,
     /// Commands to run next.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
