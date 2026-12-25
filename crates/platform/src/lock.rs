@@ -71,6 +71,7 @@ impl LockFile {
             if self.taken()? {
                 return Ok(None);
             }
+            std::thread::yield_now();
         }
     }
 

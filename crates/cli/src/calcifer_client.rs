@@ -209,14 +209,10 @@ impl Client {
 
     /// What this home's lock says of its Calcifer, starting nothing.
     pub(crate) fn lock_state(&self) -> Lock {
-        let path = self.0.home.calcifer_lock();
-        if !path.exists() {
-            return Lock::Free;
-        }
         let alive = |pid: u32| {
             process::Birth::of(pid).and_then(|birth| birth.state()).is_ok_and(|s| s != process::State::Gone)
         };
-        let lock = LockFile::new(&path);
+        let lock = LockFile::new(self.0.home.calcifer_lock());
         if matches!(lock.taken(), Ok(false)) {
             return Lock::Free;
         }

@@ -46,11 +46,7 @@ where
 
 /// The Calcifer running on this computer, if one is.
 pub(crate) fn discover_calcifer_holder() -> Option<Holder> {
-    let path: PathBuf = api::config::load().ok()?.home.calcifer_lock();
-    if !path.exists() {
-        return None;
-    }
-    let lock = LockFile::new(&path);
+    let lock = LockFile::new(api::config::load().ok()?.home.calcifer_lock());
     if matches!(lock.taken(), Ok(false)) {
         return None;
     }
