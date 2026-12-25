@@ -40,7 +40,8 @@ use crate::exec::planner::{
 };
 use crate::exec::schedule_opt::{
     F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
+    estimate_full_resident_decode_scratch, ggml_weight_encoding_type, is_scratch_in_ptr_consumer, overwrites_unread,
+    ranges_overlap, reads_raw_while_writing, weight_dense_dtype,
 };
 use crate::exec::ulysses::plan_graph_ulysses;
 use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
@@ -2006,6 +2007,33 @@ fn verify_segment_opts(
             })
         };
 
+        // A merged step reads values the graph is already done with, so their place may be the step's own
+        // result. `scratch` is what it needs outside the arena not to use its workspace.
+        let keeps_unread = |op_i: usize, input: ArenaSlice, scratch: Option<(u64, u64)>, pass: &str| {
+            let ScheduleOp::ComputeNode {
+                output_slices,
+                workspace_slice,
+                ..
+            } = &plan.schedule[op_i]
+            else {
+                return Ok(());
+            };
+            let in_scratch = scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
+            let results = output_slices
+                .iter()
+                .map(|(v, s)| opt.alias_slice.get(v).copied().unwrap_or(*s));
+            if results
+                .chain(workspace_slice.filter(|_| !in_scratch))
+                .any(|out| overwrites_unread(out, input, false))
+            {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.{pass}[{op_i}]"),
+                    detail: "its result or workspace lies over what it still reads".to_owned(),
+                });
+            }
+            Ok(())
+        };
+
         // Check every alias slice is backed and never aliases a graph output or graph input.
         for (&val, slice) in &opt.alias_slice {
             if graph_outputs.contains(&val) || graph_inputs.contains(&val) {
@@ -2077,6 +2105,9 @@ fn verify_segment_opts(
             }
             for &c_op in &spec.consumer_ops {
                 let _ = node_at(c_op)?;
+                for &(_, input) in &spec.input_vals {
+                    keeps_unread(c_op, input, act_quant_layout(spec.m, spec.k), "fused_act_prologues")?;
+                }
                 if opt.split_linear_in.contains_key(&c_op)
                     || opt.swiglu_linear_out.contains_key(&c_op)
                     || opt.fused_mod_quant.contains_key(&c_op)
@@ -2094,6 +2125,15 @@ fn verify_segment_opts(
         // Check Pass A/C slices fit in arena backing.
         for (&op_i, slice) in &opt.fused_gn_silu {
             let _ = node_at(op_i)?;
+            if let ScheduleOp::ComputeNode { input_slices, .. } = &plan.schedule[op_i]
+                && let Some((v, raw)) = input_slices.first()
+                && overwrites_unread(*slice, *opt.alias_slice.get(v).unwrap_or(raw), true)
+            {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.fused_gn_silu[{op_i}]"),
+                    detail: "its result lies over the input it still reads".to_owned(),
+                });
+            }
             let _ = check_slice_in_backing(
                 slice,
                 arena_backing_bytes,
@@ -2103,8 +2143,9 @@ fn verify_segment_opts(
         for &op_i in opt.split_linear_in.keys() {
             let _ = node_at(op_i)?;
         }
-        for (&op_i, (h_slice, _, _)) in &opt.swiglu_linear_out {
+        for (&op_i, (h_slice, rows, ff)) in &opt.swiglu_linear_out {
             let _ = node_at(op_i)?;
+            keeps_unread(op_i, *h_slice, act_quant_layout(*rows, *ff), "swiglu_linear_out")?;
             let _ = check_slice_in_backing(
                 h_slice,
                 arena_backing_bytes,
@@ -3181,9 +3222,28 @@ fn verify_decode_fusions(
     for (&op_silu, cp) in &df.fused_ssm_conv {
         let sub = format!("fused_ssm_conv[{op_silu}]");
         claim_anchor(op_silu, &sub)?;
-        let (n_silu, _, _, _, _, _) = compute_at(op_silu, &sub)?;
+        let (n_silu, _, _, outs_silu, _, _) = compute_at(op_silu, &sub)?;
         if !matches!(n_silu.op, OpKind::Elementwise(ElementwiseOp::Silu)) {
             return Err(err(&sub, "anchor is not Silu".to_owned()));
+        }
+        if reads_raw_while_writing(cp.seq_len, cp.dtype)
+            && cp.depends_on_sibling_op.is_none()
+            && !cp.requires_direct_inputs.contains(&cp.raw_val)
+            && [Some(outs_silu[0].1), cp.hist_out_slice]
+                .into_iter()
+                .flatten()
+                .any(|out| overwrites_unread(out, cp.raw_slice, false))
+        {
+            return Err(err(
+                &sub,
+                "it writes over the rows it still reads".to_owned(),
+            ));
+        }
+        if cp.op_slice_next.is_some_and(|op_sl| op_sl > op_silu) {
+            return Err(err(
+                &sub,
+                "the next history has no place yet when it is written".to_owned(),
+            ));
         }
         if !(cp.op_cat < cp.op_conv && cp.op_conv < op_silu) {
             return Err(err(
@@ -3319,6 +3379,21 @@ fn verify_decode_fusions(
                 &sub,
                 "anchor op kind does not match a_log_from_neg_ssm_a".to_owned(),
             ));
+        }
+        // Shorter types are read into scratch before anything is written.
+        if dp.act_dtype == DType::F32 {
+            let read = [(Some(dp.alpha_val), Some(dp.alpha_slice)), (dp.beta_in_val, dp.beta_in_slice)];
+            for input in read.into_iter().filter_map(|(v, s)| {
+                s.filter(|_| v.is_some_and(|v| !dp.requires_direct_inputs.contains(&v)))
+            }) {
+                if [Some(dp.gate_out_slice), dp.beta_out_slice]
+                    .into_iter()
+                    .flatten()
+                    .any(|out| overwrites_unread(out, input, false))
+                {
+                    return Err(err(&sub, "a result lies over an input".to_owned()));
+                }
+            }
         }
         let _ = check_input_in_backing(
             &dp.alpha_slice,
@@ -3518,17 +3593,38 @@ fn verify_decode_fusions(
         if gdn.op_gdn != op_gdn {
             return Err(err(&sub, "key != op_gdn".to_owned()));
         }
-        let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) else {
-            return Err(err(
-                &sub,
-                "op_sib missing from fused_sibling_linear".to_owned(),
-            ));
-        };
-        if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
-            return Err(err(
-                &sub,
-                "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
-            ));
+        if let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) {
+            if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
+                return Err(err(
+                    &sub,
+                    "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
+                ));
+            }
+            for m in &sib.members {
+                if !gdn.f32_val_slots.iter().any(|&(v, _)| v == m.out_val) {
+                    return Err(err(
+                        &sub,
+                        format!(
+                            "sibling output {} is kept in F32 but has no slot",
+                            m.out_val
+                        ),
+                    ));
+                }
+            }
+        } else {
+            if df.skip_ops.contains(&gdn.op_sib) {
+                return Err(err(&sub, "op_sib runs in another launch".to_owned()));
+            }
+            let (n_lin, _, _, outs_lin, _, _) = compute_at(gdn.op_sib, &sub)?;
+            let wide = (outs_lin[0].0, F32DecodeSlot::Lin(0));
+            if !matches!(&n_lin.op, OpKind::Linear { weight, bias: None, .. } if weight.encoding.is_ggml())
+                || !gdn.f32_val_slots.contains(&wide)
+            {
+                return Err(err(
+                    &sub,
+                    "op_sib must be a sibling slab or one GGML Linear held at Lin(0)".to_owned(),
+                ));
+            }
         }
         let Some(cp) = df.fused_ssm_conv.get(&gdn.op_conv_silu) else {
             return Err(err(
@@ -3597,7 +3693,10 @@ fn verify_decode_fusions(
                 OpKind::Slice { .. }
                     | OpKind::RmsNorm { .. }
                     | OpKind::Elementwise(
-                        ElementwiseOp::Scale(_) | ElementwiseOp::Silu | ElementwiseOp::Mul
+                        ElementwiseOp::Scale(_)
+                            | ElementwiseOp::Silu
+                            | ElementwiseOp::Sigmoid
+                            | ElementwiseOp::Mul
                     )
                     | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }

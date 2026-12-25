@@ -25,8 +25,9 @@ use std::thread::Thread;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
 use strassen::prelude::{
-    DraftPolicy, GenerateOptions, Sampling, ple_ngram_hash_exact_u64,
+    DraftPolicy, GenerateOptions, Sampling,
 };
+use qwen_lm::qwen4::ple_ngram_hash_exact_u64;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use qwen_lm::qwen4::{Qwen4Config, Qwen4PleConfig, Qwen4QsaConfig};
@@ -410,6 +411,9 @@ fn populate_qwen4_store(cfg: &Qwen4Config) -> (Arc<CheckpointWeightStore>, TinyQ
         store.insert_f32(slot, format!("blk.{m}.nextn.enorm.weight"), [d], &vec![1.0; d]).unwrap();
         store.insert_f32(slot, format!("blk.{m}.nextn.hnorm.weight"), [hc_dim], &vec![1.0; hc_dim]).unwrap();
         store.insert_f32(slot, format!("blk.{m}.nextn.eh_proj.weight"), [d, 2 * d], &det_w(91, d * 2 * d, 0.02)).unwrap();
+        store.insert_f32(slot, format!("blk.{m}.nextn.hc_head_norm.weight"), [hc_dim], &w.out_hc_norm).unwrap();
+        store.insert_f32(slot, format!("blk.{m}.nextn.hc_head_down.weight"), [lr, hc_dim], &det_w(92, lr * hc_dim, 0.02)).unwrap();
+        store.insert_f32(slot, format!("blk.{m}.nextn.hc_head_up.weight"), [hc_dim, lr], &det_w(93, hc_dim * lr, 0.02)).unwrap();
         store.insert_f32(slot, format!("blk.{m}.hc_attn_norm.weight"), [hc_dim], &w.hc_attn_norm[1]).unwrap();
         store.insert_f32(slot, format!("blk.{m}.hc_attn_down_inject.weight"), [lr + hc, hc_dim], &w.hc_attn_di[1]).unwrap();
         store.insert_f32(slot, format!("blk.{m}.hc_attn_up.weight"), [hc_dim, lr], &w.hc_attn_up[1]).unwrap();
@@ -990,4 +994,18 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
     for out in [&mtp_out, &auto_out] {
         assert!(out.usage.drafted > 0, "a model with a draft head drafts");
     }
+
+    // 3. The head drafts with its own final mix, not with the model's.
+    let (store, _) = populate_qwen4_store(&cfg);
+    let hc_dim = cfg.hc_count * cfg.hidden_size;
+    store.insert_f32("qwen4", "blk.2.nextn.hc_head_norm.weight", [hc_dim], &vec![f32::NAN; hc_dim]).unwrap();
+    let mut session = open_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen4", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen4", make_tokenizer())
+        .with_speculative_vram_headroom_bytes(Some(4 << 30));
+    let broken = with_request(&mut host, |req| block_on(user_pkg::run_generate_ids(req, &prompt, &opts_mtp)));
+    assert!(broken.is_err(), "{:?}", broken.map(|out| out.tokens));
 }

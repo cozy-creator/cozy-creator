@@ -1,10 +1,10 @@
-//! Typed benchmark manifests, tracks, evaluation lanes, and model catalog.
+//! Typed benchmark manifests, tracks, evaluation lanes, and manifest-driven model catalog.
 //!
 //! Ships with:
-//! - [`default_model_catalog`]: primary Cozy image models (including `hidream-o1`), fast/base and
-//!   80 GB class (`hunyuan-image-3`) variants, plus all 6 Cozy video / AV / world / VSR models
-//!   (`minimax-h3`, `ltx-2.5`, `kandinsky-6`, `hy-nomas`, `orbit`, `relayvsr`), all verified
-//!   against `crates/api/builtins/*.json`.
+//! - [`default_model_catalog`]: projected directly from active servable built-in packages in
+//!   `api::builtins` (`b.servable().is_ok()`), keeping `cozy-eval` in lockstep with workspace
+//!   model crates (`minimax-h3`, `orbit`, `minimax-h3-image`, `p-h3-image`, `qwen-image-2`,
+//!   `flux.3-klein`, `birefnet`, `upscale-models`/`upscale-dat2`, `qwen3`, `qwen3.5`, `qwen4`).
 //! - [`resolve_hub_dataset`]: pulls, verifies, and materializes TensorHub benchmark datasets
 //!   (`--dataset <org/name[@rev]>`) into the local dataset CAS.
 
@@ -79,29 +79,32 @@ impl EvalTrack {
     }
 }
 
-/// Output media modality produced by a model (`image` -> `.png`, `video` -> `.mp4`).
+/// Output media modality produced by a model (`image` -> `.png`, `video` -> `.mp4`, `text` -> `.txt`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelModality {
     #[default]
     Image,
     Video,
+    Text,
 }
 
 impl ModelModality {
-    /// Canonical lowercase modality slug (`"image"` or `"video"`).
+    /// Canonical lowercase modality slug (`"image"`, `"video"`, or `"text"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Image => "image",
             Self::Video => "video",
+            Self::Text => "text",
         }
     }
 
-    /// Canonical output file extension (`"png"` or `"mp4"`).
+    /// Canonical output file extension (`"png"`, `"mp4"`, or `"txt"`).
     pub fn output_extension(self) -> &'static str {
         match self {
             Self::Image => "png",
             Self::Video => "mp4",
+            Self::Text => "txt",
         }
     }
 }
@@ -119,7 +122,7 @@ pub enum PromptStyle {
     /// Standard top-level string/prompt field named by `ModelSpec::prompt_field` (`"prompt"`).
     #[default]
     Field,
-    /// Model accepts no text prompt field (e.g. `relayvsr/upscale`).
+    /// Model accepts no text prompt field (e.g. `birefnet/remove_background`, `upscale-models/upscale_image`).
     None,
 }
 
@@ -130,13 +133,17 @@ pub enum ReferenceStyle {
     /// Calcifer inline `references: [{ name: "ref1", image: "<path>" }]` bound to `<ref1>` in prompts.
     #[default]
     InlineReferences,
-    /// Explicit `pictures: [{ name: "ref1", image: "<path>" }]` list (`hunyuan-image-3`).
+    /// Explicit `pictures: [{ name: "ref1", image: "<path>" }]` list.
     Pictures,
     /// Video I2V `first_frame: "<path>"` (and inline `references` when `<ref1>` is referenced in a `Prompt` field).
     FirstFrame,
-    /// Video-to-video / VSR `video: "<path>"` input (`relayvsr/upscale`).
+    /// Single-image input `image: "<path>"` with no denoise/prompt (e.g. `birefnet`, `upscale-models`).
+    ImageInput,
+    /// Multi-image list `images: ["<path>", ...]` (e.g. VLM/LLM `qwen3/ask`, `qwen3.5/ask`, `qwen4/ask`).
+    ImagesList,
+    /// Video-to-video / VSR `video: "<path>"` input.
     VideoInput,
-    /// Img2img `image: "<path>"` + `strength` without prompt `references` (`anima/generate` after cr-356).
+    /// Img2img `image: "<path>"` + `denoise` without prompt `references`.
     Img2Img,
 }
 
@@ -515,11 +522,11 @@ fn is_false(v: &bool) -> bool {
 /// Verified Cozy CLI target and payload schema specification for one model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
-    /// Short model key used in CLI flags and output folders (e.g. `"flux-3-klein"`).
+    /// Short model key used in CLI flags and output folders (e.g. `"flux.3-klein"`).
     pub name: String,
     /// Cozy `cozy run <target>` entrypoint (e.g. `"flux.3-klein/generate_turbo"`).
     pub target: String,
-    /// Output media modality (`image` -> `.png`, `video` -> `.mp4`).
+    /// Output media modality (`image` -> `.png`, `video` -> `.mp4`, `text` -> `.txt`).
     #[serde(default)]
     pub modality: ModelModality,
     /// How the text prompt is encoded into the request payload.
@@ -531,10 +538,10 @@ pub struct ModelSpec {
     /// How reference media (`image` / `video`) is encoded into the request payload.
     #[serde(default)]
     pub reference_style: ReferenceStyle,
-    /// Whether this model requires an input reference image to run (e.g. `orbit/orbit`).
+    /// Whether this model requires an input reference image to run (e.g. `orbit/orbit`, `birefnet`).
     #[serde(default)]
     pub requires_reference: bool,
-    /// Whether this model produces native synchronized audio (e.g. `minimax-h3`, `ltx-2.5`, `kandinsky-6`).
+    /// Whether this model produces native synchronized audio (e.g. `minimax-h3`).
     #[serde(default)]
     pub supports_audio: bool,
     /// Whether the model accepts `duration_s` directly in the top-level request payload.
@@ -558,12 +565,15 @@ pub struct ModelSpec {
     /// Whether Track 3 (`edit`) instruction-based image editing is supported by this model.
     #[serde(default = "default_true")]
     pub supports_edit: bool,
-    /// Whether Track 3 (`edit`) should also populate img2img `image` + `strength`.
+    /// Whether Track 3 (`edit`) should also populate img2img `image` + `denoise`.
     #[serde(default)]
     pub edit_use_img2img: bool,
     /// Default img2img denoise strength when `edit_use_img2img` is true.
     #[serde(default = "default_edit_strength")]
     pub edit_strength: f32,
+    /// Whether the model accepts `seed`.
+    #[serde(default = "default_true")]
+    pub supports_seed: bool,
     /// Whether the model accepts `aspect_ratio`.
     #[serde(default = "default_true")]
     pub supports_aspect_ratio: bool,
@@ -576,7 +586,7 @@ pub struct ModelSpec {
     /// Optional maximum megapixels clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub megapixels_max: Option<f32>,
-    /// Whether this model belongs to the 11-model primary Cozy image suite.
+    /// Whether this model is a primary catalog entry (false for secondary entrypoint variants).
     #[serde(default = "default_true")]
     pub primary: bool,
     /// Human-readable operational notes.
@@ -617,12 +627,211 @@ impl ModelSpec {
             supports_edit: true,
             edit_use_img2img: false,
             edit_strength: 0.75,
+            supports_seed: true,
             supports_aspect_ratio: true,
             supports_megapixels: true,
             megapixels_min: None,
             megapixels_max: None,
             primary: true,
             notes: String::new(),
+        }
+    }
+
+    /// Project a [`ModelSpec`] directly from an authoritative `api::builtins::BuiltinPackage`
+    /// and one of its [`api::interface::Callable`] entrypoints.
+    pub fn from_builtin_callable(
+        builtin: &api::builtins::BuiltinPackage,
+        callable: &api::interface::Callable,
+        name: impl Into<String>,
+        primary: bool,
+    ) -> Self {
+        use api::interface::{Type, Wire};
+
+        let result_fields = &callable.result.fields;
+        let modality = if result_fields
+            .iter()
+            .any(|f| f.name == "video" || f.ty.media().is_some_and(|(k, _)| k == "video"))
+        {
+            ModelModality::Video
+        } else if result_fields
+            .iter()
+            .any(|f| f.name == "image" || f.ty.media().is_some_and(|(k, _)| k == "image"))
+        {
+            ModelModality::Image
+        } else {
+            ModelModality::Text
+        };
+
+        let prompt_field_decl = callable.field("prompt");
+        let (prompt_style, prompt_field) = match prompt_field_decl {
+            Some(_) => (PromptStyle::Field, "prompt".to_owned()),
+            None => (PromptStyle::None, String::new()),
+        };
+
+        let prompt_spec = prompt_field_decl.and_then(|f| match f.ty.plain() {
+            Type::Prompt(spec) => Some(spec),
+            _ => None,
+        });
+        let has_video_input = callable.field("video").is_some_and(|f| {
+            matches!(
+                f.ty.plain(),
+                Type::Asset(k) | Type::Media { kind: k, .. } if k == "video"
+            )
+        });
+        let image_field = callable.field("image").filter(|f| {
+            matches!(
+                f.ty.plain(),
+                Type::Asset(k) | Type::Media { kind: k, .. } if k == "image"
+            )
+        });
+        let images_list_field = callable
+            .field("images")
+            .filter(|f| f.ty.media().is_some_and(|(k, is_list)| k == "image" && is_list));
+        let has_pictures = callable.field("pictures").is_some();
+        let has_first_frame = callable.field("first_frame").is_some();
+
+        let (reference_style, requires_reference, edit_use_img2img) = if has_video_input {
+            let req = callable
+                .field("video")
+                .is_some_and(|f| f.wire == Wire::Required);
+            (ReferenceStyle::VideoInput, req, false)
+        } else if has_pictures {
+            let req = callable
+                .field("pictures")
+                .is_some_and(|f| f.wire == Wire::Required);
+            (ReferenceStyle::Pictures, req, false)
+        } else if has_first_frame && modality == ModelModality::Video {
+            let req = callable
+                .field("first_frame")
+                .is_some_and(|f| f.wire == Wire::Required);
+            (ReferenceStyle::FirstFrame, req, false)
+        } else if let Some(img_f) = image_field
+            && prompt_spec.is_none()
+        {
+            let req = img_f.wire == Wire::Required;
+            if prompt_style == PromptStyle::None {
+                (ReferenceStyle::ImageInput, req, false)
+            } else {
+                (ReferenceStyle::Img2Img, req, callable.field("denoise").is_some())
+            }
+        } else if let Some(imgs_f) = images_list_field
+            && prompt_spec.is_none()
+        {
+            let req = imgs_f.wire == Wire::Required;
+            (ReferenceStyle::ImagesList, req, false)
+        } else {
+            let req = prompt_spec.and_then(|p| p.min).unwrap_or(0) > 0;
+            (ReferenceStyle::InlineReferences, req, false)
+        };
+
+        let supports_edit = modality == ModelModality::Image
+            && (prompt_spec.is_some_and(|p| p.kinds.iter().any(|k| k == "image"))
+                || has_pictures
+                || edit_use_img2img);
+
+        let supports_audio = callable.field("audio").is_some()
+            || prompt_spec.is_some_and(|p| p.kinds.iter().any(|k| k == "audio"))
+            || callable
+                .models
+                .iter()
+                .chain(callable.calls.iter().flat_map(|c| &c.models))
+                .any(|slot| {
+                    slot.param.contains("audio")
+                        || slot.fetched_components().iter().any(|c| c.contains("audio"))
+                });
+
+        let duration_field = callable.field("duration_s");
+        let supports_duration_s = duration_field.is_some();
+        let default_duration_s = duration_field.and_then(|f| {
+            f.default
+                .as_ref()
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|x| x.round().max(1.0) as u64)))
+                .map(|v| v as u32)
+        });
+
+        let supports_seed = callable.field("seed").is_some();
+        let supports_aspect_ratio = callable.field("aspect_ratio").is_some();
+
+        let mp_field = callable.field("megapixels");
+        let supports_megapixels = mp_field.is_some();
+        let (megapixels_min, megapixels_max) = match mp_field {
+            Some(f) => {
+                let mut min_mp = f.constraints.ge.map(|v| v as f32);
+                if let Some(gt) = f.constraints.gt {
+                    let strict_floor = (gt as f32 + 0.25).max(0.25);
+                    min_mp = Some(min_mp.map_or(strict_floor, |m| m.max(strict_floor)));
+                }
+                let mut max_mp = f.constraints.le.map(|v| v as f32);
+                if let Some(lt) = f.constraints.lt {
+                    let strict_ceil = (lt as f32 - 0.25).max(0.25);
+                    max_mp = Some(max_mp.map_or(strict_ceil, |m| m.min(strict_ceil)));
+                }
+                if let Type::Literal(lits) = f.ty.plain() {
+                    let nums: Vec<f32> = lits
+                        .iter()
+                        .filter_map(|lit| {
+                            lit.as_f64()
+                                .or_else(|| lit.as_str().and_then(|s| s.parse::<f64>().ok()))
+                                .map(|x| x as f32)
+                        })
+                        .collect();
+                    if let Some(lo) = nums.iter().copied().reduce(f32::min) {
+                        min_mp = Some(min_mp.map_or(lo, |m| m.max(lo)));
+                    }
+                    if let Some(hi) = nums.iter().copied().reduce(f32::max) {
+                        max_mp = Some(max_mp.map_or(hi, |m| m.min(hi)));
+                    }
+                }
+                if let Some(canvas) = builtin.spec.canvas {
+                    let cap = canvas.max_mp as f32;
+                    max_mp = Some(max_mp.map_or(cap, |m| m.min(cap)));
+                }
+                (min_mp, max_mp)
+            }
+            None => (None, None),
+        };
+
+        let mut extra_inputs = BTreeMap::new();
+        if modality == ModelModality::Video
+            && callable
+                .field("turbo")
+                .and_then(|f| f.default.as_ref())
+                == Some(&serde_json::Value::Bool(true))
+        {
+            extra_inputs.insert("turbo".to_owned(), serde_json::Value::Bool(true));
+        }
+
+        let notes = if !callable.description.trim().is_empty() {
+            callable.description.trim().to_owned()
+        } else {
+            builtin.summary.to_owned()
+        };
+
+        Self {
+            name: name.into(),
+            target: format!("{}/{}", builtin.shown(), callable.name),
+            modality,
+            prompt_style,
+            prompt_field,
+            reference_style,
+            requires_reference,
+            supports_audio,
+            supports_duration_s,
+            default_duration_s,
+            model_overrides: BTreeMap::new(),
+            lora_overrides: Vec::new(),
+            extra_inputs,
+            track_overrides: BTreeMap::new(),
+            supports_edit,
+            edit_use_img2img,
+            edit_strength: 0.75,
+            supports_seed,
+            supports_aspect_ratio,
+            supports_megapixels,
+            megapixels_min,
+            megapixels_max,
+            primary,
+            notes,
         }
     }
 
@@ -650,10 +859,14 @@ impl ModelSpec {
             return false;
         }
         match self.modality {
-            ModelModality::Image => {
-                !(item.track == EvalTrack::ReferenceIdentity
-                    && self.reference_style == ReferenceStyle::Img2Img)
-            }
+            ModelModality::Image => match self.reference_style {
+                ReferenceStyle::ImageInput => item.reference_path().is_some(),
+                ReferenceStyle::Img2Img => {
+                    item.track != EvalTrack::ReferenceIdentity
+                        && (!self.requires_reference || item.reference_path().is_some())
+                }
+                _ => !self.requires_reference || item.reference_path().is_some(),
+            },
             ModelModality::Video => match self.reference_style {
                 ReferenceStyle::VideoInput => item.video_path().is_some(),
                 _ if self.requires_reference => {
@@ -661,6 +874,7 @@ impl ModelSpec {
                 }
                 _ => item.video_path().is_none(),
             },
+            ModelModality::Text => false,
         }
     }
 
@@ -1120,201 +1334,105 @@ pub fn resolve_hub_dataset(
     ))
 }
 
-/// Canonical catalog of Cozy image models (12 primary + turbo/base & 80 GB class variants) and
-/// all 6 Cozy video / AV / world / VSR models, verified against `crates/api/builtins/*.json`.
-pub fn default_model_catalog() -> Vec<ModelSpec> {
-    // `keep_unchanged` is retired; `EvalTrack::ImageEdit` drives automatic smart pixel
-    // preservation via `<edit:ref1>` + `"role": "edit"`.
-    let mut qwen = ModelSpec::standard("qwen-image-2", "qwen-image-2/generate");
-    qwen.megapixels_min = Some(1.0);
-    qwen.megapixels_max = Some(4.0);
-    qwen.notes = "Qwen-Image-2.1 40-step base; megapixels in {1,2,4}".to_owned();
-
-    let mut flux3 = ModelSpec::standard("flux-3-klein", "flux.3-klein/generate_turbo");
-    flux3.notes = "FLUX.3 Klein 16-step distilled (canvas default)".to_owned();
-
-    let mut flux2 = ModelSpec::standard("flux-2-klein-4b", "flux-2/generate").with_model_override(
-        "model",
-        "black-forest-labs/flux-2-klein-4b@0.1.0",
-    );
-    flux2.notes = "FLUX.2 Klein 4B via explicit --model override on flux-2/generate".to_owned();
-
-    let mut fibo2 = ModelSpec::standard("fibo-2", "fibo-2/generate");
-    fibo2.notes = "Fibo 2.0 Dev 50-step CFG 5".to_owned();
-
-    let mut ph3 = ModelSpec::standard("p-h3-image", "p-h3-image/generate");
-    ph3.megapixels_min = Some(1.0);
-    ph3.megapixels_max = Some(16.0);
-    ph3.notes = "P-H3-Image 8-step; uses `prompt` field".to_owned();
-
-    let mut minimax = ModelSpec::standard("minimax-h3-image", "minimax-h3-image/generate");
-    minimax.megapixels_min = Some(4.0);
-    minimax.megapixels_max = Some(20.0);
-    minimax.notes = "MiniMax-H3-Image 6-step; uses `prompt`, megapixels in [4, 20]".to_owned();
-
-    let mut moss = ModelSpec::standard("moss-image", "moss-image/generate");
-    moss.notes = "MOSS-Image; auto-loads chinoll/moss-image-edit LoRA when <ref1> is referenced"
-        .to_owned();
-
-    let mut krea2 = ModelSpec::standard("krea-2", "krea-2/generate");
-    krea2.notes = "Krea 2 Raw 52-step; auto-loads conradlocke/identity-edit when <ref1> is used"
-        .to_owned();
-
-    let mut sdxl = ModelSpec::standard("sdxl", "sdxl/generate");
-    sdxl.supports_edit = false;
-    sdxl.notes = "SDXL 1.0; T2I + Track 2 IP-Adapter/FaceID (no instruction-based ImageEdit)"
-        .to_owned();
-
-    let mut ideogram = ModelSpec::standard("ideogram-4-6", "ideogram-4-6/generate");
-    ideogram.notes = "Ideogram 4.6 dev 12-step CFG-free with Snapback".to_owned();
-
-    let mut anima = ModelSpec::standard("anima", "anima/generate");
-    anima.reference_style = ReferenceStyle::Img2Img;
-    anima.edit_use_img2img = true;
-    anima.edit_strength = 0.75;
-    anima.notes =
-        "Anima 1.0; T2I + Track 3 img2img image+strength (cr-356 dropped unwired prompt references)"
-            .to_owned();
-
-    let mut hidream = ModelSpec::standard("hidream-o1", "hidream-o1/generate");
-    hidream.reference_style = ReferenceStyle::Pictures;
-    hidream.notes =
-        "HiDream-O1-Image 50-step UniPC CFG 5.0; binds reference images via `pictures`".to_owned();
-
-    // Image variant & 80 GB class aliases (primary = false)
-    let mut hidream_turbo = ModelSpec::standard("hidream-o1-turbo", "hidream-o1/generate_turbo");
-    hidream_turbo.primary = false;
-    hidream_turbo.reference_style = ReferenceStyle::Pictures;
-    hidream_turbo.notes =
-        "HiDream-O1-Image-Dev 28-step distilled CFG-free; binds reference images via `pictures`"
-            .to_owned();
-
-    let mut hunyuan3 = ModelSpec::standard("hunyuan-image-3", "hunyuan-image-3/generate_turbo");
-    hunyuan3.primary = false;
-    hunyuan3.reference_style = ReferenceStyle::Pictures;
-    hunyuan3.supports_megapixels = false;
-    hunyuan3.notes = "HunyuanImage 3.0 Instruct-Distil 8-step (80 GB class, non-default); uses `pictures`, no megapixels"
-        .to_owned();
-
-    let mut hunyuan3_base = ModelSpec::standard("hunyuan-image-3-base", "hunyuan-image-3/generate");
-    hunyuan3_base.primary = false;
-    hunyuan3_base.reference_style = ReferenceStyle::Pictures;
-    hunyuan3_base.supports_megapixels = false;
-    hunyuan3_base.notes = "HunyuanImage 3.0 Instruct 50-step CFG 2.5 (80 GB class, non-default); uses `pictures`, no megapixels"
-        .to_owned();
-
-    let mut qwen_turbo = ModelSpec::standard("qwen-image-2-turbo", "qwen-image-2/generate_turbo");
-    qwen_turbo.primary = false;
-    qwen_turbo.megapixels_min = Some(1.0);
-    qwen_turbo.megapixels_max = Some(4.0);
-    qwen_turbo.notes = "Qwen-Image-2.1 4-step Fun Acc Turbo".to_owned();
-
-    let mut flux3_base = ModelSpec::standard("flux-3-klein-base", "flux.3-klein/generate");
-    flux3_base.primary = false;
-    flux3_base.notes = "FLUX.3 Klein 50-step Base with CFG 4".to_owned();
-
-    let mut flux2_9b = ModelSpec::standard("flux-2-klein-9b", "flux-2/generate")
-        .with_model_override("model", "black-forest-labs/flux-2-klein-9b@0.1.0");
-    flux2_9b.primary = false;
-    flux2_9b.notes = "FLUX.2 Klein 9B".to_owned();
-
-    let mut fibo2_turbo = ModelSpec::standard("fibo-2-turbo", "fibo-2/generate_turbo");
-    fibo2_turbo.primary = false;
-    fibo2_turbo.notes = "Fibo 2.0 Edit Turbo 4-step".to_owned();
-
-    let mut krea2_turbo = ModelSpec::standard("krea-2-turbo", "krea-2/generate_turbo");
-    krea2_turbo.primary = false;
-    krea2_turbo.notes = "Krea 2 Turbo 8-step".to_owned();
-
-    // Primary Video / AV / World / VSR models (primary = true, modality = Video)
-    let mut minimax_h3 = ModelSpec::video("minimax-h3", "minimax-h3/generate");
-    minimax_h3.reference_style = ReferenceStyle::FirstFrame;
-    minimax_h3.supports_audio = true;
-    minimax_h3.supports_duration_s = true;
-    minimax_h3.default_duration_s = Some(5);
-    minimax_h3
-        .extra_inputs
-        .insert("turbo".to_owned(), serde_json::json!(true));
-    minimax_h3.notes =
-        "MiniMax-H3 native AV video generator; uses single-field `prompt` + `duration_s` & optional `first_frame`"
-            .to_owned();
-
-    let mut ltx25 = ModelSpec::video("ltx-2.5", "ltx-2.5/generate");
-    ltx25.supports_audio = true;
-    ltx25.supports_duration_s = true;
-    ltx25.default_duration_s = Some(5);
-    ltx25
-        .extra_inputs
-        .insert("audio".to_owned(), serde_json::json!(true));
-    ltx25.notes = "LTX-2.5 Distilled two-stage 1080p AV video generator; T2V + `first_frame` I2V"
-        .to_owned();
-
-    let mut kandinsky6 = ModelSpec::video("kandinsky-6", "kandinsky-6/generate");
-    kandinsky6.supports_audio = true;
-    kandinsky6.supports_duration_s = true;
-    kandinsky6.default_duration_s = Some(5);
-    kandinsky6
-        .extra_inputs
-        .insert("audio".to_owned(), serde_json::json!(true));
-    kandinsky6.notes =
-        "Kandinsky 6.0 native 44.1 kHz AV video generator; T2V + `first_frame` I2V".to_owned();
-
-    let mut hy_nomas = ModelSpec::video("hy-nomas", "hy-nomas/generate");
-    hy_nomas.supports_aspect_ratio = false;
-    hy_nomas.supports_duration_s = true;
-    hy_nomas.default_duration_s = Some(5);
-    hy_nomas.notes =
-        "Hy-Nomas 8.55B 8-step 720p 24fps interactive world model; T2V + `first_frame` I2V"
-            .to_owned();
-
-    let mut orbit = ModelSpec::video("orbit", "orbit/orbit");
-    orbit.reference_style = ReferenceStyle::InlineReferences;
-    orbit.requires_reference = true;
-    orbit.supports_aspect_ratio = false;
-    orbit.notes = "ORB360 360-degree clockwise camera orbit video from `<ref1>` picture".to_owned();
-
-    let mut relayvsr = ModelSpec::video("relayvsr", "relayvsr/upscale");
-    relayvsr.prompt_style = PromptStyle::None;
-    relayvsr.prompt_field = String::new();
-    relayvsr.reference_style = ReferenceStyle::VideoInput;
-    relayvsr.requires_reference = true;
-    relayvsr
-        .extra_inputs
-        .insert("resolution".to_owned(), serde_json::json!("1080p"));
-    relayvsr.notes =
-        "RelayVSR 4x video super-resolution upscaler; takes `video` MP4 input".to_owned();
-
-    vec![
-        qwen,
-        flux3,
-        flux2,
-        fibo2,
-        ph3,
-        minimax,
-        moss,
-        krea2,
-        sdxl,
-        ideogram,
-        anima,
-        hidream,
-        minimax_h3,
-        ltx25,
-        kandinsky6,
-        hy_nomas,
-        orbit,
-        relayvsr,
-        hidream_turbo,
-        hunyuan3,
-        hunyuan3_base,
-        qwen_turbo,
-        flux3_base,
-        flux2_9b,
-        fibo2_turbo,
-        krea2_turbo,
-    ]
+/// Normalize a model name or built-in package alias (e.g. `"flux-3-klein"` -> `"flux.3-klein"`,
+/// `"flux-3-klein-base"` -> `"flux.3-klein-base"`, `"upscale-dat2"` -> `"upscale-models"`,
+/// `"qwen-4"` -> `"qwen4"`) using `api::builtins::find`.
+pub fn canonical_model_name(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    if let Some(builtin) = api::builtins::find(&norm) {
+        return builtin.shown();
+    }
+    for suffix in ["-turbo", "-base"] {
+        if let Some(stem) = norm.strip_suffix(suffix)
+            && let Some(builtin) = api::builtins::find(stem)
+        {
+            return format!("{}{suffix}", builtin.shown());
+        }
+    }
+    norm
 }
 
-/// Names of all primary Cozy models (image + video) in canonical catalog order.
+/// Select the primary eval entrypoint (and optional secondary variant `(suffix, callable_name)`)
+/// for an active servable built-in package by inspecting its parsed `cozy.package/1` interface.
+fn select_builtin_entrypoints<'a>(
+    builtin: &api::builtins::BuiltinPackage,
+    iface: &'a api::interface::Interface,
+) -> Option<(&'a api::interface::Callable, Option<(&'static str, &'a api::interface::Callable)>)> {
+    let find = |name: &str| {
+        iface
+            .callables
+            .iter()
+            .find(|c| !c.internal && !iface.runs_recipes(c) && c.name == name)
+    };
+
+    if builtin.runtime == api::builtins::BuiltinRuntime::Llm {
+        let primary = find("ask")
+            .or_else(|| find("write"))
+            .or_else(|| iface.callables.iter().find(|c| !c.internal && !iface.runs_recipes(c)))?;
+        return Some((primary, None));
+    }
+
+    if let (Some(gen_base), Some(gen_turbo)) = (find("generate"), find("generate_turbo")) {
+        // Packages whose `image` tool declares a separate on-demand `full` slot load the distilled
+        // checkpoint in `model` by default (e.g. `flux.3-klein`), making `generate_turbo` primary
+        // and `generate` its `-base` variant; otherwise `generate` is primary and `generate_turbo`
+        // is its `-turbo` variant (e.g. `qwen-image-2`).
+        let turbo_is_primary = find("image")
+            .is_some_and(|img| img.models.iter().any(|s| s.param == "full"));
+        return if turbo_is_primary {
+            Some((gen_turbo, Some(("-base", gen_base))))
+        } else {
+            Some((gen_base, Some(("-turbo", gen_turbo))))
+        };
+    }
+
+    let primary = find("generate")
+        .or_else(|| iface.callables.iter().find(|c| !c.internal && !iface.runs_recipes(c) && c.tool.is_some()))
+        .or_else(|| iface.callables.iter().find(|c| !c.internal && !iface.runs_recipes(c)))?;
+    Some((primary, None))
+}
+
+/// Canonical catalog of all active servable Cozy models, projected directly from
+/// `api::builtins::all()` (`b.servable().is_ok()`).
+///
+/// Includes every active workspace Strassen and native LLM package (`minimax-h3`, `orbit`,
+/// `minimax-h3-image`, `p-h3-image`, `qwen-image-2`, `flux.3-klein`, `birefnet`,
+/// `upscale-models`/`upscale-dat2`, `qwen3`, `qwen3.5`, `qwen4`) plus non-primary entrypoint
+/// variants (`qwen-image-2-turbo`, `flux.3-klein-base`).
+pub fn default_model_catalog() -> Vec<ModelSpec> {
+    let mut primary_specs = Vec::new();
+    let mut variant_specs = Vec::new();
+
+    for builtin in api::builtins::all() {
+        if builtin.servable().is_err() {
+            continue;
+        }
+        let iface = builtin.interface();
+        let Some((primary_ep, variant_ep)) = select_builtin_entrypoints(builtin, &iface) else {
+            continue;
+        };
+        let shown = builtin.shown();
+        primary_specs.push(ModelSpec::from_builtin_callable(
+            builtin,
+            primary_ep,
+            shown.clone(),
+            true,
+        ));
+        if let Some((suffix, ep)) = variant_ep {
+            variant_specs.push(ModelSpec::from_builtin_callable(
+                builtin,
+                ep,
+                format!("{shown}{suffix}"),
+                false,
+            ));
+        }
+    }
+
+    primary_specs.extend(variant_specs);
+    primary_specs
+}
+
+/// Names of all primary Cozy models (image + video + text) in canonical catalog order.
 pub fn primary_model_names() -> Vec<String> {
     default_model_catalog()
         .into_iter()
@@ -1332,7 +1450,7 @@ pub fn primary_image_model_names() -> Vec<String> {
         .collect()
 }
 
-/// Names of primary Cozy video / AV / world / VSR models in canonical catalog order.
+/// Names of primary Cozy video models in canonical catalog order.
 pub fn primary_video_model_names() -> Vec<String> {
     default_model_catalog()
         .into_iter()
@@ -1341,17 +1459,37 @@ pub fn primary_video_model_names() -> Vec<String> {
         .collect()
 }
 
-/// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`,
-/// `"all-variants"`, or `"m1,m2,..."`) against a model catalog.
+/// Names of primary Cozy text / LLM models in canonical catalog order.
+pub fn primary_text_model_names() -> Vec<String> {
+    default_model_catalog()
+        .into_iter()
+        .filter(|m| m.primary && m.modality == ModelModality::Text)
+        .map(|m| m.name)
+        .collect()
+}
+
+/// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`, `"all-text"`,
+/// `"all-utility"`, `"all-variants"`, or `"m1,m2,..."` including `api::builtins` aliases such as
+/// `flux-3-klein`, `upscale-dat2`, `qwen-4`) against a model catalog.
+///
+/// Generative bulk selectors (`"all"`, `"all-image"`) exclude promptless image utility tools
+/// (`PromptStyle::None`, e.g. `birefnet`, `upscale-models`); select those explicitly by name/alias
+/// or via `"all-utility"`.
 pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
-        return Ok(catalog.iter().filter(|m| m.primary).cloned().collect());
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.prompt_style != PromptStyle::None)
+            .cloned()
+            .collect());
     }
     if trimmed.eq_ignore_ascii_case("all-image") || trimmed.eq_ignore_ascii_case("images") {
         return Ok(catalog
             .iter()
-            .filter(|m| m.primary && m.modality == ModelModality::Image)
+            .filter(|m| {
+                m.primary && m.modality == ModelModality::Image && m.prompt_style != PromptStyle::None
+            })
             .cloned()
             .collect());
     }
@@ -1359,6 +1497,20 @@ pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<Model
         return Ok(catalog
             .iter()
             .filter(|m| m.primary && m.modality == ModelModality::Video)
+            .cloned()
+            .collect());
+    }
+    if trimmed.eq_ignore_ascii_case("all-text") || trimmed.eq_ignore_ascii_case("text") {
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.modality == ModelModality::Text)
+            .cloned()
+            .collect());
+    }
+    if trimmed.eq_ignore_ascii_case("all-utility") || trimmed.eq_ignore_ascii_case("utility") {
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.prompt_style == PromptStyle::None)
             .cloned()
             .collect());
     }
@@ -1371,7 +1523,11 @@ pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<Model
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(spec) = catalog.iter().find(|m| m.name == name) {
+        let canonical = canonical_model_name(name);
+        if let Some(spec) = catalog
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(name) || m.name == canonical)
+        {
             out.push(spec.clone());
         } else {
             let valid: Vec<&str> = catalog.iter().map(|m| m.name.as_str()).collect();

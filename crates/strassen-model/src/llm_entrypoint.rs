@@ -1510,13 +1510,13 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec::NONE,
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[cozy_plugin_spec::RetiredFieldSpec {
             name: "instructions",
             reason: "The `instructions` field is retired; use `prompt` instead.",
         }],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::MULTIPLEXED_LLM,
     };
 
     fn test_pkg() -> TypedEntrypointPackage {

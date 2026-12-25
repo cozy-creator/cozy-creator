@@ -12,7 +12,7 @@
 //! (`POST /v1/projects/{id}/assets/{name}/enhance`, with its staged reference images), and that box is bound & rendered through
 //! **Calcifer's REAL project-box path** (`binder.rs` and `POST /v1/projects/{id}/runs`), once it's checked that it sends the
 //! recorded rewrite. Each records its rewrite latency (ms) and contract checks (`<name>` / `<edit:name>` preservation, verbatim
-//! quoted-text fidelity, JSON schema, and SDXL/MiniMax dialect compliance). An arm whose rewrite fails renders nothing.
+//! quoted-text fidelity, JSON schema, and MiniMax-H3 dialect compliance). An arm whose rewrite fails renders nothing.
 //!
 //! Automated judging always evaluates every arm against the **original raw user intent** (never
 //! the expanded prompt) using VIEScore / VLM rubric presets, OCR exact-text verification,
@@ -61,9 +61,8 @@ use crate::arena::{
 };
 use crate::manifest::{
     BenchmarkSuite, DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec,
-    PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog,
-    discover_calcifer_base_and_token, pull_hub_dataset_via_calcifer, resolve_models,
-    verify_file_sha256,
+    PromptStyle, ReferenceAsset, ReferenceStyle, discover_calcifer_base_and_token,
+    pull_hub_dataset_via_calcifer, resolve_models, verify_file_sha256,
 };
 use crate::metrics::dinov2::NativeDinov2Scorer;
 use crate::metrics::ssim::{
@@ -78,7 +77,7 @@ use crate::metrics::vlm_judge::{
     DEFAULT_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, MAX_VLM_BATCH_SIZE,
     VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest,
     VlmRubricPreset, build_pairwise_prompt_with_refs, normalize_pair_for_arena,
-    parse_pairwise_verdict, resize_for_vlm, strip_think_blocks, truncate_chars,
+    parse_pairwise_verdict, resize_for_vlm, truncate_chars,
 };
 use crate::protocols::{
     AbsenceItemResult, DpgItemResult, GenEvalItemResult, OcrItemResult, build_absence_prompt,
@@ -131,7 +130,7 @@ pub enum PromptExpanderArm {
     /// Arm 2: Same draft with target model's official dedicated PE enabled.
     #[serde(rename = "arm2_official_pe")]
     OfficialPe,
-    /// Arm 3: Draft rewritten by 4-bit Qwen4-35B + `rewrite.rs` profile, built-in PE disabled.
+    /// Arm 3: Draft rewritten by Calcifer's universal Qwen-4 enhancer (`/enhance`).
     #[serde(rename = "arm3_universal_qwen4")]
     UniversalQwen4,
 }
@@ -205,6 +204,7 @@ fn callable_native_rewriter(
             kind: None,
             class: (!slot.class.is_empty()).then(|| slot.class.clone()),
             weights: slot.weights,
+            ..Default::default()
         })
         .collect();
     api::calcifer::tool::native_rewriter_for_callable(package, "", interface, callable, &models)
@@ -217,15 +217,14 @@ fn lookup_builtin_native_rewriter(model_name: &str) -> Option<api::calcifer::too
     }
 
     // 1. Direct `api::builtins::tool_of(...)` lookup when `model_name` is a full tool ID
-    //    (e.g. `qwen-image-2/image`, `minimax-h3-image/generate`, `ideogram-4-6/image`) or a
+    //    (e.g. `qwen-image-2/image`, `minimax-h3-image/generate`, `flux.3-klein/image`) or a
     //    single-tool package name.
     if let Some(tool) = api::builtins::tool_of(trimmed) {
         return tool.native_rewriter;
     }
 
     // 2. Resolve `(package, callable)` via `api::builtins::find(...)`, handling eval-catalog
-    //    variant suffixes (`-turbo`, `-base`) and multi-callable packages (including non-UI
-    //    callables like `ideogram-4-6/generate`).
+    //    variant suffixes (`-turbo`, `-base`) and multi-callable packages.
     let (pkg, func) = parse_tool_parts(trimmed);
     let builtin = api::builtins::find(&pkg).or_else(|| {
         pkg.strip_suffix("-turbo")
@@ -276,88 +275,62 @@ pub fn official_pe_config_for(model_name: &str) -> Option<OfficialPeConfig> {
     official_pe_for_model(model_name)
 }
 
-/// Extended model catalog for the Prompt-Expander Benchmark adding `flux-2` and the community
-/// SDXL checkpoint presets (`sdxl-pony`, `sdxl-pony-real`, `sdxl-illustrious`,
-/// `sdxl-illustrious-real`, `sdxl-noobai`) on top of [`default_model_catalog`].
-pub fn prompt_expander_model_catalog() -> Vec<ModelSpec> {
-    let mut catalog = default_model_catalog();
-
-    let mut flux2_default = ModelSpec::standard("flux-2", "flux-2/generate")
-        .with_model_override("model", "black-forest-labs/flux-2-klein-9b@0.1.0");
-    flux2_default.primary = false;
-    flux2_default.notes = "FLUX.2 Klein 9B (multi-ref & edit capable)".to_owned();
-
-    let mut sdxl_pony = ModelSpec::standard("sdxl-pony", "sdxl/generate").with_model_override(
-        "model",
-        "purplesmartai/pony-diffusion-v6-xl@0.1.0",
-    );
-    sdxl_pony.supports_edit = false;
-    sdxl_pony.primary = false;
-    sdxl_pony.notes = "SDXL Pony Diffusion V6 XL (`dialect-pony` Booru tag syntax)".to_owned();
-
-    let mut sdxl_pony_real = ModelSpec::standard("sdxl-pony-real", "sdxl/generate")
-        .with_model_override("model", "cyberdelia/cyberrealistic-pony@0.1.0");
-    sdxl_pony_real.supports_edit = false;
-    sdxl_pony_real.primary = false;
-    sdxl_pony_real.notes =
-        "SDXL CyberRealistic Pony (`dialect-pony` photoreal fine-tune)".to_owned();
-
-    let mut sdxl_illustrious = ModelSpec::standard("sdxl-illustrious", "sdxl/generate")
-        .with_model_override("model", "wai0731/wai-illustrious-sdxl@0.1.0");
-    sdxl_illustrious.supports_edit = false;
-    sdxl_illustrious.primary = false;
-    sdxl_illustrious.notes =
-        "SDXL WAI Illustrious-XL (`dialect-illustrious` Danbooru tag syntax)".to_owned();
-
-    let mut sdxl_illustrious_real = ModelSpec::standard("sdxl-illustrious-real", "sdxl/generate")
-        .with_model_override("model", "stable-yogi/realism-illustrious@0.1.0");
-    sdxl_illustrious_real.supports_edit = false;
-    sdxl_illustrious_real.primary = false;
-    sdxl_illustrious_real.notes =
-        "SDXL Realism Illustrious (`dialect-illustrious` photoreal fine-tune)".to_owned();
-
-    let mut sdxl_noobai = ModelSpec::standard("sdxl-noobai", "sdxl/generate")
-        .with_model_override("model", "l-a-x/noobai-xl@0.1.0");
-    sdxl_noobai.supports_edit = false;
-    sdxl_noobai.primary = false;
-    sdxl_noobai.notes = "SDXL NoobAI-XL (`dialect-noobai` Danbooru tag syntax)".to_owned();
-
-    catalog.push(flux2_default);
-    catalog.push(sdxl_pony);
-    catalog.push(sdxl_pony_real);
-    catalog.push(sdxl_illustrious);
-    catalog.push(sdxl_illustrious_real);
-    catalog.push(sdxl_noobai);
-    catalog
-}
-
-/// Resolve a `--models` selector for `prompt-expander`.
+/// Resolve a `--models` selector for `prompt-expander` against the active [`default_model_catalog`](crate::manifest::default_model_catalog).
 ///
 /// Supports preset groups in addition to [`resolve_models`]:
-/// - `"pe-large-n"`: 7 flagship DiTs + community SDXL checkpoints (NEVER vanilla SDXL 1.0):
-///   `fibo-2,ideogram-4-6,qwen-image-2,minimax-h3-image,flux-2,sdxl-pony,sdxl-illustrious`.
-/// - `"pe-core"`: 7 high-signal models spanning 3-arm official PEs + video + SDXL dialect
-///   (`qwen-image-2,ideogram-4-6,flux-3-klein,minimax-h3-image,fibo-2,minimax-h3,sdxl-pony`).
-/// - `"pe-models"`: all models with official dedicated PEs (`qwen-image-2,ideogram-4-6,
-///   minimax-h3-image,fibo-2,hunyuan-image-3`).
-/// - `"all-pe"`: flagship official-PE models plus key 2-arm targets (`flux-2,flux-3-klein,
-///   minimax-h3,sdxl-pony,sdxl-pony-real,sdxl-illustrious,sdxl-illustrious-real,sdxl-noobai,
-///   moss-image,anima,ltx-2.5`).
+/// - `"pe-large-n"` / `"large-n"`: all 4 active generative image models
+///   (`qwen-image-2,flux.3-klein,minimax-h3-image,p-h3-image`).
+/// - `"pe-core"`: all 5 active generative image & video models
+///   (`qwen-image-2,flux.3-klein,minimax-h3-image,p-h3-image,minimax-h3`).
+/// - `"pe-models"`: all primary active models in `catalog` with an official dedicated PE
+///   (discovered via [`official_pe_for_model`]).
+/// - `"all-pe"`: all primary active prompt-accepting image/video models in `catalog`.
 pub fn resolve_prompt_expander_models(
     selector: &str,
     catalog: &[ModelSpec],
 ) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
+    if trimmed.eq_ignore_ascii_case("pe-models") {
+        let out: Vec<ModelSpec> = catalog
+            .iter()
+            .filter(|m| {
+                m.primary
+                    && m.modality != ModelModality::Text
+                    && m.prompt_style == PromptStyle::Field
+                    && official_pe_for_model(&m.name).is_some()
+            })
+            .cloned()
+            .collect();
+        if out.is_empty() {
+            return Err(EvalError::Config(
+                "no models with an official native PE in catalog".into(),
+            ));
+        }
+        return Ok(out);
+    }
+    if trimmed.eq_ignore_ascii_case("all-pe") {
+        let out: Vec<ModelSpec> = catalog
+            .iter()
+            .filter(|m| {
+                m.primary
+                    && m.modality != ModelModality::Text
+                    && m.prompt_style == PromptStyle::Field
+            })
+            .cloned()
+            .collect();
+        if out.is_empty() {
+            return Err(EvalError::Config(
+                "no prompt-accepting image/video models in catalog".into(),
+            ));
+        }
+        return Ok(out);
+    }
     let expanded = if trimmed.eq_ignore_ascii_case("pe-large-n")
         || trimmed.eq_ignore_ascii_case("large-n")
     {
-        "fibo-2,ideogram-4-6,qwen-image-2,minimax-h3-image,flux-2,sdxl-pony,sdxl-illustrious"
+        "qwen-image-2,flux.3-klein,minimax-h3-image,p-h3-image"
     } else if trimmed.eq_ignore_ascii_case("pe-core") {
-        "qwen-image-2,ideogram-4-6,flux-3-klein,minimax-h3-image,fibo-2,minimax-h3,sdxl-pony"
-    } else if trimmed.eq_ignore_ascii_case("pe-models") {
-        "qwen-image-2,ideogram-4-6,minimax-h3-image,fibo-2,hunyuan-image-3"
-    } else if trimmed.eq_ignore_ascii_case("all-pe") {
-        "qwen-image-2,ideogram-4-6,flux-2,flux-3-klein,minimax-h3-image,p-h3-image,fibo-2,hunyuan-image-3,minimax-h3,sdxl-pony,sdxl-pony-real,sdxl-illustrious,sdxl-illustrious-real,sdxl-noobai,moss-image,anima,ltx-2.5"
+        "qwen-image-2,flux.3-klein,minimax-h3-image,p-h3-image,minimax-h3"
     } else {
         trimmed
     };
@@ -389,48 +362,35 @@ fn parse_tool_parts(tool: &str) -> (String, String) {
     }
 }
 
-/// Returns whether `tool_target` accepts a separate `negative_prompt` request field by
-/// inspecting Cozy's authoritative embedded package interface (`crates/api/builtins/*.json`).
-pub fn supports_negative_for_tool(tool_target: &str) -> bool {
-    let (pkg, func) = parse_tool_parts(tool_target);
-    let Some(builtin) = api::builtins::find(&pkg) else {
-        return false;
-    };
-    let iface = builtin.interface();
-    let callable = if func.is_empty() {
-        iface
-            .callables
-            .iter()
-            .find(|c| c.tool.is_some())
-            .or_else(|| iface.callables.first())
-    } else {
-        iface.callables.iter().find(|c| c.name == func)
-    };
-    callable.is_some_and(|c| c.field("negative_prompt").is_some())
-}
-
-/// Derive the expected Calcifer rewrite profile ID directly from Cozy's single manifest source
-/// (`api::guides::resolve_profile_for_tool`, `xs-251`) — zero duplicate lookup tables.
+/// Derive the expected prompt profile / lineage ID directly from Cozy's single manifest source
+/// (`api::guides::for_tool`), falling back to explicit dialect tags or the normalized package slug.
 pub fn infer_dry_run_profile_id(
     tool_target: &str,
     _model_override: Option<&str>,
     model_tags: &[String],
     has_edit: bool,
 ) -> String {
-    let (_, func) = parse_tool_parts(tool_target);
+    let (pkg, func) = parse_tool_parts(tool_target);
     let edit = has_edit || matches!(func.as_str(), "edit" | "retake");
-    if let Some(profile) = api::guides::resolve_profile_for_tool(tool_target, model_tags) {
-        if edit && profile.edit_rules.is_some() {
-            return profile
-                .edit_id
-                .unwrap_or_else(|| format!("{}-edit", profile.id));
+    for tag in model_tags {
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.starts_with("dialect-") {
+            return lower;
         }
-        return profile.id;
     }
+    let base = api::guides::for_tool(tool_target, None, None)
+        .map(|guide| guide.lineage.clone())
+        .unwrap_or_else(|| {
+            if pkg.is_empty() {
+                "default".to_owned()
+            } else {
+                crate::manifest::canonical_model_name(&pkg)
+            }
+        });
     if edit {
-        "flux-2-edit".to_owned()
+        format!("{base}-edit")
     } else {
-        "flux-2".to_owned()
+        base
     }
 }
 
@@ -502,282 +462,6 @@ pub fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String>
         }
     }
     missing
-}
-
-/// Repair a JSON object missing 1-2 LIFO closing delimiters at EOF after a clean token
-/// (matching `crates/calcifer/src/rewrite.rs`, `#4561`).
-fn try_repair_unclosed_json_object(candidate: &str) -> Option<Map<String, Value>> {
-    let trimmed = candidate.trim();
-    if !trimmed.starts_with('{') || trimmed.ends_with(['{', '[', ',', ':']) {
-        return None;
-    }
-    let mut in_string = false;
-    let mut escape = false;
-    let mut expected_closers: Vec<char> = Vec::new();
-    for ch in trimmed.chars() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else if ch == '"' {
-            in_string = true;
-        } else if ch == '{' {
-            expected_closers.push('}');
-        } else if ch == '[' {
-            expected_closers.push(']');
-        } else if matches!(ch, '}' | ']') && expected_closers.pop() != Some(ch) {
-            return None;
-        }
-    }
-    if in_string || expected_closers.is_empty() || expected_closers.len() > 2 {
-        return None;
-    }
-    let mut repaired = String::with_capacity(trimmed.len() + expected_closers.len());
-    repaired.push_str(trimmed);
-    while let Some(closer) = expected_closers.pop() {
-        repaired.push(closer);
-    }
-    match serde_json::from_str::<Value>(&repaired) {
-        Ok(Value::Object(map)) => Some(map),
-        _ => None,
-    }
-}
-
-fn try_compact_json_prompt(text: &str, allow_extract: bool) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-            return serde_json::to_string(&map).ok();
-        }
-        if let Some(map) = try_repair_unclosed_json_object(trimmed) {
-            return serde_json::to_string(&map).ok();
-        }
-    }
-    if allow_extract && let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}')
-            && start < end
-        {
-            let slice = &trimmed[start..=end];
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(slice) {
-                return serde_json::to_string(&map).ok();
-            }
-        }
-        if start > 0 {
-            let tail = trimmed[start..].trim_end();
-            let tail = tail.strip_suffix("```").map_or(tail, str::trim_end);
-            if let Some(map) = try_repair_unclosed_json_object(tail) {
-                return serde_json::to_string(&map).ok();
-            }
-        }
-    }
-    None
-}
-
-/// Clip a single-block tag/negative prompt at the first blank line or markdown heading (`# ...`)
-/// after content (`#4561`), stripping post-EOS runaway chat/markdown drift cleanly.
-fn clip_at_blank_or_heading(text: &str) -> String {
-    let mut end = 0usize;
-    let mut seen_content = false;
-    let mut offset = 0usize;
-    for line in text.split('\n') {
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line_no_cr.trim();
-        if trimmed.is_empty() {
-            if seen_content {
-                break;
-            }
-        } else if seen_content && trimmed.starts_with('#') {
-            break;
-        } else {
-            seen_content = true;
-            end = offset + line_no_cr.len();
-        }
-        offset = (offset + line.len() + 1).min(text.len());
-    }
-    if !seen_content {
-        return String::new();
-    }
-    text[..end].trim().to_owned()
-}
-
-fn match_rewrite_header<'a>(line: &'a str, headers: &[&str]) -> Option<&'a str> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with('#') {
-        let title = trimmed
-            .trim_start_matches('#')
-            .trim()
-            .trim_matches('*')
-            .trim_end_matches(':')
-            .trim();
-        if headers.iter().any(|h| title.eq_ignore_ascii_case(h)) {
-            return Some("");
-        }
-        return None;
-    }
-    let stripped_bold = trimmed.strip_prefix("**").unwrap_or(trimmed);
-    let lower = stripped_bold.to_ascii_lowercase();
-    for h in headers {
-        if lower.starts_with(h) {
-            let after = stripped_bold[h.len()..].trim_start_matches('*');
-            if let Some(rest) = after.strip_prefix(':') {
-                return Some(rest.trim_start_matches('*').trim_start());
-            }
-        }
-    }
-    None
-}
-
-fn strip_rewrite_headers<'a>(mut text: &'a str, headers: &[&str]) -> &'a str {
-    loop {
-        let trimmed = text.trim_start();
-        let (first, rest) = match trimmed.find('\n') {
-            Some(nl) => (&trimmed[..nl], Some(&trimmed[nl + 1..])),
-            None => (trimmed, None),
-        };
-        if let Some(rem) = match_rewrite_header(first, headers) {
-            if rem.is_empty() {
-                text = rest.unwrap_or("");
-                continue;
-            }
-            let offset = first.len() - rem.len();
-            text = &trimmed[offset..];
-            continue;
-        }
-        return trimmed;
-    }
-}
-
-/// Clean a raw LLM rewrite completion by stripping `<think>...</think>` blocks, Markdown code
-/// fences, accidental headers, and outer matching quotes.
-pub fn clean_rewritten_prompt(raw: &str) -> String {
-    clean_rewritten_prompt_for_profile(raw, None)
-}
-
-/// Profile-aware sanitizer mirroring `crates/calcifer/src/rewrite.rs` (`#4546`, `#4561`):
-/// compacts & repairs JSON objects on `ideogram-4-6`/`ideogram-4-6-edit`/`fibo-2`/`fibo-2-edit`
-/// and clips post-EOS drift on tag-dialect/SDXL positive prompts.
-pub fn clean_rewritten_prompt_for_profile(raw: &str, profile_id: Option<&str>) -> String {
-    const POS_HEADERS: &[&str] = &[
-        "positive prompt",
-        "rewritten prompt",
-        "enhanced prompt",
-        "positive",
-        "prompt",
-    ];
-    let stripped = strip_think_blocks(raw);
-    let mut s = stripped.trim();
-    let expects_json = matches!(
-        profile_id,
-        Some("ideogram-4-6" | "ideogram-4-6-edit" | "fibo-2" | "fibo-2-edit")
-    );
-    let is_single_block = matches!(
-        profile_id,
-        Some("dialect-pony" | "dialect-illustrious" | "dialect-noobai" | "sdxl" | "anima")
-    );
-
-    if let Some(after_open) = s.strip_prefix("```") {
-        let body = after_open
-            .find('\n')
-            .map_or(after_open, |nl| &after_open[nl + 1..]);
-        s = body.strip_suffix("```").unwrap_or(body).trim();
-    }
-    if s.starts_with('{') {
-        if let Some(compact) = try_compact_json_prompt(s, expects_json) {
-            return compact;
-        }
-        return s.to_owned();
-    }
-    s = strip_rewrite_headers(s, POS_HEADERS);
-    if let Some(after_open) = s.strip_prefix("```") {
-        let body = after_open
-            .find('\n')
-            .map_or(after_open, |nl| &after_open[nl + 1..]);
-        s = body.strip_suffix("```").unwrap_or(body).trim();
-    }
-    if s.starts_with('{') {
-        if let Some(compact) = try_compact_json_prompt(s, expects_json) {
-            return compact;
-        }
-        return s.to_owned();
-    }
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        let inner = &s[1..s.len() - 1];
-        let quote_char = s.as_bytes()[0] as char;
-        if !inner.contains(quote_char) {
-            s = inner.trim();
-        }
-    }
-    if expects_json && let Some(compact) = try_compact_json_prompt(s, true) {
-        return compact;
-    }
-    let cleaned = s.trim();
-    if is_single_block {
-        clip_at_blank_or_heading(cleaned)
-    } else {
-        cleaned.to_owned()
-    }
-}
-
-/// Split raw LLM rewrite output into `(positive_prompt, optional_negative_prompt)` matching
-/// `crates/calcifer/src/rewrite.rs::parse_split_output_for_profile` (`#4546`, `#4561`).
-pub fn parse_split_rewrite_output(
-    raw: &str,
-    supports_negative: bool,
-    profile_id: Option<&str>,
-) -> (String, Option<String>) {
-    const NEG_HEADERS: &[&str] = &["negative prompt", "negative"];
-    if !supports_negative {
-        return (clean_rewritten_prompt_for_profile(raw, profile_id), None);
-    }
-    let no_think = strip_think_blocks(raw);
-    let trimmed = no_think.trim();
-    let mut pos_end = None;
-    let mut neg_parts: Option<(String, &str)> = None;
-    let mut offset = 0usize;
-    for line in trimmed.split('\n') {
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let next_offset = (offset + line.len() + 1).min(trimmed.len());
-        if let Some(rem) = match_rewrite_header(line_no_cr, NEG_HEADERS) {
-            pos_end = Some(offset);
-            let tail = if next_offset < trimmed.len() {
-                &trimmed[next_offset..]
-            } else {
-                ""
-            };
-            neg_parts = Some((rem.to_owned(), tail));
-            break;
-        }
-        offset = next_offset;
-    }
-    let Some(split_at) = pos_end else {
-        return (clean_rewritten_prompt_for_profile(trimmed, profile_id), None);
-    };
-    let pos = clean_rewritten_prompt_for_profile(&trimmed[..split_at], profile_id);
-    let neg_raw = match neg_parts {
-        Some((head, tail)) if head.is_empty() => tail.to_owned(),
-        Some((head, "")) => head,
-        Some((head, tail)) => format!("{head}\n{tail}"),
-        None => String::new(),
-    };
-    let neg_clean = clip_at_blank_or_heading(strip_rewrite_headers(neg_raw.trim(), NEG_HEADERS));
-    let neg_opt = if matches!(
-        neg_clean.trim().to_ascii_lowercase().as_str(),
-        "" | "none" | "none." | "n/a" | "n/a." | "(none)" | "null"
-    ) {
-        None
-    } else {
-        Some(neg_clean)
-    };
-    (pos, neg_opt)
 }
 
 // ============================================================================
@@ -864,29 +548,6 @@ pub fn check_prompt_contracts(
 
     let lower = rewritten_prompt.to_ascii_lowercase();
     let (dialect_expected, dialect_compliant) = match profile_id {
-        "dialect-pony" => {
-            let ok = lower.contains("score_9")
-                && lower.contains("score_8_up")
-                && !lower.contains("score_6_up")
-                && !lower.contains("score_5_up")
-                && !lower.contains("score_4_up")
-                && rewritten_prompt.contains(',');
-            (Some("dialect-pony".to_owned()), Some(ok))
-        }
-        "dialect-illustrious" => {
-            let ok = lower.contains("masterpiece")
-                && lower.contains("best quality")
-                && !lower.contains("score_9")
-                && rewritten_prompt.contains(',');
-            (Some("dialect-illustrious".to_owned()), Some(ok))
-        }
-        "dialect-noobai" => {
-            let ok = lower.contains("masterpiece")
-                && lower.contains("best quality")
-                && !lower.contains("score_9")
-                && rewritten_prompt.contains(',');
-            (Some("dialect-noobai".to_owned()), Some(ok))
-        }
         "minimax-h3" if has_refs => {
             let has_section = |name: &str| {
                 lower.contains(&format!("{name}:")) || lower.contains(&format!("[{name}]"))
@@ -910,42 +571,7 @@ pub fn check_prompt_contracts(
         _ => (None, None),
     };
 
-    let json_schema_valid = match profile_id {
-        "fibo-2" if !has_refs => Some(
-            serde_json::from_str::<Value>(rewritten_prompt.trim())
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .is_some_and(|obj| obj.contains_key("short_description")),
-        ),
-        "fibo-2-edit" => Some(
-            serde_json::from_str::<Value>(rewritten_prompt.trim())
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .is_some_and(|obj| {
-                    obj.contains_key("short_description") && obj.contains_key("edit_instruction")
-                }),
-        ),
-        "ideogram-4-6" if !has_refs => Some(
-            serde_json::from_str::<Value>(rewritten_prompt.trim())
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .is_some_and(|obj| {
-                    obj.contains_key("high_level_description")
-                        && obj.contains_key("compositional_deconstruction")
-                }),
-        ),
-        "ideogram-4-6-edit" => Some(
-            serde_json::from_str::<Value>(rewritten_prompt.trim())
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .is_some_and(|obj| {
-                    obj.get("instruction_caption")
-                        .and_then(Value::as_object)
-                        .is_some_and(|ic| ic.contains_key("high_level_instruction"))
-                }),
-        ),
-        _ => None,
-    };
+    let json_schema_valid = None;
 
     let raw_word_count = raw_prompt.split_whitespace().count();
     let expanded_word_count = rewritten_prompt.split_whitespace().count();
@@ -983,7 +609,7 @@ pub struct PromptExpanderItem {
     pub id: String,
     pub track: EvalTrack,
     /// Category slug (`terse_draft`, `portrait_identity`, `typography_text`,
-    /// `multi_subject_spatial`, `image_edit`, `video_motion_audio`, `sdxl_dialect`).
+    /// `multi_subject_spatial`, `image_edit`, `video_motion_audio`).
     pub category: String,
     /// Realistic raw short/draft user prompt sent directly in Arm 1 and rewritten in Arms 2 and 3.
     pub draft_prompt: String,
@@ -1540,9 +1166,8 @@ pub fn scope_prompt_ref_mentions(prompt: &str, item_id: &str, ref_count: usize) 
 }
 
 /// Normalize `item.draft_prompt` for `spec` so Calcifer's project context and `binder.rs` handle
-/// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`hidream-o1`,
-/// `hunyuan-image-3`, `Type::Str`), binding all reference images (`ref1`, `ref2`, `ref3`, ...)
-/// without role drift or missing mentions.
+/// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`Type::Str`), binding
+/// all reference images (`ref1`, `ref2`, `ref3`, ...) without role drift or missing mentions.
 pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderItem) -> String {
     let ref_count = item.all_reference_paths().len();
     if ref_count == 0 {
@@ -1565,7 +1190,10 @@ pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderIte
                 item.draft_prompt.clone()
             }
         }
-        ReferenceStyle::VideoInput | ReferenceStyle::Img2Img => item.draft_prompt.clone(),
+        ReferenceStyle::ImageInput
+        | ReferenceStyle::ImagesList
+        | ReferenceStyle::VideoInput
+        | ReferenceStyle::Img2Img => item.draft_prompt.clone(),
     }
 }
 
@@ -1615,7 +1243,9 @@ pub fn build_calcifer_box_fields(
         fields.insert(resolve_prompt_field_for_box(spec).to_owned(), json!(prompt));
     }
 
-    fields.insert("seed".to_owned(), json!(seed));
+    if spec.supports_seed {
+        fields.insert("seed".to_owned(), json!(seed));
+    }
     if spec.supports_duration_s {
         let dur = if spec.target.starts_with("minimax-h3/") {
             effective_duration.clamp(5, 15)
@@ -1637,13 +1267,6 @@ pub fn build_calcifer_box_fields(
         }
         if let Some(max_mp) = spec.megapixels_max {
             mp = mp.min(max_mp);
-        }
-        if spec.name.starts_with("qwen-image-2") {
-            let discrete = [1.0_f32, 2.0, 4.0];
-            mp = discrete
-                .into_iter()
-                .min_by(|a, b| (a - mp).abs().total_cmp(&(b - mp).abs()))
-                .unwrap_or(1.0);
         }
         fields.insert("megapixels".to_owned(), json!(mp));
     }
@@ -1720,6 +1343,15 @@ pub fn build_calcifer_box_fields(
             }
             ReferenceStyle::FirstFrame => {
                 fields.insert("first_frame".to_owned(), json!(format!("<{slot1}>")));
+            }
+            ReferenceStyle::ImageInput => {
+                fields.insert("image".to_owned(), json!(format!("<{slot1}>")));
+            }
+            ReferenceStyle::ImagesList => {
+                let imgs: Vec<Value> = (0..ref_paths.len())
+                    .map(|idx| json!(format!("<{}>", slot_name_at(idx))))
+                    .collect();
+                fields.insert("images".to_owned(), Value::Array(imgs));
             }
             ReferenceStyle::InlineReferences | ReferenceStyle::Img2Img => {
                 if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
@@ -1933,6 +1565,32 @@ pub fn verify_calcifer_bound_call(
                         spec.target
                     ));
                 }
+            }
+        }
+        ReferenceStyle::ImageInput => {
+            let img_ok = call_val.get("image").is_some_and(|v| {
+                has_sha256_str(v) || v.get("file").is_some_and(has_sha256_str)
+            });
+            if !img_ok {
+                return Err(format!(
+                    "expected `image` slot bound to `sha256:...` for `{}`",
+                    spec.target
+                ));
+            }
+        }
+        ReferenceStyle::ImagesList => {
+            let imgs_ok = call_val
+                .get("images")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| has_sha256_str(v) || v.get("file").is_some_and(has_sha256_str))
+                });
+            if !imgs_ok {
+                return Err(format!(
+                    "expected `images` list bound to `sha256:...` for `{}`",
+                    spec.target
+                ));
             }
         }
         ReferenceStyle::Img2Img => {
@@ -2215,8 +1873,8 @@ impl CalciferRewriteHttpClient {
 
     /// Stage a local reference or edit image file into this Calcifer project as the asset named
     /// `"ref1"` (`PUT /v1/project-files/sha256:{hex}?project={id}`, `DELETE` any prior `ref1`, then
-    /// `POST /v1/projects/{id}/imports`), returning `"sha256:<hex>"` so `collect_rewrite_context`
-    /// + `load_vlm_images` and `binder.rs` bind the exact item image.
+    /// `POST /v1/projects/{id}/imports`), returning `"sha256:<hex>"` so Calcifer's `/enhance`
+    /// and `binder.rs` bind the exact item image.
     pub fn stage_reference_asset_ref1(
         &self,
         path: &Path,
@@ -3239,7 +2897,8 @@ pub fn detect_self_judge_warning(rewriter_backend: &str, vlm_judge: &str) -> Opt
         return None;
     }
     let same_qwen4 = rw.contains("qwen4") && vj.contains("qwen4");
-    let same_calcifer_qwen4 = rw.contains("calcifer-rewrite") && vj.contains("qwen4");
+    let same_calcifer_qwen4 =
+        (rw.contains("calcifer-enhance") || rw.contains("calcifer-rewrite")) && vj.contains("qwen4");
     if same_qwen4 || same_calcifer_qwen4 {
         return Some(format!(
             "SELF-JUDGE WARNING: VLM judge `{vlm_judge}` shares the Qwen4 family with Arm 3 rewriter `{rewriter_backend}`. Use an independent non-Qwen judge (`--vlm-url` with Gemini/Claude/GPT/Gemma-4) or dedicated scorers (`--dinov2-weights`) for unbiased conclusions."
@@ -4242,60 +3901,19 @@ pub struct PromptExpanderScorers<'a> {
     pub dinov2: Option<&'a NativeDinov2Scorer>,
 }
 
-/// Build the target-model request JSON payload for a specific `(model, item, arm)` with
-/// optional `negative_prompt` injection for tools that support it.
-#[allow(clippy::too_many_arguments)]
-pub fn build_arm_request_payload_with_negative(
+/// Build the target-model request JSON payload for a specific `(model, item, arm)`.
+pub fn build_arm_request_payload(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
     _arm: PromptExpanderArm,
     active_prompt: &str,
-    negative_prompt: Option<&str>,
     datasets_dir: &Path,
     seed: u64,
     megapixels_override: Option<f32>,
 ) -> Result<Value> {
     let mut eval_item = item.to_eval_item(Some(active_prompt));
     eval_item.seed = Some(seed);
-
-    let mut payload = build_request_payload(
-        spec,
-        &eval_item,
-        datasets_dir,
-        seed,
-        megapixels_override,
-    )?;
-
-    if let Some(obj) = payload.as_object_mut()
-        && let Some(neg) = negative_prompt.map(str::trim).filter(|s| !s.is_empty())
-        && supports_negative_for_tool(&spec.target)
-    {
-        obj.insert("negative_prompt".to_owned(), Value::String(neg.to_owned()));
-    }
-
-    Ok(payload)
-}
-
-/// Build the target-model request JSON payload for a specific `(model, item, arm)`.
-pub fn build_arm_request_payload(
-    spec: &ModelSpec,
-    item: &PromptExpanderItem,
-    arm: PromptExpanderArm,
-    active_prompt: &str,
-    datasets_dir: &Path,
-    seed: u64,
-    megapixels_override: Option<f32>,
-) -> Result<Value> {
-    build_arm_request_payload_with_negative(
-        spec,
-        item,
-        arm,
-        active_prompt,
-        None,
-        datasets_dir,
-        seed,
-        megapixels_override,
-    )
+    build_request_payload(spec, &eval_item, datasets_dir, seed, megapixels_override)
 }
 
 #[derive(Serialize)]
@@ -5464,12 +5082,6 @@ where
             if !spec.supports_item(&probe_eval) {
                 continue;
             }
-            // Keep legacy `sdxl_dialect` items targeted at SDXL checkpoints when running mixed
-            // sweeps, while running Large-N `aesthetic_sdxl_dialect` items across all image models.
-            let is_sdxl_model = spec.name == "sdxl" || spec.name.starts_with("sdxl-");
-            if item.category == "sdxl_dialect" && !is_sdxl_model {
-                continue;
-            }
 
             let seed = cfg.seed_override.unwrap_or(item.seed);
             let all_refs_resolved: Vec<(String, PathBuf)> = item
@@ -5541,23 +5153,12 @@ where
             };
 
             // --- Arm 3: Calcifer's universal Qwen-4 ---
-            let model_tags = match spec.name.as_str() {
-                "sdxl" => Vec::new(),
-                "sdxl-pony" => vec!["dialect-pony".to_owned()],
-                "sdxl-pony-real" => vec!["dialect-pony".to_owned(), "photoreal".to_owned()],
-                "sdxl-illustrious" => vec!["dialect-illustrious".to_owned()],
-                "sdxl-illustrious-real" => {
-                    vec!["dialect-illustrious".to_owned(), "photoreal".to_owned()]
-                }
-                "sdxl-noobai" => vec!["dialect-noobai".to_owned()],
-                _ => item.dialect_tags.clone(),
-            };
             let has_edit = item.track == EvalTrack::ImageEdit
                 || item.draft_prompt.to_ascii_lowercase().contains("<edit:");
             let profile_id = infer_dry_run_profile_id(
                 &spec.target,
                 spec.model_overrides.get("model").map(String::as_str),
-                &model_tags,
+                &item.dialect_tags,
                 has_edit,
             );
             let mut arm3 = execute_rewritten_arm(
@@ -5658,7 +5259,10 @@ where
 
     let rewriter_label = match &cfg.calcifer_client {
         _ if cfg.score_only => "score-only".to_owned(),
-        Some(client) if !cfg.dry_run => format!("calcifer-rewrite:{}/v1/projects/{}", client.calcifer_url, client.project_id),
+        Some(client) if !cfg.dry_run => format!(
+            "calcifer-enhance:{}/v1/projects/{}",
+            client.calcifer_url, client.project_id
+        ),
         _ => "dry-run".to_owned(),
     };
     let judge_label = vlm_backend.map_or("disabled", |b| b.name());
@@ -6653,6 +6257,7 @@ body.blind-mode .blind-only { display: inline !important; }
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::manifest::default_model_catalog;
     use crate::metrics::vlm_judge::PairwiseChoice;
 
     fn test_prompt_expander_corpus() -> PromptExpanderCorpus {
@@ -6793,86 +6398,69 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lineage_inference_json_repair_negative_split_and_pony_prefix_work() {
-        // 1. Authoritative `api::guides::infer_lineage` + EOF-brace repair on Fibo-2
-        let fibo_profile = infer_dry_run_profile_id("fibo-2/generate", None, &[], false);
-        assert_eq!(fibo_profile, "fibo-2");
+    fn lineage_inference_self_judge_and_presets_work() {
+        // 1. Authoritative `api::guides::for_tool` on active models
         assert_eq!(
-            infer_dry_run_profile_id("fibo-2/generate", None, &[], true),
-            "fibo-2-edit"
+            infer_dry_run_profile_id("qwen-image-2/generate", None, &[], false),
+            "qwen-image-2"
         );
         assert_eq!(
-            infer_dry_run_profile_id("flux-2/generate", None, &[], false),
-            "flux-2"
+            infer_dry_run_profile_id("qwen-image-2/generate", None, &[], true),
+            "qwen-image-2-edit"
         );
         assert_eq!(
-            infer_dry_run_profile_id("flux-2/generate", None, &[], true),
-            "flux-2-edit"
+            infer_dry_run_profile_id("flux.3-klein/generate_turbo", None, &[], false),
+            "flux-3-klein"
         );
-        let repaired = clean_rewritten_prompt_for_profile(
-            r#"{"short_description":"red mug on table","objects":[{"description":"mug"}]"#,
-            Some(&fibo_profile),
+        assert_eq!(
+            infer_dry_run_profile_id("flux.3-klein/generate_turbo", None, &[], true),
+            "flux-3-klein-edit"
         );
-        assert!(serde_json::from_str::<Value>(&repaired).is_ok());
+        assert_eq!(
+            infer_dry_run_profile_id("minimax-h3/generate", None, &[], false),
+            "minimax-h3"
+        );
 
-        // 2. Authoritative `supports_negative_for_tool` against `api::builtins`
-        assert!(supports_negative_for_tool("fibo-2/generate"));
-        assert!(!supports_negative_for_tool("fibo-2/image"));
-        assert!(supports_negative_for_tool("hidream-o1/generate"));
-        assert!(!supports_negative_for_tool("hidream-o1/generate_turbo"));
-        assert!(supports_negative_for_tool("sdxl/generate"));
-        assert!(!supports_negative_for_tool("qwen-image-2/generate"));
-        assert!(!supports_negative_for_tool("flux-2/generate"));
-
-        // 3. Pony V6 split POSITIVE / NEGATIVE + positive-prefix contract check
-        let pony_profile = infer_dry_run_profile_id(
-            "sdxl/generate",
-            Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
-            &["dialect-pony".to_owned()],
-            false,
-        );
-        assert_eq!(pony_profile, "dialect-pony");
-        let (pos, neg) = parse_split_rewrite_output(
-            "POSITIVE:\nscore_9, score_8_up, score_7_up, source_anime, 1girl, cyber samurai\n\nNEGATIVE:\nscore_6, score_5, score_4, worst quality, blurry",
-            true,
-            Some(&pony_profile),
-        );
-        assert!(pos.starts_with("score_9, score_8_up, score_7_up"));
-        assert!(neg.as_deref().is_some_and(|n| n.contains("score_6")));
-
-        // Positive leaking score_6_up must fail Pony dialect compliance!
-        let bad_pony = check_prompt_contracts(
-            "cyber samurai",
-            "score_9, score_8_up, score_7_up, score_6_up, 1girl",
-            "dialect-pony",
-            false,
-        );
-        assert_eq!(bad_pony.dialect_compliant, Some(false));
-
-        // 4. Self-judge detector flags Qwen4 judging Qwen4, stays silent for Gemma/Qwen3.6/Gemini
+        // 2. Self-judge detector flags Qwen4 judging Qwen4 on both `calcifer-enhance` and legacy
+        //    `calcifer-rewrite` labels, staying silent for independent judges.
+        assert!(detect_self_judge_warning("calcifer-enhance:http://127.0.0.1:8881", "cozy-run:qwen4/ask@h100").is_some());
         assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "cozy-run:qwen4/ask@h100").is_some());
-        assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "openai-http:google/gemma-4-31b-it").is_none());
-        assert!(detect_self_judge_warning("calcifer-rewrite:http://127.0.0.1:8881", "cozy-run:qwen3.6/ask@h100").is_none());
+        assert!(detect_self_judge_warning("calcifer-enhance:http://127.0.0.1:8881", "openai-http:google/gemma-4-31b-it").is_none());
+        assert!(detect_self_judge_warning("calcifer-enhance:http://127.0.0.1:8881", "cozy-run:qwen3.5/ask@h100").is_none());
 
-        // 5. `pe-large-n` model preset contains flagship DiTs + Pony V6 & Illustrious (NEVER vanilla sdxl)
-        let catalog = prompt_expander_model_catalog();
+        // 3. Preset selectors project strictly from active servable models
+        let catalog = default_model_catalog();
         let large_n_models = resolve_prompt_expander_models("pe-large-n", &catalog).unwrap();
-        let names: Vec<&str> = large_n_models.iter().map(|m| m.name.as_str()).collect();
-        for expected in [
-            "fibo-2",
-            "ideogram-4-6",
-            "qwen-image-2",
-            "minimax-h3-image",
-            "flux-2",
-            "sdxl-pony",
-            "sdxl-illustrious",
-        ] {
-            assert!(names.contains(&expected), "pe-large-n missing {expected}");
-        }
-        assert!(
-            !names.contains(&"sdxl"),
-            "pe-large-n must NEVER include vanilla SDXL 1.0"
+        let large_n_names: Vec<&str> = large_n_models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            large_n_names,
+            vec![
+                "qwen-image-2",
+                "flux.3-klein",
+                "minimax-h3-image",
+                "p-h3-image",
+            ]
         );
+        let core_models = resolve_prompt_expander_models("pe-core", &catalog).unwrap();
+        let core_names: Vec<&str> = core_models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            core_names,
+            vec![
+                "qwen-image-2",
+                "flux.3-klein",
+                "minimax-h3-image",
+                "p-h3-image",
+                "minimax-h3",
+            ]
+        );
+        let pe_only = resolve_prompt_expander_models("pe-models", &catalog).unwrap();
+        let pe_names: Vec<&str> = pe_only.iter().map(|m| m.name.as_str()).collect();
+        for expected in ["qwen-image-2", "flux.3-klein", "minimax-h3-image", "p-h3-image"] {
+            assert!(pe_names.contains(&expected), "pe-models missing {expected}");
+        }
+        assert!(!pe_names.contains(&"minimax-h3"));
+        let all_pe = resolve_prompt_expander_models("all-pe", &catalog).unwrap();
+        assert!(all_pe.iter().all(|m| m.modality != ModelModality::Text && m.prompt_style == PromptStyle::Field));
     }
 
     #[test]
@@ -6883,18 +6471,12 @@ pub(crate) mod tests {
         for m in [
             "minimax-h3-image",
             "p-h3-image",
-            "ideogram-4-6",
             "qwen-image-2",
             "qwen-image-2-turbo",
-            "fibo-2",
-            "fibo-2-turbo",
             "flux.3-klein",
             "flux-3-klein",
+            "flux.3-klein-base",
             "flux-3-klein-base",
-            "ltx-2.5",
-            "kandinsky-6",
-            "hunyuan-image-3",
-            "hunyuan-image-3-base",
         ] {
             let pe = official_pe_for_model(m)
                 .unwrap_or_else(|| panic!("expected native official PE for {m}"));
@@ -6906,22 +6488,14 @@ pub(crate) mod tests {
             assert!(!pe.slots.is_empty(), "missing native rewriter slots for {m}");
             assert_eq!(official_pe_config_for(m), Some(pe));
         }
-        // Models without a declared native PE (including MiniMax H3 video and SDXL) run 2-arm
-        // Raw vs Qwen-4 mode.
+        // Active models without a declared native PE run 2-arm Raw vs Qwen-4 mode.
         for m in [
             "minimax-h3",
             "minimax-h3/generate",
-            "sdxl",
-            "sdxl/image",
-            "sdxl-pony",
-            "flux-2",
-            "flux-2-klein-4b",
-            "flux-2-klein-9b",
-            "moss-image",
-            "anima",
-            "ltx-2.5/retake",
-            "kandinsky-6/upscale",
-            "hunyuan-image-3/think",
+            "orbit",
+            "birefnet",
+            "upscale-models",
+            "upscale-dat2",
         ] {
             assert!(
                 official_pe_for_model(m).is_none(),
@@ -6930,13 +6504,13 @@ pub(crate) mod tests {
         }
 
         // Verify model request payloads NEVER inject retired `prompt_upsampling` / `magic_prompt`
-        // fields while still preserving `negative_prompt` on tools that accept it.
-        let catalog = prompt_expander_model_catalog();
-        let fibo = catalog.iter().find(|m| m.name == "fibo-2").unwrap();
+        // fields.
+        let catalog = default_model_catalog();
+        let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
         let corpus = test_prompt_expander_corpus();
         let item = &corpus.items[0];
         let p1 = build_arm_request_payload(
-            fibo,
+            qwen,
             item,
             PromptExpanderArm::Raw,
             &item.draft_prompt,
@@ -6946,7 +6520,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let p2 = build_arm_request_payload(
-            fibo,
+            qwen,
             item,
             PromptExpanderArm::OfficialPe,
             &item.draft_prompt,
@@ -6955,12 +6529,11 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
-        let p3 = build_arm_request_payload_with_negative(
-            fibo,
+        let p3 = build_arm_request_payload(
+            qwen,
             item,
             PromptExpanderArm::UniversalQwen4,
-            "Expanded concrete Fibo prompt",
-            Some("watermark, blurry text"),
+            "Expanded concrete Qwen-Image-2.1 prompt",
             Path::new("."),
             4201,
             None,
@@ -6970,21 +6543,18 @@ pub(crate) mod tests {
             assert!(p.get("prompt_upsampling").is_none());
             assert!(p.get("magic_prompt").is_none());
         }
-        assert_eq!(p3["negative_prompt"], json!("watermark, blurry text"));
     }
 
     #[test]
     fn arm_2_is_for_models_with_an_enhancer_of_their_own() {
-        let catalog = prompt_expander_model_catalog();
+        let catalog = default_model_catalog();
         for (model_name, expect_native) in [
             ("minimax-h3-image", true),
             ("p-h3-image", true),
-            ("ideogram-4-6", true),
             ("qwen-image-2", true),
-            ("flux-3-klein", true),
-            ("flux-2", false),
+            ("flux.3-klein", true),
             ("minimax-h3", false),
-            ("sdxl", false),
+            ("orbit", false),
         ] {
             let spec = catalog
                 .iter()
@@ -7002,7 +6572,7 @@ pub(crate) mod tests {
         assert!(profile_preserves_angle_mentions("minimax-h3"));
         assert!(profile_preserves_angle_mentions("minimax-h3-edit"));
         assert!(!profile_preserves_angle_mentions("qwen-image-2-edit"));
-        assert!(!profile_preserves_angle_mentions("ideogram-4-6"));
+        assert!(!profile_preserves_angle_mentions("flux-2"));
 
         let raw = "change the jacket on <edit:ref1> with text \"PIXEL PALACE\"";
         let h3_good = "[Shot 1] Keep face of <EDIT:ref1> preserved, replace jacket, neon \"PIXEL PALACE\" sign\noverall_soundscape: Street breeze";
@@ -7022,9 +6592,9 @@ pub(crate) mod tests {
             vec!["PIXEL PALACE".to_owned()]
         );
 
-        // 2. `#4612` non-angle profiles (`qwen-image-2-edit`, `minimax-h3-image-edit`, `fibo-2-edit`,
-        // `ideogram-4-6-edit`, `sdxl*`, etc.) strip `<...>` brackets cleanly and rely on `binder.rs`
-        // to carry Original's references forward, while flagging any leaked raw `<...>` tokens.
+        // 2. Non-angle profiles (`qwen-image-2-edit`, `minimax-h3-image-edit`, `flux-2-edit`, ...)
+        // strip `<...>` brackets cleanly and rely on `binder.rs` to carry Original's references
+        // forward, while flagging any leaked raw `<...>` tokens.
         let qwen_good = "Keep the subject's face and framing in Image 1 preserved, replace jacket with crimson wool, neon \"PIXEL PALACE\" sign";
         let qwen_ok = check_prompt_contracts(raw, qwen_good, "qwen-image-2-edit", true);
         assert!(qwen_ok.mentions_preserved);
@@ -7039,19 +6609,21 @@ pub(crate) mod tests {
         assert_eq!(qwen_bad.mention_tokens_leaked, vec!["<ref1>".to_owned()]);
         assert!(check_prompt_contracts(raw, "Keep <edit:ref1> preserved while altering jacket", "qwen-image-2-edit", true).mentions_preserved);
 
-        let pony_ok = check_prompt_contracts(
-            "cyber samurai",
-            "score_9, score_8_up, score_7_up, source_anime, 1girl, cyber samurai, neon rooftop",
-            "dialect-pony",
+        // 3. MiniMax-H3 T2VA dialect structure check
+        let h3_t2va = check_prompt_contracts(
+            "steam train at dawn",
+            "[Shot 1] A vintage steam train crosses a misty stone viaduct at dawn.\noverall_soundscape: Rhythmic chugging and distant wind.",
+            "minimax-h3",
             false,
         );
-        assert_eq!(pony_ok.dialect_compliant, Some(true));
+        assert_eq!(h3_t2va.dialect_expected.as_deref(), Some("minimax-h3-t2va"));
+        assert_eq!(h3_t2va.dialect_compliant, Some(true));
     }
 
     #[test]
     fn box_fields_and_lock_helpers_work() {
         // 1. The box holds the prompt it's given, for its rewriter, with real binder slots (never host file paths).
-        let catalog = prompt_expander_model_catalog();
+        let catalog = default_model_catalog();
         let corpus = test_prompt_expander_corpus();
         let edit_item = corpus
             .items
@@ -7075,13 +6647,18 @@ pub(crate) mod tests {
         assert!(qwen_fields.get("prompt_upsampling").is_none());
         assert_eq!(qwen_fields["megapixels"], json!(2.0));
 
-        // 2. `sdxl-pony` checkpoint override puts `models: {model: {ref}}`
-        let pony = catalog.iter().find(|m| m.name == "sdxl-pony").unwrap();
+        // 2. Checkpoint override puts `models: {model: {ref}}`
+        let klein_override = catalog
+            .iter()
+            .find(|m| m.name == "flux.3-klein")
+            .unwrap()
+            .clone()
+            .with_model_override("model", "black-forest-labs/flux-3-klein@0.1.0");
         let t2i_item = &corpus.items[0];
-        let pony_fields = build_calcifer_box_fields(
-            pony,
+        let klein_fields = build_calcifer_box_fields(
+            &klein_override,
             t2i_item,
-            "score_9, score_8_up, score_7_up, cozy ramen alley",
+            "cozy neon ramen alley at midnight",
             "qwen4",
             &[],
             4201,
@@ -7089,17 +6666,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            pony_fields["models"]["model"]["ref"],
-            json!("purplesmartai/pony-diffusion-v6-xl@0.1.0")
+            klein_fields["models"]["model"]["ref"],
+            json!("black-forest-labs/flux-3-klein@0.1.0")
         );
 
-        // 3. `hidream-o1` normalizes `<edit:ref1>` -> `<ref1>` and binds `<ref1>` via `pictures`
-        let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
-        let hidream_raw = normalize_raw_prompt_for_model(hidream, edit_item);
-        assert!(hidream_raw.contains("<ref1>"));
-        assert!(!hidream_raw.contains("<edit:ref1>"));
-        let hidream_fields = build_calcifer_box_fields(
-            hidream,
+        // 3. `Pictures` style normalizes `<edit:ref1>` -> `<ref1>` and binds `<ref1>` via `pictures`
+        let mut pictures_spec = ModelSpec::standard("pictures-test", "pictures-test/generate");
+        pictures_spec.reference_style = ReferenceStyle::Pictures;
+        let pics_raw = normalize_raw_prompt_for_model(&pictures_spec, edit_item);
+        assert!(pics_raw.contains("<ref1>"));
+        assert!(!pics_raw.contains("<edit:ref1>"));
+        let pics_fields = build_calcifer_box_fields(
+            &pictures_spec,
             edit_item,
             "Expanded <ref1> beach scene",
             "qwen4",
@@ -7109,11 +6687,27 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            hidream_fields["pictures"],
+            pics_fields["pictures"],
             json!([{ "name": "ref1", "image": "<ref1>" }])
         );
 
-        // 4. `minimax-h3` uses single-field `prompt` + `duration_s` + `first_frame: "<ref1>"`
+        // 4. `birefnet` (`ImageInput`, promptless, no seed) binds `image: "<ref1>"` and omits `seed`/`prompt`
+        let birefnet = catalog.iter().find(|m| m.name == "birefnet").unwrap();
+        let birefnet_fields = build_calcifer_box_fields(
+            birefnet,
+            edit_item,
+            "",
+            "qwen4",
+            &[],
+            4213,
+            None,
+        )
+        .unwrap();
+        assert_eq!(birefnet_fields["image"], json!("<ref1>"));
+        assert!(birefnet_fields.get("seed").is_none());
+        assert!(birefnet_fields.get("prompt").is_none());
+
+        // 5. `minimax-h3` uses single-field `prompt` + `duration_s` + `first_frame: "<ref1>"`
         let h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
         let ref_video_item = corpus
             .items
@@ -7142,12 +6736,12 @@ pub(crate) mod tests {
         assert!(h3_fields.get("instructions").is_none());
         assert_eq!(h3_fields["first_frame"], json!("<ref1>"));
 
-        // 5. Lockfile discovery & URL percent-encoding / bearer-token resolution
+        // 6. Lockfile discovery & URL percent-encoding / bearer-token resolution
         let holders = vec![CalciferHolder {
             address: "127.0.0.1:8881".parse().unwrap(),
             token: "secret-tok".to_owned(),
             pid: 99999,
-            version: "0.29.0".to_owned(),
+            version: "0.30.0".to_owned(),
             started_at_ms: 0,
         }];
         assert_eq!(
@@ -7295,7 +6889,7 @@ pub(crate) mod tests {
     #[test]
     fn all_arms_check_score_only_provenance_and_keep_the_rendered_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let model = prompt_expander_model_catalog().into_iter()
+        let model = default_model_catalog().into_iter()
             .find(|spec| spec.name == "qwen-image-2").unwrap();
         let mut item = test_prompt_expander_corpus().items.into_iter()
             .find(|item| item.id == "test_edit_01").unwrap();
@@ -7363,7 +6957,7 @@ pub(crate) mod tests {
         assert!(ref_bytes.len() >= 64);
         let ref_sha = format!("sha256:{}", hex::encode(Sha256::digest(&ref_bytes)));
 
-        let catalog = prompt_expander_model_catalog();
+        let catalog = default_model_catalog();
         let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
         let mut corpus = test_prompt_expander_corpus();
         let edit_item = corpus
@@ -7694,7 +7288,7 @@ pub(crate) mod tests {
         let (img_e_rel, _img_e_bytes, sha_e) = make_png("item3_ref1.png", 5);
         let (img_f_rel, _img_f_bytes, sha_f) = make_png("item3_ref2.png", 6);
 
-        let catalog = prompt_expander_model_catalog();
+        let catalog = default_model_catalog();
         let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
         let corpus = test_prompt_expander_corpus();
         let base_edit = corpus
@@ -7757,10 +7351,11 @@ pub(crate) mod tests {
         assert_ne!(box_1, box_2);
 
         // Scoped box field construction binds `pictures` & `first_frame` to the scoped asset names.
-        let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+        let mut pictures_spec = ModelSpec::standard("pictures-test", "pictures-test/generate");
+        pictures_spec.reference_style = ReferenceStyle::Pictures;
         let scoped_slots_1 = vec![r1_1.clone(), r2_1.clone(), r3_1.clone()];
-        let hidream_scoped_fields = build_calcifer_box_fields(
-            hidream,
+        let pics_scoped_fields = build_calcifer_box_fields(
+            &pictures_spec,
             &item1,
             "Expanded prompt",
             "qwen4",
@@ -7770,7 +7365,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            hidream_scoped_fields["pictures"],
+            pics_scoped_fields["pictures"],
             json!([
                 { "name": r1_1, "image": format!("<{r1_1}>") },
                 { "name": r2_1, "image": format!("<{r2_1}>") },
@@ -8196,9 +7791,15 @@ pub(crate) mod tests {
 
     #[test]
     fn dry_run_benchmark_executes_without_external_tools() {
-        let catalog = prompt_expander_model_catalog();
-        let models = resolve_prompt_expander_models("qwen-image-2,minimax-h3,sdxl-pony", &catalog)
-            .unwrap();
+        let catalog = default_model_catalog();
+        let mut models =
+            resolve_prompt_expander_models("qwen-image-2,flux-3-klein,minimax-h3", &catalog)
+                .unwrap();
+        let mut no_edit_model = models[0].clone();
+        no_edit_model.name = "t2i-only-test".to_owned();
+        no_edit_model.supports_edit = false;
+        models.push(no_edit_model);
+
         let corpus = test_prompt_expander_corpus();
         let items = corpus.filter_items(None, None);
         let cfg = PromptExpanderConfig {
@@ -8214,33 +7815,27 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.models.len(), 3);
+        assert_eq!(report.models.len(), 4);
         assert_eq!(report.overall_ordering_verdict, OrderingVerdict::Unjudged);
         let qwen = report.models.iter().find(|m| m.model == "qwen-image-2").unwrap();
         assert!(qwen.has_official_pe);
+        let klein = report.models.iter().find(|m| m.model == "flux.3-klein").unwrap();
+        assert!(klein.has_official_pe);
         let h3 = report.models.iter().find(|m| m.model == "minimax-h3").unwrap();
         assert!(!h3.has_official_pe);
-        let pony = report.models.iter().find(|m| m.model == "sdxl-pony").unwrap();
-        assert!(!pony.has_official_pe);
-        // SDXL / Pony / Illustrious do not support instruction-based ImageEdit and must skip edit items cleanly.
+        // Models with `supports_edit = false` must skip ImageEdit items cleanly.
         assert!(
             !report
                 .records
                 .iter()
-                .any(|r| r.model == "sdxl-pony" && r.track == EvalTrack::ImageEdit),
-            "sdxl-pony must skip ImageEdit items"
+                .any(|r| r.model == "t2i-only-test" && r.track == EvalTrack::ImageEdit),
+            "t2i-only-test must skip ImageEdit items"
         );
         assert!(
             report
                 .records
                 .iter()
-                .any(|r| r.model == "sdxl-pony" && r.track == EvalTrack::TextToImage)
-        );
-        assert!(
-            report
-                .records
-                .iter()
-                .any(|r| r.model == "sdxl-pony" && r.track == EvalTrack::ReferenceIdentity)
+                .any(|r| r.model == "t2i-only-test" && r.track == EvalTrack::TextToImage)
         );
         assert!(
             report
@@ -8248,16 +7843,6 @@ pub(crate) mod tests {
                 .iter()
                 .any(|r| r.model == "qwen-image-2" && r.track == EvalTrack::ImageEdit)
         );
-        for spec in catalog
-            .iter()
-            .filter(|m| m.name == "sdxl" || m.name.starts_with("sdxl-"))
-        {
-            assert!(
-                !spec.supports_edit,
-                "SDXL model `{}` must not support ImageEdit",
-                spec.name
-            );
-        }
     }
 
     #[test]
@@ -8358,16 +7943,16 @@ pub(crate) mod tests {
         // Naive pooled mean for Arm 3 would be (8.5 + 6.8) / 2 = 7.65 < Arm 2 (8.2)!
         let two_arm_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
             .map(|idx| {
-                let item_id = format!("pe_sdxl_{:02}_cyber_samurai", idx + 1);
+                let item_id = format!("pe_video_{:02}_cliff_walk", idx + 1);
                 ItemComparisonRecord {
-                    model: "sdxl-pony".to_owned(),
-                    target: "sdxl/generate".to_owned(),
+                    model: "minimax-h3".to_owned(),
+                    target: "minimax-h3/generate".to_owned(),
                     item_id: item_id.clone(),
-                    track: EvalTrack::TextToImage,
-                    category: "sdxl_dialect".to_owned(),
+                    track: EvalTrack::VideoGeneration,
+                    category: "video_motion_audio".to_owned(),
                     seed: 4219 + idx as u64,
-                    raw_draft: "cyberpunk fox samurai".to_owned(),
-                    intent_plain: "cyberpunk fox samurai".to_owned(),
+                    raw_draft: "fox walking along snowy ridge".to_owned(),
+                    intent_plain: "fox walking along snowy ridge".to_owned(),
                     reference_image: None,
                     extra_reference_images: Vec::new(),
                     has_official_pe: false,
@@ -8379,7 +7964,7 @@ pub(crate) mod tests {
                     arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 6.8),
                     blind_mapping: deterministic_blind_order(
                         4219 + idx as u64,
-                        "sdxl-pony",
+                        "minimax-h3",
                         &item_id,
                         false,
                     ),
@@ -8418,16 +8003,16 @@ pub(crate) mod tests {
         // Guard: if 2-arm cohort regresses so overall Arm 3 <= Arm 1, overall must NOT be Confirmed.
         let regressed_2arm_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
             .map(|idx| {
-                let item_id = format!("pe_sdxl_{:02}_cyber_samurai", idx + 1);
+                let item_id = format!("pe_video_{:02}_cliff_walk", idx + 1);
                 ItemComparisonRecord {
-                    model: "sdxl-pony".to_owned(),
-                    target: "sdxl/generate".to_owned(),
+                    model: "minimax-h3".to_owned(),
+                    target: "minimax-h3/generate".to_owned(),
                     item_id: item_id.clone(),
-                    track: EvalTrack::TextToImage,
-                    category: "sdxl_dialect".to_owned(),
+                    track: EvalTrack::VideoGeneration,
+                    category: "video_motion_audio".to_owned(),
                     seed: 4219 + idx as u64,
-                    raw_draft: "cyberpunk fox samurai".to_owned(),
-                    intent_plain: "cyberpunk fox samurai".to_owned(),
+                    raw_draft: "fox walking along snowy ridge".to_owned(),
+                    intent_plain: "fox walking along snowy ridge".to_owned(),
                     reference_image: None,
                     extra_reference_images: Vec::new(),
                     has_official_pe: false,
@@ -8439,7 +8024,7 @@ pub(crate) mod tests {
                     arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 4.0),
                     blind_mapping: deterministic_blind_order(
                         4219 + idx as u64,
-                        "sdxl-pony",
+                        "minimax-h3",
                         &item_id,
                         false,
                     ),
@@ -8507,11 +8092,11 @@ pub(crate) mod tests {
         // 1. Tiny positive gap (+0.05 SC on 5 items) must NOT be Confirmed.
         let tiny_gap_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
             .map(|i| ItemComparisonRecord {
-                model: "sdxl-pony".to_owned(),
-                target: "sdxl/generate".to_owned(),
+                model: "minimax-h3".to_owned(),
+                target: "minimax-h3/generate".to_owned(),
                 item_id: format!("tiny_{i}"),
-                track: EvalTrack::TextToImage,
-                category: "sdxl_dialect".to_owned(),
+                track: EvalTrack::VideoGeneration,
+                category: "video_motion_audio".to_owned(),
                 seed: 100 + i as u64,
                 raw_draft: "fox".to_owned(),
                 intent_plain: "fox".to_owned(),
@@ -8525,7 +8110,7 @@ pub(crate) mod tests {
                     Some(7.05),
                     ArmRunStatus::Ok,
                 ),
-                blind_mapping: deterministic_blind_order(100 + i as u64, "sdxl-pony", &format!("tiny_{i}"), false),
+                blind_mapping: deterministic_blind_order(100 + i as u64, "minimax-h3", &format!("tiny_{i}"), false),
                 blind_strip_path: None,
                 pairwise_matches: Vec::new(),
             })
@@ -8555,10 +8140,10 @@ pub(crate) mod tests {
         let mut unmatched_recs = Vec::new();
         for i in 0..5 {
             unmatched_recs.push(ItemComparisonRecord {
-                model: "sdxl-pony".to_owned(),
-                target: "sdxl/generate".to_owned(),
+                model: "minimax-h3".to_owned(),
+                target: "minimax-h3/generate".to_owned(),
                 item_id: format!("hard_{i}"),
-                track: EvalTrack::TextToImage,
+                track: EvalTrack::VideoGeneration,
                 category: "hard".to_owned(),
                 seed: 200 + i as u64,
                 raw_draft: "hard".to_owned(),
@@ -8573,15 +8158,15 @@ pub(crate) mod tests {
                     None,
                     ArmRunStatus::RenderFailed,
                 ),
-                blind_mapping: deterministic_blind_order(200 + i as u64, "sdxl-pony", &format!("hard_{i}"), false),
+                blind_mapping: deterministic_blind_order(200 + i as u64, "minimax-h3", &format!("hard_{i}"), false),
                 blind_strip_path: None,
                 pairwise_matches: Vec::new(),
             });
             unmatched_recs.push(ItemComparisonRecord {
-                model: "sdxl-pony".to_owned(),
-                target: "sdxl/generate".to_owned(),
+                model: "minimax-h3".to_owned(),
+                target: "minimax-h3/generate".to_owned(),
                 item_id: format!("easy_{i}"),
-                track: EvalTrack::TextToImage,
+                track: EvalTrack::VideoGeneration,
                 category: "easy".to_owned(),
                 seed: 300 + i as u64,
                 raw_draft: "easy".to_owned(),
@@ -8596,7 +8181,7 @@ pub(crate) mod tests {
                     Some(8.0),
                     ArmRunStatus::Ok,
                 ),
-                blind_mapping: deterministic_blind_order(300 + i as u64, "sdxl-pony", &format!("easy_{i}"), false),
+                blind_mapping: deterministic_blind_order(300 + i as u64, "minimax-h3", &format!("easy_{i}"), false),
                 blind_strip_path: None,
                 pairwise_matches: Vec::new(),
             });
@@ -8615,7 +8200,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(unmatched_report.overall_ordering_verdict, OrderingVerdict::Failed);
         assert_eq!(
-            unmatched_report.models[0].best_arm_by_track.get("t2i").map(String::as_str),
+            unmatched_report.models[0].best_arm_by_track.get("video").map(String::as_str),
             Some("arm1_raw"),
             "matched-item track winner must be arm1_raw (9.0 vs 8.0), not arm3_universal_qwen4"
         );

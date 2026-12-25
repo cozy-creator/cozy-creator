@@ -247,10 +247,10 @@ pub struct JobSpec {
     pub is_gang_capable: bool,
     #[serde(default)]
     pub explicit_width: bool,
-    /// True when this job targets a native Strassen LLM construction capable of sharing one
-    /// persistent worker (`WorkerLlmHost`) concurrently across multiple active chats (`cr-445`).
+    /// Execution concurrency mode declared by the target entrypoint (`Exclusive` vs
+    /// `Multiplexed`, replacing the legacy `shared_llm_model` boolean, `cl-1499`).
     #[serde(default)]
-    pub shared_llm_model: bool,
+    pub concurrency: api::ConcurrencyMode,
     /// True ONLY when this job's entrypoint supports cooperative between-step checkpoint yield
     /// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
     /// Unmigrated models set `false` so `NodeScheduler` never sends `Command::Yield` or latches
@@ -289,7 +289,7 @@ impl Default for JobSpec {
             preferred_gpus: Vec::new(),
             is_gang_capable: false,
             explicit_width: false,
-            shared_llm_model: false,
+            concurrency: api::ConcurrencyMode::Exclusive,
             yieldable: true,
             total_steps: None,
             est_attach_warm_ms: None,
@@ -298,6 +298,13 @@ impl Default for JobSpec {
     }
 }
 impl JobSpec {
+    /// Whether this job's entrypoint supports cooperative multiplexed co-residency atop one
+    /// shared worker instance (`ConcurrencyMode::Multiplexed`, `cl-1499`).
+    #[inline]
+    pub fn is_multiplexed(&self) -> bool {
+        self.concurrency == api::ConcurrencyMode::Multiplexed
+    }
+
     /// Maximum optional per-rank host-RAM credit ceiling (`>= per_rank_host_ram_bytes`).
     pub fn effective_host_ram_credit_bytes(&self) -> u64 {
         self.per_rank_host_ram_credit_bytes

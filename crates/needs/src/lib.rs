@@ -1032,7 +1032,7 @@ fn kind(ty: &Type) -> Kind<'_> {
                 _ => Kind::Any,
             }
         }
-        Type::Asset(_) | Type::Tree | Type::Model | Type::Unknown => Kind::Any,
+        Type::Asset(_) | Type::Tree | Type::Model | Type::Json | Type::Unknown => Kind::Any,
     }
 }
 
@@ -1705,8 +1705,6 @@ mod tests {
         // Owner decision (2026-12-17, xs-261 B7): no prompt upsampler runs inside a render;
         // enhancer slots stay on each builtin (`needs: "false"`) only for Calcifer's Enhance step.
         for (pkg, ep_name, slots) in [
-            ("ideogram-4-6", "generate", &["magic_prompt_lora"][..]),
-            ("ideogram-4-6", "image", &["magic_prompt_lora"][..]),
             ("minimax-h3-image", "generate", &["expander"][..]),
             ("p-h3-image", "generate", &["expander"][..]),
             ("flux.3-klein", "generate", &["expander"][..]),
@@ -1715,9 +1713,6 @@ mod tests {
             ("qwen-image-2", "generate", &["expander_t2i", "expander_i2i"][..]),
             ("qwen-image-2", "generate_turbo", &["expander_t2i", "expander_i2i"][..]),
             ("qwen-image-2", "image", &["expander_t2i", "expander_i2i"][..]),
-            ("fibo-2", "generate", &["upsampler", "edit_upsampler"][..]),
-            ("fibo-2", "generate_turbo", &["upsampler", "edit_upsampler"][..]),
-            ("fibo-2", "image", &["upsampler", "edit_upsampler"][..]),
         ] {
             let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
             assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
@@ -1733,40 +1728,16 @@ mod tests {
                 );
             }
         }
-
-        // `flux-2` must not declare dead upsampler/drafter model downloads (#4537).
-        for ep_name in ["generate", "generate_turbo", "image"] {
-            let doc = api::builtins::find("flux-2").expect("missing builtin flux-2").interface_value();
-            assert_eq!(faults(&doc), Vec::<String>::new(), "flux-2 has needs rule faults");
-            let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("flux-2 missing {ep_name}"));
-            let ans = answers(entry, &json!({}));
-            assert!(ans.unanswered.is_empty(), "flux-2/{ep_name} unanswered: {:?}", ans.unanswered);
-            assert!(
-                !ans.needed.contains("upsampler") && !ans.needed.contains("drafter"),
-                "flux-2/{ep_name} must not download unwired upsampler/drafter slots (needed={:?})",
-                ans.needed
-            );
-        }
     }
 
     #[test]
-    fn face_identity_slots_live_only_on_face_identity_builtin() {
+    fn no_builtin_declares_removed_face_identity_slots() {
         let targets: &[(&str, &[&str])] = &[
-            ("anima", &["generate", "image"]),
-            ("fibo-2", &["generate", "generate_turbo", "image"]),
-            ("flux-2", &["generate", "generate_turbo", "image"]),
             ("flux.3-klein", &["generate", "generate_turbo", "image"]),
-            ("hidream-o1", &["generate", "generate_turbo"]),
-            ("hunyuan-image-3", &["generate", "generate_turbo", "image"]),
-            ("ideogram-4-6", &["generate", "image"]),
-            ("krea-2", &["generate", "generate_turbo", "image"]),
-            ("ltx-2.5", &["generate", "retake"]),
             ("minimax-h3", &["generate", "edit", "retake"]),
             ("minimax-h3-image", &["generate"]),
-            ("moss-image", &["generate", "image"]),
             ("p-h3-image", &["generate"]),
             ("qwen-image-2", &["generate", "generate_turbo", "image"]),
-            ("sdxl", &["generate", "image"]),
         ];
         let face_slots = ["face_detector", "face_embedder", "face_swapper"];
         for &(pkg, eps) in targets {
@@ -1779,19 +1750,10 @@ mod tests {
                     let forbidden = format!("{ep_name}.models.{slot}");
                     assert!(
                         !models.iter().any(|m| m["path"] == forbidden),
-                        "{pkg}/{ep_name} must not declare {forbidden}; face weights belong only on _/face-identity"
+                        "{pkg}/{ep_name} must not declare {forbidden}"
                     );
                 }
             }
-        }
-
-        let face_doc = api::builtins::find("face-identity").expect("face-identity builtin").interface_value();
-        assert_eq!(faults(&face_doc), Vec::<String>::new(), "face-identity has needs rule faults");
-        let extract = api::interface::entrypoint(&face_doc, "extract_faces").expect("extract_faces");
-        assert!(api::interface::models(extract).iter().any(|m| m["path"] == "extract_faces.models.face_detector"));
-        let swap = api::interface::entrypoint(&face_doc, "swap_face").expect("swap_face");
-        for slot in face_slots {
-            assert!(api::interface::models(swap).iter().any(|m| m["path"] == format!("swap_face.models.{slot}")));
         }
     }
 
@@ -1823,30 +1785,6 @@ mod tests {
                 builtin.package
             );
         }
-
-        // cr-356 contract checks on cleaned builtins:
-        // 1. Anima no longer advertises unwired `reference_strength`, image prompt mentions, or dead companion slots.
-        let anima = api::builtins::find("anima").expect("anima builtin").interface_value();
-        for ep_name in ["generate", "image"] {
-            let entry = api::interface::entrypoint(&anima, ep_name).unwrap();
-            let fields = entry["request"]["fields"].as_array().unwrap();
-            assert!(!fields.iter().any(|f| f["name"] == "reference_strength"), "anima/{ep_name} must not advertise reference_strength");
-            let models = api::interface::models(entry);
-            for dead in ["image_encoder", "ip_adapter", "depth", "pose", "lineart", "sketch"] {
-                assert!(
-                    !models.iter().any(|m| m["path"] == format!("{ep_name}.models.{dead}")),
-                    "anima/{ep_name} must not declare unwired slot {dead}"
-                );
-            }
-        }
-
-        // 2. FLUX.2 distilled Klein (`generate_turbo`) does not advertise `guidance`.
-        let flux2 = api::builtins::find("flux-2").expect("flux-2 builtin").interface_value();
-        let turbo_ep = api::interface::entrypoint(&flux2, "generate_turbo").unwrap();
-        assert!(
-            !turbo_ep["request"]["fields"].as_array().unwrap().iter().any(|f| f["name"] == "guidance"),
-            "flux-2/generate_turbo (distilled Klein) must not advertise guidance"
-        );
     }
 
     #[test]

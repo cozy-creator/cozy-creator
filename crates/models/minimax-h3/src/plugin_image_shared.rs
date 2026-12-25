@@ -5,13 +5,11 @@
 #![deny(unused_variables)]
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
-use std::collections::BTreeMap;
-
-use cozy_plugin_spec::{AspectRatio, ImageFormat, PromptInput, StagedMedia};
+use cozy_plugin_spec::ImageFormat;
 use serde::{Deserialize, Serialize};
-use strassen::adapter::AttentionPolicy;
+use strassen::adapter::{AttentionPolicy, ModelWorkload};
 use strassen::prelude::*;
-use strassen::{DenoiseGeometry, QuantLane};
+use strassen::QuantLane;
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
     prepare_edit_frame_with_options,
@@ -22,14 +20,8 @@ use strassen_media::edit_preserve::{
 use strassen_model::diffusion::{
     apply_flow_outpaint_velocity, attach_flow_outpaint_tables, prepare_flow_outpaint_from_host,
 };
-use strassen_model::entrypoint_pkg::{
-    CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
-    SlotMountKind, StagedMediaRegistration, WarmSessionKeySpec,
-};
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, ModelError, Result as ModelResult,
-    TextEncodeRequest, TypedPrepareCtx, estimate_reference_tokens, reference_conditioned_seed,
-    resolve_image_attention_policy_for_lane,
+    BinaryPacketReader, BinaryPacketWriter, ResolvedImageRef, reference_conditioned_seed,
 };
 
 use crate::image_h3::unpatchify_h3_image_rows;
@@ -44,77 +36,13 @@ pub(crate) const VAE_ENCODER_SLOT: &str = "vae_encoder";
 pub(crate) const VAE_DECODER_SLOT: &str = "vae_decoder";
 pub(crate) const TE_SLOT: &str = "text_encoder";
 
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedImageReference {
-    pub(crate) media: StagedMedia,
-    pub(crate) is_edit: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedStagedImageRef {
-    pub(crate) artifact_id: String,
-    pub(crate) digest: String,
-    pub(crate) is_edit: bool,
-}
-
-pub(crate) struct StagedImageRefs {
-    pub(crate) resolved: Vec<ResolvedStagedImageRef>,
-    pub(crate) staged_media: Vec<StagedMediaRegistration>,
-    pub(crate) staged_digests: BTreeMap<String, String>,
-    pub(crate) bound: Vec<BoundReferenceRecord>,
-}
-
 pub(crate) fn invalid_op(op: &str, detail: impl ToString) -> AuthorError {
     AuthorError::InvalidOp { op: op.into(), detail: detail.to_string() }
 }
 
-pub(crate) fn parse_prompt_references(
-    prompt: PromptInput,
-    max_pics: usize,
-    label: &str,
-) -> ModelResult<(String, Vec<PreparedImageReference>, bool)> {
-    let (text, refs, edit) = strassen_model::media::take_edit_references(prompt, label, max_pics)?;
-    let has_edit = edit.is_some();
-    let pictures = refs
-        .into_iter()
-        .enumerate()
-        .map(|(idx, media)| PreparedImageReference { media, is_edit: has_edit && idx == 0 })
-        .collect();
-    Ok((text, pictures, has_edit))
-}
-
-pub(crate) fn stage_prepared_image_refs(
-    prefix: &str,
-    references: &[PreparedImageReference],
-    is_staged: bool,
-) -> ModelResult<StagedImageRefs> {
-    let (mut resolved, mut staged_media, mut staged_digests, mut bound) =
-        (Vec::with_capacity(references.len()), Vec::new(), BTreeMap::new(), Vec::new());
-    for (idx, r) in references.iter().enumerate() {
-        let artifact_id = format!("{prefix}_{idx}");
-        let mut digest = String::new();
-        if is_staged {
-            let (reg, dig) = StagedMediaRegistration::from_staged_image(artifact_id.clone(), &r.media)?;
-            if !dig.is_empty() {
-                staged_digests.insert(artifact_id.clone(), dig.clone());
-                digest = dig;
-            } else {
-                digest = r.media.id().to_owned();
-            }
-            staged_media.push(reg);
-            bound.push(BoundReferenceRecord {
-                digest: digest.clone(),
-                role: if r.is_edit { "edit" } else { "reference" }.to_owned(),
-            });
-        }
-        resolved.push(ResolvedStagedImageRef { artifact_id, digest, is_edit: r.is_edit });
-    }
-    Ok(StagedImageRefs { resolved, staged_media, staged_digests, bound })
-}
-
 pub(crate) async fn open_staged_references(
     req: &mut Request<'_>,
-    references: &[ResolvedStagedImageRef],
+    references: &[ResolvedImageRef],
 ) -> AuthorResult<Vec<(u32, u32, Vec<u8>)>> {
     let mut images = Vec::with_capacity(references.len());
     for r in references {
@@ -154,31 +82,6 @@ pub(crate) fn apply_h3_edit_frame(
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
     }
     Ok((mask, overlap_tok_rect))
-}
-
-pub(crate) fn parse_megapixels_and_aspect(
-    megapixels_opt: Option<f64>,
-    default_mp: f64,
-    min_mp: f64,
-    max_mp: f64,
-    label: &str,
-    aspect_ratio_opt: Option<AspectRatio>,
-) -> ModelResult<(f64, Option<String>, (f64, f64))> {
-    let megapixels = match megapixels_opt {
-        None => default_mp,
-        Some(mp) if mp.is_finite() && mp >= min_mp && mp <= max_mp => mp,
-        Some(mp) => {
-            return Err(ModelError::InvalidInput(format!(
-                "{label} `megapixels` ({mp}) must be in [{min_mp}..={max_mp}]"
-            )));
-        }
-    };
-    let aspect_ratio = aspect_ratio_opt.map(|ar| ar.as_str().trim().to_owned()).filter(|s| !s.is_empty());
-    let pair = match aspect_ratio.as_deref() {
-        Some(ar) => strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| ModelError::InvalidInput(e.to_string()))?,
-        None => (1.0, 1.0),
-    };
-    Ok((megapixels, aspect_ratio, pair))
 }
 
 pub(crate) fn validate_even_latent_grid(
@@ -279,109 +182,15 @@ pub(crate) fn resolve_image_attn_and_seed(
     dit_lane: QuantLane,
     base_seed: u64,
     noise_domain: &str,
-    references: &[ResolvedStagedImageRef],
+    references: &[ResolvedImageRef],
 ) -> AuthorResult<(AttentionPolicy, u64)> {
-    let attn_policy = resolve_image_attention_policy_for_lane(
-        req.sm_arch(), req.inference_profile(), req.attention_backend(), dit_lane,
-    )
-    .map_err(|e| invalid_op("resolve_image_attention_policy_for_lane", e))?;
+    let attn_policy = req.attention_policy(AttentionPolicyRequest::Workload {
+        workload: ModelWorkload::ImageDit,
+        quant_lane: dit_lane,
+        override_backend: None,
+    })?;
     let digests: Vec<String> = references.iter().map(|r| r.digest.clone()).collect();
     Ok((attn_policy, reference_conditioned_seed(base_seed, noise_domain, &digests)))
-}
-
-// ============================================================================
-// Shared `EntrypointPrepareHints` & `EntrypointMountPlan` Builders
-// ============================================================================
-
-pub(crate) struct H3ImageHintSpec<'a> {
-    pub(crate) prompt: String,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) steps: usize,
-    pub(crate) megapixels: f64,
-    pub(crate) upscale: Option<bool>,
-    pub(crate) denoise: Option<f64>,
-    pub(crate) seed: u64,
-    pub(crate) num_images: u32,
-    pub(crate) reference_count: usize,
-    pub(crate) edit_preserve: bool,
-    pub(crate) output_format: ImageFormat,
-    pub(crate) aspect_ratio: Option<&'a str>,
-}
-
-pub(crate) fn build_h3_image_hints<S: Send + Sync + 'static>(
-    ctx: &TypedPrepareCtx<'_>,
-    state: S,
-    staged: StagedImageRefs,
-    spec: H3ImageHintSpec<'_>,
-) -> EntrypointPrepareHints {
-    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint).with_prepared_state(state);
-    hints.set_feature("width", spec.width);
-    hints.set_feature("height", spec.height);
-    hints.set_feature("steps", spec.steps);
-    hints.set_feature("megapixels", spec.megapixels);
-    if let Some(upscale) = spec.upscale {
-        hints.set_feature("upscale", upscale);
-        if upscale && let Some(denoise) = spec.denoise {
-            hints.set_feature("denoise", denoise);
-        }
-    }
-    hints.set_feature("seed", spec.seed);
-    hints.set_feature("num_images", spec.num_images);
-    hints.set_feature("reference_count", spec.reference_count);
-    if spec.edit_preserve {
-        hints.set_feature("edit_preserve", true);
-    }
-    hints.set_feature("output_format", spec.output_format.as_str());
-    if let Some(ar) = spec.aspect_ratio {
-        hints.set_feature("aspect_ratio", ar);
-    }
-    hints.set_feature("block_count", ctx.meta.block_count);
-    if let Some(ref mode) = ctx.meta.residency_mode {
-        hints.set_feature("residency_mode", mode.clone());
-    }
-    hints.geometry = Some(
-        DenoiseGeometry::image(spec.width, spec.height)
-            .with_text_tokens(128)
-            .with_reference_tokens(estimate_reference_tokens(spec.width, spec.height, 32, spec.reference_count as u32)),
-    );
-    hints.steps_hint = spec.steps;
-    hints.staged_media = staged.staged_media;
-    hints.staged_media_digests = staged.staged_digests;
-    hints.output_meta.prompt = spec.prompt;
-    hints.output_meta.width = spec.width;
-    hints.output_meta.height = spec.height;
-    hints.output_meta.seed = spec.seed;
-    hints.output_meta.format = spec.output_format;
-    hints.output_meta.single_image_result = true;
-    hints.output_meta.references = staged.bound;
-    hints.output_meta.echo_input("steps", spec.steps);
-    hints
-}
-
-pub(crate) fn build_h3_image_mount_plan(
-    mount: CustomSlotMountFn,
-    declared_roles: Vec<String>,
-    warm_key: Option<WarmSessionKeySpec>,
-    text_encode_template: TextEncodeRequest,
-) -> EntrypointMountPlan {
-    EntrypointMountPlan {
-        default_slot: "model".into(),
-        slots: vec![EntrypointSlotMount {
-            slot_name: "model".into(),
-            weight_slot: "transformer".into(),
-            fallback_weight_slots: vec!["model".into()],
-            required: true,
-            kind: SlotMountKind::Custom { mount },
-        }],
-        extra_slot_configs: BTreeMap::new(),
-        extra_resources: BTreeMap::new(),
-        declared_roles,
-        warm_key,
-        primary_quant_slot: Some(("transformer".into(), Some("transformer".into()))),
-        text_encode_template: Some(text_encode_template),
-        concurrent_llm_worker: false,
-    }
 }
 
 // ============================================================================
@@ -1349,12 +1158,16 @@ pub(crate) async fn decode_and_finish_h3_image(
     outpaint_mask: Option<&[u8]>,
     spec: &H3ImageDecodeSpec<'_>,
 ) -> AuthorResult<Image> {
-    req.stage_phase("decoding", "peak_decode");
-    let free_vram = req.free_vram_bytes();
-    if spec.pre_relieve_if_tight && free_vram > 0 && free_vram < spec.relieve_bytes {
-        req.relieve_vram_for_decode(spec.relieve_bytes, false);
+    req.stage("decoding");
+    let mut cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
+    if spec.pre_relieve_if_tight && cur_free > 0 && cur_free < spec.relieve_bytes {
+        cur_free = req
+            .memory_phase(MemoryPhase::PreDecode {
+                min_free_bytes: spec.relieve_bytes,
+                aggressive: false,
+            })
+            .free_vram_bytes;
     }
-    let cur_free = req.free_vram_bytes();
     let chunk = match decode_h3_vit_image_rgb8(
         req, VAE_DECODER_SLOT, spec.dec_cfg, latent, spec.latent_shape, spec.vae_decoder_dtype, true, cur_free,
     )
@@ -1363,8 +1176,12 @@ pub(crate) async fn decode_and_finish_h3_image(
     {
         Ok(c) => c,
         Err(err) if err.is_oom() && req.check_cancelled().is_ok() => {
-            req.relieve_vram_for_decode(spec.relieve_bytes, true);
-            let retry_free = req.free_vram_bytes();
+            let retry_free = req
+                .memory_phase(MemoryPhase::PreDecode {
+                    min_free_bytes: spec.relieve_bytes,
+                    aggressive: true,
+                })
+                .free_vram_bytes;
             decode_h3_vit_image_rgb8(
                 req, VAE_DECODER_SLOT, spec.dec_cfg, latent, spec.latent_shape, spec.vae_decoder_dtype, true, retry_free,
             )
@@ -1448,10 +1265,10 @@ mod tests {
 
         let mut harness = LocalRunHarness::new();
         let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::new(CheckpointWeightStore::new())).unwrap();
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
 
         let single_out = host
-            .run_request(&mut ctx, H3_IMAGE_STEPS, move |req| {
+            .run_request(&mut env, H3_IMAGE_STEPS, move |req| {
                 Box::pin(async move {
                     let x0 = req.import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2])?).await?;
                     let fin = req
@@ -1477,7 +1294,7 @@ mod tests {
 
         let coupled_sampler = build_h3_times_sampler(&ph3_sigs[5..], dummy_pairs(PH3_IMAGE_STEPS - 5, [2, 2], [2]), None).unwrap();
         let coupled_out = host
-            .run_request(&mut ctx, PH3_IMAGE_STEPS - 5, move |req| {
+            .run_request(&mut env, PH3_IMAGE_STEPS - 5, move |req| {
                 Box::pin(async move {
                     let flat0 = req.import(HostTensor::from_f32(&[1.0, -2.0, 3.0, -4.0, 0.5, -0.5], [6])?).await?;
                     let fin = req
@@ -1631,7 +1448,7 @@ mod tests {
     fn h3_image_and_ph3_sample_resumable_pause_resume_is_bit_exact() {
         use std::collections::BTreeMap;
         use strassen::yield_gate::StepYieldGate;
-        use strassen_model::InvokeMeta;
+        use strassen_model::{InvokeMeta, ModelError};
 
         use crate::p_h3_image::ph3_image_timesteps;
         use crate::runner::{PrecomputedAdalnTables, canonical_f32_bits};
@@ -1746,7 +1563,7 @@ mod tests {
             if pause_after.is_some() {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
-            let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+            let mut env = harness.env().with_invoke_meta(InvokeMeta {
                 pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
@@ -1758,7 +1575,7 @@ mod tests {
             let (txt_c, cond_c, tgt_c, z0_c, kw_c, gate_c) = (
                 h3_text_ht.clone(), h3_cond.clone(), h3_target.clone(), h3_z0.clone(), h3_kw.clone(), Arc::clone(&gate),
             );
-            let res = host.run_request(&mut ctx, H3_IMAGE_STEPS, move |req| {
+            let res = host.run_request(&mut env, H3_IMAGE_STEPS, move |req| {
                 Box::pin(async move {
                     let (refined_text, input, start_step) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
@@ -1884,7 +1701,7 @@ mod tests {
             if pause_after.is_some() {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
-            let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+            let mut env = harness.env().with_invoke_meta(InvokeMeta {
                 pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
@@ -1896,7 +1713,7 @@ mod tests {
             let (txt_c, tgt_c, aud_c, gate_c) = (
                 h3_text_ht.clone(), h3_target.clone(), ph3_audio.clone(), Arc::clone(&gate),
             );
-            let res = host.run_request(&mut ctx, ph3_active_steps, move |req| {
+            let res = host.run_request(&mut env, ph3_active_steps, move |req| {
                 Box::pin(async move {
                     let (refined_text, input, start_step) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {

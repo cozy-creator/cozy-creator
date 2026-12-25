@@ -315,7 +315,9 @@ pub fn build_request_payload(
         PromptStyle::None => {}
     }
 
-    payload.insert("seed".to_owned(), json!(seed));
+    if spec.supports_seed {
+        payload.insert("seed".to_owned(), json!(seed));
+    }
 
     if spec.supports_duration_s {
         let dur = if spec.target.starts_with("minimax-h3/") {
@@ -342,13 +344,6 @@ pub fn build_request_payload(
         if let Some(max_mp) = spec.megapixels_max {
             mp = mp.min(max_mp);
         }
-        if spec.name.starts_with("qwen-image-2") {
-            let discrete = [1.0_f32, 2.0, 4.0];
-            mp = discrete
-                .into_iter()
-                .min_by(|a, b| (a - mp).abs().total_cmp(&(b - mp).abs()))
-                .unwrap_or(1.0);
-        }
         payload.insert("megapixels".to_owned(), json!(mp));
     }
 
@@ -362,6 +357,31 @@ pub fn build_request_payload(
     }
 
     match spec.reference_style {
+        ReferenceStyle::ImageInput => {
+            let Some(ref_rel) = item.reference_path() else {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires an input image, which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            };
+            let abs_str = resolve_media_path(ref_rel, datasets_dir);
+            payload.insert("image".to_owned(), Value::String(abs_str));
+        }
+        ReferenceStyle::ImagesList => {
+            let ref_paths = item.all_reference_paths();
+            if !ref_paths.is_empty() {
+                let imgs: Vec<Value> = ref_paths
+                    .iter()
+                    .map(|rel| Value::String(resolve_media_path(rel, datasets_dir)))
+                    .collect();
+                payload.insert("images".to_owned(), Value::Array(imgs));
+            } else if spec.requires_reference {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires at least one input image, which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            }
+        }
         ReferenceStyle::VideoInput => {
             let Some(vid_rel) = item.video_path() else {
                 return Err(EvalError::Config(format!(
@@ -375,9 +395,8 @@ pub fn build_request_payload(
         ReferenceStyle::Pictures => {
             let ref_paths = item.all_reference_paths();
             if !ref_paths.is_empty() {
-                // `hidream-o1` and `hunyuan-image-3` declare `prompt` as plain `Type::Str` and use
-                // `pictures` without `<edit:...>` or `"role": "edit"` parsing; normalize any
-                // `<edit:refN>` tokens back to `<refN>` and bind all missing `<ref1>`..`<refN>`.
+                // Plain `Type::Str` + `pictures` models do not parse `<edit:...>` or `"role": "edit"`;
+                // normalize any `<edit:refN>` tokens back to `<refN>` and bind `<ref1>`..`<refN>`.
                 let pics: Vec<Value> = ref_paths
                     .iter()
                     .enumerate()
@@ -867,6 +886,12 @@ pub fn run_one(
     cfg: &RunnerConfig,
 ) -> Result<RunRecord> {
     validate_target_label(&target.label)?;
+    if target.model.modality == ModelModality::Text {
+        return Err(EvalError::Config(format!(
+            "text/LLM model `{}` is not supported by image/video `cozy-eval run`",
+            target.model.name
+        )));
+    }
     let track = item.track;
     let is_video = target.model.modality == ModelModality::Video;
     let ext = target.model.output_extension();

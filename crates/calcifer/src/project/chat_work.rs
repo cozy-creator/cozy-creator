@@ -37,6 +37,7 @@ use super::{
     functions::{self, At, By, Came, Goes, Kept, Known, Started, Wants},
     graph::name_key,
     history, planned, vault,
+    written::Written,
 };
 use crate::{
     api::{Api, Refusal, parse},
@@ -95,7 +96,7 @@ impl Work {
             // Asked again by what it would do now, once they say yes.
             Some(Waited::Yes { wants, given }) => {
                 functions::renamed(given, from, to);
-                wants.boxes.iter_mut().for_each(renamed);
+                wants.of.values_mut().for_each(renamed);
                 wants.takes = std::mem::take(&mut wants.takes).into_iter().map(|(mut name, n)| { renamed(&mut name); (name, n) }).collect();
             }
             None => {}
@@ -253,6 +254,7 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
     if vault::admit_work(project).await.is_err() {
         return Ok(false);
     }
+    let was = project.folder.node_snapshot()?.written;
     let Some(now) = now(project, answer)? else { return Ok(false) };
     let undone = now.turn.undone();
     let at_hand = now.work.waits.as_ref().map_or(undone, |waits| now.turn.own().find(|call| call.id == waits.call));
@@ -273,7 +275,7 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
     }
     match undone {
         Some(call) => call_done(api, project, answer, &now, call).await,
-        None => asked_on(api, project, answer, &now).await,
+        None => asked_on(api, project, answer, &now, &was).await,
     }
 }
 
@@ -307,7 +309,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     if functions::asks(&call.name) {
         let wants = doing.asks.unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
         // Their no stands until they write again.
-        if wants.boxes.iter().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
+        if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
             let output = format!("The person said no to this: {}. They weren't asked again.", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
         }
@@ -405,8 +407,9 @@ fn keep(project: &Project, answer: &str, call: &str, did: Did) -> Result<bool, E
     })
 }
 
-/// Asks the model on from answer `answer`, all its calls done; one that isn't Cozy's is whose app offered it to say.
-async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now) -> Result<bool, Error> {
+/// Asks the model on from answer `answer`, all its calls done; one that isn't Cozy's is whose app offered it to say. `was`: the project
+/// from before `now` was read.
+async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, was: &Written) -> Result<bool, Error> {
     if now.turn.calls.iter().any(|call| !call.own) {
         project.folder.update_walk(|walk| drop(walk.walk.works.remove(answer)))?;
         crate::events::project_settled(&project.folder.dir);
@@ -419,6 +422,8 @@ async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &No
         Ok(()) => Ok(false),
         Err(error) if passes(&error) => Err(error),
         Err(_) if vault::admit_work(project).await.is_err() || self::now(project, answer)?.is_none() => Ok(false),
+        // A box was renamed as this was worked out: again, by what each is called now. With none renamed, it'd only be refused again.
+        Err(_) if project.folder.reading_boxes(|now| was.boxes.iter().any(|held| !now.calls(&held.id, &held.name)))? => Ok(true),
         Err(error) => ended(project, answer, "it couldn't go on", &error.message),
     }
 }
@@ -529,7 +534,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
             let output = format!("The person said no to this: {}. Don't ask for it again unless they do.", wants.what);
-            let did = Did { refused: wants.boxes, ..Did::failed(output, "You said no") };
+            let did = Did { refused: wants.of.into_values().collect(), ..Did::failed(output, "You said no") };
             if !keep(&project, &answer, &call, did).map_err(Refusal)? {
                 return Err(Refusal(gone()));
             }
@@ -576,7 +581,7 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
             });
         };
         match done(api, project, name, answer, &call, doing, Some(goes), &|did| did).await {
-            Err(error) if error.code == functions::CHANGED => {}
+            Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => {}
             done => return done,
         }
     }

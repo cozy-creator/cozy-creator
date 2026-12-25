@@ -20,6 +20,7 @@ use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp};
 
 mod decode;
+mod late_reads;
 pub use decode::{
     DecodeFusionPlan, DecodeScratchPlan, F32DecodeSlot, F32FullAttnPlan, F32GatedAttnSpec,
     F32GdnLayerPlan, F32ResidualChainPlan, F32ResidualStepPlan, FusedAddRmsNormPlan,
@@ -30,7 +31,9 @@ pub use decode::{
     estimate_full_resident_decode_scratch, full_resident_decode_scratch, is_scratch_in_ptr_consumer,
     plan_decode_fusions, sibling_linear_output_consumers_max_use, weight_mirror,
 };
+pub(super) use decode::reads_raw_while_writing;
 pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
+pub(super) use late_reads::late_reads;
 
 /// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)
 /// aligned up to [`QUANT_PART_ALIGN`], followed by `m` F32 row scales.
@@ -52,6 +55,13 @@ pub fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
     let a_end = a_off.saturating_add(a_len);
     let b_end = b_off.saturating_add(b_len);
     a_off < b_end && b_off < a_end
+}
+
+/// Whether a merged step that writes `out` changes what it has yet to read of `input`. One that goes
+/// element by element may write exactly where it reads.
+pub(super) fn overwrites_unread(out: ArenaSlice, input: ArenaSlice, elementwise: bool) -> bool {
+    ranges_overlap(out.offset, out.len, input.offset, input.len)
+        && !(elementwise && out.offset == input.offset)
 }
 
 /// Compute the maximum non-arena `QuantActScratch` byte capacity needed across CUDA
@@ -725,7 +735,7 @@ pub(super) fn plan_analyzed_range(
         if opt.skip_ops.contains(&idx) {
             continue;
         }
-        let Some((node_gn, _, _, _, _)) = get_compute(idx) else {
+        let Some((node_gn, _, ins_gn, _, _)) = get_compute(idx) else {
             continue;
         };
         if !matches!(node_gn.op, OpKind::GroupNorm { .. }) {
@@ -756,7 +766,7 @@ pub(super) fn plan_analyzed_range(
             continue;
         }
         let silu_out_slice = outs_silu[0].1;
-        let mut safe = true;
+        let mut safe = !overwrites_unread(silu_out_slice, ins_gn[0].1, true);
         for mid in (idx + 1)..op_silu {
             if slice_overlaps_op_writes(
                 silu_out_slice,

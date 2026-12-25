@@ -29,8 +29,8 @@ mod records;
 pub mod retention;
 pub mod writer;
 pub use writer::{
-    BudgetCategory, DiskBudget, LeaseId, LeaseRecord, ReconciliationReport, StoreWriter,
-    StoreWriterOptions, WriterHandle, WriterState, OWNER_LOCK,
+    BudgetCategory, DiskBudget, LeaseId, LeaseRecord, OwnerRelease, ReconciliationReport,
+    StoreWriter, StoreWriterOptions, WriterHandle, WriterState, OWNER_LOCK,
 };
 
 pub use checkpoint::{
@@ -262,6 +262,10 @@ impl Shared {
         }
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        self.gc_lock.strong_count() > 0 && self.owner_lock.strong_count() > 0
+    }
+
     fn upgrade(&self, root: &Path) -> Option<Store> {
         Some(Store {
             root: root.to_path_buf(),
@@ -279,15 +283,28 @@ impl Shared {
     }
 }
 
-/// This process's open stores by canonical root. The OS `owner.lock` keeps a store to one
-/// process; within it, a second open shares the first's handle.
-static OPEN: LazyLock<Mutex<HashMap<PathBuf, Shared>>> = LazyLock::new(Mutex::default);
+pub(crate) struct OpenStore {
+    pub(crate) id: u64,
+    pub(crate) shared: Shared,
+    pub(crate) released: Arc<writer::ReleaseSignal>,
+}
 
-/// [`OPEN`], its dropped stores forgotten. Hold it across taking `owner.lock` and registering.
-pub(crate) fn open_stores() -> MutexGuard<'static, HashMap<PathBuf, Shared>> {
+/// This process's open stores by canonical root. The OS `owner.lock` keeps a store to one
+/// process; within it, a second open shares the first's handle, and an entry remains registered
+/// until [`writer::OwnerLock::drop`] finishes unlocking and closing `<root>/owner.lock`.
+static OPEN: LazyLock<Mutex<HashMap<PathBuf, OpenStore>>> = LazyLock::new(Mutex::default);
+
+/// [`OPEN`], held across checking in-process ownership, taking `owner.lock`, and registering.
+pub(crate) fn open_stores() -> MutexGuard<'static, HashMap<PathBuf, OpenStore>> {
+    OPEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes `real` from [`OPEN`] once `OwnerLock` `id` has unlocked and closed `<real>/owner.lock`.
+pub(crate) fn unregister_owner(real: &Path, id: u64) {
     let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-    open.retain(|_, s| s.owner_lock.strong_count() > 0);
-    open
+    if open.get(real).is_some_and(|entry| entry.id == id) {
+        open.remove(real);
+    }
 }
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
@@ -308,23 +325,48 @@ impl Store {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
-        let mut open = open_stores();
-        if let Some(store) = open.get(&real).and_then(|s| s.upgrade(&real)) {
+        loop {
+            let mut open = open_stores();
+            if let Some(entry) = open.get(&real) {
+                if let Some(store) = entry.shared.upgrade(&real) {
+                    return Ok(store);
+                }
+                // Last handle's refcount hit 0 and `OwnerLock::drop` is actively unlocking and
+                // closing `<real>/owner.lock`. Wait for that release instead of opening a second
+                // fd and racing `flock(LOCK_EX | LOCK_NB)` against ourselves.
+                let released = Arc::clone(&entry.released);
+                drop(open);
+                released.wait();
+                continue;
+            }
+            let owner = Arc::new(writer::OwnerLock::acquire(&real, None)?);
+            let store = Self::open_initialized(
+                real.clone(),
+                Arc::new(RwLock::new(0)),
+                Arc::new(Mutex::new(())),
+                Arc::new(Mutex::new(())),
+                Arc::new(Mutex::new(ActiveOps::default())),
+                Arc::new(Mutex::new(writer::LeaseGate::active())),
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&owner),
+            )?;
+            open.insert(
+                real,
+                OpenStore {
+                    id: owner.id(),
+                    shared: Shared::of(&store),
+                    released: owner.release_signal(),
+                },
+            );
+            owner.mark_registered();
+            drop(open);
             return Ok(store);
         }
-        let owner = Arc::new(writer::OwnerLock::acquire(&real, None)?);
-        let store = Self::open_initialized(
-            real.clone(),
-            Arc::new(RwLock::new(0)),
-            Arc::new(Mutex::new(())),
-            Arc::new(Mutex::new(())),
-            Arc::new(Mutex::new(ActiveOps::default())),
-            Arc::new(Mutex::new(writer::LeaseGate::active())),
-            Arc::new(AtomicBool::new(false)),
-            owner,
-        )?;
-        open.insert(real, Shared::of(&store));
-        Ok(store)
+    }
+
+    /// Non-owning release observer for this store's process-local [`writer::OwnerLock`].
+    pub fn owner_release(&self) -> writer::OwnerRelease {
+        writer::OwnerRelease::of(&self._owner_lock)
     }
 
     pub(crate) fn open_with_gate(

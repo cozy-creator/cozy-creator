@@ -652,7 +652,7 @@ impl BenchRcArgs {
             for model in &comfy_models {
                 let mut ran_model_cell = false;
                 for case in &cases {
-                    if !model.supports_case(&case.id) {
+                    if !model.supports_comfyui_case(&case.id) {
                         continue;
                     }
                     ran_model_cell = true;
@@ -1069,7 +1069,7 @@ impl BenchRunArgs {
                 for model in &comfy_models {
                     let mut ran_model_cell = false;
                     for case in &cases {
-                        if !model.supports_case(&case.id) {
+                        if !model.supports_comfyui_case(&case.id) {
                             continue;
                         }
                         ran_model_cell = true;

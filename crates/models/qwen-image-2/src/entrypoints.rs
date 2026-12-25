@@ -138,12 +138,18 @@ pub fn qwen_image_2_text_encode_request(
     drop_idx: usize,
     expected_hidden_dim: Option<usize>,
 ) -> TextEncodeRequest {
-    let mut req = TextEncodeRequest::new(prompt, 0)
+    let raw_prompt = prompt.into();
+    let num_images = references
+        .iter()
+        .filter(|r| matches!(r, TextEncodeRefMedia::Image(_)))
+        .count();
+    let formatted = format_qwen_image_2_prompt(&raw_prompt, num_images);
+    let mut req = TextEncodeRequest::new(formatted, 0)
         .with_pre_final_norm(true)
         .with_concat_layers(true)
         .with_hf_hidden_state_index(false)
         .with_chat_template_tokens(false, true)
-        .with_qwen3vl_mode("qwen_image_2")
+        .with_drop_prefix(QWEN_IMAGE_2_SYS_PREFIX)
         .with_drop_idx(drop_idx)
         .with_return_image_pad_mask(true)
         .with_references(references);
@@ -766,28 +772,23 @@ async fn run_qwen2_entrypoint<'r>(
         // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
         let has_native_te = enter_text_encode_stage(req, TE_SLOT);
         let t_te0 = std::time::Instant::now();
-        let encoded = if has_native_te {
-            let drop_prefix = req
-                .tokenize(TE_SLOT, QWEN_IMAGE_2_SYS_PREFIX, &TokenizeOpts {
-                    add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
-                })?
-                .len() as u32;
-            let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
-            let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
-            let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
-                .with_media(&prep_refs.vlm_media)
-                .with_taps(Taps::pre_final_norm())
-                .with_special(false, true)
-                .with_drop_prefix(drop_prefix)
-                .with_overflow(overflow);
-            req.reusable().encode_text(TE_SLOT, &te_spec).await?
+        let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
+        let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
+        let drop_prefix = if has_native_te {
+            req.tokenize(TE_SLOT, QWEN_IMAGE_2_SYS_PREFIX, &TokenizeOpts {
+                add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
+            })?
+            .len() as u32
         } else {
-            let te_spec = TextEncode::chat(&qwen3_vl::MODEL, &layout.effective_prompt)
-                .with_media(&prep_refs.vlm_media)
-                .with_taps(Taps::pre_final_norm())
-                .with_special(false, true);
-            req.reusable().encode_text(TE_SLOT, &te_spec).await?
+            0
         };
+        let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
+            .with_media(&prep_refs.vlm_media)
+            .with_taps(Taps::pre_final_norm())
+            .with_special(false, true)
+            .with_drop_prefix(drop_prefix)
+            .with_overflow(overflow);
+        let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
         let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
         req.tap("text.hidden", &encoded.hidden)?;
 
@@ -1119,7 +1120,7 @@ mod tests {
     use strassen::yield_gate::StepYieldGate;
     use strassen::{SmArch, WeightResolver};
     use strassen_model::{
-        HostAuthorSession, InvokeMeta, LocalRunHarness, PrepareMeta, RunCtx,
+        HostAuthorSession, InvocationEnv, InvokeMeta, LocalRunHarness, PrepareMeta,
         VRAM_CAP_BYTES_RESOURCE_KEY, read_pdd_plan,
     };
 
@@ -1166,8 +1167,8 @@ mod tests {
         )))
     }
 
-    fn eval_proj(host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>) -> Vec<f32> {
-        host.run_request(ctx, 1, |req| {
+    fn eval_proj(host: &mut HostAuthorSession, env: &mut InvocationEnv<'_>) -> Vec<f32> {
+        host.run_request(env, 1, |req| {
             Box::pin(async move {
                 let x = req
                     .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
@@ -1383,10 +1384,10 @@ mod tests {
 
         let (mut host, _) = make_cpu_host_with_proj(None);
         let mut harness = LocalRunHarness::new();
-        let mut ctx = harness.ctx().unwrap();
-        let draw = |host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>, digests: &[String]| {
+        let mut env = harness.env();
+        let draw = |host: &mut HostAuthorSession, env: &mut InvocationEnv<'_>, digests: &[String]| {
             let spec = qwen2_latent_noise_spec(42, 8, 4, digests);
-            host.run_request(ctx, 1, move |req| {
+            host.run_request(env, 1, move |req| {
                 Box::pin(async move {
                     let t = req.noise(&spec)?;
                     req.readback(&t).await
@@ -1396,10 +1397,10 @@ mod tests {
             .to_f32()
             .unwrap()
         };
-        let n_t2i = draw(&mut host, &mut ctx, &[]);
-        let n_a1 = draw(&mut host, &mut ctx, &ref_a);
-        let n_a2 = draw(&mut host, &mut ctx, &ref_a);
-        let n_b = draw(&mut host, &mut ctx, &ref_b);
+        let n_t2i = draw(&mut host, &mut env, &[]);
+        let n_a1 = draw(&mut host, &mut env, &ref_a);
+        let n_a2 = draw(&mut host, &mut env, &ref_a);
+        let n_b = draw(&mut host, &mut env, &ref_b);
         assert_eq!(n_a1, n_a2);
         assert_ne!(n_t2i, n_a1);
         assert_ne!(n_a1, n_b);
@@ -1413,8 +1414,8 @@ mod tests {
                                harness: &mut LocalRunHarness,
                                loras: &Arc<LoraSet>|
          -> Vec<f32> {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(loras));
-            eval_proj(host, &mut ctx)
+            let mut env = harness.env().with_loras(Arc::clone(loras));
+            eval_proj(host, &mut env)
         };
 
         let make_plan = |steps: usize| PddPlan {
@@ -1537,13 +1538,13 @@ mod tests {
         });
         harness.yield_gate = Some(Arc::clone(&gate));
 
-        let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+        let mut env = harness.env().with_invoke_meta(InvokeMeta {
             vram_cap_bytes: Some(cap),
             ..Default::default()
         });
 
         let out = host
-            .run_request(&mut ctx, 3, |req| {
+            .run_request(&mut env, 3, |req| {
                 Box::pin(async move {
                     let x = req
                         .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
@@ -1606,10 +1607,10 @@ mod tests {
             )
             .unwrap();
         let mut harness = LocalRunHarness::new();
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
         let err = host
             .run_entrypoint(
-                &mut ctx,
+                &mut env,
                 &reg,
                 "_/qwen-image-2",
                 "generate_turbo",
@@ -1858,13 +1859,13 @@ mod tests {
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             };
-            let mut ctx = harness.ctx().unwrap().with_invoke_meta(meta);
+            let mut env = harness.env().with_invoke_meta(meta);
             let cfg_c = cfg.clone();
             let prompt_c = prompt_ht.clone();
             let ref_c = ref_ht.clone();
             let init_c = init_ht.clone();
             let gate_c = Arc::clone(&gate);
-            let res = host.run_request(&mut ctx, 4, move |req| {
+            let res = host.run_request(&mut env, 4, move |req| {
                 Box::pin(async move {
                     let mut sampler = Sampler::new(
                         SamplerKind::Euler,
@@ -1988,5 +1989,23 @@ mod tests {
                 "qwen-image-2 (turbo={turbo}) double pause+resume must be bit-exact to uninterrupted run"
             );
         }
+    }
+
+    #[test]
+    fn qwen_image_2_text_encode_request_formats_empty_prompt_with_sys_prefix() {
+        let req = qwen_image_2_text_encode_request("", Vec::new(), 0, Some(3584));
+        let expected = format_qwen_image_2_prompt("", 0);
+        assert_eq!(req.prompt, expected);
+        assert!(
+            req.prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX),
+            "empty prompt must still carry QWEN_IMAGE_2_SYS_PREFIX so drop_prefix matches"
+        );
+        assert!(
+            req.prompt.len() > QWEN_IMAGE_2_SYS_PREFIX.len(),
+            "formatted empty prompt must have user/assistant tokens beyond drop_prefix"
+        );
+        assert_eq!(req.drop_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
+        assert_eq!(req.drop_idx, 0);
+        assert_eq!(req.expected_hidden_dim, Some(3584));
     }
 }

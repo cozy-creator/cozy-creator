@@ -278,21 +278,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quantize_recipe_pin_survives_real_flux2_binding() {
-        let interface = api::builtins::find("_/flux-2").unwrap().interface();
+    async fn quantize_recipe_pin_survives_real_qwen_image_2_binding() {
+        let interface = api::builtins::find("_/qwen-image-2").unwrap().interface();
         let callable = interface.callables.iter().find(|c| c.name == RECIPES).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        for name in ["dev_int8", "klein_int8"] {
-            let inputs = quantize_terms(&interface, &pin(name), &source(), "_/flux-2", "1.0").unwrap();
+        for (lane, name) in [("int8", "int8"), ("w4a8", "w4a8")] {
+            let selection = QuantizeLane::Pinned { name: lane.into(), recipe: name.into() };
+            let inputs = quantize_terms(&interface, &selection, &source(), "_/qwen-image-2", "1.0").unwrap();
             let terms = Terms {
                 inputs, input: None, input_text: None, assets: vec![], fidelities: vec![],
                 loras: vec![], key: "pin".into(), paths: Default::default(), digests: None,
                 clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
                 project: None, artifacts: ArtifactResolver::None,
             };
-            let bound = bind::bind("_/flux-2/quantize", Some("1.0"), "", &interface, callable, &terms).await.unwrap();
+            let bound = bind::bind("_/qwen-image-2/quantize", Some("1.0"), "", &interface, callable, &terms).await.unwrap();
             assert_eq!(bound.payload["recipe"], name);
-            assert_eq!(bound.payload["lane"], "int8");
+            assert_eq!(bound.payload["lane"], lane);
             assert_eq!(bound.destination.as_deref(), Some("author/weights"));
         }
     }
@@ -327,21 +328,23 @@ mod tests {
 
     #[test]
     fn quantize_recipe_never_substitutes_another_recipe() {
-        let mut interface = api::builtins::find("_/flux-2").unwrap().interface();
+        let mut interface = api::builtins::find("_/qwen-image-2").unwrap().interface();
         let mut src = source();
         fn refuse(i: &Interface, name: &str, s: &Source) -> String {
             quantize_terms(i, &pin(name), s, "pkg", "1.0").unwrap_err().0.into_code()
         }
-        for name in ["absent", "klein_fp8", "KLEIN_INT8"] {
+        for name in ["absent", "w4a8", "INT8"] {
             assert_eq!(refuse(&interface, name, &src), "model_quantizer_not_found");
         }
-        let recipe = interface.recipes.iter_mut().find(|r| r.name == "dev_int8").unwrap();
+        let recipe = interface.recipes.iter_mut().find(|r| r.name == "int8").unwrap();
         recipe.model.component_use.insert("extra".into(), vec!["absent".into()]);
-        assert_eq!(refuse(&interface, "dev_int8", &src), "model_quantizer_not_found");
+        assert_eq!(refuse(&interface, "int8", &src), "model_quantizer_not_found");
         src.components.push("absent".into());
-        interface.recipes.iter_mut().find(|r| r.name == "dev_int8").unwrap().name = "klein_int8".into();
-        assert_eq!(refuse(&interface, "klein_int8", &src), "model_quantizer_ambiguous");
+        let dup = interface.recipes.iter_mut().find(|r| r.name == "w4a8").unwrap();
+        dup.lane = "int8".into();
+        dup.name = "int8".into();
+        assert_eq!(refuse(&interface, "int8", &src), "model_quantizer_ambiguous");
         interface.callables.clear();
-        assert_eq!(refuse(&interface, "klein_int8", &src), "model_quantizer_unpinnable");
+        assert_eq!(refuse(&interface, "int8", &src), "model_quantizer_unpinnable");
     }
 }

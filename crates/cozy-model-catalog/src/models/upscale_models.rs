@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/upscale-models`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale_image", summary = "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.")]
@@ -35,6 +35,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("upscale_models")
         .with_memoize(true, &[])
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"}]}"),
 ];
 
@@ -55,8 +56,8 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec::NONE,
-    prompting_profiles: &[],
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY,
 };

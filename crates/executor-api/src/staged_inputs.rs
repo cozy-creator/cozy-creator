@@ -188,6 +188,7 @@ mod tests {
                 digest: digest.clone(),
                 length: 128,
                 order: 0,
+                ..InputFile::default()
             },
         );
         let staged = StagedInputs::from_invoke(&invoke_inputs);

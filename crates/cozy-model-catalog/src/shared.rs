@@ -1,8 +1,8 @@
 //! Shared typed input structs and constants reused across built-in model modules.
 
 use cozy_plugin_spec::{
-    EntrypointSpec, ModelInputs, OutputKind, RetiredFieldSpec, SlotKind, SlotSpec,
-    WeightsOutputSpec, entrypoint_spec,
+    ConcurrencyMode, EntrypointSpec, ModelInputs, OutputKind, RetiredFieldSpec, SlotKind,
+    SlotSpec, WeightsOutputSpec, entrypoint_spec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,8 @@ pub const fn quantize_entrypoint(
         .with_module("cozy_runtime.derive.recipes")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_concurrency(ConcurrencyMode::Exclusive)
+        .with_ephemeral_outputs(true)
         .with_result_json(MODEL_RESULT_JSON)
         .with_weights_outputs(weights_outputs)
 }
@@ -143,12 +145,6 @@ pub const RETIRED_INSTRUCTIONS_KEEP_UNCHANGED: &[RetiredFieldSpec] = &[
         reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
     },
 ];
-
-/// Shared natural-visual prompt rewriter rules for modern flow-matching image models.
-pub const NATURAL_VISUAL_RULES: &str = "You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).\nWrite crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.\nWhen reference images are attached, cite EVERY attached image naturally as `image 1`, `image 2`, ... (NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions.\nNever add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.";
-
-/// Shared natural-visual image-editing prompt rewriter rules for modern flow-matching image models.
-pub const NATURAL_VISUAL_EDIT_RULES: &str = "You are an image-editing prompt writer for modern flow-matching and diffusion image models (FLUX.2, FLUX.2-Klein, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).\nWrite a crisp, direct, concise single-paragraph editing instruction (typically 1-3 tight sentences — never bloated prose or a multi-paragraph scene essay):\n1. Cite EVERY attached image naturally as `image 1`, `image 2`, ... (with `image 1` as the edited target; NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).\n2. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.\n3. For text edits, quote the new text verbatim without echoing the replaced old wording as present in the image. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested clothing/outfits, accessories, unrequested props, unsolicited signage, unsolicited text labels/captions, or empty buzzwords ('8k', 'masterpiece').\n4. Medium / style conversion & pose-only references: when the draft asks to change the visual medium (e.g., \"make it realistic\", \"real photo\", \"live action\", or the reverse), describe the finished result explicitly in the requested medium (for photorealism: a candid real-world camera photograph with natural skin texture, authentic fabrics, and physical lighting — explicitly NOT anime, an illustration, a 3D render, or CGI), list what stays (subject identity, pose, expression, clothing, framing, setting), and NEVER carry over or lock the source image’s original medium. When a picture is used solely as a pose or composition guide, explicitly state that `image N` is used ONLY as a pose/composition guide and forbid copying its drawing/rendering style, clothing, background, or face. Output only the prompt text.";
 
 /// Standard GGML quantization exclusion globs shared across catalog recipes (mirrors
 /// `tensorfs_tools::quantize::GGML_DEFAULT_EXCLUDES`).

@@ -363,7 +363,17 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
         return Ok(ExitCode::SUCCESS);
     };
     if node::KINDS.contains(&asked) {
-        let matching: Vec<Tool> = tools.into_iter().filter(|tool| node::kind_of(&tool.makes, Some(&tool.id)) == asked).collect();
+        let matching: Vec<Tool> = tools
+            .into_iter()
+            .filter_map(|mut tool| {
+                if let Some(scoped_fields) = tool.kind_fields.get(asked).cloned() {
+                    tool.makes = asked.to_owned();
+                    tool.fields = scoped_fields;
+                    return Some(tool);
+                }
+                (node::kind_of(&tool.makes, Some(&tool.id)) == asked).then_some(tool)
+            })
+            .collect();
         if args.schema {
             output::json(&node::schema(&matching));
         } else if ctx.json {
@@ -566,16 +576,6 @@ pub(crate) fn render_lineage_guide_markdown(guide: &LineageGuide) -> String {
             out.push_str(&format!("- {item}\n"));
         }
     }
-    if let Some(hint) = guide
-        .prompting
-        .json_schema_hint
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        out.push_str("\n## JSON Schema Hint\n\n```json\n");
-        out.push_str(hint);
-        out.push_str("\n```\n");
-    }
     let mut rec = Vec::new();
     if let Some(cfg) = guide.recommended.cfg {
         rec.push(format!("cfg={cfg}"));
@@ -661,6 +661,9 @@ fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
                 package_title: t.package_title.clone(),
                 makes: node::kind_of(&t.makes, Some(&t.id)).to_owned(),
                 description: t.description.clone(),
+                role: t.role,
+                supports_edit: t.supports_edit,
+                router_priority: t.router_priority,
                 supports_negative_prompt: t.fields.iter().any(|f| f.field == "negative_prompt"),
                 default_model,
                 family,
@@ -798,7 +801,12 @@ fn render_catalog_markdown(catalog: &ToolCatalog, kind: Option<&str>) -> String 
                     if let Some(dialect) = p.dialect.as_deref().filter(|s| !s.is_empty()) {
                         out.push_str(&format!(" (dialect: `{dialect}`)"));
                     }
-                    if let Some(rules) = p.rules.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(rules) = p
+                        .rules
+                        .as_deref()
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(str::trim)
+                    {
                         out.push_str(&format!(": {rules}"));
                     }
                     if let Some(neg) = p
@@ -1659,7 +1667,7 @@ mod tests {
         let mut catalog = offline_tool_catalog(Some("image"));
         assert!(!catalog.tools.is_empty());
         assert!(catalog.tools.iter().all(|t| t.makes == "image"));
-        assert!(catalog.tools.iter().any(|t| t.id == "sdxl/image"));
+        assert!(catalog.tools.iter().any(|t| t.id == "flux.3-klein/image"));
 
         catalog.checkpoints.push(tool::CatalogCheckpoint {
             model: "crody/nova-anime-xl".into(),

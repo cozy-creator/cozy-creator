@@ -323,9 +323,9 @@ pub(crate) struct Wants {
     /// Of a render: each box it makes takes of, and how many.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub takes: BTreeMap<String, u32>,
-    /// The boxes it's for. Their no is to these, until they write again.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub boxes: Vec<String>,
+    /// The boxes it's for, each one's name by its id. Their yes is to these boxes, their no to these names, until they write again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub of: BTreeMap<String, String>,
 }
 
 enum Then {
@@ -335,9 +335,9 @@ enum Then {
     /// change, the whole box is to be read again.
     Write { name: String, worked: Box<Worked>, unsure: Option<Vec<String>> },
     /// This box gone, while it's still what was read.
-    Delete { name: String, etag: String },
-    /// New takes of `names`, `n` each: `takes` in all, and `said` of them.
-    Render { names: Vec<String>, n: u32, takes: BTreeMap<String, u32>, said: Vec<String> },
+    Delete { name: String, id: String, etag: String },
+    /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
+    Render { names: Vec<String>, n: u32, takes: BTreeMap<String, u32>, boxes: BTreeMap<String, String>, said: Vec<String> },
 }
 
 /// What a call came to as it was done.
@@ -415,10 +415,10 @@ impl Doing {
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>, goes: Goes, kept: Kept<'_>) -> Result<(), Error> {
         let Self { mut did, then, .. } = self;
         let folder = &project.folder;
-        if let Then::Render { names, n, takes, said } = then {
+        if let Then::Render { names, n, takes, boxes, said } = then {
             let with = |ask: &Ask| {
                 (kept.wanted)()?;
-                if counted(ask) != takes {
+                if counted(ask) != takes || !folder.reading_boxes(|now| boxes.iter().all(|(id, name)| now.calls(id, name)))? {
                     return Err(Error::new(Kind::Conflict, CHANGED, "What it would render has changed since it was asked."));
                 }
                 ask.takes.iter().try_for_each(|take| folder.track_job(&take.key))?;
@@ -439,8 +439,8 @@ impl Doing {
                     let left = unsure.clone().unwrap_or_default();
                     did.saw = Some(Saw { name: name.clone(), id, etag: if unsure.is_some() { etag } else { String::new() }, rev: None, only: None, left });
                 }
-                Then::Delete { name, etag } => {
-                    let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.etag() == *etag))?;
+                Then::Delete { name, id, etag } => {
+                    let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
                     if !still {
                         return Err(changed(name));
                     }
@@ -862,8 +862,16 @@ async fn tool(at: &At<'_>, asked: &str) -> Result<Tool, Error> {
 async fn list_tools(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let kind = args.named("kind");
     let (mut rows, mut size, mut more) = (vec![], 0, 0);
-    for tool in tools(at).await?.iter().filter(|tool| kind.is_none_or(|kind| tool.makes == kind)) {
-        let row = json!({"tool": tool.id, "makes": tool.makes, "name": format!("{} · {}", tool.package_title, tool.label), "about": tool.description.lines().next().unwrap_or_default()});
+    for tool in tools(at)
+        .await?
+        .iter()
+        .filter(|tool| kind.is_none_or(|kind| tool.makes == kind || tool.kind_fields.contains_key(kind)))
+    {
+        let makes = match kind {
+            Some(k) if tool.kind_fields.contains_key(k) => k,
+            _ => tool.makes.as_str(),
+        };
+        let row = json!({"tool": tool.id, "makes": makes, "name": format!("{} · {}", tool.package_title, tool.label), "about": tool.description.lines().next().unwrap_or_default()});
         size += row.to_string().len() + 1;
         if size <= WHOLE { rows.push(row) } else { more += 1 }
     }
@@ -1119,32 +1127,33 @@ fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         words if words.is_empty() => String::new(),
         words => format!(" It held: {words}"),
     };
-    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, etag } })
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
 }
 
 async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let n = args.count("takes").unwrap_or(1);
-    let mut boxes: Vec<String> = vec![];
+    let (mut names, mut boxes) = (vec![], BTreeMap::new());
     for named in args.given["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(plainly) {
-        let (name, _, _) = boxed(at.project, named)?;
+        let (name, id, _) = boxed(at.project, named)?;
         not_own(at, &name, "render")?;
-        if !boxes.contains(&name) {
-            boxes.push(name);
+        if boxes.insert(id, name.clone()).is_none() {
+            names.push(name);
         }
     }
-    let (takes, said) = would(at.api, at.project, &boxes, n).await?;
+    let (takes, of, said) = would(at.api, at.project, &names, n).await?;
+    boxes.extend(of);
     let each: Vec<String> = takes.iter().map(|(name, n)| if *n > 1 { format!("{name} ({n} takes)") } else { name.clone() }).collect();
     let what = match each.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("render {} and {last}", rest.join(", ")),
         _ => format!("render {}", each.join("")),
     };
-    let wants = Wants { what, takes: takes.clone(), boxes: boxes.iter().chain(takes.keys().filter(|name| !boxes.contains(name))).cloned().collect() };
-    Ok(Doing { did: Did::default(), asks: Some(wants), then: Then::Render { names: boxes, n, takes, said } })
+    let wants = Wants { what, takes: takes.clone(), of: boxes.clone() };
+    Ok(Doing { did: Did::default(), asks: Some(wants), then: Then::Render { names, n, takes, boxes, said } })
 }
 
-/// The takes a render of `names` would make now, `n` new ones each, box by box, and what there is to know of it: planned as Render
-/// itself plans it (`planned`).
-async fn would(api: &Arc<Api>, project: &Arc<Project>, names: &[String], n: u32) -> Result<(BTreeMap<String, u32>, Vec<String>), Error> {
+/// The takes a render of `names` would make now, `n` new ones each, box by box, those boxes' names by id, and what there is to know of it:
+/// planned as Render itself plans it (`planned`).
+async fn would(api: &Arc<Api>, project: &Arc<Project>, names: &[String], n: u32) -> Result<(BTreeMap<String, u32>, BTreeMap<String, String>, Vec<String>), Error> {
     let asked = super::chat_work::runs(names.to_vec(), n, vec![]);
     let plan = planned(api, &project.id, asked, &Terms { whole: true, ..Terms::default() }).await.map_err(|Refusal(why)| why)?;
     if let Some(take) = plan.ask.takes.iter().find(|take| take.chat.is_some()) {
@@ -1155,7 +1164,8 @@ async fn would(api: &Arc<Api>, project: &Arc<Project>, names: &[String], n: u32)
         let why = if said.is_empty() { "There's nothing to render.".to_owned() } else { said.join("\n") };
         return Err(wrong(why));
     }
-    Ok((counted(&plan.ask), said))
+    let boxes = plan.ask.takes.iter().filter_map(|take| plan.doc.find(&take.asset)).map(|i| &plan.doc.assets[i]).map(|held| (held.id.clone(), held.name.clone())).collect();
+    Ok((counted(&plan.ask), boxes, said))
 }
 
 /// How many takes of each box `ask` makes.

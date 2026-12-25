@@ -17,11 +17,11 @@ use strassen::exec::WeightEncoding;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
-pub use strassen_model::canonical_f32_bits;
-use strassen_model::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan};
+pub use crate::video_io::canonical_f32_bits;
+use crate::video_io::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
     MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
@@ -1195,22 +1195,22 @@ pub enum H3DenoiseOutcome {
     },
 }
 
-/// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` through `req.read_weight_f32`
-/// for pre-folding into `adaln_step` (0.3 ms from in-memory 1D entries; returns `None` if any
+/// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` once at mount time from
+/// [`CheckpointWeightStore::read_f32`] for pre-folding into `adaln_step` (returns `None` if any
 /// layer is absent or has mismatched length).
-pub fn load_h3_block_norm_weights_on_request(
-    req: &Request<'_>,
+pub fn load_h3_block_norm_weights_from_store(
+    store: &CheckpointWeightStore,
     slot: &str,
     num_layers: usize,
     hidden_size: usize,
 ) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
     let mut out = Vec::with_capacity(num_layers);
     for i in 0..num_layers {
-        let w1 = req
-            .read_weight_f32(slot, &format!("transformer_blocks.{i}.norm1.weight"))
+        let w1 = store
+            .read_f32(slot, &format!("transformer_blocks.{i}.norm1.weight"))
             .ok()?;
-        let w2 = req
-            .read_weight_f32(slot, &format!("transformer_blocks.{i}.norm2.weight"))
+        let w2 = store
+            .read_f32(slot, &format!("transformer_blocks.{i}.norm2.weight"))
             .ok()?;
         if w1.len() != hidden_size || w2.len() != hidden_size {
             return None;
@@ -1309,6 +1309,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     adaln_source: &H3AdalnSource,
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
     report_steps: bool,
 ) -> AuthorResult<Option<H3DenoiseOutput>> {
     match denoise_h3_ref2va_resumable_on_request(
@@ -1322,6 +1323,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         adaln_source,
         attn_policy,
         outlier_key_blocks,
+        block_norm_weights,
         report_steps,
         0,
         false,
@@ -1355,6 +1357,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     adaln_source: &H3AdalnSource,
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
+    block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
     report_steps: bool,
     start_step: usize,
     resumable: bool,
@@ -1365,7 +1368,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let a_dim = cfg.audio_in_channels as usize;
     let t_dim = cfg.text_dim as usize;
     let half = cfg.rotary_dim() / 2;
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     let is_sp = rank_cfg.is_distributed();
 
     if start_step > num_steps {
@@ -1434,8 +1437,6 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         None
     };
 
-    let block_norm_weights =
-        load_h3_block_norm_weights_on_request(req, "model", cfg.num_layers, h);
     let fold_norm_weights = block_norm_weights.is_some();
 
     for (phase_idx, (step_lo, step_hi, release_clips)) in phases.into_iter().enumerate() {
@@ -1508,8 +1509,12 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
 
         // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and phase-invariant
         //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
-        let ff_stripes = req.recommend_ffn_row_stripes(stage.s_r, cfg.ffn_dim as usize);
-        let effective_vram = req.vram_budget_bytes();
+        let mem = req.memory_phase(MemoryPhase::PreDenoise {
+            rows: stage.s_r,
+            ffn_dim: cfg.ffn_dim as usize,
+        });
+        let ff_stripes = mem.ffn_row_stripes;
+        let effective_vram = mem.vram_budget_bytes;
         let target_v_len = stage.video_shard.local_row_count;
         let target_a_len = stage.audio_shard.local_row_count;
 
@@ -1573,7 +1578,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
                     slot_ts,
                     &[tv, ta],
                     DType::Bf16,
-                    block_norm_weights.as_deref(),
+                    block_norm_weights,
                 )
                 .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))?;
             adaln_rows.push(adaln_h);
@@ -2207,11 +2212,10 @@ mod tests {
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::author::{CheckpointWeightStore, HostTensor};
     use strassen::{Engine, SmArch};
-    use strassen_model::{
-        HostAuthorSession, LocalRunHarness, gather_row_runs_f32, scatter_rank_shards_f32,
-    };
+    use strassen_model::{HostAuthorSession, LocalRunHarness};
 
     use super::*;
+    use crate::video_io::{gather_row_runs_f32, scatter_rank_shards_f32};
 
     fn tiny_refiner_cfg() -> MinimaxH3Config {
         let mut cfg = MinimaxH3Config::fl2va();
@@ -2248,13 +2252,13 @@ mod tests {
 
     fn run_static_proj_for_test(
         host: &mut HostAuthorSession,
-        ctx: &mut strassen_model::RunCtx<'_>,
+        env: &mut strassen_model::InvocationEnv<'_>,
         cfg: &MinimaxH3Config,
         runs: &[H3StaticRun],
         text_in: &Option<HostTensor>,
     ) -> strassen_model::Result<HostTensor> {
-        let env = (cfg, runs, text_in);
-        host.run_request_with(ctx, 1, &env, |r, (c, sr, th)| {
+        let arg = (cfg, runs, text_in);
+        host.run_request_with(env, 1, &arg, |r, (c, sr, th)| {
             Box::pin(async move {
                 let t_dev = match th {
                     Some(x) => Some(r.import(x.clone()).await?),
@@ -2297,15 +2301,15 @@ mod tests {
             cold_host_b.store().lora_epoch()
         );
         let cold_a = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut cold_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut cold_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let cold_b = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut cold_host_b, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut cold_host_b, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2329,22 +2333,22 @@ mod tests {
         );
 
         let warm_a1 = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let warm_b = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_b, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_b, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let warm_a2 = {
-            let mut ctx = harness.ctx().unwrap();
-            run_static_proj_for_test(&mut warm_host_a, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env();
+            run_static_proj_for_test(&mut warm_host_a, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2409,20 +2413,20 @@ mod tests {
             Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
         let out_a1 = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora_a));
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let bad_res = {
-            let mut ctx = harness.ctx().unwrap().with_loras(bad_lora_b);
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(bad_lora_b);
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
         };
         assert!(bad_res.is_err(), "malformed LoRA must fail loudly");
         let out_a2 = {
-            let mut ctx = harness.ctx().unwrap().with_loras(lora_a);
-            run_static_proj_for_test(&mut host, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(lora_a);
+            run_static_proj_for_test(&mut host, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
@@ -2712,18 +2716,18 @@ mod tests {
             Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
 
-        // Warm session first calls `sync_loras`, then runs `run_request_with` with `ctx.loras() == lora`.
+        // Warm session first calls `sync_loras`, then runs `run_request_with` with `env.loras() == lora`.
         assert!(host_warm.sync_loras(&lora).unwrap());
         let out_warm = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
-            run_static_proj_for_test(&mut host_warm, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora));
+            run_static_proj_for_test(&mut host_warm, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()
         };
         let out_cold = {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora));
-            run_static_proj_for_test(&mut host_cold, &mut ctx, &cfg, &runs, &text_in)
+            let mut env = harness.env().with_loras(Arc::clone(&lora));
+            run_static_proj_for_test(&mut host_cold, &mut env, &cfg, &runs, &text_in)
                 .unwrap()
                 .to_f32()
                 .unwrap()

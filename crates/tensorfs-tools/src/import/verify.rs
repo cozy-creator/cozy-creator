@@ -663,14 +663,13 @@ mod tests {
 
     #[test]
     fn probe_component_accepts_heavy_finetune_and_rejects_wrong_layout() {
-        let sdxl_min_cosine = family::named("sdxl").unwrap().probe.as_ref().unwrap().min_cosine;
-        assert!((sdxl_min_cosine - 0.7).abs() < 1e-12);
+        let min_cosine = 0.7;
 
         let key = "text_model.encoder.layers.0.self_attn.k_proj.weight";
         let (rows, cols) = (256usize, 64usize);
         let w = synthetic_matrix(1000, rows * cols);
         let noise = synthetic_matrix(500_000, rows * cols);
-        let fam = make_family(key, vec![rows as u64, cols as u64], &w, vec![0, 1], sdxl_min_cosine);
+        let fam = make_family(key, vec![rows as u64, cols as u64], &w, vec![0, 1], min_cosine);
 
         // Heavy CLIP-G fine-tune (alpha=0.68 -> worst block cosine ~0.77, below 0.90 but above 0.70).
         let finetune: Vec<f64> = w.iter().zip(&noise).map(|(a, b)| a + 0.68 * b).collect();
@@ -701,13 +700,13 @@ mod tests {
 
     #[test]
     fn probe_resolves_untransposed_square_text_projection_and_refuses_garbage() {
-        let sdxl_min_cosine = family::named("sdxl").unwrap().probe.as_ref().unwrap().min_cosine;
+        let min_cosine = 0.7;
         let key = "text_projection.weight";
         let n = 256usize;
         let canonical = synthetic_matrix(2000, n * n);
         let openclip_transposed = transpose_sq(&canonical, n);
         let garbage = synthetic_matrix(900_000, n * n);
-        let fam = make_family(key, vec![n as u64, n as u64], &canonical, vec![0, 1], sdxl_min_cosine);
+        let fam = make_family(key, vec![n as u64, n as u64], &canonical, vec![0, 1], min_cosine);
         let transpose_ops = Ops { permute: Some(vec![1, 0]), ..Ops::default() };
         let canonical_f16 = to_f16_bytes(&canonical);
 
@@ -782,51 +781,6 @@ mod tests {
             Probed::Mismatch(_) => {}
             other => panic!("garbage text_projection must be refused, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn check_refuses_sdxl_single_file_garbage_with_layout_mismatch() {
-        let tables = crate::import::engine::tables();
-        let sdxl_table_idx = tables.iter().position(|t| t.name == "sdxl.single_file").unwrap();
-        let sdxl = family::named("sdxl").unwrap();
-
-        let zeros = vec![0u8; 1280 * 1280 * 2];
-        let (_tmp, set) = write_source_set(&zeros);
-        let identity_ops = Ops::default();
-        let transpose_ops = Ops { permute: Some(vec![1, 0]), ..Ops::default() };
-
-        let mut planned: Vec<Planned> = sdxl.components["text_encoder_2"]
-            .keys
-            .iter()
-            .map(|(k, shape)| {
-                let ops = if k == "text_projection.weight" { &transpose_ops } else { &identity_ops };
-                let bytes = shape.iter().product::<u64>() * 2;
-                make_planned(k, shape, Dtype::F16, None, ops, 0, bytes)
-            })
-            .collect();
-
-        let recognized = Recognized {
-            tables: vec![sdxl_table_idx],
-            ..Recognized::default()
-        };
-        let layout = Layout::default();
-        let sources = BTreeMap::new();
-        let err = check(&mut Input {
-            set: &set,
-            tables,
-            recognized: &recognized,
-            planned: &mut planned,
-            layout: &layout,
-            sources: &sources,
-            gguf: false,
-            trained_on: None,
-            pinned: &[],
-        })
-        .unwrap_err();
-        assert_eq!(err.code, Code::LAYOUT_MISMATCH);
-
-        let proj = planned.iter().find(|p| p.key == "text_projection.weight").unwrap();
-        assert!(proj.is_square_transpose(), "failed check must not mutate planned tensors");
     }
 
     #[test]
