@@ -529,9 +529,7 @@ fn forget_the_entry(dir: &FsPath) {
 }
 
 fn store_of(f: &Fixture) -> rusqlite::Connection {
-    let store = rusqlite::Connection::open(f.home.path().join("peer/var/lib/cozy/engine/vaults/vaults.sqlite3")).unwrap();
-    store.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
-    store
+    rusqlite::Connection::open(f.home.path().join("peer/var/lib/cozy/engine/vaults/vaults.sqlite3")).unwrap()
 }
 
 /// The peer has the copy again as it was with its first `kept` entries, or none.
