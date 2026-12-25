@@ -4325,7 +4325,8 @@ mod model_need_tests {
     }
 
     /// The plan of an item kept only while its computer is connected, what the Hub answered for it and what its function reads are
-    /// nowhere in the journal. Any other's are kept for its call.
+    /// nowhere in the journal. Any other's are kept for its call; and once an earlier build's plans are cleared, what the Hub answered
+    /// still makes them again without it.
     #[test]
     fn a_connected_items_plan_is_kept_in_memory() {
         use api::machine as v1;
@@ -4358,7 +4359,7 @@ mod model_need_tests {
                 tree
             });
             let source = hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None };
-            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
+            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source.clone());
             let engine = runs.service.engine.clone();
             let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
             let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
@@ -4372,7 +4373,7 @@ mod model_need_tests {
             let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
             let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
             let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
-            let second = v1::ModelChoice { manifest: released[0].id(), manifest_length: released[0].length, ..base("second") };
+            let second = v1::ModelChoice { manifest: released[0].id(), ..base("second") };
             let spec = v1::RunSpec {
                 kind: v1::RunKind::Call,
                 source: Some(v1::Source::Installation("two".into())),
@@ -4383,25 +4384,36 @@ mod model_need_tests {
             };
             let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
             let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
-            crate::ahead::put(&runs, signer, crate::ahead::PREPARE, vec![item], lifecycle.admit().unwrap()).unwrap();
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            let run = loop {
-                match engine.get_public(Some(&actor), "cozy:prepare:guess") {
-                    Ok(run) if run.state.terminal() => break run,
-                    _ => std::thread::sleep(std::time::Duration::from_millis(10)),
-                }
-                assert!(std::time::Instant::now() < until);
+            let prepared = |runs: &Arc<Runs>| {
+                crate::ahead::put(runs, signer, crate::ahead::PREPARE, vec![item.clone()], lifecycle.admit().unwrap()).unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let run = loop {
+                    match runs.service.engine.get_public(Some(&actor), "cozy:prepare:guess") {
+                        Ok(run) if run.state.terminal() => break run,
+                        _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                    assert!(std::time::Instant::now() < until);
+                };
+                assert_eq!(run.state, crate::journal::State::Completed, "{:?}", run.failure);
             };
-            assert_eq!(run.state, crate::journal::State::Completed, "{:?}", run.failure);
+            prepared(&runs);
             let told = [released[0].sha256.as_str(), "author/base", "author/look", "resolve-v2", "commit-v1"];
             let written = || told.map(|text| crate::journal::holds(dir.path(), text));
-            let journal = rusqlite::Connection::open(engine.root.join("executions.sqlite3")).unwrap();
-            let rows = ["preparations", "resolutions", "held_names", "function_reads"]
-                .map(|table| journal.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
-            assert_eq!((rows, written()), ([!connected; 4], [!connected; 5]));
-            drop(journal);
+            let journal = engine.root.join("executions.sqlite3");
+            let open = || rusqlite::Connection::open(&journal).unwrap();
+            let rows = || ["preparations", "resolutions", "held_names", "function_reads"]
+                .map(|table| open().query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
+            assert_eq!((rows(), written()), ([!connected; 4], [!connected; 5]));
             drop((engine, runs));
             assert_eq!(written(), [!connected; 5]);
+            if !connected {
+                open().execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
+                drop(at);
+                let mut runs = local_package(dir.path(), "_/minimax-h3");
+                Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
+                assert_eq!(rows(), [false, false, true, false]);
+                prepared(&runs);
+            }
         }
     }
 

@@ -1220,7 +1220,8 @@ impl Engine {
             }
             preparations.insert(key.clone(), Preparation { stop: stop.clone(), canceled: false, committed: false, interrupted, halt: None });
         }
-        if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
+        // A list's item can be forgotten until it's registered above (`forget_item`): nobody has it any more.
+        if self.get(id).map_or_else(|gone| gone.kind() == io::ErrorKind::NotFound, |record| record.cancel_actor.is_some()) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
@@ -1919,8 +1920,8 @@ impl Engine {
     }
 
     pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
-        match self.lists.unwritten(caller) {
-            true => Ok(self.lists.keep_named(name, named)),
+        match self.lists.keep_named(caller, name, &named) {
+            true => Ok(()),
             false => self.with_journal(|j| j.bind_named(name, &named)),
         }
     }

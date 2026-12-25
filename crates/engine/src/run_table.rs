@@ -25,7 +25,7 @@ use crate::{
 
 /// Starting numeric ID for ephemeral in-memory child executions so `id.parse::<u64>()` succeeds
 /// and never collides with SQLite `last_insert_rowid()`.
-const FIRST_EPHEMERAL_CHILD_ID: u64 = 1_000_000_000_000;
+pub(crate) const FIRST_EPHEMERAL_CHILD_ID: u64 = 1_000_000_000_000;
 
 /// Shared SQLite / sealed-vault journal handles owned by both `Engine` and its [`ProjectThreads`]
 /// without creating an `Arc<Engine>` cycle.
@@ -386,9 +386,13 @@ pub(crate) struct Item {
     pub over: bool,
 }
 
-/// The place in line of the run numbered `seq` among those numbered in the same way: runs in memory have a range of their own.
+/// The place in line of the run numbered `seq`. A list's item, numbered in memory, comes after every run of the journal's.
 pub(crate) fn turn(seq: u64) -> u64 {
-    seq % FIRST_EPHEMERAL_CHILD_ID
+    use crate::origin::priority::LAST;
+    match seq.checked_sub(FIRST_EPHEMERAL_CHILD_ID) {
+        Some(item) => LAST + 1 + item,
+        None => seq.min(LAST),
+    }
 }
 
 /// Live in-memory execution record managed by [`RunTable`] for ephemeral child runs and a list's items.
@@ -481,13 +485,12 @@ impl RunTable {
         }
     }
 
-    /// Admit an ephemeral child run strictly in memory (ZERO SQLite writes or `fsync`s!).
+    /// Admit a call of `parent`, or a list's item, which has none, strictly in memory (ZERO SQLite writes or `fsync`s!).
     ///
     /// Enforces idempotency on `(actor, request_id, digest)` matching `Journal::accept_runs`,
     /// inherits `local_private`, `root`, and `family` from `parent`, and registers the child ID
     /// on `parent`'s `LiveRun.children` list for O(1) parent→child cancel propagation.
     #[allow(clippy::too_many_arguments)]
-    /// Accepts a call of `parent`, or a list's item, which has none.
     pub(crate) fn accept(
         &self,
         scope: Option<String>,
@@ -899,7 +902,8 @@ impl RunTable {
 
     /// Whether a job in `scope` isn't over: a list's item is none (`Invocation::background`).
     pub(crate) fn has_job_in_scope(&self, scope: Option<&str>) -> bool {
-        self.nonterminal_in_scope(scope).iter().any(|record| !record.invocation.background)
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.runs.iter()).any(|(key, live)| key.scope.as_deref() == scope && !live.record.invocation.background && !live.record.state.terminal())
     }
 
     /// Every list's item here (`ahead`).

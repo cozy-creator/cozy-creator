@@ -89,8 +89,8 @@ pub(crate) struct Lists {
     /// The items kept only while their caller lists them and follows this machine (`v1::Predicted::connected`), by their run's id: whose
     /// each is, and the space its run is in. Once that's over, its run ends.
     connected: Mutex<HashMap<String, (VerifiedActor, Option<String>)>>,
-    /// What planning these read, by name, and when (`Journal::named`).
-    names: Mutex<HashMap<String, (String, i64)>>,
+    /// What planning these read, by the space it's in and its name, and when (`Journal::named`).
+    names: Mutex<HashMap<(Option<String>, String), (String, i64)>>,
 }
 
 impl Lists {
@@ -100,11 +100,16 @@ impl Lists {
     }
 
     pub(crate) fn named(&self, id: &str, name: &str) -> Option<(String, i64)> {
-        self.unwritten(id).then(|| lock(&self.names).get(name).cloned()).flatten()
+        let space = lock(&self.connected).get(id)?.1.clone();
+        lock(&self.names).get(&(space, name.to_owned())).cloned()
     }
 
-    pub(crate) fn keep_named(&self, name: &str, named: String) {
-        lock(&self.names).insert(name.to_owned(), (named, crate::machine::lifecycle::now_ms()));
+    /// Whether `named` was kept here for run `id`, as [`Self::unwritten`] says.
+    pub(crate) fn keep_named(&self, id: &str, name: &str, named: &str) -> bool {
+        let connected = lock(&self.connected);
+        let Some((_, space)) = connected.get(id).filter(|_| hidden(id)) else { return false };
+        lock(&self.names).insert((space.clone(), name.to_owned()), (named.to_owned(), crate::machine::lifecycle::now_ms()));
+        true
     }
 }
 
@@ -446,9 +451,7 @@ fn forget(runs: &Runs) {
     // One being admitted has its mark before it has a run; its list comes here once it's through.
     if ADMITTING.try_lock().is_ok() {
         connected.retain(|id, (actor, _)| kept.contains(&(crate::runs::actor_id(*actor), id.clone())));
-        if connected.is_empty() {
-            lock(&engine.lists.names).clear();
-        }
+        lock(&engine.lists.names).retain(|(space, _), _| connected.values().any(|(_, held)| held == space));
     }
 }
 

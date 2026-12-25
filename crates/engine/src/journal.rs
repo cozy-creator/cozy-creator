@@ -2783,7 +2783,8 @@ impl Journal {
 
     /// The rows an earlier build kept of its lists' items (`ahead`) go. So do, once, the plans and what functions read: they're made
     /// anew, but for a plan that an unfinished run or a warm set names. Of what the Hub answered to a model's name, only what's of a
-    /// checkpoint whose header is `here` stays: for any other the Hub is asked again anyway. Then the journal is rewritten, by the next
+    /// checkpoint whose header is `here` stays: for any other the Hub is asked again anyway. A project's rows stay (`metadata_actor`):
+    /// their answers are in its own storage, and its runs need them without a network. Then the journal is rewritten, by the next
     /// start if a stop cuts that off: `secure_delete` zeroes a deleted cell, not a copy of it a page's rebalancing left in free space.
     pub(crate) fn forget_lists(&mut self, here: impl Fn(&tensorfs::format::ObjectRef) -> bool) -> io::Result<()> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
@@ -2802,7 +2803,7 @@ impl Journal {
                 header: tensorfs::format::ObjectRef,
             }
             let names: Vec<(String, String)> = {
-                let mut statement = tx.prepare("SELECT name,named FROM held_names").map_err(db_error)?;
+                let mut statement = tx.prepare("SELECT name,named FROM held_names WHERE name NOT LIKE 'local-private:%'").map_err(db_error)?;
                 let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db_error)?;
                 rows.collect::<Result<_, _>>().map_err(db_error)?
             };
@@ -4671,8 +4672,6 @@ pub(crate) fn holds(dir: &Path, text: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
-    /// revision or its row says, and its next revision passes every one its observers had read.
     /// What an earlier build wrote of its lists' items is in no byte of the journal once a start erased it.
     #[test]
     fn an_earlier_builds_list_items_leave_no_byte() {
@@ -4718,6 +4717,7 @@ mod tests {
             let answer = serde_json::json!({ "lane": format!("qz7{header}"), "header": ObjectRef::of(header.as_bytes()) }).to_string();
             journal.bind_named(&format!("[\"resolve-v2\",\"{header}\"]"), &answer).unwrap();
         }
+        journal.connection.execute("INSERT INTO held_names(name,named,read_ms) VALUES('local-private:4:film:1f','qz7pointer',0)", []).unwrap();
         journal.record_reads("author/package/draw", &[FunctionRead { checkpoint: "sha256:2".into(), model: "author/qz7model".into(), components: vec![], bytes: 1 }]).unwrap();
         journal.connection.execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
         let plans = |journal: &Journal| journal.preparations_of("actor", "held").unwrap().into_iter().map(|plan| plan.id).collect::<std::collections::BTreeSet<_>>();
@@ -4725,12 +4725,14 @@ mod tests {
         assert_eq!(plans(&journal), ["run", "warm"].map(String::from).into());
         assert_eq!((journal.resolution("actor", "hub-run").unwrap(), journal.function_reads().unwrap()), (None, vec![]));
         for gone in ["qz7over", "qz7guess", "qz7warning", "qz7model", "qz7gone"] { assert!(!holds(dir.path(), gone), "{gone}"); }
-        for kept in ["qz7warm", "qz7here"] { assert!(holds(dir.path(), kept), "{kept}"); }
+        for kept in ["qz7warm", "qz7here", "qz7pointer"] { assert!(holds(dir.path(), kept), "{kept}"); }
         plan(&mut journal, "guess");
         journal.forget_lists(|_| true).unwrap();
         assert_eq!(plans(&journal).len(), 3);
     }
 
+    /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
+    /// revision or its row says, and its next revision passes every one its observers had read.
     #[test]
     fn a_power_loss_costs_a_run_only_its_routine_revisions() {
         let dir = tempfile::tempdir().unwrap();
