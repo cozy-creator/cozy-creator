@@ -3468,7 +3468,7 @@ impl<'r> Request<'r> {
     /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
     /// what other models and conversations hold makes room. A longer one is refused
     /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
-    /// Its `target` is the limit, and 131,072 at most, as longer ones get slow.
+    /// Its `target` is the limit, and 131,072 at most, as a longer one takes too long to read again.
     pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<crate::author::llm::Room>> {
         let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
         let tokens = s.consumed();
