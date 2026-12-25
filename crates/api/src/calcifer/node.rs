@@ -319,6 +319,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "seed": {"type": "integer", "readOnly": true},
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
+            "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "latents": {"type": "object", "readOnly": true},

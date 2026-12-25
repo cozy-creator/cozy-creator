@@ -200,7 +200,7 @@ impl Service {
         }
         // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031). Its records said which processes
         // to end.
-        engine.forget_gone_projects();
+        engine.forget_gone_projects(None);
         let service = Arc::new(Self {
             catalog: Catalog::new(generations)?.with_private(engine.memory_root().map(|root| root.join("generations"))),
             engine,
@@ -232,7 +232,7 @@ impl Service {
                         .unwrap()
                         .insert(service.engine.run_key(&record.id), held.retention());
                 }
-                if let Some(pending) = record.pending_completion {
+                if let Some(pending) = record.held_outcome() {
                     for birth in pending.processes {
                         service.engine.end_orphan(birth)?;
                     }
@@ -453,7 +453,8 @@ impl Service {
     }
     pub(crate) fn stop(&self) -> io::Result<bool> {
         let mut stopped = self.stopped.lock().unwrap();
-        if !self.idle()? {
+        // Whoever still waits for a project's folder keeps the store open, so the next start would find it taken.
+        if !self.idle()? || crate::private_io::working(&self.engine.projects()) {
             return Ok(false);
         }
         *stopped = true;
@@ -461,7 +462,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
-        self.engine.flush_journal();
+        self.engine.write_last();
         self.engine.flush_and_lock_sealed();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
@@ -515,6 +516,25 @@ impl Service {
         self.store_writer.lock().unwrap().take();
         pool_result
     }
+    /// One pass, for every run: it asks no project's folder, which may never answer.
+    fn dispatch(&self) -> Vec<io::Error> {
+        let scopes = self.engine.dispatch_scopes();
+        let mut errors = vec![];
+        for scope in &scopes {
+            crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+                errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
+            });
+        }
+        self.retained.lock().unwrap().retain(|key, _| {
+            match self.engine.state_in_scope(key) {
+                Ok(state) => !state.terminal(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        });
+        errors.extend(self.dispatch_ready(&scopes).err());
+        errors
+    }
     fn dispatch_loop(self: Arc<Self>) {
         let mut said = String::new();
         loop {
@@ -522,21 +542,7 @@ impl Service {
             if *self.stopped.lock().unwrap() {
                 return;
             }
-            let scopes = self.engine.dispatch_scopes();
-            let mut errors = vec![];
-            for scope in &scopes {
-                crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                    errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
-                });
-            }
-            self.retained.lock().unwrap().retain(|key, _| {
-                match self.engine.get_in_scope(key) {
-                    Ok(r) => !r.state.terminal(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                }
-            });
-            errors.extend(self.dispatch_ready(&scopes).err());
+            let errors = crate::private_journal::for_all(|| self.dispatch());
             self.engine.look_for_folders();
             let says = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
             if says != said && !says.is_empty() {
@@ -943,7 +949,7 @@ impl Service {
         // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
         let mut failed: Option<io::Error> = None;
         // Forward cancellations, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
-        // its claim wasn't written, so it goes again once the journal takes writes and its project's folder is there.
+        // its claim wasn't written, so it goes again once the journal takes writes.
         {
             let tracked: Vec<(RunKey, crate::gpu_service::Submitted)> =
                 self.submitted_gpu_jobs.lock().unwrap().iter().map(|(key, sent)| (key.clone(), sent.clone())).collect();
@@ -951,7 +957,9 @@ impl Service {
             for (key, sent) in tracked {
                 // Before its record is read: a claim is written before the run leaves the queue.
                 let left = sent.left();
-                match self.engine.get_in_scope(&key) {
+                // An ended one's record may be only in its project's folder, which isn't asked here.
+                let ended = self.engine.state_in_scope(&key).is_ok_and(|state| state.terminal());
+                match if ended { Err(io::ErrorKind::NotFound.into()) } else { self.engine.get_in_scope(&key) } {
                     Ok(rec) => {
                         // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
                         if rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
@@ -1032,7 +1040,7 @@ impl Service {
                 let caller = record.invocation.parent.clone();
                 let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
                     if self.engine.is_away(record.invocation.local_private.as_ref()) {
-                        let why = "waiting for its project's folder, which isn't there. Check the drive it's on";
+                        let why = "waiting for its project's folder, which isn't there or doesn't answer. Check the drive it's on";
                         self.waits_for(&key, &record, why, false, &mut waiting);
                         self.engine.waiting(&record.id, Some(why.into()))?;
                         return Ok(false);
@@ -1059,7 +1067,7 @@ impl Service {
                         }
                         crate::access::Ready::Failed(error) => {
                             let (code, reason) = crate::access::code_of(&error);
-                            let failed = self.engine.fail_unstarted(&record.id, code, reason.to_owned());
+                            let failed = self.engine.refuse(&record.id, code, reason.to_owned());
                             if let Some(calls) = &calls { calls.ended(&record.id); }
                             failed?;
                         }
@@ -1396,7 +1404,7 @@ impl Service {
         let held = match self.catalog.resolve(&record.invocation.generation) {
             Ok(held) => held,
             Err(error) => {
-                self.engine.fail_unstarted(
+                self.engine.refuse(
                     &record.id,
                     "environment_unavailable",
                     format!("The package's install on this machine is gone ({error}). Run it again to reinstall it."),
@@ -1405,7 +1413,7 @@ impl Service {
             }
         };
         if !held.record.owns(&record.invocation.module, &record.invocation.package) {
-            self.engine.fail_unstarted(
+            self.engine.refuse(
                 &record.id,
                 "environment_unavailable",
                 "The package installed on this machine isn't the one this run was prepared with. Run it again.",
@@ -1416,7 +1424,7 @@ impl Service {
             Ok(plan) => plan,
             Err(error) => {
                 let reason = format!("run preparation plan failed: {error}");
-                self.engine.fail_unstarted(&record.id, "plan_failed", reason)?;
+                self.engine.refuse(&record.id, "plan_failed", reason)?;
                 return Ok(Offered::Ended);
             }
         };
@@ -1442,7 +1450,7 @@ impl Service {
         let held = match self.catalog.resolve(&record.invocation.generation) {
             Ok(held) => held,
             Err(error) => {
-                self.engine.fail_unstarted(
+                self.engine.refuse(
                     &record.id,
                     "environment_unavailable",
                     format!("The package's install on this machine is gone ({error}). Run it again to reinstall it."),
@@ -1451,7 +1459,7 @@ impl Service {
             }
         };
         if !held.record.owns(&record.invocation.module, &record.invocation.package) {
-            self.engine.fail_unstarted(
+            self.engine.refuse(
                 &record.id,
                 "environment_unavailable",
                 "The package installed on this machine isn't the one this run was prepared with. Run it again.",
@@ -1464,7 +1472,7 @@ impl Service {
                 let reason = format!("run preparation plan failed: {error}");
                 let job_id = pool.host_budget().alloc_job_id();
                 pool.scheduler().plan_failed(job_id, reason.clone());
-                self.engine.fail_unstarted(&record.id, "plan_failed", reason)?;
+                self.engine.refuse(&record.id, "plan_failed", reason)?;
                 return Ok(None);
             }
         };

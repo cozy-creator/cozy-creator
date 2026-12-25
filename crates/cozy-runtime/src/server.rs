@@ -8366,6 +8366,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
     phase: Option<StagePhase>,
     position: u64,
     total: u64,
+    unit: &str,
     step_ms: f64,
     advance: u64,
 ) -> io::Result<()> {
@@ -8383,6 +8384,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         phase,
         position: Some(position),
         total: Some(total),
+        unit: unit.to_owned(),
         stage_fraction: Some(stage_fraction),
         step_ms: Some(effective_step_ms),
         advance,
@@ -16606,7 +16608,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. Final step completion reports a tiny post-heartbeat delta (`0.1 ms`), which
         //    `send_progress_frame` restores to the full step wall-clock (`>= 20 ms`).
-        send_progress_frame(&mut wire, req_id, "denoising", Some(StagePhase::Denoise), 1, 4, 0.1, 1).unwrap();
+        send_progress_frame(&mut wire, req_id, "denoising", Some(StagePhase::Denoise), 1, 4, "", 0.1, 1).unwrap();
+        // 4. A decode's slices name their unit and no phase: the machine's scheduler isn't told of each.
+        send_progress_frame(&mut wire, req_id, "decoding", None, 7, 992, "slices", 0.1, 2).unwrap();
 
         let mut cursor = std::io::Cursor::new(wire);
         let f_stage: Frame =
@@ -16617,7 +16621,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
         let f_step: Frame =
             serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
+        let f_slice: Frame =
+            serde_json::from_slice(&read_frame(&mut cursor).unwrap().unwrap()).unwrap();
         assert!(read_frame(&mut cursor).unwrap().is_none());
+        assert_eq!((f_step.unit.as_str(), f_step.phase), ("", Some(StagePhase::Denoise)));
+        assert_eq!((f_slice.unit.as_str(), f_slice.phase, f_slice.position), ("slices", None, Some(7)));
 
         assert_eq!(f_stage.event, Some(Event::Progress));
         assert_eq!(f_stage.stage, "denoising");

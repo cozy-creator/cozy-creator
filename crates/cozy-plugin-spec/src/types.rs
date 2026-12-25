@@ -759,8 +759,10 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
+        choice_options: &[],
     },
     InputFieldSpec {
         name: "height",
@@ -774,8 +776,10 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
+        choice_options: &[],
     },
     InputFieldSpec {
         name: "aspect_ratio",
@@ -789,8 +793,10 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
+        choice_options: &[],
     },
     InputFieldSpec {
         name: "megapixels",
@@ -804,8 +810,10 @@ const CANVAS_INPUT_FIELDS: &[InputFieldSpec] = &[
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
+        choice_options: &[],
     },
 ];
 

@@ -143,7 +143,7 @@ import {
   wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
-import { endTrimmed, mergeValue, proseIn, same, spliceOf, wordsChanged } from "./words"
+import { edits, endTrimmed, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -4603,7 +4603,7 @@ export class CanvasStore {
       heads = base.heads
       for (const words of changed) {
         const path = words.path ? `${field}.${words.path}` : field
-        typed[path] = [spliceOf(words.from, words.to)]
+        typed[path] = edits(words.from, words.to)
         to[path] = words.to
       }
     }

@@ -531,6 +531,9 @@ fn a_log_is_written_anew_without_what_was_taken_back() {
 /// this process go by what became of that until the last has closed it.
 #[test]
 fn a_left_log_is_seen_to_by_the_first_to_open_it() {
+    if rustix::process::geteuid().is_root() {
+        return eprintln!("skipped: root writes to every folder");
+    }
     let project = Project::new();
     let left = tempfile::tempdir().unwrap();
     let there = left.path().join("left.db");

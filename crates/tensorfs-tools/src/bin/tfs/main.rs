@@ -131,7 +131,7 @@ impl Args {
             .collect()
     }
 
-    /// Each `--arch <[component=]namespace/major>`, by component; `*` is every one with weights.
+    /// Each `--arch <[component=]namespace/major>`, by component; `*` is the only one with weights.
     fn archs(&self) -> BTreeMap<String, String> {
         let one = |raw: &str| {
             let (component, arch) = raw.split_once('=').unwrap_or(("*", raw));

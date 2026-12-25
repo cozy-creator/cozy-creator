@@ -436,6 +436,10 @@ pub struct SlotSpec {
     pub min_bits: Option<u8>,
     /// Optional encoded-leaves policy (`"accept"`, `"refuse"`).
     pub encoded_leaves: Option<&'static str>,
+    /// Optional: the architectures its loader runs, by component (`&[("model", &["cozy.qwen3.lm/1"])]`), or under `*` when it takes any
+    /// component that is one of them. A model of another one is refused before its weights are downloaded; a component not named here can
+    /// be anything.
+    pub archs: &'static [(&'static str, &'static [&'static str])],
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],
     /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
@@ -485,6 +489,7 @@ impl SlotSpec {
         phase: None,
         min_bits: None,
         encoded_leaves: None,
+        archs: &[],
         placeable: &[],
         label: None,
         primary: None,
@@ -984,6 +989,15 @@ impl DefaultValue {
     }
 }
 
+/// Optional per-variant UI display metadata for a [`crate::ModelChoice`] enum, projected into
+/// `cozy.package/1` `extra.options.<value>` (`xs-292`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceOptionSpec {
+    pub value: &'static str,
+    pub label: Option<&'static str>,
+    pub description: Option<&'static str>,
+}
+
 /// Static schema descriptor for a single model input field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputFieldSpec {
@@ -999,12 +1013,19 @@ pub struct InputFieldSpec {
     /// Words that a person writes: two changes of them merge by character, where any other string is one of the two.
     pub prose: bool,
     pub hidden: bool,
+    /// Pure boolean opt-in for LLM invocation-parameter inference (`#[cozy(inferable)]`, emitted
+    /// as `extra.inferable = true` in `cozy.package/1`). Model-specific inference guidance lives
+    /// in the model's `PROMPT_GUIDE.md`, never in Rust attributes (`xs-291`).
+    pub inferable: bool,
     /// Optional canonical JSON schema override for structured wire types (`EditFrame`, `Control`,
     /// `PromptSpec` with `labels`, `Beat`, `Pickup`, `AskPrompt`, etc.).
     pub type_json: Option<&'static str>,
     /// Optional JSON object fragment merged into `"extra"` (`ratios`, `unit`, `step`, `options`,
     /// `placeholder`, `label`, `spans`, `description`).
     pub extra_json: Option<&'static str>,
+    /// Optional per-variant UI display metadata emitted by `#[derive(ModelChoice)]`
+    /// (`label` -> `extra.options.<v>.words`, `description` -> `extra.options.<v>.description`).
+    pub choice_options: &'static [ChoiceOptionSpec],
 }
 
 impl InputFieldSpec {
@@ -1021,8 +1042,10 @@ impl InputFieldSpec {
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
+        choice_options: &[],
     };
 }
 
@@ -1751,11 +1774,50 @@ impl ModelSpec {
         }
 
         let mut extra = Map::new();
+        if !f.choice_options.is_empty() {
+            let mut opts = Map::new();
+            for opt in f.choice_options {
+                let mut entry = Map::new();
+                if let Some(label) = opt.label {
+                    entry.insert("words".into(), Value::String(label.to_owned()));
+                }
+                if let Some(desc) = opt.description {
+                    entry.insert("description".into(), Value::String(desc.to_owned()));
+                }
+                if !entry.is_empty() {
+                    opts.insert(opt.value.to_owned(), Value::Object(entry));
+                }
+            }
+            if !opts.is_empty() {
+                extra.insert("options".into(), Value::Object(opts));
+            }
+        }
         if let Some(raw_extra) = f.extra_json {
             let parsed: Value = serde_json::from_str(raw_extra).expect("valid static extra_json");
             if let Value::Object(map) = parsed {
                 for (k, v) in map {
-                    extra.insert(k, v);
+                    if k == "options"
+                        && let Some(Value::Object(existing_opts)) = extra.get_mut("options")
+                        && let Value::Object(override_opts) = v
+                    {
+                        for (opt_key, opt_val) in override_opts {
+                            match (existing_opts.get_mut(&opt_key), opt_val) {
+                                (
+                                    Some(Value::Object(existing_entry)),
+                                    Value::Object(override_entry),
+                                ) => {
+                                    for (sub_k, sub_v) in override_entry {
+                                        existing_entry.insert(sub_k, sub_v);
+                                    }
+                                }
+                                (_, other) => {
+                                    existing_opts.insert(opt_key, other);
+                                }
+                            }
+                        }
+                    } else {
+                        extra.insert(k, v);
+                    }
                 }
             }
         }
@@ -1767,6 +1829,9 @@ impl ModelSpec {
         }
         if f.hidden {
             extra.insert("hidden".into(), Value::Bool(true));
+        }
+        if f.inferable {
+            extra.insert("inferable".into(), Value::Bool(true));
         }
         if !f.doc.is_empty() {
             extra.insert("doc".into(), Value::String(f.doc.to_owned()));
@@ -1904,6 +1969,10 @@ fn emit_slot_json(fn_name: &str, slot: &SlotSpec) -> Value {
             Value::String(encoded_leaves.to_owned()),
         );
     }
+    if !slot.archs.is_empty() {
+        let archs = slot.archs.iter().map(|&(component, archs)| (component.to_owned(), json!(archs)));
+        m.insert("archs".into(), Value::Object(archs.collect()));
+    }
     if !slot.placeable.is_empty() {
         m.insert("placeable".into(), json!(slot.placeable));
     }
@@ -2019,14 +2088,22 @@ fn emit_recipe_json(recipe: &RecipeSpec) -> Value {
 
 fn emit_field_type_json(f: &InputFieldSpec, edit_first: bool) -> Value {
     for c in f.constraints {
-        match *c {
-            FieldConstraint::ChoicesStr(choices) if matches!(f.ty, FieldType::String) => {
+        match (*c, f.ty) {
+            (FieldConstraint::ChoicesStr(choices), FieldType::String) => {
                 return json!({ "literal": choices });
             }
-            FieldConstraint::ChoicesI64(choices)
-                if matches!(f.ty, FieldType::I64 | FieldType::U64) =>
+            (FieldConstraint::ChoicesStr(choices), FieldType::List(inner))
+                if matches!(*inner, FieldType::String) =>
             {
+                return json!({ "list": { "literal": choices } });
+            }
+            (FieldConstraint::ChoicesI64(choices), FieldType::I64 | FieldType::U64) => {
                 return json!({ "literal": choices });
+            }
+            (FieldConstraint::ChoicesI64(choices), FieldType::List(inner))
+                if matches!(*inner, FieldType::I64 | FieldType::U64) =>
+            {
+                return json!({ "list": { "literal": choices } });
             }
             _ => {}
         }

@@ -390,8 +390,9 @@ async fn a_run_whose_folder_was_moved_is_sent_again() {
     let store = owner.store().unwrap();
     let routed = |id: &crate::RunId| crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
     let moved = root.with_file_name("elsewhere");
-    // Run `id` fails on its machine, its project moved by `then` once the machine had it, and then moved back.
-    let fails = async |id: &crate::RunId, then: &dyn Fn()| {
+    // Run `id` fails on its machine, its project moved by `then` once the machine had it, and then moved back. It runs after the move, and
+    // left its machine's line `at`, or after the move too.
+    let fails = async |id: &crate::RunId, at: Option<u64>, then: &dyn Fn()| {
         store.mark_sent(id.as_str(), "local").unwrap();
         store.accept(id.as_str(), "local", &v1::RunState { id: id.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
         let run = store.run(id.as_str()).unwrap().unwrap();
@@ -399,7 +400,10 @@ async fn a_run_whose_folder_was_moved_is_sent_again() {
         then();
         routed(id);
         let failed = v1::Outcome { status: "failed".into(), reason: Some(v1::Reason { code: "wasm_trap".into(), message: "it couldn't write".into(), ..Default::default() }), ..Default::default() };
-        let said = futures_util::stream::iter([Ok(v1::RunEvent { sequence: 1, at_ms: 1, event: v1::Event::Outcome(failed) })]);
+        let now = crate::store::now_ms() as u64;
+        let started = v1::RunState { id: id.to_string(), number: 1, state: "running".into(), starting_at_ms: at.unwrap_or(now), started_at_ms: now, ..Default::default() };
+        let said = [v1::Event::State(started), v1::Event::Outcome(failed)].map(|event| Ok(v1::RunEvent { sequence: 1, at_ms: 1, event }));
+        let said = futures_util::stream::iter(said);
         api.calcifer.follow(&run, "local", said, &link, &Notify::new(), false, "running".into()).await.unwrap();
         std::fs::rename(&moved, &root).ok();
         let run = store.run(id.as_str()).unwrap().unwrap();
@@ -412,20 +416,23 @@ async fn a_run_whose_folder_was_moved_is_sent_again() {
         assert_eq!((state, attempt, run.machine.as_deref()), (State::Queued, number, Some("local")));
         assert_eq!(run.retry.unwrap().to_string(), format!("attempt {number} of 3: its project's folder was moved while it ran"));
     };
-    again(fails(&id, &|| left(&api, &open.id)).await, 2);
+    again(fails(&id, Some(1), &|| left(&api, &open.id)).await, 2);
     // Gone from its place as the run fails: nothing is written of it before the project is there again.
-    let (state, attempt, _) = fails(&id, &|| std::fs::rename(&root, &moved).unwrap()).await;
+    let (state, attempt, _) = fails(&id, Some(1), &|| std::fs::rename(&root, &moved).unwrap()).await;
     assert_eq!((state, attempt, api.projects.left.lock().unwrap().len()), (State::Accepted, 2, 1));
-    again(fails(&id, &|| {}).await, 3);
+    again(fails(&id, Some(1), &|| {}).await, 3);
     assert_eq!(store.run(id.as_str()).unwrap().unwrap().spec.payload, Some(rewritten));
-    let (state, _, run) = fails(&id, &|| left(&api, &open.id)).await;
+    let (state, _, run) = fails(&id, Some(1), &|| left(&api, &open.id)).await;
     let why = run.reason.unwrap();
     assert_eq!((state, why.code.as_str()), (State::Settled, ::api::calcifer::MACHINE_LOST));
     assert!(why.message.ends_with("Leave the folder where it is and run it again."), "{}", why.message);
 
     // Nothing takes its work up here.
     api.projects.left.lock().unwrap().clear();
-    let (state, _, run) = fails(&asked(&api, &root).await, &|| {}).await;
+    let (state, _, run) = fails(&asked(&api, &root).await, Some(1), &|| {}).await;
+    assert_eq!((state, run.reason.unwrap().code), (State::Settled, "wasm_trap".to_owned()));
+    // It waited there as the folder was moved, and has its files where the project is now: what fails it is its own.
+    let (state, _, run) = fails(&asked(&api, &root).await, None, &|| left(&api, &open.id)).await;
     assert_eq!((state, run.reason.unwrap().code), (State::Settled, "wasm_trap".to_owned()));
     drop(store);
     off(&api).await;

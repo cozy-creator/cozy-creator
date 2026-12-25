@@ -143,6 +143,7 @@ pub use mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
+    mux_video_with_source_audio,
     ffprobe_available,
 };
 #[cfg(feature = "ffmpeg")]

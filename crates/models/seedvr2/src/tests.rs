@@ -268,7 +268,7 @@ fn matching_the_colors_counts_each_frame() {
     );
     let mut counted = Vec::new();
     let mut host = SessionRequestHost::new(&mut session)
-        .with_progress_cb(|done, total, _| counted.push((done, total)));
+        .with_count_cb(|done, total, _| counted.push((done, total)));
     let decoded = Decoded { cthw: &cthw, frames: decoded_frames, width: canvas_w, height: canvas_h, left, top };
     let frames = with_request(&mut host, |req| {
         match_colors(req, &decoded, &sources, width, height, ColorCorrection::None)

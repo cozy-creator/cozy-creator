@@ -452,6 +452,12 @@ impl FileAt for File {
     }
 }
 
+/// The file at `path` as a log names it: its folder may be a person's project.
+#[cfg(feature = "sqlite")]
+fn file_name(path: &Path) -> std::ffi::os_str::Display<'_> {
+    path.file_name().unwrap_or_default().display()
+}
+
 /// Makes a file's bytes survive a crash, by name. Unix syncs through any descriptor; Windows'
 /// `FlushFileBuffers` needs a writable handle.
 pub(crate) fn sync_file(path: &Path) -> Result<()> {

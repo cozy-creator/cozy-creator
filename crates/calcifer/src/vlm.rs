@@ -320,10 +320,9 @@ pub(crate) async fn complete_chat_with_execution(
 ) -> Result<(String, ChatExecution), Error> {
     let VlmBackend::CalciferRun { api, .. } = backend;
     let asked = ask(backend, req).await?;
-    let id = asked.guard.id.clone();
+    let (project, id) = (asked.run.project_id.clone(), asked.guard.id.clone());
     let out = asked.answer().await?;
-    let row = api.calcifer.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok().flatten();
-    let execution = row.and_then(|row| Some(ChatExecution::of(api.calcifer.machine_name_now(row.machine.as_deref()?), row.outcome.as_ref()?)));
+    let execution = crate::api::find_scoped(api, project.as_deref(), id.as_str()).await.ok().and_then(|row| Some(ChatExecution::of(api.calcifer.machine_name_now(row.machine.as_deref()?), row.outcome.as_ref()?)));
     Ok((out, execution.unwrap_or_default()))
 }
 
@@ -376,6 +375,7 @@ struct Asked {
 impl Asked {
     /// Awaits terminal completion and returns the settled run's JSON result document.
     async fn result_value(mut self) -> Result<Value, Error> {
+        let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
@@ -391,9 +391,7 @@ impl Asked {
                 )) if id == self.guard.id => self.run = run,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(run) = self.record() {
-                        self.run = run;
-                    }
+                    self.run = crate::api::as_it_stands(&self.guard.api, project.as_deref(), &self.guard.id).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Err(stopping()),
             }
@@ -425,15 +423,6 @@ impl Asked {
     async fn answer(self) -> Result<String, Error> {
         let done = self.complete().await?;
         Ok(strip_think_blocks(&done.raw_text).trim().to_owned())
-    }
-
-    fn record(&self) -> Option<Run> {
-        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
-        let row = calcifer
-            .run_store(id)
-            .and_then(|store| store.run(id))
-            .ok()??;
-        calcifer.record(&row).ok()
     }
 }
 

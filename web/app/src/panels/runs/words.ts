@@ -116,8 +116,8 @@ function formatLoadingStage(matched: { says: string; phase?: string }, model?: s
   return `Loading ${subject}${sizePart}${loc}`
 }
 
-/** What a count counts, as `stages.json` names it: steps only where a stage denoises. */
-export type Counts = "step" | "frame" | "token" | "bytes" | "item"
+/** What a count counts, as `stages.json` names it: steps only where a stage denoises, a share where the count means nothing to a person. */
+export type Counts = "step" | "frame" | "token" | "bytes" | "item" | "share"
 
 /** One entry of `stages.json`: a stage (or a scope of one) as the Runtime, a package, the engine or Calcifer names it, how the page says it,
  *  the phase of the job it is, and what a count under it counts. */
@@ -229,6 +229,7 @@ export function countWords(progress: Progress): string {
   const counts = countsOf(progress)
   if (counts === "token") return progress.completed > 0 ? `${progress.completed} token${progress.completed === 1 ? "" : "s"}` : ""
   if (progress.bytes_total) return byteProgress(progress.bytes_done, progress.bytes_total)
+  if (counts === "share" && progress.total) return `${percentOf(progress.completed / progress.total)}%`
   if (progress.total) return `${counts === "step" ? "step " : counts === "frame" ? "frame " : ""}${progress.completed} of ${progress.total}`
   if (progress.stage_fraction != null) return `${percentOf(progress.stage_fraction)}%`
   return ""

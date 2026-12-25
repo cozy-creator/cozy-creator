@@ -72,8 +72,9 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         match only {
             Ok(alone) => anew = torn::anew(&alone, path),
             Err(why) => tracing::warn!(
-                "{}: its log stays as an earlier process left it: {why}",
-                path.display()
+                "a {}: its log stays as an earlier process left it: {:?}",
+                super::file_name(path),
+                why.sqlite_error_code()
             ),
         }
     }

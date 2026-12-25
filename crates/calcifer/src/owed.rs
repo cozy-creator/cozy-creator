@@ -179,25 +179,25 @@ impl Machines {
             match tokio::time::timeout(ASK_WITHIN * 5, link.project_gone_at(&view)).await {
                 Ok(Ok(())) => {
                     if let Err(e) = self.store().paid("local", &view) {
-                        warn!(folder = %folder.display(), "local did a locked project's clean-up, not yet recorded: {e}");
+                        warn!("local did a locked project's clean-up, not yet recorded: {e}");
                         return false;
                     }
                     // Only now its sealed view goes: nothing local ran there is left to write into it.
                     if let Err(e) = crate::project::vault::retire_owed_view(&folder, &view) {
-                        warn!(folder = %folder.display(), "a locked project's ended view stays in its folder: {}", e.code);
+                        warn!("a locked project's ended view stays in its folder: {}", e.code);
                     }
-                    info!(folder = %folder.display(), "local did the clean-up a lock owed it for this project");
+                    info!("local did the clean-up a lock owed it for this project");
                 }
                 Ok(Err(e)) => {
                     let code = match &e {
                         crate::link::LinkError::Refused { code, .. } => code.as_str(),
                         _ => "machine_unreachable",
                     };
-                    warn!(folder = %folder.display(), code, "local didn't take the clean-up a lock owes it for this project; asked again when it next answers");
+                    warn!(code, "local didn't take the clean-up a lock owes it for this project; asked again when it next answers");
                     return false;
                 }
                 Err(_) => {
-                    warn!(folder = %folder.display(), "local didn't finish the clean-up a lock owes it for this project in time; asked again when it next answers");
+                    warn!("local didn't finish the clean-up a lock owes it for this project in time; asked again when it next answers");
                     return false;
                 }
             }

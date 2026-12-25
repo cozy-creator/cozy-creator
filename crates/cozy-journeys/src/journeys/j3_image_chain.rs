@@ -2,11 +2,11 @@
 //!
 //! Verifies with `strassen-media` (zero mocks):
 //! - Base image renders Takes 1 & 2 (`--seed 101,102`), both non-blank, Take 1 != Take 2.
-//! - Advertised model input contract (`M05`): `seed` is honored in effective run parameters and
+//! - Advertised model input contract: `seed` is honored in effective run parameters and
 //!   produces distinct digests/pixels, while unknown/unadvertised tool inputs are rejected.
 //! - Downstream edit referencing `<base.1>` preserves aspect ratio (within 3%), has non-zero
 //!   pixel delta vs `<base.1>` (catches no-op copy bugs), and binds `<base.1>` rather than a
-//!   swapped image reference (`M04`).
+//!   swapped image reference.
 //! - Downstream upscale referencing `<edit_base.1>` has strictly larger dimensions, non-blank
 //!   variance, and binds `<edit_base.1>` rather than `<base.1>`.
 //! - `cozy inspect base.1 --json` and `cozy compare base.1 edit_base.1 --json` succeed with digests.
@@ -19,7 +19,7 @@ use crate::{
     media::{compare_images, verify_image},
 };
 
-/// Expected image/media reference binding for a conditioning role (`M04`).
+/// Expected image/media reference binding for a conditioning role.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReferenceRoleExpectation {
     /// Conditioning role or key name (e.g. `"subject"`, `"style"`, `"edit"`, `"image"`, `"first_frame"`).
@@ -31,19 +31,7 @@ pub struct ReferenceRoleExpectation {
     pub forbidden_sha256: Option<String>,
 }
 
-/// Optional decoded-pixel parity evidence verifying that output visually aligns with the assigned
-/// reference role rather than a swapped reference (`M04`).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ReferenceVisualParity {
-    /// Pixel MAE (0..255) between rendered output and the expected-order golden/reference expectation.
-    pub assigned_role_mae: f64,
-    /// Pixel MAE (0..255) between rendered output and the swapped-reference expectation.
-    pub swapped_role_mae: f64,
-    /// Minimum MAE margin by which `assigned_role_mae` must beat `swapped_role_mae`.
-    pub min_separation_mae: f64,
-}
-
-/// Behavioral & schema input-contract observation for an advertised model input (`M05`).
+/// Behavioral & schema input-contract observation for an advertised model input.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InputContractObservation {
     pub tool: String,
@@ -144,14 +132,13 @@ pub fn extract_reference_bindings(run_full: &Value) -> Vec<(String, String)> {
     out
 }
 
-/// Validate conditioning / image-reference role bindings and optional decoded visual parity (`M04`).
+/// Validate conditioning / image-reference role bindings.
 ///
-/// Fails loudly if any expected reference role is missing, bound to the wrong image digest,
-/// swapped with another reference role's image, or visually matches the swapped reference!
+/// Fails loudly if any expected reference role is missing, bound to the wrong image digest, or
+/// swapped with another reference role's image!
 pub fn validate_reference_role_bindings(
     expected: &[ReferenceRoleExpectation],
     observed_run: &Value,
-    visual: Option<&ReferenceVisualParity>,
 ) -> Result<(), JourneyError> {
     if expected.is_empty() {
         return Err(JourneyError::Assertion(
@@ -203,21 +190,11 @@ pub fn validate_reference_role_bindings(
         }
     }
 
-    if let Some(v) = visual
-        && (!v.assigned_role_mae.is_finite()
-            || !v.swapped_role_mae.is_finite()
-            || v.assigned_role_mae + v.min_separation_mae > v.swapped_role_mae)
-    {
-        return Err(JourneyError::Assertion(format!(
-            "visual reference-role parity failed (swapped reference output): assigned_role_mae={:.3}, swapped_role_mae={:.3}, required separation={:.3}",
-            v.assigned_role_mae, v.swapped_role_mae, v.min_separation_mae
-        )));
-    }
     Ok(())
 }
 
 /// Validate that advertised model inputs are honored (neither dropped nor behaviorally ignored)
-/// and that unknown/unadvertised input keys are rejected rather than silently accepted (`M05`).
+/// and that unknown/unadvertised input keys are rejected rather than silently accepted.
 pub fn validate_model_input_contract(obs: &InputContractObservation) -> Result<(), JourneyError> {
     if !obs
         .advertised_inputs
@@ -358,7 +335,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         verify_image(&base2.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
     let takes_delta = compare_images(&base1_img, &base2_img);
 
-    // Verify advertised input contract (`M05`): `seed` is honored and unknown tool fields are rejected.
+    // Verify advertised input contract: `seed` is honored and unknown tool fields are rejected.
     let unknown_key = "nonexistent_mutation_probe_field";
     let unknown_probe_yaml = format!(
         "unknown_probe:\n  kind: image\n  {}:\n    prompt: \"probe\"\n    {unknown_key}: 42\n",
@@ -443,7 +420,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             forbidden_sha256: Some(base2.sha256.clone()),
         }],
         &edit_run,
-        None,
     )?;
 
     // 3. Apply and render downstream upscale referencing `<edit_base.1>`.
@@ -473,7 +449,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             forbidden_sha256: Some(base1.sha256.clone()),
         }],
         &run_of(&up1, "upscale_base.1")?,
-        None,
     )?;
 
     // 4. `cozy inspect` & `cozy compare`.

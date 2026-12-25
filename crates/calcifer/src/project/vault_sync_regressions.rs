@@ -2055,3 +2055,6 @@ mod values;
 
 #[path = "vault_sync_undo_tests.rs"]
 mod undo;
+
+#[path = "vault_sync_words_tests.rs"]
+mod words;

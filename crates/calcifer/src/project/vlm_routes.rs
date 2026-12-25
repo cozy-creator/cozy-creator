@@ -680,12 +680,17 @@ pub(super) async fn enhance_asset(
         let current_basis = stand[i].basis.clone();
         let effective_mode =
             crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
+        let fields = doc.inputs_of(i);
+        let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
+            && existing.inferred_params.keys().all(|k| {
+                !::api::param_inference::is_param_locked(callable, k, &explicit_fields)
+            })
         {
-            return Ok(Json(json!({
+            let mut reply = json!({
                 "status": "cached",
                 "model_key": model_key,
                 "prompt": existing.prompt_non_empty().unwrap_or_default(),
@@ -693,10 +698,13 @@ pub(super) async fn enhance_asset(
                 "rewriter_label": existing.rewriter_label,
                 "reused": true,
                 "timing_ms": 0,
-            })));
+            });
+            if !existing.inferred_params.is_empty() {
+                reply["inferred_params"] = json!(existing.inferred_params);
+            }
+            return Ok(Json(reply));
         }
 
-        let fields = doc.inputs_of(i);
         let reserved = callable
             .tool
             .as_ref()
@@ -735,6 +743,8 @@ pub(super) async fn enhance_asset(
             current_basis,
             canonical,
             made,
+            fields,
+            explicit_fields,
         )
     };
     let (
@@ -747,6 +757,8 @@ pub(super) async fn enhance_asset(
         current_basis,
         canonical,
         made,
+        fields,
+        explicit_fields,
     ) = prepared;
     let callable = iface
         .callables
@@ -765,6 +777,8 @@ pub(super) async fn enhance_asset(
         interface: Some(&iface),
         made: &made,
         canonical: &canonical,
+        explicit_inputs: &fields,
+        explicit_fields: Some(&explicit_fields),
         mode,
     };
     let place = Place {
@@ -795,7 +809,7 @@ pub(super) async fn enhance_asset(
                     entry,
                 );
             }
-            Ok(Json(json!({
+            let mut reply = json!({
                 "status": "enhanced",
                 "model_key": model_key,
                 "prompt": res.prompt,
@@ -803,7 +817,11 @@ pub(super) async fn enhance_asset(
                 "rewriter_label": res.rewriter_label,
                 "reused": res.reused,
                 "timing_ms": res.timing_ms,
-            })))
+            });
+            if !res.params.is_empty() {
+                reply["inferred_params"] = json!(res.params);
+            }
+            Ok(Json(reply))
         }
     }
 }

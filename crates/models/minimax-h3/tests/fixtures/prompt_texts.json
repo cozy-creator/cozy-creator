@@ -501,6 +501,48 @@
       "detailed_description:",
       "<hero> takes the dancer's place.",
       "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate and a picture (audio=generate)",
+    "request": {
+      "plate": "plate_file",
+      "edit": "character_swap",
+      "audio": "generate",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> takes the dancer's place.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "body_swap:",
+      "",
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "",
+      "summary:",
+      "[video editing + reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> takes the dancer's place.",
+      "",
       "non_diegetic_music:",
       "N/A"
     ]
@@ -529,6 +571,9 @@
       "",
       "detailed_description:",
       "The street floods.",
+      "",
+      "overall_soundscape:",
+      "N/A",
       "",
       "non_diegetic_music:",
       "N/A"

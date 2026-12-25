@@ -1178,8 +1178,8 @@ mod tests {
     }
 
     #[test]
-    fn runtime_wiring_audit_builtins_expose_regions_and_prompt_drafting() {
-        // FLUX.3 Klein exposes `boxes`, `regions`, and `prompt_drafting` on generate/turbo/image.
+    fn runtime_wiring_audit_builtins_expose_boxes_and_regions() {
+        // FLUX.3 Klein exposes `boxes` and `regions` on generate/turbo/image.
         let klein = find("flux.3-klein").expect("flux.3-klein builtin");
         let klein_iface = klein.interface();
         assert!(klein_iface.unavailable.is_empty());
@@ -1191,10 +1191,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("flux.3-klein missing {ep_name}"));
             assert!(c.field("boxes").is_some(), "flux.3-klein/{ep_name} missing boxes");
             assert!(c.field("regions").is_some(), "flux.3-klein/{ep_name} missing regions");
-            assert!(
-                c.field("prompt_drafting").is_some(),
-                "flux.3-klein/{ep_name} missing prompt_drafting"
-            );
         }
     }
 

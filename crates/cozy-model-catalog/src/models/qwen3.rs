@@ -8,7 +8,7 @@ use serde_json::Value;
 
 pub use super::qwen3_5::{AskInput, AskInputFields};
 use crate::shared::{
-    LLM_WRITE_MESSAGES_TYPE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
+    LANGUAGE_MODELS, LLM_WRITE_MESSAGES_TYPE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
     OPT_JSON_MAP_TYPE_JSON, Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON,
     TEXTS_RESULT_JSON, quantize_entrypoint,
 };
@@ -91,6 +91,7 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     phase: Some("decode"),
     min_bits: Some(4),
     encoded_leaves: Some("accept"),
+    archs: &[("model", LANGUAGE_MODELS)],
     ..SlotSpec::EMPTY
 }];
 

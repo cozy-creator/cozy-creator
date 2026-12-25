@@ -54,6 +54,17 @@ pub(crate) fn classify_type(ty: &Type) -> ClassifiedType {
     classify_inner(ty)
 }
 
+/// Unwrap outer `Option<...>` and/or `Vec<...>` wrappers to return the underlying leaf type.
+pub(crate) fn extract_leaf_type(ty: &Type) -> &Type {
+    let ty = unwrap_group(ty);
+    let ty = extract_single_generic_arg(ty, "Option")
+        .map(unwrap_group)
+        .unwrap_or(ty);
+    extract_single_generic_arg(ty, "Vec")
+        .map(unwrap_group)
+        .unwrap_or(ty)
+}
+
 fn classify_inner(ty: &Type) -> ClassifiedType {
     let ty = unwrap_group(ty);
     if let Some(inner) = extract_single_generic_arg(ty, "Vec") {

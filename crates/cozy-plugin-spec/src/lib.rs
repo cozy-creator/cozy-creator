@@ -19,7 +19,7 @@ mod types;
 #[cfg(test)]
 extern crate self as cozy_plugin_spec;
 
-pub use cozy_inputs_derive::ModelInputs;
+pub use cozy_inputs_derive::{ModelChoice, ModelInputs};
 
 pub use crate::assets::{
     AssetEntry, AssetError, MEDIA_TYPE_JSON, MEDIA_TYPE_TEXT, PackageAssetBundle, json_asset,
@@ -33,7 +33,7 @@ pub use crate::output::{
 pub use crate::spec::{
     AcceleratorBackend, BACKENDS_ALL, BACKENDS_CPU, BACKENDS_CUDA, BACKENDS_CUDA_CPU,
     BACKENDS_CUDA_METAL, BACKENDS_METAL, BACKENDS_METAL_CPU, BACKENDS_NONE, CallSpec, CanvasPolicy,
-    ConcurrencyMode, DEFAULT_COZY_REQ, DefaultValue, EntrypointCapabilities,
+    ChoiceOptionSpec, ConcurrencyMode, DEFAULT_COZY_REQ, DefaultValue, EntrypointCapabilities,
     EntrypointCapabilityOverrides, EntrypointSpec, EstimateSpec, FieldConstraint, FieldType,
     FieldWire, InputFieldSpec, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec,
     NativeSystemPrompt, NativeUserFormat, PACKAGE_FORMAT, PromptingSpec,
@@ -41,7 +41,7 @@ pub use crate::spec::{
     SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
 pub use crate::traits::{
-    __private, FlattenInputs, InputFieldSchema, ModelInputs, RuntimeFieldSpec,
+    __private, FlattenInputs, InputFieldSchema, ModelChoice, ModelInputs, RuntimeFieldSpec,
 };
 pub use crate::types::{
     AspectRatio, CanvasInput, ImageFormat, MediaKind, PromptInput, PromptReference,
