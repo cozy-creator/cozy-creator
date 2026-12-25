@@ -2455,38 +2455,48 @@ pub(crate) mod tests {
         });
     }
 
-    /// A rental whose end is asked takes no rewrite: the run leaves it unsent, and has its prompt rewritten where it goes next.
+    /// A rental whose end is asked takes no rewrite: the run leaves it unsent, and has its prompt rewritten where it goes next. One asked
+    /// on that rental fails, as it runs nowhere else.
     #[test]
     fn a_run_leaves_an_ending_rental_before_its_prompt_is_rewritten() {
         deep(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
-            let booting = crate::store::MachineRow { rental_id: Some("r-1".into()), ..rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting) };
-            let store = api.calcifer.maintenance_store();
-            store.put_machine(&booting).unwrap();
-            let ask = RunRequest {
-                target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
-                input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
-            };
-            let run = super::request_vlm(&api, "cat", ask, api::machine::RequestPriority::Interactive, true).await.unwrap().run.id;
-            store.begin_ask(&crate::store::Ask {
-                key: "end-r-1".into(), kind: crate::store::AskKind::End, hub: booting.hub.clone(), digest: "r-1".into(), body: b"{}".to_vec(),
-                machine: Some("rental".into()), run: None, state: crate::store::AskState::Pending, reason: None,
-            }).unwrap();
-            up_as(&api, booting);
-            assert!(api.machines.pending_end("rental").unwrap().is_some());
-            let left = run_that(&api, &id, "left the rental", |row| row.id == run && row.machine.is_none()).await;
-            assert_eq!((left.state, sent_prompt(&left)), (crate::store::State::Queued, "a cat".into()));
-            assert!(api.calcifer.unwritten(&run).unwrap().is_some());
+            for placed in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+                let booting = crate::store::MachineRow { rental_id: Some("r-1".into()), ..rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting) };
+                let store = api.calcifer.maintenance_store();
+                store.put_machine(&booting).unwrap();
+                let ask = RunRequest {
+                    target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                    input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                };
+                let run = super::request_vlm(&api, "cat", ask, api::machine::RequestPriority::Interactive, placed).await.unwrap().run.id;
+                store.begin_ask(&crate::store::Ask {
+                    key: "end-r-1".into(), kind: crate::store::AskKind::End, hub: booting.hub.clone(), digest: "r-1".into(), body: b"{}".to_vec(),
+                    machine: Some("rental".into()), run: None, state: crate::store::AskState::Pending, reason: None,
+                }).unwrap();
+                up_as(&api, booting);
+                assert!(api.machines.pending_end("rental").unwrap().is_some());
+                let left = run_that(&api, &id, "left the rental", |row| row.id == run && (row.machine.is_none() || row.state == crate::store::State::Settled)).await;
+                assert_eq!(sent_prompt(&left), "a cat");
+                if !placed {
+                    let why = left.reason.unwrap_or_default().message;
+                    assert!(left.state == crate::store::State::Settled && why.contains("(--on), so it runs nowhere else"), "{why}");
+                    api.down().await.unwrap();
+                    continue;
+                }
+                assert_eq!(left.state, crate::store::State::Queued);
+                assert!(api.calcifer.unwritten(&run).unwrap().is_some());
 
-            up(&api, dir.path(), "second");
-            assert!(api.calcifer.place(&run, "second").unwrap());
-            let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
-            assert_eq!(rewrite.machine.as_deref(), Some("second"));
-            api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
-            let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
-            assert_eq!((sent.machine.as_deref(), sent_prompt(&sent)), (Some("second"), REWRITTEN.into()));
-            api.down().await.unwrap();
+                up(&api, dir.path(), "second");
+                assert!(api.calcifer.place(&run, "second").unwrap());
+                let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+                assert_eq!(rewrite.machine.as_deref(), Some("second"));
+                api.calcifer.ended_here(&rewrite.id, Ok(serde_json::json!({"prompt": REWRITTEN})));
+                let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
+                assert_eq!((sent.machine.as_deref(), sent_prompt(&sent)), (Some("second"), REWRITTEN.into()));
+                api.down().await.unwrap();
+            }
         });
     }
 
