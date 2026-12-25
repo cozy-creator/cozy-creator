@@ -826,10 +826,27 @@ pub(super) fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
         if in_res_blocks.is_some() || out_res_blocks.is_some() {
             0
         } else {
-            cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(0)
+            cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(2)
         }
     } else {
-        cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(2)
+        let min_stride = [
+            (in_dw.len() == 1).then_some(in_res_blocks).flatten(),
+            (out_dw.len() == 1).then_some(out_res_blocks).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        match min_stride {
+            Some(n) => {
+                let floor = n.max(1);
+                cfg_u64(&comp.config, &["temporal_every"])
+                    .filter(|&v| v >= floor)
+                    .unwrap_or(floor)
+            }
+            None => cfg_u64(&comp.config, &["temporal_every"])
+                .filter(|&v| v > 0)
+                .unwrap_or(2),
+        }
     };
 
     let temporal_kernel = shapes

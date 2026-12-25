@@ -1413,4 +1413,85 @@ fn synth_h3_latent_upscaler_config_counts_interleaved_resblocks_and_heals_stale_
     assert_eq!(stride3_cfg.get("out_blocks"), Some(&json!(7)));
     assert_eq!(stride3_cfg.get("temporal_every"), Some(&json!(3)));
     assert_eq!(stride3_cfg.get("temporal_kernel"), Some(&json!(3)));
+
+    // 5. `temporal_every == 1` (`dw = [1, 3, 5, ...]`).
+    let mut stride1_tensors = vec![
+        mk_t("conv_in.weight", vec![512, 24, 3, 3, 3]),
+        mk_t("embed.0.weight", vec![64, 1]),
+    ];
+    let (s1_in_total, s1_in) = build_stage("in_blocks", 4, 1, 5);
+    let (s1_out_total, s1_out) = build_stage("out_blocks", 4, 1, 5);
+    assert_eq!(s1_in_total, 8);
+    assert_eq!(s1_out_total, 8);
+    stride1_tensors.extend(s1_in);
+    stride1_tensors.extend(s1_out);
+    let stride1_comp = Component {
+        name: "upscaler".into(),
+        class: ClassRef::default(),
+        config: Config::new(),
+        tensors: stride1_tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let stride1_cfg = synth_h3_latent_upscaler_config(&stride1_comp);
+    assert_eq!(stride1_cfg.get("in_blocks"), Some(&json!(4)));
+    assert_eq!(stride1_cfg.get("out_blocks"), Some(&json!(4)));
+    assert_eq!(stride1_cfg.get("temporal_every"), Some(&json!(1)));
+
+    // 6. `dw.len() == 1` edge cases (`1 <= count <= temporal_every`):
+    //    6a. `count == 1` healing stale `temporal_every: 0` -> `>= 1`.
+    let mut single_blk_tensors = vec![
+        mk_t("conv_in.weight", vec![512, 24, 3, 3, 3]),
+        mk_t("embed.0.weight", vec![64, 1]),
+    ];
+    single_blk_tensors.extend(build_stage("in_blocks", 1, 1, 5).1);
+    single_blk_tensors.extend(build_stage("out_blocks", 1, 1, 5).1);
+    let single_blk_comp = Component {
+        name: "upscaler".into(),
+        class: ClassRef::default(),
+        config: Config::from_iter([("temporal_every".into(), json!(0))]),
+        tensors: single_blk_tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let single_blk_cfg = synth_h3_latent_upscaler_config(&single_blk_comp);
+    assert_eq!(single_blk_cfg.get("in_blocks"), Some(&json!(1)));
+    assert_eq!(single_blk_cfg.get("out_blocks"), Some(&json!(1)));
+    assert_eq!(single_blk_cfg.get("temporal_every"), Some(&json!(1)));
+
+    //    6b. `count == 3, temporal_every == 3` with empty config -> `3` (not `2`, which would
+    //        expect a second `dwconv` at `b_i = 2`).
+    let mut three_blk_tensors = vec![
+        mk_t("conv_in.weight", vec![512, 24, 3, 3, 3]),
+        mk_t("embed.0.weight", vec![64, 1]),
+    ];
+    three_blk_tensors.extend(build_stage("in_blocks", 3, 3, 5).1);
+    three_blk_tensors.extend(build_stage("out_blocks", 3, 3, 5).1);
+    let three_blk_comp = Component {
+        name: "upscaler".into(),
+        class: ClassRef::default(),
+        config: Config::new(),
+        tensors: three_blk_tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let three_blk_cfg = synth_h3_latent_upscaler_config(&three_blk_comp);
+    assert_eq!(three_blk_cfg.get("in_blocks"), Some(&json!(3)));
+    assert_eq!(three_blk_cfg.get("out_blocks"), Some(&json!(3)));
+    assert_eq!(three_blk_cfg.get("temporal_every"), Some(&json!(3)));
+
+    // 7. Config/stub component with no stage tensors defaults to canonical `LatentResizer3DConfig`.
+    let stub_comp = Component {
+        name: "upscaler".into(),
+        class: ClassRef::default(),
+        config: Config::new(),
+        tensors: vec![mk_t("conv_in.weight", vec![512, 24, 3, 3, 3])],
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let stub_cfg = synth_h3_latent_upscaler_config(&stub_comp);
+    assert_eq!(stub_cfg.get("in_blocks"), Some(&json!(12)));
+    assert_eq!(stub_cfg.get("out_blocks"), Some(&json!(12)));
+    assert_eq!(stub_cfg.get("temporal_every"), Some(&json!(2)));
+    assert_eq!(stub_cfg.get("temporal_kernel"), Some(&json!(5)));
 }
