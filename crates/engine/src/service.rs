@@ -1126,7 +1126,8 @@ impl Service {
                     } else if cpu_full {
                         self.cpu_wait(&scope, &record, &holders)
                     } else if invocation.degree > 0 {
-                        "waiting for a free GPU".to_owned()
+                        let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
+                        sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned())
                     } else {
                         "waiting for its turn".to_owned()
                     };

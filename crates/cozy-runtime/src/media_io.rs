@@ -618,18 +618,16 @@ pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
         .map(|(used, total)| total.saturating_sub(used))
 }
 
-/// Stage 1 non-evicting GPU ephemera trim prior to VAE decode: releases scratch slabs,
-/// CUDA Graph mempool, and completed/idle `varena` working slabs while preserving ALL resident
-/// DiT VMM weight pages and captured CUDA graphs (`graph_scratch_generation`).
+/// Stage 1 non-evicting trim before VAE decode: the CUDA Graph mempool and completed/idle
+/// `varena` working slabs. Resident weights and captured CUDA graphs stay.
 pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
-    engine.release_ephemeral_buffers();
-    let _ = engine.trim_device_graph_mempool();
+    engine.trim_vram();
     let _ = crate::gpu_residency::trim_gpu_fast(engine.device_ordinal());
 }
 
-/// Staged pre-VAE-decode / OOM-retry VRAM reclaim: releases DiT ephemera (Stage 1), then cuDNN
-/// scratch + DiT VMM weight pages (Stage 2) while free VRAM stays below `min_free_bytes` (or
-/// always, when `force == true`).
+/// Staged pre-VAE-decode / OOM-retry VRAM reclaim: trims first (Stage 1), then asks `varena` to
+/// reclaim (Stage 2) while free VRAM stays below `min_free_bytes` (or always, when
+/// `force == true`).
 pub(crate) fn reclaim_vram_for_vae_decode(engine: &Engine, min_free_bytes: u64, force: bool) {
     release_engine_ephemera_only(engine);
     if !force
@@ -639,8 +637,6 @@ pub(crate) fn reclaim_vram_for_vae_decode(engine: &Engine, min_free_bytes: u64, 
         return;
     }
 
-    let _ = engine.release_cudnn_scratch();
-    let _ = engine.reclaim_own_vmm_weights();
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     {
         let dev = engine.device_ordinal();
