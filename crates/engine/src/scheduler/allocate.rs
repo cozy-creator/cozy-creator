@@ -163,6 +163,9 @@ pub struct AllocationPlan {
     pub yields: Vec<YieldDecision>,
     pub dispatches: Vec<(JobId, Vec<PhysicalGpuId>)>,
     pub drains: BTreeMap<PhysicalGpuId, JobId>,
+    /// Jobs kept from another GPU by nothing but what the last join cost: whether it would load the model, and what
+    /// that is estimated to cost.
+    pub kept_by_cost: BTreeMap<JobId, (bool, u64)>,
 }
 
 /// Returns `(remaining_steps, remaining_ms)` for a running job when derivable.
@@ -727,8 +730,14 @@ pub fn plan_allocation(
                     }
                     let est_rem_new = ((rem_ms as f64) * (scaling.at(w_new) / scaling.at(cur_w))).round() as u64;
                     let savings_ms = rem_ms.saturating_sub(est_rem_new);
-                    let attach_ms = estimate_attach_ms(job, &joining, &gpu_by_id);
-                    if savings_ms <= attach_ms.saturating_add(EXPAND_HYSTERESIS_MS) {
+                    let pays = |cost: u64| savings_ms > cost.saturating_add(EXPAND_HYSTERESIS_MS);
+                    let attach_ms = attach_cost_ms(job, &joining, &gpu_by_id, true);
+                    if !pays(attach_ms) {
+                        let estimate = attach_cost_ms(job, &joining, &gpu_by_id, false);
+                        if pays(estimate) {
+                            let cold = joining.iter().any(|g| !gpu_by_id[g].warm_models.contains(&job.model_key));
+                            plan.kept_by_cost.insert(jid, (cold, estimate));
+                        }
                         continue;
                     }
                     let net_gain = savings_ms.saturating_sub(attach_ms);
@@ -1552,20 +1561,24 @@ fn find_expand_target(
     }
 }
 
-fn estimate_attach_ms(
+/// The last measured cost where there is one and `measured` is set, else the estimate.
+fn attach_cost_ms(
     job: &RunnableJob,
     joining: &[PhysicalGpuId],
     gpu_by_id: &BTreeMap<PhysicalGpuId, &GpuSlot>,
+    measured: bool,
 ) -> u64 {
+    let warm = job.est_attach_warm_ms.filter(|_| measured);
+    let cold = job.est_attach_cold_ms.filter(|_| measured);
     joining
         .iter()
         .map(|g| {
             if !job.model_key.is_empty() && gpu_by_id.get(g).is_some_and(|s| s.warm_models.contains(&job.model_key)) {
-                job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_VRAM_WARM_MS)
+                warm.unwrap_or(DEFAULT_ATTACH_VRAM_WARM_MS)
             } else if job.shared_slab_key.is_some() {
-                job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_HOST_WARM_MS)
+                cold.unwrap_or(DEFAULT_ATTACH_HOST_WARM_MS)
             } else {
-                job.est_attach_cold_ms.unwrap_or(if job.cold_load_ms > 0 {
+                cold.unwrap_or(if job.cold_load_ms > 0 {
                     job.cold_load_ms
                 } else {
                     DEFAULT_ATTACH_COLD_MS

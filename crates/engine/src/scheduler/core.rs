@@ -115,6 +115,9 @@ pub(super) struct RunningJob {
     last_step_at: Option<Tick>,
     #[serde(default)]
     join: Option<Join>,
+    /// What the last join cost kept this job from another GPU, and has been lowered for it.
+    #[serde(default)]
+    kept_by_cost: bool,
 }
 
 /// GPUs that joined a running job, until the time that cost it is known.
@@ -2022,6 +2025,7 @@ impl Core {
                 yielding_expand_target: None,
                 last_step_at: None,
                 join,
+                kept_by_cost: false,
             },
         );
     }
@@ -2647,6 +2651,15 @@ impl Core {
                 }
             }
 
+            // A cost that keeps GPUs out isn't measured again, so with each such job it moves toward the estimate.
+            for (job_id, (cold, estimate)) in plan.kept_by_cost {
+                let Some(run) = self.running.get_mut(&job_id).filter(|run| !run.kept_by_cost) else { continue };
+                run.kept_by_cost = true;
+                if let Some(cost) = self.join_ms.get_mut(&(run.spec.model_key.clone(), cold)) {
+                    *cost -= cost.saturating_sub(estimate).div_ceil(8);
+                }
+            }
+
             // Emit cooperative step-boundary yields to rank 0 ONLY.
             for yd in plan.yields {
                 if let Some(run) = self.running.get_mut(&yd.job_id) {
@@ -3100,31 +3113,52 @@ mod tests {
         let _ = c.apply(Tick(at), Event::JobProgress { job_id: JobId(id), gpu: gpu(rank_0), phase: StagePhase::Denoise, step_ms, remaining_ms });
     }
 
-    #[test]
-    fn what_a_join_cost_decides_about_the_next_one() {
-        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
-        for id in [1, 3] {
-            let at = id * 100_000;
-            assert!(gpu_0_becomes_idle(&mut c, at, id));
-            let h3 = JobId(id + 1);
-            let paused = Event::JobPaused { job_id: h3, checkpoint_path: Some("/spool/h3.bin".into()), next_step: 2, total_steps: 20 };
-            let cmds = c.apply(Tick(at + 6_100), paused);
-            if id == 1 {
-                let _ = finish_comm(&mut c, at + 9_000, &cmds);
-            } else {
-                assert_eq!(dispatched(&cmds), vec![h3]);
-            }
-            // Its last step alone ended after 4 s, the first with GPU 0 after 26 s, and a step takes 1 s from then on.
-            step(&mut c, at + 26_000, id + 1, 0, 1_600, 17_000);
-            assert!(c.join_ms.is_empty());
-            step(&mut c, at + 27_000, id + 1, 0, 1_000, 16_000);
-            let _ = c.apply(Tick(at + 40_000), Event::JobFinished { job_id: h3, ok: true, detail: String::new() });
-            // The first time, the GPUs had to be connected, which isn't part of every join.
-            let measured = (id == 3).then_some((("minimax-h3".to_owned(), true), 21_000));
-            assert_eq!(c.join_ms, measured.into_iter().collect());
+    /// The render of [`gpu_0_becomes_idle`] goes on with both GPUs, whose first step ends `first` ms after its last one
+    /// alone, and is done.
+    fn joins(c: &mut Core, at: u64, id: u64, first: u64) {
+        let paused = Event::JobPaused { job_id: JobId(id + 1), checkpoint_path: Some("/spool/h3.bin".into()), next_step: 2, total_steps: 20 };
+        let cmds = c.apply(Tick(at + 6_100), paused);
+        if dispatched(&cmds).is_empty() {
+            let _ = finish_comm(c, at + 6_200, &cmds);
         }
-        // 18 steps left can save 18 s at most.
-        assert!(!gpu_0_becomes_idle(&mut c, 500_000, 5));
+        step(c, at + 4_000 + first, id + 1, 0, 1_600, 17_000);
+        step(c, at + 5_000 + first, id + 1, 0, 1_000, 16_000);
+        done(c, at + 6_000 + first, id + 1);
+    }
+    fn done(c: &mut Core, at: u64, id: u64) {
+        let _ = c.apply(Tick(at), Event::JobFinished { job_id: JobId(id), ok: true, detail: String::new() });
+    }
+
+    #[test]
+    fn what_a_join_cost_decides_about_the_next_ones() {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+        let (mut at, mut id) = (0, 1);
+        // Renders until one takes GPU 0 too, whose first step with it then ends after `first` ms.
+        let mut alone_before_a_join = |c: &mut Core, first: u64| {
+            for alone in 0..100 {
+                (at, id) = (at + 1_000_000, id + 2);
+                if gpu_0_becomes_idle(c, at, id) {
+                    joins(c, at, id, first);
+                    return alone;
+                }
+                done(c, at + 40_000, id + 1);
+            }
+            panic!("no join in 100 renders, at {:?}", c.join_ms)
+        };
+        let h3 = ("minimax-h3".to_owned(), true);
+        // The first time, the GPUs have to be connected, which isn't part of every join.
+        assert_eq!(alone_before_a_join(&mut c, 22_000), 0);
+        assert!(c.join_ms.is_empty());
+        // 18 steps left can save 18 s at most, so after a join that cost 60 s the next renders stay alone, though not for good.
+        assert_eq!(alone_before_a_join(&mut c, 61_000), 0);
+        for _ in 0..3 {
+            assert_eq!(c.join_ms[&h3], 60_000);
+            let alone = alone_before_a_join(&mut c, 61_000);
+            assert!((5..20).contains(&alone), "{alone} renders alone");
+        }
+        alone_before_a_join(&mut c, 9_000);
+        assert_eq!(c.join_ms[&h3], 8_000);
+        assert_eq!(alone_before_a_join(&mut c, 9_000), 0);
     }
 
     #[test]
