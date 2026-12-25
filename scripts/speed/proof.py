@@ -89,6 +89,9 @@ with sync_playwright() as pw:
         """A picture dropped on a card and saved: which take the card shows, on the canvas, opened, and closed again."""
         g.drop(found("pic"), fresh("drop1k.png", "o")); g.wait(6000); g.shot(f"{kind}-16-after-drop"); dbl("pic"); g.wait(1500); g.shot(f"{kind}-16-opened"); print("OPENED", text(".focus-viewport")[:80].replace("\n", " ")); esc(); g.wait(1500); g.shot(f"{kind}-16-closed")
         g.p.locator("button.ptab.add").first.click(); g.wait(1500); g.p.get_by_role("button", name="Cancel", exact=True).first.click(); g.wait(1500); g.shot(f"{kind}-16-no-project")
+        LOOK = """() => [...document.querySelectorAll('canvas')].map((c) => { const x = c.getContext('2d'), d = x?.getImageData(0, 0, c.width, c.height).data; let n = 0; if (d) for (let i = 3; i < d.length; i += 40) if (d[i]) n++; const i = c.closest('.canvas-root, .board, .stage')?.canvasInspection ?? c.parentElement?.canvasInspection; return { cls: c.className, parent: c.parentElement?.className, size: [c.width, c.height], drawn: n, frames: i?.frames?.(), graphics: i?.graphics?.() } })"""
+        print("CANVASES", g.js(LOOK)); print("NODES", g.js("() => ({ cards: document.querySelectorAll('[data-asset]').length, stages: [...document.querySelectorAll('.canvas-pane')].map((c) => c.parentElement.outerHTML.slice(0, 300)), url: location.pathname })"))
+        g.p.mouse.move(900, 500); g.p.mouse.wheel(0, 40); g.wait(800); print("AFTER A WHEEL", g.js(LOOK)); g.shot(f"{kind}-16-no-project-wheel")
     def onto_card():
         hold(); g.drop(found("pic"), fresh("drop1k.png", "c")); g.wait(1200); g.shot(f"{kind}-2-take-on-its-way"); dbl("pic"); g.shot(f"{kind}-2-take-open"); check("its row has two takes", g.js("() => document.querySelectorAll('.take[data-take]').length") == 2, text(".focus-viewport")[:200])
         let_go(); g.wait(3500); g.shot(f"{kind}-2-take-saved"); a = asset("pic"); check("Calcifer has both", a["versions"] == 2, a["versions"])
