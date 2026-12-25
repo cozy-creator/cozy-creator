@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::cache::BenchCache;
+use super::kept::Kept;
 use super::report::{escape_html_text, round4};
 use super::schema::{BenchEvalScore, CacheRecord};
 use crate::Result;
@@ -19,7 +20,7 @@ type Score = fn(&CacheRecord, Option<&BenchEvalScore>) -> Option<f64>;
 const SCORES: [(&str, Score); 9] = [
     ("VIEScore, overall (0–10)", |_, score| score?.viescore_o),
     ("VIEScore, follows the prompt (0–10)", |_, score| score?.viescore_sc),
-    ("GenEval", |_, score| score?.geneval),
+    ("GenEval, items passed", |_, score| score?.geneval),
     ("DPG-Bench", |_, score| score?.dpg),
     ("Exact text", |_, score| score?.ocr_exact),
     ("FaceID", |_, score| score?.face_id),
@@ -36,6 +37,7 @@ pub(super) struct ArmsCase<'a> {
     pub(super) refs: Vec<PathBuf>,
     /// Raw, official and qwen4, each if it finished.
     pub(super) arms: [Option<&'a CacheRecord>; 3],
+    pub(super) kept: [Option<Kept>; 3],
 }
 
 /// One model's cases, by the arms it has results of. A case counts once every one of them finished it, from the same words, pictures and
@@ -70,29 +72,33 @@ fn compared<'a, 'c>(cases: &'c [ArmsCase<'a>]) -> Vec<Compared<'a, 'c>> {
         .collect()
 }
 
-/// Each score's average per arm, over the cases it was given for every arm, and how many those are.
+/// Each score's average per arm, over the cases it was given for every arm, and how many those are. Then in how many cases a rewrite lost
+/// something, of those with something to keep.
 pub(super) fn averages(cases: &[ArmsCase<'_>], scores: &BTreeMap<String, BenchEvalScore>) -> Vec<Value> {
-    let average = |of: &Compared<'_, '_>, score: Score| {
-        let rows: Vec<Vec<f64>> = of
-            .cases
-            .iter()
-            .filter_map(|case| {
-                let given = |rec: &CacheRecord| score(rec, scores.get(&rec.cache_key)).filter(|value| value.is_finite());
-                of.arms.iter().map(|&arm| given(case.arms[arm]?)).collect()
-            })
-            .collect();
-        let mean = |at: usize| round4(rows.iter().map(|row| row[at]).sum::<f64>() / rows.len() as f64);
-        (!rows.is_empty()).then(|| (rows.len(), (0..of.arms.len()).map(mean).collect::<Vec<f64>>()))
+    let sums = |of: &Compared<'_, '_>, value: &dyn Fn(&ArmsCase<'_>, usize) -> Option<f64>| {
+        let rows: Vec<Vec<f64>> = of.cases.iter().filter_map(|&case| of.arms.iter().map(|&arm| value(case, arm)).collect()).collect();
+        let sum = |at: usize| rows.iter().map(|row| row[at]).sum::<f64>();
+        (!rows.is_empty()).then(|| (rows.len(), (0..of.arms.len()).map(sum).collect::<Vec<f64>>()))
+    };
+    let lost = |case: &ArmsCase<'_>, arm: usize| match &case.kept[arm] {
+        _ if arm == 0 => Some(0.0),
+        Some(kept) if kept.asked > 0 => Some(if kept.lost.is_empty() { 0.0 } else { 1.0 }),
+        _ => None,
     };
     compared(cases)
         .iter()
         .map(|of| {
-            let given: Vec<Value> = SCORES
-                .iter()
-                .filter_map(|(name, score)| average(of, *score).map(|(cases, means)| json!({"name": name, "cases": cases, "means": means})))
-                .collect();
+            let mean = |(name, score): &(&str, Score)| {
+                let value = |case: &ArmsCase<'_>, arm: usize| case.arms[arm].and_then(|rec| score(rec, scores.get(&rec.cache_key))).filter(|value| value.is_finite());
+                let (cases, sums) = sums(of, &value)?;
+                let means: Vec<f64> = sums.iter().map(|sum| round4(sum / cases as f64)).collect();
+                Some(json!({"name": name, "cases": cases, "means": means}))
+            };
+            let mut given: Vec<Value> = SCORES.iter().filter_map(mean).collect();
+            given.extend(sums(of, &lost).map(|(cases, sums)| json!({"name": "Rewrites that lost something", "cases": cases, "counts": sums})));
+            let none: Vec<&str> = (0..LABELS.len()).filter(|arm| !of.arms.contains(arm)).map(|arm| LABELS[arm]).collect();
             let arms: Vec<Value> = of.arms.iter().zip(&of.finished).map(|(&arm, finished)| json!({"label": LABELS[arm], "finished": finished})).collect();
-            json!({"model": of.model, "cases": of.cases.len(), "arms": arms, "scores": given})
+            json!({"model": of.model, "cases": of.cases.len(), "arms": arms, "none": none, "scores": given})
         })
         .collect()
 }

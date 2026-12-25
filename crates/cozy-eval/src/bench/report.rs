@@ -27,6 +27,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use super::arms::{self, ArmsCase};
 use super::cache::{BenchCache, CacheStatus, eval_cache_key, kernel_ref_cache_key};
+use super::kept;
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
     KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
@@ -991,6 +992,9 @@ pub fn generate_report(
         .iter()
         .map(|rec| format!("{}: left out, as nothing rewrote the prompt of its `{}` arm", rec.cache_key, rec.arm))
         .collect();
+    if let Some(judge) = scorers.vlm_judge.as_ref().filter(|judge| judge.backend_name().to_ascii_lowercase().contains("qwen4")) {
+        integrity_warnings.push(format!("the judge `{}` is a Qwen4, like the rewriter of the `qwen4` arm", judge.backend_name()));
+    }
     let mut evals_computed = 0usize;
     let mut eval_by_record_key: BTreeMap<String, BenchEvalScore> = BTreeMap::new();
 
@@ -1247,6 +1251,8 @@ pub fn generate_report(
             .and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
         let q4_asset =
             qwen4_pe.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
+        let arms = [cur_raw, official_pe, qwen4_pe];
+        let kept = arms.map(|rec| kept::of_record(rec?, case, model_specs.get(model)));
 
         reg_rows.push(json!({
             "model": model,
@@ -1260,7 +1266,12 @@ pub fn generate_report(
             "cur_raw": cur_raw.map(|r| record_to_report_json(r, cur_asset, eval_by_record_key.get(&r.cache_key))),
             "official_pe": official_pe.map(|r| record_to_report_json(r, off_asset, eval_by_record_key.get(&r.cache_key))),
             "qwen4_pe": qwen4_pe.map(|r| record_to_report_json(r, q4_asset, eval_by_record_key.get(&r.cache_key))),
+            "official_kept": kept[1],
+            "qwen4_kept": kept[2],
         }));
+        if case.is_none() {
+            continue;
+        }
         let finished = |rec: &&CacheRecord| {
             rec.status == "ok" && rec.output_blob.as_deref().is_some_and(|blob| cache.blob_abs_path(blob).is_file())
         };
@@ -1269,7 +1280,8 @@ pub fn generate_report(
             case_id,
             prompt,
             refs: resolved_refs,
-            arms: [cur_raw, official_pe, qwen4_pe].map(|rec| rec.filter(finished)),
+            arms: arms.map(|rec| rec.filter(finished)),
+            kept,
         });
     }
     let arm_averages = arms::averages(&arms_cases, &eval_by_record_key);
@@ -1789,7 +1801,7 @@ fn pick_cozy_record<'a>(
     cozy_version: Option<&str>,
     gpu_sku: Option<&str>,
 ) -> Option<&'a CacheRecord> {
-    records.iter().find(|r| {
+    let asked = |r: &&CacheRecord| {
         r.kernel_setting.is_none()
             && r.model == model
             && r.case_id == case_id
@@ -1802,7 +1814,9 @@ fn pick_cozy_record<'a>(
                     .as_deref()
                     == Some(g)
             })
-    })
+    };
+    // A failed try doesn't hide a finished one.
+    records.iter().filter(asked).min_by_key(|r| r.status != "ok")
 }
 
 fn model_display_name(model_id: &str, specs: &BTreeMap<String, ModelBenchSpec>) -> String {
@@ -2044,7 +2058,7 @@ function renderEvalChips(ev) {
   return chips.join(' ');
 }
 
-function renderArmCard(label, rec) {
+function renderArmCard(label, rec, kept) {
   if (!rec) return `<div class="arm"><div class="arm-title"><span>${esc(label)}</span><span class="badge neutral">Missing</span></div></div>`;
   const media = rec.asset
     ? (rec.media_kind === 'video'
@@ -2053,6 +2067,10 @@ function renderArmCard(label, rec) {
     : `<div class="empty">${esc(rec.error || rec.notes || rec.status)}</div>`;
   const srcBadge = rec.source === 'live' ? `<span class="badge win">live</span>` : `<span class="badge neutral">${esc(rec.source)}</span>`;
   const rewriteChip = rec.rewrite_s != null ? `<span class="chip">Rewrite: ${fmtSec(rec.rewrite_s)}</span>` : '';
+  const keptChip = rec.rewrite_s == null || kept === undefined ? ''
+    : !kept ? '<span class="chip">Rewrite not checked</span>'
+    : kept.lost.length ? `<span class="badge loss">Rewrite lost ${esc(kept.lost.join(', '))}</span>`
+    : kept.asked ? `<span class="chip">Rewrite kept everything (${kept.asked} checked)</span>` : '';
   const execChip = rec.execution_s != null ? `<span class="chip">Exec: ${fmtSec(rec.execution_s)}</span>` : '';
   const resChip = rec.width ? `<span class="chip">${rec.width}×${rec.height}</span>` : '';
   const rationale = rec.eval && rec.eval.vlm_rationale
@@ -2064,7 +2082,7 @@ function renderArmCard(label, rec) {
     ${media}
     <div class="metrics">
       <span class="chip">Time: <b>${fmtSec(rec.time_s)}</b></span>
-      ${execChip}${rewriteChip}${resChip}
+      ${execChip}${rewriteChip}${keptChip}${resChip}
       ${renderEvalChips(rec.eval)}
     </div>
     ${rec.track === 'cozy' ? renderTelemetry(rec.telemetry) : ''}
@@ -2154,9 +2172,9 @@ function renderArmCard(label, rec) {
   </div><div id="reg-averages"></div><div id="reg-list"></div>`;
   function averages(a) {
     return `<div class="card">
-      <div class="card-head"><h3>${esc(a.model)} — averages over the ${a.cases} case(s) every arm finished</h3></div>
+      <div class="card-head"><h3>${esc(a.model)} — averages over the ${a.cases} case(s) every arm finished${a.none.map(x => `; no result: ${esc(x)}`).join('')}</h3></div>
       <table><thead><tr><th></th>${a.arms.map(x => `<th>${esc(x.label)}<br><span class="sub">${x.finished} finished</span></th>`).join('')}<th>Cases</th></tr></thead>
-      <tbody>${a.scores.map(s => `<tr><td>${esc(s.name)}</td>${s.means.map(m => `<td>${fmtNum(m, 3)}</td>`).join('')}<td>${s.cases}</td></tr>`).join('')}</tbody></table>
+      <tbody>${a.scores.map(s => `<tr><td>${esc(s.name)}</td>${s.counts ? s.counts.map(n => `<td>${n}</td>`).join('') : s.means.map(m => `<td>${fmtNum(m, 3)}</td>`).join('')}<td>${s.cases}</td></tr>`).join('')}</tbody></table>
     </div>`;
   }
   function draw() {
@@ -2173,8 +2191,8 @@ function renderArmCard(label, rec) {
         <div class="arm-grid">
           ${renderArmCard('Old Cozy (' + DATA.old_version + ' raw)', r.old_raw)}
           ${renderArmCard('Current Cozy (' + DATA.current_version + ' raw)', r.cur_raw)}
-          ${renderArmCard('Official / Native PE', r.official_pe)}
-          ${renderArmCard('Qwen-4 PE (Cozy Custom)', r.qwen4_pe)}
+          ${renderArmCard('Official / Native PE', r.official_pe, r.official_kept)}
+          ${renderArmCard('Qwen-4 PE (Cozy Custom)', r.qwen4_pe, r.qwen4_kept)}
         </div>
       </div>`).join('') : `<div class="empty">No regression / prompt-enhancer records found.</div>`;
   }

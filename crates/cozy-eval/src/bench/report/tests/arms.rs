@@ -34,7 +34,10 @@ fn a_public_datasets_arms_are_graded_averaged_and_shown_blind() {
     };
     let bench = || json!([{"type": "single_object", "object": "bench"}]);
     let questions = json!([{"id": "q1", "question": "Is there a man?", "parent_ids": []}, {"id": "q2", "question": "Is he tall?", "parent_ids": ["q1"]}]);
-    let items = [item("a bench", "geneval_constraints", bench()), item("a man", "dpg_questions", questions), item("a second bench", "geneval_constraints", bench())];
+    let mut man = item("a man", "dpg_questions", questions);
+    man["prompt"] = json!("a photo of a man with a sign \"HI\"");
+    man["prompt_plain"] = man["prompt"].clone();
+    let items = [item("a bench", "geneval_constraints", bench()), man, item("a second bench", "geneval_constraints", bench())];
     fs::write(&manifest, json!({"schema_version": 1, "suite_name": "geneval", "items": items}).to_string()).unwrap();
     let cases = load_prompt_suite(&manifest).unwrap();
     let models = default_model_specs();
@@ -48,11 +51,18 @@ fn a_public_datasets_arms_are_graded_averaged_and_shown_blind() {
             let (sha, blob) = cache.put_blob_bytes(&make_test_png(shade + at as u8), "png").unwrap();
             (rec.model, rec.arm, rec.rewrite_s) = ("qwen-image-2".into(), arm.into(), rewrite_s);
             rec.prompt_original = case.prompt.clone();
+            rec.prompt_sent = if arm == "qwen4" { "A tall man, photographed.".into() } else { case.prompt.clone() };
             (rec.output_sha256, rec.output_blob) = (Some(sha), Some(blob));
             if (at, arm) == (2, "official") {
                 (rec.status, rec.output_sha256, rec.output_blob) = ("failed".into(), None, None);
             }
             cache.put_record(&rec).unwrap();
+            if at == 0 {
+                (rec.cache_key, rec.case_id) = (format!("other-{arm}"), "another dataset's".into());
+                cache.put_record(&rec).unwrap();
+                (rec.cache_key, rec.case_id, rec.status) = (format!("a-failed-try-{arm}"), case.id.clone(), "failed".into());
+                cache.put_record(&rec).unwrap();
+            }
         }
     }
 
@@ -61,12 +71,17 @@ fn a_public_datasets_arms_are_graded_averaged_and_shown_blind() {
     let summary = generate_report(&cache, &out, &cfg, &BenchScorers::new(Some(VieScoreJudge::new(Box::new(Judge))))).unwrap();
     let data: Value = serde_json::from_str(&fs::read_to_string(summary.data_json).unwrap()).unwrap();
     let averages = &data["arm_averages"][0];
-    assert_eq!(averages["cases"], 2, "a case one arm failed counts for none: {averages}");
+    assert_eq!(averages["cases"], 2, "neither one an arm failed nor another dataset's: {averages}");
     assert_eq!(averages["arms"].as_array().unwrap().iter().map(|arm| arm["finished"].as_u64().unwrap()).collect::<Vec<_>>(), [3, 2, 3]);
     let score = |name: &str| averages["scores"].as_array().unwrap().iter().find(|score| score["name"] == name).unwrap();
-    assert_eq!((&score("GenEval")["means"], &score("GenEval")["cases"]), (&json!([0.0, 1.0, 1.0]), &json!(1)));
+    assert_eq!((&score("GenEval, items passed")["means"], &score("GenEval, items passed")["cases"]), (&json!([0.0, 1.0, 1.0]), &json!(1)));
     assert_eq!((&score("DPG-Bench")["means"], &score("DPG-Bench")["cases"]), (&json!([0.5, 1.0, 1.0]), &json!(1)));
     assert_eq!((&score("Rewrite (s)")["means"], &score("Rewrite (s)")["cases"]), (&json!([0.0, 2.0, 4.0]), &json!(2)));
+
+    let lost = score("Rewrites that lost something");
+    assert_eq!((&lost["counts"], &lost["cases"]), (&json!([0.0, 0.0, 1.0]), &json!(1)), "only the sign had to be kept");
+    let row = data["reg_rows"].as_array().unwrap().iter().find(|row| row["case_id"] == "a man").unwrap();
+    assert_eq!((&row["official_kept"], &row["qwen4_kept"]), (&json!({"asked": 1, "lost": []}), &json!({"asked": 1, "lost": ["\"HI\""]})));
 
     let page = fs::read_to_string(out.join("blind/index.html")).unwrap();
     assert!(page.contains("a photo of a man") && !page.contains("a second bench"));
