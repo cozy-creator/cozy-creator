@@ -42,6 +42,8 @@ impl<T> PinnedAllocation for std::sync::Arc<T> {
 pub(super) struct PinnedEntry<V> {
     pub(super) buf: V,
     pub(super) bytes: u64,
+    /// The last step prepared that reads it, counted by the cache.
+    last_read: u64,
 }
 
 /// Pinned resident weights of the current plan; `prepare` evicts every key the next plan does
@@ -49,6 +51,7 @@ pub(super) struct PinnedEntry<V> {
 pub(super) struct PinnedWeightCache<V> {
     entries: BTreeMap<WeightKey, PinnedEntry<V>>,
     total_bytes: u64,
+    steps: u64,
 }
 
 impl<V: PinnedAllocation> Default for PinnedWeightCache<V> {
@@ -59,7 +62,7 @@ impl<V: PinnedAllocation> Default for PinnedWeightCache<V> {
 
 impl<V: PinnedAllocation> PinnedWeightCache<V> {
     pub(super) fn new() -> Self {
-        Self { entries: BTreeMap::new(), total_bytes: 0 }
+        Self { entries: BTreeMap::new(), total_bytes: 0, steps: 0 }
     }
 
     #[inline] pub(super) fn len(&self) -> usize { self.entries.len() }
@@ -81,8 +84,18 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         if self.entries.contains_key(&key) {
             self.retain(|old| old != &key);
         }
-        self.entries.insert(key, PinnedEntry { buf, bytes });
+        self.entries.insert(key, PinnedEntry { buf, bytes, last_read: self.steps });
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    /// A step is being prepared, which names the weights it reads with [`Self::read`].
+    pub(super) fn begin_step(&mut self) {
+        self.steps += 1;
+    }
+
+    /// Notes that the step reads this weight. Says whether it is here.
+    pub(super) fn read(&mut self, key: &WeightKey) -> bool {
+        self.entries.get_mut(key).map(|entry| entry.last_read = self.steps).is_some()
     }
 
     // A slab remains allocated until the last slice drops. Retire all its keys in one
@@ -116,13 +129,9 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         removed.into_iter().collect()
     }
 
-    /// Pick whole allocations, coldest first. Rank a slab by its hottest sibling.
-    /// Collect while all references are still alive, before invalidating the graph cache.
-    pub(super) fn idle_victims(
-        &self,
-        target: u64,
-        last_use: impl Fn(&WeightKey) -> u64,
-    ) -> BTreeSet<WeightKey> {
+    /// Pick whole allocations, unread longest first. Rank a slab by its last-read sibling; one with a weight that
+    /// `stays` stays whole. Collect while all references are still alive, before invalidating the graph cache.
+    pub(super) fn idle_victims(&self, target: u64, stays: impl Fn(&WeightKey) -> bool) -> BTreeSet<WeightKey> {
         if target == 0 {
             return BTreeSet::new();
         }
@@ -130,6 +139,7 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         struct Group<'a> {
             keys: Vec<&'a WeightKey>,
             owners: usize,
+            stays: bool,
             touched: u64,
             bytes: u64,
         }
@@ -146,12 +156,13 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
             let g = &mut groups[index];
             g.keys.push(key);
             g.owners = g.owners.max(entry.buf.owners());
-            g.touched = g.touched.max(last_use(key));
+            g.stays |= stays(key);
+            g.touched = g.touched.max(entry.last_read);
             g.bytes = g.bytes.saturating_add(entry.bytes);
         }
         // A separate borrower still pins this allocation. Removing cache entries
         // would cause a reload without releasing the physical slab.
-        groups.retain(|g| g.owners == g.keys.len());
+        groups.retain(|g| !g.stays && g.owners == g.keys.len());
         groups.sort_by_key(|g| (g.touched, g.bytes));
         let mut need = target;
         let mut removed = BTreeSet::new();
@@ -328,14 +339,6 @@ impl CapturedGraphCache {
         evicted
     }
 
-    pub(super) fn last_touch_of(&self, key: &WeightKey) -> u64 {
-        self.entries.values()
-            .filter(|g| g.pinned_vas.contains_key(key))
-            .map(|g| g.last_touch)
-            .max()
-            .unwrap_or_default()
-    }
-
     pub(super) fn retire_referencing_keys(
         &mut self,
         evicted_keys: &BTreeSet<WeightKey>,
@@ -369,8 +372,8 @@ mod tests {
     use crate::SmArch;
     use crate::author::{MemoryWeightResolver, Net};
     use crate::exec::cuda_backend::LiveExecBackend;
-    use crate::exec::executor::{ExecBackend, ExecError, execute_plan};
-    use crate::exec::graph::{DType, TensorDesc};
+    use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, execute_plan};
+    use crate::exec::graph::{DType, GraphBuilder, PrecisionReq, TensorDesc, WeightEncoding, WeightRef};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
     use crate::engine::{Engine, GraphSlotTable};
@@ -412,17 +415,86 @@ mod tests {
         cache.insert(wkey("q"), Arc::clone(&slab), 3);
         cache.insert(wkey("v"), Arc::new(()), 4);
         cache.insert(wkey("cold"), Arc::new(()), 2);
-        let last_use = |key: &WeightKey| if key.1 == "q" { 9 } else { 0 };
-        assert!(cache.idle_victims(0, last_use).is_empty());
-        assert_eq!(cache.idle_victims(2, last_use), BTreeSet::from([wkey("cold")]));
-        assert_eq!(cache.idle_victims(4, last_use), BTreeSet::from([wkey("v")]));
-        assert_eq!(cache.idle_victims(u64::MAX, last_use),
+        cache.begin_step();
+        assert!(cache.read(&wkey("q")) && !cache.read(&wkey("never loaded")));
+        let none = |_: &WeightKey| false;
+        assert!(cache.idle_victims(0, none).is_empty());
+        assert_eq!(cache.idle_victims(2, none), BTreeSet::from([wkey("cold")]));
+        assert_eq!(cache.idle_victims(4, none), BTreeSet::from([wkey("v")]));
+        assert_eq!(cache.idle_victims(u64::MAX, none),
             BTreeSet::from([wkey("cold"), wkey("v")]));
         drop(slab);
-        assert_eq!(cache.idle_victims(5, last_use),
+        assert_eq!(cache.idle_victims(5, none),
             BTreeSet::from([wkey("cold"), wkey("v")]));
-        let victims = cache.idle_victims(7, last_use);
+        let victims = cache.idle_victims(7, none);
         assert!(victims.contains(&wkey("q")) && victims.contains(&wkey("k")));
+        // One that is still read keeps its whole slab.
+        assert_eq!(cache.idle_victims(u64::MAX, |key| key.1 == "k"), BTreeSet::from([wkey("cold"), wkey("v")]));
+    }
+
+    #[test]
+    fn a_step_that_lacks_memory_gives_back_unread_weights_and_keeps_its_own() {
+        let model = |name: &str| {
+            let mut gb = GraphBuilder::new();
+            let mut x = gb.input("x", TensorDesc::contiguous([4, 16], DType::F32));
+            for b in 0..3 {
+                let block = gb.block_enter(format!("block {b}"));
+                let w = WeightRef::new("model", format!("{name}.{b}"), 1024, WeightEncoding::F32);
+                x = gb.linear(format!("linear {b}"), x, 16, 16, w, None, PrecisionReq::exact_dense());
+                gb.block_exit(block);
+            }
+            gb.mark_output(x);
+            let g = gb.finish().unwrap();
+            let b = HardwareBudget {
+                usable_vram_bytes: 64 << 20,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 1.0,
+            };
+            let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
+            let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 256])]);
+            (g, ladder, inputs)
+        };
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        for (name, b) in ["a", "b"].into_iter().flat_map(|name| (0..3).map(move |b| (name, b))) {
+            be.insert_weight_f32("model", format!("{name}.{b}"), &vec![1.0; 256]);
+        }
+        let (ga, la, ia) = model("a");
+        let (gb, lb, ib) = model("b");
+        OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
+        // An error names one allocation. Room is made for all weights that the plan still has to load.
+        let (whole, none) = (&lb.plans[0], BTreeSet::new());
+        let peak = whole.peak_total_vram_bytes;
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none), 3 * 1024);
+        OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
+        OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
+        assert_eq!(be.resident_pinned_weight_count(), 6);
+        let loaded = be.stats().pinned_bytes_uploaded_total;
+        // Against a limit that the tensors in use pass by themselves no weight helps.
+        let used = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
+        be.config.oom_limit_bytes = Some(peak);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()])), 0);
+        be.config.oom_limit_bytes = None;
+        be.release_tensor(&used).unwrap();
+
+        // The other model's weights make room, and nothing is read again.
+        be.inject_oom_once_at_node = Some(gb.blocks[2].enter_node);
+        let (_, receipt) = OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
+        assert_eq!(receipt.step_downs, 0);
+        assert!(be.resident_pinned_weight_count() < 6);
+        assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
+
+        // With nothing unread left, the next tier goes on with the weights it shares.
+        be.set_retain_pinned_within_budget(false);
+        OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
+        assert_eq!(be.resident_pinned_weight_count(), 3);
+        be.inject_oom_once_at_node = Some(gb.blocks[2].enter_node);
+        let (_, receipt) = OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
+        assert_eq!(receipt.step_downs, 1);
+        assert_eq!(be.resident_pinned_weight_count(), lb.plans[1].resident_weights(&gb).count());
+        assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
     }
 
     #[test]

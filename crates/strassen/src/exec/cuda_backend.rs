@@ -12,8 +12,8 @@
 //! - Keeps `LoopPrefix` / pinned prefix weights resident across denoising steps and warm requests
 //!   with **0 B** warm movement (`stats().pinned_bytes_uploaded_last_run == 0`).
 //! - Maps `varena` / CUDA out-of-memory failures cleanly to [`ExecError::OutOfMemory`] so
-//!   [`crate::exec::OomStepDownRunner`] drains ephemeral state, steps down one residency tier,
-//!   and retries deterministically.
+//!   [`crate::exec::OomStepDownRunner`] frees what lacked, or steps down one residency tier, and
+//!   retries deterministically. Weights loaded before the failure stay for the next attempt.
 //! - Supports optional CUDA Graph capture of verified compute-only (`FullResident`) schedules with
 //!   automatic verified eager fallback on the exact same [`CompiledPlan`] if capture declines.
 
@@ -1762,7 +1762,7 @@ impl LiveExecBackend {
         others: u64,
     ) -> Result<u64, ExecError> {
         let mut missing = BTreeMap::new();
-        for w in weights_held_by(graph, plan) {
+        for w in plan.resident_weights(graph) {
             let key = w.scoped_cache_key();
             if !self.has_pinned_weight(&key) {
                 missing.insert(key, bytes_on_card(w));
@@ -8338,12 +8338,6 @@ impl<'a> ActiveDecodeFusions<'a> {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// The weights that are on the card for all of a step by `plan`.
-fn weights_held_by<'g>(graph: &'g OpGraph, plan: &CompiledPlan) -> impl Iterator<Item = &'g WeightRef> {
-    let blocks = graph.blocks.iter().take(plan.pinned_prefix_blocks);
-    graph.pinned_weights.iter().chain(blocks.flat_map(|block| &block.weights))
-}
-
 fn bytes_on_card(weight: &WeightRef) -> u64 {
     let tail = if weight.encoding.is_ggml() { GGML_WEIGHT_TAIL_BYTES } else { 0 };
     weight.bytes.saturating_add(tail).max(256)
@@ -8955,7 +8949,7 @@ impl ExecBackend for LiveExecBackend {
         // Collect all required pinned weights (non-block pinned + pinned prefix blocks 0..K),
         // keyed by `scoped_cache_key()` so `ops.slot_with` adapter subsets remain distinct (`A11`).
         let mut required_pinned: BTreeMap<WeightKey, WeightRef> = BTreeMap::new();
-        for w in weights_held_by(graph, plan) {
+        for w in plan.resident_weights(graph) {
             required_pinned
                 .entry(w.scoped_cache_key())
                 .or_insert_with(|| w.clone());
@@ -9060,9 +9054,10 @@ impl ExecBackend for LiveExecBackend {
                 self.stats.total_device_allocations.saturating_add(1);
         }
         let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
+        self.cpu_pinned.begin_step();
         let missing_bytes: u64 = required_pinned
             .iter()
-            .filter(|(k, _)| !self.cpu_pinned.contains_key(k))
+            .filter(|(k, _)| !self.cpu_pinned.read(k))
             .map(|(_, w)| w.bytes)
             .fold(0u64, u64::saturating_add);
         let can_retain_pinned = self.retain_pinned_within_budget
@@ -9198,6 +9193,8 @@ impl ExecBackend for LiveExecBackend {
                 detail: "CUDA state not initialized".to_owned(),
             })?;
             state.prepared_outputs.clear();
+            // If one finds no room, room is made for all that are left.
+            let mut left = surviving_bytes;
             for out_val in device_out_ids {
                 let slice =
                     plan.arena
@@ -9212,8 +9209,9 @@ impl ExecBackend for LiveExecBackend {
                 let buf =
                     DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, stream)
                         .map_err(|e| {
-                            map_strassen_err("prepare_device_outputs_alloc", alloc_len as u64, e)
+                            map_strassen_err("prepare_device_outputs_alloc", left.max(alloc_len as u64), e)
                         })?;
+                left = left.saturating_sub(alloc_len as u64);
                 state.prepared_outputs.insert(out_val, (buf, len as u64));
                 self.stats.total_device_allocations =
                     self.stats.total_device_allocations.saturating_add(1);
@@ -9731,7 +9729,14 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
-    fn release_idle_tensors(&mut self, peak: u64, shortfall: u64, in_use: &BTreeSet<u64>) -> u64 {
+    fn release_idle(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        peak: u64,
+        (requested, available): (u64, u64),
+        in_use: &BTreeSet<u64>,
+    ) -> u64 {
         // On a card without a limit of its own, what the driver took for graphs lowers it.
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_mut().filter(|state| state.captured_plans.len() > 0) {
@@ -9742,15 +9747,35 @@ impl ExecBackend for LiveExecBackend {
             }
             return 1;
         }
-        if self.memory_limit().is_some_and(|limit| peak > limit) {
+        let limit = self.memory_limit();
+        let past_limit = |bytes: u64| limit.is_some_and(|limit| bytes > limit);
+        if past_limit(peak) {
             return 0;
         }
-        let shortfall = if shortfall == 0 { peak } else { shortfall };
+        let read: BTreeMap<WeightKey, u64> =
+            plan.resident_weights(graph).map(|w| (w.scoped_cache_key(), w.bytes)).collect();
+        let lacking = match (requested, available) {
+            (0, _) => peak,
+            // The error names the first allocation that failed. Those of the other weights would be next.
+            (_, 0) => self.beyond_free(requested.max(self.not_loaded(&read))),
+            _ => requested.saturating_sub(available).max(self.beyond_free(self.not_loaded(&read))),
+        };
         let mut moved = 0;
-        if let Err(error) = self.move_idle_tensors(shortfall, &BTreeSet::new(), in_use, &mut moved) {
+        if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), in_use, &mut moved) {
             tracing::warn!("idle tensors stay on the GPU: {error}");
         }
-        moved
+        // The tensors that are left count against the limit, weights don't.
+        if moved >= lacking || past_limit(peak.saturating_add(self.tensor_store.resident_tensor_bytes())) {
+            return moved;
+        }
+        let lacking = lacking - moved;
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            let victims = state.pinned.idle_victims(lacking, |key| read.contains_key(key));
+            return moved + self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
+        }
+        let victims = self.cpu_pinned.idle_victims(lacking, |key| read.contains_key(key));
+        moved + self.evict_cpu_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)))
     }
 
     fn calibrate_budget(
@@ -10427,19 +10452,41 @@ impl LiveExecBackend {
         if self.engine.is_cuda() {
             return self.evict_pinned(|pinned| pinned.evict_to_free_bytes(target_bytes));
         }
-        let (removed, freed) = self.cpu_pinned.evict_to_free_bytes(target_bytes);
-        if !removed.is_empty() {
-            self.stats.pinned_weights_evicted_total = self
-                .stats
-                .pinned_weights_evicted_total
-                .saturating_add(removed.len() as u64);
-            self.stats.pinned_bytes_evicted_total = self
-                .stats
-                .pinned_bytes_evicted_total
-                .saturating_add(freed);
-            self.stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
-        }
+        self.evict_cpu_pinned(|pinned| pinned.evict_to_free_bytes(target_bytes))
+    }
+
+    fn evict_cpu_pinned(
+        &mut self,
+        evict: impl FnOnce(&mut PinnedWeightCache<Vec<u8>>) -> (Vec<WeightKey>, u64),
+    ) -> u64 {
+        let (removed, freed) = evict(&mut self.cpu_pinned);
+        let stats = &mut self.stats;
+        stats.pinned_weights_evicted_total = stats.pinned_weights_evicted_total.saturating_add(removed.len() as u64);
+        stats.pinned_bytes_evicted_total = stats.pinned_bytes_evicted_total.saturating_add(freed);
+        stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
         freed
+    }
+
+    /// The bytes of those weights that aren't on the device.
+    fn not_loaded(&self, weights: &BTreeMap<WeightKey, u64>) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            return weights.iter().filter(|(key, _)| !state.pinned.contains_key(key)).map(|(_, bytes)| bytes).sum();
+        }
+        weights.iter().filter(|(key, _)| !self.cpu_pinned.contains_key(key)).map(|(_, bytes)| bytes).sum()
+    }
+
+    /// What an allocation of `bytes` needs beside the memory that is free, in whole pages, also where another program
+    /// uses the card.
+    fn beyond_free(&self, bytes: u64) -> u64 {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda()
+            && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
+        {
+            let short = pool.shortfall_bytes(bytes as usize) as u64;
+            return short.max(1).next_multiple_of(crate::exec::planner::VMM_PAGE_GRANULARITY_BYTES);
+        }
+        bytes
     }
 
     /// Retire idle scratch/staging buffers up to `target` without evicting pinned weights.
@@ -10467,9 +10514,7 @@ impl LiveExecBackend {
             let scratch = state.idle_scratch_bytes();
             let victims = if clear_pinned {
                 let shortfall = target.saturating_sub(scratch);
-                state.pinned.idle_victims(shortfall as u64, |key| {
-                    state.captured_plans.last_touch_of(key)
-                })
+                state.pinned.idle_victims(shortfall as u64, |_| false)
             } else {
                 BTreeSet::new()
             };
@@ -10487,7 +10532,7 @@ impl LiveExecBackend {
                 || !self.cpu_staged.is_empty();
             let victims = if clear_pinned && self.cpu_pinned.len() > 0 {
                 let shortfall = target.saturating_sub(self.cpu_arena.len());
-                self.cpu_pinned.idle_victims(shortfall as u64, |_| 0)
+                self.cpu_pinned.idle_victims(shortfall as u64, |_| false)
             } else {
                 BTreeSet::new()
             };
@@ -12016,10 +12061,11 @@ impl LiveExecBackend {
             })
             .fold(0u64, |sum, r| sum.saturating_add(r.aligned_bytes));
         let mut missing_bytes = 0u64;
+        state.pinned.begin_step();
         for (key, weight) in required_pinned {
             let size = bytes_on_card(weight);
             mirror_room = mirror_room.saturating_sub(size);
-            if !state.pinned.contains_key(key) {
+            if !state.pinned.read(key) {
                 missing_bytes = missing_bytes.saturating_add(size);
             }
         }
@@ -12607,8 +12653,8 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(what, bytes as u64, e))
         };
         let upload_t0 = Instant::now();
-        let slab_pending = dma_ring.load(|dma_ring| {
-            let mut out_entries = Vec::new();
+        let mut loaded: Vec<(WeightKey, (PinnedWeightBuf, u64))> = Vec::new();
+        let queue_slabs = |dma_ring: &mut PinnedDmaRing| -> Result<(), ExecError> {
             for (members, is_ggml) in &slab_groups {
                 super::cancel::check()?;
                 let total_data_u64: u64 = members.iter().map(|(_, b)| *b).sum();
@@ -12664,17 +12710,18 @@ impl LiveExecBackend {
                     } else {
                         bytes
                     };
-                    out_entries.push((
+                    loaded.push((
                         key,
                         (PinnedWeightBuf::slice(Arc::clone(&slab), slice_off), share),
                     ));
                 }
             }
-            Ok(out_entries)
-        });
-        let pending = if slab_pending.is_ok() {
-            dma_ring.load(|dma_ring| {
-                pinned::stage_missing_payloads(
+            Ok(())
+        };
+        let mut copied = dma_ring.load_until_full(queue_slabs);
+        if matches!(copied, Ok(Ok(()))) {
+            let queue_rest = |dma_ring: &mut PinnedDmaRing| -> Result<(), ExecError> {
+                let (staged, done) = pinned::stage_missing_payloads(
                     &missing_keys,
                     |key| {
                         let w = &required_pinned[key];
@@ -12877,23 +12924,26 @@ impl LiveExecBackend {
                             charged as u64,
                         ))
                     },
-                )
-            })
-        } else {
-            Ok(Vec::new())
-        };
+                );
+                loaded.extend(staged);
+                done
+            };
+            copied = dma_ring.load_until_full(queue_rest);
+        }
+        if copied.is_err() {
+            loaded.clear();
+        }
+        let mut done = copied.flatten();
         let uploaded_elapsed = upload_t0.elapsed();
         let uploaded_kind = stats.record_dma_outcome(dma_ring.take_outcome());
-        let loaded_rooms: Result<Vec<_>, ExecError> = if slab_pending.is_ok() && pending.is_ok() {
+        if done.is_ok() {
             let load = |w: &WeightRef| load_weight_for_dma_ref(host_weights, weight_source, w);
-            let rooms = rooms.into_iter().map(|(key, (slots, weights, experts))| {
+            done = rooms.into_iter().try_for_each(|(key, (slots, weights, experts))| {
+                loaded.push((key, experts::load(cuda, slots, weights, experts, load)?));
                 uploaded_bytes = uploaded_bytes.saturating_add(slots.first());
-                Ok((key, experts::load(cuda, slots, weights, experts, load)?))
+                Ok(())
             });
-            rooms.collect()
-        } else {
-            Ok(Vec::new())
-        };
+        }
         // Always fence compute_stream behind any prior in-flight copy uploads (even if a later
         // weight or chunk failed mid-upload, `cr-444` P0-3).
         let fence_res = dma_ring.fence_compute(compute_stream).and_then(|()| {
@@ -12915,21 +12965,26 @@ impl LiveExecBackend {
         self.cost_tracker
             .record_h2d(uploaded_bytes, uploaded_elapsed, uploaded_kind);
         fence_res?;
-        let slab_pending = slab_pending?;
-        let mut pending = pending?;
-        pending.extend(loaded_rooms?);
+        // What is whole stays if the memory ends halfway, so that the next attempt loads the rest alone.
+        let done = match done {
+            Err(e) if !matches!(e, ExecError::OutOfMemory { .. }) => return Err(e),
+            done => done,
+        };
         // Adding NEW pinned weights (e.g. Audio VAE / Video VAE weights or MoE expert rooms)
         // never moves or frees any existing pinned weight VA or arena VA, so do NOT bump
         // `prepared_exec_generation` here — existing graphlets remain valid (`GraphletKey` hashes
         // `pinned_vas_digest` per segment, and `warm_graph_fast_paths` is cleared + `pinned_epoch`
         // bumped below; `cr-469`).
-        for (key, (buf, alloc_bytes)) in slab_pending.into_iter().chain(pending.into_iter()) {
+        for (key, (mut buf, alloc_bytes)) in loaded {
+            // Its copy may have lacked the memory as well.
+            buf.copy_settled &= done.is_ok() || buf.mirror_bytes() > 0;
             state.pinned.insert(key, buf, alloc_bytes);
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_paths.clear();
         }
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
         self.stats.captured_graph_count = state.captured_plans.len() as u64;
+        done?;
         if !required_pinned.is_empty() && uploaded_bytes == 0 {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
@@ -29532,13 +29587,29 @@ mod cr444_runtime_safety_tests {
         let cold = be.import_tensor(desc.clone(), &[2; 64]).unwrap();
         let warm = be.import_tensor(desc, &[3; 64]).unwrap();
         let in_use = BTreeSet::from([live.id()]);
-        assert_eq!(be.release_idle_tensors(257, 1, &in_use), 0);
-        assert_eq!(be.release_idle_tensors(65, 1, &in_use), 64);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4], DType::F32));
+        let y = gb.rms_norm("norm", x, 1e-6, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let g = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let release = |be: &mut LiveExecBackend, peak, lacked| {
+            be.release_idle(&g, &ladder.plans[0], peak, lacked, &in_use)
+        };
+        assert_eq!(release(&mut be, 257, (1, 0)), 0);
+        assert_eq!(release(&mut be, 65, (256, 255)), 64);
         assert!(be.tensor_store.is_in_host_ram_tier(&cold).unwrap());
         assert!(!be.tensor_store.is_in_host_ram_tier(&live).unwrap());
         assert!(!be.tensor_store.is_in_host_ram_tier(&warm).unwrap());
         // An error that names no size.
-        assert_eq!(be.release_idle_tensors(65, 0, &in_use), 64);
+        assert_eq!(release(&mut be, 65, (0, 0)), 64);
         assert!(be.tensor_store.is_in_host_ram_tier(&warm).unwrap());
     }
 

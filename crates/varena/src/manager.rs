@@ -1822,6 +1822,12 @@ impl GpuMemoryManager {
         live_driver_free.map_or(cap_remaining, |df| cap_remaining.min(df))
     }
 
+    /// What has to be given back before `bytes` more fit, within the cap and beside what other programs hold.
+    pub fn shortfall_bytes(&self, bytes: usize) -> usize {
+        let free = self.free_bytes();
+        self.cap_shortfall_bytes(bytes).max(bytes.saturating_sub(free))
+    }
+
     /// Ensure at least `min_free_bytes` are available under `min(driver_free, cap_remaining)`:
     /// always obeys `vram_cap_bytes` (`var-048`) and reclaims only the exact aligned shortfall
     /// needed (never bypassing the cap via raw NVML free memory alone).

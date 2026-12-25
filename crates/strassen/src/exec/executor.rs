@@ -6,9 +6,10 @@
 //! 2. Zero unplanned device allocations are allowed between `Ready` (after [`ExecBackend::prepare`])
 //!    and `TerminalJoin` (asserted via [`ExecBackend::allocations_since_ready`]).
 //! 3. [`OomStepDownRunner`] executes tier 0 (fastest optimistic plan) first; ONLY on
-//!    [`ExecError::OutOfMemory`] does it drain ephemeral state via
-//!    [`ExecBackend::drain_and_release_ephemeral`] and step down to the next lower-VRAM tier in
-//!    the [`PlanLadder`]. Correctness, verification, and unplanned-allocation errors fail fast.
+//!    [`ExecError::OutOfMemory`] does it give back what lacked, idle tensors first, then weights the
+//!    plan doesn't read, and step down to the next lower-VRAM tier in the [`PlanLadder`] with the
+//!    weights that are there. All of them leave only if that tier lacks memory too, or there is none.
+//!    Correctness, verification, and unplanned-allocation errors fail fast.
 
 #![forbid(unsafe_code)]
 
@@ -461,11 +462,20 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
-    /// Drops the kept graphs, which a step down would drop too, and if there are none moves the
-    /// longest idle tensors, none of them `in_use`, to host memory until they cover `shortfall` (0: not
-    /// known, so at most the plan's `peak`). More than 0 if anything left, so that the same plan is
-    /// tried again. One whose `peak` is past the hard limit gains nothing by moving tensors.
-    fn release_idle_tensors(&mut self, _peak: u64, _shortfall: u64, _in_use: &BTreeSet<u64>) -> u64 {
+    /// Makes room for what `plan` lacked and for the weights it still has to load; more than 0 if anything left, so that
+    /// it is tried again. The kept graphs go first, alone: a step down would drop them too. Then the longest idle
+    /// tensors, none of them `in_use`, move to host memory: they cost one copy when next read, weights a read of their
+    /// file. Last, weights leave that the plan doesn't read. `peak` is the plan's with its outputs, `_lacked` what an
+    /// allocation asked for and what it could have had (0: not known). No tensor and no weight leaves for a plan that is
+    /// past the hard limit by itself.
+    fn release_idle(
+        &mut self,
+        _graph: &OpGraph,
+        _plan: &CompiledPlan,
+        _peak: u64,
+        _lacked: (u64, u64),
+        _in_use: &BTreeSet<u64>,
+    ) -> u64 {
         0
     }
 
@@ -1201,7 +1211,6 @@ impl OomStepDownRunner {
             &bound_inputs,
             &BTreeMap::new(),
             false,
-            false,
             self.allow_graph_capture,
         )?;
         Ok((
@@ -1275,7 +1284,6 @@ impl OomStepDownRunner {
             inputs,
             output_bindings,
             true,
-            true,
             self.allow_graph_capture,
         )
     }
@@ -1289,15 +1297,16 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
-        keep_pinned_on_non_oom: bool,
         allow_graph_capture: bool,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
-        let first_tier = start_tier.min(ladder.plans.len().saturating_sub(1));
+        let last_tier = ladder.plans.len().saturating_sub(1);
+        let first_tier = start_tier.min(last_tier);
+        // Whether all weights have left already.
+        let mut emptied = false;
 
-        for (offset, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
-            let tier_index = offset;
+        for (tier_index, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
             let attempt = |backend: &mut B| {
                 backend.execute_bound_plan(
                     graph,
@@ -1308,9 +1317,7 @@ impl OomStepDownRunner {
                     allow_graph_capture,
                 )
             };
-            // Idle tensors cost one copy back when next read, weights one at every step: they leave
-            // before any weight does.
-            let outcome = attempt_releasing(backend, attempt, |backend, shortfall| {
+            let release = |backend: &mut B, lacked: (u64, u64)| {
                 let in_use = inputs
                     .values()
                     .filter_map(|input| match input {
@@ -1322,12 +1329,21 @@ impl OomStepDownRunner {
                     matches!(binding, ExecOutputBinding::Device).then_some(*id)
                 });
                 let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
-                let moved = backend.release_idle_tensors(peak, shortfall, &in_use);
-                if moved > 0 {
+                let freed = backend.release_idle(graph, plan, peak, lacked, &in_use);
+                if freed > 0 {
                     backend.drain_ephemeral_keep_pinned();
                 }
-                moved
-            });
+                freed
+            };
+            let mut outcome = attempt_releasing(backend, attempt, release);
+            // A lower tier begins with the weights that are there: most of them are its own too. All of them
+            // leave only if it lacks memory as well.
+            let out_of_memory = matches!(outcome, Err(ExecError::OutOfMemory { .. }));
+            if out_of_memory && !emptied && tier_index > first_tier {
+                backend.drain_and_release_ephemeral();
+                emptied = true;
+                outcome = attempt_releasing(backend, attempt, release);
+            }
             match outcome {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
@@ -1361,14 +1377,14 @@ impl OomStepDownRunner {
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::OutOfMemory { reason },
                     });
-                    backend.drain_and_release_ephemeral();
+                    if emptied || tier_index == last_tier {
+                        backend.drain_and_release_ephemeral();
+                    } else {
+                        backend.drain_ephemeral_keep_pinned();
+                    }
                 }
                 Err(non_oom) => {
-                    if keep_pinned_on_non_oom {
-                        backend.drain_ephemeral_keep_pinned();
-                    } else {
-                        backend.drain_and_release_ephemeral();
-                    }
+                    backend.drain_ephemeral_keep_pinned();
                     return Err(non_oom);
                 }
             }
@@ -1386,16 +1402,17 @@ impl OomStepDownRunner {
 fn attempt_releasing<B, T>(
     backend: &mut B,
     mut attempt: impl FnMut(&mut B) -> Result<T, ExecError>,
-    mut release: impl FnMut(&mut B, u64) -> u64,
+    mut release: impl FnMut(&mut B, (u64, u64)) -> u64,
 ) -> Result<T, ExecError> {
     loop {
         let outcome = attempt(backend);
-        let Err(ExecError::OutOfMemory { requested_bytes, available_bytes, .. }) = &outcome else {
+        let Err(err @ ExecError::OutOfMemory { requested_bytes, available_bytes, .. }) = &outcome else {
             return outcome;
         };
-        if release(backend, requested_bytes.saturating_sub(*available_bytes)) == 0 {
+        if release(backend, (*requested_bytes, *available_bytes)) == 0 {
             return outcome;
         }
+        tracing::info!("something idle left the card, as a step lacked memory: {err}");
     }
 }
 
@@ -4472,8 +4489,8 @@ mod tests {
                     }),
                     freed => Ok(freed),
                 },
-                |idle, shortfall| {
-                    assert_eq!(shortfall, 64);
+                |idle, lacked| {
+                    assert_eq!(lacked, (100, 36));
                     idle.pop().unwrap_or(0)
                 },
             )

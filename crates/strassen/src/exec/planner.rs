@@ -866,6 +866,12 @@ impl CompiledPlan {
             .map(|e| &e.plan)
     }
 
+    /// The weights that stay on the device while this plan runs.
+    pub(crate) fn resident_weights<'a>(&self, graph: &'a OpGraph) -> impl Iterator<Item = &'a WeightRef> {
+        let blocks = graph.blocks.iter().take(self.pinned_prefix_blocks);
+        graph.pinned_weights.iter().chain(blocks.flat_map(|block| &block.weights))
+    }
+
     /// Total device bytes needed to retain the requested unique `device_outputs` outside the
     /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B).
     pub fn surviving_output_bytes(
