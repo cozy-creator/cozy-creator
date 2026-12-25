@@ -180,8 +180,8 @@ pub(super) fn anew(database: &Alone, path: &Path) -> io::Result<Option<u64>> {
         return Ok(None);
     };
     // SQLite reads it up to there, and says nothing of whole saves behind that. None of them was reported as saved, unless an earlier build
-    // wrote them.
-    if behind > 0 && !log.is_ours(PAGE_HEADER + log.word(8) as usize) {
+    // wrote them. Not the last one of its either: its own flush failed, or never came to an end.
+    if behind > 1 && !log.is_ours(PAGE_HEADER + log.word(8) as usize) {
         keep_both(database, path, &log.bytes, behind).map_err(io::Error::other)?;
     }
     let index = beside(path, "-shm");

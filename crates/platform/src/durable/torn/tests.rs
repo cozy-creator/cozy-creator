@@ -1112,12 +1112,14 @@ fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
     assert!(said.contains("its log doesn't have that part"), "{said}");
 }
 
-/// How often each save in a log ends, but for the last.
-fn how_often(log: &[u8]) -> Vec<usize> {
-    let frames = log[32..].chunks_exact(PAGE as usize);
-    let frames: Vec<_> = frames
-        .take_while(|page| page[8..16] == log[16..24])
-        .collect();
+/// How often each save ends in a log that can be read.
+fn how_often(log: Vec<u8>) -> Vec<usize> {
+    let log = Log {
+        bytes: log,
+        torn: vec![],
+    };
+    let ends = log.ends().unwrap().0;
+    let frames: Vec<_> = log.bytes[32..ends].chunks_exact(PAGE as usize).collect();
     let mut often = vec![0];
     for (at, page) in frames.iter().enumerate() {
         let same = |other: &[u8]| other[..8] == page[..8] && other[24..] == page[24..];
@@ -1149,8 +1151,8 @@ fn each_save_ends_three_times() {
     }
     let was = Was::of(&from);
     assert!(end(&writer) > begin + (64 << 20), "{}", end(&writer));
-    let often = how_often(&was.log);
-    assert!(often.len() > 700 && often[1..].iter().all(|often| *often == 3));
+    let often = how_often(was.log.clone());
+    assert!(often.len() > 700 && often.iter().all(|often| *often == 3));
 
     was.put(&to);
     let other = Connection::open(&to).unwrap();
@@ -1238,13 +1240,8 @@ fn saves_that_went_to_the_disk_together_are_lost_together() {
             }
             // What was put right is still known for one of ours.
             save(&database, 100);
-            assert!(
-                !ours
-                    || how_often(&fs::read(&log).unwrap())
-                        .iter()
-                        .skip(1)
-                        .all(|often| *often == 3)
-            );
+            let often = how_often(fs::read(&log).unwrap());
+            assert!(!ours || often.iter().all(|often| *often == 3));
         }
     }
     println!("{gaps} gaps, {shut} shut");
