@@ -702,7 +702,7 @@ export interface Flux3KleinGenerateRequest {
   prompt_drafting?: boolean;
   guidance?: number | null;
   negative_prompt?: string | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `flux.3-klein/generate_turbo`: The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures. */
@@ -715,7 +715,7 @@ export interface Flux3KleinGenerateTurboRequest {
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
   prompt_drafting?: boolean;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for. */
@@ -728,7 +728,7 @@ export interface Flux3KleinImageRequest {
   boxes?: Record<string, number[]>;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
   prompt_drafting?: boolean;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `flux.3-klein/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -868,7 +868,7 @@ export interface MinimaxH3ImageGenerateRequest {
   aspect_ratio?: string | null;
   megapixels?: number | null;
   seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `minimax-h3-image/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -892,7 +892,7 @@ export interface PH3ImageGenerateRequest {
   aspect_ratio?: string | null;
   megapixels?: number | null;
   seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `p-h3-image/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -943,7 +943,7 @@ export interface QwenImage2GenerateRequest {
   aspect_ratio?: string | null;
   megapixels?: number;
   seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `qwen-image-2/generate_turbo`: Qwen-Image-2.1 with Alibaba PAI's Fun Acc: the same inputs, in 4 steps. */
@@ -952,7 +952,7 @@ export interface QwenImage2GenerateTurboRequest {
   aspect_ratio?: string | null;
   megapixels?: number;
   seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `qwen-image-2/image`: Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps. */
@@ -962,7 +962,7 @@ export interface QwenImage2ImageRequest {
   aspect_ratio?: string | null;
   megapixels?: number;
   seed?: number | null;
-  edit_frame?: null | { x: number; y: number; w: number; h: number };
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
 /** Request payload for `qwen-image-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */

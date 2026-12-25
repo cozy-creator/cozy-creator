@@ -432,141 +432,142 @@ pub mod ops {
         let mode = input.mode.trim().to_ascii_lowercase();
         let has_images = !capped_images.is_empty();
 
-        match mode.as_str() {
-            "official" => {
-                let plan = resolve_official_plan(
-                    input.target_model.as_deref(),
-                    &canonical,
-                    has_images,
-                    input.checkpoint.as_deref(),
-                    &input.loras,
-                )
-                .map_err(|detail| AuthorError::InvalidOp {
-                    op: "official_enhancer_unavailable".into(),
-                    detail,
-                })?;
+        // Owner decision (2026-12-25 / cl-1629): `official` uses the pipeline's declared native
+        // rewriter when present and falls back cleanly to `qwen4` otherwise.
+        let official_plan = if mode == "official" {
+            resolve_official_plan(
+                input.target_model.as_deref(),
+                &canonical,
+                has_images,
+                input.checkpoint.as_deref(),
+                &input.loras,
+            )
+            .ok()
+        } else {
+            None
+        };
 
-                let mut payload = Map::new();
-                payload.insert("prompt".into(), Value::String(plan.user));
-                if !plan.system.trim().is_empty() {
-                    payload.insert("system".into(), Value::String(plan.system));
-                }
-                if !capped_images.is_empty() {
-                    payload.insert(
-                        "images".into(),
-                        Value::Array(capped_images.into_iter().map(Value::String).collect()),
-                    );
-                }
-                payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
-                payload.insert("thinking".into(), Value::Bool(plan.thinking));
-                payload.insert("max_tokens".into(), json!(plan.max_tokens));
-                payload.insert("temperature".into(), json!(f64::from(plan.temperature)));
-                if let Some(top_p) = plan.top_p {
-                    payload.insert("top_p".into(), json!(f64::from(top_p)));
-                }
-                if let Some(top_k) = plan.top_k {
-                    payload.insert("top_k".into(), json!(top_k));
-                }
-                if let Some(pp) = plan.presence_penalty {
-                    payload.insert("presence_penalty".into(), json!(f64::from(pp)));
-                }
-                if !plan.stop.is_empty() {
-                    payload.insert("stop".into(), json!(plan.stop));
-                }
-                api::builtins::plain_sampling(plan.target, &mut payload);
+        if let Some(plan) = official_plan {
+            let mut payload = Map::new();
+            payload.insert("prompt".into(), Value::String(plan.user));
+            if !plan.system.trim().is_empty() {
+                payload.insert("system".into(), Value::String(plan.system));
+            }
+            if !capped_images.is_empty() {
+                payload.insert(
+                    "images".into(),
+                    Value::Array(capped_images.into_iter().map(Value::String).collect()),
+                );
+            }
+            payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
+            payload.insert("thinking".into(), Value::Bool(plan.thinking));
+            payload.insert("max_tokens".into(), json!(plan.max_tokens));
+            payload.insert("temperature".into(), json!(f64::from(plan.temperature)));
+            if let Some(top_p) = plan.top_p {
+                payload.insert("top_p".into(), json!(f64::from(top_p)));
+            }
+            if let Some(top_k) = plan.top_k {
+                payload.insert("top_k".into(), json!(top_k));
+            }
+            if let Some(pp) = plan.presence_penalty {
+                payload.insert("presence_penalty".into(), json!(f64::from(pp)));
+            }
+            if !plan.stop.is_empty() {
+                payload.insert("stop".into(), json!(plan.stop));
+            }
+            api::builtins::plain_sampling(plan.target, &mut payload);
 
-                let env = ChildAskEnvelope {
-                    envelope: true,
-                    payload: Value::Object(payload),
-                    models: build_models_override(&plan.checkpoint, &plan.loras),
-                    saved: saved_files,
-                };
-                let resp = match plan.target {
-                    "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
-                    "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
-                    other => {
-                        return Err(AuthorError::InvalidOp {
-                            op: "official_enhancer_unsupported_target".into(),
-                            detail: format!("unsupported official rewriter target {other:?}"),
-                        });
-                    }
-                };
-                check_finish_reason(resp.finish_reason.as_deref())?;
-                let raw = resp.raw_text();
-                if api::think::has_unclosed_think_block(raw) {
+            let env = ChildAskEnvelope {
+                envelope: true,
+                payload: Value::Object(payload),
+                models: build_models_override(&plan.checkpoint, &plan.loras),
+                saved: saved_files,
+            };
+            let resp = match plan.target {
+                "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
+                "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
+                other => {
                     return Err(AuthorError::InvalidOp {
-                        op: "enhance_invalid".into(),
-                        detail: "enhancer returned an unclosed <think> block".into(),
+                        op: "official_enhancer_unsupported_target".into(),
+                        detail: format!("unsupported official rewriter target {other:?}"),
                     });
                 }
-                let unwrapped = unwrap_native_output(plan.unwrap, raw);
-                let prompt = validate_enhanced_output(&canonical, &unwrapped).map_err(|why| {
+            };
+            check_finish_reason(resp.finish_reason.as_deref())?;
+            let raw = resp.raw_text();
+            if api::think::has_unclosed_think_block(raw) {
+                return Err(AuthorError::InvalidOp {
+                    op: "enhance_invalid".into(),
+                    detail: "enhancer returned an unclosed <think> block".into(),
+                });
+            }
+            let unwrapped = unwrap_native_output(plan.unwrap, raw);
+            let prompt = validate_enhanced_output(&canonical, &unwrapped).map_err(|why| {
+                AuthorError::InvalidOp {
+                    op: "enhance_invalid".into(),
+                    detail: why.to_string(),
+                }
+            })?;
+
+            Ok(EnhanceOutput {
+                prompt,
+                rewriter: "official".to_owned(),
+                checkpoint: plan.checkpoint,
+                rewriter_label: Some(plan.label),
+            })
+        } else {
+            // Default `"qwen4"` mode (and fallback when `mode == "official"` targets a model
+            // without a declared native rewriter): resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
+            let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
+            let user_json = serde_json::to_string_pretty(&canonical)
+                .unwrap_or_else(|_| canonical.prompt.clone());
+            let checkpoint = input
+                .checkpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_qwen4_checkpoint())
+                .to_owned();
+
+            let mut payload = Map::new();
+            payload.insert("prompt".into(), Value::String(user_json));
+            payload.insert("system".into(), Value::String(guide));
+            if !capped_images.is_empty() {
+                payload.insert(
+                    "images".into(),
+                    Value::Array(capped_images.into_iter().map(Value::String).collect()),
+                );
+            }
+            payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
+            payload.insert("thinking".into(), Value::Bool(false));
+            payload.insert("max_tokens".into(), json!(1024));
+            payload.insert("temperature".into(), json!(0.35));
+            payload.insert("top_p".into(), json!(0.9));
+            payload.insert("top_k".into(), json!(40));
+            api::builtins::plain_sampling("qwen4/ask", &mut payload);
+
+            let env = ChildAskEnvelope {
+                envelope: true,
+                payload: Value::Object(payload),
+                models: build_models_override(&checkpoint, &input.loras),
+                saved: saved_files,
+            };
+            let resp = req.spawn(QWEN4_ASK_OP, env).await?;
+            check_finish_reason(resp.finish_reason.as_deref())?;
+            let prompt =
+                validate_enhanced_output(&canonical, resp.raw_text()).map_err(|why| {
                     AuthorError::InvalidOp {
                         op: "enhance_invalid".into(),
                         detail: why.to_string(),
                     }
                 })?;
 
-                Ok(EnhanceOutput {
-                    prompt,
-                    rewriter: "official".to_owned(),
-                    checkpoint: plan.checkpoint,
-                    rewriter_label: Some(plan.label),
-                })
-            }
-            _ => {
-                // Default `"qwen4"` mode: resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
-                let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
-                let user_json = serde_json::to_string_pretty(&canonical)
-                    .unwrap_or_else(|_| canonical.prompt.clone());
-                let checkpoint = input
-                    .checkpoint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| default_qwen4_checkpoint())
-                    .to_owned();
-
-                let mut payload = Map::new();
-                payload.insert("prompt".into(), Value::String(user_json));
-                payload.insert("system".into(), Value::String(guide));
-                if !capped_images.is_empty() {
-                    payload.insert(
-                        "images".into(),
-                        Value::Array(capped_images.into_iter().map(Value::String).collect()),
-                    );
-                }
-                payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
-                payload.insert("thinking".into(), Value::Bool(false));
-                payload.insert("max_tokens".into(), json!(1024));
-                payload.insert("temperature".into(), json!(0.35));
-                payload.insert("top_p".into(), json!(0.9));
-                payload.insert("top_k".into(), json!(40));
-                api::builtins::plain_sampling("qwen4/ask", &mut payload);
-
-                let env = ChildAskEnvelope {
-                    envelope: true,
-                    payload: Value::Object(payload),
-                    models: build_models_override(&checkpoint, &input.loras),
-                    saved: saved_files,
-                };
-                let resp = req.spawn(QWEN4_ASK_OP, env).await?;
-                check_finish_reason(resp.finish_reason.as_deref())?;
-                let prompt =
-                    validate_enhanced_output(&canonical, resp.raw_text()).map_err(|why| {
-                        AuthorError::InvalidOp {
-                            op: "enhance_invalid".into(),
-                            detail: why.to_string(),
-                        }
-                    })?;
-
-                Ok(EnhanceOutput {
-                    prompt,
-                    rewriter: "qwen4".to_owned(),
-                    checkpoint,
-                    rewriter_label: Some("Qwen-4".to_owned()),
-                })
-            }
+            Ok(EnhanceOutput {
+                prompt,
+                rewriter: "qwen4".to_owned(),
+                checkpoint,
+                rewriter_label: Some("Qwen-4".to_owned()),
+            })
         }
     }
 }
@@ -706,6 +707,7 @@ mod tests {
     fn enhance_strips_markdown_caps_images_to_1024_preserves_labels_and_rejects_tool_calls() {
         let dir = tempfile::tempdir().expect("tempdir");
         let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
 
         // Create a 2048x1024 lossless WebP staged reference image (zero GPU / zero ffmpeg).
         let big_rgba = vec![200u8; 2048 * 1024 * 4];
@@ -851,6 +853,35 @@ mod tests {
         assert_eq!(calls[0].module, "_/qwen3.5");
         assert_eq!(calls[0].export, "ask");
         assert_eq!(calls[0].schema_hash, qwen3_5_ask_schema_hash());
+    }
+
+    #[test]
+    fn enhance_official_mode_falls_back_to_qwen4_when_pipeline_has_no_native_rewriter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a lone train crossing a misty bridge at dawn",
+            "mode": "official",
+            "target_model": "minimax-h3/generate"
+        });
+        let (ok, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["integrated_multimodal_description:\n[Shot 1] Wide tracking shot of a lone train crossing a misty bridge at dawn.\noverall_soundscape:\nRhythmic rail clatter.\nnon_diegetic_music:\nN/A"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("official fallback to qwen4 must succeed"))
+                .expect("decode");
+        assert_eq!(out.rewriter, "qwen4");
+        assert_eq!(out.rewriter_label.as_deref(), Some("Qwen-4"));
+        assert_eq!(out.checkpoint, default_qwen4_checkpoint());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].module, "_/qwen4");
+        assert_eq!(calls[0].export, "ask");
+        assert_eq!(calls[0].schema_hash, qwen4_ask_schema_hash());
     }
 
     #[test]

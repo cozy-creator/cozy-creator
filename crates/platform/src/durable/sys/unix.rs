@@ -1,5 +1,7 @@
 //! Unix implementation of `platform::durable`.
 #![allow(unsafe_code)]
+#[cfg(target_os = "linux")]
+use super::super::{DiskClass, disk::filesystem_of};
 use super::super::{FileId, Space};
 use crate::{Error, Result};
 use std::{
@@ -21,15 +23,34 @@ pub(in crate::durable) fn rename_over(from: &Path, to: &Path) -> io::Result<()> 
 }
 
 #[cfg(target_os = "linux")]
-pub(in crate::durable) fn ordered(file: &File) -> io::Result<()> {
+const WAITED: libc::c_uint = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+    | libc::SYNC_FILE_RANGE_WRITE
+    | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+
+/// `sync_file_range`, or false where this system doesn't have it for `file`: a call that asks for
+/// nothing fails there too. Any other failure is a write the disk refused. Linux reports it once,
+/// here, and counts the pages as written: a flush after it succeeds.
+#[cfg(target_os = "linux")]
+fn sync_range(file: &File, (start, end): (u64, u64), flags: libc::c_uint) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
-    let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE
-        | libc::SYNC_FILE_RANGE_WRITE
-        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-    // SAFETY: a descriptor this owns, and scalars.
-    match unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, all) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    let (at, len) = (start as libc::off64_t, (end - start) as libc::off64_t);
+    // SAFETY: a descriptor the caller holds, and scalars.
+    let ask = |flags| unsafe { libc::sync_file_range(file.as_raw_fd(), at, len, flags) } == 0;
+    if ask(flags) {
+        return Ok(true);
+    }
+    let refused = io::Error::last_os_error();
+    if ask(0) { Err(refused) } else { Ok(false) }
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::durable) fn ordered(file: &File) -> io::Result<()> {
+    // Over FUSE or a network the pages leave this kernel for another's memory: only a flush goes on to the disk.
+    let near = filesystem_of(file).class != DiskClass::Network;
+    // An empty range is the whole file.
+    match near && sync_range(file, (0, 0), WAITED)? {
+        true => Ok(()),
+        false => file.sync_data(),
     }
 }
 
@@ -39,23 +60,33 @@ pub(in crate::durable) fn ordered(file: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(in crate::durable) fn pace_range(file: &File, open: (u64, u64), before: Option<(u64, u64)>) {
-    use std::os::fd::AsRawFd;
-    let range = |(start, end): (u64, u64)| (start as libc::off64_t, (end - start) as libc::off64_t);
-    let (fd, write) = (file.as_raw_fd(), libc::SYNC_FILE_RANGE_WRITE);
-    let wait = libc::SYNC_FILE_RANGE_WAIT_BEFORE | write | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-    let (at, len) = range(open);
-    // SAFETY: a descriptor the caller holds, and scalars. Pacing is advice: a failure changes nothing written.
-    unsafe {
-        libc::sync_file_range(fd, at, len, write);
-        if let Some((at, len)) = before.map(range) {
-            libc::sync_file_range(fd, at, len, wait);
-        }
+pub(in crate::durable) fn pace_range(
+    file: &File,
+    open: (u64, u64),
+    before: Option<(u64, u64)>,
+) -> io::Result<()> {
+    match sync_range(file, open, libc::SYNC_FILE_RANGE_WRITE) {
+        // Not started for now: its pages stay unwritten, and the wait for them tries again.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock
+            ) => {}
+        started => drop(started?),
+    }
+    match before {
+        Some(before) => sync_range(file, before, WAITED).map(drop),
+        None => Ok(()),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(in crate::durable) fn pace_range(_file: &File, _open: (u64, u64), _before: Option<(u64, u64)>) {
+pub(in crate::durable) fn pace_range(
+    _file: &File,
+    _open: (u64, u64),
+    _before: Option<(u64, u64)>,
+) -> io::Result<()> {
+    Ok(())
 }
 
 pub(in crate::durable) fn sync_dir(dir: &Path) -> Result<()> {
@@ -79,6 +110,15 @@ pub(in crate::durable) fn protect_private_dir(path: &Path) -> Result<()> {
             .map_err(Error::io("protect", path))?;
     }
     Ok(())
+}
+
+pub(in crate::durable) fn protect_own_dir(path: &Path) -> Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|dir| dir.set_permissions(fs::Permissions::from_mode(0o700)))
+        .map_err(Error::io("protect", path))
 }
 
 pub(in crate::durable) fn canonical(path: &Path) -> Result<PathBuf> {

@@ -194,6 +194,10 @@ tool?: string | null,
  */
 versions: number,
 /**
+ * The highest number a take of it was given, landed or not: the next one's is past it.
+ */
+last_number: number,
+/**
  * Each one's hash prefix, what a box's `approved` names it by.
  */
 prefixes?: Array<VersionPrefix>,
@@ -304,7 +308,11 @@ rendering?: number | null,
  * The versions that landed beside an approved one that this person hasn't looked at (cl-928). Calcifer's own (`state.db`), never the
  * project's: each person has theirs. `POST …/versions/{number}/seen` clears one.
  */
-unseen?: Array<number>, };
+unseen?: Array<number>,
+/**
+ * Its drafts on this computer; none if it had none since the project was opened.
+ */
+drafts?: Drafts | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -794,6 +802,17 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  * Content's name on the wire: `sha256:` and 64 lowercase hex characters.
  */
 export type Digest = string;
+
+/**
+ * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
+ * Also what `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}` takes, where the address has its `id`.
+ */
+export type Draft = { id: string, number: number, at_ms: number, active: boolean, tool: string | null, fields: { [key in string]: JsonValue }, };
+
+/**
+ * A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
+ */
+export type Drafts = { rev: number, takes: Array<Draft>, };
 
 /**
  * `DELETE /v1/machines/{name}[?force=true]`: `changed` is false when it had ended already. While
@@ -3711,7 +3730,11 @@ preparing?: boolean, };
  * until its turn, then sent, with its run once that has a number (cl-945). One that fails is gone: its failure is its asset's, said
  * once as it happens (cl-1070).
  */
-export type TakeNow = { id: string, queued?: boolean, run?: number | null,
+export type TakeNow = { id: string,
+/**
+ * The number it lands with. None: this computer makes it, and numbers it as it lands.
+ */
+number?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -3891,6 +3914,10 @@ auto?: boolean, placeholder?: string | null,
  * `Advanced()`: drawn in a collapsed Advanced section under More.
  */
 advanced?: boolean,
+/**
+ * Words that a person writes: two changes of them merge by character, where any other value is one of the two.
+ */
+prose?: boolean,
 /**
  * `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
  */
@@ -4205,14 +4232,20 @@ export type VaultEvent = { "type": "accepted", action: string, } | { "type": "pr
  */
 export type VaultStatus = { encrypted: boolean,
 /**
- * plain, locked, unlocked, or locking (`holding` says what it waits for).
+ * plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
+ * storage_update_required: its last storage change isn't finished, which its next unlock does.
  */
 state: string, path: string, view?: string | null, expires_at_ms?: number | null, idle_timeout_s: number, next?: Array<string>,
 /**
- * While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing) or `files` (an app with its files
- * open); empty: not said.
+ * While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing), `files` (an app with its files
+ * open), `view` (its files being closed, which a slow disk holds up) or `left` (a lock: its files are still open from before
+ * Calcifer last started); empty: not said.
  */
 holding?: string,
+/**
+ * With `files`, the programs that have them open, by name and pid.
+ */
+held_by?: string,
 /**
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
  * next unlock removes, or one Cozy moved out beside it, for the person to check and delete.

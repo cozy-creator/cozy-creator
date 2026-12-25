@@ -218,7 +218,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         (canvas.0 as u32, canvas.1 as u32)
     };
 
-    let (work_dir, _tmp_dir) = resolve_work_dir(req)?;
+    let work_dir = resolve_work_dir(req)?;
     let mp4_path = work_dir.join("relayvsr_out.mp4");
     let n_frames = decoded.frames.len();
     let taps_enabled = req.tap_enabled();

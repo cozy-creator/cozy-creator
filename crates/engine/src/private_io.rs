@@ -12,6 +12,7 @@ use std::{
 
 use crate::{execution::Engine, project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+use platform::durable::create_dir_below;
 use sha2::{Digest, Sha256};
 
 pub(crate) const AREA: &str = ".vault-machine";
@@ -288,11 +289,22 @@ pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
     area(&resolve(descriptor)?)
 }
 
+/// Whatever makes a folder in it uses `create_dir_below`: a view that has gone meanwhile stays gone.
 fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
     let area = verified.view_root.join(AREA);
-    fs::create_dir_all(&area)?;
+    create_dir_below(&verified.view_root, &area)?;
+    follows_none(&area)?;
     platform::durable::set_mode(&area, 0o700)?;
     Ok(area)
+}
+
+/// Refuses `folder` if it's a link or has one in it: what a project's runs write and remove is all in its own folders.
+fn follows_none(folder: &std::path::Path) -> io::Result<()> {
+    if fs::symlink_metadata(folder)?.is_symlink() || fs::read_dir(folder)?.flatten().any(|at| at.file_type().is_ok_and(|at| at.is_symlink())) {
+        let why = format!("This project's {AREA} is a link or has one in it. Put a folder in the link's place.");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
+    Ok(())
 }
 
 /// Only private run media/trees/results use this store. Public model weights retain the
@@ -303,6 +315,9 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     let mut held = scope.store.lock().unwrap();
     if let Some(store) = held.as_ref() {
         return Ok(store.clone());
+    }
+    if path.is_dir() {
+        follows_none(&path)?;
     }
     let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
     *held = Some(store.clone());
@@ -596,4 +611,32 @@ pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
             "local model-weight imports are unavailable in encrypted project execution"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project's folder goes right after it was found there: nothing a run makes in it brings it back.
+    #[test]
+    fn a_folder_gone_since_it_was_looked_at_stays_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (was, now) = (platform::durable::canonical(dir.path()).unwrap().join("was"), dir.path().join("now"));
+        fs::create_dir(&was).unwrap();
+        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: was.clone(), ordinary: false };
+        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
+        fs::write(was.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        register(&storage, &marker.token, "actor").unwrap();
+
+        let found = resolve(&storage).unwrap();
+        fs::rename(&was, &now).unwrap();
+        assert_eq!(area(&found).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!was.exists());
+
+        fs::rename(&now, &was).unwrap();
+        let area = root(&storage).unwrap();
+        fs::rename(&was, &now).unwrap();
+        assert!(Store::shared(area.join("objects")).is_err() && crate::memo::Memo::open(area.join("stage-memo")).is_err());
+        assert!(!was.exists());
+    }
 }

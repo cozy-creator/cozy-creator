@@ -1572,9 +1572,10 @@ impl<'g> Ops<'g> {
         weight_shape: &[usize],
         x: Value<'g>,
         eps: f32,
+        zero_centered: bool,
     ) -> AuthorResult<Value<'g>> {
         self.net
-            .rms_norm_with_weight(name, weight_key, weight_shape, x, eps)
+            .rms_norm_with_weight(name, weight_key, weight_shape, x, eps, zero_centered)
     }
     pub fn layer_norm(
         &self,

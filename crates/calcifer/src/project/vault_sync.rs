@@ -123,6 +123,9 @@ pub(super) struct PeerSyncCursor {
     generation: u64,
     #[serde(default)]
     last_synced_seq: u64,
+    /// The entry at `last_synced_seq`: the peer's count alone doesn't say that its log is still the one that was synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_envelope: Option<String>,
     #[serde(default)]
     synced_heads: Vec<String>,
     #[serde(default)]
@@ -768,9 +771,9 @@ async fn replaced_keybag(
     let (named, set) = match (keys.passphrase == VaultCopyKey::Different, keys.recovery == VaultCopyKey::Different) {
         (false, false) => return Ok(tag),
         _ if !meta.peers.contains_key(machine_name) => return Err(other_key(machine_name)),
-        (true, false) => ("a passphrase", "a new passphrase here (cozy vault passphrase)"),
-        (false, true) => ("a recovery secret", "a new recovery secret here (cozy vault recovery)"),
-        (true, true) => ("a passphrase and a recovery secret", "a new passphrase and a new recovery secret here (cozy vault passphrase, cozy vault recovery)"),
+        (true, false) => ("passphrase", "a new passphrase here (cozy vault passphrase)"),
+        (false, true) => ("recovery secret", "a new recovery secret here (cozy vault recovery)"),
+        (true, true) => ("passphrase and recovery secret", "a new passphrase and a new recovery secret here (cozy vault passphrase, cozy vault recovery)"),
     };
     let _read = admit_opt(gate_root).await?;
     db::update_sync_meta(&view_dir.join(db::DB), |existing| {
@@ -780,7 +783,7 @@ async fn replaced_keybag(
         }
         serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
     })?;
-    Err(Error::conflict("vault_copy_keys", format!("The copy on {machine_name} has {named} set on another computer. Nothing was sent, and the copy still opens as it did."))
+    Err(Error::conflict("vault_copy_keys", format!("The copy on {machine_name} has a different {named}, and Cozy can't tell whether it's newer. Nothing was sent, and the copy still opens as it did."))
         .remedy(format!("To replace it, set {set}, then sync again.")))
 }
 
@@ -890,11 +893,23 @@ async fn sync_project_dir_with_gate(
         .cloned()
         .unwrap_or_default();
 
+    // The peer's store may have been replaced, or an older copy of it put back, and another computer may have synced to it since:
+    // the entry this one stopped at isn't there then.
+    let stopped_at = if (1..=remote_latest_seq).contains(&cursor.last_synced_seq) {
+        let log = client.get_vault_log(&vault_id, cursor.last_synced_seq - 1, 1).await;
+        let mut entries = log.map_err(|err| translate_peer_error(machine_name, err))?.entries;
+        entries.pop().map(|entry| entry.envelope.envelope_id)
+    } else {
+        None
+    };
+    // A place from before an entry's id was kept with it. It counts for new keys: what the old ones wrote can't be read again.
+    let unknown = rotating && cursor.last_envelope.is_none();
+    let another_log = remote_latest_seq < cursor.last_synced_seq || (stopped_at != cursor.last_envelope && !unknown);
+    let mut replaced = another_log && cursor.last_envelope.is_some() && cursor.generation == generation;
     // Legacy cursors could have skipped a concurrent push or acknowledged unsent
-    // local edits. Replay and publish a full snapshot once on upgrade. Also reset
-    // for a recreated store or a committed rotation whose local ack was interrupted.
-    if remote_latest_seq < cursor.last_synced_seq || (!rotating && cursor.generation != generation)
-    {
+    // local edits. Replay once on upgrade, and publish what the log lacks. Also reset
+    // for another log or a committed rotation whose local ack was interrupted.
+    if another_log || (!rotating && cursor.generation != generation) {
         cursor = PeerSyncCursor::default();
     }
 
@@ -946,17 +961,32 @@ async fn sync_project_dir_with_gate(
     let PulledLog {
         deltas_applied: pulled_deltas,
         am_chunks: pulled_am_chunks,
-        media_files: pulled_media_files,
+        media_files: mut pulled_media_files,
         media_lengths: pulled_media_lengths,
         legacy_lock_assets: pulled_legacy_assets,
-        lock_files: pulled_lock_files,
+        lock_files: mut pulled_lock_files,
         project_code: pulled_project_code,
         project_key: pulled_project_key,
     } = if remote_latest_seq > cursor.last_synced_seq {
-        pull_log(client, machine_name, &keys, &mut cursor).await?
+        let log = pull_log(client, machine_name, &keys, &mut cursor).await?;
+        // Read from its start, the log says itself what it holds. Only the rest is sent: all of a large project is more than one entry takes.
+        if cursor.synced_heads.is_empty() {
+            cursor.synced_heads = heads_of(&log.am_chunks)?;
+        }
+        log
     } else {
         PulledLog::default()
     };
+    // An entry this computer sent behind one it hadn't read, and that isn't in the log, now read to its end.
+    if !cursor.applied_envelopes.is_empty() {
+        cursor.applied_envelopes.clear();
+        cursor.synced_heads.clear();
+        (replaced, had_local_crdt_changes) = (true, true);
+    }
+
+    if pulled_deltas > 0 {
+        leave_purged(&snapshot.doc, &pulled_am_chunks, &mut pulled_media_files, &mut pulled_lock_files)?;
+    }
 
     // 4. Download and stream-decrypt any missing or corrupt media blobs referenced by pulled envelopes.
     let mut downloaded_blobs = 0u64;
@@ -1206,9 +1236,12 @@ async fn sync_project_dir_with_gate(
         }
         // Another replica may have appended between our read and our write. Remember
         // our own envelope, but leave the cursor before the unseen entries for retry.
-        if cursor.last_synced_seq.checked_add(1) == Some(ans.seq) {
+        // The copy may have been replaced since it was read: with as many entries, another one is behind this.
+        let same_log = rotating || still_there(client, machine_name, &vault_id, cursor.last_synced_seq, cursor.last_envelope.as_ref()).await?;
+        if same_log && cursor.last_synced_seq.checked_add(1) == Some(ans.seq) {
             cursor.last_synced_seq = ans.seq;
-        } else if ans.seq > cursor.last_synced_seq {
+            cursor.last_envelope = Some(ans.envelope_id);
+        } else {
             cursor.applied_envelopes.insert(ans.envelope_id);
         }
         if ans.created {
@@ -1286,6 +1319,7 @@ async fn sync_project_dir_with_gate(
         synced_at_ms,
         renamed,
         keys: copy_opens_with,
+        replaced,
     })
 }
 
@@ -1338,6 +1372,16 @@ struct PulledLog {
     project_key: Option<String>,
 }
 
+/// Whether entry `seq` of the copy's log is still `last`: if the copy was replaced, another is there, or none.
+async fn still_there(client: &Machine, machine_name: &str, vault_id: &str, seq: u64, last: Option<&String>) -> Result<bool, Error> {
+    // Nothing read yet, or a place from before an entry's id was kept with it.
+    if seq == 0 || last.is_none() {
+        return Ok(true);
+    }
+    let log = client.get_vault_log(vault_id, seq - 1, 1).await.map_err(|err| translate_peer_error(machine_name, err))?;
+    Ok(log.entries.last().map(|entry| &entry.envelope.envelope_id) == last)
+}
+
 /// Replay in peer sequence order for both sync and clone. The caller persists
 /// this provisional cursor only after the document and media have been applied.
 async fn pull_log(
@@ -1351,6 +1395,7 @@ async fn pull_log(
     let mut after = initial_after;
     let mut pages: u64 = 0;
     let mut max_pages: Option<u64> = None;
+    let mut limit = LOG_PAGE_LIMIT;
     let mut seen_envelopes: HashSet<String> = HashSet::new();
     let mut deltas_applied = 0;
     let mut am_chunks = Vec::new();
@@ -1361,10 +1406,18 @@ async fn pull_log(
     let mut project_code = None;
     let mut project_key = None;
     loop {
-        let batch = client
-            .get_vault_log(&vault_id, after, LOG_PAGE_LIMIT)
-            .await
-            .map_err(|err| translate_peer_error(machine_name, err))?;
+        let (follows, last) = (after, cursor.last_envelope.clone());
+        let batch = match client.get_vault_log(&vault_id, after, limit).await {
+            // Each entry lists all of the project's files, so an answer may be too large with fewer than were asked for.
+            Err(machine_client::Error::Answer(_)) if limit > 1 => {
+                limit /= 4;
+                continue;
+            }
+            batch => batch.map_err(|err| translate_peer_error(machine_name, err))?,
+        };
+        if !still_there(client, machine_name, &vault_id, follows, last.as_ref()).await? {
+            return Err(Error::conflict("vault_copy_replaced", format!("The copy on {machine_name} was replaced while it was being read. Nothing was taken from it.")).remedy("Sync again."));
+        }
         if batch.entries.len() > LOG_PAGE_LIMIT as usize {
             return Err(Error::conflict(
                 "vault_log_page_too_large",
@@ -1379,8 +1432,7 @@ async fn pull_log(
             batch
                 .latest_seq
                 .saturating_sub(initial_after)
-                .div_ceil(u64::from(LOG_PAGE_LIMIT))
-                .saturating_add(1)
+                .saturating_add(u64::from(LOG_PAGE_LIMIT))
         });
         if pages > page_cap {
             return Err(Error::conflict(
@@ -1391,6 +1443,7 @@ async fn pull_log(
         for entry in &batch.entries {
             check_sequence(after, entry, keys.generation())?;
             after = entry.seq;
+            cursor.last_envelope = Some(entry.envelope.envelope_id.clone());
             if !seen_envelopes.insert(entry.envelope.envelope_id.clone()) {
                 return Err(Error::conflict(
                     "vault_log_duplicate",
@@ -1468,6 +1521,8 @@ async fn pull_log(
             }
             break;
         }
+        #[cfg(test)]
+        tests::checkpoint(FsPath::new(&vault_id), tests::Step::Part).await;
     }
 
     cursor.last_synced_seq = after;
@@ -1481,6 +1536,23 @@ async fn pull_log(
         project_code,
         project_key,
     })
+}
+
+/// What `chunks` hold by themselves. A change that needs one they don't have isn't counted.
+fn heads_of(chunks: &[Vec<u8>]) -> Result<Vec<String>, Error> {
+    let mut held = AutoCommit::new();
+    for chunk in chunks {
+        held.load_incremental(chunk).map_err(|e| Error::validation("project_crdt", e.to_string()))?;
+    }
+    Ok(held.get_heads().iter().map(ToString::to_string).collect())
+}
+
+/// What was deleted for good stays gone, though an older entry of the log or another computer still has it.
+fn leave_purged(doc: &crdt::Document, chunks: &[Vec<u8>], media: &mut BTreeMap<String, String>, files: &mut BTreeMap<String, folder::File>) -> Result<(), Error> {
+    let gone = doc.purged_files(chunks)?;
+    files.retain(|file, _| !gone.contains(file));
+    media.retain(|hex, _| !gone.contains(&format!("sha256:{hex}")));
+    Ok(())
 }
 
 /// Pulls all encrypted log envelopes and referenced media blobs from `client`, decrypts them
@@ -1503,10 +1575,10 @@ pub(crate) async fn materialize_cloned_view(
     let PulledLog {
         deltas_applied,
         am_chunks,
-        media_files,
+        mut media_files,
         media_lengths,
         legacy_lock_assets,
-        lock_files,
+        mut lock_files,
         project_code,
         project_key,
     } = pull_log(client, machine_name, &keys, &mut cursor).await?;
@@ -1517,6 +1589,8 @@ pub(crate) async fn materialize_cloned_view(
             format!("vault {vault_id} on {machine_name} has no synced project log entries yet"),
         ));
     }
+
+    leave_purged(&crdt::Document::new(view_dir), &am_chunks, &mut media_files, &mut lock_files)?;
 
     // Download and stream-decrypt every referenced media blob directly into `view_dir/files/`.
     let mut blobs_downloaded = 0u64;
@@ -1594,6 +1668,7 @@ pub(crate) async fn materialize_cloned_view(
             PeerSyncCursor {
                 generation,
                 last_synced_seq: cursor.last_synced_seq,
+                last_envelope: cursor.last_envelope,
                 synced_heads: heads,
                 applied_envelopes: cursor.applied_envelopes,
                 pushed_media_digest: media_digest,

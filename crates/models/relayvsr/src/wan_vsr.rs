@@ -368,7 +368,7 @@ fn wan_input_embed_ops<'g>(
     let c1 = cfg.lq_proj_hidden_dim1;
     let x = lq.conv2d("conv1", unshuf, c1, [1, 1], [1, 1], [0, 0])?;
     let x = lq.permute(
-        lq.rms_norm_with_weight("norm1", "norm1.weight", &[c1, 1, 1], lq.permute(x, &[0, 2, 3, 1])?, cfg.eps)?,
+        lq.rms_norm_with_weight("norm1", "norm1.weight", &[c1, 1, 1], lq.permute(x, &[0, 2, 3, 1])?, cfg.eps, false)?,
         &[0, 3, 1, 2],
     )?;
     let x = lq.silu(x)?;
@@ -376,7 +376,7 @@ fn wan_input_embed_ops<'g>(
     let c2 = cfg.lq_proj_hidden_dim2;
     let x = lq.conv2d("conv2", x, c2, [3, 3], [2, 2], [1, 1])?;
     let x = lq.permute(
-        lq.rms_norm_with_weight("norm2", "norm2.weight", &[c2, 1, 1], lq.permute(x, &[0, 2, 3, 1])?, cfg.eps)?,
+        lq.rms_norm_with_weight("norm2", "norm2.weight", &[c2, 1, 1], lq.permute(x, &[0, 2, 3, 1])?, cfg.eps, false)?,
         &[0, 3, 1, 2],
     )?;
     let x = lq.silu(x)?;

@@ -33,7 +33,7 @@ mod model_folder;
 mod read;
 mod sent;
 pub(crate) use read::{actor_id, Log, OutputSnapshot};
-pub(crate) use sent::{choices, identity, identity_value, open_private, resume};
+pub(crate) use sent::{choices, identity, identity_value, open_private, resume, resume_scope};
 
 pub(crate) enum Source {
     /// A published release by name (th-245); empty: the Hub's newest. `digest`: the release digest its caller pinned (a project's
@@ -374,6 +374,7 @@ impl NeedFetchCoordinator {
                     Err((code, msg)) => {
                         let err_code = match code {
                             tensorfs::err::Code::CAPACITY_EXHAUSTED => "machine_disk_full",
+                            tensorfs::err::Code::DISK_FAILED => "machine_disk_failed",
                             tensorfs::err::Code::CREDENTIAL_REQUIRED => "hub_credential_refused",
                             _ => "model_fetch_failed",
                         };
@@ -1179,8 +1180,7 @@ impl Runs {
 
     /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds or the machine stops.
     pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
-        let vault_scope = crate::sealed_vault::current_scope()
-            .or_else(|| self.service.engine.vault_scope_for_run(run));
+        let vault_scope = crate::sealed_vault::current_scope();
         // The accepted record is authoritative, including inherited internal child scope.
         // A closed/unavailable private view is an error, never ordinary preparation.
         spec.local_private = crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
@@ -3718,8 +3718,7 @@ impl Runs {
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
         let progress_stop = Stop::default();
-        let vault_scope = crate::sealed_vault::current_scope()
-            .or_else(|| engine.vault_scope_for_run(id));
+        let vault_scope = crate::sealed_vault::current_scope();
         let private = crate::private_io::current();
         let fetched = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -3783,11 +3782,10 @@ impl Runs {
         Ok((checkpoint, hold))
     }
 
-    /// Observe required-input readiness without consuming the existing fetch owner.
-    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+    /// Observe required-input readiness without consuming the existing fetch owner. None: this engine didn't prepare the run.
+    pub(crate) fn source_ready(&self, key: &RunKey) -> Option<crate::access::Ready> {
         self.contexts.lock().unwrap().get(key)
-            .and_then(|context| context.ahead.as_ref())
-            .map_or(crate::access::Ready::Yes, |fetch| fetch.ready())
+            .map(|context| context.ahead.as_ref().map_or(crate::access::Ready::Yes, |fetch| fetch.ready()))
     }
 
     /// The fetches a run's preparation started, for its call to end once its executor asks.

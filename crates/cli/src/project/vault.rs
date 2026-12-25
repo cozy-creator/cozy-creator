@@ -328,6 +328,19 @@ pub(super) fn save_recovery(path: &Path, secret: &str) -> Result<(), Error> {
     writeln!(file, "{secret}").and_then(|()| file.sync_all()).map_err(|e| failed(e.to_string()))
 }
 
+/// A new recovery secret no one could read, as the command's output was closed.
+pub(super) fn recovery_unshown() -> Error {
+    Error::new(Kind::Unavailable, "vault_recovery_unshown", "The new recovery secret couldn't be shown: the command's output was closed")
+        .remedy("Replace it with another one").next("cozy vault recovery")
+}
+
+/// Prints `document`. If it `has_recovery`, a closed output is an error.
+pub(super) fn print_json<T: serde::Serialize>(document: &T, has_recovery: bool) -> Result<(), Error> {
+    let shown = output::try_json(document);
+    if has_recovery && !matches!(shown, Ok(output::StdoutState::Open)) { return Err(recovery_unshown()); }
+    shown.map(drop)
+}
+
 /// Whether it was shown.
 pub(super) fn show_recovery(ctx: &Context, secret: &str) -> bool {
     output::say(ctx, "Save this recovery secret on another device or in your password manager. TensorHub does not receive it:");
@@ -392,7 +405,8 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     }
     // Calcifer keeps a new recovery secret until it was shown here, or saved.
     if ctx.json {
-        if output::try_json(&changed)? == output::StdoutState::Open || changed.recovery_secret.is_none() { client.vault_read(&operation).await; }
+        print_json(&changed, changed.recovery_secret.is_some())?;
+        client.vault_read(&operation).await;
         return Ok(ExitCode::SUCCESS);
     }
     if !changed.ended.is_empty() {
@@ -402,7 +416,8 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     show(ctx, &changed.vault);
     if request.action == "encrypt" && changed.unfinished.is_none() { output::say(ctx, "The unencrypted project was removed."); }
     for line in keys_changed(&request.action, &changed.stale_copies) { output::say(ctx, &line); }
-    if changed.recovery_secret.is_none_or(|secret| show_recovery(ctx, &secret)) { client.vault_read(&operation).await; }
+    if changed.recovery_secret.is_some_and(|secret| !show_recovery(ctx, &secret)) { return Err(recovery_unshown()); }
+    client.vault_read(&operation).await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -513,6 +528,7 @@ pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>
 fn show(ctx: &Context, status: &VaultStatus) {
     output::say(ctx, &format!("{}: {}", status.path.display(), status.state));
     if let Some(view) = &status.view { output::say(ctx, &format!("readable view: {}", output::link(ctx, view))); }
+    if status.encrypted && status.state == "unlocked" { output::say(ctx, "Open an encrypted project only in the private window that `cozy open` opens."); }
     for kept in &status.kept { output::warn(kept); }
     output::nexts(ctx, &status.next);
 }
@@ -705,6 +721,9 @@ async fn sync_cmd(
         output::warn(&format!("{what} If something that mentions one of them should use the other, change it there."));
     }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
+    if result.replaced {
+        output::warn(&format!("The copy on {} isn't the one of your last sync: it was lost, or an older one was put back. Cozy sent again what was missing there. Edits from your other computers may be missing there until each of them syncs once more.", result.machine));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -877,6 +896,7 @@ mod tests {
             idle_timeout_s: 900,
             next: vec![],
             holding: String::new(),
+            held_by: String::new(),
             kept: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));

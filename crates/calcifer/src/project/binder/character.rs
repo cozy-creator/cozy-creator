@@ -4,7 +4,7 @@ use super::{
     Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
 };
 
-use api::canonical_prompt::six_section;
+use api::canonical_prompt::{contains_media_label, six_section};
 
 pub(super) struct Subject {
     asset: usize,
@@ -122,6 +122,21 @@ impl PromptBindState {
         Ok(())
     }
 
+    /// Natural-prose rewrites (e.g. `qwen-image-2`, `minimax-h3-image`, `p-h3-image`,
+    /// `flux.3-klein`) do not repeat the verbatim `Character N is one person...` boilerplate;
+    /// accept them when every bound Character's required face (and full-look body) media label
+    /// survives cleanly (`cl-1629`).
+    fn keeps_prose_bindings(&self, text: &str, labels: &HashMap<String, String>) -> bool {
+        self.characters.iter().all(|subject| {
+            let face = labels[&subject.face].as_str();
+            contains_media_label(text, face)
+                && subject
+                    .body
+                    .as_ref()
+                    .is_none_or(|body| contains_media_label(text, labels[body].as_str()))
+        })
+    }
+
     pub(super) fn character_text(
         &mut self,
         segments: Vec<PromptToken>,
@@ -179,7 +194,9 @@ impl PromptBindState {
                 {
                     return rewritten;
                 }
-            } else if definitions.iter().all(|line| text.contains(line)) {
+            } else if definitions.iter().all(|line| text.contains(line))
+                || (!renders_description && self.keeps_prose_bindings(&text, &labels))
+            {
                 return text;
             }
             self.said

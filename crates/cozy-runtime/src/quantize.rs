@@ -1209,7 +1209,6 @@ mod tests {
                     store: Some(store_dir.clone()),
                     target_devices: Vec::new(),
                     project_scope: None,
-                    job_id: None,
                     attempt_id: None,
                     scope_id: None,
                     worker_incarnation: 0,
@@ -1220,7 +1219,7 @@ mod tests {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
-                    resume_checkpoint: None,
+                    resume_checkpoint: false,
                 })),
             )
             .unwrap();

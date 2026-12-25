@@ -21,7 +21,9 @@ const LOADED_MS: u64 = 20_000;
 const HOT: f32 = 0.5;
 /// What a run says that makes it no bar for others, and that its box says.
 const SLOWED: [&str; 3] = [SLOW_RUN, "gpu_throttled", "runtime_without_kernels"];
-pub(crate) const ON_BOX: [&str; 3] = SLOWED;
+/// What a run says whose result this computer's disk refused.
+pub(crate) const UNSTORED: &str = "output_unstored";
+pub(crate) const ON_BOX: [&str; 4] = [SLOW_RUN, "gpu_throttled", "runtime_without_kernels", UNSTORED];
 
 /// What a run of its function is known to take on its card and lane.
 #[derive(Clone, Debug)]

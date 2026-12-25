@@ -227,9 +227,7 @@ export interface NodeUiState {
   readonly attachedHostId?: NodeId
   readonly attachedTo?: string
   readonly collapsed?: boolean
-  /** Highest version number observed for this node in the current session (including discarded takes). */
-  readonly maxVersionSeen?: number
-  /** Logical vN slot numbers anchored to in-flight takes converted from draft slots (Owner decision 2026-12-18). */
+  /** The number a draft had, by the take it was sent as, until Calcifer says that one's own. */
   readonly takeSlots?: Readonly<Record<string, number>>
 }
 

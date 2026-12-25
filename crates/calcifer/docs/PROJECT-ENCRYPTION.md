@@ -53,7 +53,7 @@ activity: the vault stays unlocked while any goes on, and a limit reached meanwh
 last ends. Only an explicit lock ends them. Polling and hover previews never renew it. Intentional WebUI playback does; external native players do not.
 
 Lock blocks new WebUI/CLI reads and viewing streams, then drains work and normally unmounts.
-Active work or native handles can leave it **locking/busy**. Finish/cancel work or close native
+Active work, native handles or a slow disk can leave it **locking/busy**; `cozy vault status` says what it waits for. Finish/cancel work or close native
 apps and retry. A project whose folder moves while it's unlocked locks: unlock it where it is now. A readable owned mount is never acknowledged as locked. Normal Calcifer
 shutdown also closes views and refuses while they are busy.
 
