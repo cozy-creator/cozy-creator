@@ -18,8 +18,8 @@ pub mod chunk_slab;
 pub mod host_cache;
 pub use host_cache::{
     PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes,
-    detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows, most_pinned_host_bytes,
-    live_host_admission_allows,
+    detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows,
+    live_host_admission_allows, most_pinned_bytes, most_pinned_host_bytes,
 };
 
 /// Deterministic 4-regime execution selector (`FullResident` / `DoubleBuffered` / `SingleBlock` /
