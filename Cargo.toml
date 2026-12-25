@@ -43,6 +43,7 @@ members = [
     "crates/tensorfs-tools",
     "crates/varena",
     "examples/hero-shot-workflow",
+    "examples/subject-stabilize",
 ]
 
 [workspace.package]

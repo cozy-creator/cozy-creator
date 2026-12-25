@@ -1,0 +1,21 @@
+[package]
+name = "subject-stabilize"
+description = "Turn an observed point track into a non-destructive video translation curve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+cozy-sdk.workspace = true
+
+[lints]
+workspace = true

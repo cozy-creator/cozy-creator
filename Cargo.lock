@@ -4210,6 +4210,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "subject-stabilize"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
