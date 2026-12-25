@@ -604,6 +604,30 @@ mod tests {
         });
     }
 
+    /// A project's run ends as Status reads the runs. Status answers all the same (cl-1529).
+    #[cfg(unix)]
+    #[test]
+    fn status_answers_as_a_projects_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let ends = accept(&runs, "ends", "", Some(&one));
+        runs.service.engine.as_it_reads("public_terminals", move |journal| {
+            // Another thread's, as an end is.
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    journal.fail_unstarted(&ends, crate::journal::Failure::machine("failed", "it ended"))?;
+                    journal.commit_public_terminal(&ends, crate::stored::encode(&crate::stored::LogPage::default())).map(drop)
+                }).join().unwrap()
+            })
+        });
+        let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
+        let status = crate::api::machine_status::held_by(&runs, &dir.path().join("store"), actor, 0).map(|held| held.queue.len());
+        assert!(status.is_ok(), "{:?}", status.err().map(|why| (why.code.clone(), why.message.clone())));
+    }
+
     /// Each way a run of a project can end: no other program writes there before the run's outcome is written (cl-1518).
     #[test]
     fn a_runs_outcome_is_written_before_another_program_writes() {

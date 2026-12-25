@@ -943,7 +943,8 @@ impl Service {
         // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
         let mut failed: Option<io::Error> = None;
         // Forward cancellations, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
-        // its claim wasn't written, so it goes again once the journal takes writes.
+        // its claim wasn't written, so it goes again once the journal takes writes and its project's folder is there.
+        let mut gone = HashSet::new();
         {
             let tracked: Vec<(RunKey, crate::gpu_service::Submitted)> =
                 self.submitted_gpu_jobs.lock().unwrap().iter().map(|(key, sent)| (key.clone(), sent.clone())).collect();
@@ -960,8 +961,10 @@ impl Service {
                         if rec.state.terminal() {
                             to_remove.push(key);
                         } else if left && rec.state == crate::journal::State::Queued {
-                            match crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || self.engine.writable(&key.id)) {
-                                Ok(()) => to_remove.push(key),
+                            let writable = || self.engine.writable(&key.id).and_then(|()| self.engine.private_storage(&key.id));
+                            match crate::sealed_vault::within_scope_opt(key.scope.as_deref(), writable) {
+                                Ok(_) => to_remove.push(key),
+                                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => { gone.insert(key); }
                                 Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
                             }
                         }
@@ -1025,6 +1028,7 @@ impl Service {
             };
             for record in ready_in_scope {
                 let key = RunKey::new(scope.clone(), &record.id);
+                if gone.contains(&key) { continue; }
                 let caller = record.invocation.parent.clone();
                 let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
                     let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {

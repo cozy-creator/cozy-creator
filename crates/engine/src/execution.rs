@@ -216,7 +216,8 @@ pub(crate) struct Engine {
     /// preventing concurrent async journal ops from slipping past `flush_journal()` (`cl-1495`).
     retiring_projects: Mutex<HashSet<String>>,
     /// Held while a run takes object references, and while unneeded roots are released.
-    pub(crate) object_custody: Mutex<()>,
+    /// Whose object references and roots are held as they are now: a project, or None for the machine's own (`hold_objects`).
+    custody: (Mutex<HashSet<Option<String>>>, Condvar),
     /// Each supervised attempt's stop.
     active: Mutex<HashMap<RunKey, Halt>>,
     /// Processes whose exit is watched for.
@@ -371,6 +372,15 @@ fn stop_preparation(
     Ok((record, prep_stop, halt))
 }
 
+/// See `Engine::hold_objects`.
+pub(crate) struct Custody<'a>(&'a Engine, Option<String>);
+impl Drop for Custody<'_> {
+    fn drop(&mut self) {
+        self.0.custody.0.lock().unwrap().remove(&self.1);
+        self.0.custody.1.notify_all();
+    }
+}
+
 type Halt = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// How long the clean-up a lock owed waits for its stopped runs' threads to end (cl-1064); past it, Calcifer asks again.
 const ENDED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -480,7 +490,7 @@ impl Engine {
             private_roots: Mutex::default(),
             gone: Mutex::default(),
             retiring_projects: Mutex::default(),
-            object_custody: Mutex::new(()),
+            custody: Default::default(),
             active: Mutex::new(HashMap::new()),
             watched: Mutex::default(),
             owned: Watched::default(),
@@ -1373,6 +1383,15 @@ impl Engine {
             if let Err(error) = self.forget_project(&project, "machine") { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
         }
     }
+    /// The current project's, or the machine's own, while a run takes object references or unneeded roots are released: one project's
+    /// folder may take long, and stops no other's.
+    pub(crate) fn hold_objects(&self) -> Custody<'_> {
+        let project = crate::private_io::current().map(|scope| scope.project_id);
+        let (held, freed) = &self.custody;
+        let mut held = freed.wait_while(held.lock().unwrap(), |held| held.contains(&project)).unwrap();
+        held.insert(project.clone());
+        Custody(self, project)
+    }
     /// Keeps `objects` from the store's eviction while this machine runs, until the next sweep
     /// judges them again (`Objects::sweep`). Called once the journal names them.
     pub(crate) fn root_objects(&self, objects: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
@@ -1753,8 +1772,9 @@ impl Engine {
         self.notify_activity();
         Ok(())
     }
+    /// None yet for who asks no folder, if it's in one (`private_journal::for_all`): the run ended since they read it.
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        self.read_journal(|j| j.public_terminal(id))
+        self.read_journal(|j| j.public_terminal(id)).or_else(|error| if crate::private_journal::lacks(&error) { Ok(None) } else { Err(error) })
     }
     pub(crate) fn bind_native_output_for(
         &self,
@@ -2204,19 +2224,26 @@ impl Engine {
     }
 
     /// Reserve only this workspace's interrupted preparations. Selection and reservation share
-    /// one lock so concurrent registration probes cannot start duplicate preparation threads.
+    /// one lock so concurrent registration probes cannot start duplicate preparation threads. What each asked for is in the project's
+    /// folder, which may take long, so that is read without the lock.
     pub(crate) fn interrupted_for(&self, project_id: Option<&str>) -> io::Result<Vec<(String, String, Vec<u8>)>> {
         let scope = self.current_vault_scope();
+        let key = |id: &str| RunKey::new(scope.clone(), id);
+        let ids: Vec<String> = {
+            let mut owned = self.owned.lock();
+            let mut ids = self.read_journal(|j| j.interrupted_ids(project_id))?;
+            let ended = self.unwritten_ends.lock().unwrap();
+            ids.retain(|id| !owned.contains(&key(id)) && !ended.contains_key(&key(id)));
+            owned.extend(ids.iter().map(|id| key(id)));
+            ids
+        };
+        let runs = self.read_journal(|j| j.interrupted(&ids));
+        // One that was canceled meanwhile, or can't be read, is nobody's again.
+        let read: HashSet<&str> = runs.iter().flatten().map(|(id, _, _)| id.as_str()).collect();
         let mut owned = self.owned.lock();
-        let mut runs = self.read_journal(|j| j.interrupted_for(project_id))?;
-        let ended = self.unwritten_ends.lock().unwrap();
-        runs.retain(|(id, _, _)| {
-            let key = RunKey::new(scope.clone(), id);
-            !owned.contains(&key) && !ended.contains_key(&key)
-        });
-        drop(ended);
-        owned.extend(runs.iter().map(|(id, _, _)| RunKey::new(scope.clone(), id)));
-        Ok(runs)
+        for id in ids.iter().filter(|id| !read.contains(id.as_str())) { owned.remove(&key(id)); }
+        drop(owned);
+        runs
     }
 
     /// The child preparations a restart interrupted in `project_id`, which just opened, end (`Journal::interrupt_preparations`).
@@ -3838,18 +3865,24 @@ impl Engine {
         kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes))
     }
 
+    /// Whether a write of run `id` was refused with `error` because its project's folder is gone, which may come back.
+    pub(crate) fn folder_gone(&self, id: &str, error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::PermissionDenied && self.private_storage(id).is_err()
+    }
+
     /// Whether run `key` ended, its processes too, and only its record doesn't say so yet: it holds nothing any more.
     pub(crate) fn ended_unwritten(&self, key: &RunKey) -> bool {
         self.unwritten_ends.lock().unwrap().get(key).is_some_and(|(_, processes)| all_ended(processes))
     }
 
-    /// Keeps how run `key` ended while `processes` still have to end or if the journal didn't take it now, else forgets it.
+    /// Keeps how run `key` ended while `processes` still have to end, if the journal didn't take it now or if its project's folder is
+    /// gone, which may come back; else forgets it.
     fn keep_end<T>(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>, written: io::Result<T>) -> io::Result<T> {
-        let mut ends = self.unwritten_ends.lock().unwrap();
         let keeps = match &written {
             Ok(_) => !processes.is_empty(),
-            Err(error) => crate::journal::unwritten(error),
+            Err(error) => crate::journal::unwritten(error) || self.folder_gone(&key.id, error),
         };
+        let mut ends = self.unwritten_ends.lock().unwrap();
         if keeps { ends.insert(key.clone(), (outcome, processes)) } else { ends.remove(key) };
         written
     }
@@ -3878,7 +3911,7 @@ impl Engine {
     /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
     pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
         self.flush_journal();
-        let _custody = self.object_custody.lock().unwrap();
+        let _custody = self.hold_objects();
         let prior = self.get_public(actor, request_id).ok();
         let result_paths: Vec<String> = prior
             .as_ref()
@@ -3931,7 +3964,7 @@ impl Engine {
         id: &str,
     ) -> io::Result<crate::journal::DeleteLeaseOutcome> {
         let now_ms = crate::machine::lifecycle::now_ms();
-        let _custody = self.object_custody.lock().unwrap();
+        let _custody = self.hold_objects();
         let outcome = self.with_journal(|j| j.delete_artifact_lease(id, actor, now_ms))?;
         if let crate::journal::DeleteLeaseOutcome::Deleted {
             sha256,
@@ -3955,7 +3988,7 @@ impl Engine {
 
     /// Drops `native_outputs` rows belonging to the released/expired actor whose tree contains the
     /// released digest, and queues their manifests for retirement when the digest itself is being
-    /// unlinked globally. Caller MUST hold `self.object_custody` and MUST NOT hold `self.journal`.
+    /// unlinked globally. Caller MUST hold `self.hold_objects()` and MUST NOT hold `self.journal`.
     fn retire_matching_native_outputs(
         &self,
         purged: &mut crate::journal::PurgedExecution,
@@ -3995,7 +4028,7 @@ impl Engine {
     }
 
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
-    /// journal purge. Caller MUST hold `self.object_custody`.
+    /// journal purge. Caller MUST hold `self.hold_objects()`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
         let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
@@ -5433,6 +5466,86 @@ pub(crate) mod tests {
             assert!(others.is_err(), "another was answered too: {others:?}");
         });
         assert_eq!(ask().unwrap(), State::Failed);
+    }
+
+    /// Many wait in a mount that never answers, and never return. The folder is mounted anew at the same path, and requests are answered.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_mounted_again_answers_requests() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let ended = goes_in(&engine, "ended", &project_open(&project, &was, 1));
+        ends(&engine, &ended);
+        let marker = was.join(api::machine::LOCAL_PRIVATE_MARKER);
+        let held = fs::read(&marker).unwrap();
+        let ask = |engine: &Engine, ended: &str| crate::private_io::within_http(None, || engine.get(ended).map(|run| run.state));
+        let silent = Silent::at(&was);
+        for _ in 0..crate::private_io::UNANSWERED_REQUESTS {
+            let (engine, ended) = (engine.clone(), ended.clone());
+            std::thread::spawn(move || ask(&engine, &ended));
+        }
+        let _waiting = silent.looked();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let next = marker.with_extension("next");
+        fs::write(&next, &held).unwrap();
+        fs::rename(&next, &marker).unwrap();
+        let again: Vec<_> = (0..100).map(|_| ask(&engine, &ended).is_ok()).collect();
+        assert!(again.contains(&true) && again.ends_with(&[true]));
+    }
+
+    /// A request asks for a project's object as its folder goes silent; another asks for one of no project's.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_folder_keeps_nobody_from_their_objects() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let objects = crate::objects::Objects::new(engine.clone());
+        let held = fs::read(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        let digest = |of: &str| format!("sha256:{}", of.repeat(64));
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            threads.spawn(|| crate::private_io::within_http(Some(storage.clone()), || objects.held("actor", &digest("a")).is_ok()));
+            let waiting = silent.looked();
+            let (tell, told) = std::sync::mpsc::channel();
+            let objects = &objects;
+            threads.spawn(move || tell.send(crate::private_io::within_http(None, || objects.held("actor", &digest("b")).is_ok())));
+            let in_time = told.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+            silent.answers(waiting, &held);
+            assert!(in_time, "a request without a project waits for that project's folder");
+        });
+    }
+
+    /// A project's interrupted runs are taken up as its folder goes silent: once, and other projects' runs go on.
+    #[cfg(unix)]
+    #[test]
+    fn taking_up_a_projects_runs_holds_up_nobody() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        engine.accept_runs("actor", vec![accepted_in("run", &storage)], true).unwrap().remove(0).unwrap();
+        engine.owned.lock().clear();
+        let taken_up = || crate::private_io::within(Some(storage.clone()), || engine.interrupted_for(Some(&project)).map(|runs| runs.len()));
+        let taking = || taken_up().unwrap();
+        // What it asked for can't be read: its folder is gone, or the journal fails. The next look has it.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&was, &elsewhere).unwrap();
+        assert_eq!(taken_up().unwrap_or(0), 0);
+        fs::rename(&elsewhere, &was).unwrap();
+        let journal = rusqlite::Connection::open(dir.path().join("engine/executions.sqlite3")).unwrap();
+        journal.execute_batch("ALTER TABLE run_specs RENAME COLUMN spec TO away").unwrap();
+        assert!(taken_up().is_err());
+        journal.execute_batch("ALTER TABLE run_specs RENAME COLUMN away TO spec").unwrap();
+        drop(journal);
+        assert_eq!((taking(), taking()), (1, 0));
+        engine.owned.lock().clear();
+        let (other, theirs) = another_project(&engine, dir.path());
+        let held = fs::read(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let taken = threads.spawn(taking);
+            let waiting = silent.looked();
+            let in_time = others_go_on(threads, &engine, &theirs, &other);
+            silent.answers(waiting, &held);
+            assert_eq!((taken.join().unwrap(), in_time), (1, true));
+        });
     }
 
     /// The engine starts again and a project opens: its unfinished run and what that prepared are in memory from then on.

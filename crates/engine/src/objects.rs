@@ -31,7 +31,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tensorfs::format::ObjectRef;
@@ -463,7 +463,7 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
 }
 
 /// Recomputes live object roots after a purge and updates the store's holds/leases.
-/// Caller MUST hold `engine.object_custody`.
+/// Caller MUST hold `engine.hold_objects()`.
 pub(crate) fn reroot_live(engine: &Engine) -> io::Result<Vec<ObjectRef>> {
     let room = if engine.is_encrypted_fallback() { 0 } else { u64::MAX };
     root(engine, crate::reclaim::TTL, room)
@@ -471,7 +471,7 @@ pub(crate) fn reroot_live(engine: &Engine) -> io::Result<Vec<ObjectRef>> {
 
 /// At the machine's start, before anything is admitted: what must not be evicted is held (`root`).
 pub(crate) fn restore(engine: &Engine) -> io::Result<()> {
-    let _custody = engine.object_custody.lock().unwrap();
+    let _custody = engine.hold_objects();
     let room = if engine.is_encrypted_fallback() { 0 } else { u64::MAX };
     root(engine, crate::reclaim::TTL, room)?;
     Ok(())
@@ -503,8 +503,8 @@ impl Objects {
     }
 
     /// Excludes root release while a Write or an acceptance takes references.
-    pub(crate) fn guard(&self) -> MutexGuard<'_, ()> {
-        self.engine.object_custody.lock().unwrap()
+    pub(crate) fn guard(&self) -> crate::execution::Custody<'_> {
+        self.engine.hold_objects()
     }
 
     /// Renews `objects`, each here, and holds them, so nothing evicts them before their run is
@@ -1200,8 +1200,8 @@ impl Objects {
         &self, actor: &str, parent: &str, file: &Path, object: &ObjectRef,
         after_put: impl FnOnce(), after_keep: impl FnOnce(),
     ) -> io::Result<()> {
-        let _custody = self.guard();
         let scope = self.engine.private_storage(parent)?;
+        let _custody = crate::private_io::within(scope.clone(), || self.guard());
         let key = crate::private_io::within(scope.clone(), || resource_actor(actor));
         let _pin = if scope.is_none() && self.engine.is_encrypted_fallback() {
             self.engine.put_run_object(Some(parent), File::open(file)?, Some(object))?;

@@ -152,7 +152,8 @@ pub(crate) enum Asked {
     Marker,
     Records,
 }
-/// Each that waits keeps a thread of those all requests share. After so many without one answer, the next request is told.
+/// Each that waits keeps a thread of those all requests share. After so many without one answer, the next requests are told; of those one
+/// asks each time their count has doubled, as the folder may be there again for whoever asks anew.
 pub(crate) const UNANSWERED_REQUESTS: usize = 64;
 
 #[derive(Debug)]
@@ -176,10 +177,10 @@ pub(crate) fn asking<T>(what: Asked, folder: &std::path::Path, ask: impl FnOnce(
     {
         let mut unanswered = UNANSWERED.lock().unwrap();
         let unanswered = unanswered.entry(asked.clone()).or_default();
-        if *unanswered >= UNANSWERED_REQUESTS && (HTTP.get() || what == Asked::Opening) {
+        *unanswered += 1;
+        if *unanswered > UNANSWERED_REQUESTS && !unanswered.is_power_of_two() && (HTTP.get() || what == Asked::Opening) {
             return Err(io::Error::other(Silent));
         }
-        *unanswered += 1;
     }
     let answer = ask();
     UNANSWERED.lock().unwrap().remove(&asked);

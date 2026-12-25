@@ -4802,8 +4802,9 @@ impl Pool {
                         g.finish(false, "claim declined");
                     }
                     if let Err(error) = claimed {
-                        // One the journal couldn't take now is sent again once it can (`Submitted::left`). One it won't take fails the run.
-                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() {
+                        // One the journal couldn't take now, or whose project's folder is gone, is sent again once it can (`Submitted::left`).
+                        // One it won't take fails the run.
+                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() && !engine_cb.folder_gone(&run_id, &error) {
                             let _ = crate::sealed_vault::within_optional_scope(scope, || {
                                 let failed = engine_cb.fail_unstarted(&run_id, "scheduler_failed", format!("Couldn't record that this run started: {error}"));
                                 if let Some(calls) = &calls_cb { calls.ended(&run_id); }
@@ -11229,6 +11230,40 @@ mod option_b_pool_tests {
         assert_eq!(engine.get(&run).unwrap().state, State::Running);
         records.full(false);
         machine.comes_to(&run, State::Completed);
+    }
+
+    /// cl-1529: a project's folder goes as its run renders, or while its run waits in line. Other runs get the GPU all the same, and
+    /// nothing is tried over and over. Once the folder is back, the run that rendered ends as failed, since its outputs had nowhere to go, and
+    /// the one that waited renders.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_gone_with_a_run_keeps_no_other_off_the_gpu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for renders in [true, false] {
+            let machine = OneGpu::new();
+            let engine = &machine.service.engine;
+            let held = Arc::new(AtomicBool::new(!renders));
+            let holds = held.clone();
+            machine.service.hold_while(move || holds.load(Ordering::Relaxed));
+            let answers = machine.answers.clone();
+            let answer = answers.lock().unwrap();
+            let storage = machine.project("project");
+            let run = machine.asks_in(&storage, "private").unwrap();
+            if renders { machine.comes_to(&run, State::Running); }
+            let elsewhere = machine.dir.path().join("elsewhere");
+            fs::rename(&storage.view_root, &elsewhere).unwrap();
+            drop(answer);
+            held.store(false, Ordering::Relaxed);
+            let next = machine.asks("next", OneGpu::GENERATION);
+            machine.comes_to(&next, State::Completed);
+            let passes = engine.activity_epoch();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let passes = engine.activity_epoch() - passes;
+            assert!(passes < 5, "renders: {renders}: dispatch was woken {passes} times in 300 ms");
+            fs::rename(&elsewhere, &storage.view_root).unwrap();
+            engine.notify_activity();
+            machine.comes_to(&run, if renders { State::Failed } else { State::Completed });
+        }
     }
 
     #[cfg(unix)]

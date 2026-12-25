@@ -2890,14 +2890,21 @@ impl Journal {
         Ok(parked)
     }
 
-    /// The preparing runs a restart interrupted, each with its signer and kept spec.
-    pub(crate) fn interrupted_for(&self, project_id: Option<&str>) -> io::Result<Vec<(String, String, Vec<u8>)>> {
-        let mut statement = self.connection.prepare("SELECT id, actor, spec FROM executions JOIN run_specs ON execution=id WHERE state='queued' AND json_extract(record,'$.waiting_reason')=?1
-            AND ((?2 IS NULL AND json_extract(invocation,'$.local_private.project_id') IS NULL) OR json_extract(invocation,'$.local_private.project_id')=?2) ORDER BY id").map_err(db_error)?;
-        let rows = statement.query_map(params![PREPARING, project_id], |row| Ok((row.get::<_, i64>(0)?.to_string(), row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+    /// The preparing runs of a project, or of none, that a restart interrupted.
+    pub(crate) fn interrupted_ids(&self, project_id: Option<&str>) -> io::Result<Vec<String>> {
+        let mut statement = self.connection.prepare("SELECT id FROM executions JOIN run_specs ON execution=id WHERE state='queued' AND json_extract(record,'$.waiting_reason')=?1
+            AND json_extract(invocation,'$.local_private.project_id') IS ?2 ORDER BY id").map_err(db_error)?;
+        let rows = statement.query_map(params![PREPARING, project_id], |row| Ok(row.get::<_, i64>(0)?.to_string())).map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    /// Those of `ids` that still wait to be prepared, each with its signer and kept spec.
+    pub(crate) fn interrupted(&self, ids: &[String]) -> io::Result<Vec<(String, String, Vec<u8>)>> {
+        let mut find = self.connection.prepare("SELECT actor, spec FROM executions JOIN run_specs ON execution=id WHERE id=?1 AND state='queued' AND json_extract(record,'$.waiting_reason')=?2").map_err(db_error)?;
         let mut ready = Vec::new();
-        for row in rows {
-            let (id, actor, body) = row.map_err(db_error)?;
+        for id in ids {
+            let row: Option<(String, Vec<u8>)> = find.query_row(params![id, PREPARING], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(db_error)?;
+            let (id, Some((actor, body))) = (id.clone(), row) else { continue };
             match read_payload(&self.connection, &id, "spec", &body) {
                 Ok(body) => ready.push((id, actor, body)),
                 Err(error) if private_journal::lacks(&error) => {}
