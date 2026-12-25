@@ -3,7 +3,7 @@
 //! never becomes a plaintext fallback directory.
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, Read},
     path::PathBuf,
@@ -26,7 +26,15 @@ struct Verified {
     store: Mutex<Option<Arc<Store>>>,
     records: Mutex<Option<Arc<Records>>>,
     roots: Mutex<crate::storage::Roots>,
+    unfinished: Mutex<Unfinished>,
 }
+
+/// The records of a project's unfinished runs, which everybody asks for: read here, not in its folder, which may never answer. By
+/// their context, each by its payload's name (`private_journal`): only the machine journal says which is the run's, and one it
+/// doesn't name is never read. The one before is kept too, for as long as the journal may still name it.
+type Unfinished = HashMap<String, Vec<(String, Payload)>>;
+/// A payload, and whether it's the one its row names (`private_journal::newest`).
+pub(crate) type Payload = (Arc<[u8]>, bool);
 
 impl Verified {
     fn records(&self) -> io::Result<Arc<Records>> {
@@ -136,7 +144,53 @@ fn denied() -> io::Error {
     )
 }
 
+/// How many have asked for each of a project's in its folder since that last answered anybody.
+static UNANSWERED: Mutex<BTreeMap<(Asked, PathBuf), usize>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Asked {
+    Opening,
+    Marker,
+    Records,
+}
+/// Each that waits keeps a thread of those all requests share. After so many without one answer, the next request is told.
+pub(crate) const UNANSWERED_REQUESTS: usize = 64;
+
+#[derive(Debug)]
+struct Silent;
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This project's folder isn't answering. Check the drive it's on; its runs go on once it answers.")
+    }
+}
+impl std::error::Error for Silent {}
+pub(crate) fn silent(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Silent>())
+}
+pub(crate) fn silent_again(error: &io::Error) -> Option<io::Error> {
+    silent(error).then(|| io::Error::new(error.kind(), Silent))
+}
+
+/// `ask`, which waits for `what` in `folder` for as long as that takes; a request isn't let in where many already do (`Silent`).
+pub(crate) fn asking<T>(what: Asked, folder: &std::path::Path, ask: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let asked = (what, folder.to_owned());
+    {
+        let mut unanswered = UNANSWERED.lock().unwrap();
+        let unanswered = unanswered.entry(asked.clone()).or_default();
+        if *unanswered >= UNANSWERED_REQUESTS && (HTTP.get() || what == Asked::Opening) {
+            return Err(io::Error::other(Silent));
+        }
+        *unanswered += 1;
+    }
+    let answer = ask();
+    UNANSWERED.lock().unwrap().remove(&asked);
+    answer
+}
+
 fn marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
+    asking(Asked::Marker, &descriptor.view_root, || read_marker(descriptor))
+}
+
+fn read_marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
     if descriptor.project_id.is_empty()
         || descriptor.project_id.len() > 256
         || descriptor.project_id.chars().any(char::is_control)
@@ -181,7 +235,8 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
+/// The scope `descriptor`'s project is open in here. Its folder isn't asked: it may be locked since.
+fn open_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
     let verified = VERIFIED
         .lock()
         .unwrap()
@@ -193,6 +248,48 @@ fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>>
     if descriptor.generation == 0 || descriptor.generation > verified.descriptor.generation {
         return Err(denied());
     }
+    Ok(verified)
+}
+
+/// What a run's `descriptor` names, as it's open here, for what asks nothing of its folder; what does looks there itself.
+pub(crate) fn as_opened(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateStorage> {
+    Ok(open_scope(descriptor)?.descriptor.clone())
+}
+
+/// `payload`, under `context`, is what the name `name` reads as: an unfinished run's record.
+pub(crate) fn keep_unfinished(descriptor: &LocalPrivateStorage, context: &str, name: &str, payload: Payload) {
+    let Ok(scope) = open_scope(descriptor) else { return };
+    let mut unfinished = scope.unfinished.lock().unwrap();
+    let kept = unfinished.entry(context.to_owned()).or_default();
+    kept.drain(..kept.len().saturating_sub(1));
+    kept.push((name.to_owned(), payload));
+}
+
+/// The payload `name` under `context`, if it's kept here.
+pub(crate) fn unfinished(descriptor: &LocalPrivateStorage, context: &str, name: &str) -> io::Result<Option<Payload>> {
+    let scope = open_scope(descriptor)?;
+    let unfinished = scope.unfinished.lock().unwrap();
+    Ok(unfinished.get(context).and_then(|kept| kept.iter().find(|(kept, _)| kept == name)).map(|(_, payload)| payload.clone()))
+}
+
+/// No row names the payload `name`: its write failed.
+pub(crate) fn not_written(descriptor: &LocalPrivateStorage, name: &str) {
+    if let Ok(scope) = open_scope(descriptor) {
+        scope.unfinished.lock().unwrap().values_mut().for_each(|kept| kept.retain(|(kept, _)| kept != name));
+    }
+}
+
+/// The run whose record `context` is ended, and the journal says so.
+pub(crate) fn finished(project_id: &str, context: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(scope) = scope {
+        scope.unfinished.lock().unwrap().remove(context);
+    }
+}
+
+fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
+    let verified = open_scope(descriptor)?;
+    crate::private_journal::may_ask()?;
     let current = marker(&verified.descriptor)?;
     if digest(&current.token) != verified.token_hash {
         return Err(denied());
@@ -247,6 +344,7 @@ pub(crate) fn register(
                 store: Mutex::new(None),
                 records: Mutex::new(None),
                 roots: Mutex::default(),
+                unfinished: Mutex::default(),
             }),
         );
         return Ok(true);
@@ -351,6 +449,11 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
                 if unfinished()? { records.keep()?; }
                 // Its last run may have ended, and let go, just before there was anything to let go.
                 if !unfinished()? { records.let_go(); }
+                let runs = engine.read_journal(|journal| journal.unfinished_records(&descriptor.project_id))?;
+                for submission in crate::private_journal::keep_unfinished(runs).into_iter().filter(|run| !run.preparation_id.is_empty()) {
+                    // Kept by the engine once read (`RunTable`); one that can't be is that run's own trouble.
+                    let _ = within(Some(scope.descriptor.clone()), || engine.preparation(&submission.actor, &submission.preparation_id));
+                }
             }
             Ok(())
         };

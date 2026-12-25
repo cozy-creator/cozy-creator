@@ -1330,8 +1330,7 @@ impl Service {
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
-        let scope = self.engine.private_storage(&record.id)?;
-        crate::private_io::within(scope, || self.plan_scoped(pool, record))
+        crate::private_io::within(Engine::project_of(record)?, || self.plan_scoped(pool, record))
     }
     fn plan_scoped(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
         let invocation = &record.invocation;
