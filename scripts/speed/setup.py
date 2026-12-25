@@ -5,7 +5,7 @@ if not os.environ.get("NOFILM"):
   for name, plain in (("film", PLAIN), *((("plain", True),) if os.environ.get("PLAIN") else ())):
       p = h.project(name, plain); fill(h, p, d)
 for name in os.environ.get("DROPS", "drops dropsh").split("+"):
-    p = h.project(name, plain=name == "plainp"); h.cozy("apply", "-f", "-", cwd=p, stdin=json.dumps({"pic": {"kind": "image", "takes": [{"file": str(d/"set_1.png")}]}, "pic2": {"kind": "image", "takes": [{"file": str(d/"set_2.png")}]}, "vid": {"kind": "video", "takes": [{"file": str(d/"clip_1.mp4")}]}, "old": {"kind": "image", "takes": [{"file": str(d/"set_3.png")}]}, "note": {"kind": "text", "text": "A street in the rain."}, **{f"draft_{i}": {"kind": "image", "flux.3-klein/image": {"prompt": f"a studio portrait, 35mm film, shot {i}"}} for i in range(4)}}))
+    p = h.project(name, plain=name == "plainp"); h.cozy("apply", "-f", "-", cwd=p, stdin=json.dumps({"pic": {"kind": "image", "takes": [{"file": str(d/"set_1.png")}]}, "pic2": {"kind": "image", "takes": [{"file": str(d/"set_2.png")}]}, "vid": {"kind": "video", "takes": [{"file": str(d/"clip_1.mp4")}]}, "old": {"kind": "image", "takes": [{"file": str(d/"set_3.png")}]}, "note": {"kind": "text", "text": "A street in the rain."}, **{f"draft_{i}": {"kind": "image", "flux.3-klein/image": {"prompt": f"a studio portrait, 35mm film, shot {i}", **({"rewriter": "off"} if i else {})}} for i in range(4)}}))
 small = h.project("small", PLAIN); h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({f"s_{i}": {"kind": "image", "takes": [{"file": str(d/f"set_{i}.png")}]} for i in range(6)}))
 # Every thumbnail made before anything is measured: a person's project has them.
 time.sleep(5); prev = None

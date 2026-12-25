@@ -103,7 +103,7 @@ class Page:
         s.p.on("console", lambda m: m.type == "error" and s.bad.append(m.text[:300])); s.p.on("pageerror", lambda e: (s.bad.append(str(e)[:300]), len(s.bad) < 4 and print("pageerror", str(getattr(e, "stack", e))[:700], flush=True)))
         s.cdp = s.ctx.new_cdp_session(s.p); s.cdp.send("Network.enable"); s.cdp.send("Performance.enable")
         s.live = {}
-        def sent(e): s.live[e["requestId"]] = r = dict(m=e["request"]["method"], u=e["request"]["url"].split("/", 3)[-1], at=e["wallTime"]*1000, ts=e["timestamp"], type=e.get("type"), body=(e["request"].get("postData") or "")[:200]); s.reqs.append(r)
+        def sent(e): s.live[e["requestId"]] = r = dict(m=e["request"]["method"], u=e["request"]["url"].split("/", 3)[-1], at=e["wallTime"]*1000, ts=e["timestamp"], type=e.get("type"), body=(e["request"].get("postData") or "")[:900]); s.reqs.append(r)
         def got(e):
             if r := s.live.get(e["requestId"]): r.update(status=e["response"]["status"], cached=e["response"].get("fromDiskCache", False))
         def end(e):
