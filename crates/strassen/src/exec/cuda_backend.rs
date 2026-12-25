@@ -2006,9 +2006,7 @@ impl LiveExecBackend {
         })
     }
 
-    /// Live state in host memory would cross the bus at every step. So when the GPU has no `len`
-    /// bytes for what `make` does, idle tensors but `in_use` leave first, then the working memory and
-    /// the graphs that the next step makes again.
+    /// What `make` does with `len` bytes of the GPU's memory, once there is [room for them](Self::making_room).
     #[cfg(feature = "cuda")]
     fn with_room_for_state<T>(
         &mut self,
@@ -2017,28 +2015,79 @@ impl LiveExecBackend {
         mut make: impl FnMut(&mut Self, &CudaEngineInner) -> crate::Result<T>,
     ) -> crate::Result<T> {
         let engine = Arc::clone(&self.engine);
-        let mut full = 0;
-        loop {
+        self.making_room(len as u64, in_use, |be| {
             let cuda = engine.cuda_inner()?;
             cuda.bind_thread_context()?;
-            let tried = {
-                let _exec_guard = cuda.lock_exec_stream();
-                make(self, cuda)
-            };
-            full += 1;
-            match tried {
-                Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) if full == 1 => {
-                    let none = BTreeSet::new();
-                    if let Err(error) = self.move_idle_tensors(len as u64, &none, in_use, &mut 0) {
-                        tracing::warn!("idle tensors stay on the GPU: {error}");
-                    }
-                }
-                Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) if full == 2 => {
-                    self.reclaim_idle_scratch(len);
-                }
-                tried => return tried,
+            let _exec_guard = cuda.lock_exec_stream();
+            make(be, cuda)
+        })
+    }
+
+    /// Live state in host memory would cross the bus at every step. So as long as the GPU has no `len` bytes for what
+    /// `make` does, others leave first: idle tensors but `in_use`, then the working memory and the graphs that the next
+    /// step makes again, then weights, unread longest first. Those of the models that the last step read leave only if
+    /// host memory has no room for the state either.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn making_room<T>(
+        &mut self,
+        len: u64,
+        in_use: &BTreeSet<u64>,
+        mut make: impl FnMut(&mut Self) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let mut moved = false;
+        loop {
+            let tried = make(self);
+            if !matches!(tried, Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. })) {
+                return tried;
             }
+            if !std::mem::replace(&mut moved, true) {
+                if let Err(error) = self.move_idle_tensors(len, &BTreeSet::new(), in_use, &mut 0) {
+                    tracing::warn!("idle tensors stay on the GPU: {error}");
+                }
+                continue;
+            }
+            let (lacking, scratch) = (self.beyond_free(len), self.idle_scratch_bytes());
+            self.reclaim_idle_scratch(lacking as usize);
+            if self.idle_scratch_bytes() < scratch {
+                continue;
+            }
+            // Beside tensors that pass the limit by themselves, no weight helps.
+            let tensors = self.tensor_store.resident_tensor_bytes().saturating_add(len);
+            if self.memory_limit().is_some_and(|limit| tensors > limit) {
+                return tried;
+            }
+            let stay = match self.tensor_store.has_host_ram_for(len) {
+                true => self.slots_read_last(),
+                false => BTreeSet::new(),
+            };
+            let freed = self.idle_weights_leave(lacking, |(slot, _)| stay.contains(slot));
+            if freed == 0 {
+                return tried;
+            }
+            tracing::info!("{freed} B of weights left the card, as {len} B of live state had no room");
         }
+    }
+
+    /// The models whose weights the last step read.
+    fn slots_read_last(&self) -> BTreeSet<String> {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            return state.pinned.slots_read_last();
+        }
+        self.cpu_pinned.slots_read_last()
+    }
+
+    /// Weights leave, unread longest first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
+    fn idle_weights_leave(&mut self, bytes: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            let victims = state.pinned.idle_victims(bytes, stays);
+            let (removed, freed) = self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
+            return self.count_evicted(removed, freed);
+        }
+        let victims = self.cpu_pinned.idle_victims(bytes, stays);
+        let (removed, freed) = self.cpu_pinned.evict_where(|key| victims.contains(key));
+        self.count_evicted(removed.len(), freed)
     }
 
     /// Planner-owned Q1 Option-B host-RAM tier admission BEFORE `Ready`: when persistent request
@@ -9938,16 +9987,7 @@ impl ExecBackend for LiveExecBackend {
             let mut of_its_slot = read.range((key.0.clone(), String::new())..);
             read.contains_key(key) || of_other_models && of_its_slot.next().is_some_and(|((slot, _), _)| *slot == key.0)
         };
-        let lacking = lacking - moved;
-        #[cfg(feature = "cuda")]
-        if let Some(state) = self.cuda_state.as_ref() {
-            let victims = state.pinned.idle_victims(lacking, stays);
-            let (removed, freed) = self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
-            return moved + self.count_evicted(removed, freed);
-        }
-        let victims = self.cpu_pinned.idle_victims(lacking, stays);
-        let (removed, freed) = self.cpu_pinned.evict_where(|key| victims.contains(key));
-        moved + self.count_evicted(removed.len(), freed)
+        moved + self.idle_weights_leave(lacking - moved, stays)
     }
 
     fn measured(&self, short: Shortage) -> Shortage {
@@ -10583,6 +10623,8 @@ impl LiveExecBackend {
                 self.engine.destroy_graph_slots(&retired);
             }
             retire_graphs(&self.engine, state, false);
+            state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
+            state.warm_graph_fast_paths.clear();
             self.stats.resident_pinned_bytes = state.pinned.total_bytes();
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
         }

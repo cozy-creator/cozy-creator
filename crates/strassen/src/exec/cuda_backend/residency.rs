@@ -106,6 +106,13 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         self.entries.get_mut(key).map(|entry| entry.last_read = self.steps).is_some()
     }
 
+    pub(super) fn slots_read_last(&self) -> BTreeSet<String> {
+        // Some steps read no weights.
+        let last = self.entries.values().map(|entry| entry.last_read).max();
+        let read = self.entries.iter().filter(|(_, entry)| Some(entry.last_read) == last);
+        read.map(|((slot, _), _)| slot.clone()).collect()
+    }
+
     // A slab remains allocated until the last slice drops. Retire all its keys in one
     // operation, then let prepare restage only the siblings still needed by the new plan.
     // Returning every retired key also invalidates any graph referencing a sibling.
@@ -442,6 +449,16 @@ mod tests {
         assert_eq!(cache.bytes_beside(&BTreeMap::from([(wkey("k"), ())])), 3 + 4 + 2);
     }
 
+    fn budget() -> HardwareBudget {
+        HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        }
+    }
+
     /// Three layers with a weight of `width` squared each, `slot`'s `name`.0 to `name`.2, their plans and an input.
     fn three_layers(slot: &str, name: &str, width: usize) -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
         let mut gb = GraphBuilder::new();
@@ -454,15 +471,18 @@ mod tests {
         }
         gb.mark_output(x);
         let g = gb.finish().unwrap();
-        let b = HardwareBudget {
-            usable_vram_bytes: 64 << 20,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 1.0,
-        };
-        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap();
         let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 16 * width])]);
+        (g, ladder, inputs)
+    }
+
+    fn without_weights() -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
+        let g = Net::record(&[("x", TensorDesc::contiguous([4, 16], DType::F32))], &MemoryWeightResolver::new(), |net, ins| {
+            net.scale(ins[0], 2.0)
+        })
+        .unwrap();
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap();
+        let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 256])]);
         (g, ladder, inputs)
     }
 
@@ -593,6 +613,59 @@ mod tests {
     }
 
     #[test]
+    fn weights_leave_before_live_state_does_and_a_running_models_only_before_an_error() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        let steps = [("other", "a"), ("model", "a"), ("model", "b")].map(|(slot, name)| {
+            for b in 0..3 {
+                be.insert_weight_f32(slot, format!("{name}.{b}"), &vec![1.0; 256]);
+            }
+            three_layers(slot, name, 16)
+        });
+        for (graph, ladder, inputs) in &steps {
+            OomStepDownRunner::run(graph, ladder, &mut be, inputs).unwrap();
+        }
+        // All working memory leaves before a weight does.
+        let without_scratch = be.making_room(1024, &BTreeSet::new(), |be| match be.idle_scratch_bytes() {
+            0 => Ok(be.resident_pinned_weight_count()),
+            held => Err(crate::Error::OutOfMemory(format!("{held} B of scratch"))),
+        });
+        assert_eq!(without_scratch.unwrap(), 9);
+        // A card that has room once only so many weights are on it.
+        let state_beside = |be: &mut LiveExecBackend, weights: usize| {
+            be.making_room(1024, &BTreeSet::new(), |be| match be.resident_pinned_weight_count() {
+                held if held > weights => Err(crate::Error::OutOfMemory(format!("{held} weights"))),
+                held => Ok(held),
+            })
+        };
+        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(1024 + 64));
+        assert_eq!(state_beside(&mut be, 7).unwrap(), 7);
+        // A step without weights doesn't change which model ran last.
+        let (graph, ladder, input) = without_weights();
+        OomStepDownRunner::run(&graph, &ladder, &mut be, &input).unwrap();
+        assert!(state_beside(&mut be, 5).is_err(), "it goes to host memory, which has room");
+        assert_eq!(be.resident_pinned_weight_count(), 6);
+
+        // Now host memory has none, and an idle tensor stays where it is.
+        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(0));
+        let idle = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
+        assert_eq!(state_beside(&mut be, 4).unwrap(), 4);
+        assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
+        // The last step's own weights are the last to go.
+        let loaded = be.stats().pinned_bytes_uploaded_total;
+        let (graph, ladder, inputs) = &steps[2];
+        OomStepDownRunner::run(graph, ladder, &mut be, inputs).unwrap();
+        assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
+        // None goes for state that the limit has no room for beside the tensors there are.
+        be.config.oom_limit_bytes = Some(1024 + 63);
+        assert!(state_beside(&mut be, 0).is_err());
+        assert_eq!(be.resident_pinned_weight_count(), 4);
+        be.config.oom_limit_bytes = None;
+        assert_eq!(state_beside(&mut be, 0).unwrap(), 0);
+        be.release_tensor(&idle).unwrap();
+    }
+
+    #[test]
     fn only_the_weights_unread_longest_leave_and_only_as_many_as_lack_room() {
         // As large as two pages, so that the planner rounds nothing up.
         const WEIGHT: u64 = 4 << 20;
@@ -636,14 +709,7 @@ mod tests {
                 |net, ins| net.linear(name, ins[0], 16),
             )
             .unwrap();
-            let b = HardwareBudget {
-                usable_vram_bytes: 64 << 20,
-                vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
-                steps: 1,
-                block_compute_ms_hint: 1.0,
-            };
-            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap().plans.remove(0);
+            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap().plans.remove(0);
             let i = BTreeMap::from([(g.inputs[0], vec![0u8; rows * 16 * 4])]);
             (g, p, i)
         };
