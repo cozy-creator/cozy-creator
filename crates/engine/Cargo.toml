@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["wasm"]
-# Detached sandboxed `.wasm` workflow execution (`WORKFLOWS_V1`) via `cozy-wasm-host`.
+# In-process sandboxed `.wasm` package execution (`cozy:package@0.3.0`) via `cozy-wasm-host`.
 wasm = ["cozy-wasm-host/wasm"]
 
 [dependencies]

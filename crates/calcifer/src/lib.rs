@@ -37,6 +37,7 @@ mod outputs;
 mod owed;
 mod packages_store;
 mod page;
+pub use page::notices;
 mod placement;
 mod plan;
 mod prefetch;
@@ -60,7 +61,6 @@ mod toolbox;
 mod took;
 mod update;
 mod vlm;
-mod workflows;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},

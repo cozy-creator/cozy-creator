@@ -139,9 +139,6 @@ fn routes() -> Router<Machine> {
         .route(path::PAIR_OFFER, post(pair_offer).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::PAIR_CLAIM, post(pair_claim).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::PAIR_LEAVE, post(pair_leave))
-        .route(path::WORKFLOWS, post(create_workflow).layer(DefaultBodyLimit::max(48 << 20)).get(list_workflows))
-        .route(path::WORKFLOW, get(get_workflow).delete(cancel_workflow))
-        .route(path::WORKFLOW_OUTPUT, get(get_workflow_output))
         .route(path::HEALTH, get(health))
         .fallback(|| async { Refusal::from(Error::not_found("route_not_found", "this machine serves no such path")) })
         .method_not_allowed_fallback(|| async {
@@ -183,8 +180,14 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
             let runs = m.runs.clone();
             let scope = descriptor.clone();
             let vault_scope = crate::sealed_vault::current_scope();
-            tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(Some(scope.clone()), || {
+            tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope.clone(), || crate::private_io::within(Some(scope.clone()), || {
                 runs.service.engine.reconcile()?;
+                if let Some(pool) = runs.service.pool() {
+                    let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
+                        &runs.service.engine,
+                        vault_scope.as_deref(),
+                    );
+                }
                 crate::runs::resume_private(&runs, &scope.project_id)
             }))).await.map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
                 .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
@@ -200,15 +203,13 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         let headers = request.headers().clone();
         return crate::private_io::request(descriptor, close_private(State(m), headers)).await.into_response();
     }
-    // A private scope is data execution, never software updates, pairing, detached global workflows, or global machine log access.
+    // A private scope is data execution, never software updates, pairing, or global machine log access.
     if rest.starts_with("logs/")
         || rest.starts_with("pair/")
         || rest == "keepalive"
         || rest == "evict"
         || rest == "scheduler/replay"
         || rest.starts_with("scheduler/")
-        || rest == "workflows"
-        || rest.starts_with("workflows/")
         || (rest == "runs" && request.method() != axum::http::Method::GET)
     {
         return Refusal::from(Error::forbidden("private_storage_operation", "this operation is not part of private project execution")).into_response();
@@ -249,6 +250,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
         if let Some(pool) = runs.service.pool() {
             if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {error}"); }
         }
+        runs.purge_private_wasm_memo(&project);
         Ok(())
     }).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -279,6 +281,7 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
             })?;
+            runs.purge_private_wasm_memo(&project);
         }
         // Done: the births kept for the view go with it.
         crate::private_io::forget_births(&gone.view);
@@ -296,6 +299,7 @@ async fn close_private(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     m.call(move |runs| {
         runs.service.engine.assert_private_idle(&descriptor.project_id).map_err(|_| Error::conflict("private_storage_busy", "private execution or output finalization is still active"))?;
         if let Some(pool) = runs.service.pool() { pool.close_private_namespace(&descriptor).map_err(|_| Error::conflict("private_storage_busy", "a private executor is still exiting"))?; }
+        runs.purge_private_wasm_memo(&descriptor.project_id);
         runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| Error::conflict("private_storage_busy", "private output custody is still active"))?;
         crate::private_io::close(&descriptor, &actor).map_err(|_| Error::conflict("private_storage_busy", "private input/output handles are still in use"))
     }).await?;
@@ -1283,6 +1287,12 @@ async fn unlock_vault_scope(
                 crate::sealed_vault::within_scope(scope.clone(), || {
                     let _ = runs.service.engine.reconcile();
                     let _ = crate::objects::restore(&runs.service.engine);
+                    if let Some(pool) = runs.service.pool() {
+                        let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
+                            &runs.service.engine,
+                            Some(scope.as_str()),
+                        );
+                    }
                     let _ = runs.restore_warm_sets();
                     let _ = crate::runs::resume(runs);
                 });
@@ -1349,6 +1359,7 @@ async fn lock_vault_scope(
                         Error::internal("vault_lock_failed", e.to_string())
                     }
                 })?;
+            runs.purge_vault_wasm_memo(&scope);
             runs.service.engine.notify_activity();
             crate::activity::status_changed();
             Ok(resp)
@@ -2190,113 +2201,6 @@ fn span(headers: &HeaderMap) -> Result<(u64, u64, u64), Error> {
     }
 }
 
-/// `POST /v1/workflows`: launch a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
-async fn create_workflow(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    m.require_scope_unlocked(&headers, &caller)?;
-    let request: v1::WorkflowRequest = serde_json::from_slice(&body).map_err(|e| {
-        Error::validation("invalid_request", format!("the workflow request is not JSON: {e}"))
-    })?;
-    let admitted = m.admit()?;
-    let actor = caller.actor;
-    let state = m
-        .call(move |runs| runs.workflows.launch(runs.clone(), actor, request, Some(admitted)))
-        .await?;
-    Ok(json(StatusCode::CREATED, &state))
-}
-
-/// `GET /v1/workflows`: list active and recent detached `.wasm` workflows.
-async fn list_workflows(State(m): State<Machine>, headers: HeaderMap) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    m.require_scope_unlocked(&headers, &caller)?;
-    let actor = caller.actor;
-    let list = m.call(move |runs| Ok(runs.workflows.list(actor))).await?;
-    Ok(json(StatusCode::OK, &list))
-}
-
-/// `GET /v1/workflows/{id}`: current snapshot JSON, or RAM-only SSE stream when
-/// `Accept: text/event-stream` is requested.
-async fn get_workflow(
-    State(m): State<Machine>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    after: Result<Query<After>, QueryRejection>,
-) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    m.require_scope_unlocked(&headers, &caller)?;
-    if !wants_events(&headers) {
-        let actor = caller.actor;
-        let state = m.call(move |runs| runs.workflows.get(actor, &id)).await?;
-        return Ok(json(StatusCode::OK, &state));
-    }
-    let last = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let after = last.unwrap_or(query(after)?.after);
-    let stream = m.runs.workflows.follow(caller.actor, &id, after)?;
-    let events = stream.map(|item| {
-        item.and_then(|ev| {
-            let name = match &ev.kind {
-                v1::WorkflowEventKind::Status { .. } => "status",
-                v1::WorkflowEventKind::Log { .. } => "log",
-                v1::WorkflowEventKind::Progress { .. } => "progress",
-                v1::WorkflowEventKind::Step { .. } => "step",
-                v1::WorkflowEventKind::Output { .. } => "output",
-                v1::WorkflowEventKind::Done { .. } => "done",
-            };
-            Event::default()
-                .id(ev.seq.to_string())
-                .event(name)
-                .json_data(&ev)
-                .map_err(|e| Error::internal("event_unencodable", e.to_string()))
-        })
-    });
-    Ok(sse(m.authority(&caller), followed(&m.identity, events)))
-}
-
-/// `DELETE /v1/workflows/{id}`: cancel workflow, propagate cancellation to active child runs,
-/// and scrub `/dev/shm` intermediates.
-async fn cancel_workflow(
-    State(m): State<Machine>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    m.require_scope_unlocked(&headers, &caller)?;
-    let actor = caller.actor;
-    let state = m.call(move |runs| runs.workflows.cancel(actor, &id)).await?;
-    Ok(json(StatusCode::OK, &state))
-}
-
-/// `GET /v1/workflows/{id}/outputs/{name}`: stream an emitted `.wasm` workflow output with
-/// `Content-Type`, `ETag`, and `Range` support, scoped strictly to callers owning the workflow.
-async fn get_workflow_output(
-    State(m): State<Machine>,
-    Path((id, name)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    m.require_scope_unlocked(&headers, &caller)?;
-    let actor = caller.actor;
-    let snapshot = m
-        .call(move |runs| runs.workflows.open_output(runs, actor, &id, &name))
-        .await?;
-    let tag = format!("\"{}\"", snapshot.rev);
-    snapshot_response(
-        &headers,
-        snapshot,
-        &tag,
-        m.authority(&caller),
-        m.identity.lifecycle.clone(),
-    )
-}
-
 /// `/v1/health`: on a rental, answers a bare probe and refuses one that carries a credential;
 /// on a home machine, refuses unauthenticated callers (only `POST /v1/pair/claim` answers without a cap).
 async fn health(State(m): State<Machine>, headers: HeaderMap) -> Result<StatusCode, Refusal> {
@@ -2423,7 +2327,7 @@ mod tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
         (router(identity, Arc::clone(&runs)), runs)
@@ -4160,7 +4064,7 @@ mod tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
         let mut app = router(identity, runs);
@@ -4444,13 +4348,16 @@ mod tests {
             )
         });
 
-        // Also seed canonical ephemeral VLM executions (`_/qwen4` `ask` and `_/qwen3` `caption`)
-        // with published outputs — BOTH MUST be excluded from `GET /v1/outputs/unsaved` so
-        // `cozy machine end` never hangs on VLM/rewrite/router/caption runs.
+        // Also seed canonical ephemeral VLM & prompt-enhancer executions (`_/qwen4/ask`,
+        // `_/qwen3/caption`, `_/qwen3.5/ask`, and `_/prompt-enhancer/enhance`) with published
+        // outputs — ALL MUST be excluded from `GET /v1/outputs/unsaved` so `cozy machine end`
+        // never hangs on VLM/official-rewriter/prompt-enhancer/router/caption runs (`cl-1496`).
         crate::sealed_vault::within_scope(scope_id.clone(), || {
             for (run_id, digest_suffix, pkg, ep) in [
                 ("run-vlm-rewrite-1", "99", "_/qwen4", "ask"),
                 ("run-vlm-caption-1", "98", "_/qwen3", "caption"),
+                ("run-vlm-official-1", "97", "_/qwen3.5", "ask"),
+                ("run-prompt-enhancer-1", "96", "_/prompt-enhancer", "enhance"),
             ] {
                 let vlm_bytes = format!("ephemeral-vlm-output-{run_id}").into_bytes();
                 let vlm_raw = tensorfs::sha256::digest(&vlm_bytes);

@@ -108,16 +108,28 @@ pub(crate) enum NativeExecutor {
         #[serde(default, skip_serializing_if = "is_false")]
         uses_custom_gpu_kernels: bool,
     },
+    /// Weightless `cozy:package@0.3.0` `.wasm` package executed directly in-process inside Engine
+    /// with zero GPU lease and no external worker binary (`cl-1497`).
+    InProcessWasm {
+        wasm_module: PathBuf,
+        wasm_sha256: String,
+    },
 }
 
 impl NativeExecutor {
-    /// Path to the native executor binary.
+    /// Path to the native executor binary (empty path for `InProcessWasm`).
     pub(crate) fn binary(&self) -> &Path {
         match self {
             Self::Strassen(path)
             | Self::StrassenMultiCall(path)
             | Self::StrassenWasm { binary: path, .. } => path.as_path(),
+            Self::InProcessWasm { .. } => Path::new(""),
         }
+    }
+
+    /// Whether this executor runs directly inside Engine with no external worker binary.
+    pub(crate) fn is_in_process_wasm(&self) -> bool {
+        matches!(self, Self::InProcessWasm { .. })
     }
 
     /// When this executor hosts a sandboxed `.wasm` module, returns `(wasm_module_path, sha256)`.
@@ -127,14 +139,18 @@ impl NativeExecutor {
                 wasm_module,
                 wasm_sha256,
                 ..
+            }
+            | Self::InProcessWasm {
+                wasm_module,
+                wasm_sha256,
             } => Some((wasm_module.as_path(), wasm_sha256.as_str())),
             Self::Strassen(_) | Self::StrassenMultiCall(_) => None,
         }
     }
 
-    /// Whether this executor hosts a sandboxed `.wasm` plugin.
+    /// Whether this executor hosts a sandboxed `.wasm` package.
     pub(crate) fn is_wasm(&self) -> bool {
-        matches!(self, Self::StrassenWasm { .. })
+        matches!(self, Self::StrassenWasm { .. } | Self::InProcessWasm { .. })
     }
 
     /// Whether this executor hosts a `.wasm` package declaring custom GPU kernels that MUST run in
@@ -175,6 +191,7 @@ impl NativeExecutor {
                 uses_custom_gpu_kernels: false,
                 ..
             } => "cozy-runtime-wasm",
+            Self::InProcessWasm { .. } => "engine-wasm-in-process",
         }
     }
 
@@ -187,6 +204,7 @@ impl NativeExecutor {
     ///   `--isolated-custom-gpu-worker --connect <endpoint>` (standalone).
     pub(crate) fn spawn_args(&self, socket: &Path) -> Vec<OsString> {
         match self {
+            Self::InProcessWasm { .. } => Vec::new(),
             Self::Strassen(_) => {
                 vec![OsString::from("--connect"), socket.as_os_str().to_os_string()]
             }

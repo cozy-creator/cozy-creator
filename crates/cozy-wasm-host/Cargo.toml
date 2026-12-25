@@ -1,6 +1,6 @@
 [package]
 name = "cozy-wasm-host"
-description = "Unified zero-unsafe, zero-WASI WebAssembly Component Model sandbox host for Cozy plugins (cozy:plugin@0.2.0), workflows (cozy:workflow@0.2.0), and media ops (cozy:media@0.2.0)"
+description = "Unified zero-unsafe, zero-WASI WebAssembly Component Model sandbox host for Cozy .wasm packages (cozy:package@0.3.0) and native media ops (cozy:media@0.2.0)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

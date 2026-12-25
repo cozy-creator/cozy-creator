@@ -83,7 +83,9 @@ pub(crate) struct Job {
     unmet: usize,
     readers: Vec<usize>,
     /// Canceled as it went: it never waits for another turn.
-    canceled: bool,
+    pub canceled: bool,
+    /// That cancel is saved: what it still waits for ends.
+    pub stopped: bool,
 }
 
 /// One new version a render asked by name.
@@ -193,6 +195,7 @@ impl Graph {
             unmet: 0,
             readers: vec![],
             canceled: false,
+            stopped: false,
         });
         self.ready.remove(&(0, id));
         id
@@ -235,6 +238,7 @@ impl Graph {
                     unmet: 0,
                     readers: vec![],
                     canceled: false,
+                    stopped: false,
                 }));
             }
         }
@@ -355,6 +359,13 @@ impl Graph {
         dropped.iter().for_each(|&id| self.end(id, End::Dropped));
         going.iter().for_each(|&id| self.jobs[id].canceled = true);
         (dropped, going)
+    }
+
+    /// The cancel of these jobs, by their keys, is saved. One whose walk ended meanwhile isn't here anymore.
+    pub(crate) fn stop(&mut self, going: &[String]) {
+        for key in going {
+            if let Some(&id) = self.by_key.get(key) { self.jobs[id].stopped = true; }
+        }
     }
 
     /// Asset `from` is called `to` now: its jobs, and what waits for it.

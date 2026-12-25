@@ -6,6 +6,7 @@ use crate::{
         Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
         ResultRecord, State, Waits,
     },
+    run_table::{Record, What},
     sealed_vault::{RootKey, RunKey},
 };
 use serde_json::Value;
@@ -284,12 +285,12 @@ impl Stoppable {
     /// Stop it from inside the machine (a prefetch whose owner ended): its bound executor is
     /// killed now, or at bind when none is bound yet.
     pub(crate) fn halt(&self) {
-        let halt = {
+        let (stop, halt) = {
             let mut preparations = self.engine.preparations.lock().unwrap();
             let Some(preparation) = preparations.get_mut(&self.key) else { return };
-            preparation.stop.cancel();
-            preparation.halt.clone()
+            (preparation.stop.clone(), preparation.halt.clone())
         };
+        stop.cancel();
         if let Some(halt) = halt { let _ = halt(); }
     }
 
@@ -327,16 +328,29 @@ impl Drop for PreparationHalt {
     }
 }
 
+/// Returns `true` when `birth` identifies this Engine host process itself (e.g. an in-process
+/// `.wasm` execution registered with `Birth::own()`). The host process must never be killed by
+/// `end_orphan`, never leak an `exit-of-<self>` watcher thread, and never block `settle_orphan`
+/// once unowned.
+fn is_own_birth(birth: &Birth) -> bool {
+    Birth::own().is_ok_and(|own| own == *birth)
+}
+
 fn all_ended(processes: &[Birth]) -> bool {
-    processes.iter().all(|birth| matches!(birth.ended(), Ok(true)))
+    processes
+        .iter()
+        .all(|birth| is_own_birth(birth) || matches!(birth.ended(), Ok(true)))
 }
 
 /// A cancel of a preparing run past its point of no return is refused; any other stops it.
+/// Returns the preparation's [`Cancel`] token and [`Halt`] callback so the caller invokes both
+/// AFTER releasing `preparations`, `owned`, and `progress` locks (preventing self-thread
+/// re-entrant lock deadlocks when a cancel callback cancels child runs).
 fn stop_preparation(
     preparations: &HashMap<RunKey, Preparation>,
     key: &RunKey,
     journal: impl FnOnce() -> io::Result<Execution>,
-) -> io::Result<(Execution, Option<Halt>)> {
+) -> io::Result<(Execution, Option<Cancel>, Option<Halt>)> {
     if preparations.get(key).is_some_and(|preparation| preparation.committed) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
@@ -344,11 +358,12 @@ fn stop_preparation(
         ));
     }
     let record = journal()?;
-    let halt = preparations.get(key).and_then(|preparation| {
-        preparation.stop.cancel();
-        preparation.halt.clone()
-    });
-    Ok((record, halt))
+    let (prep_stop, halt) = preparations
+        .get(key)
+        .map_or((None, None), |preparation| {
+            (Some(preparation.stop.clone()), preparation.halt.clone())
+        });
+    Ok((record, prep_stop, halt))
 }
 
 type Halt = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
@@ -436,14 +451,14 @@ impl Engine {
         } else {
             Arc::new(crate::blob_store::BlobStore::default_local(root))
         };
+        let records = journal.as_ref().map(|journal: &Mutex<Journal>| journal.lock().unwrap().records()).unwrap_or_default();
         let backend = Arc::new(crate::run_table::JournalBackend {
             journal,
+            records,
             reader,
             sealed_vault,
             zero_trace,
             sync_writes: std::sync::atomic::AtomicU64::new(0),
-            bg_batches: std::sync::atomic::AtomicU64::new(0),
-            bg_ops: std::sync::atomic::AtomicU64::new(0),
         });
         let async_writer = crate::run_table::AsyncJournalWriter::start(Arc::clone(&backend))?;
         let engine = Arc::new(Self {
@@ -485,7 +500,7 @@ impl Engine {
             vault.set_lock_hooks(crate::sealed_vault::VaultLockHooks {
                 before_lock_flush: Box::new(move || {
                     if let Some(e) = weak_flush.upgrade() {
-                        let _ = e.flush_journal();
+                        e.flush_journal();
                     }
                 }),
                 has_active_in_memory: Box::new(move |scope_id| {
@@ -637,27 +652,27 @@ impl Engine {
         self.progress.lock().clear();
     }
 
-    /// Block until every previously enqueued async SQLite persistence op has been committed.
-    pub(crate) fn flush_journal(&self) -> io::Result<()> {
-        self.async_writer.flush()
+    /// Writes every record asked for so far (`later`) that can be now.
+    pub(crate) fn flush_journal(&self) {
+        self.backend.write_all_records(false);
+    }
+    /// A record of top-level run `run` that is written a moment later: no caller waits for the disk. Not for who has the journal.
+    fn later(&self, run: RunKey, private: Option<api::machine::LocalPrivateStorage>, what: What) {
+        if self.is_project_retiring(private.as_ref()) {
+            return;
+        }
+        let progress = match what {
+            What::Attention | What::Measurements(_) => None,
+            _ => self.progress.lock().get(&run).cloned(),
+        };
+        let at_ms = crate::machine::lifecycle::now_ms();
+        self.async_writer.enqueue(run, Record { private, progress, at_ms, what });
     }
 
     /// Number of synchronous SQLite writes executed directly on caller threads (`cl-1495`).
     #[allow(dead_code)]
     pub(crate) fn sync_sqlite_writes(&self) -> u64 {
         self.backend.sync_writes()
-    }
-
-    /// Number of background SQLite flush batches completed asynchronously (`cl-1495`).
-    #[allow(dead_code)]
-    pub(crate) fn bg_sqlite_flushes(&self) -> u64 {
-        self.backend.bg_batches()
-    }
-
-    /// Number of background SQLite ops persisted asynchronously (`cl-1495`).
-    #[allow(dead_code)]
-    pub(crate) fn bg_sqlite_ops(&self) -> u64 {
-        self.backend.bg_ops()
     }
 
     /// Admit an ephemeral child run strictly in memory inside `RunTable` (`cl-1495`) with ZERO
@@ -888,15 +903,9 @@ impl Engine {
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let ephemeral = self.run_table.is_ephemeral_child(&key);
         self.run_table.record_measurements(&key, bytes.clone(), project_id);
-        if ephemeral || self.is_project_retiring(private.as_ref()) {
-            return Ok(());
+        if !ephemeral {
+            self.later(key, private, What::Measurements(bytes));
         }
-        self.async_writer.enqueue(crate::run_table::JournalOp::RecordMeasurements {
-            vault_scope: self.current_vault_scope(),
-            private,
-            id: id.to_owned(),
-            bytes,
-        });
         Ok(())
     }
 
@@ -909,7 +918,7 @@ impl Engine {
         if self.run_table.is_ephemeral_child(&key) {
             return Ok(None);
         }
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.read_journal(|j| j.measurements(id))
     }
 
@@ -1033,7 +1042,7 @@ impl Engine {
     /// and purges all in-memory `RunTable` and `BlobStore` plaintext state while preserving
     /// encrypted ciphertext + `keybag.json` on disk for restart recovery.
     pub(crate) fn flush_and_lock_sealed(&self) {
-        let _ = self.flush_journal();
+        self.flush_journal();
         if let Some(vault) = &self.backend.sealed_vault {
             vault.flush_and_lock_all();
         }
@@ -1043,7 +1052,7 @@ impl Engine {
     /// True rental teardown: clears keys and plaintext `RunTable`/`BlobStore` state in RAM
     /// immediately and deletes the entire sealed vault and scratch directory from disk.
     pub(crate) fn wipe_ephemeral(&self) {
-        let _ = self.flush_journal();
+        self.flush_journal();
         if let Some(vault) = &self.backend.sealed_vault {
             vault.wipe_all();
         } else {
@@ -1144,7 +1153,7 @@ impl Engine {
         // Gate new async ops for `project_id`, then drain all previously enqueued async ops
         // before entering `with_journal` so zero async writes can land after `retire_project`.
         let _retiring = self.enter_retiring_project(project_id);
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.with_journal(|j| {
             if self.run_table.has_active_for_project(project_id) {
                 return Err(io::Error::new(
@@ -1258,7 +1267,7 @@ impl Engine {
     /// more. A view a lock `ended` goes whatever the project is open in since. Answers whether they went.
     fn erase_project(&self, project_id: &str, ended: Option<&Path>, stopped: bool) -> io::Result<bool> {
         let _retiring = self.enter_retiring_project(project_id);
-        let _ = self.flush_journal();
+        self.flush_journal();
         // A folder may never answer, so the journal isn't held yet. The one it's open in is last: it may have opened there meanwhile.
         let ran = self.read_journal(|j| ran_in(j, project_id))?;
         let held = one_holds(&ran, project_id, ended);
@@ -1672,19 +1681,10 @@ impl Engine {
             return Ok(0);
         }
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let progress_snap = self.progress.lock().get(&key).cloned();
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        if !self.is_project_retiring(private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendLog {
-                vault_scope: self.current_vault_scope(),
-                private,
-                id: id.to_owned(),
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(key, private, What::Log(line));
         self.notify_observed();
         Ok(seq)
     }
@@ -1696,19 +1696,10 @@ impl Engine {
             return Ok(0);
         }
         let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
-        let progress_snap = self.progress.lock().get(&key).cloned();
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        if !self.is_project_retiring(private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendLog {
-                vault_scope: self.current_vault_scope(),
-                private,
-                id: id.to_owned(),
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(key, private, What::Log(line));
         self.notify_observed();
         Ok(seq)
     }
@@ -1775,22 +1766,13 @@ impl Engine {
             "" => (id.to_owned(), text.to_string()),
             root => (root.to_owned(), format!("{}: {text}", record.invocation.entrypoint)),
         };
-        let root_key = RunKey::new(scope.clone(), &root);
+        let root_key = RunKey::new(scope, &root);
         if self.run_table.is_ephemeral_child(&root_key) {
             return Ok(());
         }
         let text = bounded(&text, PACKAGE_LOG_LINE);
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let progress_snap = self.progress.lock().get(&root_key).cloned();
-        if !self.is_project_retiring(record.invocation.local_private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendPackageLog {
-                vault_scope: scope,
-                private: record.invocation.local_private,
-                id: root,
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(root_key, record.invocation.local_private, What::PackageLog(line));
         self.notify_observed();
         Ok(())
     }
@@ -1858,19 +1840,10 @@ impl Engine {
             return Ok(0);
         }
         let line = serde_json::to_vec(entry)?;
-        let progress_snap = self.progress.lock().get(&key).cloned();
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        if !self.is_project_retiring(private.as_ref()) {
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendLog {
-                vault_scope: self.current_vault_scope(),
-                private,
-                id: id.to_owned(),
-                progress: progress_snap,
-                line,
-            });
-        }
+        self.later(key, private, What::Log(line));
         self.notify_observed();
         Ok(seq)
     }
@@ -1885,23 +1858,16 @@ impl Engine {
             } else {
                 live.invocation.root.clone()
             };
-            if !root.is_empty()
-                && !self.run_table.is_ephemeral_child(&self.run_key(&root))
-                && !self.is_project_retiring(live.invocation.local_private.as_ref())
-            {
-                self.async_writer
-                    .enqueue(crate::run_table::JournalOp::ApplyAttention {
-                        vault_scope: self.current_vault_scope(),
-                        private: live.invocation.local_private,
-                        root_id: root,
-                    });
+            let root_key = self.run_key(&root);
+            if !root.is_empty() && !self.run_table.is_ephemeral_child(&root_key) {
+                self.later(root_key, live.invocation.local_private, What::Attention);
             }
             return Ok(());
         }
         self.with_journal_coalesced(|j| j.apply_attention(id))
     }
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.read_journal(|j| j.logs(id))
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
@@ -1917,16 +1883,9 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if !self.run_table.is_ephemeral_child(&key) && !self.is_project_retiring(private.as_ref()) {
-            let progress_snap = self.progress.lock().get(&key).cloned();
-            self.async_writer.enqueue(crate::run_table::JournalOp::AppendCall {
-                vault_scope: self.current_vault_scope(),
-                private,
-                root_id: id.to_owned(),
-                child_id: call.to_owned(),
-                progress: progress_snap,
-                body: body.to_vec(),
-            });
+        if !self.run_table.is_ephemeral_child(&key) {
+            let what = What::Call { child: call.to_owned(), body: body.to_vec() };
+            self.later(key, private, what);
         }
         self.notify_observed();
         Ok(Some(seq))
@@ -1936,7 +1895,7 @@ impl Engine {
         if self.run_table.is_ephemeral_child(&key) {
             return Ok(self.run_table.call_events(&key).unwrap_or_default());
         }
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.read_journal(|j| j.calls(id))
     }
     pub(crate) fn commit_public_terminal(
@@ -1945,7 +1904,7 @@ impl Engine {
         events: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
         // Final user output persistence is synchronously durable (`cl-1495`).
-        self.flush_journal()?;
+        self.flush_journal();
         let artifact_paths: Vec<String> = self
             .get(id)
             .ok()
@@ -2087,9 +2046,12 @@ impl Engine {
             waiters.fire();
             return Ok(bound);
         }
-        let result = self.with_journal_deferred(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
+        // Other runs need these locks, so this waits for no other program with them.
+        let result = self.with_journal_deferred(|j| j.at_once(|j| j.bind_prepared(id, invocation, preparation, memo, answer)));
         let (record, flush) = match result {
             Ok((bound, token)) => (Ok(bound), token),
+            // Its preparation goes on, and asks again (`Service::bind_prepared`). Nothing changed, so nobody is woken.
+            Err(err) if crate::journal::unwritten(&err) => return Err(err),
             Err(err) => (Err(err), JournalFlush::Done),
         };
         let held = progress.remove(&key);
@@ -2198,9 +2160,8 @@ impl Engine {
     }
 
     fn write_preparation_end(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
-        let _ = self.flush_journal();
-        let written = self.with_journal(|j| j.end_preparation(id, outcome.clone()));
         let key = self.run_key(id);
+        let written = self.with_journal(|j| j.end_preparation(id, outcome.clone()));
         if written.as_ref().is_ok_and(|rec| rec.state.terminal()) {
             self.run_table.evict_flushed_top_level(&key);
         }
@@ -2241,7 +2202,7 @@ impl Engine {
         states: &[String],
         limit: usize,
     ) -> io::Result<Vec<Execution>> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         self.select(|journal| journal.actor_page(actor, after, before, newest, states, limit))
     }
     /// See `Journal::jobs`.
@@ -2299,7 +2260,6 @@ impl Engine {
             waiters.fire();
             return Ok(record);
         }
-        let _ = self.flush_journal();
         let (record, flush) = self.with_journal_deferred(|j| j.fail_unstarted(id, failure))?;
         let flushed = flush.wait();
         if record.state.terminal() {
@@ -2681,16 +2641,13 @@ impl Engine {
         }
         let scope = self.current_vault_scope();
         let key = RunKey::new(scope.clone(), id);
-        if !self.run_table.is_ephemeral_child(&key) {
-            let _ = self.flush_journal();
-        }
-        let (record, halt, flush, pending_waiters) = {
+        let (record, prep_stop, halt, flush, pending_waiters) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let mut flush = JournalFlush::Done;
             let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-            let (mut record, halt) = stop_preparation(&preparations, &key, || {
+            let (mut record, prep_stop, halt) = stop_preparation(&preparations, &key, || {
                 if let Some((rec, waiters)) = self.run_table.mutate(&key, |live| {
                     let record = &mut live.record;
                     if record.state.terminal() || record.cancel_actor.is_some() {
@@ -2716,9 +2673,10 @@ impl Engine {
             })?;
             progress.remove(&key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, halt, flush, pending_waiters)
+            (record, prep_stop, halt, flush, pending_waiters)
         };
         let flushed = flush.wait();
+        if let Some(stop) = prep_stop { stop.cancel(); }
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&key, &record);
         // Immediately propagate parent cancellation to all active in-memory children (`cl-1495`).
@@ -2750,19 +2708,18 @@ impl Engine {
         {
             return self.cancel(&live.id, actor);
         }
-        let _ = self.flush_journal();
-        let (record, prior_key, halt, flush) = {
+        let (record, prior_key, prep_stop, halt, flush) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let ((mut record, halt, prior_key), flush) =
+            let ((mut record, prep_stop, halt, prior_key), flush) =
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
                     let prior_key = RunKey::new(scope.clone(), &prior.id);
-                    let (record, halt) = stop_preparation(&preparations, &prior_key, || {
+                    let (record, prep_stop, halt) = stop_preparation(&preparations, &prior_key, || {
                         journal.cancel_observed(&prior.id, actor, progress.get(&prior_key))
                     })?;
-                    Ok((record, halt, prior_key))
+                    Ok((record, prep_stop, halt, prior_key))
                 })?;
             if let Some(vault) = &self.backend.sealed_vault {
                 if let Some(scope_id) = scope.as_deref() {
@@ -2777,9 +2734,10 @@ impl Engine {
             }
             progress.remove(&prior_key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, prior_key, halt, flush)
+            (record, prior_key, prep_stop, halt, flush)
         };
         let flushed = flush.wait();
+        if let Some(stop) = prep_stop { stop.cancel(); }
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&prior_key, &record);
         for child_id in self.run_table.all_child_ids(&prior_key) {
@@ -2816,7 +2774,10 @@ impl Engine {
     }
 
     fn cancel_run_stop_key(&self, key: &RunKey) {
-        if let Some(stop) = self.run_stops.lock().unwrap().get(key).cloned() {
+        // Bind outside `if let` so the `run_stops` MutexGuard drops BEFORE invoking `stop.cancel()`
+        // callbacks (which may re-enter Engine::cancel on child runs).
+        let stop = self.run_stops.lock().unwrap().get(key).cloned();
+        if let Some(stop) = stop {
             stop.cancel();
         }
     }
@@ -2882,15 +2843,20 @@ impl Engine {
     /// once it no longer does. Shown in the run's state while it is queued; nothing durable is
     /// written.
     pub(crate) fn waiting(&self, id: &str, reason: Option<String>) -> io::Result<()> {
-        self.set_waiting(id, reason, None)
+        self.set_waiting(id, reason, None, false)
+    }
+
+    /// `waiting`, for a run that the journal refused with `error`: without waiting for the journal.
+    pub(crate) fn waiting_to_write(&self, id: &str, error: &io::Error) -> io::Result<()> {
+        self.set_waiting(id, crate::journal::waits_for(error).map(str::to_owned), None, true)
     }
 
     /// Queued run `id` waits `reason` at `place` in this machine's line (1 is next), as `waiting`.
     pub(crate) fn in_line(&self, id: &str, place: u32, reason: String) -> io::Result<()> {
-        self.set_waiting(id, Some(reason), Some(place))
+        self.set_waiting(id, Some(reason), Some(place), false)
     }
 
-    fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>) -> io::Result<()> {
+    fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>, at_once: bool) -> io::Result<()> {
         let key = self.run_key(id);
         let mut progress = self.progress.lock();
         if progress.get(&key).map_or(reason.is_none(), |held| held.waiting == reason && held.place == place) {
@@ -2917,7 +2883,8 @@ impl Engine {
                     pending_waiters = waiters;
                 }
             } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
+                record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
             }
         }
         let waits = progress.get(&key).and_then(|held| held.waits.clone());
@@ -3405,15 +3372,20 @@ impl Engine {
                     format!("execution {id} not found"),
                 ));
             };
-            if record.state.terminal() {
+            let cancel_stop = if record.state.terminal() {
                 progress.remove(&key);
-                if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
-                    if matches!(record.state, State::Canceled | State::Failed) {
-                        stop.cancel();
-                    }
-                }
-            }
+                self.run_stops
+                    .lock()
+                    .unwrap()
+                    .remove(&key)
+                    .filter(|_| matches!(record.state, State::Canceled | State::Failed))
+            } else {
+                None
+            };
             drop(progress);
+            if let Some(stop) = cancel_stop {
+                stop.cancel();
+            }
             // Dekker release-check barrier for pre-pinned parent blobs: if the child did NOT end
             // in `Completed` (e.g. canceled in output_phase) OR its parent is already terminal/gone,
             // immediately undo the parent pin so zero `memfd` FDs can ever leak!
@@ -3453,10 +3425,6 @@ impl Engine {
             waiters.fire();
             return Ok(record);
         }
-        // Flush all queued async logs, coded warnings, package logs, call events, and
-        // `ApplyAttention` markers BEFORE marking this top-level run terminal in SQLite so
-        // `Journal`'s `!record.state.terminal()` guard never silently drops trailing ops (`cl-1495`).
-        let _ = self.flush_journal();
         let (outcome, _) = self.ended_as(&key, outcome, vec![]);
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
@@ -3476,17 +3444,25 @@ impl Engine {
         });
         let (record, flush) = match written {
             Ok(written) => written,
-            Err(error) => return self.keep_end(&key, outcome, vec![], Err(error)),
-        };
-        if record.state.terminal() {
-            progress.remove(&key);
-            if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
-                if matches!(record.state, State::Canceled | State::Failed) {
-                    stop.cancel();
-                }
+            Err(error) => {
+                drop(progress);
+                return self.keep_end(&key, outcome, vec![], Err(error));
             }
-        }
+        };
+        let cancel_stop = if record.state.terminal() {
+            progress.remove(&key);
+            self.run_stops
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .filter(|_| matches!(record.state, State::Canceled | State::Failed))
+        } else {
+            None
+        };
         drop(progress);
+        if let Some(stop) = cancel_stop {
+            stop.cancel();
+        }
         self.keep_end(&key, outcome, vec![], flush.wait())?;
         if record.state.terminal() {
             self.run_table.evict_flushed_top_level(&key);
@@ -3625,7 +3601,7 @@ impl Engine {
     /// Immediately unlinks all output/input blobs, `results/`, `staging/<id>/`, `scratch/<id>/`,
     /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
     pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         let _custody = self.object_custody.lock().unwrap();
         let prior = self.get_public(actor, request_id).ok();
         let result_paths: Vec<String> = prior
@@ -3791,7 +3767,7 @@ impl Engine {
         self: &Arc<Self>,
         birth: platform::process::Birth,
     ) -> io::Result<()> {
-        if birth.ended()? {
+        if is_own_birth(&birth) || birth.ended()? {
             return Ok(());
         }
         // One worker runs many runs, and each names it: one watcher each process.
@@ -3846,6 +3822,9 @@ impl Engine {
     /// A previous machine's process has no owner channel and is never adopted: kill that
     /// exact birth (and its group) and wake dispatch when its exit is observed.
     pub(crate) fn end_orphan(self: &Arc<Self>, birth: Birth) -> io::Result<()> {
+        if is_own_birth(&birth) {
+            return Ok(());
+        }
         if let Some(exact) = platform::process::Exact::open(&birth)? {
             exact.kill()?;
         }
@@ -4112,25 +4091,9 @@ impl Engine {
     /// that were not written (`finish`). A live/unknown process birth keeps its obligation charged and nonterminal.
     /// A record that can't be written holds up no other; the error is the first such.
     pub(crate) fn reconcile(&self) -> io::Result<Vec<Execution>> {
-        let _ = self.flush_journal();
+        self.flush_journal();
         let scope = self.current_vault_scope();
-        let mut failed = None;
-        let ends: Vec<_> = self.unwritten_ends.lock().unwrap().iter()
-            .filter(|(key, _)| key.scope == scope).map(|(key, end)| (key.clone(), end.clone())).collect();
-        let mut changed = false;
-        for (key, (outcome, processes)) in ends {
-            // Its own thread may still be ending it.
-            if self.owns_key(&key) { continue; }
-            let written = self.get(&key.id).and_then(|record| match record.state {
-                State::Queued => self.write_preparation_end(&key.id, outcome).map(drop),
-                _ if all_ended(&processes) => self.finish(&key.id, outcome).map(drop),
-                _ => self.defer_completion(&key.id, outcome, processes),
-            });
-            match written {
-                Ok(()) => changed = true,
-                Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
-            }
-        }
+        let (mut changed, mut failed) = self.write_ends(true);
         let owned = self.owned.lock();
         let mut remaining_unowned = 0usize;
         for record in self.read_journal(|journal| journal.active(usize::MAX))? {
@@ -4170,6 +4133,43 @@ impl Engine {
         failed.map_or_else(|| self.nonterminal(1024), Err)
     }
 
+    /// Writes how runs of this scope ended that the journal didn't take then (`keep_end`): whether it took any, and the first error. If it
+    /// `waits` for another program, then for all together as long as for one.
+    fn write_ends(&self, mut waits: bool) -> (bool, Option<io::Error>) {
+        let (scope, mut changed, mut failed) = (self.current_vault_scope(), false, None);
+        let ends: Vec<_> = self.unwritten_ends.lock().unwrap().iter()
+            .filter(|(key, _)| key.scope == scope).map(|(key, end)| (key.clone(), end.clone())).collect();
+        for (key, (outcome, processes)) in ends {
+            // Its own thread may still be ending it.
+            if self.owns_key(&key) { continue; }
+            let open = if waits { Ok(()) } else { self.writable(&key.id) };
+            let written = open.and_then(|()| self.get(&key.id)).and_then(|record| match record.state {
+                State::Queued => self.write_preparation_end(&key.id, outcome).map(drop),
+                _ if all_ended(&processes) => self.finish(&key.id, outcome).map(drop),
+                _ => self.defer_completion(&key.id, outcome, processes),
+            });
+            match written {
+                Ok(()) => changed = true,
+                Err(error) => {
+                    waits &= !crate::journal::unwritten(&error);
+                    crate::journal::missed(&mut failed, &key.id, &error);
+                }
+            }
+        }
+        (changed, failed)
+    }
+
+    /// As this machine stops: what the journal hasn't taken goes once more, what runs were told and then how they ended.
+    pub(crate) fn write_last(&self) {
+        let waits = self.backend.write_all_records(true);
+        self.backend.give_up_records();
+        for scope in self.dispatch_scopes() {
+            if let (_, Some(error)) = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.write_ends(waits)) {
+                tracing::warn!("how a run ended couldn't be written: {error}");
+            }
+        }
+    }
+
     /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended.
     fn settle_orphan(journal: &mut Journal, id: &str) -> io::Result<bool> {
         let record = journal.get(id)?;
@@ -4187,13 +4187,17 @@ impl Engine {
                 }
             };
         }
-        match record.process.as_ref().map(Birth::ended) {
-            None | Some(Ok(true)) => (),
-            Some(Ok(false)) => return Ok(false),
-            Some(Err(error)) => {
-                tracing::warn!("execution {id}: cannot prove executor termination: {error}");
-                return Ok(false);
-            }
+        match record.process.as_ref() {
+            None => (),
+            Some(birth) if is_own_birth(birth) => (),
+            Some(birth) => match birth.ended() {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    tracing::warn!("execution {id}: cannot prove executor termination: {error}");
+                    return Ok(false);
+                }
+            },
         }
         if record.state == State::Starting {
             journal.requeue_unstarted(id)?;
@@ -5705,5 +5709,76 @@ mod tests {
             assert_eq!(res.artifacts.len(), 1);
             assert!(!engine.custody_root(&rec.id).unwrap().join("results").join(&rec.id).exists());
         });
+    }
+
+    #[test]
+    fn own_birth_skips_watch_and_end_orphan_and_settles_when_unowned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("exec"), store).unwrap();
+        let own = Birth::own().unwrap();
+
+        // 1. `watch_process(Birth::own())` and `end_orphan(Birth::own())` must be safe no-ops:
+        //    never kill this process and never spawn/insert a leaked exit-watcher entry.
+        engine.watch_process(own.clone()).unwrap();
+        assert!(
+            engine.watched.lock().unwrap().is_empty(),
+            "watch_process(Birth::own()) must not register a permanent self-watcher thread"
+        );
+        engine.end_orphan(own.clone()).unwrap();
+        assert!(
+            engine.watched.lock().unwrap().is_empty(),
+            "end_orphan(Birth::own()) must not kill self or watch self"
+        );
+
+        // 2. An owned `State::Running` record with `process = Some(Birth::own())` stays untouched
+        //    during `reconcile()`, while an unowned one (e.g. after an in-process Engine reboot
+        //    in the same host process) settles cleanly as `State::Failed` rather than hanging
+        //    forever on `Birth::own().ended() == false`.
+        let exec_dir = dir.path().join("exec");
+        let accepting = crate::journal::Accepting {
+            id: "req-own-orphan-1",
+            digest: "sha256:own-orphan-1",
+            invocation: Invocation {
+                package: "acme/inproc".into(),
+                entrypoint: "run".into(),
+                ..Invocation::default()
+            },
+            objects: &[],
+            spec: b"{}",
+        };
+        let (rec, _) = engine
+            .accept_runs("actor-a", vec![accepting], false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&rec.id, 0)?);
+                j.register_process(&rec.id, own.clone())?;
+                j.running(&rec.id, None)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(engine.get(&rec.id).unwrap().state, State::Running);
+
+        // Owned by this Engine incarnation -> reconcile leaves it Running.
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&rec.id).unwrap().state, State::Running);
+
+        // Drop and reopen Engine in the same process (simulating InProcessHost reboot):
+        // the run is now unowned with `process == Some(Birth::own())`, and reconcile must settle it.
+        drop(engine);
+        let store2 = crate::storage::open(&dir.path().join("store")).unwrap();
+        let rebooted = Engine::open(&exec_dir, store2).unwrap();
+        rebooted.reconcile().unwrap();
+        let settled = rebooted.get(&rec.id).unwrap();
+        assert_eq!(
+            settled.state,
+            State::Failed,
+            "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
+        );
     }
 }

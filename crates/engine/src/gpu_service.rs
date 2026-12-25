@@ -360,9 +360,8 @@ impl Plan {
         };
         Ok(self)
     }
-    /// The request's weight precision (`PrepareRequest::bits`): its main model's lane width, the
-    /// first slot built up front (the one `--lane` names). At 16 the Runtime attends exactly. Read
-    /// from the slot's precision family, which a plan journaled by an earlier Engine carries too.
+    /// The request's weight precision (`PrepareRequest::bits`): the lane width of the first slot
+    /// built up front, not always the one `--lane` names. The Runtime reads it nowhere.
     pub(crate) fn bits(&self) -> u32 {
         self.slots.iter().find(|slot| !slot.on_demand).map_or(0, |slot| crate::precision::bits(&slot.precision))
     }
@@ -1349,6 +1348,8 @@ pub(crate) struct Pool {
     strassen_probe_lock: Mutex<()>,
     /// Shared spawner context used by both `NodeScheduler`'s permanent workers and standalone workers.
     spawner_ctx: Arc<SpawnerCtx>,
+    /// In-process cache of compiled weightless `cozy:package@0.3.0` `.wasm` packages keyed by SHA-256.
+    wasm_packages: Arc<crate::wasm_exec::CompiledPackageCache>,
     // Drop worker custody before ending the actual spawning thread.
     launcher: Arc<crate::child_launcher::ChildLauncher>,
 }
@@ -1886,6 +1887,7 @@ impl Pool {
                 strassen_capabilities,
                 strassen_probe_lock: Mutex::new(()),
                 spawner_ctx,
+                wasm_packages: Arc::new(crate::wasm_exec::CompiledPackageCache::default()),
             }
         });
         match Exits::watch(Arc::downgrade(&pool)) {
@@ -3764,6 +3766,19 @@ impl Pool {
         wanted: u32,
         allow_probe: bool,
     ) -> u32 {
+        // Weightless `.wasm` packages (no constructed model slots, not custom GPU kernels,
+        // accelerator != Some(true)) execute in-process inside Engine with zero GPU lease (`cl-1497`).
+        if let Some(generation_rec) = generation {
+            if generation_rec
+                .native_executor
+                .as_ref()
+                .is_some_and(|n| n.is_wasm() && !n.uses_custom_gpu_kernels())
+                && entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(true)
+                && !api::interface::models(entry).iter().any(constructed)
+            {
+                return 0;
+            }
+        }
         if entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(false) {
             if let Some(generation_rec) = generation {
                 if let Some(ep_name) = entry.get("name").and_then(serde_json::Value::as_str) {
@@ -4795,7 +4810,15 @@ impl Pool {
         Ok(Some(submitted))
     }
 
+    /// Access Engine's in-process compiled `.wasm` package cache.
+    pub(crate) fn wasm_packages(&self) -> &Arc<crate::wasm_exec::CompiledPackageCache> {
+        &self.wasm_packages
+    }
+
     /// Dispatch a deviceless CPU run (`plan.degree == 0`).
+    ///
+    /// Weightless `.wasm` packages (`is_wasm() && !uses_custom_gpu_kernels() && plan.slots.is_empty()`)
+    /// execute directly in-process inside Engine with zero GPU lease and zero worker spawn (`cl-1497`).
     pub(crate) fn dispatch_cpu(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
@@ -4804,6 +4827,37 @@ impl Pool {
         mut plan: Plan,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<bool> {
+        if plan.slots.is_empty() {
+            if let Some((wasm_path, wasm_sha256)) = held
+                .record
+                .native_executor
+                .as_ref()
+                .filter(|n| n.is_wasm() && !n.uses_custom_gpu_kernels())
+                .and_then(|n| n.wasm_module())
+            {
+                let wasm_path = wasm_path.to_path_buf();
+                let wasm_sha256 = wasm_sha256.to_owned();
+                let pool = Arc::clone(self);
+                return engine.dispatch_managed(&record.id, 0, move |engine, id| {
+                    let result = crate::wasm_exec::execute_in_process(
+                        &pool,
+                        &engine,
+                        &id,
+                        held,
+                        &wasm_path,
+                        &wasm_sha256,
+                        calls.as_ref(),
+                    );
+                    if let Err(error) = &result {
+                        settle(&pool, &engine, &id, error)?;
+                    }
+                    if let Some(calls) = &calls {
+                        calls.ended(&id);
+                    }
+                    result
+                });
+            }
+        }
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let pool = Arc::clone(self);
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
@@ -7009,6 +7063,7 @@ impl Pool {
 
     pub(crate) fn stop(&self) -> io::Result<()> {
         self.stopped.store(true, Ordering::Release);
+        self.wasm_packages.cancel_all();
         self.halt_all_ahead();
         self.scheduler.stop();
         let mut first_error = None;
@@ -10517,6 +10572,201 @@ mod option_b_pool_tests {
         assert_eq!(engine.get(&run).unwrap().state, State::Running);
         records.full(false);
         machine.comes_to(&run, State::Completed);
+    }
+
+    #[cfg(unix)]
+    fn private_project(machine: &OneGpu) -> api::machine::LocalPrivateStorage {
+        use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+        let view = machine.dir.path().join("project");
+        fs::create_dir(&view).unwrap();
+        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(crate::private_io::register(&storage, &marker.token, "u").unwrap());
+        storage
+    }
+
+    /// A run of a project, on the GPU until `answers` is free.
+    #[cfg(unix)]
+    fn private_run(machine: &OneGpu) -> (api::machine::LocalPrivateStorage, String) {
+        let storage = private_project(machine);
+        let engine = &machine.service.engine;
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), ..Default::default() };
+        let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "private", digest: "sha256:private", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
+        let run = engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id;
+        machine.comes_to(&run, State::Running);
+        (storage, run)
+    }
+
+    #[cfg(unix)]
+    fn texts(machine: &OneGpu, run: &str) -> Vec<String> {
+        let logs = machine.service.engine.logs(run).unwrap();
+        logs.iter().map(|line| serde_json::from_slice::<serde_json::Value>(&line.product).unwrap()["text"].as_str().unwrap_or_default().to_owned()).collect()
+    }
+
+    /// cl-1564: what can't be written of one run is no other's failure, and is written once it can be.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_project_keeps_no_other_runs_outcome_back() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let other = machine.asks("other", OneGpu::GENERATION);
+        machine.comes_to(&other, State::Completed);
+        let answers = machine.answers.clone();
+        let _answer = answers.lock().unwrap();
+        let (storage, run) = private_run(&machine);
+        let records = crate::private_io::records(&storage).unwrap();
+        records.full(true);
+        let lines = ["x".repeat(50_000), "y".repeat(50_000)];
+        std::thread::scope(|threads| {
+            // While the journal is in use its writer has the first line in hand, and the second waits with the other run's flush.
+            let commit = engine.with_journal_coalesced(|_| {
+                engine.append_log(&run, "info", &lines[0]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                engine.append_log(&run, "info", &lines[1]).unwrap();
+                let commit = threads.spawn(|| engine.commit_public_terminal(&other, b"its outcome".to_vec()).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(commit)
+            }).unwrap();
+            commit.join().unwrap();
+        });
+        records.full(false);
+        assert!(texts(&machine, &run).ends_with(&lines));
+    }
+
+    /// cl-1564: a full project's run keeps as many lines as its log takes, in their order, and its log says that there were more.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_projects_log_is_written_once_there_is_room() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let _answer = answers.lock().unwrap();
+        let (storage, run) = private_run(&machine);
+        let records = crate::private_io::records(&storage).unwrap();
+        records.full(true);
+        for n in 0..600 {
+            engine.append_package_log(&run, "info", &n.to_string()).unwrap();
+        }
+        records.full(false);
+        let said = texts(&machine, &run);
+        assert_eq!(said.len(), 513);
+        assert!(said[512].contains("were dropped"), "{}", said[512]);
+        let lines: Vec<usize> = said.iter().filter_map(|line| line.parse().ok()).collect();
+        assert!(lines.len() > 500 && lines.iter().copied().eq(0..lines.len()), "{lines:?}");
+    }
+
+    /// cl-1564: what the journal refused leaves nothing in the run's project, however often it's asked for.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_write_leaves_nothing_in_its_project() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let storage = private_project(&machine);
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), ..Default::default() };
+        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: "sha256:private", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false);
+        let run = accept("private").unwrap().remove(0).unwrap().0;
+        let kept = || crate::project_objects::on(&storage, |project| Ok(project.query_row("SELECT COUNT(*) FROM payloads", [], |row| row.get::<_, i64>(0)).unwrap())).unwrap();
+        let before = kept();
+        let bind = || engine.bind_prepared(&run.id, run.invocation.clone(), "", Default::default(), None);
+        for change in ["INSERT", "UPDATE"] {
+            machine.journal().execute_batch(&format!("CREATE TRIGGER refuses_{change} BEFORE {change} ON executions BEGIN SELECT RAISE(ABORT,'refused'); END")).unwrap();
+        }
+        assert!(accept("another").is_err() && bind().is_err());
+        assert_eq!(kept(), before);
+        machine.journal().execute_batch("DROP TRIGGER refuses_UPDATE").unwrap();
+        bind().unwrap();
+        assert!(kept() > before);
+    }
+
+    /// cl-1564: a call of a run is recorded though another program holds the journal as it's asked for.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_is_recorded_though_the_journal_is_held() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let run = machine.asks("run", OneGpu::GENERATION);
+        let other = machine.journal();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        engine.append_call(&run, "child", b"{}").unwrap().unwrap();
+        engine.flush_journal();
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(engine.calls(&run).unwrap().len(), 1);
+    }
+
+    /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_runs_end_never_goes_before_its_records() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let result = || crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+        let (fits, ends, canceled) = (machine.asks("fits", OneGpu::GENERATION), machine.asks("ends", OneGpu::GENERATION), machine.asks("canceled", OneGpu::GENERATION));
+        let birth = Birth::of(std::process::id()).unwrap();
+        engine.with_journal(|journal| { assert!(journal.claim(&ends, 1)?); journal.register_process(&ends, birth)?; journal.running(&ends, None) }).unwrap();
+        let finish = || engine.finish(&ends, Outcome::Completed(result()));
+        let cancel = || engine.cancel(&canceled, "actor");
+        engine.with_journal(|journal| journal.full(true)).unwrap();
+        for run in [&ends, &canceled] {
+            engine.append_call(run, "child", serde_json::json!("x".repeat(1 << 20)).to_string().as_bytes()).unwrap().unwrap();
+        }
+        assert!(crate::journal::unwritten(&finish().unwrap_err()) && crate::journal::unwritten(&cancel().unwrap_err()));
+        assert!([&ends, &canceled].iter().all(|run| !engine.get(run).unwrap().state.terminal()));
+        assert_eq!(engine.cancel(&fits, "actor").unwrap().state, State::Canceled);
+        engine.with_journal(|journal| journal.full(false)).unwrap();
+        assert_eq!((finish().unwrap().state, cancel().unwrap().state), (State::Completed, State::Canceled));
+        assert!([&ends, &canceled].iter().all(|run| engine.calls(run).unwrap().len() == 1));
+    }
+
+    /// cl-1564: a machine that stops gives up a record that can't be written, and then writes how its run ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_writes_an_end_that_waited_for_a_record() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let run = machine.asks("run", OneGpu::GENERATION);
+        let birth = Birth::of(std::process::id()).unwrap();
+        engine.with_journal(|journal| { assert!(journal.claim(&run, 1)?); journal.register_process(&run, birth)?; journal.running(&run, None)?; journal.full(true) }).unwrap();
+        engine.append_call(&run, "child", serde_json::json!("x".repeat(1 << 20)).to_string().as_bytes()).unwrap().unwrap();
+        let result = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+        assert!(crate::journal::unwritten(&engine.finish(&run, Outcome::Completed(result)).unwrap_err()));
+        machine.service.force_stop().unwrap();
+        assert_eq!(engine.get(&run).unwrap().state, State::Completed);
+    }
+
+    /// cl-1564: a run whose answer is known already ends with it, also when the journal can't take that at first.
+    #[cfg(unix)]
+    #[test]
+    fn a_known_answer_waits_for_the_journal() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
+        let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "run", digest: "sha256:run", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0.id;
+        // As its preparation begins (`Runs::prepare`).
+        engine.observe_progress(&run, 0, "{}".into()).unwrap();
+        engine.with_journal(|journal| journal.full(true)).unwrap();
+        let answer = crate::journal::ResultRecord { value: serde_json::json!("x".repeat(1 << 20)), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+        let call = crate::service::Call { entrypoint: "generate".into(), gpus: 1, degree: 1, ..Default::default() };
+        // A refused try wakes nobody, who may wait for the same.
+        let (epoch, invocation) = (engine.activity_epoch(), engine.get(&run).unwrap().invocation);
+        assert!(crate::journal::unwritten(&engine.bind_prepared(&run, invocation, "", Default::default(), Some(answer.clone())).unwrap_err()));
+        assert_eq!(engine.activity_epoch(), epoch);
+        std::thread::scope(|threads| {
+            let bound = threads.spawn(|| machine.service.bind_prepared(&run, OneGpu::GENERATION, call, "", Default::default(), Some(answer)));
+            // It says why it waits.
+            let mut seen = engine.observed_epoch();
+            while engine.get(&run).unwrap().waiting.is_none_or(|why| !why.contains("disk is full")) {
+                assert!(!bound.is_finished());
+                seen = engine.wait_observed(seen, None);
+            }
+            engine.with_journal(|journal| journal.full(false)).unwrap();
+            assert_eq!(bound.join().unwrap().unwrap().state, State::Completed);
+        });
     }
 
     /// cl-1474: a run on a CPU executor that lives on ends without waiting for that process to exit.

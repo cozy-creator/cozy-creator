@@ -7,12 +7,13 @@ use std::{
     ffi::{c_char, c_int, c_void},
     fs::File,
     os::unix::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr,
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 const BLOCK: u64 = 4096;
@@ -34,6 +35,10 @@ fn at_most(bytes: Option<u64>) {
 }
 
 const TABLE: &str = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT)";
+
+fn open(path: &Path, flags: OpenFlags) -> Connection {
+    sealed::open(path, flags, Duration::from_secs(5)).unwrap()
+}
 
 fn count(database: &Connection) -> i64 {
     let sound: String = database
@@ -57,7 +62,7 @@ fn a_full_disk_leaves_the_log_whole() {
     for limit in (100_000..400_000).step_by(23_456) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("project.db");
-        let database = sealed::open(&path, OpenFlags::default()).unwrap();
+        let database = open(&path, OpenFlags::default());
         database.execute_batch(TABLE).unwrap();
         at_most(Some(limit));
         let mut saved = 0;
@@ -71,10 +76,7 @@ fn a_full_disk_leaves_the_log_whole() {
             saved > 0 && log % BLOCK == 0 && log <= limit && limit - log < BLOCK,
             "{saved} saved, {log} bytes of log, {limit} at most"
         );
-        assert_eq!(
-            count(&sealed::open(&path, OpenFlags::default()).unwrap()),
-            saved
-        );
+        assert_eq!(count(&open(&path, OpenFlags::default())), saved);
         at_most(None);
         save(&database).unwrap();
         assert_eq!(count(&database), saved + 1);
@@ -195,7 +197,7 @@ fn what_a_log_held_stays_at_every_step() {
         let held = std::fs::read(&log).unwrap();
         let end = held.len() as u64;
         assert_ne!(end % BLOCK, 0);
-        let database = sealed::open(&path, OpenFlags::default()).unwrap();
+        let database = open(&path, OpenFlags::default());
         database
             .execute_batch("PRAGMA wal_autocheckpoint=0")
             .unwrap();
@@ -210,10 +212,7 @@ fn what_a_log_held_stays_at_every_step() {
             "steps that touched what it held, {room} bytes free"
         );
         assert!(saved > 5 || room < 30_000, "none saved in {room} bytes");
-        assert_eq!(
-            count(&sealed::open(&path, OpenFlags::default()).unwrap()),
-            saved
-        );
+        assert_eq!(count(&open(&path, OpenFlags::default())), saved);
         at_most(None);
         save(&database).unwrap();
         assert_eq!(count(&database), saved + 1);
@@ -235,7 +234,7 @@ fn a_block_that_breaks_is_put_back() {
     save(&other).unwrap();
     let held = std::fs::read(&log).unwrap();
     assert_ne!(held.len() as u64 % BLOCK, 0);
-    let database = sealed::open(&path, OpenFlags::default()).unwrap();
+    let database = open(&path, OpenFlags::default());
     database
         .execute_batch("PRAGMA wal_autocheckpoint=0")
         .unwrap();
@@ -280,7 +279,7 @@ fn a_broken_index_is_made_anew() {
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM saved", [], |row| row.get::<_, i64>(0));
         assert!(refused.is_err());
-        assert_eq!(count(&sealed::open(&path, flags).unwrap()), 1);
+        assert_eq!(count(&open(&path, flags)), 1);
         BROKEN.store(0, Ordering::Relaxed);
     }
 }

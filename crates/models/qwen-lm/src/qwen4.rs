@@ -721,9 +721,8 @@ pub fn ple_ngram_hash_exact_u64(
 }
 
 /// Host-resident Qwen4 PLE n-gram table gather (0 B GPU VRAM): computes exact 64-bit prime n-gram
-/// row indices over `history_ids[..cursor] ++ token_ids`, gathers only the needed rows via
-/// `WeightResolver::load_weight_rows_f32`, applies optional scalar scale, and encodes into
-/// `[seq_len, n_heads * embd_dim]` bytes of `ctx.dtype` (compatible with `FastGraphInput::Host`
+/// row indices over `history_ids[..cursor] ++ token_ids` and reads only those rows, times the table's
+/// scale, as `[seq_len, n_heads * embd_dim]` of `ctx.dtype` (compatible with `FastGraphInput::Host`
 /// CUDA-graph replay).
 fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     let owned_ple;
@@ -748,7 +747,6 @@ fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     };
     let seq_len = ctx.token_ids.len();
     let n_heads = ple.num_heads();
-    let concat_dim = ple.concat_dim();
     let tail_keep = ple.ngram_size.saturating_sub(1);
     let prefix_len = ctx.cursor.min(ctx.history_ids.len());
     let tail_start = prefix_len.saturating_sub(tail_keep);
@@ -772,34 +770,17 @@ fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
         );
         flat_rows.extend_from_slice(&rows);
     }
-    let mut vals = ctx.resolver.load_weight_rows_f32(
+    let scale = ctx.resolver.load_weight_scalar_f32(ctx.role, "per_layer_token_embd.scale")?;
+    let mut rows = ctx.resolver.load_weight_rows(
         ctx.role,
         "per_layer_token_embd.weight",
         &flat_rows,
         ple.embd_dim,
+        scale.unwrap_or(1.0),
+        ctx.dtype,
     )?;
-    if vals.len() != seq_len * concat_dim {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen4::gather_ple_bytes".into(),
-            detail: format!(
-                "PLE table 'per_layer_token_embd.weight' returned {} elems for seq_len={seq_len}, concat_dim={concat_dim}",
-                vals.len()
-            ),
-        });
-    }
-    if let Some(scale) = ctx
-        .resolver
-        .load_weight_scalar_f32(ctx.role, "per_layer_token_embd.scale")?
-        && (scale - 1.0_f32).abs() > 1e-7
-    {
-        for v in &mut vals {
-            *v *= scale;
-        }
-    }
-    if ctx.valid_rows < seq_len {
-        vals[ctx.valid_rows * concat_dim..].fill(0.0);
-    }
-    strassen::author::encode_f32_slice(&vals, ctx.dtype)
+    rows[ctx.valid_rows.min(ctx.token_ids.len()) * ple.concat_dim() * ctx.dtype.byte_size()..].fill(0);
+    Ok(rows)
 }
 
 /// Input operands and geometry for Qwen4Exp QSA sparse lightning-indexer mask builder.

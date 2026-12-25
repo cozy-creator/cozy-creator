@@ -26,7 +26,6 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
     let len = dst.len();
     let spans = match from {
         LoadedWeightBytes::ReadonlyArc(a) => return Ok(dst.copy_from(&(**a).as_ref()[at..][..len])),
-        LoadedWeightBytes::Owned(v) => return Ok(dst.copy_from(&v[at..][..len])),
         LoadedWeightBytes::Spans { adapters: Some(a), .. } => {
             return Err(refused(format!("{} is adapted, which only the card can do", a.name())));
         }
@@ -126,7 +125,7 @@ pub(super) fn load(
     let room = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), end + tail, stream).map_err(err)?;
     let at = room.ptr_at(end).map_err(err)?;
     cuda.driver_arc().memset_d8_on_stream(at, 0, tail, stream).map_err(err)?;
-    let mut held = PinnedWeightBuf::owned(room, None, false, None, None, None, false);
+    let mut held = PinnedWeightBuf::owned(Arc::new(room), None, false, None, None, None, false);
     let without_slot = PinnedCounter::new(cuda.driver_arc()).map_err(err)?;
     let (slots, stride) = (slots.count, slots.stride);
     held.experts = Some(HostExperts { buf, slots, experts, stride, without_slot, reported: AtomicU32::new(0) });

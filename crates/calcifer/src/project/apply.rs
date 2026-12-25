@@ -2318,7 +2318,7 @@ mod tests {
         // 5. Valid `<first-frame:studio>` + `<last-frame:hero>` and idempotent repeat pass
         let (ok, told) = run(serde_json::from_value(json!({
             "prompt": "<first-frame:studio> <last-frame:hero> Slow pan",
-            "secondary": "Anchor <FIRST_FRAME:studio>"
+            "secondary": "Anchor <FIRST_FRAME:studio> <FirstFrame:studio> <LastFrame:hero>"
         }))
         .unwrap());
         assert!(ok.is_some());
@@ -2328,7 +2328,7 @@ mod tests {
         // 6. Duplicate distinct `<first-frame:...>` mentions fail
         let (bad, told) = run(serde_json::from_value(json!({
             "prompt": "<first-frame:studio> Pan",
-            "secondary": "<first-frame:hero> Continue"
+            "secondary": "<FirstFrame:hero> Continue"
         }))
         .unwrap());
         assert!(bad.is_none());

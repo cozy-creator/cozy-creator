@@ -738,7 +738,7 @@ fn cut(
         return Err(failed(format!("Cozy hasn't measured the frame rate of {}'s file yet.", unprobed.join(", "))));
     };
     let ranges: Vec<(u64, u64)> = pieces.iter().filter_map(|piece| piece.frames(fps)).collect();
-    let native = |piece: &Piece| piece.shape.is_some_and(|shape| !retimed(&shape, fps));
+    let native = |piece: &Piece, probe: &Probe| probe.steady && piece.shape.is_some_and(|shape| !retimed(&shape, fps));
     let io = |e: std::io::Error| failed(format!("Cozy couldn't use its cut cache at {}: {e}.", cache.display()));
     std::fs::create_dir_all(cache).map_err(io)?;
     let work = tempfile::tempdir_in(cache).map_err(io)?;
@@ -749,7 +749,7 @@ fn cut(
     let mut done = 0;
     let fast = fast
         && (pieces.iter().zip(&probes))
-            .all(|(piece, p)| p.video == probes[0].video && p.video.starts_with("h264 ") && p.size == (width, height) && native(piece));
+            .all(|(piece, p)| p.video == probes[0].video && p.video.starts_with("h264 ") && p.size == (width, height) && native(piece, p));
     if fast {
         let mut list = String::new();
         for (k, ((piece, probe), &(start, end))) in pieces.iter().zip(&probes).zip(&ranges).enumerate() {
@@ -799,13 +799,13 @@ fn cut(
     } else {
         let (mut filter, mut joined, mut whole) = (String::new(), String::new(), quiet(ffmpeg));
         whole.args(["-nostats", "-progress", "pipe:1"]);
-        for (k, (piece, (start, end))) in pieces.iter().zip(&ranges).enumerate() {
+        for (k, ((piece, probe), (start, end))) in pieces.iter().zip(&probes).zip(&ranges).enumerate() {
             if piece.still {
                 let held = format!("{:.6}", (end + 1) as f64 / fps);
                 whole.args(["-loop", "1", "-framerate", &rate, "-t", &held]);
             }
             whole.input(&piece.path);
-            let _ = write!(filter, "[{k}:v]{}[v{k}];", whole_filter(piece.still, native(piece), fps, (*start, *end), (width, height)));
+            let _ = write!(filter, "[{k}:v]{}[v{k}];", whole_filter(piece.still, native(piece, probe), fps, (*start, *end), (width, height)));
             let _ = write!(joined, "[v{k}]");
         }
         let _ = write!(filter, "{joined}concat=n={}:v=1:a=0[v]", pieces.len());
@@ -978,8 +978,12 @@ struct Probe {
     size: (u64, u64),
     display_aspect: Option<f64>,
     pix_fmt: String,
+    /// Frames a second on average, as the models count them.
     rate: f64,
+    /// The rate its frames come at where they come evenly.
     rate_text: String,
+    /// Whether they do throughout, so that frame `n` is at `n / rate`.
+    steady: bool,
     frames: u64,
     /// Its video's bitrate (bit/s): its stream's, else its whole file's.
     video_bit_rate: Option<u64>,
@@ -1168,7 +1172,7 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
     let read_json: Value = serde_json::from_slice(&read(&[
         "-count_packets",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height,display_aspect_ratio,sample_aspect_ratio,pix_fmt,r_frame_rate,nb_frames,nb_read_packets,bit_rate,sample_rate,channels:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation:format=duration,bit_rate,start_time",
+        "stream=codec_type,codec_name,width,height,display_aspect_ratio,sample_aspect_ratio,pix_fmt,r_frame_rate,avg_frame_rate,nb_frames,nb_read_packets,bit_rate,sample_rate,channels:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation:format=duration,bit_rate,start_time",
         "-of",
         "json",
     ])?)
@@ -1179,10 +1183,13 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
         return Err(failed(format!("ffprobe can't find a video in {}.", path.display())));
     };
     let rate_text = video["r_frame_rate"].as_str().unwrap_or("24/1").to_owned();
-    let rate = match rate_text.split_once('/') {
-        Some((n, d)) => n.parse::<f64>().unwrap_or(24.0) / d.parse::<f64>().unwrap_or(1.0).max(1.0),
-        None => rate_text.parse().unwrap_or(24.0),
+    let per_second = |rate: &Value| -> Option<f64> {
+        let (frames, seconds) = rate.as_str()?.split_once('/')?;
+        let rate = frames.parse::<f64>().ok()? / seconds.parse::<f64>().ok()?;
+        (rate.is_finite() && rate > 0.0).then_some(rate)
     };
+    let even = per_second(&video["r_frame_rate"]).unwrap_or(24.0);
+    let rate = per_second(&video["avg_frame_rate"]).unwrap_or(even);
     let pix_fmt = video["pix_fmt"].as_str().unwrap_or("yuv420p").to_owned();
     let codec = video["codec_name"].as_str().unwrap_or("");
     let seconds = read_json["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
@@ -1202,6 +1209,7 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
         pix_fmt,
         rate,
         rate_text,
+        steady: (rate - even).abs() <= 0.01,
         frames: (number(&video["nb_frames"]).or_else(|| number(&video["nb_read_packets"])))
             .unwrap_or_else(|| (seconds * rate).floor() as u64),
         video_bit_rate: number(&video["bit_rate"]).or_else(|| number(&read_json["format"]["bit_rate"])),
@@ -1578,6 +1586,32 @@ mod tests {
 
         let unknown = write_bytes(dir.path(), "text.bin", b"not an image at all");
         assert_eq!(image_header_info(&unknown), None);
+    }
+
+    /// A phone's clip slows down in the dark. The Canvas counts at the rate measured here, a model at the file's average.
+    #[test]
+    fn a_changing_frame_rate_is_counted_as_models_count_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ffmpeg, ffprobe) = (Path::new("ffmpeg"), Path::new("ffprobe"));
+        let clip = |name: &str, times: &str| {
+            let path = dir.path().join(name);
+            let mut made = quiet(ffmpeg);
+            made.args(["-f", "lavfi", "-i", "testsrc2=s=64x48:r=30:d=5", "-vf", &format!("settb=1/90000,setpts='({times})/TB'")]);
+            made.args(["-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&path);
+            run(&mut made).unwrap();
+            path
+        };
+        let phone = clip("phone.mp4", "if(lt(N,60),N/30,if(lt(N,90),2+(N-60)/15,4+(N-90)/30))");
+        let facts = measured(ffmpeg, ffprobe, &phone, "video").unwrap();
+        let model = strassen_media::Mp4Reader::probe(&phone).unwrap().fps();
+        for playhead in [2.0, 3.0, 4.5] {
+            let cut_at = (playhead * facts.fps).round() / model;
+            assert!((cut_at - playhead).abs() < 0.03, "a cut at {playhead} s lands at {cut_at} s");
+        }
+        assert!(facts.frames == 150 && facts.lasts_ms().abs_diff(6_000) < 50, "{} frames, {} ms", facts.frames, facts.lasts_ms());
+        // An edit may copy packets by frame number only where the frames come evenly.
+        let steady = |clip: &Path| probe(ffprobe, clip, false).unwrap().steady;
+        assert!(!steady(&phone) && steady(&clip("even.mp4", "N*1001/30000")));
     }
 
     #[test]

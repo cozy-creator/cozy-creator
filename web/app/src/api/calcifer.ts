@@ -1227,7 +1227,7 @@ package_interface?: JsonValue | null,
  */
 sha256?: string | null,
 /**
- * Optional WIT contract version (defaults to `cozy:plugin@0.2.0`).
+ * Optional WIT contract version (defaults to `cozy:package@0.3.0`).
  */
 wit_version?: string | null,
 /**
@@ -1280,7 +1280,7 @@ sha256?: string | null,
  */
 size_bytes?: number | null,
 /**
- * Declared WIT contract version (`cozy:plugin@0.2.0`), when present.
+ * Declared WIT contract version (`cozy:package@0.3.0`), when present.
  */
 wit_version?: string | null,
 /**
@@ -3449,6 +3449,10 @@ agreed?: Agreed | null,
  * Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
  */
 stays?: boolean,
+/**
+ * Prompt enhancer choice (`"auto"`, `"native"`, `"official"`, `"qwen4"`, `"off"`, or `<org>/<pkg>/<fn>`; Owner decision 2026-12-24).
+ */
+rewriter?: string | null,
 /**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */

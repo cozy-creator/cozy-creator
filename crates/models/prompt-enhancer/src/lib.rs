@@ -1,0 +1,886 @@
+//! Weightless composable prompt-enhancer package (`_/prompt-enhancer/enhance`, `cl-1496`).
+//!
+//! Runs with **0 GPU lease** (`accelerator: false`, `slots: []`) on CPU:
+//! 1. Caps attached reference images at `1024 px` long edge via `strassen-media`.
+//! 2. Resolves the target model's `PROMPT_GUIDE.md` (or caller-supplied `guide` /
+//!    [`DEFAULT_FALLBACK_GUIDE`]) or official native rewriter config (`mode == "official"`).
+//! 3. Invokes `_/qwen4/ask` (or `_/qwen3.5/ask` for official native upsamplers) via a standard
+//!    Engine child call (`req.spawn(...)`).
+//! 4. Sanitizes and validates output invariants (strips benign markdown wrappers, rejects
+//!    truncated completions, `<tool_call>` leaks, chatter, or dropped media labels) and returns
+//!    `{ prompt, rewriter, checkpoint, rewriter_label }`.
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod image_cap;
+pub mod official;
+pub mod validate;
+
+use std::path::PathBuf;
+
+use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
+use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
+use cozy_plugin_spec::StagedInputs;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use strassen::author::OperationOutputKind;
+use strassen::prelude::*;
+use strassen_model::{
+    EntrypointPrepareHints, Result as ModelResult, SPOOL_DIR_RESOURCE_KEY,
+    STAGED_INPUTS_RESOURCE_KEY, TextBatchOutput, TypedEntrypointPackage, TypedPrepareCtx,
+};
+
+pub use image_cap::{CappedImage, ENHANCE_IMAGE_MAX_EDGE, SavedChildFile, cap_image_file};
+pub use official::{
+    DEFAULT_FALLBACK_GUIDE, OfficialPlan, default_qwen4_checkpoint, format_official_prompts,
+    resolve_guide, resolve_official_plan, split_target_model, unwrap_native_output,
+};
+pub use validate::{ValidationError, validate_enhanced_output};
+
+/// Typed output returned by `_/prompt-enhancer/enhance`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnhanceOutput {
+    pub prompt: String,
+    pub rewriter: String,
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter_label: Option<String>,
+}
+
+impl WireSchema for EnhanceOutput {
+    fn wire_schema_json() -> Value {
+        json!({
+            "kind": "record",
+            "fields": [
+                { "name": "prompt", "schema": String::wire_schema_json() },
+                { "name": "rewriter", "schema": String::wire_schema_json() },
+                { "name": "checkpoint", "schema": String::wire_schema_json() },
+                { "name": "rewriter_label", "schema": Option::<String>::wire_schema_json() },
+            ],
+        })
+    }
+
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Structured
+    }
+
+    fn wire_output_selector() -> Option<&'static str> {
+        None
+    }
+}
+
+/// Child `_/qwen4/ask` / `_/qwen3.5/ask` serving-envelope request encoded for `Engine::calls`.
+#[derive(Clone, Debug, Serialize)]
+struct ChildAskEnvelope {
+    #[serde(rename = "__cozy_serving_envelope__")]
+    envelope: bool,
+    payload: Value,
+    models: Value,
+    #[serde(rename = "__cozy_saved__", skip_serializing_if = "Vec::is_empty")]
+    saved: Vec<SavedChildFile>,
+}
+
+/// Child `_/qwen4/ask` / `_/qwen3.5/ask` wire response document (`{ texts, finish_reason }`).
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ChildAskResponse {
+    #[serde(default)]
+    texts: Vec<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+impl ChildAskResponse {
+    fn raw_text(&self) -> &str {
+        self.texts
+            .first()
+            .map(String::as_str)
+            .or(self.text.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+fn encode_child_ask(env: &ChildAskEnvelope) -> std::result::Result<String, String> {
+    serde_json::to_string(env).map_err(|e| e.to_string())
+}
+
+fn no_output_selector() -> Option<&'static str> {
+    None
+}
+
+fn compute_llm_ask_schema_hash<I: cozy_plugin_spec::ModelInputs>(package: &'static str) -> u64 {
+    let probe_in = strassen::__private::PayloadSchemaProbe::<I>(std::marker::PhantomData);
+    let probe_out =
+        strassen::__private::OutputSchemaProbe::<TextBatchOutput>(std::marker::PhantomData);
+    use strassen::__private::{
+        ModelInputsPayloadSchema as _, WireSchemaOutputProbe as _,
+    };
+    let input_schema = (&probe_in).input_schema();
+    let media_roles = (&probe_in).media_roles();
+    let defaults = (&probe_in).defaults();
+    let output_kind = (&probe_out).output_kind();
+    let output_schema = (&probe_out).output_schema();
+    let output_selector = (&probe_out).output_selector();
+    strassen::__private::compute_wire_schema_hash(
+        package,
+        "ask",
+        &input_schema,
+        output_kind,
+        &output_schema,
+        output_selector,
+        &media_roles,
+        &defaults,
+        &[],
+    )
+}
+
+/// Exact wire-schema compatibility hash matching `qwen_lm::qwen4_ops::ASK`.
+pub fn qwen4_ask_schema_hash() -> u64 {
+    compute_llm_ask_schema_hash::<qwen4::AskInput>("_/qwen4")
+}
+
+/// Exact wire-schema compatibility hash matching `qwen_lm::qwen3_5_ops::ASK`.
+pub fn qwen3_5_ask_schema_hash() -> u64 {
+    compute_llm_ask_schema_hash::<qwen3_5::AskInput>("_/qwen3.5")
+}
+
+const QWEN4_ASK_OP: Operation<ChildAskEnvelope, ChildAskResponse> = Operation::__from_macro(
+    "_/qwen4",
+    "ask",
+    qwen4_ask_schema_hash,
+    encode_child_ask,
+    no_output_selector,
+);
+
+const QWEN3_5_ASK_OP: Operation<ChildAskEnvelope, ChildAskResponse> = Operation::__from_macro(
+    "_/qwen3.5",
+    "ask",
+    qwen3_5_ask_schema_hash,
+    encode_child_ask,
+    no_output_selector,
+);
+
+/// Prepared staged image paths extracted once at prepare/resolve time.
+#[derive(Clone, Debug, Default)]
+struct PreparedEnhance {
+    /// Ordered `(digest, local_path)` pairs from explicit `input.images` and `input.media`.
+    staged_paths: Vec<(String, PathBuf)>,
+}
+
+fn parse_canonical_media(raw_media: &[Value]) -> Vec<CanonicalMedia> {
+    let mut out = Vec::with_capacity(raw_media.len());
+    for (idx, item) in raw_media.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let slot = obj
+            .get("slot")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(idx + 1);
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("reference")
+            .to_owned();
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image")
+            .to_owned();
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let asset = obj
+            .get("asset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(CanonicalMedia {
+            slot,
+            role,
+            kind,
+            label,
+            asset,
+            description,
+        });
+    }
+    out
+}
+
+fn collect_ordered_image_digests(input: &prompt_enhancer::EnhanceInput, media: &[CanonicalMedia]) -> Vec<String> {
+    if !input.images.is_empty() {
+        return input
+            .images
+            .iter()
+            .map(|img| {
+                if let Some(resolved) = img.resolved()
+                    && let Some(sha) = resolved.sha256.as_deref()
+                {
+                    return format!("sha256:{sha}");
+                }
+                img.id().to_owned()
+            })
+            .collect();
+    }
+    media
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("image") && !m.asset.trim().is_empty())
+        .map(|m| m.asset.trim().to_owned())
+        .collect()
+}
+
+fn prepare_enhance(
+    input: &prompt_enhancer::EnhanceInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    let mut staged_paths = Vec::new();
+    for img in &input.images {
+        if let Some(resolved) = img.resolved()
+            && let Some(path) = resolved.path()
+        {
+            let digest = resolved
+                .sha256
+                .as_deref()
+                .map(|h| format!("sha256:{h}"))
+                .unwrap_or_else(|| img.id().to_owned());
+            staged_paths.push((digest, path.to_path_buf()));
+        }
+    }
+    if let Some(staged) = ctx.staged {
+        for media in parse_canonical_media(&input.media) {
+            if !media.kind.eq_ignore_ascii_case("image") || media.asset.is_empty() {
+                continue;
+            }
+            if staged_paths.iter().any(|(d, _)| d == &media.asset) {
+                continue;
+            }
+            if let Some(resolved) = staged.get(&media.asset)
+                && let Some(path) = resolved.path()
+            {
+                staged_paths.push((media.asset, path.to_path_buf()));
+            }
+        }
+    }
+    Ok(EntrypointPrepareHints::typed("enhance")
+        .with_prepared_state(PreparedEnhance { staged_paths }))
+}
+
+fn lookup_staged_path(
+    digest: &str,
+    prepared: Option<&PreparedEnhance>,
+    host_staged: Option<&StagedInputs>,
+) -> Option<PathBuf> {
+    if let Some(prep) = prepared
+        && let Some((_, path)) = prep.staged_paths.iter().find(|(d, _)| d == digest)
+    {
+        return Some(path.clone());
+    }
+    host_staged
+        .and_then(|s| s.get(digest))
+        .and_then(|r| r.path())
+        .map(PathBuf::from)
+}
+
+fn build_models_override(checkpoint: &str, loras: &[String]) -> Value {
+    let mut entry = Map::new();
+    if !checkpoint.trim().is_empty() {
+        entry.insert("ref".into(), Value::String(checkpoint.trim().to_owned()));
+    }
+    if !loras.is_empty() {
+        let lora_items: Vec<Value> = loras
+            .iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let stripped = trimmed.split_once('=').map_or(trimmed, |(_, rhs)| rhs.trim());
+                let (model_ref, strength) = match stripped.rsplit_once(',') {
+                    Some((r, s)) => match s.trim().parse::<f64>() {
+                        Ok(val) => (r.trim(), Some(val)),
+                        Err(_) => (stripped, None),
+                    },
+                    None => (stripped, None),
+                };
+                if model_ref.is_empty() {
+                    return None;
+                }
+                let mut obj = Map::new();
+                obj.insert("ref".into(), Value::String(model_ref.to_owned()));
+                if let Some(val) = strength {
+                    obj.insert("strength".into(), json!(val));
+                }
+                Some(Value::Object(obj))
+            })
+            .collect();
+        if !lora_items.is_empty() {
+            entry.insert("lora".into(), Value::Array(lora_items));
+        }
+    }
+    if entry.is_empty() {
+        json!({})
+    } else {
+        json!({ "model": Value::Object(entry) })
+    }
+}
+
+fn check_finish_reason(finish_reason: Option<&str>) -> Result<()> {
+    if let Some(reason) = finish_reason
+        && (reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("capacity"))
+    {
+        return Err(AuthorError::InvalidOp {
+            op: "enhance_truncated".into(),
+            detail: format!("enhancer hit token limit (finish_reason={reason})"),
+        });
+    }
+    Ok(())
+}
+
+/// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
+pub mod ops {
+    use super::*;
+
+    #[entrypoint(package = "_/prompt-enhancer")]
+    async fn enhance(
+        req: &mut Request<'_>,
+        input: prompt_enhancer::EnhanceInput,
+    ) -> Result<EnhanceOutput> {
+        let prompt_trimmed = input.prompt.trim();
+        if prompt_trimmed.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: "enhance_empty_prompt".into(),
+                detail: "prompt must be non-empty".into(),
+            });
+        }
+
+        let media = parse_canonical_media(&input.media);
+        let canonical = CanonicalPrompt {
+            prompt: prompt_trimmed.to_owned(),
+            media: media.clone(),
+            edit_mode: input
+                .edit_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            negative_prompt: input
+                .negative_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            aspect_ratio: input
+                .aspect_ratio
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        };
+
+        // 1. Cap every attached reference image at 1024 px long edge on CPU (0 GPU lease!).
+        let raw_image_digests = collect_ordered_image_digests(&input, &media);
+        let prepared = req.prepared::<PreparedEnhance>();
+        let host_staged = req.host_resource::<StagedInputs>(STAGED_INPUTS_RESOURCE_KEY);
+        let spool_dir = req.host_resource::<PathBuf>(SPOOL_DIR_RESOURCE_KEY);
+
+        let mut capped_images: Vec<String> = Vec::with_capacity(raw_image_digests.len());
+        let mut saved_files: Vec<SavedChildFile> = Vec::new();
+        for digest in raw_image_digests {
+            if let (Some(path), Some(spool)) = (
+                lookup_staged_path(&digest, prepared.as_deref(), host_staged.as_deref()),
+                spool_dir.as_deref(),
+            ) {
+                match cap_image_file(&path, &digest, spool, ENHANCE_IMAGE_MAX_EDGE) {
+                    Ok(capped) => {
+                        capped_images.push(capped.digest);
+                        if let Some(saved) = capped.saved {
+                            saved_files.push(saved);
+                        }
+                    }
+                    Err(why) => {
+                        // Fall back to forwarding the original digest with `max_edge: 1024` so
+                        // `qwen4/ask` / `qwen3.5/ask` still caps at decode time, surfacing the
+                        // CPU pre-cap failure as a structured warning instead of swallowing it.
+                        req.warn(json!({
+                            "code": "enhance_image_cap_failed",
+                            "digest": digest,
+                            "detail": why,
+                        }));
+                        capped_images.push(digest);
+                    }
+                }
+            } else {
+                capped_images.push(digest);
+            }
+        }
+
+        let mode = input.mode.trim().to_ascii_lowercase();
+        let has_images = !capped_images.is_empty();
+
+        match mode.as_str() {
+            "official" => {
+                let plan = resolve_official_plan(
+                    input.target_model.as_deref(),
+                    &canonical,
+                    has_images,
+                    input.checkpoint.as_deref(),
+                    &input.loras,
+                )
+                .map_err(|detail| AuthorError::InvalidOp {
+                    op: "official_enhancer_unavailable".into(),
+                    detail,
+                })?;
+
+                let mut payload = Map::new();
+                payload.insert("prompt".into(), Value::String(plan.user));
+                if !plan.system.trim().is_empty() {
+                    payload.insert("system".into(), Value::String(plan.system));
+                }
+                if !capped_images.is_empty() {
+                    payload.insert(
+                        "images".into(),
+                        Value::Array(capped_images.into_iter().map(Value::String).collect()),
+                    );
+                }
+                payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
+                payload.insert("thinking".into(), Value::Bool(plan.thinking));
+                payload.insert("max_tokens".into(), json!(plan.max_tokens));
+                payload.insert("temperature".into(), json!(f64::from(plan.temperature)));
+                if let Some(top_p) = plan.top_p {
+                    payload.insert("top_p".into(), json!(f64::from(top_p)));
+                }
+                if let Some(top_k) = plan.top_k {
+                    payload.insert("top_k".into(), json!(top_k));
+                }
+                if let Some(pp) = plan.presence_penalty {
+                    payload.insert("presence_penalty".into(), json!(f64::from(pp)));
+                }
+                if !plan.stop.is_empty() {
+                    payload.insert("stop".into(), json!(plan.stop));
+                }
+                api::builtins::plain_sampling(plan.target, &mut payload);
+
+                let env = ChildAskEnvelope {
+                    envelope: true,
+                    payload: Value::Object(payload),
+                    models: build_models_override(&plan.checkpoint, &plan.loras),
+                    saved: saved_files,
+                };
+                let resp = match plan.target {
+                    "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
+                    "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
+                    other => {
+                        return Err(AuthorError::InvalidOp {
+                            op: "official_enhancer_unsupported_target".into(),
+                            detail: format!("unsupported official rewriter target {other:?}"),
+                        });
+                    }
+                };
+                check_finish_reason(resp.finish_reason.as_deref())?;
+                let raw = resp.raw_text();
+                if api::think::has_unclosed_think_block(raw) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "enhance_invalid".into(),
+                        detail: "enhancer returned an unclosed <think> block".into(),
+                    });
+                }
+                let unwrapped = unwrap_native_output(plan.unwrap, raw);
+                let prompt = validate_enhanced_output(&canonical, &unwrapped).map_err(|why| {
+                    AuthorError::InvalidOp {
+                        op: "enhance_invalid".into(),
+                        detail: why.to_string(),
+                    }
+                })?;
+
+                Ok(EnhanceOutput {
+                    prompt,
+                    rewriter: "official".to_owned(),
+                    checkpoint: plan.checkpoint,
+                    rewriter_label: Some(plan.label),
+                })
+            }
+            _ => {
+                // Default `"qwen4"` mode: resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
+                let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
+                let user_json = serde_json::to_string_pretty(&canonical)
+                    .unwrap_or_else(|_| canonical.prompt.clone());
+                let checkpoint = input
+                    .checkpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| default_qwen4_checkpoint())
+                    .to_owned();
+
+                let mut payload = Map::new();
+                payload.insert("prompt".into(), Value::String(user_json));
+                payload.insert("system".into(), Value::String(guide));
+                if !capped_images.is_empty() {
+                    payload.insert(
+                        "images".into(),
+                        Value::Array(capped_images.into_iter().map(Value::String).collect()),
+                    );
+                }
+                payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
+                payload.insert("thinking".into(), Value::Bool(false));
+                payload.insert("max_tokens".into(), json!(1024));
+                payload.insert("temperature".into(), json!(0.35));
+                payload.insert("top_p".into(), json!(0.9));
+                payload.insert("top_k".into(), json!(40));
+                api::builtins::plain_sampling("qwen4/ask", &mut payload);
+
+                let env = ChildAskEnvelope {
+                    envelope: true,
+                    payload: Value::Object(payload),
+                    models: build_models_override(&checkpoint, &input.loras),
+                    saved: saved_files,
+                };
+                let resp = req.spawn(QWEN4_ASK_OP, env).await?;
+                check_finish_reason(resp.finish_reason.as_deref())?;
+                let prompt =
+                    validate_enhanced_output(&canonical, resp.raw_text()).map_err(|why| {
+                        AuthorError::InvalidOp {
+                            op: "enhance_invalid".into(),
+                            detail: why.to_string(),
+                        }
+                    })?;
+
+                Ok(EnhanceOutput {
+                    prompt,
+                    rewriter: "qwen4".to_owned(),
+                    checkpoint,
+                    rewriter_label: Some("Qwen-4".to_owned()),
+                })
+            }
+        }
+    }
+}
+
+pub use ops::{ENHANCE, ENHANCE_REGISTRATION};
+
+/// Declarative weightless [`TypedEntrypointPackage`] for `_/prompt-enhancer`.
+///
+/// Has NO `mount_plan` (`is_weightless() == true`) so it runs on CPU with 0 GPU lease while
+/// dispatching `_/qwen4/ask` or `_/qwen3.5/ask` through `Engine::calls`.
+pub fn package() -> TypedEntrypointPackage {
+    TypedEntrypointPackage::new(&prompt_enhancer::SPEC)
+        .with_entrypoint(&ENHANCE_REGISTRATION, prepare_enhance)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia};
+    use sha2::{Digest as _, Sha256};
+    use strassen::author::{
+        CancelToken, ChildDispatcher, OperationRegistry, PendingChild,
+    };
+    use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta};
+
+    use super::*;
+
+    struct CapturedChildCall {
+        module: String,
+        export: String,
+        schema_hash: u64,
+        payload: Value,
+    }
+
+    struct MockAskDispatcher {
+        captured: Mutex<Vec<CapturedChildCall>>,
+        response: Mutex<Value>,
+    }
+
+    impl MockAskDispatcher {
+        fn new(response: Value) -> Arc<Self> {
+            Arc::new(Self {
+                captured: Mutex::new(Vec::new()),
+                response: Mutex::new(response),
+            })
+        }
+    }
+
+    impl ChildDispatcher for MockAskDispatcher {
+        fn submit(
+            &self,
+            call_index: u64,
+            op_module: &str,
+            op_export: &str,
+            payload_json: String,
+            child_cancel: CancelToken,
+        ) -> AuthorResult<PendingChild> {
+            self.submit_checked(call_index, op_module, op_export, 0, payload_json, child_cancel)
+        }
+
+        fn submit_checked(
+            &self,
+            call_index: u64,
+            op_module: &str,
+            op_export: &str,
+            schema_hash: u64,
+            payload_json: String,
+            child_cancel: CancelToken,
+        ) -> AuthorResult<PendingChild> {
+            let parsed: Value = serde_json::from_str(&payload_json)
+                .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+            self.captured.lock().unwrap().push(CapturedChildCall {
+                module: op_module.to_owned(),
+                export: op_export.to_owned(),
+                schema_hash,
+                payload: parsed,
+            });
+            let body = self.response.lock().unwrap().to_string();
+            Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
+        }
+    }
+
+    fn run_enhance_with_mock(
+        input_json: Value,
+        staged: StagedInputs,
+        spool_dir: PathBuf,
+        child_response: Value,
+    ) -> (
+        std::result::Result<Value, strassen_model::ModelError>,
+        Vec<CapturedChildCall>,
+    ) {
+        let pkg = package();
+        assert!(pkg.is_weightless(), "prompt-enhancer must be weightless");
+
+        let mut ops_reg = OperationRegistry::new();
+        for &entry in &pkg.entrypoints {
+            ops_reg.register(entry).expect("register enhance");
+        }
+        let hints = pkg
+            .prepare_invocation("enhance", input_json, &PrepareMeta::default(), Some(&staged))
+            .expect("prepare enhance");
+
+        let dispatcher = MockAskDispatcher::new(child_response);
+        let mut harness = LocalRunHarness::new()
+            .with_child_dispatcher(Arc::clone(&dispatcher) as Arc<dyn ChildDispatcher>);
+        let mut host = HostAuthorSession::open_cpu(
+            Arc::clone(&harness.engine),
+            Arc::new(strassen::author::CheckpointWeightStore::new()),
+        )
+        .expect("open cpu host");
+
+        let mut extra: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>> = BTreeMap::new();
+        extra.insert(SPOOL_DIR_RESOURCE_KEY.to_owned(), Arc::new(spool_dir));
+        extra.insert(STAGED_INPUTS_RESOURCE_KEY.to_owned(), Arc::new(staged));
+
+        let res = {
+            let mut env = harness.env();
+            host.run_entrypoint_with_resources(
+                &mut env,
+                &ops_reg,
+                "_/prompt-enhancer",
+                "enhance",
+                Some(ENHANCE.schema_hash()),
+                &hints,
+                Default::default(),
+                &extra,
+            )
+            .map(|out| out.value)
+        };
+        let captured = std::mem::take(&mut *dispatcher.captured.lock().unwrap());
+        (res, captured)
+    }
+
+    #[test]
+    fn enhance_strips_markdown_caps_images_to_1024_preserves_labels_and_rejects_tool_calls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = dir.path().join("spool");
+
+        // Create a 2048x1024 lossless WebP staged reference image (zero GPU / zero ffmpeg).
+        let big_rgba = vec![200u8; 2048 * 1024 * 4];
+        let big_webp = strassen_media::encode_webp_rgba(&big_rgba, 2048, 1024).unwrap();
+        let img_path = dir.path().join("ref1.webp");
+        std::fs::write(&img_path, &big_webp).unwrap();
+        let orig_digest = format!("sha256:{}", hex::encode(Sha256::digest(&big_webp)));
+
+        let mut staged = StagedInputs::new();
+        staged.insert(ResolvedStagedMedia::from_path(
+            orig_digest.clone(),
+            MediaKind::Image,
+            img_path,
+        ));
+
+        let req = json!({
+            "prompt": "Edit <Picture 1> to add warm sunset lighting.",
+            "media": [{
+                "slot": 1,
+                "role": "edit",
+                "kind": "image",
+                "label": "<Picture 1>",
+                "asset": orig_digest
+            }],
+            "target_model": "minimax-h3-image/generate"
+        });
+
+        // 1. Happy path: markdown wrapper stripped, 1024px resized image saved for child call,
+        //    PROMPT_GUIDE.md resolved, media label `<Picture 1>` preserved!
+        let (ok, calls) = run_enhance_with_mock(
+            req.clone(),
+            staged.clone(),
+            spool.clone(),
+            json!({
+                "texts": ["**Enhanced Prompt:**\n\nEdit <Picture 1> to bathe the entire scene in warm golden sunset light."],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("enhance must succeed")).expect("decode output");
+        assert_eq!(
+            out.prompt,
+            "Edit <Picture 1> to bathe the entire scene in warm golden sunset light."
+        );
+        assert_eq!(out.rewriter, "qwen4");
+        assert_eq!(out.checkpoint, default_qwen4_checkpoint());
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].module, "_/qwen4");
+        assert_eq!(calls[0].export, "ask");
+        assert_eq!(calls[0].schema_hash, qwen4_ask_schema_hash());
+        assert_eq!(calls[0].payload["__cozy_serving_envelope__"], json!(true));
+        assert_eq!(calls[0].payload["payload"]["thinking"], json!(false));
+        assert_eq!(calls[0].payload["payload"]["max_edge"], json!(1024));
+        assert!(
+            calls[0].payload["payload"]["system"]
+                .as_str()
+                .unwrap()
+                .contains("<Picture 1>")
+        );
+        // Verify oversized 2048x1024 image was capped at 1024 px and attached via __cozy_saved__.
+        let saved = calls[0].payload["__cozy_saved__"]
+            .as_array()
+            .expect("resized image must be passed via __cozy_saved__");
+        assert_eq!(saved.len(), 1);
+        let child_img = calls[0].payload["payload"]["images"][0]
+            .as_str()
+            .expect("child images[0]");
+        assert_eq!(child_img, saved[0]["digest"].as_str().unwrap());
+        assert_ne!(child_img, orig_digest);
+
+        // 2. Rejects `<tool_call>` leaks loudly.
+        let (tool_err, _) = run_enhance_with_mock(
+            req.clone(),
+            staged.clone(),
+            spool.clone(),
+            json!({
+                "texts": ["<tool_call>leak</tool_call> Edit <Picture 1>."],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            tool_err.is_err(),
+            "enhance must reject <tool_call> scratchpad leaks"
+        );
+
+        // 3. Rejects dropped media labels loudly.
+        let (drop_err, _) = run_enhance_with_mock(
+            req.clone(),
+            staged.clone(),
+            spool.clone(),
+            json!({
+                "texts": ["Bathe the scene in warm golden sunset light."],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            drop_err.is_err(),
+            "enhance must reject output that drops <Picture 1>"
+        );
+
+        // 4. Rejects truncated `finish_reason == "length"` completions loudly.
+        let (trunc_err, _) = run_enhance_with_mock(
+            req,
+            staged,
+            spool,
+            json!({
+                "texts": ["Edit <Picture 1> to bathe the"],
+                "finish_reason": "length"
+            }),
+        );
+        assert!(
+            trunc_err.is_err(),
+            "enhance must reject finish_reason=length"
+        );
+    }
+
+    #[test]
+    fn enhance_official_mode_dispatches_to_qwen35_with_resolved_checkpoint_and_unwraps_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a neon street market at night",
+            "mode": "official",
+            "target_model": "qwen-image-2/image"
+        });
+        let (ok, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"rewritten_prompt\":\"A bustling neon-lit night street market with glowing lanterns.\"}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("official enhance succeeds")).expect("decode");
+        assert_eq!(out.rewriter, "official");
+        assert_eq!(
+            out.prompt,
+            "A bustling neon-lit night street market with glowing lanterns."
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].module, "_/qwen3.5");
+        assert_eq!(calls[0].export, "ask");
+        assert_eq!(calls[0].schema_hash, qwen3_5_ask_schema_hash());
+    }
+
+    #[test]
+    fn build_models_override_preserves_component_qualified_loras() {
+        let out = build_models_override(
+            "org/base@0.1.0",
+            &[
+                "model=org/lora-weighted@0.1.0,0.75".into(),
+                "org/lora-components@0.1.0:a,b".into(),
+                "org/lora-both@0.1.0:a,b,0.5".into(),
+                "org/lora-plain@0.1.0".into(),
+            ],
+        );
+        assert_eq!(
+            out,
+            json!({
+                "model": {
+                    "ref": "org/base@0.1.0",
+                    "lora": [
+                        { "ref": "org/lora-weighted@0.1.0", "strength": 0.75 },
+                        { "ref": "org/lora-components@0.1.0:a,b" },
+                        { "ref": "org/lora-both@0.1.0:a,b", "strength": 0.5 },
+                        { "ref": "org/lora-plain@0.1.0" },
+                    ]
+                }
+            })
+        );
+    }
+}

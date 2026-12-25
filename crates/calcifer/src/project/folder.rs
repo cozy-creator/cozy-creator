@@ -710,6 +710,9 @@ pub(crate) struct WalkFile {
     pub pending: BTreeMap<String, Pending>,
     #[serde(default)]
     pub walk: Owed,
+    /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
+    #[serde(skip)]
+    pub unread: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -765,6 +768,28 @@ pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
 }
 
 impl WalkFile {
+    /// The walk `text` holds; one that can't be read is none, with all of `text` kept.
+    pub(super) fn read(text: String) -> Self {
+        #[derive(Deserialize)]
+        struct Whose { bound: Option<Bound> }
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            warn!("a project's saved walk couldn't be read, so it's kept aside: {error}");
+            let bound = serde_json::from_str::<Whose>(&text).ok().and_then(|whose| whose.bound);
+            Self { bound, unread: vec![text.into()], ..Self::default() }
+        })
+    }
+
+    /// What the project says of what's kept unread.
+    pub(super) fn unread_said(&self) -> Option<super::ProjectWarning> {
+        let said = "Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box. The queue is gone, and so is any question a chat was asking. Render again what you still need.";
+        (!self.unread.is_empty()).then(|| super::ProjectWarning::of_project(said.into()))
+    }
+
+    /// Of `here` while there's any of it.
+    fn bind(&mut self, here: Option<Bound>) {
+        self.bound = here.filter(|_| !self.is_empty() || !self.unread.is_empty());
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.walk.is_empty()
     }
@@ -1651,8 +1676,7 @@ impl Folder {
             let conn = match writer.as_ref() {
                 Some(conn) => conn,
                 None => {
-                    extra = rusqlite::Connection::open_with_flags(self.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                        .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't open the project to save it: {e}.")))?;
+                    extra = db::connect(&self.db(), false)?;
                     &extra
                 }
             };
@@ -2566,10 +2590,15 @@ impl Folder {
         self.writing_canvas(change)
     }
 
-    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it.
+    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it, of the same commit.
     pub(crate) fn lock(&self) -> Result<Lock, Error> {
-        let mut lock = self.reading_bare_lock(Lock::clone)?;
-        let walk = self.reading_walk(WalkFile::clone)?;
+        let (mut lock, walk) = match acting(self.id()) {
+            Some(_) => (self.reading_bare_lock(Lock::clone)?, self.walk_now()?),
+            None => {
+                let now = self.node_snapshot()?;
+                (Lock::clone(&now.lock), WalkFile::clone(&now.walk))
+            }
+        };
         (lock.pending, lock.walk) = (walk.pending, walk.walk);
         Ok(lock)
     }
@@ -2594,7 +2623,7 @@ impl Folder {
                 let bound = self.bound();
                 self.writing_walk(|walk| {
                     (walk.pending, walk.walk) = (pending, owed);
-                    walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+                    walk.bind(bound);
                     Ok(())
                 })?;
             }
@@ -2612,7 +2641,7 @@ impl Folder {
         let bound = self.bound();
         self.writing_walk(|walk| {
             change(walk);
-            walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+            walk.bind(bound);
             Ok(())
         })
     }
@@ -2686,7 +2715,7 @@ impl Folder {
         let _ = self.extra(|extra| extra.asked.push((digest.to_owned(), None)));
     }
 
-    /// No render holds any.
+    /// No render holds any but what's kept of a walk unread.
     pub(crate) fn drop_snapshots(&self) {
         let _ = self.extra(|extra| {
             extra.asked.clear();
@@ -2826,8 +2855,8 @@ impl Folder {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
-        // sent (a pending one with no number yet) the walk can't say whose it is: it lands as before.
-        let unclaimed = |walk: &WalkFile| !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
+        // sent (a pending one with no number yet), or some of the walk couldn't be read, it can't say whose it is: it lands as before.
+        let unclaimed = |walk: &WalkFile| walk.unread.is_empty() && !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {

@@ -733,15 +733,7 @@ impl H3AdapterStack {
         &self.entries
     }
 
-    pub fn to_lora_set(&self) -> LoraSet {
-        let mut set = LoraSet::empty();
-        for entry in &self.entries {
-            set.push(entry.adapter.clone());
-        }
-        set
-    }
-
-    /// Consume the stack without cloning multi-GiB F32 adapter tensors.
+    /// Consumes the stack: its adapters are too large to copy.
     pub fn into_lora_set(self) -> LoraSet {
         let mut set = LoraSet::empty();
         for entry in self.entries {

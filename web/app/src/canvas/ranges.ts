@@ -59,11 +59,21 @@ export type MentionRole =
   | { kind: "edit" }
   | { kind: "slot"; raw: string; key: string }
 
-/** Normalizes a slot prefix or declared field name to lowercase snake_case (`first-frame` -> `first_frame`). */
-export const slotFieldKey = (name: string): string => name.replace(/-/g, "_").toLowerCase()
+/** Keep the two established frame spellings as aliases for the same declared slots. */
+export function slotFieldKey(name: string): string {
+  const key = name.replace(/-/g, "_").toLowerCase()
+  if (key === "firstframe") return "first_frame"
+  if (key === "lastframe") return "last_frame"
+  return key
+}
 
-/** Formats a declared slot field name as a kebab-case mention prefix (`first_frame` -> `first-frame`). */
-export const slotPrefixOf = (field: string): string => field.replace(/_/g, "-").toLowerCase()
+/** Preferred spelling for new mentions only. */
+export function slotPrefixOf(field: string): string {
+  const key = slotFieldKey(field)
+  if (key === "first_frame") return "FirstFrame"
+  if (key === "last_frame") return "LastFrame"
+  return key.replace(/_/g, "-")
+}
 
 /** Splits a leading role/slot prefix (`edit:` or `<slot-name>:`) from `mention`, keeping `<clip:48-120>` and `<orbit:90deg>` spans unambiguous. */
 export function splitRolePrefix(mention: string): { role: MentionRole; rest: string } {
@@ -90,8 +100,7 @@ export const stripRolePrefix = (mention: string): string => splitRolePrefix(ment
 
 /** Returns the leading role/slot prefix including `:` (`"edit:"`, `"first-frame:"`, or `""`). */
 export const rolePrefixOf = (mention: string): string => {
-  const { role } = splitRolePrefix(mention)
-  return role.kind === "edit" ? "edit:" : role.kind === "slot" ? `${role.raw}:` : ""
+  return mention.slice(0, mention.length - splitRolePrefix(mention).rest.length)
 }
 
 /** What a mention names without its range or angle, preserving any role/slot prefix (`edit:clip:0-24` -> `edit:clip`, `plate:clip:0-24` -> `plate:clip`). */

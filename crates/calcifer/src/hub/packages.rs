@@ -201,6 +201,7 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
     if package.split('/').count() != 2 {
         return Err(Refusal(Error::new(Kind::Usage, "package_ref_invalid", format!("{package:?} isn't a package name. Write it as org/name."))));
     }
+    crate::packages_store::refuse_removed(&package).map_err(Refusal)?;
     let reader = reader(api, hub)?;
     let root = home.root().to_owned();
     // As a run's release: the one asked, else the newest its machine runs, its Runtime moved first (cl-952) or cozy updated first (cl-978).

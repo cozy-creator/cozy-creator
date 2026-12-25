@@ -215,6 +215,8 @@ pub(crate) struct Project {
     measuring: Mutex<Option<bool>>,
     /// Tells the walker something was asked.
     asked: Notify,
+    /// Tells what's being sent that some of it was canceled.
+    canceled: Notify,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -564,6 +566,7 @@ impl Projects {
                     working: Mutex::default(),
                     measuring: Mutex::new(None),
                     asked: Notify::new(),
+                    canceled: Notify::new(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -1362,15 +1365,23 @@ fn owes_work(root: &FsPath) -> bool {
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
 pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(), Error> {
     let project = store.project();
-    let mut walking = project.walking.lock().expect("walking lock");
-    if !*walking {
-        owe_unsent(store)?;
-    }
-    if project.folder.lock()?.owes() {
-        walk_under(api, project, &mut walking);
-    }
-    drop(walking);
+    carry_on(api, store, &mut project.walking.lock().expect("walking lock"))?;
     chat_work::go_on(api, project);
+    Ok(())
+}
+
+/// What `store`'s project owes goes on if no walk of it is going: its Calcifer was started since, or its last walk stopped with an error.
+/// The new walk takes each job in afresh, as nothing follows what the last one had begun.
+fn carry_on(api: &Arc<Api>, store: &journal::ProjectStore, walking: &mut bool) -> Result<(), Error> {
+    if *walking {
+        return Ok(());
+    }
+    let project = store.project();
+    owe_unsent(store)?;
+    *project.walker.lock().expect("walker lock") = Walker::default();
+    if project.folder.lock()?.owes() {
+        walk_under(api, project, walking);
+    }
     Ok(())
 }
 
@@ -2156,7 +2167,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
     state.covered = covered;
     state.unsent = project.unsent.lock().expect("unsent lock").clone();
     state.warnings.extend(project.said.lock().expect("said lock").drain(..).map(ProjectWarning::of_project));
-    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).map(ProjectWarning::of_project));
+    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).chain(vault::damaged_logs(&project.folder.dir)).map(ProjectWarning::of_project));
     copy_told(&project.root);
     Ok(Json(state))
 }
@@ -2752,6 +2763,23 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Refused while a run that only what's unread of the walk may know of is going, or its file has yet to land.
+fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
+    let walk = project.folder.walk_now().map_err(Refusal)?;
+    if walk.unread.is_empty() { return Ok(()); }
+    let store = api.calcifer.project_store(&project.id)?;
+    // In this order: a run owes its files here before it settles.
+    let going = store.unsettled()?.into_iter().chain(store.exports_owed()?.into_iter().map(|(id, _)| id));
+    for id in going.filter(|id| project.folder.take_run(id)) {
+        let Some(run) = store.run(id.as_str())? else { continue };
+        if walk.walk.runs.contains_key(&run.number) || walk.pending.values().any(|pending| pending.run == run.number) { continue; }
+        let run = api::calcifer::project::run_label(&project.key(), run.number);
+        let said = format!("Run {run} started before Cozy lost its record of what was rendering, and what it makes isn't here yet. Wait for it to finish, or cancel it.");
+        return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next(format!("cozy run watch {run}"))));
+    }
+    Ok(())
+}
+
 /// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else
 /// names. What a run left in `.runs/` that `files/` doesn't hold stays, listed. Refused while the project renders. Never automatic.
 async fn reclaim(
@@ -2787,6 +2815,7 @@ async fn reclaim(
         if asked.yes && (going || *project.walking.lock().expect("walking lock")) {
             return Err(busy());
         }
+        if asked.yes { kept_landed(&api, &project)?; }
         if !asked.yes {
             let _collecting = folder.collecting();
             let (doc, lock) = (Doc::load(folder).map_err(Refusal)?, folder.lock().map_err(Refusal)?);
@@ -3541,7 +3570,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         !seen.is_disjoint(&asked_of)
     };
     let asked_as = |i: usize| {
-        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| api.machines.prompt_enhancer().as_str());
+        let default_rewriter = api.machines.prompt_enhancer();
+        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| default_rewriter.as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
         let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
@@ -3661,6 +3691,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     // The gate, then `walking`, then the writer: its read first, so the writes under `walking` are granted beside it and never queue.
     let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let mut walking = project.walking.lock().expect("walking lock");
+    let store = api.calcifer.project_store(&project.id)?;
+    carry_on(api, &store, &mut walking).map_err(Refusal)?;
     let joined = *walking;
     // Bind the receipt to concrete jobs under the admission lock. A new
     // same-name job on a later board must never be silently adopted.
@@ -3669,10 +3701,12 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     if receipt || join {
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
-        let store = api.calcifer.project_store(&project.id)?;
-        let stopping = |pending: &Pending| pending.run > 0 && store.run_by_number(pending.run).ok().flatten().is_none_or(|run| run.cancel_requested);
-        for (key, pending) in walk.pending.extract_if(.., |_, pending| stopping(pending)) {
-            board.jobs.retain(|job| job.id != pending.job_of(&key));
+        for (key, pending) in std::mem::take(&mut walk.pending) {
+            if pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested) {
+                board.jobs.retain(|job| job.id != pending.job_of(&key));
+            } else {
+                walk.pending.insert(key, pending);
+            }
         }
         takes = match receipt {
             true => actions::bind(&mut ask, &doc, &board, &walk, &mut lines).map_err(Refusal)?,
@@ -3892,15 +3926,15 @@ fn deleted_why(name: &str) -> String {
     format!("{name} was deleted, so Cozy won't render it")
 }
 
-/// Stops what `wanted` names of a project's jobs: what waits leaves, with a row saying `why`; what is being sent isn't sent, and a run
-/// it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None of it is asked again, a restart too. Answers
-/// what left and the runs canceled.
-fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
-    let (waiting, going) = {
+/// Stops what `wanted` names of a project's jobs: what waits leaves, with a row saying `why`; what is being sent isn't sent, whatever
+/// it still waits for (`Walk::send`), and a run it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None
+/// of it is asked again, a restart too. Answers what left and the runs canceled.
+fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
+    let (waiting, going, stopped) = {
         let mut walker = project.walker.lock().expect("walker lock");
         let (dropped, going) = walker.graph.cancel(wanted);
         let rows = |ids: &[usize]| ids.iter().map(|&id| walker.graph.jobs[id].clone()).collect::<Vec<walker::Job>>();
-        (rows(&dropped), rows(&going))
+        (rows(&dropped), rows(&going), going.iter().map(|&id| walker.graph.jobs[id].key.clone()).collect::<Vec<_>>())
     };
     // In the walk's own write, so a send can't come between: one being sent that has no run yet sends nothing, its run being made is
     // the sender's to cancel, and what has a run is canceled here.
@@ -3942,6 +3976,12 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
             }),
         );
     }
+    // What they wait for ends once this is saved: one that isn't leaves them going.
+    let told = project.clone();
+    project.folder.then(move |_| {
+        told.walker.lock().expect("walker lock").graph.stop(&stopped);
+        told.canceled.notify_waiters();
+    });
     let store = api.calcifer.project_store(&project.id).map_err(|error|Error::new(Kind::Conflict,"project_journal",error.to_string()))?;
     let mut canceled = vec![];
     for run in running {
@@ -6290,12 +6330,14 @@ impl Walk {
                             walker.graph.put_back(id);
                             return Ok(());
                         }
+                        let canceled = walker.graph.jobs[id].canceled;
                         drop(walker);
-                        // No run came of it: it stands, it had no adapter, or it was canceled while being sent.
+                        // No run came of it: it stands, it had no adapter, or it was canceled while being sent, as `stop_jobs` said.
                         if !self.folder().walk_now()?.pending.iter().any(|(sent, pending)| pending.job_of(sent) == key) {
                             ended(id, End::Done, &name);
                             match self.gone(&name) {
                                 true => self.deleted(&key, &name),
+                                false if canceled => {}
                                 false => keep_job(self.folder(), self.project.jobs.ended_if_open(&key, &name)),
                             }
                         }
@@ -6792,6 +6834,7 @@ impl Walk {
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
                 && callable.allows_prompt_enhancement()
+                && !crate::enhance::is_non_enhanced_package(&package.name)
             {
                 let iface = package.interface();
                 let eligible = ::api::builtins::find(&package.name).is_some()
@@ -6840,6 +6883,7 @@ impl Walk {
                                         on: target.on.clone(),
                                         hub: target.hub.clone(),
                                         agreed: None,
+                                        rent_for_jobs: Vec::new(),
                                         speculative: false,
                                         force: false,
                                         hard_fail: false,
@@ -6859,7 +6903,7 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}
@@ -7053,14 +7097,27 @@ impl Walk {
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
             self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused).await
         };
-        let sent = sent.await;
-        match &sent {
-            // Canceled while it waited for its install, which ended with it if nothing else waited on it: nothing sent, nothing failed.
-            Err(e) if e.code == host::CANCELED => return Ok(()),
-            Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
-            Ok(()) => {}
+        let sent = tokio::select! {
+            sent = sent => sent,
+            // What it waited for ends with it, as its prompt's rewrite does: nothing sent, nothing failed.
+            () = self.canceled(&key) => return Ok(()),
+        };
+        if sent.is_err() {
+            self.folder().update_walk(|walk| settle(&mut walk.walk))?;
         }
         sent
+    }
+
+    /// Job `key`'s cancel is saved, and no run of it is on its way: one that is ends as `submit` has it.
+    async fn canceled(&self, key: &str) {
+        loop {
+            let told = self.project.canceled.notified();
+            let stopped = self.project.walker.lock().expect("walker lock").graph.job(key).is_some_and(|job| job.stopped);
+            if stopped && !self.on_the_way.lock().expect("on the way lock").contains(key) {
+                return;
+            }
+            told.await;
+        }
     }
 
     /// Whether this walk sends anywhere but this computer's own machine, which needs no network.
@@ -7467,7 +7524,8 @@ impl Walk {
     /// project's. One of its files that never came means no version: there's nothing of it to see, and a render makes it again.
     fn arrived(&self, run: &Run, version: Option<Coming>) -> Result<(), Error> {
         // Its row says its box's name now, if a rename came meanwhile.
-        let version = self.folder().walk_now()?.walk.runs.remove(&run.number).flatten().or(version);
+        let mut walk = self.folder().walk_now()?;
+        let version = walk.walk.runs.remove(&run.number).flatten().or(version);
         // Once: the walk's own look (`arrivals`) and the follow-up that waited for it both get here.
         if version.is_some() && self.project.walker.lock().expect("walker lock").arrived.contains(&run.number) {
             return Ok(());
@@ -7478,9 +7536,11 @@ impl Walk {
             let said = format!("{}: run {} made its file, but Cozy couldn't download it: {}.", coming.name, run.number, inner(&output.export_error.clone().unwrap_or_default()));
             Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number))
         });
+        // Of a version that may be in what's unread of the walk: its files stay listed as the run's.
+        let unread = version.is_none() && !walk.unread.is_empty();
         // One write, the project first: killed between, what never came is gone and a restart hears of this run again, which changes nothing.
         folder.update_lock(|lock| {
-            lock.runs.retain(|row| row.run != run.number);
+            lock.runs.retain(|row| unread || row.run != run.number);
             lock.walk.runs.remove(&run.number);
             lock.walk.landing.retain(|row| row.run != run.number);
             if let (Some(coming), Some(err)) = (&version, &lost_err)

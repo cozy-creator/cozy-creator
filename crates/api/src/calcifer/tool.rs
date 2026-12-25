@@ -252,7 +252,7 @@ pub struct InstalledPackage {
     /// Size of `module.wasm` in bytes (for `source: "wasm"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
-    /// Declared WIT contract version (`cozy:plugin@0.2.0`), when present.
+    /// Declared WIT contract version (`cozy:package@0.3.0`), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wit_version: Option<String>,
     /// Unix epoch milliseconds when installed (for `source: "wasm"`).
@@ -298,7 +298,7 @@ pub struct InstallPackageRequest {
     /// Optional expected lowercase 64-hex SHA-256 of the `.wasm` bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// Optional WIT contract version (defaults to `cozy:plugin@0.2.0`).
+    /// Optional WIT contract version (defaults to `cozy:package@0.3.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wit_version: Option<String>,
     /// Optional signature document to store beside the package as `signature.json`.

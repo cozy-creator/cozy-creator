@@ -602,7 +602,7 @@ mod tests {
         let selected = vec![(header_ref.id(), vec!["transformer".to_owned()])];
         let chunks = crate::stage::ordered(&store, &selected);
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].length, payload.len() as u64);
+        assert_eq!(chunks[0].object.length, payload.len() as u64);
 
         // 1. Happy path: active GPU job has stepped (`live == true`) and host RAM has room ->
         //    stages full checkpoint chunk into RAM page cache cleanly.
