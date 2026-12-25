@@ -1559,6 +1559,8 @@ fn a_walk_an_older_build_saved_is_read_whole() {
         for work in saved["walk"]["works"].as_object_mut().unwrap().values_mut() {
             work["waits"]["for"]["yes"]["wants"].as_object_mut().unwrap().remove("boxes");
         }
+        // Its counter of what it sent: the takes have those numbers themselves (cl-1573).
+        assert!(saved["walk"].as_object_mut().unwrap().remove("numbered").is_some());
         assert_eq!(serde_json::to_value(&walk).unwrap(), saved, "{build}");
     }
 }
@@ -1569,7 +1571,7 @@ fn the_rest_of_a_saved_walk_is_read_beside_what_cant_be() {
     let text = include_str!("walks/0.30.0-rc.299.json");
     let whole = serde_json::to_value(super::folder::WalkFile::read(text.into())).unwrap();
     for (part, key) in [
-        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/numbered", "9"), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
+        ("/pending", "9"), ("/walk/asks", ""), ("/walk/asked", "9"), ("/walk/renames", ""), ("/walk/runs", "9"), ("/walk/landing", ""), ("/walk/works", "9"),
     ] {
         let mut saved: Value = serde_json::from_str(text).unwrap();
         let (within, name) = part.rsplit_once('/').unwrap();

@@ -583,27 +583,10 @@ impl Qwen4Config {
 // Pure Author Building Blocks (Grouped RMSNorm, HC, PLE, QSA, MoE + Shared)
 // ============================================================================
 
-/// Per-stream grouped RMSNorm over `[T, hc, d]` with `[hc * d]` weight vector
-/// (`norm_base * w`, or `norm_base + norm_base * w` when `zero_centered`).
-fn grouped_rms_norm<'g>(
-    o: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    hc: usize,
-    c: &Qwen4Config,
-) -> AuthorResult<Value<'g>> {
-    let x_shape = o.shape(x)?;
-    let x_dt = o.dtype(x)?;
-    let d = c.hidden_size;
-    let base = o.rms_norm(name, x, c.rms_norm_eps)?;
-    let w = o.weight_tensor(&format!("{name}.weight"), &[hc * d], x_dt)?;
-    let w_exp = o.expand(o.reshape(w, [1, hc, d])?, &x_shape)?;
-    let scaled = o.mul(base, w_exp)?;
-    if c.zero_centered_rmsnorm {
-        o.add(base, scaled)
-    } else {
-        Ok(scaled)
-    }
+/// RMSNorm over `[T, hc, d]` whose weight has a part for each of the `hc` streams.
+fn stream_norm<'g>(o: &Ops<'g>, name: &str, x: Value<'g>, hc: usize, c: &Qwen4Config) -> AuthorResult<Value<'g>> {
+    let shape = [hc * c.hidden_size];
+    o.rms_norm_with_weight(name, &format!("{name}.weight"), &shape, x, c.rms_norm_eps, c.zero_centered_rmsnorm)
 }
 
 /// Initialize `hc` identical residual streams `[T, hc, d]` from `[1, T, d]`.
@@ -652,7 +635,7 @@ fn hc_mix_core<'g>(
     let d = c.hidden_size;
     let inv_hc = 1.0_f32 / (hc as f32);
     let hc_dim = hc * d;
-    let xn = grouped_rms_norm(o, &format!("{prefix}_norm"), res_hc, hc, c)?;
+    let xn = stream_norm(o, &format!("{prefix}_norm"), res_hc, hc, c)?;
     let xn_2d = o.reshape(xn, [seq_len, hc_dim])?;
     let di_key = format!("{prefix}_down_inject");
     let (lo, raw_inject) = if with_inject && o.has_weight(&format!("{di_key}.weight")) {
@@ -963,10 +946,10 @@ fn ple_block<'g>(
     let key_raw = b.reshape(b.linear("ple_key", ple_emb, hc_dim)?, [seq_len, hc, d])?;
     let value = b.linear("ple_value", ple_emb, d)?;
 
-    let key = grouped_rms_norm(b, "ple_norm_key", key_raw, hc, c)?;
-    let query = grouped_rms_norm(b, "ple_norm_query", res_hc, hc, c)?;
+    let key = stream_norm(b, "ple_norm_key", key_raw, hc, c)?;
+    let query = stream_norm(b, "ple_norm_query", res_hc, hc, c)?;
     let gated = b.ple_gate_value(key, query, value)?;
-    let normed = grouped_rms_norm(b, "ple_norm_conv", gated, hc, c)?;
+    let normed = stream_norm(b, "ple_norm_conv", gated, hc, c)?;
     let normed_2d = b.reshape(normed, [seq_len, hc_dim])?;
 
     let dilation = ple.effective_dilation();
@@ -1423,7 +1406,7 @@ pub fn draft_forward<'g>(
         let e_rep = b.expand(b.reshape(e_norm, [seq_len, 1, d])?, &[seq_len, hc, d])?;
         let h_hc = b.reshape(h_prev_3d, [seq_len, hc, d])?;
         // llama.cpp and vLLM take one norm over the whole row; one a stream keeps more drafts on the only Qwen4 measured.
-        let h_norm = grouped_rms_norm(b, "nextn.hnorm", h_hc, hc, &c)?;
+        let h_norm = stream_norm(b, "nextn.hnorm", h_hc, hc, &c)?;
         let eh = b.concat(&[e_rep, h_norm], 2)?; // [seq_len, hc, 2*d]
         let mut cur = b.linear("nextn.eh_proj", eh, d)?; // [seq_len, hc, d]
 

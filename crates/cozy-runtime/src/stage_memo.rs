@@ -41,7 +41,7 @@ use tensorfs::sha256::{
 
 use strassen_model::{TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, TextEncodeVideoClip};
 
-use crate::model_need::{AnswerDemux, FrameSink};
+use crate::model_need::{AnswerDemux, FrameSink, sink_of_request};
 use crate::plugin_host::native_te_adapter::TeBinding;
 
 /// Canonical stage identifier for BF16 text-encoder hidden states.
@@ -632,6 +632,7 @@ fn evict_to_cap(inner: &mut LruInner, cap: usize) {
 
 /// Parent-IPC transport sending `Request::StageMemoLookup` and `Request::StageMemoStore` frames
 /// over `cozy-runtime`'s split IPC stream and awaiting demuxed `Answer` frames by `seq`.
+#[derive(Clone)]
 pub(crate) struct StageMemoIpcTransport {
     sink: Arc<dyn FrameSink>,
     demux: Arc<AnswerDemux>,
@@ -649,6 +650,10 @@ impl StageMemoIpcTransport {
             demux,
             request_seq,
         }
+    }
+
+    pub(crate) fn of_request(&self, request_id: &str) -> Self {
+        Self { sink: sink_of_request(&self.sink, request_id), ..self.clone() }
     }
 
     fn next_seq(&self) -> u64 {
@@ -1686,7 +1691,7 @@ mod tests {
             Arc::clone(&mock) as Arc<dyn FrameSink>,
             Arc::clone(&demux),
             Arc::clone(&seq),
-        ));
+        ).of_request("job-7"));
         let settings = Some(MemoSettings {
             process_bytes: -1,
             entry_bytes: 512 * 1024,
@@ -1733,6 +1738,7 @@ mod tests {
         drop(pending3);
 
         let frames = mock.recorded.lock().unwrap();
+        assert!(frames.iter().all(|frame| frame["request_id"] == "job-7"), "{frames:?}");
         let last = frames.last().unwrap();
         assert_eq!(last["kind"], json!("stage_memo_store"));
         assert_eq!(last["reason"], json!("failed"));

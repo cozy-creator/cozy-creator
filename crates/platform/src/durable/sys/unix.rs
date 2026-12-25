@@ -81,6 +81,15 @@ pub(in crate::durable) fn protect_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::durable) fn protect_own_dir(path: &Path) -> Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|dir| dir.set_permissions(fs::Permissions::from_mode(0o700)))
+        .map_err(Error::io("protect", path))
+}
+
 pub(in crate::durable) fn canonical(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(path)?)
 }

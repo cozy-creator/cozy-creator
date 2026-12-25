@@ -204,6 +204,10 @@ pub(crate) fn unmount_with_budget(
     Ok(())
 }
 
+pub(crate) fn mounted(_view: &Path) -> Result<bool> {
+    Ok(true)
+}
+
 pub(crate) fn detach_stale(_view: &Path) {}
 
 pub(crate) fn detach_moved(_view: &Path) {}

@@ -53,6 +53,9 @@ struct Cohort {
     gpu_memory_limit: Option<u64>,
     /// Categorical sharing policy, applied by the same drain/restart as other machine settings.
     mode: Option<api::config::MachineMode>,
+    /// A person chose these versions (`Request::by_hand`).
+    #[serde(default)]
+    by_hand: bool,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
 }
@@ -293,6 +296,7 @@ fn stage(
         binary,
         source,
         strassen,
+        by_hand: cohort.by_hand,
         notes,
     };
     updates

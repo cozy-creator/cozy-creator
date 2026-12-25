@@ -291,8 +291,18 @@ pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
 fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
     let area = verified.view_root.join(AREA);
     fs::create_dir_all(&area)?;
+    follows_none(&area)?;
     platform::durable::set_mode(&area, 0o700)?;
     Ok(area)
+}
+
+/// Refuses `folder` if it's a link or has one in it: what a project's runs write and remove is all in its own folders.
+fn follows_none(folder: &std::path::Path) -> io::Result<()> {
+    if fs::symlink_metadata(folder)?.is_symlink() || fs::read_dir(folder)?.flatten().any(|at| at.file_type().is_ok_and(|at| at.is_symlink())) {
+        let why = format!("This project's {AREA} is a link or has one in it. Put a folder in the link's place.");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
+    Ok(())
 }
 
 /// Only private run media/trees/results use this store. Public model weights retain the
@@ -303,6 +313,9 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     let mut held = scope.store.lock().unwrap();
     if let Some(store) = held.as_ref() {
         return Ok(store.clone());
+    }
+    if path.is_dir() {
+        follows_none(&path)?;
     }
     let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
     *held = Some(store.clone());

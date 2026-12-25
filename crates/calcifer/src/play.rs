@@ -12,7 +12,6 @@ use api::{
     machine::capability::{self, Grant},
     error::{Error, Kind},
 };
-use api::machine::capability::MlDsa65Keypair;
 use serde::Deserialize;
 
 use crate::{
@@ -110,7 +109,7 @@ pub(crate) async fn play(
     let (Some(machine), Some(frame)) = (machine, api.machines.frame(&name)) else {
         return Err(unavailable(format!("{name} hasn't reported its status yet.")));
     };
-    let Some(endpoint) = machine.endpoint else {
+    let Some(endpoint) = &machine.endpoint else {
         return Err(unavailable(format!("{name} is still starting up.")));
     };
     let webrtc = frame.webrtc.unwrap_or_default();
@@ -121,13 +120,7 @@ pub(crate) async fn play(
         };
         return Err(Refusal(Error::new(Kind::Unavailable, "webrtc_unavailable", reason).next(format!("cozy machine show {name}"))));
     };
-    let signer = std::fs::read_to_string(&machine.key)
-        .ok()
-        .and_then(|pem| MlDsa65Keypair::from_pkcs8_pem(&pem).ok())
-        .ok_or_else(|| {
-            let message = format!("Cozy can't read the signing key {}.", machine.key.display());
-            refuse(Kind::Internal, "machine_key_unreadable", message)
-        })?;
+    let signer = crate::machines::row_signer(&machine).map_err(Refusal)?;
     // A project's run on this computer's machine keeps its outputs in the project's workspace there (cl-1066): the link names it, and
     // the machine reads there while this Calcifer has it open, as it does again here. A rental keeps them in its own store.
     let (scope, generation) = match api.calcifer.row_owner(&row).map_err(Refusal::from)? {
@@ -152,7 +145,7 @@ pub(crate) async fn play(
             .node
             .has_capability(api::machine::node_cap::FINGERPRINT_AUTH_V1)
     {
-        endpoint.worker_id
+        endpoint.worker_id.clone()
     } else {
         api::ids::Digest::from_bytes(endpoint.pin).to_string()
     };
