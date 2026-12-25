@@ -27,7 +27,7 @@ use crate::author::pipeline::{
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
-use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLimits, SlotLayers};
+use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, SlotLayers};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::{ExecTarget, PlanError};
@@ -1169,9 +1169,13 @@ impl AuthorSession {
         &mut self.lm_rooms
     }
 
-    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there, but only the fewest experts that a
-    /// growing chat leaves there, and with as few weights at a time as it can run with.
-    pub(crate) fn step_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and those of the model's draft `head`,
+    /// but only the fewest experts that a growing chat leaves there, and with as few weights at a time as it can run with. The experts
+    /// that are there now, and the RAM that is free now, change nothing.
+    pub(crate) fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        let layers = if self.spec.expert_slots.is_some() { Vec::new() } else { self.experts_that_can_leave(graph) };
+        let all = (!layers.is_empty()).then(|| graph.clone().with_all_experts());
+        let graph = all.as_ref().unwrap_or(graph);
         let open = HardwareBudget {
             usable_vram_bytes: 1 << 50,
             vram_cap_bytes: None,
@@ -1180,9 +1184,14 @@ impl AuthorSession {
         let first = PlanSearchPolicy { max_candidates: 1, ..PlanSearchPolicy::default() };
         let ladder = compile_plan_for_with_policy(graph, &self.backend, &open, first)?;
         let mut whole = ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes);
-        let fit = &self.expert_fit;
-        if !self.expert_slots_are_fixed() && !fit.layers.is_empty() && fit.layers == graph.expert_layers() {
-            whole = fit.bytes_with_fewest(&graph.weight_bytes(false), whole, self.backend.ram_for_experts());
+        if !layers.is_empty() {
+            let ram = varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None) as u64;
+            whole = ExpertFit::of(layers, self.weights_revision_pair()).with_fewest(whole, ram);
+        }
+        if let Some(head) = head {
+            let here = graph.weight_bytes(true);
+            let more = head.weight_bytes(true).into_iter().filter(|(key, _)| !here.contains_key(key));
+            whole += more.map(|(_, bytes)| bytes).sum::<u64>();
         }
         Ok((whole, ladder.min_floor_bytes))
     }
@@ -1322,6 +1331,13 @@ impl AuthorSession {
         ExpertFitted { step: counted(stays && fit.seen.contains(&step)), draft_head: counted(fit.draft_head) }
     }
 
+    /// The mixtures of `graph` whose experts can leave the card. Adapters are merged there, so adapted ones can't come from RAM.
+    fn experts_that_can_leave(&self, graph: &OpGraph) -> Vec<ExpertLayer> {
+        let mut layers = graph.expert_layers();
+        layers.retain(|layer| !self.bound_slot_adapter_digests.contains_key(&layer.weights.up_proj.slot));
+        layers
+    }
+
     /// Counts what `steps` of a language model, each with whether it is its draft head's, need on the card beside the
     /// `state` of the running chats, and chooses the expert slots anew if that no longer fits. True if they changed.
     pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], state: u64) -> AuthorResult<bool> {
@@ -1337,9 +1353,7 @@ impl AuthorSession {
                 continue;
             }
             // Another model in the same session.
-            let mut layers = if draft_head { Vec::new() } else { graph.expert_layers() };
-            // Adapters are merged on the card, so adapted experts can't come from RAM.
-            layers.retain(|layer| !self.bound_slot_adapter_digests.contains_key(&layer.weights.up_proj.slot));
+            let layers = if draft_head { Vec::new() } else { self.experts_that_can_leave(graph) };
             if !layers.is_empty() && self.expert_fit.layers != layers {
                 self.expert_fit = ExpertFit::of(layers, weights);
                 self.expert_fit.loaded = loaded;
@@ -2224,6 +2238,27 @@ mod tests {
             block_compute_ms_hint: 1.0,
         };
         RequestSpec::new(i, OperationId::new("test", "advance"), budget)
+    }
+
+    /// How long a chat can get is asked before the model's first step, when its recorded steps have all experts, and after it, when they have
+    /// those that stay on the card by then.
+    #[test]
+    fn a_step_counts_the_fewest_experts_before_the_models_first_and_after_it() {
+        use crate::exec::expert_slots::tests::{graph, mixture};
+        let store = mixture();
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        s.rebind_weights(Arc::clone(&store));
+        let whole = graph(&store, 1);
+        let first = s.step_bytes(&whole, None).unwrap();
+        s.expert_fit = ExpertFit::of(whole.expert_layers(), s.weights_revision_pair());
+        for slots in [32, 16, 7] {
+            let now = whole.clone().with_expert_slots(SlotLayers::every(slots)).unwrap();
+            assert_eq!(s.step_bytes(&now, None).unwrap(), first, "with {slots} on the card");
+        }
+        s.bound_slot_adapter_digests.insert("model".into(), [1; 32]);
+        let (adapted, _) = s.step_bytes(&whole, None).unwrap();
+        let all = whole.pinned_weight_bytes;
+        assert!((all..all + (8 << 20)).contains(&adapted), "adapted experts stay, and count once: {adapted} for {all}");
     }
 
     #[test]
