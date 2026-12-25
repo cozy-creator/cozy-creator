@@ -166,8 +166,8 @@ pub struct KvCacheConfig {
     /// Encrypt every Tier 2 disk slab with AES-256-GCM via `aws-lc-rs` (ephemeral CSPRNG key +
     /// unique nonce per layer write).
     pub encrypt_disk: bool,
-    /// Optional base directory for Tier 2 ephemeral scratch files (defaults to host `work_dir` or
-    /// `std::env::temp_dir()`).
+    /// Base directory for Tier 2 ephemeral scratch files (populated automatically from the host's
+    /// request-scoped `work_dir` by `Request::create_kv_cache`). Required when spilling to disk.
     pub disk_dir: Option<PathBuf>,
     /// Number of rotating VRAM staging slots for double-buffered async prefetch (minimum `2`).
     pub staging_slots: usize,
@@ -1579,9 +1579,11 @@ struct EphemeralDiskDir {
 
 impl EphemeralDiskDir {
     fn create(base_dir: Option<&Path>, cache_id: u64) -> Result<Self, ExecError> {
-        let parent = base_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
+        let parent = base_dir.map(Path::to_path_buf).ok_or_else(|| ExecError::Backend {
+            context: "kv_disk_dir".to_owned(),
+            detail: "Tier 2 KV disk spill requires a request-scoped work_dir (KvCacheConfig::disk_dir)"
+                .to_owned(),
+        })?;
         fs::create_dir_all(&parent).map_err(|e| ExecError::Backend {
             context: "kv_disk_dir".to_owned(),
             detail: format!("failed to ensure base dir '{}': {e}", parent.display()),
