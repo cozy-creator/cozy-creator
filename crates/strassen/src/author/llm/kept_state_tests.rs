@@ -810,6 +810,7 @@ static UNMASKED: Lm = Lm {
     },
     media: None,
     draft: None,
+    chat_dialect: None,
 };
 
 #[test]
