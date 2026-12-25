@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn canonical_ggml_single_block_vectors_validate_exec_layout_and_roundtrip_decode() {
-        for &quant in GgmlQuant::ALL {
+        for quant in TYPES.map(|name| GgmlQuant::from_scheme(&format!("ggml.{name}")).unwrap()) {
             let block_len = quant.block_size() as usize;
             let src_f32 = test_block_f32(block_len);
             let mut src_bytes = Vec::with_capacity(block_len * 4);

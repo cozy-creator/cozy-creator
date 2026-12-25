@@ -945,7 +945,7 @@ A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layou
 1. **Canonical `ExecLayout`:** Every tensor a kernel computes with MUST pass canonical execution-layout validation (`Plain` with a known
    dtype, `int8.convrot`, `fp8.tensorwise`, `fp8.rowwise`, `nvfp4` with `block_size=16, global_scale="multiply",
    nibble_order="low_first", scale_layout="row_major"`, `svdq.nvfp4` with canonical NVFP4 params, `w4a8.convrot`, or
-   canonical `ggml.{q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}`). Other forms of these (`high_first`, `cublas_128x4`, `divide`,
+   canonical `ggml.{q8_0,q4_0,q4_1,q5_0,q5_1,q4_k,q5_k,q6_k}`). Other forms of these (`high_first`, `cublas_128x4`, `divide`,
    `comfy.asym_w4a8_int8`) MUST be transcoded at import/migration time, and one of these schemes with other parameters
    is refused in a `cozytensors/2` header. A scheme that is none of these (`ggml.q3_k`, `bnb.*`, `gptq.*`) MAY be held as
    its source has it, with no row tail; whatever computes with the tensor MUST refuse it.

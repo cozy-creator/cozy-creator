@@ -111,6 +111,8 @@ use crate::exec::ggml_types::{
     GGML_BLOCK_Q8_1_BYTES, GGML_MMID_TILE_SPEC_BYTES, GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1,
     GgmlGluOp, GgmlRopeMode, GgmlType,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::kernels::{ggml_kernel, is_cuda_ggml_linear_kernel};
 
 pub(crate) mod attention;
 #[cfg(feature = "cuda")]
@@ -12075,7 +12077,7 @@ impl LiveExecBackend {
                         && cuda.ops().has_cast_dtype()
                 }
                 "gemm_nvfp4" => cuda.ops().has_nvfp4(),
-                k if is_cuda_ggml_kernel(k) => cuda.ops().has_ggml(),
+                k if ggml_kernel(k).is_some() => cuda.ops().has_ggml(),
                 "cuda_backend::argmax" => cuda.has_nan_safe_argmax_f32(),
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
@@ -18570,18 +18572,10 @@ impl LiveExecBackend {
                     WeightEncoding::F32 => GgmlType::F32,
                     WeightEncoding::F16 => GgmlType::F16,
                     WeightEncoding::Bf16 => GgmlType::Bf16,
-                    WeightEncoding::GgmlQ8_0 => GgmlType::Q8_0,
-                    WeightEncoding::GgmlQ5_0 => GgmlType::Q5_0,
-                    WeightEncoding::GgmlQ5_1 => GgmlType::Q5_1,
-                    WeightEncoding::GgmlQ4K => GgmlType::Q4K,
-                    WeightEncoding::GgmlQ5K => GgmlType::Q5K,
-                    WeightEncoding::GgmlQ6K => GgmlType::Q6K,
-                    other => {
-                        return Err(ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: format!("CUDA Embedding unsupported weight encoding {other}"),
-                        });
-                    }
+                    other => GgmlType::of(other).ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA Embedding unsupported weight encoding {other}"),
+                    })?,
                 };
                 let dst_ty =
                     GgmlType::from_dtype(out_desc.dtype).ok_or_else(|| ExecError::Backend {
@@ -22545,51 +22539,8 @@ struct GgmlLinearWsLayout {
 }
 
 #[cfg(feature = "cuda")]
-fn is_cuda_ggml_linear_kernel(kernel_id: &str) -> bool {
-    matches!(
-        kernel_id,
-        "cuda_backend::ggml_q8_0_linear"
-            | "cuda_backend::ggml_q5_0_linear"
-            | "cuda_backend::ggml_q5_1_linear"
-            | "cuda_backend::ggml_q4k_linear"
-            | "cuda_backend::ggml_q5k_linear"
-            | "cuda_backend::ggml_q6k_linear"
-    )
-}
-
-#[cfg(feature = "cuda")]
-fn is_cuda_ggml_kernel(kernel_id: &str) -> bool {
-    is_cuda_ggml_linear_kernel(kernel_id)
-        || matches!(
-            kernel_id,
-            "cuda_backend::ggml_q8_0_embedding"
-                | "cuda_backend::ggml_q5_0_embedding"
-                | "cuda_backend::ggml_q5_1_embedding"
-                | "cuda_backend::ggml_q4k_embedding"
-                | "cuda_backend::ggml_q5k_embedding"
-                | "cuda_backend::ggml_q6k_embedding"
-                | "cuda_backend::ggml_q8_0_moe"
-                | "cuda_backend::ggml_q5_0_moe"
-                | "cuda_backend::ggml_q5_1_moe"
-                | "cuda_backend::ggml_q4k_moe"
-                | "cuda_backend::ggml_q5k_moe"
-                | "cuda_backend::ggml_q6k_moe"
-        )
-}
-
-#[cfg(feature = "cuda")]
 fn ggml_weight_type(encoding: WeightEncoding) -> Result<GgmlType, Error> {
-    match encoding {
-        WeightEncoding::GgmlQ8_0 => Ok(GgmlType::Q8_0),
-        WeightEncoding::GgmlQ5_0 => Ok(GgmlType::Q5_0),
-        WeightEncoding::GgmlQ5_1 => Ok(GgmlType::Q5_1),
-        WeightEncoding::GgmlQ4K => Ok(GgmlType::Q4K),
-        WeightEncoding::GgmlQ5K => Ok(GgmlType::Q5K),
-        WeightEncoding::GgmlQ6K => Ok(GgmlType::Q6K),
-        other => Err(Error::Unsupported(format!(
-            "expected GGML Q8_0/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K weight encoding, got {other}"
-        ))),
-    }
+    GgmlType::of(encoding).ok_or_else(|| Error::Unsupported(format!("expected a ggml weight encoding, got {encoding}")))
 }
 
 #[cfg(feature = "cuda")]
@@ -22980,23 +22931,13 @@ pub(crate) fn dequantize_ggml_row_f32_pub(
     dequantize_ggml_row_f32(enc, src, cols, out)
 }
 
-/// Exact row byte size for canonical GGML block-quantized encodings
-/// (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
+/// Exact row byte size for canonical GGML block-quantized encodings.
 fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecError> {
-    let (block, bytes_per_block) = match enc {
-        WeightEncoding::GgmlQ8_0 => (32usize, 34usize),
-        WeightEncoding::GgmlQ5_0 => (32usize, 22usize),
-        WeightEncoding::GgmlQ5_1 => (32usize, 24usize),
-        WeightEncoding::GgmlQ4K => (256usize, 144usize),
-        WeightEncoding::GgmlQ5K => (256usize, 176usize),
-        WeightEncoding::GgmlQ6K => (256usize, 210usize),
-        other => {
-            return Err(ExecError::Backend {
-                context: "ggml_cpu_row_bytes".to_owned(),
-                detail: format!("not a GGML encoding: {other}"),
-            });
-        }
-    };
+    let quant = enc.ggml().ok_or_else(|| ExecError::Backend {
+        context: "ggml_cpu_row_bytes".to_owned(),
+        detail: format!("not a GGML encoding: {enc}"),
+    })?;
+    let (block, bytes_per_block) = (quant.block_size() as usize, quant.struct_bytes() as usize);
     if cols == 0 || !cols.is_multiple_of(block) {
         return Err(ExecError::Backend {
             context: "ggml_cpu_row_bytes".to_owned(),
@@ -23011,7 +22952,7 @@ fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecErr
         })
 }
 
-/// Exact `llama.cpp` `dequantize_row_{q8_0,q5_0,q5_1,q4_K,q5_K,q6_K}` CPU reference mirror.
+/// One row of a ggml weight as `llama.cpp` reads it.
 fn dequantize_ggml_row_f32(
     enc: WeightEncoding,
     src: &[u8],
@@ -23029,142 +22970,10 @@ fn dequantize_ggml_row_f32(
             ),
         });
     }
-    match enc {
-        WeightEncoding::GgmlQ8_0 => {
-            for (b, blk) in src.chunks_exact(34).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for (j, &q) in blk[2..34].iter().enumerate() {
-                    dst[j] = (q as i8) as f32 * d;
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ5_0 => {
-            for (b, blk) in src.chunks_exact(22).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
-                let qs = &blk[6..22];
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for (j, &q) in qs.iter().enumerate() {
-                    let lo = ((q & 15) as u32) | (((qh >> j) << 4) & 0x10);
-                    let hi = ((q >> 4) as u32) | ((qh >> (j + 12)) & 0x10);
-                    dst[j] = (lo as i32 - 16) as f32 * d;
-                    dst[j + 16] = (hi as i32 - 16) as f32 * d;
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ5_1 => {
-            for (b, blk) in src.chunks_exact(24).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let m = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
-                let qs = &blk[8..24];
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for (j, &q) in qs.iter().enumerate() {
-                    let lo = ((q & 15) as u32) | (((qh >> j) << 4) & 0x10);
-                    let hi = ((q >> 4) as u32) | ((qh >> (j + 12)) & 0x10);
-                    dst[j] = (lo as f32) * d + m;
-                    dst[j + 16] = (hi as f32) * d + m;
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ4K => {
-            for (b, blk) in src.chunks_exact(144).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qs = &blk[16..144];
-                let base = b * 256;
-                for a in 0..8 {
-                    let (sc, m) = if a < 4 {
-                        ((scales[a] & 63) as f32, (scales[a + 4] & 63) as f32)
-                    } else {
-                        (
-                            ((scales[a + 4] & 15) | ((scales[a - 4] >> 6) << 4)) as f32,
-                            ((scales[a + 4] >> 4) | ((scales[a] >> 6) << 4)) as f32,
-                        )
-                    };
-                    let dl = d * sc;
-                    let ml = dmin * m;
-                    let q = &qs[32 * (a / 2)..32 * (a / 2) + 32];
-                    let dst = &mut out[base + a * 32..base + a * 32 + 32];
-                    if a % 2 == 0 {
-                        for l in 0..32 {
-                            dst[l] = dl * ((q[l] & 15) as f32) - ml;
-                        }
-                    } else {
-                        for l in 0..32 {
-                            dst[l] = dl * ((q[l] >> 4) as f32) - ml;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ5K => {
-            for (b, blk) in src.chunks_exact(176).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qh = &blk[16..48];
-                let qs = &blk[48..176];
-                let base = b * 256;
-                for a in 0..8 {
-                    let (sc, m) = if a < 4 {
-                        ((scales[a] & 63) as f32, (scales[a + 4] & 63) as f32)
-                    } else {
-                        (
-                            ((scales[a + 4] & 15) | ((scales[a - 4] >> 6) << 4)) as f32,
-                            ((scales[a + 4] >> 4) | ((scales[a] >> 6) << 4)) as f32,
-                        )
-                    };
-                    let dl = d * sc;
-                    let ml = dmin * m;
-                    let q = &qs[32 * (a / 2)..32 * (a / 2) + 32];
-                    let dst = &mut out[base + a * 32..base + a * 32 + 32];
-                    for l in 0..32 {
-                        let low = if a % 2 == 0 { q[l] & 15 } else { q[l] >> 4 };
-                        let high = ((qh[l] >> a) & 1) << 4;
-                        dst[l] = dl * ((low + high) as f32) - ml;
-                    }
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ6K => {
-            for (b, blk) in src.chunks_exact(210).enumerate() {
-                let ql_all = &blk[0..128];
-                let qh_all = &blk[128..192];
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
-                let base = b * 256;
-                for h in 0..2 {
-                    let ql = &ql_all[64 * h..];
-                    let qh = &qh_all[32 * h..];
-                    let sc = &blk[192 + 8 * h..];
-                    for l in 0..32 {
-                        for j in 0..4 {
-                            let low = if j < 2 {
-                                ql[l + 32 * j] & 15
-                            } else {
-                                ql[l + 32 * (j - 2)] >> 4
-                            };
-                            let q = (low | (((qh[l] >> (2 * j)) & 3) << 4)) as i32 - 32;
-                            out[base + 128 * h + 32 * j + l] =
-                                d * (sc[l / 16 + 2 * j] as i8 as f32) * (q as f32);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-        other => Err(ExecError::Backend {
-            context: "dequantize_ggml_row_f32".to_owned(),
-            detail: format!("unsupported GGML encoding {other}"),
-        }),
+    if let Some(quant) = enc.ggml() {
+        quant.dequantize(src, out);
     }
+    Ok(())
 }
 
 /// `gemm_int8_mma`, `gemm_fp8_tma`, `cublaslt_matmul_fp8`, or `gemm_nvfp4` over a weight packed per

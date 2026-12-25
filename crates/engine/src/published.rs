@@ -2376,7 +2376,7 @@ fn cant_run(named: &str, why: &str, instead: &str) -> Failure {
 /// What to run instead of the lane `refused`, of the release it is `published` in.
 fn instead(published: Option<&api::hub::types::ModelRelease>, refused: &str) -> String {
     let Some(published) = published else {
-        return "Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run".into();
+        return "Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 and Q4_1 run".into();
     };
     let computes = |kind: &String| !matches!(Dtype::parse(kind), Dtype::Other(_)) || tensorfs::ExecLayout::computes(kind);
     let others = published.lanes.iter().filter(|(name, lane)| *name != refused && lane.kinds.iter().all(computes));
