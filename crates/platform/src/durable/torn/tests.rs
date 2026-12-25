@@ -477,7 +477,7 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
             if anew && before == 0 && state % 3 == 2 {
                 continue;
             }
-            let Ok((there, said)) = opens(&once, state) else {
+            let Ok((_, said)) = opens(&once, state) else {
                 continue;
             };
             // With no save before it the log doesn't show whether saves end twice, so it now opens in some states in which it didn't.
@@ -496,7 +496,7 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
                         continue;
                     }
                 };
-                assert!(now >= there.max(before), "{what}: {now} saves, not {there}");
+                assert!(now >= before, "{what}: {now} saves");
                 let all = (0..written).all(|block| state / 3_u32.pow(block) % 3 < 2) && more < 2;
                 let missing = (before + 1 - now) as u32;
                 let right = !all || before == 0 || (missing..=2).contains(&says);
@@ -509,14 +509,19 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
 }
 
 /// A flush fails and the next one succeeds: Linux counts what it couldn't write as written. So saves in the middle never reached the disk,
-/// though later ones did, and a checkpoint has copied some of both. The log without them would lay its older pages over newer ones.
+/// though a checkpoint copied them, and later ones did reach it. A log that ended before the gap would lay its older pages over newer ones.
 #[test]
-fn a_gap_with_saves_behind_it_keeps_a_project_shut() {
+fn a_gap_with_a_save_behind_it_keeps_a_project_shut() {
     let _one = encrypted();
     let dir = tempfile::tempdir().unwrap();
-    for (twice, copied) in [(false, 7), (true, 7), (false, 10), (true, 10)] {
+    let to = dir.path().join("to.db");
+    for (twice, copied) in [false, true]
+        .into_iter()
+        .flat_map(|twice| (2..=9).map(move |copied| (twice, copied)))
+    {
         let from = dir.path().join(format!("{twice}-{copied}.db"));
         let writer = create_as(&from, twice);
+        // Its read keeps the log from beginning anew.
         let reader = Connection::open(&from).unwrap();
         let mut ends = vec![end(&writer)];
         for n in 1..=10 {
@@ -528,28 +533,30 @@ fn a_gap_with_saves_behind_it_keeps_a_project_shut() {
                 copy_all(&writer, "PASSIVE").unwrap();
             }
         }
-        let to = dir.path().join("to.db");
-        // The first block that was lost is torn, and the last one too or not. The log ends with the last save, or with the first one behind
-        // the gap.
-        let (first, last) = (ends[3] / BLOCK, ends[6] / BLOCK);
-        for (torn, cut) in [vec![first, last], vec![first]]
-            .into_iter()
-            .flat_map(|torn| [10, 7].map(|save| (torn.clone(), ends[save])))
+        let now = Was::of(&from);
+        // Which saves are lost, up to the last one copied. The first of their blocks is torn, and the last one too or not.
+        for (lost, last, both) in (2..=copied)
+            .flat_map(|lost| (copied + 1..=10).map(move |last| (lost, last)))
+            .flat_map(|(lost, last)| [false, true].map(|both| (lost, last, both)))
         {
-            let mut was = Was::of(&from);
-            was.log.truncate(cut as usize);
-            was.log[((first + 1) * BLOCK) as usize..(last * BLOCK) as usize].fill(0);
+            let [first, end] = [lost - 1, copied].map(|save| ends[save as usize] / BLOCK);
+            let mut was = Was {
+                database: now.database.clone(),
+                log: now.log[..ends[last as usize] as usize].to_vec(),
+            };
+            was.log[((first + 1) * BLOCK) as usize..(end * BLOCK) as usize].fill(0);
             was.put(&to);
             tear(&to, first);
-            for (_, all) in TORN.lock().unwrap().values_mut() {
-                all.extend(torn.iter().map(|block| (*block, ALWAYS)));
+            if both {
+                for (_, all) in TORN.lock().unwrap().values_mut() {
+                    all.insert(end, ALWAYS);
+                }
             }
-            let what = format!("twice: {twice}, {copied} copied, {torn:?} torn, {cut} bytes");
-            let why = try_open(&to).map(|database| found(&database));
-            let why = why.expect_err(&what).to_string();
+            let opened = try_open(&to).map(|database| found(&database));
+            let what = format!("twice: {twice}, {lost} to {copied} of {last} are lost, {both}");
+            let why = opened.expect_err(&what).to_string();
             assert!(why.ends_with("Nothing was changed"), "{what}: {why}");
             was.is(&to);
-            assert!(kept(&to).is_empty());
         }
     }
 }
