@@ -91,16 +91,15 @@ fn low_pass_channel(src: &[f32], h: usize, w: usize) -> Vec<f32> {
 fn wavelet_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
     let hw = h * w;
     let mut out = vec![0.0_f32; 3 * hw];
-    for c in 0..3 {
+    out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
         let r_ch = &restored[c * hw..(c + 1) * hw];
         let s_ch = &source[c * hw..(c + 1) * hw];
         let r_low = low_pass_channel(r_ch, h, w);
         let s_low = low_pass_channel(s_ch, h, w);
-        let dst = &mut out[c * hw..(c + 1) * hw];
         for i in 0..hw {
             dst[i] = (r_ch[i] - r_low[i] + s_low[i]).clamp(-1.0, 1.0);
         }
-    }
+    });
     out
 }
 
@@ -220,13 +219,13 @@ fn from_lab(lab: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
 fn quantile_match(values: &[f32], reference: &[f32]) -> Vec<f32> {
     let n = values.len();
     debug_assert_eq!(n, reference.len());
-    let mut order: Vec<usize> = (0..n).collect();
-    order.par_sort_unstable_by(|&i, &j| values[i].total_cmp(&values[j]));
+    let mut order: Vec<(f32, u32)> = values.iter().copied().zip(0..).collect();
+    order.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut ref_sorted = reference.to_vec();
     ref_sorted.par_sort_unstable_by(f32::total_cmp);
     let mut matched = vec![0.0_f32; n];
-    for (rank, &idx) in order.iter().enumerate() {
-        matched[idx] = ref_sorted[rank];
+    for (&(_, idx), value) in order.iter().zip(ref_sorted) {
+        matched[idx as usize] = value;
     }
     matched
 }
@@ -253,9 +252,10 @@ fn lab_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
     let wav = wavelet_frame(restored, source, h, w);
     let [mut l_c, a_c, b_c] = to_lab(&wav, hw);
     let [l_s, a_s, b_s] = to_lab(source, hw);
-    let a_m = quantile_match(&a_c, &a_s);
-    let b_m = quantile_match(&b_c, &b_s);
-    let l_m = quantile_match(&l_c, &l_s);
+    let (l_m, (a_m, b_m)) = rayon::join(
+        || quantile_match(&l_c, &l_s),
+        || rayon::join(|| quantile_match(&a_c, &a_s), || quantile_match(&b_c, &b_s)),
+    );
     for i in 0..hw {
         l_c[i] = 0.8 * l_c[i] + 0.2 * l_m[i];
     }
