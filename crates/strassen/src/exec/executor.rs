@@ -1351,9 +1351,10 @@ impl OomStepDownRunner {
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
             // A lower tier begins with the weights that are there: most of them are its own too. All of them
-            // leave only if it lacks memory as well.
+            // leave only if it lacks memory as well, or if there is no lower one.
             let out_of_memory = matches!(outcome, Err(ExecError::OutOfMemory { .. }));
-            if out_of_memory && !emptied && tier_index > first_tier {
+            let last_try = tier_index == last_tier && !self.first_plan_only;
+            if out_of_memory && !emptied && (tier_index > first_tier || last_try) {
                 backend.drain_and_release_ephemeral();
                 emptied = true;
                 outcome = attempt_releasing(backend, attempt, release);
@@ -1391,7 +1392,7 @@ impl OomStepDownRunner {
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::OutOfMemory { reason },
                     });
-                    if emptied || tier_index == last_tier && !self.first_plan_only {
+                    if emptied {
                         backend.drain_and_release_ephemeral();
                     } else {
                         backend.drain_ephemeral_keep_pinned();
@@ -3548,6 +3549,23 @@ mod tests {
             OomStepDownRunner::run(&graph, &ladder, &mut be_c, &inputs).expect("step-down C");
         assert_eq!(receipt_c.winning_mode, db_plan.residency_mode);
         assert_eq!(out_c.outputs[&cur], ref_bytes);
+
+        // Case D: a step with a single plan is tried once more after everything idle has left.
+        let mut gb = GraphBuilder::new();
+        let desc = TensorDesc::contiguous(vec![4], DType::F32);
+        let x = gb.input("x", desc.clone());
+        let add = OpKind::Elementwise(ElementwiseOp::Add);
+        let sum = vec![("sum".to_owned(), desc)];
+        let sum = gb.push_op("sum", add, vec![x, x], sum, PrecisionReq::exact_dense(), &[], &[])[0];
+        gb.mark_output(sum);
+        let graph = gb.finish().unwrap();
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        assert_eq!(ladder.plans.len(), 1);
+        let mut be_d = CpuRefBackend::new();
+        be_d.fault_injector.inject_oom_once_at_node = Some(graph.nodes[0].id);
+        let inputs = BTreeMap::from([(x, vec![0; 16])]);
+        let (_, receipt_d) = OomStepDownRunner::run(&graph, &ladder, &mut be_d, &inputs).expect("second try D");
+        assert_eq!((receipt_d.step_downs, be_d.drain_count), (0, 1));
     }
 
     /// 1P Criterion #6: Impossible minimum viable floor (`min_floor > cap`) is refused upfront.
