@@ -285,7 +285,7 @@ low_prio() {
 compile() {
     # Embed the same checksum-pinned filesystem provider as published releases. The
     # preparation script reuses the verified archive on subsequent incremental builds.
-    local host_target page_stamp page_inputs binary
+    local host_target page_stamp page_inputs
     host_target=$(rustc -vV | sed -n 's/^host: //p')
     COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
         --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
@@ -303,12 +303,11 @@ compile() {
     fi
 
     low_prio cargo build --locked --jobs "${COZY_DEV_JOBS:-4}" --package cozy
-    binary="$CARGO_TARGET_DIR/cozy"
-    low_prio strip --strip-all -o "$binary" "$CARGO_TARGET_DIR/debug/cozy"
-    "$binary" --version
-    # Keep a stable install candidate while other checks use the build directory.
+    # Written once, beside the installed one: the program is 266 MB, and each build is one.
     staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
-    install -m 755 "$binary" "$staged"
+    low_prio strip --strip-all -o "$staged" "$CARGO_TARGET_DIR/debug/cozy"
+    chmod 755 "$staged"
+    "$staged" --version
 }
 
 exec 8>"$CARGO_TARGET_DIR/build.lock"
@@ -576,7 +575,7 @@ steady() {
 }
 if [[ -n $staged ]]; then
     rm -f "$install_dir/.cozy-previous"
-    ln "$installed" "$install_dir/.cozy-previous" 2> /dev/null || cp -p "$installed" "$install_dir/.cozy-previous"
+    ln "$installed" "$install_dir/.cozy-previous"
     if [[ -n $taken ]]; then ln -f "$staged" "$github"; else rm -f "$github"; fi
     mv -f "$staged" "$installed"
 else
@@ -590,7 +589,7 @@ if ! { restart && ready && steady; }; then
     [[ -z $taken ]] || printf '%s\n' "${taken:0:8}" > "$refused"
     # Renamed into place, as the new one was: anything running the installed binary keeps its inode (a copy over it is refused).
     staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
-    cp --reflink=auto -p "$install_dir/.cozy-previous" "$staged"
+    ln -f "$install_dir/.cozy-previous" "$staged"
     mv -f "$staged" "$installed"
     systemctl --user reset-failed cozy-calcifer.service 2> /dev/null || true
     systemctl --user restart cozy-calcifer.service
