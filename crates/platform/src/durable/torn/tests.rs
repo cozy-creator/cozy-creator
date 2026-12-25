@@ -508,6 +508,52 @@ fn a_save_that_ends_twice_keeps_no_project_shut() {
     assert!(shut.is_empty(), "{shut:#?}");
 }
 
+/// A flush fails and the next one succeeds: Linux counts what it couldn't write as written. So saves in the middle never reached the disk,
+/// though later ones did, and a checkpoint has copied some of both. The log without them would lay its older pages over newer ones.
+#[test]
+fn a_gap_with_saves_behind_it_keeps_a_project_shut() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    for (twice, copied) in [(false, 7), (true, 7), (false, 10), (true, 10)] {
+        let from = dir.path().join(format!("{twice}-{copied}.db"));
+        let writer = create_as(&from, twice);
+        let reader = Connection::open(&from).unwrap();
+        let mut ends = vec![end(&writer)];
+        for n in 1..=10 {
+            save(&writer, n);
+            ends.push(end(&writer));
+            if n == copied {
+                let reads = "BEGIN; SELECT COUNT(*) FROM saved";
+                reader.execute_batch(reads).unwrap();
+                copy_all(&writer, "PASSIVE").unwrap();
+            }
+        }
+        let to = dir.path().join("to.db");
+        // The first block that was lost is torn, and the last one too or not. The log ends with the last save, or with the first one behind
+        // the gap.
+        let (first, last) = (ends[3] / BLOCK, ends[6] / BLOCK);
+        for (torn, cut) in [vec![first, last], vec![first]]
+            .into_iter()
+            .flat_map(|torn| [10, 7].map(|save| (torn.clone(), ends[save])))
+        {
+            let mut was = Was::of(&from);
+            was.log.truncate(cut as usize);
+            was.log[((first + 1) * BLOCK) as usize..(last * BLOCK) as usize].fill(0);
+            was.put(&to);
+            tear(&to, first);
+            for (_, all) in TORN.lock().unwrap().values_mut() {
+                all.extend(torn.iter().map(|block| (*block, ALWAYS)));
+            }
+            let what = format!("twice: {twice}, {copied} copied, {torn:?} torn, {cut} bytes");
+            let why = try_open(&to).map(|database| found(&database));
+            let why = why.expect_err(&what).to_string();
+            assert!(why.ends_with("Nothing was changed"), "{what}: {why}");
+            was.is(&to);
+            assert!(kept(&to).is_empty());
+        }
+    }
+}
+
 /// Most saves leave the end of the page they come to last as it was: then the last one isn't lost either, wherever that page's older
 /// version is.
 #[test]

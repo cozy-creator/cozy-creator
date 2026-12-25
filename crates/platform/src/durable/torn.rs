@@ -318,16 +318,24 @@ impl Log {
         // page alone, so whether it comes from the log or the database, one of the saves left it so. With two such pages the later one may
         // be there without the first.
         let (mut most, mut lost) = (0, pages.split_off(saved));
-        // Whether all pages so far are of one save, so that the first end is its own. And whether one of them was never written: a flush
-        // takes all before it along, so nothing from there on was ever flushed, and no save that ended is lost with it.
-        let (mut one, mut hidden, mut unwritten) = (true, false, false);
+        // Whether all pages so far are of one save, so that the first end is its own.
+        let (mut one, mut hidden) = (true, false);
         let own = |at: usize| {
             self.word(at) != 0 && (!begins || self.bytes[at + 8..at + 16] == self.bytes[16..24])
         };
-        // Whether the page before is surely a save's last one for the second time.
-        let mut copied = false;
+        // Whether nothing of this log is there from `at` on, and nothing that can't be read.
+        let empty = |at: usize| {
+            let mut headers = (at..self.bytes.len())
+                .step_by(step)
+                .map(|at| at..at + PAGE_HEADER);
+            headers.all(|header| {
+                header.end > self.bytes.len() || !self.is_torn(&header) && !own(header.start)
+            })
+        };
+        // Whether the page before was never written, and whether it was surely a save's last one for the second time.
+        let (mut absent, mut copied) = (false, false);
         for at in (at..self.bytes.len()).step_by(step) {
-            let header = at..at + PAGE_HEADER;
+            let (header, next) = (at..at + PAGE_HEADER, at + step);
             if header.end > self.bytes.len() {
                 break;
             }
@@ -341,32 +349,40 @@ impl Log {
             }
             let same = torn_before
                 || twice == Some(true) && (torn_here || self.words(at) == self.words(at - step));
-            let again = once && end && twice != Some(false) && same;
-            once = end && !again && !(at + step).is_multiple_of(BLOCK);
+            // Nor is it if that page was never written the first time, and the log ends with this one. Behind any other page that was
+            // never written, whole saves may have been: after a flush that failed, the next one says nothing of what it lost.
+            let last = self.is_torn(&(next..(next + PAGE_HEADER).min(self.bytes.len())));
+            let alone = absent
+                && end
+                && !at.is_multiple_of(BLOCK)
+                && empty(if last { next + step } else { next });
+            let again = twice != Some(false) && (alone || once && end && same);
+            once = end && !again && !next.is_multiple_of(BLOCK);
+            absent = !torn_here && !own(at);
             let after_copy = std::mem::replace(&mut copied, again && !(torn_here && torn_before));
             if again {
-                most += u32::from(twice.is_none());
+                most += u32::from(twice.is_none() || alone && most == 0);
+                if alone && !torn_here {
+                    lost.push((self.word(at), header.end));
+                }
                 continue;
             }
             if torn_here {
                 // The first page of a save whose last one isn't there twice, so it never ended. Or no page at all: the log takes its
                 // room by whole blocks.
-                let next = at + step..at + step + PAGE_HEADER;
-                let unended = once
-                    && after_copy
-                    && (next.end > self.bytes.len() || !self.is_torn(&next) && !own(next.start));
-                if hidden && !unwritten && !unended {
+                let unended = once && after_copy && empty(next);
+                if hidden && !unended {
                     return refused(torn, "more than one of its pages can't be identified");
                 }
                 (most, one, hidden) = (most + 1, false, true);
                 continue;
             }
-            if !own(at) {
-                (one, unwritten) = (false, true);
+            if absent {
+                one = false;
                 continue;
             }
-            if self.word(at + 4) != 0 {
-                if !one && !unwritten {
+            if end {
+                if !one {
                     return refused(torn, "more than the last save may be damaged");
                 }
                 (most, one) = (most + 1, false);
