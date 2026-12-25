@@ -23,7 +23,7 @@ use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
 use strassen::{Error, Result};
 use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
-use tensorfs::{ExecLayout, GgmlQuant};
+use tensorfs::ExecLayout;
 
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
@@ -190,14 +190,7 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool
                     ExecLayout::Int8ConvRot
                     | ExecLayout::Fp8Rowwise
                     | ExecLayout::Nvfp4
-                    | ExecLayout::Ggml(
-                        GgmlQuant::Q8_0
-                        | GgmlQuant::Q5_0
-                        | GgmlQuant::Q5_1
-                        | GgmlQuant::Q4K
-                        | GgmlQuant::Q5K
-                        | GgmlQuant::Q6K,
-                    ) => {}
+                    | ExecLayout::Ggml(_) => {}
                     other => {
                         return Err(Error::Unsupported(format!(
                             "cozytensors tensor '{}' uses encoded layout {:?} ({}) which has no native LLM exec kernel",
