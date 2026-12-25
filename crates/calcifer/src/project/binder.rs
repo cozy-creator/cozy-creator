@@ -4445,11 +4445,10 @@ mod tests {
         let capped_spec = json!({
             "kinds": ["image"],
             "labels": [
-                {"as": "{name}", "when": "ref_count == 1"},
+                {"as": "{name}", "normalize_dots": true, "when": "size(references) == 1"},
                 {"as": "<image_{n}>"}
             ],
             "max": 4,
-            "normalize_dots": true,
             "promote_edit_to_front": true
         });
         let (text1, _, _) = bind_synthetic(

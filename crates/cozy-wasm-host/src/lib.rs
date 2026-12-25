@@ -36,8 +36,9 @@ pub use media::{
     MediaAudioInfo, MediaHandleTable, MediaImageInfo,
 };
 pub use plugin::{
-    CompiledPlugin, EventSink, NullEventSink, PluginHostBackend, PluginInvokeContext,
-    PluginInvokeResult, UnavailablePluginBackend, WasmHostEvent,
+    CallOutcome, CompiledPlugin, EventSink, GrantedBytes, GrantedInput, NullEventSink,
+    PluginHostBackend, PluginInvokeContext, PluginInvokeResult, UnavailablePluginBackend,
+    WasmHostEvent,
 };
 pub use sandbox::{
     CancelSignal, ComponentWorldInfo, EventBudget, inspect_component_world,

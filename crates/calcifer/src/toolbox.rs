@@ -215,8 +215,7 @@ fn entry_matches_kind(
         return true;
     };
     if let Some(fam) = entry.family.as_deref() {
-        let norm = fam.trim().to_ascii_lowercase();
-        if !norm.is_empty() && active_families.contains(&norm) {
+        if active_families.contains(&normalize_family(fam)) {
             return true;
         }
     }
@@ -236,6 +235,20 @@ fn entry_matches_kind(
             _ => false,
         }
     })
+}
+
+pub(crate) fn normalize_family(family: &str) -> String {
+    family.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// The families whose models and LoRAs a tool takes: those read from its default checkpoints so far (`checkpoints::families`),
+/// what a built-in package declares, and the package's name.
+pub(crate) fn tool_families<'a>(package: &str, read: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut families: BTreeSet<String> = read.map(normalize_family).collect();
+    families.extend(builtins::find(package).and_then(|b| b.checkpoint_family()).map(normalize_family));
+    families.insert(normalize_family(&shown(package.trim())));
+    families.remove("");
+    families
 }
 
 /// Assembles a [`ToolCatalog`] from installed `tools` and cached Hub `entries`, optionally
@@ -263,24 +276,8 @@ pub(crate) fn build_tool_catalog(
 
     let mut active_families: BTreeSet<String> = BTreeSet::new();
     for tool in &filtered_tools {
-        if let Some(fam) = tool.model.as_ref().and_then(|m| m.family.as_deref()) {
-            let norm = fam.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                active_families.insert(norm);
-            }
-        }
-        for slot in &tool.models {
-            if let Some(fam) = slot.family.as_deref() {
-                let norm = fam.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    active_families.insert(norm);
-                }
-            }
-        }
-        let pkg = shown(&tool.package).to_ascii_lowercase();
-        if !pkg.is_empty() {
-            active_families.insert(pkg);
-        }
+        let read = tool.model.iter().chain(&tool.models).filter_map(|m| m.family.as_deref());
+        active_families.extend(tool_families(&tool.package, read));
     }
 
     let catalog_tools: Vec<CatalogTool> = filtered_tools
@@ -295,7 +292,8 @@ pub(crate) fn build_tool_catalog(
                 .model
                 .as_ref()
                 .and_then(|m| m.family.clone())
-                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()));
+                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()))
+                .or_else(|| builtins::find(&tool.package)?.checkpoint_family().map(str::to_owned));
             let guide =
                 api::guides::for_tool(&tool.id, family.as_deref(), default_model.as_deref());
             let lineage = guide.map(|g| g.lineage.clone());
@@ -1163,7 +1161,7 @@ mod tests {
         assert!(tools.iter().any(|t| t.id == "qwen3/write"));
 
         // Legacy uninstalled / deleted packages must NEVER appear in GET /v1/tools.
-        for legacy in ["ideogram-4", "qwen-image", "seedvr2", "flux-2", "sdxl"] {
+        for legacy in ["ideogram-4", "qwen-image", "flux-2", "sdxl"] {
             assert!(
                 !tools.iter().any(|t| t.package == legacy),
                 "uninstalled legacy package {legacy} leaked into GET /v1/tools"
@@ -1372,6 +1370,14 @@ mod tests {
         assert_eq!(err.code, "wasm_download_failed");
 
         server.abort();
+    }
+
+    /// On a first start, or offline, nothing was read from the Hub yet.
+    #[test]
+    fn every_checkpoint_family_is_taken_by_a_builtin_tool_with_nothing_read() {
+        for family in tensorfs_tools::family::family_names() {
+            assert!(builtins::tools().iter().any(|tool| tool_families(&tool.package, std::iter::empty()).contains(*family)), "{family}");
+        }
     }
 
     #[test]

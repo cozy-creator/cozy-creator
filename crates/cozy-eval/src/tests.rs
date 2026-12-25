@@ -427,15 +427,15 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
         primaries, expected_servable,
         "default_model_catalog primaries must match active servable api::builtins packages 1-to-1"
     );
-    assert_eq!(primary_images.len(), 6, "expected 6 primary Cozy image models");
-    assert_eq!(primary_videos.len(), 2, "expected 2 primary Cozy video models (minimax-h3, orbit)");
-    assert_eq!(primary_texts.len(), 3, "expected 3 primary Cozy text/LLM models (qwen3, qwen3.5, qwen4)");
-    assert_eq!(primaries.len(), 11, "expected 11 total active servable Cozy models");
-    assert_eq!(
-        catalog.len(),
-        13,
-        "expected 11 primary active models + 2 variants (qwen-image-2-turbo, flux.3-klein-base)"
-    );
+    assert_eq!(primary_images.len() + primary_videos.len() + primary_texts.len(), primaries.len());
+    for (kind, names) in [
+        (&primary_images, ["birefnet", "flux.3-klein", "qwen-image-2"]),
+        (&primary_videos, ["minimax-h3", "orbit", "relayvsr"]),
+        (&primary_texts, ["qwen3", "qwen3.5", "qwen4"]),
+    ] {
+        assert!(names.iter().all(|name| kind.iter().any(|m| m == name)), "{names:?} not all in {kind:?}");
+    }
+    assert_eq!(catalog.len(), primaries.len() + 2, "2 variants: qwen-image-2-turbo, flux.3-klein-base");
 
     let klein = catalog
         .iter()
@@ -537,16 +537,21 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
     // Model selector resolution: generative `all` / `all-image` exclude promptless utility tools
-    // (`birefnet`, `upscale-models`), while explicit selection by name/alias and `all-utility` work.
+    // (`birefnet`, `upscale-models`, `relayvsr`), while explicit selection by name/alias and `all-utility` work.
+    let utilities = resolve_models("all-utility", &catalog).unwrap();
+    for name in ["birefnet", "upscale-models", "relayvsr"] {
+        assert!(utilities.iter().any(|m| m.name == name), "{name}");
+    }
+    let generative = |names: &[String]| names.iter().filter(|&n| !utilities.iter().any(|m| m.name == *n)).count();
     let all_models = resolve_models("all", &catalog).unwrap();
-    assert_eq!(all_models.len(), 9);
-    assert!(!all_models.iter().any(|m| matches!(m.name.as_str(), "birefnet" | "upscale-models")));
+    assert_eq!(all_models.len(), generative(&primaries));
+    assert!(!all_models.iter().any(|m| matches!(m.name.as_str(), "birefnet" | "upscale-models" | "relayvsr")));
     let all_images = resolve_models("all-image", &catalog).unwrap();
-    assert_eq!(all_images.len(), 4);
+    assert_eq!(all_images.len(), generative(&primary_images));
     assert!(!all_images.iter().any(|m| matches!(m.name.as_str(), "birefnet" | "upscale-models")));
-    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 2);
-    assert_eq!(resolve_models("all-text", &catalog).unwrap().len(), 3);
-    assert_eq!(resolve_models("all-utility", &catalog).unwrap().len(), 2);
+    // `all-video` keeps the upscalers: `supports_item` gives them only items with a video.
+    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), primary_videos.len());
+    assert_eq!(resolve_models("all-text", &catalog).unwrap().len(), primary_texts.len());
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
     let aliased =
         resolve_models("qwen-image-2,flux-3-klein,birefnet,upscale-dat2,qwen-4", &catalog).unwrap();
