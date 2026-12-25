@@ -324,7 +324,11 @@ fn refused(refusal: tensorfs::err::Refusal) -> Refusal {
         Code::STORE_BUSY => (Kind::Unavailable, "store_busy"),
         _ => (Kind::Internal, "file_unwritable"),
     };
-    Refusal(Error::new(kind, code, refusal.detail))
+    let why = match refusal.code {
+        Code::IO_FAILED => format!("This computer's disk failed ({})", refusal.detail),
+        _ => refusal.detail,
+    };
+    Refusal(Error::new(kind, code, why))
 }
 
 /// One file's upload, shared by the writes that carry its ranges.
