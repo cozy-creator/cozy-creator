@@ -1434,6 +1434,22 @@ impl Engine {
         Ok(crate::ephemeral::Part::File(crate::storage::file(&store, object)?))
     }
 
+    /// Gives a run object that is a plain file of the open store a second name, `dest`. False for one kept in any other way.
+    pub(crate) fn link_run_part(&self, run: &str, object: &tensorfs::format::ObjectRef, dest: &Path) -> io::Result<bool> {
+        if self.private_storage(run)?.is_some()
+            || self.backend.sealed_vault.is_some()
+            || !matches!(self.open_run_part(Some(run), object)?, crate::ephemeral::Part::File(_))
+        {
+            return Ok(false);
+        }
+        let store = self.run_store();
+        std::fs::hard_link(store.path(object).map_err(crate::storage::io_error)?, dest)?;
+        if !store.flushes() {
+            platform::durable::ordered(&std::fs::File::open(dest)?)?;
+        }
+        Ok(true)
+    }
+
     /// Opens an opaque client-sealed `CZVB1` blob (`Cozy-Sealed: czvb1`) directly as raw bytes.
     pub(crate) fn open_client_sealed_part(
         &self,

@@ -182,6 +182,11 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
     ) -> BoxFuture<'a, Result<(), LinkError>>;
 
+    /// Gives the output `digest` a second name, `dest`, on a machine that keeps it on this computer. False: `read_output` has it.
+    fn link_output<'a>(&'a self, _target: &'a OutputAt, _digest: &'a str, _dest: &'a Path) -> BoxFuture<'a, Result<bool, MachineError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Reads `[range.0, range.1)` (or all when `range.1 <= range.0`) of an output at revision `rev`
     /// (0: newest). `lane` and `fresh` are hints for multi-lane HTTP transports.
     fn read_output<'a>(
@@ -834,6 +839,11 @@ impl ComputeMachine for InProcessMachine {
         })
     }
 
+    fn link_output<'a>(&'a self, target: &'a OutputAt, digest: &'a str, dest: &'a Path) -> BoxFuture<'a, Result<bool, MachineError>> {
+        let target = in_process_target(target);
+        Box::pin(async move { self.inner.link_output(&target, digest, dest).await.map_err(map_in_process_error) })
+    }
+
     fn read_output<'a>(
         &'a self,
         _lane: usize,
@@ -842,12 +852,7 @@ impl ComputeMachine for InProcessMachine {
         range: (u64, u64),
         rev: u64,
     ) -> BoxFuture<'a, Result<Output, MachineError>> {
-        let target = engine::in_process::OutputTarget {
-            run: target.run.as_str().to_owned(),
-            output: target.output.clone(),
-            index: target.index,
-            member: target.member.clone(),
-        };
+        let target = in_process_target(target);
         Box::pin(async move {
             let output = self
                 .inner
@@ -856,6 +861,15 @@ impl ComputeMachine for InProcessMachine {
                 .map_err(map_in_process_error)?;
             Ok(into_output(output))
         })
+    }
+}
+
+fn in_process_target(target: &OutputAt) -> engine::in_process::OutputTarget {
+    engine::in_process::OutputTarget {
+        run: target.run.as_str().to_owned(),
+        output: target.output.clone(),
+        index: target.index,
+        member: target.member.clone(),
     }
 }
 

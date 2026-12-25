@@ -895,35 +895,35 @@ impl Runs {
         Err(Error::internal("custody_corrupt", "child terminal page missing outcome event"))
     }
 
+    /// Gives the output `digest` a second name, `dest`, if it's one whole file of this machine's store. False when it isn't, or when
+    /// `dest` can't be a name of it (another disk): then it's read and written instead.
+    pub(crate) fn link_output(
+        &self,
+        actor: VerifiedActor,
+        id: &str,
+        output: &str,
+        index: Option<u32>,
+        digest: &str,
+        dest: &std::path::Path,
+    ) -> Result<bool, Error> {
+        let record = self.record(actor, id)?;
+        let (current, _) = self.product(&record, output, index)?;
+        let Some(content) = current.content.filter(|content| {
+            current.parts.is_empty() && digest.strip_prefix("sha256:") == Some(sha256::hex(&content.digest).as_str())
+        }) else {
+            return Ok(false);
+        };
+        let object = ObjectRef { sha256: sha256::hex(&content.digest), length: content.length };
+        Ok(self.service.engine.link_run_part(&record.id, &object, dest).is_ok_and(|linked| linked))
+    }
+
     fn open_output_record(
         &self,
         record: &Execution,
         output: &str,
         index: Option<u32>,
     ) -> Result<OutputSnapshot, Error> {
-        let absent = || Error::not_found("output_not_found", "this machine has no such run or output");
-        let terminal = record.state.terminal();
-        let events = if terminal {
-            self.terminal(record)?.events
-        } else {
-            self.product_events(record)?
-        };
-        let (op, position) = match index {
-            Some(index) => (
-                stored::RunProductOp::Append,
-                index.checked_sub(1).ok_or_else(absent)?,
-            ),
-            None => (stored::RunProductOp::Set, 0),
-        };
-        let revisions: Vec<_> = events
-            .into_iter()
-            .filter_map(|event| event.product)
-            .filter(|p| p.output == output && p.op == op as i32 && p.index == position)
-            .collect();
-        let current = revisions.last().ok_or_else(absent)?;
-        if current.checkpoint.is_some() {
-            return Err(Error::validation("output_is_a_checkpoint", "checkpoint outputs are TensorFS references"));
-        }
+        let (current, rev) = self.product(record, output, index)?;
         let content = current
             .content
             .as_ref()
@@ -952,10 +952,38 @@ impl Runs {
         Ok(OutputSnapshot {
             parts,
             length: content.length,
-            rev: revisions.len() as u64,
+            rev,
             media_type: current.media_type.clone(),
-            sha256: terminal.then(|| format!("sha256:{}", sha256::hex(&content.digest))),
+            sha256: record.state.terminal().then(|| format!("sha256:{}", sha256::hex(&content.digest))),
         })
+    }
+
+    /// The newest product of an output, and its revision.
+    fn product(&self, record: &Execution, output: &str, index: Option<u32>) -> Result<(stored::RunProduct, u64), Error> {
+        let absent = || Error::not_found("output_not_found", "this machine has no such run or output");
+        let events = if record.state.terminal() {
+            self.terminal(record)?.events
+        } else {
+            self.product_events(record)?
+        };
+        let (op, position) = match index {
+            Some(index) => (
+                stored::RunProductOp::Append,
+                index.checked_sub(1).ok_or_else(absent)?,
+            ),
+            None => (stored::RunProductOp::Set, 0),
+        };
+        let mut revisions: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| event.product)
+            .filter(|p| p.output == output && p.op == op as i32 && p.index == position)
+            .collect();
+        let rev = revisions.len() as u64;
+        let current = revisions.pop().ok_or_else(absent)?;
+        if current.checkpoint.is_some() {
+            return Err(Error::validation("output_is_a_checkpoint", "checkpoint outputs are TensorFS references"));
+        }
+        Ok((current, rev))
     }
     /// One file of a tree output (`member`, its manifest path), at the output's revision.
     pub(crate) fn open_member(
