@@ -15,9 +15,10 @@ end() { pkill -TERM -u $who || true; for _ in $(seq 60); do pgrep -u $who >/dev/
 was=$(stat -c %a /var/lib/cozy 2>/dev/null || true); [ -z "$was" ] || chmod 700 /var/lib/cozy
 trap end EXIT; trap 'exit 1' TERM INT HUP
 # The model as it is here: its store is only read, and copied on this disk, which takes seconds. Downloaded only if there's none or no room.
-store=""; for top in /var/lib /root /home /srv /workspace /data /mnt /opt /; do
-  [ -d $top ] && [ -z "$store" ] && store=$(timeout 60 find $top -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print -quit 2>/dev/null || true)
-done; store=${store%/refs/"$model".json}
+# Of several stores the smallest that can have the weights: a rental's own may hold every model.
+found() { [ ! -d "$1" ] || timeout 60 find "$1" -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print 2>/dev/null || true; }
+stores=$(for top in /var/lib /root /home /srv /workspace /data /mnt /opt; do found $top; done); [ -n "$stores" ] || stores=$(found /)
+store=$(while read -r f; do [ -z "$f" ] || du -sm "${f%/refs/"$model".json}"; done <<< "$stores" | sort -n | awk -F'\t' '$1 >= 1000 { print $2; got = 1; exit } { most = $2 } END { if (!got) print most }')
 if [ -n "$store" ]; then
   needs=$(du -sm "$store" | cut -f1) room=$(df -m --output=avail "$home" | tail -1)
   say "the model is in $store: $needs MB, $room MB free"; install -d -o $who -g $who "$home/.cache"
