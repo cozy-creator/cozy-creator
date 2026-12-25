@@ -25,7 +25,6 @@ pub(crate) struct Call {
     pub input: Value,
     pub attention_kernel: String,
     pub attention_capture: String,
-    pub verify_plan: bool,
     pub project_scope: Option<String>,
     pub gpus: u32,
     pub lane: String,
@@ -386,7 +385,6 @@ impl Service {
         let mut invocation = held.invocation_of(&call.application, &call.entrypoint, call.input)?;
         invocation.attention_kernel = call.attention_kernel;
         invocation.attention_capture = call.attention_capture;
-        invocation.verify_plan = call.verify_plan;
         invocation.project_scope = call.project_scope;
         invocation.gpus = call.gpus;
         invocation.lane = call.lane;

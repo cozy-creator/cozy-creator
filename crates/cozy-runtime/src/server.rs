@@ -126,9 +126,6 @@ pub struct ServerConfig {
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
     /// zero multi-lane sharing, and fail-closed `wasm_module` requirement.
     pub isolated_custom_gpu_kernel_worker: bool,
-    /// Enable strict live `StepVerifier` mode (`--verify-plan`) for every invoke served by this
-    /// session (may also be requested per-invoke via `Invoke::verify_plan`).
-    pub verify_plan: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -150,7 +147,6 @@ impl std::fmt::Debug for ServerConfig {
                 "isolated_custom_gpu_kernel_worker",
                 &self.isolated_custom_gpu_kernel_worker,
             )
-            .field("verify_plan", &self.verify_plan)
             .finish_non_exhaustive()
     }
 }
@@ -173,7 +169,6 @@ impl Default for ServerConfig {
             wasm_sandbox: WasmSandboxConfig::default(),
             builtin_handler: None,
             isolated_custom_gpu_kernel_worker: false,
-            verify_plan: false,
         }
     }
 }
@@ -11855,7 +11850,6 @@ mod tests {
             shared: false,
             display_limit: vec![],
             display_pace: None,
-            dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
         })
@@ -11911,7 +11905,6 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
             resume_checkpoint: false,
         }))
     }
@@ -12084,7 +12077,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }),
@@ -12320,7 +12312,6 @@ mod tests {
                     shared: false,
                     display_limit: vec![],
                     display_pace: None,
-                    dev: false,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -12531,7 +12522,6 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
             resume_checkpoint: false,
         }))
     }
@@ -13064,7 +13054,6 @@ mod tests {
                     shared: false,
                     display_limit: vec![],
                     display_pace: None,
-                    dev: false,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -13131,7 +13120,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13215,7 +13203,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13375,7 +13362,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13400,7 +13386,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13427,7 +13412,6 @@ mod tests {
                 shared: false,
                 display_limit: vec![20 * gib],
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13455,7 +13439,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13476,7 +13459,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13502,7 +13484,6 @@ mod tests {
                 shared: false,
                 display_limit: Vec::new(),
                 display_pace: None,
-                dev: false,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13657,7 +13638,6 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
             resume_checkpoint: false,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
@@ -14424,7 +14404,6 @@ mod tests {
             shared: true,
             display_limit: Vec::new(),
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         });
@@ -14442,7 +14421,6 @@ mod tests {
             shared: false,
             display_limit: Vec::new(),
             display_pace: None,
-            dev: false,
             wasm_module: None,
             wasm_sha256: None,
         });
@@ -14589,7 +14567,6 @@ mod tests {
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: false,
             resume_checkpoint: false,
         };
 

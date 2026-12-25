@@ -80,9 +80,6 @@ pub(crate) struct Spec {
     pub attention_kernel: String,
     /// Dev-only: the Runtime's attention capture spec; its run, and every child, always runs.
     pub attention_capture: String,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`); bypasses memoization and
-    /// propagates into child runs.
-    pub verify_plan: bool,
     /// Project authority scope for isolating cross-request KV prefix caches across projects.
     pub project_scope: Option<String>,
     pub gpus: u32,
@@ -403,7 +400,6 @@ pub(crate) struct RunContext {
     pub(crate) owner: String,
     pub(crate) attention_kernel: String,
     pub(crate) attention_capture: String,
-    pub(crate) verify_plan: bool,
     pub(crate) project_scope: Option<String>,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
@@ -1113,7 +1109,6 @@ impl Runs {
             },
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
-            verify_plan: spec.verify_plan,
             project_scope: spec.project_scope.clone(),
             gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
@@ -2164,8 +2159,7 @@ impl Runs {
         let writer = api::interface::weights_outputs(entry).next().is_some()
             || api::interface::publishes(entry)
             || !spec.weights_destination.is_empty()
-            || !spec.attention_capture.is_empty()
-            || spec.verify_plan;
+            || !spec.attention_capture.is_empty();
         let memo = match writer {
             false => call_memo::of(
                 &generation.record,
@@ -2206,7 +2200,6 @@ impl Runs {
                 owner: spec.owner.clone(),
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
-                verify_plan: spec.verify_plan,
                 project_scope: spec.project_scope.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
@@ -2247,7 +2240,6 @@ impl Runs {
                 input: spec.input,
                 attention_kernel: spec.attention_kernel,
                 attention_capture: spec.attention_capture,
-                verify_plan: spec.verify_plan,
                 project_scope: spec.project_scope,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
@@ -2960,7 +2952,6 @@ impl Runs {
             input: spec.input.clone(),
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
-            verify_plan: spec.verify_plan,
             project_scope: spec.project_scope.clone(),
             gpus: spec.gpus,
             lane: spec.lane.clone(),
@@ -3118,7 +3109,6 @@ impl Runs {
                 .as_ref()
                 .map(|c| c.attention_capture.clone())
                 .unwrap_or_default(),
-            verify_plan: context.as_ref().is_some_and(|c| c.verify_plan),
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
@@ -3442,7 +3432,6 @@ impl Runs {
             },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
-            verify_plan: context.verify_plan,
             project_scope: context.project_scope,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
@@ -4017,7 +4006,7 @@ mod model_need_tests {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
+            attention_capture: String::new(), project_scope: None, gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
             owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }

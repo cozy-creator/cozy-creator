@@ -372,7 +372,6 @@ mod tests {
             video_span: None,
             rewriter: None,
             no_enhance: false,
-            verify_plan: false,
         };
         let runs = Runs {
             names: vec!["shot_1".into()],
@@ -391,7 +390,6 @@ mod tests {
             agreed: None,
             rewriter: None,
             no_enhance: false,
-            verify_plan: false,
         };
 
         let code = submit(&ctx, &project, &args, runs).await.unwrap();
