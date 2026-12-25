@@ -505,7 +505,7 @@ fn held(expected: Expected, arch: &str) -> Expected {
             body: Body::Data(Location::default()),
         })
         .collect();
-    let planned = plan::plan(&Component { tensors, ..Component::default() }, arch, false);
+    let planned = plan::plan(&Component { tensors, ..Component::default() }, arch, plan::Foreign::Refuse);
     (planned.into_iter().flat_map(|p| p.tensors))
         .map(|t| (t.key, t.shape.into_iter().map(|d| Some(d).filter(|d| *d != ANY)).collect()))
         .collect()
@@ -969,7 +969,7 @@ mod tests {
         let archs = [canonical::COZY_ARCH_FLUX3_KLEIN_DIT, canonical::COZY_ARCH_QWEN3_VL_LM, canonical::COZY_ARCH_AUTOENCODER_KL];
         let held: Vec<ComponentV2> = (header.components().iter().zip(archs))
             .map(|(c, arch)| {
-                let tensors = (plan::plan(c, arch, false).unwrap().tensors.into_iter())
+                let tensors = (plan::plan(c, arch, plan::Foreign::Refuse).unwrap().tensors.into_iter())
                     .map(|t| Tensor { key: t.key, dtype: t.dtype, shape: t.shape, body: Body::Data(Location::default()) })
                     .collect();
                 ComponentV2 { component: Component { tensors, ..c.clone() }, arch: arch.into(), groups: BTreeMap::new(), tensor_groups: vec![] }
