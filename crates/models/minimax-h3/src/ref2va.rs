@@ -110,7 +110,7 @@ impl H3CondOptConfig {
                 kv_refresh_step: (sol_dense_steps > 0).then_some(sol_dense_steps),
                 kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
             },
-            InferenceProfile::Fast | InferenceProfile::Aggressive => Self::default(),
+            _ => Self::default(),
         }
     }
 }
