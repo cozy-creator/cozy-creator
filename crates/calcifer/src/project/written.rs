@@ -95,7 +95,7 @@ impl Written {
         self.boxes.iter().any(|held| held.id == id && name_key(&read_as(&held.name)) == name_key(&read_as(name)))
     }
 
-    fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {
+    pub(super) fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {
         let at = self.find(name).ok_or_else(|| unknown(name))?;
         Ok(&mut self.boxes[at])
     }
@@ -162,6 +162,7 @@ impl Written {
             }
         }
         let held = self.get_mut(name)?;
+        super::character::guard(held, &mut translated)?;
         for (field, mut value) in translated {
             if field == NODE_KIND && value.as_str() == Some("video_edit") { value = json!("video"); }
             if field == ASSET_TYPE
@@ -368,7 +369,6 @@ pub(crate) enum Start {
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match key {
         ENHANCED => {}
-        "storyboard" if value.get("shots").is_some_and(Value::is_array) => {}
         "character" if value.get("looks").is_some_and(Value::is_array) => {
             if let Some(raws) = value.get_mut("raws") {
                 mentions_renamed(raws, renamed);

@@ -3489,6 +3489,7 @@ pickup?: Pickup | null,
  * What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
  */
 question?: string | null,
+character_look?: string | null,
 /**
  * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
  */

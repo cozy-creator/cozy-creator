@@ -880,6 +880,9 @@ pub(crate) struct Take {
     /// A chat's: how it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<super::chat::Next>,
+    /// The destination of a generated Character take, independent of later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
