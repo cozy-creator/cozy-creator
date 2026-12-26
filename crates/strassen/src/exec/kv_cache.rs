@@ -3281,11 +3281,8 @@ impl TieredKvStore {
                     // without the cache. As a lack of memory it leads the model to the one without.
                     let has_to_be_there = self.config.policy == KvResidencyPolicy::ForceVram;
                     if has_to_be_there && !ctx.store.is_cuda_device(packed) {
-                        return Err(ExecError::OutOfMemory {
-                            location: format!("kv_read_layer: layer {layer} has left the card"),
-                            requested_bytes: layout.total_bytes as u64,
-                            available_bytes: 0,
-                        });
+                        let left = format!("kv_read_layer: layer {layer} has left the card");
+                        return Err(no_room(Memory::Gpu, left, layout.total_bytes as u64, 0));
                     }
                     let mut read = Self::expand_on_card(ctx, entry, packed, *layout);
                     if matches!(read, Err(ExecError::OutOfMemory { .. })) {
