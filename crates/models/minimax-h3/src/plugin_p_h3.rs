@@ -27,7 +27,8 @@ use strassen_model::entrypoint_pkg::{
 use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
     BoundaryWirePolicy, ModelError, ResolvedImageRef, Result as ModelResult, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or, stage_image_references,
+    TypedPrepareCtx, WeightSlots, image_dit_package, readback_tensor_bf16_bytes,
+    resolve_prepared_or, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -504,12 +505,7 @@ async fn run_ph3_entrypoint<'r>(
             req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
         )
         .await?;
-        let raw_host = req.readback(&hidden).await?;
-        let raw_bf16 = if raw_host.dtype() == DType::Bf16 {
-            raw_host.bytes().to_vec()
-        } else {
-            HostTensor::from_f32_as(&raw_host.to_f32()?, raw_host.shape().to_vec(), DType::Bf16)?.bytes().to_vec()
-        };
+        let raw_bf16 = readback_tensor_bf16_bytes(req, &hidden).await?;
         let projected_f32 = meta
             .connector
             .forward_concat_bf16(req, PH3_TEXT_CONNECTOR_SLOT, &raw_bf16, seq_len)

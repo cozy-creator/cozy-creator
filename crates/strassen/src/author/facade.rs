@@ -75,7 +75,7 @@ use crate::exec::kv_cache::{
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, SliceUndoRegion, StateSlotId,
 };
-use crate::exec::ulysses::UlyssesRankConfig;
+use crate::exec::ulysses::{UlyssesRankConfig, UlyssesRowShardPlan, scatter_rank_shards_f32};
 use crate::Memory;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
 use crate::yield_gate::StepYieldGate;
@@ -2365,6 +2365,162 @@ impl<'r> Distributed<'_, 'r> {
     ) -> AuthorResult<Option<Vec<u8>>> {
         self.0.check_cancelled()?;
         self.0.host.borrow_mut().ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
+    }
+
+    /// Gather ragged per-rank `f32` row shards planned by [`UlyssesRowShardPlan`] onto rank 0.
+    ///
+    /// - Validates plan geometry, checked byte products, and local shard length on every rank and
+    ///   confirms cross-rank agreement before advancing to the payload gather collective so a
+    ///   single-rank validation failure never deadlocks peer ranks.
+    /// - Empty ranks (`plan.local_row_count == 0`) must supply an empty `local_rows` slice and
+    ///   transmit `0` bytes.
+    /// - Single-GPU (`world_size <= 1`): zero collectives (`Ok(Some(full_rows))`).
+    /// - Distributed (`world_size > 1`): `Ok(Some(full_rows))` on rank 0, `Ok(None)` on followers.
+    pub fn gather_row_shards_f32(
+        &mut self,
+        plan: &UlyssesRowShardPlan,
+        local_rows: &[f32],
+        total_rows: usize,
+        cols: usize,
+    ) -> AuthorResult<Option<Vec<f32>>> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        let local_validated: AuthorResult<(Vec<usize>, usize)> = (|| {
+            if plan.rank_cfg != rank_cfg {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!(
+                        "plan rank_cfg {:?} disagrees with active distributed rank {:?}",
+                        plan.rank_cfg, rank_cfg
+                    ),
+                ));
+            }
+            let (rank_byte_counts, expected_total_bytes) =
+                plan.checked_rank_byte_counts(total_rows, cols)?;
+            let expected_local_elems = plan.local_row_count.checked_mul(cols).ok_or_else(|| {
+                AuthorError::Plan(crate::exec::kernels::PlanError::ArithmeticOverflow {
+                    context: "gather_row_shards_f32 local_row_count * cols".into(),
+                })
+            })?;
+            if local_rows.len() != expected_local_elems {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!(
+                        "rank {} local shard len {} != expected {} ({} rows * {} cols)",
+                        rank_cfg.rank,
+                        local_rows.len(),
+                        expected_local_elems,
+                        plan.local_row_count,
+                        cols
+                    ),
+                ));
+            }
+            Ok((rank_byte_counts, expected_total_bytes))
+        })();
+
+        if !rank_cfg.is_distributed() {
+            let _ = local_validated?;
+            if total_rows == 0 || plan.local_runs.as_slice() == [(0, total_rows)] {
+                return Ok(Some(local_rows.to_vec()));
+            }
+            let mut out = vec![0.0_f32; total_rows * cols];
+            let mut cursor = 0usize;
+            for &(start, len) in &plan.local_runs {
+                let n = len * cols;
+                out[start * cols..(start + len) * cols]
+                    .copy_from_slice(&local_rows[cursor..cursor + n]);
+                cursor += n;
+            }
+            return Ok(Some(out));
+        }
+
+        // All ranks confirm local validity and identical shard geometry before entering the
+        // ragged payload collective.
+        let mut preflight = [0u8; 33];
+        if let Ok((ref rank_byte_counts, expected_total_bytes)) = local_validated {
+            preflight[0] = 1;
+            let mut h = Sha256::new();
+            h.update(b"strassen.ulysses.row_shard_gather/1:");
+            h.update(&(plan.global_seq as u64).to_le_bytes());
+            h.update(&(total_rows as u64).to_le_bytes());
+            h.update(&(cols as u64).to_le_bytes());
+            h.update(&(expected_total_bytes as u64).to_le_bytes());
+            h.update(&(rank_byte_counts.len() as u64).to_le_bytes());
+            for &c in rank_byte_counts {
+                h.update(&(c as u64).to_le_bytes());
+            }
+            for runs in &plan.all_rank_runs {
+                h.update(&(runs.len() as u64).to_le_bytes());
+                for &(start, len) in runs {
+                    h.update(&(start as u64).to_le_bytes());
+                    h.update(&(len as u64).to_le_bytes());
+                }
+            }
+            preflight[1..].copy_from_slice(&h.finish());
+        }
+        let gathered_preflight =
+            self.gather_bytes_ragged(&preflight, &vec![preflight.len(); rank_cfg.world_size])?;
+        let agreed_byte = if rank_cfg.rank == 0 {
+            let raw = gathered_preflight.as_deref().ok_or_else(|| {
+                dist_err("gather_row_shards_f32", "rank 0 preflight gather returned None")
+            })?;
+            let expected_len = rank_cfg.world_size * preflight.len();
+            if raw.len() != expected_len {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!("preflight gathered {} B != expected {} B", raw.len(), expected_len),
+                ));
+            }
+            let first_digest = &raw[1..preflight.len()];
+            let all_ok_and_same = raw
+                .chunks_exact(preflight.len())
+                .all(|pkt| pkt[0] == 1 && &pkt[1..] == first_digest);
+            Some([u8::from(all_ok_and_same)])
+        } else {
+            None
+        };
+        let agreed = self.broadcast_bytes(agreed_byte.as_ref().map(|b| b.as_slice()))?;
+        if agreed.len() != 1 {
+            return Err(dist_err(
+                "gather_row_shards_f32",
+                format!("preflight agreement broadcast len {} != 1", agreed.len()),
+            ));
+        }
+        let (rank_byte_counts, expected_total_bytes) = match (local_validated, agreed[0] != 0) {
+            (Ok(v), true) => v,
+            (Err(local_err), _) => return Err(local_err),
+            (Ok(_), false) => {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    "peer rank failed row-shard validation or disagreed on shard plan before gather",
+                ));
+            }
+        };
+
+        let mut local_bytes = Vec::with_capacity(rank_byte_counts[rank_cfg.rank]);
+        for &f in local_rows {
+            local_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let gathered = self.gather_bytes_ragged(&local_bytes, &rank_byte_counts)?;
+        if rank_cfg.rank == 0 {
+            let raw = gathered.as_deref().ok_or_else(|| {
+                dist_err("gather_row_shards_f32", "rank 0 gather_bytes_ragged returned None")
+            })?;
+            if raw.len() != expected_total_bytes {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!(
+                        "rank 0 gathered {} B != expected {} B",
+                        raw.len(),
+                        expected_total_bytes
+                    ),
+                ));
+            }
+            let full = scatter_rank_shards_f32(raw, &plan.all_rank_runs, total_rows, cols)?;
+            Ok(Some(full))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Logical AND of a per-rank boolean capability/readiness flag across the gang.
@@ -9438,5 +9594,155 @@ mod distributed_tests {
             ));
             assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
         }
+    }
+
+    #[test]
+    fn gather_row_shards_f32_counterexample_multi_rank_empty_shards_and_error_agreement() {
+        // 1. Single-GPU: zero collectives and exact validation.
+        let global_seq = 137usize;
+        let target_indices: Vec<usize> = (19..112).collect();
+        let cols = 4usize;
+        let mut orig: Vec<f32> = (0..target_indices.len() * cols)
+            .map(|i| (i as f32) * 0.25 - 3.0)
+            .collect();
+        orig[3] = -0.0_f32;
+        {
+            let resolver = MemoryWeightResolver::new();
+            let (mut session, _) = make_session(300);
+            let bus = MockGangBus::new(1);
+            let mut host = MockGangHost::new(
+                SessionRequestHost::new(&mut session).with_resolver(&resolver),
+                0,
+                1,
+                Arc::clone(&bus),
+            );
+            let plan = UlyssesRowShardPlan::build(global_seq, UlyssesRankConfig::single(), &target_indices);
+            with_request(&mut host, |req| -> AuthorResult<()> {
+                let got = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan, &orig, target_indices.len(), cols)?
+                    .expect("single rank returns Some");
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    orig.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert!(req
+                    .distributed()
+                    .gather_row_shards_f32(&plan, &orig[..orig.len() - 1], target_indices.len(), cols)
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
+        }
+
+        // 2. Distributed counterexample (137 -> 69, target 19..112 -> 50 & 43 rows) + separate
+        //    video/audio noncontiguous & empty-rank streams across world sizes 2, 4, 7, 8.
+        let audio_indices = vec![20usize, 21, 22, 23, 24, 25];
+        let video_indices = vec![2usize, 3, 18, 68, 69, 70, 12, 13, 130, 136];
+        let orig_a: Vec<f32> = (0..audio_indices.len() * 3).map(|i| -(i as f32) - 0.5).collect();
+        let orig_v: Vec<f32> = (0..video_indices.len() * 5).map(|i| (i as f32) * 1.5 + 0.125).collect();
+
+        for ws in [2usize, 4, 7, 8] {
+            let (results, _) = run_gang(ws, |rank, req| -> AuthorResult<(Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<f32>>)> {
+                let rc = req.distributed().rank();
+                let plan_ce = UlyssesRowShardPlan::build(global_seq, rc, &target_indices);
+                if ws == 2 {
+                    assert_eq!(plan_ce.rank_row_counts, vec![50, 43]);
+                }
+                let local_ce = if plan_ce.local_row_count > 0 {
+                    plan_ce.gather_local_rows_f32(&orig, cols)
+                } else {
+                    Vec::new()
+                };
+                let g_ce = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan_ce, &local_ce, target_indices.len(), cols)?;
+
+                let plan_a = UlyssesRowShardPlan::build(global_seq, rc, &audio_indices);
+                let local_a = if plan_a.local_row_count > 0 {
+                    plan_a.gather_local_rows_f32(&orig_a, 3)
+                } else {
+                    Vec::new()
+                };
+                let g_a = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan_a, &local_a, audio_indices.len(), 3)?;
+
+                let plan_v = UlyssesRowShardPlan::build(global_seq, rc, &video_indices);
+                let local_v = if plan_v.local_row_count > 0 {
+                    plan_v.gather_local_rows_f32(&orig_v, 5)
+                } else {
+                    Vec::new()
+                };
+                let g_v = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan_v, &local_v, video_indices.len(), 5)?;
+
+                if rank > 0 {
+                    assert!(g_ce.is_none() && g_a.is_none() && g_v.is_none());
+                }
+                Ok((g_ce, g_a, g_v))
+            });
+            let (r0_ce, r0_a, r0_v) = results[0].as_ref().unwrap();
+            assert_eq!(
+                r0_ce.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                orig.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "ws={ws} counterexample roundtrip mismatch"
+            );
+            assert_eq!(r0_a.as_ref().unwrap(), &orig_a, "ws={ws} audio roundtrip mismatch");
+            assert_eq!(r0_v.as_ref().unwrap(), &orig_v, "ws={ws} video roundtrip mismatch");
+            for r in &results[1..] {
+                assert_eq!(r.as_ref().unwrap(), &(None, None, None));
+            }
+        }
+
+        // 3. Cross-rank error agreement: rank 1 passes wrong shard length -> ALL ranks return Err
+        //    after the 1 preflight gather + 1 broadcast, NEVER entering the payload gather!
+        let (bad_len_out, bad_len_bus) = run_gang(2, |rank, req| {
+            let plan = UlyssesRowShardPlan::build(global_seq, req.distributed().rank(), &target_indices);
+            let mut local = plan.gather_local_rows_f32(&orig, cols);
+            if rank == 1 {
+                local.pop();
+            }
+            req.distributed()
+                .gather_row_shards_f32(&plan, &local, target_indices.len(), cols)
+        });
+        assert!(bad_len_out[0].is_err() && bad_len_out[1].is_err());
+        // Only 1 preflight gather per rank (= 2 calls) + 1 broadcast per rank (= 2 calls), ZERO payload gather.
+        assert_eq!(bad_len_bus.gather_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(bad_len_bus.broadcast_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Cross-rank error agreement: empty rank accidentally passes 1-row zero placeholder -> ALL ranks fail cleanly!
+        let (empty_err_out, empty_err_bus) = run_gang(4, |rank, req| {
+            let plan = UlyssesRowShardPlan::build(global_seq, req.distributed().rank(), &audio_indices);
+            // Rank 3 has local_row_count == 0; passing gather_local_rows_f32 (placeholder len = 3) must fail!
+            let local = if plan.local_row_count > 0 || rank == 3 {
+                plan.gather_local_rows_f32(&orig_a, 3)
+            } else {
+                Vec::new()
+            };
+            req.distributed()
+                .gather_row_shards_f32(&plan, &local, audio_indices.len(), 3)
+        });
+        assert!(empty_err_out.iter().all(Result::is_err));
+        assert_eq!(empty_err_bus.gather_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(empty_err_bus.broadcast_calls.load(Ordering::SeqCst), 4);
+
+        // 5. Cross-rank plan disagreement: rank 1 uses different target indices -> ALL ranks fail cleanly!
+        let (disagree_out, disagree_bus) = run_gang(2, |rank, req| {
+            let indices: Vec<usize> = if rank == 0 {
+                (19..112).collect()
+            } else {
+                (20..113).collect()
+            };
+            let plan = UlyssesRowShardPlan::build(global_seq, req.distributed().rank(), &indices);
+            let local = plan.gather_local_rows_f32(&orig, cols);
+            req.distributed()
+                .gather_row_shards_f32(&plan, &local, indices.len(), cols)
+        });
+        assert!(disagree_out[0].is_err() && disagree_out[1].is_err());
+        assert_eq!(disagree_bus.gather_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(disagree_bus.broadcast_calls.load(Ordering::SeqCst), 2);
     }
 }

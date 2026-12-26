@@ -119,5 +119,7 @@ pub use tensor_store::{
 };
 pub use ulysses::{
     MAX_CACHED_ULYSSES_WORKSPACES, RankSegmentSlice, SequenceSegment, UlyssesCollectiveKind,
-    UlyssesCollectiveOp, UlyssesGraphPlan, UlyssesRankConfig, UlyssesShardPlan, plan_graph_ulysses,
+    UlyssesCollectiveOp, UlyssesGraphPlan, UlyssesRankConfig, UlyssesRowShardPlan,
+    UlyssesShardPlan, build_local_row_runs, gather_row_runs_f32, plan_graph_ulysses,
+    scatter_rank_shards_f32,
 };

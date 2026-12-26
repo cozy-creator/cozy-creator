@@ -29,23 +29,26 @@ use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{
-    FrameFit, cover_within_aspect, fit_resampled_rgb8_frames, resample_frame_count_at_fps,
+    DeliveredFrameSlicer, FrameFit, cover_within_aspect, fit_resampled_rgb8_frames,
+    resample_frame_count_at_fps,
 };
 use strassen_media::mux::{
     Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary,
-    ffmpeg_available, mux_video_with_source_audio,
+    ffmpeg_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
 };
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::{
     center_crop_rgb8_frames, decode_audio_file_stereo_f32_max_seconds,
-    decode_video_file_resampled_rgb8, extract_stereo_audio_window,
+    decode_video_file_resampled_rgb8, extract_stereo_audio_window_at_frame,
+    slice_stereo_audio_for_frame_range,
 };
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
     ModelError, PeftParseOptions, ResolvedRequestAdapters, Result as ModelResult,
     TextEncodeRefMedia, TextEncodeRgbImage, TextEncodeVideoClip, VARIANT_NAME_RESOURCE_KEY,
-    WeightSlots, parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
+    WeightSlots, load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora,
+    prefetch_checkpoint_needs, readback_tensor_bf16_bytes,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -100,9 +103,6 @@ use crate::upscale::{
     H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig, latent_resizer_bytes,
     Upscale2kPlan, UpscaleResolution, blend_temporal_windows, forward_latent_resizer_3d,
     mount_latent_resizer_3d,
-};
-use crate::video_io::{
-    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes, verify_mp4_mux_summary,
 };
 use crate::video_vae::decoder::{
     H3DecoderMode, H3VaeTileContext, H3ViTDecoderConfig, Rgb8FrameChunk,
@@ -2191,11 +2191,11 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
         on_frames,
     )
     .await?;
-    finish_h3_mp4_writer(
-        mp4_writer.take().expect("mp4_writer initialized"),
-        expected_frames,
-        true,
-    )
+    mp4_writer
+        .take()
+        .expect("mp4_writer initialized")
+        .finish_verified(expected_frames)
+        .map_err(|e| invalid_op("Mp4StreamWriter::finish_verified", e))
 }
 
 fn extract_h3_audio_window_at_frame(
@@ -2204,42 +2204,16 @@ fn extract_h3_audio_window_at_frame(
     backward_one_sec: bool,
 ) -> Option<(Vec<f32>, Vec<f32>)> {
     audio.as_ref().map(|(l, r)| {
-        let sample = ((frame as f64 / f64::from(H3_FPS)) * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as isize;
-        let start = if backward_one_sec {
-            sample - H3_AUDIO_SAMPLING_RATE as isize
-        } else {
-            sample
-        };
-        extract_stereo_audio_window(l, r, start, H3_AUDIO_SAMPLING_RATE as usize)
+        extract_stereo_audio_window_at_frame(
+            l,
+            r,
+            frame,
+            f64::from(H3_FPS),
+            H3_AUDIO_SAMPLING_RATE,
+            H3_AUDIO_SAMPLING_RATE as usize,
+            backward_one_sec,
+        )
     })
-}
-
-fn finish_h3_mp4_writer(
-    writer: Mp4StreamWriter,
-    expected_frames: usize,
-    verify: bool,
-) -> AuthorResult<Mp4WriteSummary> {
-    let summary = writer.finish().map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
-    if verify {
-        verify_mp4_mux_summary(&summary, expected_frames, "check_mux")?;
-    }
-    Ok(summary)
-}
-
-fn mux_rgb8_mp4_bytes(
-    cfg: Mp4StreamWriterConfig,
-    frames_rgb: &[u8],
-    frame_count: usize,
-    audio: Option<&(Vec<f32>, Vec<f32>)>,
-    verify: bool,
-) -> AuthorResult<Vec<u8>> {
-    let out_path = cfg.output_path.clone();
-    let sound = audio.map(|(l, r)| (l.as_slice(), r.as_slice()));
-    let mut writer = Mp4StreamWriter::start(cfg, sound).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
-    writer.push_rgb8_chunk(frames_rgb, frame_count).map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
-    let _ = finish_h3_mp4_writer(writer, frame_count, verify)?;
-    fs::read(&out_path).map_err(|e| invalid_op("read_mp4", e))
 }
 
 // ============================================================================
@@ -3529,24 +3503,26 @@ async fn decode_and_mux_h3_video_audio(
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
     let audio_slice: Option<(&[f32], &[f32])> = generated_audio.as_ref().map(|(audio_left, audio_right)| {
-        if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
-            (audio_left.as_slice(), audio_right.as_slice())
-        } else {
-            let max_len = audio_left.len().min(audio_right.len());
-            let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
-                * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as usize;
-            let a_end = (((deliver_end_frame as f64) / f64::from(H3_FPS))
-                * f64::from(H3_AUDIO_SAMPLING_RATE))
-            .round() as usize;
-            let lo = a_start.min(max_len);
-            let hi = a_end.min(max_len).max(lo);
-            (&audio_left[lo..hi], &audio_right[lo..hi])
-        }
+        slice_stereo_audio_for_frame_range(
+            audio_left,
+            audio_right,
+            deliver_start_frame,
+            deliver_end_frame,
+            effective_num_frames as usize,
+            f64::from(H3_FPS),
+            H3_AUDIO_SAMPLING_RATE,
+        )
     });
 
+    let deliver_start_u32 = u32::try_from(deliver_start_frame)
+        .map_err(|_| invalid_op("DeliveredFrameSlicer", "deliver_start_frame overflows u32"))?;
+    let deliver_end_u32 = u32::try_from(deliver_end_frame)
+        .map_err(|_| invalid_op("DeliveredFrameSlicer", "deliver_end_frame overflows u32"))?;
+    let make_slicer = || DeliveredFrameSlicer::new(deliver_start_u32, deliver_end_u32, effective_num_frames);
+
     let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
-    let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
+    let mut decode_state: (DeliveredFrameSlicer, Option<(usize, usize, Vec<f32>)>) =
+        (make_slicer(), None);
     let capture_tap = req.tap_enabled();
     let _ = stream_decode_and_mux_h3_mp4(
         req,
@@ -3558,20 +3534,17 @@ async fn decode_and_mux_h3_video_audio(
         delivered_video_frames as usize,
         &mut decode_state,
         |state| {
-            state.0 = 0;
+            state.0 = make_slicer();
             state.1 = None;
         },
         |state, writer, chunk| {
-            let chunk_start = state.0;
-            let chunk_end = chunk_start + chunk.num_frames;
-            state.0 = chunk_end;
-            let keep_lo = chunk_start.max(deliver_start_frame);
-            let keep_hi = chunk_end.min(deliver_end_frame);
-            if keep_hi > keep_lo {
-                let rel_lo = keep_lo - chunk_start;
-                let rel_hi = keep_hi - chunk_start;
+            let chunk_frames = u32::try_from(chunk.num_frames).map_err(|_| {
+                MinimaxH3Error::Geometry("decoded video chunk frame count overflows u32".into())
+            })?;
+            let range = state.0.push_range(chunk_frames);
+            if !range.is_empty() {
                 let frame_bytes = chunk.width * chunk.height * 3;
-                let slice = &chunk.data[rel_lo * frame_bytes..rel_hi * frame_bytes];
+                let slice = &chunk.data[range.start * frame_bytes..range.end * frame_bytes];
                 if capture_tap && state.1.is_none() && slice.len() >= frame_bytes {
                     let f32_frame: Vec<f32> = slice[..frame_bytes]
                         .iter()
@@ -3579,16 +3552,20 @@ async fn decode_and_mux_h3_video_audio(
                         .collect();
                     state.1 = Some((chunk.height, chunk.width, f32_frame));
                 }
-                if rel_lo == 0 && rel_hi == chunk.num_frames {
-                    writer.push_rgb8_chunk_owned(chunk.data, rel_hi - rel_lo)?;
+                if range.start == 0 && range.end == chunk.num_frames {
+                    writer.push_rgb8_chunk_owned(chunk.data, range.len())?;
                 } else {
-                    writer.push_rgb8_chunk(slice, rel_hi - rel_lo)?;
+                    writer.push_rgb8_chunk(slice, range.len())?;
                 }
             }
             Ok(())
         },
     )
     .await?;
+    decode_state
+        .0
+        .finish()
+        .map_err(|e| invalid_op("DeliveredFrameSlicer::finish", e))?;
 
     if let Some((th, tw, frame_f32)) = decode_state.1 {
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
@@ -4391,7 +4368,14 @@ async fn prepare_h3_upscale_on_request<'r>(
                 Mp4StreamWriterConfig::new(&passthrough_path, src.orig_width, src.orig_height)
                     .with_preset("ultrafast")
                     .with_fps_rational(src.fps.0, src.fps.1);
-            mux_rgb8_mp4_bytes(mp4_cfg, &src.rgb_frames, src.orig_frames, src.audio_stereo.as_ref(), true)?
+            mux_rgb8_mp4_bytes(
+                mp4_cfg,
+                &src.rgb_frames,
+                src.orig_frames,
+                src.audio_stereo.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())),
+                true,
+            )
+            .map_err(|e| invalid_op("mux_rgb8_mp4_bytes", e))?
         };
         return Ok(LeaderPrep::ShortCircuit(MinimaxH3ExecOutput {
             mp4_bytes,
@@ -4790,7 +4774,8 @@ pub async fn execute_orbit_on_request(
     let orbit_cfg =
         orbit_mp4_config(&work_dir.join("orbit_loop.mp4"), probe.width, probe.height)
             .with_preset("ultrafast");
-    let mp4_bytes = mux_rgb8_mp4_bytes(orbit_cfg, loop_bytes, loop_frame_count, None, false)?;
+    let mp4_bytes = mux_rgb8_mp4_bytes(orbit_cfg, loop_bytes, loop_frame_count, None, false)
+        .map_err(|e| invalid_op("mux_rgb8_mp4_bytes", e))?;
     req.progress(1, 1, "muxing");
 
     let orbit_meta = orbit_metadata_json();

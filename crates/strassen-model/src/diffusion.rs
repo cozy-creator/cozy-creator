@@ -1214,6 +1214,35 @@ where
     Ok(PreparedImageReferences { vae_inputs, grids, rgb_guides, vlm_media, outpaint_mask, overlap_tok_rect, edit_source })
 }
 
+/// Normalize `-0.0` to `+0.0` and return exact IEEE-754 binary32 bits for map lookup keys.
+#[inline]
+pub fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Read a device [`strassen::prelude::Tensor`] back to host raw BF16 little-endian bytes
+/// (converting from FP32/FP16 only when needed), suitable for compact Ulysses rank-0 conditioning
+/// broadcast or connector inputs.
+pub async fn readback_tensor_bf16_bytes<'r>(
+    req: &mut strassen::prelude::Request<'r>,
+    tensor: &strassen::prelude::Tensor<'r>,
+) -> strassen::prelude::AuthorResult<Vec<u8>> {
+    let host = req.readback(tensor).await?;
+    if host.dtype() == DType::Bf16 {
+        Ok(host.into_bytes())
+    } else {
+        let f32s = host.to_f32()?;
+        Ok(
+            strassen::prelude::HostTensor::from_f32_as(&f32s, host.shape().to_vec(), DType::Bf16)?
+                .into_bytes(),
+        )
+    }
+}
+
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----
 
 #[cfg(test)]
@@ -1511,5 +1540,39 @@ mod tests {
             detect_component_quant_lane(&f16_base_with_bf16_lora),
             QuantLane::Fp16
         );
+    }
+
+    #[test]
+    fn canonical_f32_bits_and_readback_tensor_bf16_bytes_preserve_values() {
+        assert_eq!(canonical_f32_bits(-0.0_f32), 0.0_f32.to_bits());
+        assert_eq!(canonical_f32_bits(0.0_f32), 0.0_f32.to_bits());
+        assert_ne!(canonical_f32_bits(1.0_f32), canonical_f32_bits(-1.0_f32));
+        assert_eq!(canonical_f32_bits(0.75_f32), 0.75_f32.to_bits());
+
+        let mut harness = LocalRunHarness::new();
+        let mut host = crate::HostAuthorSession::open_cpu(
+            std::sync::Arc::clone(&harness.engine),
+            std::sync::Arc::new(strassen::author::CheckpointWeightStore::new()),
+        )
+        .unwrap();
+        let mut env = harness.env();
+        let (bf16_direct, bf16_from_f32) = host
+            .run_request(&mut env, 1, |req| {
+                Box::pin(async move {
+                    let vals = [1.5_f32, -2.0, 0.25, 0.0];
+                    let t_bf16 = req
+                        .import(strassen::prelude::HostTensor::from_f32_as(&vals, [2, 2], DType::Bf16)?)
+                        .await?;
+                    let t_f32 = req
+                        .import(strassen::prelude::HostTensor::from_f32(&vals, [2, 2])?)
+                        .await?;
+                    let b1 = readback_tensor_bf16_bytes(req, &t_bf16).await?;
+                    let b2 = readback_tensor_bf16_bytes(req, &t_f32).await?;
+                    Ok((b1, b2))
+                })
+            })
+            .unwrap();
+        assert_eq!(bf16_direct, bf16_from_f32);
+        assert_eq!(bf16_direct.len(), 8);
     }
 }
