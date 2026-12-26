@@ -1022,7 +1022,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let words = "integrated_multimodal_description: [Shot 1] A lighthouse. A terminal says {\"prompt\": \"login\"}.";
         let ask = |inferable: Value, settings: Value| {
-            let request = json!({"prompt": "A silent 15 second shot of a lighthouse", "target_model": "minimax-h3/generate", "inferable_params": inferable});
+            let request = json!({"prompt": "A silent 15 second shot of a lighthouse", "target_model": "minimax-h3/generate", "inferable_params": inferable,
+                "media": [{"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": format!("sha256:{}", "0".repeat(64))}]});
             let (answer, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [words], "finish_reason": "stop", "settings": settings}));
             (answer.map(|answer| serde_json::from_value::<EnhanceOutput>(answer).unwrap()), calls)
         };
