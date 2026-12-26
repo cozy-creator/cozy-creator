@@ -6,6 +6,8 @@ use serde_json::{Map, Value, json};
 
 /// The output each finished go's latents come home as, one an item: a later go goes on from them on any machine.
 pub const LATENTS: &str = "segment_latents";
+/// A run's revision of what a go made is `attempt * REVISIONS +` its machine's own, so a later go's is always newer.
+pub const REVISIONS: u64 = 1 << 20;
 /// What divides a description into segments.
 pub const DIVIDER: &str = "_/prompt-enhancer/divide";
 /// Every go after the first is told that it's none of its own.
@@ -38,6 +40,37 @@ pub struct Divided {
     pub segments: Vec<Segment>,
 }
 
+/// What a take made in several goes keeps of them, so that one can be made again from the end of the one before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shot {
+    pub same: Same,
+    pub segments: Vec<Part>,
+}
+
+impl Shot {
+    /// As the `result` of the run that made it says it; None: it was made in one.
+    pub fn of(result: &Value) -> Option<Self> {
+        Self::deserialize(result.get("shot")?).ok()
+    }
+}
+
+/// A finished go, in frames of its take.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Part {
+    pub start: u32,
+    pub end: u32,
+    /// What happens in it, and the moment it ends on.
+    pub prompt: String,
+    pub ends: String,
+    /// Its words as its model got them.
+    pub sent: String,
+    /// The file it left to go on from (`LATENTS`), by its hash.
+    pub latents: Option<String>,
+    pub execution_ms: u64,
+}
+
 /// A file one of its goes left.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Left {
@@ -58,7 +91,7 @@ pub struct Made {
     /// Its machine's own answer, and its time running it.
     pub result: Value,
     pub execution_ms: u64,
-    /// The attempt of its run it was made in, which is its film's revision too.
+    /// The attempt of its run it was made in.
     pub attempt: u32,
 }
 
@@ -195,8 +228,10 @@ impl Goes {
         };
         payload.insert(self.on.length.clone(), json!(self.seconds(frames)));
         let words = self.told().unwrap_or_else(|| self.words().to_owned());
-        if let Some(field) = &self.field && self.divided.is_some() {
-            crate::enhance::apply_enhanced_prompt_to_payload(field, &mut payload, &words);
+        match self.field.as_ref().and_then(|field| payload.get_mut(field)) {
+            Some(Value::Object(prompt)) => drop(prompt.insert("text".into(), json!(words))),
+            Some(prompt) => *prompt = json!(words),
+            None => {}
         }
         // A picture the shot opens on is the first go's, one it ends on the last's.
         if last.is_some() {
@@ -248,10 +283,10 @@ impl Goes {
         let ends = number == self.ends.len();
         let mut kept = vec![];
         for output in &mut outcome.outputs {
+            (output.rev, output.appended_from) = (u64::from(made.attempt) * REVISIONS + output.rev, None);
             if output.output == "latents" && left.as_ref().is_some_and(|left| left.digest == output.digest) {
-                kept.push(v1::Product { output: LATENTS.into(), index: number as u32, rev: 1, ..output.clone() });
+                kept.push(v1::Product { output: LATENTS.into(), index: number as u32, ..output.clone() });
             }
-            (output.rev, output.appended_from) = (made.attempt.into(), None);
         }
         outcome.outputs.retain(|output| ends || output.output != "latents");
         outcome.outputs.extend(kept);
@@ -264,24 +299,22 @@ impl Goes {
         let fields = result.as_object_mut()?;
         let joins: Vec<u32> = self.made.iter().rev().skip(1).rev().map(|made| made.frames).collect();
         fields.insert("seams".into(), json!(joins));
-        fields.insert("segments".into(), self.segments());
-        if let Some(divided) = &self.divided {
-            fields.insert("same".into(), json!(divided.same));
-        }
+        fields.insert("shot".into(), json!(self.shot()));
         Some(result)
     }
 
-    /// Each finished go: its frames, its words, and what it left to go on from.
-    fn segments(&self) -> Value {
+    /// The finished goes.
+    fn shot(&self) -> Shot {
         let mut start = 0;
         let segments = self.made.iter().enumerate().map(|(at, made)| {
             let segment = self.divided.as_ref().and_then(|divided| divided.segments.get(at)).cloned().unwrap_or_default();
-            let row = json!({"start": start, "end": made.frames, "prompt": segment.happens, "ends": segment.ends, "sent": made.prompt,
-                "latents": made.latents.as_ref().map(|latents| &latents.digest), "execution_ms": made.execution_ms});
-            start = made.frames;
-            row
+            let begins = std::mem::replace(&mut start, made.frames);
+            Part {
+                start: begins, end: made.frames, prompt: segment.happens, ends: segment.ends, sent: made.prompt.clone(),
+                latents: made.latents.as_ref().map(|latents| latents.digest.clone()), execution_ms: made.execution_ms,
+            }
         });
-        segments.collect()
+        Shot { segments: segments.collect(), same: self.divided.as_ref().map(|divided| divided.same.clone()).unwrap_or_default() }
     }
 
     /// What's said of a run that ends before its last go.
@@ -290,11 +323,6 @@ impl Goes {
         let whole = self.ends.last().copied().unwrap_or_default();
         format!("This is {:.0} s of the {:.0} s asked for ({} of {} segments).", self.seconds(made), self.seconds(whole), self.made.len(), self.ends.len())
     }
-}
-
-/// The time all goes of a run took, as its `result` says them; None: it had one.
-pub fn execution_ms(result: &Value) -> Option<u64> {
-    result.get("segments")?.as_array()?.iter().map(|segment| segment.get("execution_ms")?.as_u64()).sum()
 }
 
 /// `text` as a sentence with a space after it; nothing of nothing.

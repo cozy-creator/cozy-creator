@@ -42,7 +42,7 @@ pub(crate) fn of(callable: &Callable, payload: &Map<String, Value>, files: &[v1:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::calcifer::goes::{Divided, LATENTS, Same, Segment};
+    use api::calcifer::goes::{Divided, LATENTS, REVISIONS, Same, Segment};
     use serde_json::json;
 
     fn asked(payload: Value, divide: bool) -> Option<Goes> {
@@ -103,14 +103,14 @@ mod tests {
             goes.done(&done, n as u32 + 1).unwrap();
             goes.revised(&mut done);
             let kept: Vec<_> = done.outputs.iter().map(|output| (output.output.as_str(), output.index, output.rev)).collect();
-            let (rev, index) = (n as u64 + 1, n as u32 + 1);
-            assert_eq!(kept, if more { vec![("video", 0, rev), (LATENTS, index, 1)] } else { vec![("video", 0, 5), ("latents", 0, 5), (LATENTS, 5, 1)] });
+            let (rev, index) = ((n as u64 + 1) * REVISIONS + 1, n as u32 + 1);
+            assert_eq!(kept, if more { vec![("video", 0, rev), (LATENTS, index, rev)] } else { vec![("video", 0, rev), ("latents", 0, rev), (LATENTS, 5, rev)] });
             start = end;
         }
         let result = goes.result().unwrap();
         assert_eq!(result["seams"], json!([294, 583, 872, 1161]));
-        assert_eq!((&result["segments"][4]["start"], &result["segments"][4]["prompt"]), (&json!(1161), &json!("Step 5")));
-        assert_eq!(result["same"]["look"], "Anime");
+        assert_eq!((&result["shot"]["segments"][4]["start"], &result["shot"]["segments"][4]["prompt"]), (&json!(1161), &json!("Step 5")));
+        assert_eq!(result["shot"]["same"]["look"], "Anime");
     }
 
     #[test]

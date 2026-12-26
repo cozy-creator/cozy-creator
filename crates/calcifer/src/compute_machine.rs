@@ -920,6 +920,8 @@ pub(crate) mod tests {
         pub(crate) away: tokio::sync::watch::Sender<bool>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
         pub(crate) sends: std::sync::Mutex<std::collections::VecDeque<(u64, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)>>,
+        /// The bytes of what a run of it made, by the run's id here and the output's name; any other's are the same few.
+        pub(crate) made: std::sync::Mutex<std::collections::BTreeMap<(String, String), bytes::Bytes>>,
     }
 
     impl Told {
@@ -1202,7 +1204,7 @@ pub(crate) mod tests {
             &'a self,
             _lane: usize,
             _fresh: bool,
-            _target: &'a OutputAt,
+            target: &'a OutputAt,
             range: (u64, u64),
             rev: u64,
         ) -> BoxFuture<'a, Result<Output, MachineError>> {
@@ -1211,7 +1213,9 @@ pub(crate) mod tests {
                 let sent = Output { rev: rev.max(1), length, range: (0, length), media_type: "application/octet-stream".into(), body: Box::pin(body) };
                 return Box::pin(async move { Ok(sent) });
             }
-            let payload = bytes::Bytes::from_static(b"output-bytes");
+            let made = self.told.made.lock().unwrap().get(&(target.run.as_str().to_owned(), target.output.clone())).cloned();
+            assert!(made.is_none() || rev == 1, "a run's first revision here is asked for as {rev}");
+            let payload = made.unwrap_or_else(|| bytes::Bytes::from_static(b"output-bytes"));
             let length = payload.len() as u64;
             let end = if range.1 > range.0 { range.1.min(length) } else { length };
             let start = range.0.min(end);
