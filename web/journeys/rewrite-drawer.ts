@@ -1,7 +1,5 @@
-import { execFileSync } from "node:child_process"
-import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_TOOL } from "./harness"
+import { createScratchProject, filed, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_TOOL } from "./harness"
 import { buildVideoShotYaml } from "./video-verify"
 
 const OUTDATED = "Something the last rewrite was written from has changed. A render asks for a new one."
@@ -39,13 +37,6 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
 }
 
 const saved = (scratch: ScratchProjectHandle) => runCozy(["get", "shot"], scratch.projectDir)
-
-/** `node`, whose take is a file made here. */
-function filed(scratch: ScratchProjectHandle, node: string, kind: "image" | "video", source: string) {
-  const file = path.join(scratch.supportDir, `${node}.${kind === "image" ? "png" : "mp4"}`)
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", source, ...(kind === "image" ? ["-frames:v", "1"] : ["-t", "5", "-pix_fmt", "yuv420p"]), file])
-  return `${node}:\n  kind: ${kind}\n  takes:\n    - file: ${file}\n`
-}
 
 test("a rewrite is only read, and one box can skip it", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
