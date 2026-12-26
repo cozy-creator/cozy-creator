@@ -99,4 +99,11 @@ describe("cl-1690: what a box says it will send", () => {
     const take = { number: 1, state: "done", origin: "generated", tool: H3.id, fields: { prompt: PROMPT }, settings: { duration_s: { value: 15, by: "words" }, generate_audio: { value: true, by: "default" }, aspect_ratio: { value: "1:1", by: "person" } } }
     assert.deepEqual(extractTakeDetails(take, tools).settings.map(({ words, by }) => [words, by]), [["15 s", "from the prompt"], ["Generate audio: on", "usual"], ["1:1", null]])
   })
+  it("a take says once, in the person's words, what one phrase turned, and nothing of a switch nobody turned on", () => {
+    const of = (settings, chosen) => extractTakeDetails({ number: 1, state: "done", origin: "generated", tool: H3.id, fields: { prompt: PROMPT, enhanced: { [H3.id]: { ...REWRITE, chosen } } }, settings }, tools).settings.map(({ words, by }) => [words, by])
+    const off = (by) => ({ value: false, by })
+    assert.deepEqual(of({ generate_audio: off("words"), hear_source_audio: off("words") }, REWRITE.chosen), [["silent", "from the prompt"]])
+    assert.deepEqual(of({ generate_audio: { value: true, by: "default" }, hear_source_audio: off("default") }, {}), [["Generate audio: on", "usual"]])
+    assert.deepEqual(of({ generate_audio: off("person"), hear_source_audio: off("default") }, {}), [["Generate audio: off", null]])
+  })
 })

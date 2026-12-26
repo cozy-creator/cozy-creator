@@ -150,7 +150,7 @@ pub fn validate_enhanced_output(
 
     let deduped = deduplicate_paragraphs(untitled);
     let cleaned = strip_inline_exact_duplicate(&deduped).trim();
-    if cleaned.is_empty() {
+    if cleaned.lines().all(says_nothing) {
         return Err(ValidationError::Empty);
     }
 
@@ -199,6 +199,13 @@ pub fn validate_enhanced_output(
     }
 
     Ok(cleaned.to_owned())
+}
+
+/// A blank line, or a section's label with nothing in it (`overall_soundscape: N/A`).
+fn says_nothing(line: &str) -> bool {
+    let label = |label: &str| label.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let said = line.trim().split_once(':').filter(|(before, _)| label(before)).map_or(line, |(_, said)| said).trim();
+    said.is_empty() || said.eq_ignore_ascii_case("n/a")
 }
 
 fn normalize_paragraph_key(s: &str) -> String {
@@ -418,6 +425,10 @@ mod tests {
             validate_enhanced_output(&canonical, "<think>only reasoning</think>   "),
             Err(ValidationError::Empty)
         );
+        // A whole answer for "Un plan de huit secondes d'une plage vide, muet".
+        let plain = CanonicalPrompt { media: vec![], ..canonical.clone() };
+        assert_eq!(validate_enhanced_output(&plain, "overall_soundscape: N/A\nnon_diegetic_music: N/A"), Err(ValidationError::Empty));
+        assert!(validate_enhanced_output(&plain, "integrated_multimodal_description: [Shot 1] An empty beach.\noverall_soundscape: N/A").is_ok());
         assert!(matches!(
             validate_enhanced_output(
                 &canonical,

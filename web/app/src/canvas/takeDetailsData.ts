@@ -11,7 +11,7 @@
  * - client-specified seed (ONLY from `fields.seed`, never auto-generated `take.seed`)
  * Returns `null` for imported takes or takes with no generation metadata.
  */
-import type { Asset, AutoRouteProvenance, Tool, ToolField, ToolModel } from "../api/calcifer"
+import type { Asset, AutoRouteProvenance, ChosenSetting, Tool, ToolField, ToolModel } from "../api/calcifer"
 import type { NodeTakeSnapshot } from "../api/client"
 import {
   isAutoTool,
@@ -23,7 +23,7 @@ import {
   slotLeaf,
   stripRelease,
 } from "./autoRoute"
-import { settingWords } from "./chosen"
+import { grouped, type Setting } from "./chosen"
 
 export interface TakeLoraDetail {
   ref: string
@@ -64,11 +64,15 @@ export interface TakeDetailsData {
 
 const CHOSEN_BY = { person: null, words: "from the prompt", rewriter: "chosen by Qwen-4", default: "usual" } as const
 
-function extractSettings(take: NodeTakeSnapshot, toolObj: Tool | undefined): TakeSettingDetail[] {
-  return Object.entries(take.settings ?? {}).map(([name, { value, by }]) => {
+/** What the take was sent, in the person's words where `rewrite` read it from them. A switch that nobody turned on says nothing. */
+function extractSettings(take: NodeTakeSnapshot, toolObj: Tool | undefined, rewrite: Record<string, unknown> | undefined): TakeSettingDetail[] {
+  const read = (rewrite?.chosen ?? {}) as Record<string, ChosenSetting>
+  const sent = Object.entries(take.settings ?? {}).filter(([, { value, by }]) => value !== false || by !== "default")
+  const settings = sent.map(([name, { value, by }]): Setting => {
     const field = toolObj?.fields.find((held) => held.field === name) ?? { field: name, type: "words", label: name.replaceAll("_", " ") }
-    return { field: name, words: settingWords(field as ToolField, value), by: CHOSEN_BY[by] }
+    return { field: field as ToolField, value, by, said: by === "words" ? read[name]?.said : undefined }
   })
+  return grouped(settings).map(({ words, held }) => ({ field: held[0].field.field, words, by: CHOSEN_BY[held[0].by] }))
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -396,17 +400,8 @@ function extractPrimaryModelRefFromFields(fields: Record<string, unknown>): stri
   return entries[0]?.ref ?? null
 }
 
-/**
- * Extracts the enhanced prompt provenance entry that actually generated `take` from `fields.enhanced`.
- * Returns `null` when absent, explicitly disabled (`fields.rewriter` is off/raw/none), empty,
- * or identical (trimmed) to `originalPrompt`.
- */
-export function extractEnhancedPrompt(
-  take: NodeTakeSnapshot,
-  fields: Record<string, unknown>,
-  effectiveToolId?: string | null,
-  originalPrompt?: string | null,
-): TakeEnhancedPromptDetail | null {
+/** The rewrite in `fields.enhanced` that generated `take`; `null` when there's none, or `fields.rewriter` turned it off. */
+function rewriteOf(take: NodeTakeSnapshot, fields: Record<string, unknown>, effectiveToolId?: string | null) {
   if (typeof fields.rewriter === "string" && /^(off|raw|none)$/i.test(fields.rewriter.trim())) {
     return null
   }
@@ -473,6 +468,21 @@ export function extractEnhancedPrompt(
     }
   }
 
+  return selected ?? null
+}
+
+/**
+ * Extracts the enhanced prompt provenance entry that actually generated `take` from `fields.enhanced`.
+ * Returns `null` when absent, explicitly disabled (`fields.rewriter` is off/raw/none), empty,
+ * or identical (trimmed) to `originalPrompt`.
+ */
+export function extractEnhancedPrompt(
+  take: NodeTakeSnapshot,
+  fields: Record<string, unknown>,
+  effectiveToolId?: string | null,
+  originalPrompt?: string | null,
+): TakeEnhancedPromptDetail | null {
+  const selected = rewriteOf(take, fields, effectiveToolId)
   if (!selected) return null
 
   const trimmedOriginal = originalPrompt?.trim() ?? ""
@@ -525,7 +535,7 @@ export function extractTakeDetails(
   }
 
   return {
-    settings: extractSettings(take, toolObj),
+    settings: extractSettings(take, toolObj, rewriteOf(take, fields, effectiveToolId)?.entry),
     model,
     loras,
     originalPrompt,
