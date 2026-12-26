@@ -28,7 +28,8 @@ impl Machines {
     /// writes.
     pub(crate) async fn disk_gb(&self, hub: &str, sku: &str, spec: &RunSpec, staged: u64) -> Option<u32> {
         let largest = unsized_gb(sku)?;
-        if spec.kind != RunKind::Warm && !spec.entrypoint.starts_with(RECIPES) {
+        // A model job names its models here. A package's installation and a warm set name none.
+        if spec.models.is_empty() || spec.kind != RunKind::Warm && !spec.entrypoint.starts_with(RECIPES) {
             return Some(largest);
         }
         let Some(read) = self.read_bytes(hub, spec).await else { return Some(largest) };
@@ -145,6 +146,8 @@ mod tests {
             ("a quantization, its model in two slots", "cpu", RunSpec { models: vec![model("small"), model("small")], ..call("quantize") }, 0, json!(32)),
             ("a model of unknown size", "cpu", warm(vec![model("gone")], ""), 0, json!(300)),
             ("any other function", "cpu", call("generate"), 0, json!(300)),
+            ("a package's installation", "cpu", RunSpec { entrypoint: "generate".into(), ..warm(vec![], "") }, 0, json!(300)),
+            ("a warm set", "cpu", RunSpec { set: Some(Default::default()), ..warm(vec![], "") }, 0, json!(300)),
             ("a card", "rtx-4090", warm(vec![model("large")], ""), 0, Value::Null),
         ] {
             let mut submit: SubmitRun = serde_json::from_value(json!({"on": format!("new:{on}"), "hub": hub.as_str(), "kind": "warm", "target": "x", "spec": spec})).unwrap();
