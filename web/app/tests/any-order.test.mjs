@@ -143,7 +143,7 @@ it("never shows a box as it was before what it has shown, in any order of saves,
 })
 
 const cut = (...clips) => ({ tracks: [{ clips: clips.map((clip) => ({ clip })) }] })
-const hero = (...raws) => ({ raws, rawPins: raws.map(() => null), looks: [{ id: "default", name: "Default", prompt: "", takes: [] }] })
+const hero = (...raws) => ({ raws, looks: [{ id: "default", name: "Default", prompt: "", takes: [] }] })
 /** By type of field, and of the fields every box can have by name: what a box says, what the person makes of it, and what stands once another
  *  writer has changed it after that. */
 const KINDS = {

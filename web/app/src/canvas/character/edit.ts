@@ -1,6 +1,7 @@
 import { say } from "../../ui/notes"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { selectedOf, valueIn } from "../shown"
+import { listed } from "../words"
 import { characterOf, type Character, type Look } from "./model"
 import { rawMentionKey, rawPin } from "./references"
 
@@ -11,8 +12,9 @@ export function update(store: CanvasStore, id: NodeRecord["id"], change: Change,
   const view = store.getById(id)
   const old = characterOf(valueIn(view, "character"))
   if (!view || !old || !store.active) return Promise.resolve(false)
-  const value = change(old)
-  if (old === value) return Promise.resolve(false)
+  const changed = change(old)
+  if (old === changed) return Promise.resolve(false)
+  const value = listed(changed)
   if (!typing) return store.setField(view.localName, "character", value)
   store.setDraft(view.localName, "character", value)
   return Promise.resolve(true)

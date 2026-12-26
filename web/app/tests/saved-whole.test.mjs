@@ -8,17 +8,21 @@ globalThis.window = globalThis.document = { visibilityState: "visible", addEvent
 for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
 for (const kind of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, kind, { value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true })
 
-let vite, CanvasStore, mergeValue, removeRaw
+let vite, CanvasStore, mergeValue, editLook, removeRaw, update
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
   ;({ mergeValue } = await vite.ssrLoadModule("/src/canvas/words.ts"))
-  ;({ removeRaw } = await vite.ssrLoadModule("/src/canvas/character/edit.ts"))
+  ;({ editLook, removeRaw, update } = await vite.ssrLoadModule("/src/canvas/character/edit.ts"))
 })
 after(() => vite.close())
 
-const hero = (...photos) => ({ raws: photos.map((photo) => [photo].flat()[0]), rawPins: photos.map((photo) => [photo].flat()[1] ?? null), looks: [{ id: "default", name: "Default", prompt: "", takes: [] }] })
-const bare = (...photos) => ({ ...hero(...photos), rawPins: undefined })
+const nulls = (...photos) => ({ raws: photos.map((photo) => [photo].flat()[0]), rawPins: photos.map((photo) => [photo].flat()[1] ?? null), looks: [{ id: "default", name: "Default", prompt: "", takes: [] }] })
+/** As Calcifer has it: without the list, if no photo has a pin. */
+const hero = (...photos) => {
+  const { rawPins, ...rest } = nulls(...photos)
+  return rawPins.some(Boolean) ? { ...rest, rawPins } : rest
+}
 const pin = (of) => ({ sha256: of.repeat(64) })
 const loras = (...names) => names.map((ref) => ({ ref, strength: 1 }))
 const cut = (...clips) => ({ tracks: [{ clips }] })
@@ -28,7 +32,7 @@ it("makes of two saves what Calcifer makes of them", () => {
   for (const [field, was, theirs, mine, right] of [
     ["character", hero("<n1>", "<n2>", "<n3>"), hero("<n1>", "<n2>", "<n3>", "<hat>"), hero("<n2>", "<n3>"), hero("<n2>", "<n3>", "<hat>")],
     ["character", hero("<n1>", "<n2>", "<n3>"), hero("<n1>", "<n3>"), hero("<n2>", "<n3>"), hero("<n3>")],
-    ["character", hero("<n1>", "<n2>"), bare("<n1>", "<n2>", "<hat>"), hero("<n2>"), hero("<n2>", "<hat>")],
+    ["character", hero("<n1>", "<n2>"), nulls("<n1>", "<n2>", "<hat>"), hero("<n2>"), hero("<n2>", "<hat>")],
     ["character", hero("<n1>"), hero(), hero("<n1>", "<hat>"), hero("<hat>")],
     ["character", hero("<n1>"), hero("<n1>", "<n2>"), hero(), hero("<n2>")],
     ["character", hero("<n1>"), hero(), hero(), hero()],
@@ -127,6 +131,16 @@ it("takes out only what the person took out, with another writer's photo heard a
     assert.deepEqual(at[last()], hero("<n3>", "<hat>"), heard)
     assert.deepEqual(store.valueOf("hero", "character"), hero("<n3>", "<hat>"), heard)
   }
+})
+
+it("sends what's typed in a Look as typed words", async () => {
+  const { store, queue, sent } = page("hero", "image", { character: hero("<n1>", "<n2>") })
+  void update(store, store.get("hero").id, editLook("default", (look) => ({ ...look, prompt: "in the rain" })), true)
+  void store.save("hero")
+  queue.shift().send(undefined, { action: "one" })
+  await tick()
+  assert.deepEqual([sent[0].body.fields, sent[0].body.made_on], [{}, undefined])
+  assert.deepEqual(sent[0].body.typed.to, { "character.looks.0.prompt": "in the rain" })
 })
 
 it("leaves the newest standing as the page goes with a save on its way", async () => {
