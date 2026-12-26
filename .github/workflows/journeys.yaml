@@ -1,6 +1,6 @@
 name: journeys
 # Real end-to-end user journeys (xs-275, xs-276, xs-277, xs-278, xs-279):
-# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a)
+# - Every push to `rc/*` + nightly ($0/day on ubuntu-24.04): CLI CPU journeys (J1, J2, J7a, J8)
 #   and live Playwright Canvas UI CPU journeys (UI-1, UI-2, UI-5) with canonical receipt.json + screenshots.
 #   Nightly discovers the open RC via `git ls-remote --heads origin 'rc/*' | sort -V | tail -n 1`
 #   (never paged `branches?per_page=100`).
@@ -162,7 +162,7 @@ jobs:
           fi
 
   cli-journeys:
-    name: CLI CPU Journeys (J1, J2, J7a)
+    name: CLI CPU Journeys (J1, J2, J7a, J8)
     needs: preflight
     if: needs.preflight.outputs.run_cpu == 'true'
     runs-on: ubuntu-24.04
@@ -186,6 +186,8 @@ jobs:
           [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner"; exit 1; }
           command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
             || { echo "::error::fusermount/fusermount3 unavailable on runner"; exit 1; }
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse2fs qemu-utils
           bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - name: Resolve candidate cozy binary and build cozy-journeys
         id: bin
@@ -268,7 +270,7 @@ jobs:
           echo "cozy_bin=$COZY_BIN" >> "$GITHUB_OUTPUT"
           echo "journeys_bin=$JOURNEYS_BIN" >> "$GITHUB_OUTPUT"
           echo "cozy_sha=$(sha256sum "$COZY_BIN" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: Run real CPU CLI journeys (J1, J2, J7a)
+      - name: Run real CPU CLI journeys (J1, J2, J7a, J8)
         env:
           COZY_BIN: ${{ steps.bin.outputs.cozy_bin }}
           JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}

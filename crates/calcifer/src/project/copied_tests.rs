@@ -329,6 +329,127 @@ async fn a_project_moved_while_it_works_goes_on_where_it_is() {
     }
 }
 
+/// A project whose folder is gone for a moment as a run needs it answers `project_moved`, and is back before anything else asks. Here its
+/// `project.db` can't be read while `away`, so each look says so with the folder in its place. No run fails for that: each waits, and goes
+/// on by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_gone_for_a_moment_fails_no_run() {
+    use crate::store::State;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "gone-a-moment");
+    let api = computer(temp.path());
+    let (_, link) = working(&api, &root).await.unwrap();
+    let open = api.projects.open(&api, &root).unwrap();
+    let store = RunOwner::of(&open, &api.calcifer).store().unwrap();
+    let stands = |id: &crate::RunId| store.run(id.as_str()).unwrap().map(|run| (run.state, run.reason.map(|reason| reason.code))).unwrap();
+    let conn = db::open(&root.join(db::DB)).unwrap();
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    let away = |away: bool| conn.pragma_update(None, "user_version", if away { 0 } else { version }).unwrap();
+    let waits_for_it = async |id: &crate::RunId| until(|| stands(id).0 == State::Settled || waits(&api, id).is_some_and(|why| why.contains("project"))).await;
+
+    // As a machine's run begins.
+    let turn = api.calcifer.machine("local").unwrap().3.lock_owned().await;
+    let (going, canceled) = (asked(&api, &root).await, asked(&api, &root).await);
+    let own = async |key: &str| {
+        let hub = Default::default();
+        let made = api.calcifer.here(Some(&open.id), key, "digest", "test/own".into(), Default::default(), &hub, vec![], |_| std::future::pending()).await.unwrap();
+        crate::RunId::try_from(made.run.id.clone()).unwrap()
+    };
+    api.calcifer.attach_project(&store).unwrap();
+    // Calcifer's own run, as an earlier Calcifer left it.
+    let left_here = own("left").await;
+    for (_, driver) in crate::lock(&api.calcifer.drivers).drain() { driver.task.abort(); }
+    until(|| crate::lock(&api.calcifer.driving).is_empty()).await;
+    away(true);
+    api.calcifer.attach_project(&store).unwrap();
+    waits_for_it(&going).await;
+    waits_for_it(&canceled).await;
+    assert_eq!((stands(&going), stands(&canceled)), ((State::Queued, None), (State::Queued, None)));
+    // One canceled meanwhile has ended.
+    store.request_cancel(canceled.as_str()).unwrap();
+    api.calcifer.wake(&canceled);
+    until(|| !crate::lock(&api.calcifer.driving).contains_key(&canceled)).await;
+    assert_eq!((stands(&canceled).0, waits(&api, &canceled)), (State::Settled, None));
+
+    // As it's sent.
+    let run = store.run(going.as_str()).unwrap().unwrap();
+    let placed = crate::placement::verify_project_machine(&api.calcifer.store, &open.id, &root, "local").unwrap();
+    let sent = api.calcifer.deliver(&run, "local", &link, &placed, vec![]).await;
+    assert!(matches!(&sent, Err(crate::Stop::Waiting(_))), "{:?}", sent.err());
+
+    // As Calcifer's own is taken up again.
+    api.calcifer.here_again(left_here.clone(), |_| async { Ok(serde_json::json!("done")) });
+    waits_for_it(&left_here).await;
+    assert_ne!(stands(&left_here).0, State::Settled);
+
+    away(false);
+    drop(turn);
+    until(|| stands(&going).0 == State::Settled && stands(&left_here).0 == State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!((stands(&going).1.as_deref(), stands(&left_here).1), (Some("invalid_source"), None));
+
+    // Gone between two looks at it is gone too. A marker that can't be read for what's in it is a refusal.
+    let look = |at: &FsPath| crate::private_io::descriptor_for_mounted(at, "another", 1).unwrap_err().code.clone();
+    assert_eq!(look(&root.with_file_name("gone")), crate::private_io::MOVED_AWAY);
+    let damaged = root.with_file_name("damaged");
+    std::fs::create_dir(&damaged).unwrap();
+    std::fs::write(damaged.join(::api::machine::LOCAL_PRIVATE_MARKER), "{").unwrap();
+    assert_eq!(look(&damaged), "private_storage_unavailable");
+
+    drop(store);
+    off(&api).await;
+}
+
+/// The work of one of Calcifer's own runs finds the folder gone, which is back by then: that run alone begins again, from its kept ask, and
+/// another run of the project goes on. So does one that finds it as it's taken up again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_calcifers_own_that_found_the_folder_gone_begins_again_alone() {
+    use crate::store::State;
+    use ::api::calcifer::hub::job;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "gone-at-work");
+    let api = computer(temp.path());
+    working(&api, &root).await.unwrap();
+    let open = api.projects.open(&api, &root).unwrap();
+    let (turn, going) = at_work_in(&api, &open).await;
+    let driven = || crate::lock(&api.calcifer.drivers).get(&going).map(|driver| driver.task.id());
+    let (driver, store) = (driven(), RunOwner::of(&open, &api.calcifer).store().unwrap());
+    let gone = || Error::new(Kind::Conflict, crate::private_io::MOVED_AWAY, "gone");
+    let ask = serde_json::json!({ "target": job::PACKAGE_PUBLISH, "on": ["local"], "code": { "tree": format!("sha256:{}", "0".repeat(64)) }, "input": {} });
+    let ask = serde_json::to_vec(&ask).unwrap();
+    for taken_up in [false, true] {
+        let mut heard = api.calcifer.events.subscribe();
+        let key = format!("own-{taken_up}");
+        let work = move |_| async move { if taken_up { std::future::pending().await } else { Err(gone()) } };
+        let made = api.calcifer.here(Some(&open.id), &key, "digest", job::PACKAGE_PUBLISH.into(), Default::default(), &Default::default(), ask.clone(), work).await.unwrap();
+        let own = crate::RunId::try_from(made.run.id.clone()).unwrap();
+        if taken_up {
+            crate::lock(&api.calcifer.drivers).remove(&own).unwrap().task.abort();
+            api.calcifer.ended_here(&own, Err(gone()));
+        }
+        let row = || store.run(own.as_str()).unwrap().unwrap();
+        until(|| row().state == State::Settled).await;
+        // Published anew, which this computer without a Hub can't.
+        let why = row().reason.unwrap().code;
+        assert!(why != "calcifer_stopped" && why != crate::private_io::MOVED_AWAY, "{why}");
+        let mut said = vec![];
+        while let Ok((id, event)) = heard.try_recv() {
+            if let (true, ::api::calcifer::Event::Waiting { reason, .. }) = (id == own, event) { said.push(reason); }
+        }
+        assert!(said.iter().any(|reason| reason.contains("project's files")), "{said:?}");
+        assert_eq!((waits(&api, &own), driven()), (None, driver));
+        assert!(api.projects.left.lock().unwrap().is_empty());
+    }
+    let row = || store.run(going.as_str()).unwrap().unwrap();
+    assert_eq!(row().state, State::Queued);
+    drop(turn);
+    until(|| row().state == State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!(row().reason.unwrap().code, "invalid_source");
+    drop(store);
+    off(&api).await;
+}
+
 /// Whether the runs without a machine are to be placed now.
 pub(super) async fn placing(api: &Arc<Api>) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(2), api.machines.placing.notified()).await.is_ok()
@@ -514,6 +635,19 @@ async fn a_file_still_to_come_follows_its_moved_project() {
         drop(store);
         off(&api).await;
     }
+}
+
+/// What waits for a machine is placed anew once its project chooses others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_choice_of_machines_places_what_waits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "chooses-anew");
+    let api = computer(temp.path());
+    let id = api.projects.open(&api, &root).unwrap().id.clone();
+    machines_quiet(&api).await;
+    let chose = super::machines(axum::extract::State(api.clone()), axum::extract::Path(id), Ok(r#"{"machines": []}"#.into())).await;
+    assert!(chose.is_ok() && placing(&api).await);
+    off(&api).await;
 }
 
 /// Written into, `cp` ends at "File exists".
