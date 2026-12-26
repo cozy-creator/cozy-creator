@@ -1863,7 +1863,7 @@ impl AuthorSession {
         let whole = compile_plan_for_with_policy(graph, &self.backend, &all, PlanSearchPolicy::default())?;
         let ends = graph.inputs.iter().copied().chain(graph.unique_outputs());
         let ends = ends.filter_map(|value| graph.value_desc(value)?.byte_len().ok()).sum::<u64>();
-        let Some(plan) = whole.primary() else { return Ok((u64::MAX, u64::MAX)) };
+        let plan = whole.primary()?;
         let missing = self.backend.bytes_beside_weights(graph, plan, 0)?;
         Ok((plan.peak_total_vram_bytes.saturating_add(ends), missing.saturating_add(ends)))
     }

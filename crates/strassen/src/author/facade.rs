@@ -6250,6 +6250,8 @@ pub struct SessionRequestHost<'a> {
     simulate_kv_host_spilled: bool,
     #[cfg(test)]
     card_bytes: Option<u64>,
+    #[cfg(test)]
+    free_gpu_override: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -6333,6 +6335,8 @@ impl<'a> SessionRequestHost<'a> {
             simulate_kv_host_spilled: false,
             #[cfg(test)]
             card_bytes: None,
+            #[cfg(test)]
+            free_gpu_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6638,6 +6642,20 @@ impl<'a> SessionRequestHost<'a> {
     {
         self.tap_f32_cb = Some(Box::new(f));
         self
+    }
+
+    #[cfg(test)]
+    fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.free_gpu_override = bytes;
+        self
+    }
+
+    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.free_gpu_override.is_some() {
+            return self.free_gpu_override;
+        }
+        self.session.free_gpu_bytes()
     }
 
     pub fn with_relieve_vram_cb<F>(mut self, f: F) -> Self
