@@ -240,6 +240,10 @@ const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 /// Configurable on [`KleinPrefixOptPolicy`] so unit tests can set `0`.
 pub const KLEIN_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
+/// Whether Klein Base keeps the K and V of prompt and references by default, from step 5 of 50 on. Off until pictures with and without it
+/// have been compared (cr-612). `profile: fast` and `aggressive` always do.
+const KV_BY_DEFAULT: bool = false;
+
 /// Mid-loop KV refresh cadence for FLUX.3 Klein Base (`cfg.flow_map == false`), where
 /// `cond_act(t_zero, None)` is strictly step-invariant while early steps form global layout via
 /// live warmup (`kv_warmup_steps`).
@@ -315,12 +319,11 @@ impl Default for KleinPrefixOptPolicy {
 impl KleinPrefixOptPolicy {
     /// Derive the default FLUX.3 Klein spatial-prune + 3-tier `KvCache` policy for `profile`:
     /// - `Exact`: 100% unpruned + uncached bit-exact control.
-    /// - `Quality`: conservative `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 4`,
+    /// - `Quality`: conservative `spatial_prune`; where [`KV_BY_DEFAULT`], FP8 3-tier Base `KvCache` (`kv_warmup_steps = 4`,
     ///   capture at Step 4, 1 mid-loop refresh at `total_steps / 2`).
-    /// - `Fast`: default `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 2`,
-    ///   capture at Step 2, 1 refresh at `total_steps / 3`).
-    /// - `Aggressive`: aggressive `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 0`,
-    ///   0 refreshes).
+    /// - `Fast`: default `spatial_prune` + FP8 3-tier Base `KvCache` (captured at Step 4, 1 refresh at `total_steps / 3`).
+    /// - `Aggressive`: aggressive `spatial_prune` + FP8 3-tier Base `KvCache` (captured at Step 4, 0 refreshes).
+    ///   None captures earlier: taken in the first step, a woman was in the picture twice.
     pub fn for_profile(profile: InferenceProfile) -> Self {
         let spatial_prune = SpatialRefPruneConfig::for_profile(profile);
         match profile {
@@ -335,7 +338,7 @@ impl KleinPrefixOptPolicy {
                 spatial_prune: None,
             },
             InferenceProfile::Quality => Self {
-                kv_enabled: true,
+                kv_enabled: KV_BY_DEFAULT,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
@@ -350,7 +353,7 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_warmup_steps: 2,
+                kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::OneThird,
                 spatial_prune,
             },
@@ -360,12 +363,12 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_warmup_steps: 0,
+                kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::None,
                 spatial_prune,
             },
             _ => Self {
-                kv_enabled: true,
+                kv_enabled: KV_BY_DEFAULT,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
@@ -408,6 +411,7 @@ fn flux3_klein_kv_cache_place(
         // Where the 28 single blocks cannot stay resident on the card beside the cache (e.g. 6–8
         // GiB caps), reloading every block every step would thrash PCIe; keep whole-step streaming.
         outweighs_loading: false,
+        only_on_card: false,
     };
     let d = cfg.dim;
     let half = cfg.head_dim / 2;
@@ -3004,9 +3008,9 @@ mod tests {
                 && exact.kv_refresh_schedule == KleinKvRefreshSchedule::None
         );
         let quality = KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality);
+        assert!(!quality.kv_enabled && !KleinPrefixOptPolicy::default().kv_enabled, "an edit nobody has set anything for recomputes its references");
         assert!(
-            quality.kv_enabled
-                && quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
+            quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
                 && quality.kv_warmup_steps == 4
                 && quality.kv_refresh_schedule == KleinKvRefreshSchedule::Half
                 && quality.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
@@ -3015,7 +3019,7 @@ mod tests {
         assert!(
             fast.kv_enabled
                 && fast.spatial_prune == Some(SpatialRefPruneConfig::default())
-                && fast.kv_warmup_steps == 2
+                && fast.kv_warmup_steps == 4
                 && fast.kv_refresh_schedule == KleinKvRefreshSchedule::OneThird
                 && fast.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
@@ -3023,7 +3027,7 @@ mod tests {
         assert!(
             aggr.kv_enabled
                 && aggr.spatial_prune == Some(SpatialRefPruneConfig::aggressive())
-                && aggr.kv_warmup_steps == 0
+                && aggr.kv_warmup_steps == 4
                 && aggr.kv_refresh_schedule == KleinKvRefreshSchedule::None
                 && aggr.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );

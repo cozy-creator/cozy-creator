@@ -1475,6 +1475,7 @@ fn h3_kv_cache_place(
         // The clip's rows wait beside the steps, and the block at work has its K and V in BF16 as well, as they are read and as they are used.
         beside: 4 * values + (geom.full_len * h * 2) as u64,
         outweighs_loading: geom.u_len >= KV_MIN_COND_TOKENS_IF_BLOCKS_LEAVE,
+        only_on_card: false,
     };
     let rope = TensorDesc::contiguous([geom.full_len, cfg.rotary_dim() / 2], DType::F32);
     let inputs = [

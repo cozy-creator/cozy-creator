@@ -684,37 +684,12 @@ fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResul
     if ops.dtype(v)? != target { ops.cast(v, target) } else { Ok(v) }
 }
 
-/// On short-step image models (`num_steps <= 12`, i.e., 6-step `minimax-h3-image` and 8-step
-/// `p-h3-image`), allocating & zero-touching multi-GiB pinned host RAM (`ForceHost`) across
-/// capture + refresh steps costs more than running the monolithic whole-step CUDA Graph with
-/// `spatial_prune` (RTX 5090 4-ref empirical A/B: 61.9 s ForceHost vs 34.9 s Base). Therefore
-/// automatic placement only engages `KvCache` on short-step image models when all layers fit on
-/// the card (`Some(KvResidencyPolicy::ForceVram)`).
-const H3_IMAGE_SHORT_STEP_VRAM_ONLY_MAX_STEPS: usize = 12;
+/// With so few steps (H3-Image has 6, P-H3-Image 8) a cache pays only on the card: with four references on an RTX 5090 it took 61.9 s from RAM
+/// and 34.9 s without one.
+const H3_IMAGE_KV_ONLY_ON_CARD_MAX_STEPS: usize = 12;
 
-fn resolve_h3_image_kv_place(
-    place: Option<KvResidencyPolicy>,
-    num_steps: usize,
-    policy_override: KvResidencyPolicy,
-) -> Option<KvResidencyPolicy> {
-    if policy_override != KvResidencyPolicy::Auto {
-        return place.map(|_| policy_override);
-    }
-    if num_steps <= H3_IMAGE_SHORT_STEP_VRAM_ONLY_MAX_STEPS
-        && place != Some(KvResidencyPolicy::ForceVram)
-    {
-        return None;
-    }
-    place
-}
-
-/// Decide whether and where (`ForceVram`, `ForceHost`, or `None`) the H3 image conditioning KV
-/// cache fits beside a whole DiT step via Strassen's unified [`Request::place_kv_cache`] planner
-/// (`cr-595`, mirrors `runner.rs::h3_kv_cache_place` with zero manual weight-byte heuristics).
-///
-/// Under `KvResidencyPolicy::Auto`, short-step image runs (`num_steps <= 12`) ONLY accept
-/// `Some(KvResidencyPolicy::ForceVram)` and return `None` if `place_kv_cache` falls back to
-/// `ForceHost`, preserving fast whole-step CUDA Graphs + `spatial_prune` on 4+ ref sheets.
+/// Where the cache of the references' K and V lies, or `None` if there's better none. Whether there is one depends only on how large card and
+/// RAM are ([`Request::place_kv_cache`]), since it changes the picture.
 #[allow(clippy::too_many_arguments)]
 fn h3_image_kv_cache_place(
     req: &mut Request<'_>,
@@ -737,6 +712,7 @@ fn h3_image_kv_cache_place(
         // For 6–8 step image models, reloading all 50 DiT blocks every step when they cannot stay
         // resident beside the cache costs more than whole steps (cr-595).
         outweighs_loading: false,
+        only_on_card: num_steps <= H3_IMAGE_KV_ONLY_ON_CARD_MAX_STEPS,
     };
     let rope = TensorDesc::contiguous([total_tokens, cfg.rotary_dim() / 2], DType::F32);
     let inputs = [
@@ -748,16 +724,7 @@ fn h3_image_kv_cache_place(
     let place = req.place_kv_cache(&inputs, needs, |ops, v| {
         forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3])
     })?;
-    let resolved = resolve_h3_image_kv_place(place, num_steps, policy_override);
-    if place.is_some() && resolved.is_none() {
-        tracing::info!(
-            num_steps,
-            ?place,
-            cached_cond_tokens = u_len,
-            "H3-Image skipping ForceHost KvCache on short-step image model; keeping monolithic whole-step CUDA Graph + spatial_prune"
-        );
-    }
-    Ok(resolved)
+    Ok(place.map(|place| if policy_override == KvResidencyPolicy::Auto { place } else { policy_override }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3322,14 +3289,7 @@ mod tests {
             "H3-Image KvCache cr-497 pause/resume with ref_compressed_coords must closely track uncached (max_diff={kv_resume_diff})"
         );
 
-        // 3e. `cr-595` + Fix 1A short-step `ForceVram`-only policy invariants + 6 MiB tight-card
-        //     fallback (matches `runner.rs:4022-4030`)!
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 6, KvResidencyPolicy::Auto), None);
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 8, KvResidencyPolicy::Auto), None);
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceVram), 6, KvResidencyPolicy::Auto), Some(KvResidencyPolicy::ForceVram));
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 16, KvResidencyPolicy::Auto), Some(KvResidencyPolicy::ForceHost));
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 6, KvResidencyPolicy::ForceHost), Some(KvResidencyPolicy::ForceHost));
-        assert_eq!(resolve_h3_image_kv_place(None, 6, KvResidencyPolicy::ForceVram), None);
+        // 3e. A card of 6 MiB has no room for the cache.
         {
             let mut tight_harness = LocalRunHarness::new().with_engine(
                 strassen::engine::Engine::cpu_with_vram_budget(strassen::SmArch::Sm120, 6 << 20),
