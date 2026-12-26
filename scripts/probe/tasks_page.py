@@ -1,5 +1,5 @@
 """Throwaway (cl-1744): a new chat box in a real browser, with nothing turned on: it looks, makes a box, asks before it renders, says what it did, and Undo takes that back. The small model of fit_patch.py calls the functions; a render is a file (claude/cl-1744-tasks)."""
-import re
+import re, shutil
 from fit_page import *
 for function in about["functions"]:
     fields = function["request"]["fields"]
@@ -9,6 +9,7 @@ for function in about["functions"]:
 (d/"interface.json").write_text(json.dumps(about))
 subprocess.run("(sudo apt-get update && sudo apt-get install -y ffmpeg) > /dev/null 2>&1; sudo mkdir -p /opt/fit/standin && sudo chmod -R a+rwX /opt/fit", shell=True)
 subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360", "-frames:v", "1", "-f", "image2", "-c:v", "png", "/opt/fit/standin/image"], check=True, capture_output=True)
+shutil.copy("/opt/fit/standin/image", "/opt/fit/standin/dropped.png")
 plainly = lambda told: re.sub(r"pasted_text [0-9a-f]{6}>", "pasted_text>", told) # the word in the marks
 for plain in (True, False):
     p = Project(h, "plain" if plain else "encrypted", plain); installed(p); chatted(p); o = p.cozy("machine", "use", "local"); check(f"{p.dir.name}: it renders here", o.code == 0, o)
@@ -75,6 +76,20 @@ for plain in (True, False):
         check(f"{name}: what the person moved is theirs, also by dragging", own and "Make it short." in own[0] and "Thanks" in own[0], own)
         check(f"{name}: what was dropped in from elsewhere isn't", dropped == within or (own and own[0].count("[pasted_text]") == 2 and "fair" not in own[0]), (within, dropped, own))
         s.press(at(0).get_by_role("button", name="Don't")); s.till("no is no again", lambda: s.sends() and at(0).count() == 0)
+        # On a page just opened: a paste over selected words, undone, then a picture dropped on the message, which the canvas takes, and more typed after it. All of it is the person's own.
+        s.open(); s.click("New conversation"); s.box.click(); keys.type("Make it darker", delay=5)
+        for _ in range(6): keys.press("Shift+ArrowLeft")
+        s.page.evaluate("(text) => navigator.clipboard.writeText(text)", "dark blue"); keys.press("Control+V"); s.page.wait_for_timeout(200); over = s.box.inner_text(); keys.press("Control+Z"); s.page.wait_for_timeout(100)
+        check(f"{name}: a first paste over words is undone", (over, s.box.inner_text()) == ("Make it dark blue", "Make it darker"), (over, s.box.inner_text()))
+        keys.press("Control+End"); keys.type(" now, please.", delay=5); s.shot("undone-paste"); keys.press("Enter"); s.till("it asks a fourth time", lambda: at(0).count() == 1, 60); told = asked()
+        check(f"{name}: and leaves nothing marked", "Make it darker now, please." in told and "Make it [pasted_text]" not in told and not re.search(r"Make it\s+<pasted_text", told), told[-2500:])
+        s.press(at(0).get_by_role("button", name="Don't")); s.till("no is no a fourth time", lambda: s.sends() and at(0).count() == 0)
+        s.box.click(); keys.type("What is this? ", delay=5); boxes = p.cozy("get", "--all").out; spot_ = s.box.bounding_box(); x, y = spot_["x"] + 30, spot_["y"] + spot_["height"] / 2; cdp = s.page.context.new_cdp_session(s.page)
+        for kind in ("dragEnter", "dragOver", "dragOver", "drop"): cdp.send("Input.dispatchDragEvent", {"type": kind, "x": x, "y": y, "data": {"items": [], "files": ["/opt/fit/standin/dropped.png"], "dragOperationsMask": 1}}); s.page.wait_for_timeout(100)
+        s.till("the canvas takes the picture", lambda: p.cozy("get", "--all").out != boxes, 30); s.shot("dropped-file"); say("after the drop:", repr(s.box.inner_text()))
+        s.box.click(); keys.press("Control+End"); keys.type("Say it in one word.", delay=5); s.page.wait_for_timeout(200); s.shot("typed-after"); keys.press("Enter"); s.till("it asks a fifth time", lambda: at(0).count() == 1, 60); told = asked(); at_ = told.rfind("What is this?")
+        check(f"{name}: what's typed after a picture is dropped is the person's own", "Say it in one word." in told and at_ >= 0 and "pasted_text" not in told[at_:at_ + 200], told[max(0, at_ - 200):at_ + 700])
+        s.press(at(0).get_by_role("button", name="Don't")); s.till("no is no a fifth time", lambda: s.sends() and at(0).count() == 0)
         bad = [one for one in s.bad if "Applying inline style" not in one[1]]; say("of the console, for the drags:", len(s.bad) - len(bad)); check(f"{name}: no error in the console, no broken page, no 5xx", not bad and len(s.bad) <= 2, s.bad) # a drag of words has always logged that: drop_page.py; s.b.close()
     told = p.cozy("get", "chat").out; check(f"{name}: its box lists none of Cozy's functions", "write_box" not in told and "list_boxes" not in told, told)
 finish()
