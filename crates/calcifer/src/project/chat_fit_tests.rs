@@ -539,9 +539,10 @@ fn a_chat_longer_than_fits_its_card_goes_on() {
         (*chat.model.target.lock().unwrap(), *chat.model.card.lock().unwrap()) = (None, Some(4_096));
         chat.asks(&filler("Point 10.")).await;
         assert!(chat.shown("chat").await.pop().unwrap().3.is_none() && !slow(&chat).await);
+        assert_eq!(chat.model.summaries(), 1);
         chat.asks("RECALL").await;
         let last = chat.shown("chat").await.pop().unwrap();
-        assert_eq!((last.2.as_str(), last.3.is_some(), chat.model.summaries()), (FACTS, true, 1));
+        assert_eq!((last.2.as_str(), last.3.is_some()), (FACTS, true));
         chat.down().await;
 
         let chat = Chat::new(SMALL, 40_000).await;
