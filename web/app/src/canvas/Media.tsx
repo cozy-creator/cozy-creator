@@ -5,7 +5,7 @@ import { retireMedia } from "../app/media"
 import { percentOf } from "../panels/format"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { BufferedImage, cutStyle } from "./BufferedImage"
+import { BufferedImage } from "./BufferedImage"
 import { useCanvasStore } from "./context"
 import { useFocusLayer } from "./FocusFrame"
 import { clearGlimpsedAt, Glimpse } from "./media/Glimpse"
@@ -23,7 +23,7 @@ import {
 import { OrbitView } from "./Orbit"
 import { FPS } from "./ranges"
 import { useArriving } from "./RunFace"
-import { aspectOf } from "./shown"
+import { aspectOf, shownOf } from "./shown"
 import type { NodeRecord } from "./state"
 import type { VideoPlayback } from "./timeline/Player"
 
@@ -54,8 +54,8 @@ interface MediaRenderContext {
   readonly focused: boolean
   readonly playhead: { current: Playhead | null }
   readonly setAspect: (aspect: number) => void
-  readonly onShown: () => void
   readonly onVideoTime: (seconds: number) => void
+  readonly onLost: () => void
   readonly playbackOf: (fps: number) => VideoPlayback
 }
 
@@ -75,6 +75,7 @@ const renderPlayer = (player: ActivePlayerParams, ctx: MediaRenderContext): Reac
     sound={player.sound}
     seek={ctx.view.ui.seek}
     onTime={player.field === "video" ? ctx.onVideoTime : undefined}
+    onLost={ctx.onLost}
     auto={player.playsOn !== undefined}
     from={player.playsOn}
     controller={ctx.focused && player.field === "video" ? ctx.playbackOf(player.fps) : undefined}
@@ -82,19 +83,6 @@ const renderPlayer = (player: ActivePlayerParams, ctx: MediaRenderContext): Reac
 )
 
 const MEDIA_RENDERERS: MediaRendererMap = {
-  local_preview: (state, ctx) => ({
-    pixels: (
-      <img
-        src={state.url}
-        alt=""
-        draggable={false}
-        onLoad={(event) => {
-          const { naturalWidth, naturalHeight } = event.currentTarget
-          if (naturalWidth && naturalHeight) ctx.setAspect(naturalWidth / naturalHeight)
-        }}
-      />
-    ),
-  }),
   glimpse: (state, ctx) => ({
     // Keep BufferedImage mounted at the fixed slot #0 inside `.media-pixels` while an image glimpse arrives
     // so neighbor decode caches stay warm across buffered_image -> glimpse -> buffered_image transitions.
@@ -104,7 +92,6 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         neighborPaths={state.imageBuffer.neighborPaths}
         neighbors={state.imageBuffer.neighbors}
         onSize={ctx.setAspect}
-        onShown={ctx.onShown}
       />
     ) : undefined,
     surface: (
@@ -131,7 +118,6 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         open={state.backdropOpen}
         restWidth={ctx.restWidth}
         onSize={ctx.setAspect}
-        onShown={ctx.onShown}
       />
     ) : undefined,
     pixelsNote: !state.backdrop && state.absentNote ? <span className="media-note">{state.absentNote}</span> : undefined,
@@ -142,15 +128,10 @@ const MEDIA_RENDERERS: MediaRendererMap = {
       <BufferedImage
         sha256={state.drawn?.sha256 ?? null}
         originalPath={state.drawn?.path}
-        cut={state.drawn?.cut}
         neighborPaths={state.neighborPaths}
         neighbors={state.neighbors}
         onSize={ctx.setAspect}
-        onShown={ctx.onShown}
       />
-    ),
-    pixelsNote: state.own && state.drawn?.cut && (
-      <img src={state.own} alt="" draggable={false} decoding="sync" style={cutStyle(state.drawn.cut)} />
     ),
   }),
   frame_picture: (state, ctx) => ({
@@ -161,7 +142,6 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         open={state.open}
         restWidth={ctx.restWidth}
         onSize={ctx.setAspect}
-        onShown={ctx.onShown}
       />
     ),
   }),
@@ -177,7 +157,6 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         neighborPaths={state.imageBuffer.neighborPaths}
         neighbors={state.imageBuffer.neighbors}
         onSize={ctx.setAspect}
-        onShown={ctx.onShown}
       />
     ) : undefined,
     pixelsNote: <span className="media-note">{absentStorageNote(state.machine)}</span>,
@@ -236,6 +215,7 @@ export function Media({
     writing,
     playhead: playhead.current,
     fileUrl: (projectId, path) => client.file(projectId, path),
+    files: store.files,
   })
 
   const playsOn =
@@ -256,8 +236,8 @@ export function Media({
     focused,
     playhead,
     setAspect: (aspect) => store.setAspect(name, aspect),
-    onShown: () => store.showThumb(name),
     onVideoTime: (seconds) => store.patchUi(name, { scrub: seconds }),
+    onLost: () => store.lostFile(shownOf(view)?.sha256 ?? ""),
     playbackOf: (fps) => store.playbackOf(name, fps),
   })
 

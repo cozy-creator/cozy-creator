@@ -1,7 +1,6 @@
 import { say } from "../../ui/notes"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { selectedOf, valueIn } from "../shown"
-import { landedOf, placingOf } from "../state"
 import { characterOf, type Character, type Look } from "./model"
 import { rawMentionKey, rawPin } from "./references"
 
@@ -65,8 +64,7 @@ export function addPhotos(store: CanvasStore, id: NodeRecord["id"], sources: str
       } else {
         const shown = selectedOf(node)
         const hasPhoto = Boolean(shown && shown.field === "image" && !shown.absent)
-        const isImageNode = (node.asset?.kind ?? landedOf(node)?.field) === "image"
-        if (!isImageNode || (!hasPhoto && !node.asset?.tool && !placingOf(node))) {
+        if (node.asset?.kind !== "image" || (!hasPhoto && !node.asset.tool)) {
           say("Choose a saved photo of one person.")
           return c
         }
@@ -102,5 +100,5 @@ export function importRaws(store: CanvasStore, view: NodeRecord, files: File[]) 
   const room = 16 - (characterOf(valueIn(view, "character"))?.raws.length ?? 0)
   if (valid.length > room) return say("Use up to 16 photos per Character.")
   // Placer imports each file as a new project node whose first take is the imported file.
-  store.ports.placeFiles(valid, (source) => addPhotos(store, view.id, [`${source}.1`]), view.localName)
+  store.ports.placeFiles(valid, { saved: (name) => addPhotos(store, view.id, [`${name}.1`]) }, view.localName)
 }

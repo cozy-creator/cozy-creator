@@ -7,7 +7,7 @@ import { useQueryClient } from "@tanstack/react-query"
 import { useConnection } from "../../app/Connection"
 import { tabShown, useSignal } from "../../ui/signal"
 import { theme } from "../../ui/theme"
-import { placingOf, type CanvasStore, type ElementNode } from "../CanvasStore"
+import type { CanvasStore, ElementNode } from "../CanvasStore"
 import { carried } from "../checkpoints"
 import { NameField } from "../NameField"
 import { HEAD, watched } from "../shown"
@@ -357,7 +357,7 @@ export function Stage(props: StageProps) {
     <div ref={world} className="canvas-world">
       {overlays.map(({ id, name, draft, box }) => <div key={name} className="canvas-over" data-id={id} style={{ left: box.x, top: box.y, width: box.w }}>
         {draft !== undefined && <div className="canvas-name card"><div className="head" style={{ height: HEAD }}>
-          <NameField name={name} draft={draft} onCancel={() => { if (placingOf(store.get(name))) store.cancel(name); else store.patchUi(name, { draftName: undefined }) }} />
+          <NameField name={name} draft={draft} onCancel={() => store.cancelName(name)} />
         </div></div>}
       </div>)}
     </div>

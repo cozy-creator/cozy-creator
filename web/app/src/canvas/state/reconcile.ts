@@ -153,7 +153,6 @@ function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
 export function reconcileSnapshot(
   records: ReadonlyMap<NodeId, NodeRecord>,
   snapshot: ProjectSnapshot,
-  opts: { hasSubmittingImport?: boolean } = {},
 ): ReconcileResult {
   const effects: OverlayEffect[] = []
   const nextRecords = new Map<NodeId, NodeRecord>()
@@ -261,15 +260,13 @@ export function reconcileSnapshot(
   // 2. Collect genuinely fresh server assets/entities not claimed by any active record or overlay.
   const freshAssets: Asset[] = []
   const freshEntities: Entity[] = []
-  if (!opts.hasSubmittingImport) {
-    for (const asset of snapshot.assets) {
-      if (matchedServerNames.has(asset.name) || isClaimedByOverlay(nextRecords, asset.name)) continue
-      freshAssets.push(asset)
-    }
-    for (const entity of snapshot.entities) {
-      if (matchedServerNames.has(entity.name) || isClaimedByOverlay(nextRecords, entity.name)) continue
-      freshEntities.push(entity)
-    }
+  for (const asset of snapshot.assets) {
+    if (matchedServerNames.has(asset.name) || isClaimedByOverlay(nextRecords, asset.name)) continue
+    freshAssets.push(asset)
+  }
+  for (const entity of snapshot.entities) {
+    if (matchedServerNames.has(entity.name) || isClaimedByOverlay(nextRecords, entity.name)) continue
+    freshEntities.push(entity)
   }
 
   return { nextRecords, effects, freshAssets, freshEntities, activeRunOwners }

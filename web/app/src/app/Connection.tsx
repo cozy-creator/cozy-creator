@@ -14,7 +14,7 @@ import { clearSteady } from "../canvas/RunFace"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
-import { purgeProjectNotes } from "../ui/notes"
+import { purgeProjectNotes, say } from "../ui/notes"
 
 const READ_GAP_MS = 250
 /** More than this changing at once is read whole. */
@@ -30,7 +30,6 @@ interface PendingInline {
   heads: Record<string, string[]>
   cursor: ProjectEventCursor | null
   began: number
-  beganOf: Record<string, number>
   /** The whole read it goes onto (`wholeBegan`). One that landed since has all of this, or later. */
   onto?: number
 }
@@ -287,9 +286,10 @@ export class Bridge {
       // from before both, and what a person typed and saved since would go from their field for that frame (cl-1702).
       this.clearInlineFlush()
       this.flushInline()
-      // A box the stream brought since is as it said: this read is older. One it only named is read again after this.
+      // A box the stream brought since is as it said, and one this page took off meanwhile stays off: this read is older. One the stream
+      // only named is read again after this.
       const newer = new Set(heard.since(read?.covered).flatMap(({ event }) => [...(event.rows ?? []).map(({ name }) => name), ...(event.gone ?? [])]))
-      const asked = (read?.found ?? []).filter(({ name }) => !newer.has(name))
+      const asked = (read?.found ?? []).filter(({ name }) => !newer.has(name) && !this.taken.get(id)?.has(name))
       const at = read?.heads ?? []
       const heads: Record<string, string[]> = Object.fromEntries(at.length ? asked.map((asset) => [asset.name, at]) : [])
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
@@ -393,7 +393,6 @@ export class Bridge {
             batch.state ? { ...batch.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
             batch.heads,
             batch.cursor,
-            batch.beganOf,
           ),
           began: batch.began,
         } : prev,
@@ -552,13 +551,12 @@ export class Bridge {
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             let batch = this.pendingInline.get(event.id)
             if (!batch || batch.onto !== state.wholeBegan) {
-              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, beganOf: {}, onto: state.wholeBegan }
+              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, onto: state.wholeBegan }
               this.pendingInline.set(event.id, batch)
             }
             for (const row of filteredRows) {
               batch.rows.set(row.name, row)
               batch.gone.delete(row.name)
-              batch.beganOf[row.name] = began
               if (at.length) batch.heads[row.name] = at
             }
             for (const name of gone) {
@@ -656,7 +654,8 @@ export async function connect(): Promise<Boot> {
     },
   })
   const stream = new EventStream(client)
-  const outbox = new Outbox()
+  const outbox = new Outbox((project, files) =>
+    say(files === 1 ? "A file wasn't saved. Add it again." : `${files} files weren't saved. Add them again.`, undefined, { project }))
   const canvases = new Map<string, CanvasStore>()
   const keepCanvas = (id: string, store: CanvasStore) => {
     canvases.delete(id)

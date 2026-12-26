@@ -79,8 +79,10 @@ export function sameOrigin(): Transport {
     return url.pathname + url.search
   }
   const media = async (path: string): Promise<HeldMedia> => {
-    guard(path)
-    const url = pieces(path), holder = {}, shown = new Set<HTMLMediaElement>()
+    // The page's own file (a dropped one) is asked of nobody.
+    const own = path.startsWith("blob:")
+    if (!own) guard(path)
+    const url = own ? path : pieces(path), holder = {}, shown = new Set<HTMLMediaElement>()
     return {
       url,
       show(el) {

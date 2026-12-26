@@ -58,7 +58,6 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
       (look
         ? items.length > 0
         : versions.length ||
-          view.ui.joining ||
           pending.length ||
           making.length ||
           waiting ||

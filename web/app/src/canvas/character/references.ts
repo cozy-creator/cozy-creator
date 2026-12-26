@@ -1,9 +1,10 @@
 import type { CanvasStore } from "../CanvasStore"
 import { nameKey } from "../names"
+import { onlyHere } from "../pageFiles"
 import { angleOf, baseOf, mentionRoleOf, rangeOf } from "../ranges"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { hexOf, selectedOf } from "../shown"
-import { isRenderAsked, landedOf, placingOf } from "../state"
+import { isRenderAsked } from "../state"
 import { isSelf, versionIn, versionOf } from "../versions"
 import type { Character, RawPin } from "./model"
 
@@ -32,8 +33,6 @@ function pinnedMedia(node: ReturnType<RawStore["get"]>, number: number) {
   const version = versionIn(node?.asset, number)
   if (version) return { version, media: version.main }
   if (number !== 1) return { version: undefined, media: undefined }
-  const landed = landedOf(node)
-  if (landed) return { version: undefined, media: landed }
   const asset = node?.asset
   if (asset?.sha256 && asset.field && !asset.absent && !(asset.prefixes?.length)) {
     return { version: undefined, media: { sha256: asset.sha256, field: asset.field } }
@@ -50,7 +49,7 @@ export function rawPin(store: RawStore, name: string, raw: string, expected?: Ra
   const node = store.get(ref.name)
   if (!node || nameKey(node.localName) === nameKey(name) || node.asset?.fields?.character) return
   const { version, media } = pinnedMedia(node, ref.number)
-  if (media?.field !== "image" || version?.failure || version?.main?.absent) return
+  if (media?.field !== "image" || version?.failure || version?.main?.absent || onlyHere(media.sha256)) return
   const sha256 = "sha256:" + hexOf(media.sha256)
   if (expected && (sha256 !== expected.sha256 || (expected.takeId && expected.takeId !== version?.id))) return
   return version?.id ? { sha256, takeId: version.id } : { sha256 }
@@ -120,7 +119,7 @@ export function characterReferences(store: RawStore, name: string, character: Ch
       return {
         key: `${i}:${raw}`, mention, displayName: said.name, targetName,
         sha256, aspect, kind: "image", kindLabel: "Image", role: "reference",
-        missing: false, making, clickable: Boolean(!placingOf(node)),
+        missing: false, making, clickable: true,
       }
     }
 
@@ -143,7 +142,7 @@ export function characterReferences(store: RawStore, name: string, character: Ch
         role: "reference",
         missing: false,
         making: false,
-        clickable: Boolean(matchedPin && node && !placingOf(node)),
+        clickable: Boolean(matchedPin && node),
       }
     }
 
@@ -168,7 +167,7 @@ export function characterReferences(store: RawStore, name: string, character: Ch
       role: "reference",
       missing: !liveSha,
       making: false,
-      clickable: Boolean(liveSha && node && !placingOf(node)),
+      clickable: Boolean(liveSha && node),
     }
   })
 }

@@ -1,0 +1,628 @@
+// A file dropped on the page while Calcifer doesn't have it yet (cl-1594): the page's own store, placer and queue, with Calcifer's answers
+// played here so an upload lasts as long as a test wants.
+import assert from "node:assert/strict"
+import { after, afterEach, beforeEach, describe, it } from "node:test"
+import { createServer } from "vite"
+
+const listeners = {}
+const storage = () => {
+  const held = new Map()
+  return { held, getItem: (key) => held.get(key) ?? null, setItem: (key, value) => held.set(key, String(value)), removeItem: (key) => held.delete(key) }
+}
+Object.assign(globalThis, {
+  sessionStorage: storage(),
+  localStorage: storage(),
+  addEventListener: (type, listener) => (listeners[type] ??= []).push(listener),
+  removeEventListener() {},
+  window: globalThis,
+  innerWidth: 1600,
+  innerHeight: 900,
+  document: { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, elementsFromPoint: () => [], querySelector: () => null },
+  requestAnimationFrame: (run) => setTimeout(run, 0),
+  cancelAnimationFrame: clearTimeout,
+})
+const vite = await createServer({
+  configFile: false,
+  appType: "custom",
+  logLevel: "error",
+  optimizeDeps: { noDiscovery: true, include: [] },
+  server: { middlewareMode: true, ws: false, watch: null, fs: { strict: false } },
+})
+after(() => vite.close())
+const load = (path) => vite.ssrLoadModule(`/src/${path}.ts`)
+const { CanvasStore } = await load("canvas/CanvasStore")
+const { optimisticTakesOf, sentFieldsOf } = await load("canvas/state/types")
+const { Placer } = await load("canvas/place")
+const { Outbox } = await load("api/outbox")
+const { addPhotos } = await load("canvas/character/edit")
+const { characterOf } = await load("canvas/character/model")
+const { ApiError } = await load("api/client")
+const { protectProjectView } = await load("app/view")
+const { nextProjectOrder } = await load("api/projectOrder")
+
+const settled = (ms = 60) => new Promise((done) => setTimeout(done, ms))
+let made = 0
+const picture = (name) => {
+  const bytes = new Uint8Array(64)
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 64, 0, 0, 0, 64])
+  bytes[40] = ++made
+  return new File([bytes], name, { type: "image/png" })
+}
+const tool = { id: "t/img", label: "Img", name: "Img", makes: "image", fields: [{ field: "prompt", type: "prompt", label: "Prompt" }] }
+const card = (name, prompt) => ({ name, standing: "missing", kind: "image", noun: "version", tool: tool.id, versions: 0, last_number: 0, status: "", fields: { prompt, node_kind: "image" }, etag: `of ${name}`, chosen: [] })
+const chat = { id: "t/chat", label: "Chat", name: "Chat", makes: "text", fields: [{ field: "prompt", type: "prompt", label: "Prompt" }, { field: "messages", type: "group", list: true, label: "Messages" }] }
+const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa".repeat(32), width: 64, height: 64 }
+const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
+
+describe("While a dropped file is on its way to Calcifer", () => {
+  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets
+  const gone = () => { if (away) throw new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" }) }
+  const read = (list) => {
+    const began = nextProjectOrder()
+    store.applyState({ id, assets: (assets = list), entities: [], began, wholeBegan: began, heads: [`h${began}`] })
+  }
+  const open = (...list) => {
+    id = `project-${++made}`
+    protectProjectView(id, false)
+    sent = []
+    drafts = new Map()
+    uploads = []
+    refusal = undefined
+    called = (name) => name
+    machines = ["m"]
+    answered = Promise.resolve()
+    worked = undefined
+    asked = []
+    away = false
+    const etags = new Map()
+    const held = new Map(list.map(({ name, fields }) => [name, fields]))
+    const client = {
+      held: async () => {
+        const upload = Promise.withResolvers()
+        uploads.push(upload)
+        await upload.promise
+        if (refusal) throw refusal
+        return [[0, 64]]
+      },
+      put: async () => true,
+      patchAsset: async (_, name, { fields, typed }) => {
+        const said = { ...fields, ...typed?.to }
+        sent.push(`${name}: ${Object.values(said).map((value) => (typeof value === "string" ? value : JSON.stringify(value))).join()}`)
+        const was = etags.get(name) ?? "none"
+        const now = Object.fromEntries(Object.entries({ ...held.get(name), ...said }).filter(([, value]) => value !== null))
+        if (JSON.stringify(now) !== JSON.stringify(held.get(name))) etags.set(name, `e${++made}`)
+        held.set(name, now)
+        // Calcifer keeps a cut as `tracks`, so it has nothing to say of `timeline`.
+        return { etag: etags.get(name) ?? "none", was, fields: { ...said, ...("timeline" in said && { timeline: null }) }, heads: [`h${made}`] }
+      },
+      newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
+      render: async (_, names, __, ___, { question, pickup }) => (gone(), sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      chatWork: async (_, name, { say, answer }) => (gone(), await worked?.promise, sent.push(`${name}: ${say} ${answer}`), asked),
+      refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
+      cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
+      cancelTakes: async (_, takes) => (sent.push(`cancel ${takes}`), {}),
+      cancelRender: async (_, names) => (sent.push(`cancel ${names}`), { canceled: [] }),
+      addVersion: async (_, name) => (sent.push(`add to ${name}`), { number: 3 }),
+      import: async (_, __, { name, source }) => {
+        sent.push(`import ${name}`)
+        await answered
+        return { name: called(name), sha256: source, field: "image", path: "files/x.png" }
+      },
+      rename: async (_, name, to) => (sent.push(`rename ${name} ${to}`), { from: name, to, versions: 1 }),
+      history: async () => ({ entries: [] }),
+      canvas: async () => ({ cards: {}, seq: 1 }),
+      moveCards: async () => ({ seq: 1 }),
+      putDraft: async (_, __, draft, body) => {
+        for (const [of, kept] of drafts) if (body?.active) drafts.set(of, { ...kept, active: false })
+        if (body) drafts.set(draft, body)
+        else drafts.delete(draft)
+        return { rev: ++made, takes: [...drafts].map(([of, kept]) => ({ ...kept, id: of })) }
+      },
+    }
+    outbox = new Outbox()
+    store = new CanvasStore(new Proxy(client, { get: (of, key) => of[key] ?? (async () => ({})), has: () => true }), outbox.scoped(() => store?.projectId ?? id, id), id, [], {
+      machines: () => machines, askMachine() {}, readAgain() {}, forget() {}, forgotten() {}, readWhole() {},
+    })
+    store.addTools([tool, chat])
+    store.attach(new Proxy({}, { get: (_, key) => (key === "getNodes" ? () => [] : key === "getViewport" ? () => ({ x: 0, y: 0, zoom: 1 }) : () => undefined) }))
+    read(list)
+    store.applyCanvas(Object.fromEntries(list.map(({ name }, i) => [name, { x: i * 400, y: 0, w: 240 }])), 0, 1)
+    placer = new Placer(store, client, { create: async () => assert.fail(), adopt() {} })
+  }
+  const drop = async (on) => {
+    placer.add([picture("ref.png")], { x: 0, y: 500 }, { placed: (names) => on && store.takeInto(on, names) })
+    await settled()
+  }
+  const landed = async () => {
+    for (const upload of uploads.splice(0)) upload.resolve()
+    await settled(150)
+  }
+  const prompt = () => store.valueOf("shot", "prompt")
+  const names = () => [...store.byLocalName.keys()].sort()
+  beforeEach(() => open(card("shot", "a cat")))
+  // Files go one after another, for the whole page.
+  afterEach(() => landed())
+
+  it("saves what's typed without it, and then says it before the render that uses it", async () => {
+    await drop("shot")
+    store.setField("shot", "prompt", "a big cat <ref>")
+    store.run("shot")
+    await settled()
+    assert.equal(prompt(), "a big cat <ref>")
+    assert.deepEqual(sent, ["shot: a cat", "shot: a big cat"])
+    await landed()
+    assert.deepEqual(sent.slice(2), ["import ref", "shot: a big cat <ref>", "render shot"])
+  })
+
+  it("is called what its name field says when a render is pressed with the field still open", async () => {
+    placer.add([picture("pic.png")], { x: 0, y: 500 })
+    await settled()
+    store.draft("pic", "a lamp")
+    await landed()
+    assert.deepEqual(sent, [])
+    store.run("shot")
+    await settled(150)
+    assert.deepEqual([sent, names()], [["import a_lamp", "render shot"], ["a_lamp", "shot"]])
+  })
+
+  it("renders nothing without it when it can't be saved, and no card names it", async () => {
+    await drop("shot")
+    store.run("shot")
+    refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+    await landed()
+    assert.deepEqual([sent, prompt(), names()], [["shot: a cat"], "a cat", ["shot"]])
+    assert.equal(outbox.owed.get().count, 0)
+  })
+
+  it("says it as Calcifer called it", async () => {
+    called = (name) => `${name}_2`
+    await drop("shot")
+    store.run("shot")
+    await landed()
+    assert.deepEqual([sent, prompt()], [["shot: a cat", "import ref", "shot: a cat <ref_2>", "render shot"], "a cat <ref_2>"])
+  })
+
+  it("says it so in words that waited behind the render too", async () => {
+    called = (name) => `${name}_2`
+    await drop("shot")
+    store.run("shot")
+    store.setField("shot", "prompt", "a dog <ref>")
+    await landed()
+    assert.deepEqual(sent.slice(1), ["import ref", "shot: a cat <ref_2>", "render shot", "shot: a dog <ref_2>"])
+    refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+    sent = []
+    await drop("shot")
+    store.run("shot")
+    store.setField("shot", "prompt", "a bird <ref_2> <ref>")
+    await landed()
+    assert.deepEqual([sent, prompt(), names()], [["shot: a bird <ref_2>"], "a bird <ref_2>", ["ref_2", "shot"]])
+  })
+
+  it("follows a new name given meanwhile", async () => {
+    await drop("shot")
+    store.run("shot")
+    store.setField("shot", "prompt", "a dog <ref>")
+    store.acceptName("ref", "hero")
+    store.draft("ref", "hero")
+    store.acceptName("ref", "hero")
+    assert.deepEqual([names(), prompt()], [["hero", "shot"], "a dog <hero>"])
+    await landed()
+    assert.deepEqual(sent.slice(1), ["import ref", "rename ref hero", "shot: a cat <hero>", "render shot", "shot: a dog <hero>"])
+  })
+
+  it("says another card by the name it was given meanwhile", async () => {
+    open(hero, card("shot", "<hero> runs"))
+    await drop()
+    store.setField("shot", "refs", ["<hero>", "<ref>"])
+    await settled()
+    store.draft("hero", "boy")
+    store.acceptName("hero", "boy")
+    await landed()
+    assert.deepEqual(sent, ['shot: ["<hero>"]', "rename hero boy", "import ref", 'shot: ["<boy>","<ref>"]'])
+  })
+
+  it("doesn't take another's box of that name for it", async () => {
+    called = (name) => `${name}_2`
+    await drop("shot")
+    store.run("shot")
+    const other = { ...hero, name: "ref" }
+    store.applyRows({ ref: { x: 900, y: 0, w: 240 } }, 2)
+    read([card("shot", "a cat"), other])
+    await settled()
+    assert.deepEqual([names(), prompt()], [["ref", "shot"], "a cat <ref>"])
+    await landed()
+    read([card("shot", "a cat <ref_2>"), other, { ...hero, name: "ref_2", sha256: "bb".repeat(32) }])
+    await settled()
+    assert.deepEqual([names(), prompt(), sent.slice(1)], [["ref", "ref_2", "shot"], "a cat <ref_2>", ["import ref", "shot: a cat <ref_2>", "render shot"]])
+    assert.equal(store.get("ref").asset.sha256, hero.sha256)
+  })
+
+  it("makes one box of it, whatever's read before Calcifer answers", async () => {
+    const answer = Promise.withResolvers()
+    answered = answer.promise
+    called = (name) => `${name}_2`
+    await drop()
+    await landed()
+    const { createHash } = await import("node:crypto")
+    const [file] = [...store.records.values()].filter(({ localName }) => localName === "ref")
+    const sha256 = createHash("sha256").update(new Uint8Array(await store.files.get(file.asset.sha256).file.arrayBuffer())).digest("hex")
+    const there = [card("shot", "a cat"), { ...hero, ...main, name: "ref_2", sha256, prefixes: [{ number: 1, prefix: "", main: { ...main, sha256 } }] }]
+    store.applyRows({ ref_2: { x: 0, y: 500, w: 240 } }, 2)
+    read(there)
+    assert.deepEqual(names(), ["ref", "shot"])
+    answer.resolve()
+    await settled()
+    read(there)
+    assert.deepEqual(names(), ["ref_2", "shot"])
+  })
+
+  it("keeps no words waiting, but every render, and what's typed after one", async () => {
+    open(hero, card("shot", "<hero> runs"), card("other", "<hero> sleeps"))
+    await drop("shot")
+    store.setField("other", "prompt", "<hero> eats")
+    store.setField("hero", "description", "a boy")
+    store.run("other")
+    store.setField("other", "prompt", "<hero> drinks")
+    await settled()
+    assert.deepEqual(sent.splice(0), ["shot: <hero> runs", "other: <hero> eats", "hero: a boy"])
+    await landed()
+    assert.deepEqual(sent, ["import ref", "shot: <hero> runs <ref>", "render other", "other: <hero> drinks"])
+  })
+
+  it("renders with it where a text the card names does", async () => {
+    open({ ...card("cast", undefined), kind: "text", tool: undefined, fields: { text: "the man", node_kind: "text" } }, card("shot", "a street, <cast>"))
+    await drop()
+    store.setField("cast", "text", "the man <ref>")
+    store.run("shot")
+    await landed()
+    assert.deepEqual(sent, ["cast: the man", "import ref", "cast: the man <ref>", "render shot"])
+  })
+
+  it("never sends a render that's canceled meanwhile, and cancels another at once", async () => {
+    open({ ...card("shot", "a cat"), making: [12] })
+    await drop()
+    store.run("shot")
+    const { id: take } = optimisticTakesOf(store.get("shot"))[0]
+    store.cancelTake("shot", { id: "take-of-12", run: 12 })
+    await settled()
+    assert.deepEqual(sent.splice(0), ["cancel run 12"])
+    store.cancelTake("shot", { id: take })
+    assert.equal(store.get("shot").render.kind, "quiet")
+    store.run("shot")
+    store.cancelRender("shot")
+    await settled()
+    assert.deepEqual(sent.splice(0), ["cancel shot"])
+    await landed()
+    assert.deepEqual([sent, optimisticTakesOf(store.get("shot"))], [["import ref"], []])
+    await drop()
+    store.run("shot")
+    store.remove(["shot"])
+    await landed()
+    assert.deepEqual(sent, ["import ref", "import ref_2"], "nor one whose card is gone")
+  })
+
+  describe("whatever is pressed to start a run", () => {
+    const turn = { id: "a1", number: 1, asked: { text: "hi" } }
+    const asks = { call: "c1", what: "render shot", takes: { shot: 1 } }
+    const render = "render shot"
+    for (const [what, press, goes] of [
+      ["Render", () => store.run("shot"), render],
+      ["Render on a rented machine", () => store.run("shot", { on: "new:l4", gpus: 1, agreed: {} }), render],
+      ["Render of a part of a film", () => store.run("film", { videoSpan: "s1" }), "render film"],
+      ["Render of a Character's Look", () => store.run("hero", { characterLook: "default", take: "t1" }), "render hero"],
+      ["Retry", () => store.retry("shot"), render],
+      ["a film being joined", () => store.join("film"), "render film"],
+      ["a machine that comes up", () => { machines = []; store.run("shot"); machines = ["m"]; store.machineUp() }, render],
+      ["Send", () => store.ask("talk", "hi", undefined), "render talk: hi"],
+      ["Answer again", () => store.askAgain("talk", turn), "render talk: hi"],
+      ["Return", () => store.ask("talk", "", turn, undefined, [{ call: "c1", output: "3" }]), "render talk:  from <talk.1>"],
+      ["yes to what a chat asks", () => store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] }), "talk: agree a1"],
+      ["Go on", () => store.sayToChat("talk", { say: "go_on", answer: "a1", on: [] }), "talk: go_on a1"],
+    ])
+      it(`${what} waits for it`, async () => {
+        open(card("shot", "a cat"), hero, { ...hero, name: "film", kind: "video", timeline: { fps: 24, tracks: [{ clips: [] }] } }, { ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+        await drop()
+        press()
+        await settled()
+        assert.deepEqual(sent, [])
+        await landed()
+        assert.deepEqual(sent, ["import ref", goes])
+      })
+
+    it("but a no to a chat doesn't, and Stop takes back a yes", async () => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      await drop()
+      const yes = store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      assert.equal(store.get("talk").ui.saying, "a1")
+      await store.stopWork("a1")
+      assert.deepEqual([await yes, store.get("talk").ui.saying], [undefined, undefined])
+      await store.sayToChat("talk", { say: "refuse", answer: "a2", call: "c2" })
+      await landed()
+      assert.deepEqual(sent, ["cancel a1", "talk: refuse a2", "import ref"])
+    })
+
+    it("and Stop goes after a yes that's on its way already", async () => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      worked = Promise.withResolvers()
+      const yes = store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      await settled()
+      const stopped = store.stopWork("a1")
+      await settled()
+      assert.deepEqual(sent, [])
+      worked.resolve()
+      await Promise.all([yes, stopped])
+      assert.deepEqual(sent, ["talk: agree a1", "cancel a1"])
+    })
+
+    it("and what's taken back while Calcifer is away isn't sent when it's back, only the cancel", async () => {
+      open(card("shot", "a cat"), { ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      away = true
+      void store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      await settled()
+      void store.stopWork("a1")
+      await settled()
+      assert.equal(store.get("talk").ui.saying, undefined)
+      store.run("shot")
+      await settled()
+      const [{ id: take }] = optimisticTakesOf(store.get("shot"))
+      store.cancelTake("shot", { id: take })
+      away = false
+      outbox.back()
+      await settled(300)
+      assert.deepEqual([sent, optimisticTakesOf(store.get("shot"))], [["cancel a1", `cancel ${take}`], []])
+    })
+
+    it("and a yes that Calcifer asks again for is said, also when the chat is opened later", async () => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      asked = [{ answer: "a1", asks: { ...asks, what: "render shot twice" } }]
+      await store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      assert.equal(store.get("talk").ui.asksAgain, "c1")
+      asked = []
+      await store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      assert.equal(store.get("talk").ui.asksAgain, undefined)
+    })
+  })
+
+  it("leaves a name being typed alone when a machine comes up", async () => {
+    placer.add([picture("pic.png")], { x: 0, y: 500 })
+    await settled()
+    store.draft("pic", "a la")
+    machines = []
+    store.run("shot")
+    assert.equal(store.get("a_la")?.ui.draftName, undefined, "pressing Render takes it as it stands")
+    placer.add([picture("pic.png")], { x: 0, y: 900 })
+    await settled()
+    store.draft("pic", "a lam")
+    machines = ["m"]
+    store.machineUp()
+    assert.equal(store.get("pic").ui.draftName, "a lam")
+    store.acceptName("pic", "a lamp")
+    await landed()
+  })
+
+  it("never takes one file for another, whatever Calcifer calls them", async () => {
+    called = (name) => (name === "ref" ? "ref_2" : "ref_3")
+    placer.add([picture("ref.png"), picture("ref.png")], { x: 0, y: 500 }, { placed: (names) => store.takeInto("shot", names) })
+    await settled()
+    assert.equal(prompt(), "a cat <ref> <ref_2>")
+    store.run("shot")
+    await landed()
+    await landed()
+    assert.deepEqual([prompt(), names()], ["a cat <ref_2> <ref_3>", ["ref_2", "ref_3", "shot"]])
+    assert.equal(sent.filter((line) => /^shot|^render/.test(line)).slice(-2).join("; "), "shot: a cat <ref_2> <ref_3>; render shot")
+  })
+
+  describe("a chat's question", () => {
+    const typed = () => store.valueOf("talk", "prompt")
+    const ask = async (words, on = ["m"]) => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } }, { ...hero, name: "clip" })
+      await drop()
+      store.setDraft("talk", "prompt", "")
+      machines = on
+      store.ask("talk", words, undefined)
+      await settled()
+      assert.deepEqual(sent.filter((line) => line.startsWith("render")), [])
+    }
+    it("goes with its picture, by the name it has then", async () => {
+      await ask("what's this? <ref>")
+      called = (name) => `${name}_2`
+      await landed()
+      assert.deepEqual([sent.at(-1), store.get("talk").ui.chat.sent.map(({ asked }) => asked.text)], ["render talk: what's this? <ref_2>", ["what's this? <ref_2>"]])
+    })
+    it("is asked so too, or is back, where it waits for a computer to be picked", async () => {
+      for (const [saved, waits, back] of [[true, "what's this? <ref_2>", ""], [false, undefined, "what's this?"]]) {
+        await ask("what's this? <ref>", [])
+        called = (name) => `${name}_2`
+        if (!saved) refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+        await landed()
+        assert.deepEqual([store.get("talk").ui.waiting?.question, typed()], [waits, back])
+        await store.save("talk")
+      }
+    })
+    it("is back where it was written when a file isn't saved", async () => {
+      await ask("what's this? <ref> <clip>")
+      store.setDraft("talk", "prompt", "and that?")
+      refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+      await landed()
+      assert.deepEqual([typed(), sent.filter((line) => line.startsWith("render")), store.get("talk").ui.chat.sent], ["what's this? <clip>\n\nand that?", [], []])
+      await store.save("talk")
+    })
+  })
+
+  it("goes on from a video's take that's still on its way, by the number it gets", async () => {
+    open({ ...hero, name: "clip" }, card("shot", "a cat"))
+    const upload = Promise.withResolvers()
+    store.dropVersion(store.get("clip").id, "two.png", { output: "image", field: "image", width: 64, height: 64 }, { file: {} }, async () => (await upload.promise, `sha256:${"cc".repeat(32)}`))
+    store.run("shot", { pickup: { take: "<clip.2>", out_frame: 0 } })
+    await settled()
+    assert.deepEqual(sent, [])
+    upload.resolve()
+    await settled()
+    assert.deepEqual(sent, ["add to clip", "render shot from <clip.3>"])
+  })
+
+  it("leaves its name out of what a page that goes says last", async () => {
+    const kept = () => Object.values(JSON.parse([...sessionStorage.held.values()].at(-1) ?? "{}")).map(({ name, body }) => `${name}: ${Object.values({ ...body.fields, ...body.typed?.to })}`)
+    await drop("shot")
+    assert.deepEqual(kept(), [])
+    store.setDraft("shot", "prompt", "a big cat <ref>")
+    assert.deepEqual(kept(), ["shot: a big cat"])
+    listeners.pagehide.at(-1)()
+    await settled()
+    assert.deepEqual(sent, ["shot: a cat", "shot: a big cat"])
+  })
+
+  it("lets what was typed after a waiting render go when the project closes", async () => {
+    await drop("shot")
+    store.run("shot")
+    store.setDraft("shot", "prompt", "a dog <ref>")
+    await store.prepareClose()
+    await settled()
+    assert.deepEqual(sent, ["shot: a cat", "shot: a dog"])
+    await landed()
+    assert.deepEqual(sent.slice(2), ["import ref", "shot: a dog <ref>"])
+  })
+
+  it("still says it after an Undo of what was typed since", async () => {
+    await drop("shot")
+    store.setField("shot", "prompt", "a dog <ref>")
+    await settled()
+    store.undo()
+    await settled()
+    assert.equal(prompt(), "a cat <ref>")
+    await landed()
+    assert.equal(sent.at(-1), "shot: a cat <ref>")
+  })
+
+  describe("a draft left meanwhile", () => {
+    const left = async () => {
+      open({ ...hero, name: "shot", tool: tool.id, fields: { prompt: "a cat", node_kind: "image" } })
+      store.openDraft("shot")
+      await drop()
+      store.setField("shot", "prompt", "a big cat <ref>")
+      store.newDraftTake("shot")
+      store.setField("shot", "prompt", "a dog")
+      await settled()
+    }
+    const said = () => [...drafts.values()].map(({ fields, active }) => (active ? "the box's" : fields.prompt)).sort()
+    const here = () => store.draftStateOf("shot").drafts.map(({ fields }) => fields.prompt).sort()
+
+    it("is kept without its name until it's there", async () => {
+      await left()
+      assert.deepEqual(said(), ["a big cat", "the box's"])
+      assert.deepEqual(here(), ["a big cat <ref>", "a dog"])
+      await landed()
+      assert.deepEqual(said(), ["a big cat <ref>", "the box's"])
+      assert.deepEqual(here(), ["a big cat <ref>", "a dog"])
+    })
+    it("says it as Calcifer called it", async () => {
+      await left()
+      called = (name) => `${name}_2`
+      await landed()
+      assert.deepEqual(said(), ["a big cat <ref_2>", "the box's"])
+      assert.deepEqual(here(), ["a big cat <ref_2>", "a dog"])
+    })
+    it("doesn't say it when it never came", async () => {
+      await left()
+      refusal = new ApiError(507, { kind: "unavailable", code: "disk_full", message: "The disk is full." })
+      await landed()
+      assert.deepEqual(said(), ["a big cat", "the box's"])
+      assert.deepEqual(here(), ["a big cat", "a dog"])
+    })
+    it("keeps its name when it's opened again meanwhile", async () => {
+      await left()
+      store.selectDraftTake("shot", store.draftStateOf("shot").drafts.find(({ fields }) => fields.prompt !== "a dog").id)
+      assert.equal(prompt(), "a big cat <ref>")
+      await landed()
+      assert.equal(sent.findLast((line) => line.startsWith("shot:")), "shot: a big cat <ref>")
+      assert.deepEqual(here(), ["a big cat <ref>", "a dog"])
+    })
+  })
+
+  it("leaves a Character whole without a photo that's on its way", async () => {
+    const character = { raws: ["<hero>"], rawPins: [null], looks: [{ id: "default", name: "Default", prompt: "", takes: [] }] }
+    open(hero, { ...card("shot"), tool: undefined, fields: { character, node_kind: "image" } })
+    await drop()
+    addPhotos(store, store.get("shot").id, ["ref"])
+    await settled()
+    assert.deepEqual(store.valueOf("shot", "character").raws, ["<hero>", "<ref>"])
+    const kept = () => characterOf(JSON.parse(sent.findLast((line) => line.startsWith("shot:")).slice("shot: ".length)))
+    if (sent.some((line) => line.startsWith("shot:"))) assert.deepEqual(kept().raws, ["<hero>"])
+    await landed()
+    assert.deepEqual([kept().raws, kept().rawPins], [["<hero>", "<ref>"], [null, null]])
+  })
+  it("still says it of a card deleted and brought back", async () => {
+    await drop("shot")
+    store.remove(["shot"])
+    await settled()
+    assert.deepEqual(names(), ["ref"])
+    store.undo()
+    await settled()
+    read([card("shot", "a cat")])
+    await settled()
+    assert.equal(prompt(), "a cat <ref>")
+    await landed()
+    assert.equal(sent.at(-1), "shot: a cat <ref>")
+  })
+
+  it("takes back a mention nothing else went with, and then the file", async () => {
+    open({ ...card("shot"), fields: { node_kind: "image" } })
+    await drop("shot")
+    assert.equal(prompt(), "<ref>")
+    store.undo()
+    await settled()
+    assert.deepEqual([prompt() || "", names(), sent], ["", ["ref", "shot"], ["shot: null"]])
+    store.undo()
+    await settled()
+    assert.deepEqual([names(), outbox.owed.get().count, store.history.nextUndo()], [["shot"], 0, undefined])
+  })
+
+  it("makes a card of it at once, and gives it the file later", async () => {
+    await drop()
+    const box = placer.addTool(tool, { x: 600, y: 0 }, { prompt: "<ref>" })
+    store.setField(box, "prompt", "<ref> at sea")
+    await settled()
+    assert.deepEqual(sent, [`new ${box}: `, `${box}: at sea`])
+    await landed()
+    assert.deepEqual(sent.slice(2), ["import ref", `${box}: <ref> at sea`])
+  })
+
+  it("keeps an edit of a timeline that shows it, but for its clip", async () => {
+    await drop()
+    const cut = (...clips) => ({ timeline: { tracks: [{ clips: clips.map((clip) => ({ clip })) }] } })
+    await store.patchInTurn("shot", cut("<hero>", "<ref>"))
+    await store.patchInTurn("shot", cut("<ref>", "<hero>"))
+    const said = (...clips) => `shot: ${JSON.stringify(cut(...clips).timeline)}`
+    assert.deepEqual(sent, [said("<hero>"), said("<hero>")])
+    await landed()
+    assert.deepEqual(sent.slice(2), ["import ref", said("<ref>", "<hero>")])
+  })
+
+  it("shows a cut whole while its files come one by one", async () => {
+    placer.add([picture("one.png"), picture("two.png")], { x: 0, y: 500 })
+    await settled()
+    const cut = { timeline: { tracks: [{ clips: [{ clip: "<one>" }, { clip: "<two>" }] }] } }
+    await store.patchInTurn("shot", cut)
+    for (let i = 0; i < 2; i++) {
+      uploads[i].resolve()
+      await settled()
+      assert.deepEqual(sentFieldsOf(store.get("shot")), cut)
+    }
+    assert.match(sent.at(-1), /<one>.*<two>/)
+  })
+
+  it("shows what was sent of a card until a row that has it", async () => {
+    const before = nextProjectOrder()
+    read(assets)
+    store.setFields("shot", { prompt: "a dog" })
+    await settled()
+    const news = (list, beganOf) => store.applyState({ id, assets: list, entities: [], began: nextProjectOrder(), wholeBegan: before, beganOf, heads: ["other"] })
+    news(assets, { ref: nextProjectOrder() })
+    assert.equal(prompt(), "a dog")
+    // Sent before Calcifer had the words, and here after its answer.
+    news(assets.map((asset) => ({ ...asset, etag: "measured" })))
+    assert.equal(prompt(), "a dog")
+    read(assets.map((asset) => (asset.name === "shot" ? { ...asset, etag: "new", fields: { ...asset.fields, prompt: "a cat" } } : asset)))
+    assert.equal(prompt(), "a cat")
+  })
+})
