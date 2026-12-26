@@ -222,7 +222,8 @@ impl Chat {
         };
         tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
             let heard: Vec<_> = self.model.heard().iter().map(|heard| (heard.summary, heard.refused, heard.messages().len())).collect();
-            panic!("{what} didn't come\nasks: {:#?}\nended: {:?}\nheard: {heard:?}", self.project.folder.walk_now().unwrap().walk.asks, self.project.jobs.board().ended)
+            let walk = self.project.folder.walk_now().unwrap();
+            panic!("{what} didn't come\nasks: {:#?}\nin line: {:#?}\npending: {:?}\nended: {:?}\nheard: {heard:?}", walk.walk.asks, walk.walk.messages, walk.pending.keys(), self.project.jobs.board().ended)
         });
     }
 
@@ -327,9 +328,26 @@ impl Chat {
         store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM runs WHERE idempotency_key LIKE ?1 || '%'", [prefix], |row| row.get(0))?)).unwrap()
     }
 
+    /// As its process ends, everything of it ends: else it would send and cancel runs beside the Calcifer that starts after it.
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
         self.api.down().await.unwrap();
+        loop {
+            let going: Vec<_> = self.project.tasks.lock().unwrap().drain(..).collect();
+            if going.is_empty() {
+                break;
+            }
+            going.iter().for_each(tokio::task::AbortHandle::abort);
+            // Aborted, a task goes on until it next waits.
+            while !going.iter().all(tokio::task::AbortHandle::is_finished) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        tokio::task::block_in_place(|| {
+            self.api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(10));
+            self.api.machines.close();
+            self.api.calcifer.close();
+        });
         (self.root, self.model)
     }
 }

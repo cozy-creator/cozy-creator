@@ -247,7 +247,8 @@ pub(crate) struct Project {
     walker: Mutex<Walker>,
     /// Whether its one walker is going. Admission and the terminal board share this lock.
     walking: Mutex<bool>,
-    /// The answers whose calls are being done (`chat_work`), by id, and whether to look again once done.
+    /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
+    /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
@@ -6695,7 +6696,7 @@ impl Walk {
                     (None, [only]) => only.clone(),
                     _ => On::Any,
                 };
-                let member = together.entry(goes.to_string()).or_insert_with(|| self.host.together(goes)).member();
+                let member = together.entry(goes.to_string()).or_insert_with(|| self.host.together(&self.project, goes)).member();
                 work.push(async move {
                     let result = self.send(&ask, &doc, &stand, &lock, next, member).await;
                     Done::Sent { id, key, ask, name, kind, inputs, result }
