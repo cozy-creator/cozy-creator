@@ -153,8 +153,7 @@ impl State {
     /// Whether the last save that counts is this process's, or the one behind which its last write began. So is an `index` that is older
     /// than that write: it was looked at as that one began.
     fn wrote(&self, index: &Index) -> bool {
-        index.end() <= self.began
-            || index.pages == 0
+        index.pages == 0
             || [self.own, self.before].contains(&index.sum)
     }
 
