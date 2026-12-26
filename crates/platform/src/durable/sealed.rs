@@ -391,12 +391,15 @@ unsafe extern "C" fn between(file: *mut ffi::sqlite3_file) {
     }
 }
 
-/// Leaves the index of the log of `database` as a writer does that dies between the two.
+/// Leaves the index of the log of `database`, which is open then, as a writer does that dies between the two.
 #[cfg(all(test, unix))]
-pub(super) fn dies_between(database: &Connection) {
-    // SAFETY: an open file of this module's.
-    let words = unsafe { words(file(database).unwrap()) }.unwrap();
-    words[12 + 2].fetch_add(1, Ordering::SeqCst);
+pub(super) fn dies_between(database: &Connection) -> impl FnOnce() + Send + 'static {
+    let file = file(database).unwrap() as usize;
+    move || {
+        // SAFETY: an open file of this module's.
+        let words = unsafe { words(file as *mut ffi::sqlite3_file) }.unwrap();
+        words[12 + 2].fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// What the index of the log of `database` says. None while a writer is between the two copies of its header.
@@ -715,10 +718,11 @@ unsafe extern "C" fn copy(
     unsafe {
         if (*ours(file)).copies == Copies::Unknown {
             let log = (*ours(file)).log;
-            // A writer is just between the two copies of the index's header, or died there: that says nothing of the log. SQLite takes this
-            // for a reader in the way and copies nothing now. The next checkpoint does, and has the index made anew if nobody writes it.
+            // A writer is just between the two copies of the index's header, or died there: that says nothing of the log. Nothing is copied
+            // now, and no save refused. The next checkpoint copies it, and has the index made anew if nobody writes it. Not `SQLITE_BUSY`:
+            // SQLite makes a checkpoint that ends with that one a success, and the last to close the database then empties the log.
             let Some(index) = index(file) else {
-                return ffi::SQLITE_BUSY;
+                return ffi::SQLITE_BUSY_RECOVERY;
             };
             if !whole(log, &index) {
                 let why = io::Error::other("a part of it isn't on the disk as it was written");

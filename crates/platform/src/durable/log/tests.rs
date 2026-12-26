@@ -2,7 +2,7 @@
 //! before, and forgets what the disk refuses.
 use super::Log;
 use crate::durable::{Durable, FileAt as _, sealed, torn::beside};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -694,7 +694,7 @@ fn a_checkpoint_beside_a_half_written_index_refuses_no_save() {
         // The checkpoint has read the index, and flushes the log before it copies.
         disk().as_mut().unwrap().during = Some(Box::new(move || {
             if dies {
-                sealed::dies_between(&other);
+                sealed::dies_between(&other)();
                 return;
             }
             let (stops, stopped) = mpsc::channel();
@@ -713,8 +713,8 @@ fn a_checkpoint_beside_a_half_written_index_refuses_no_save() {
             let row = |row: &rusqlite::Row| Ok([row.get(1)?, row.get(2)?]);
             project.writer.query_row(ask, [], row)
         };
-        let [pages, there]: [i64; 2] = copied().unwrap();
-        assert!(there < pages, "{there} of {pages}: it met nobody");
+        let met = copied().unwrap_err().sqlite_error_code();
+        assert_eq!(met, Some(ErrorCode::DatabaseBusy));
         let mut last = 6;
         if !dies {
             go.send(()).unwrap();
@@ -722,7 +722,29 @@ fn a_checkpoint_beside_a_half_written_index_refuses_no_save() {
             last = 7;
         }
         project.save(last + 1).unwrap();
-        let [pages, there] = copied().unwrap();
+        let [pages, there]: [i64; 2] = copied().unwrap();
         assert_eq!((there, project.cut()), (pages, last + 1));
     }
+}
+
+/// The last connection to close takes a checkpoint that ends well for one that copied everything, and empties the log. If the index can't be
+/// read then, the log keeps all that it has.
+#[test]
+fn a_half_written_index_at_the_last_close_costs_no_save() {
+    let mut project = Project::new();
+    let nothing = Connection::open_in_memory().unwrap();
+    let last = std::mem::replace(&mut project.writer, nothing);
+    put(&last, 6).unwrap();
+    let was = project.files();
+    disk().as_mut().unwrap().during = Some(Box::new(sealed::dies_between(&last)));
+    drop(last);
+    assert!(
+        disk().as_ref().unwrap().during.is_none(),
+        "it flushed nothing"
+    );
+    assert!(
+        project.files() == was,
+        "the log lost what the database lacks"
+    );
+    assert_eq!(all(&project.path), 6);
 }
