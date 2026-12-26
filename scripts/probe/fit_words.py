@@ -24,7 +24,7 @@ with sync_playwright() as pw:
     try:
         for n in range(int(os.environ.get("ROUNDS", "24"))):
             if n: g.click("New conversation"); g.page.wait_for_timeout(200)
-            start = g.page.evaluate("() => performance.now()"); tight(g, FIRST); t = time.time()
+            start = g.page.evaluate("() => performance.now()"); tight(g, f"This is trip {n}. " + FIRST); t = time.time()
             while time.time() - t < 15 and g.says(): g.page.wait_for_timeout(50)
             g.page.wait_for_timeout(300); drawn = g.page.evaluate("(start) => window.drawn.filter((one) => one[0] >= start)", start); told = g.page.evaluate("(start) => window.told.filter((one) => one[0] >= start)", start)
             line = next((one[0] for one in drawn if one[1].startswith("Summing up")), None); gone = next((one[0] for one in drawn if line and one[0] > line and not one[1]), None); count = next((one[0] for one in drawn if "so far" in one[1]), None)
