@@ -1404,13 +1404,21 @@ fn resolve_reference_image_short_edge(
     *candidates.last().unwrap_or(&256)
 }
 
+/// The rows of one denoise step, and into how many stretches they fall that are modulated alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepRows {
+    pub fewest: usize,
+    pub most: usize,
+    pub stretches: usize,
+}
+
 impl MinimaxH3Request {
     /// The fewest and the most rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, without decoding a picture
     /// or a video: how much of a clip is thinned out depends on what it shows. The prompt's
     /// own words are taken for 128; sound that is carried in, given as a reference or kept from a clip (80 rows a second)
     /// isn't counted, nor is a file that isn't there yet. `profile` is the one it runs in, which the request may pin beside
     /// its quality.
-    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<StepRows> {
         let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
         let redo = match &self.retake {
             Some(RetakeRequest { source_video: Some(source), .. }) => {
@@ -1422,6 +1430,8 @@ impl MinimaxH3Request {
         let pruning = clip_pruning(profile);
         let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
         let mut may_stay = 0;
+        // The words, the sound and the video itself. A picture or a carried part comes with words of its own at most.
+        let mut stretches = 3;
 
         let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))
             .map(|guide| {
@@ -1440,6 +1450,7 @@ impl MinimaxH3Request {
             let (fewest, most) = kept(plate.guide_video_latents as usize * target.rows_per_frame);
             rows += fewest + plate.guide_audio_rows;
             may_stay += most - fewest;
+            stretches += 2;
         }
 
         let last = self.last_frame.is_some()
@@ -1451,6 +1462,7 @@ impl MinimaxH3Request {
             0
         };
         rows += keyframes * (target.rows_per_frame + seen);
+        stretches += 3 * keyframes + 2 * usize::from(self.continuation.is_some() || self.pickup.is_some()) + 2 * usize::from(redo.is_some());
 
         let taken = |frames: u32| encoded_latent_frames(frames) as usize * target.rows_per_frame;
         rows += match (&self.continuation, &redo, &self.pickup) {
@@ -1487,6 +1499,8 @@ impl MinimaxH3Request {
                     let clip = clip_canvas_size(probe.width, probe.height).map_err(geometry)?;
                     let latent_frames = encoded_latent_frames(frames as u32) as usize;
                     vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));
+                    // The text encoder sees two frames for each second: each pair with its time in words before it.
+                    stretches += 2 + 2 * frames.div_ceil(12).div_ceil(2);
                     let (fewest, most) = kept(latent_frames * rows_of(clip.width, clip.height));
                     rows += fewest;
                     may_stay += most - fewest;
@@ -1503,8 +1517,9 @@ impl MinimaxH3Request {
             let (w, h) = resolve_reference_image_grid(w, h, short_edge)?;
             rows += rows_of(w, h);
             vision += reference_image_vision_tokens(w, h);
+            stretches += 3;
         }
-        Ok((rows + vision, rows + vision + may_stay))
+        Ok(StepRows { fewest: rows + vision, most: rows + vision + may_stay, stretches })
     }
 
     /// What a redo of a part of `source` renders.
@@ -1569,21 +1584,21 @@ struct RetakeWindow {
 impl MinimaxH3UpscaleRequest {
     /// Rows of one step, which computes one window of the video, and what upscaling its latents needs before that: they are
     /// upscaled whole.
-    pub(crate) fn needs(&self) -> Option<((usize, usize), u64)> {
+    pub(crate) fn needs(&self) -> Option<(StepRows, u64)> {
         let (probe, frames) = self.video.probe_video()?;
         let latent_frames = video_latent_num_frames(align_num_frames(frames as u32).ok()?).ok()?;
         let draft = resolve_upscale_draft_hw(probe.height, probe.width, self.resolution);
         let plan =
             Upscale2kPlan::build(latent_frames as usize, draft, self.resolution, self.strength, self.preset).ok()?;
-        let rows = plan.windows.iter().map(|window| (window.num_rows, window.num_rows)).max()?;
+        let rows = plan.windows.iter().map(|window| window.num_rows).max()?;
         let resizer = LatentResizer3DConfig::canonical();
         let latents = plan.upscale_passes_latent_hw.iter().map(|&hw| latent_resizer_bytes(&resizer, latent_frames as usize, hw)).max();
-        Some((rows, latents.unwrap_or(0)))
+        Some((StepRows { fewest: rows, most: rows, stretches: 3 }, latents.unwrap_or(0)))
     }
 }
 
 impl OrbitRequest {
-    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<StepRows> {
         let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
         let pinned = self.loop_mode == OrbitLoopMode::Pinned;
         MinimaxH3Request::for_orbit(

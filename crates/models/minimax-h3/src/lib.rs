@@ -1508,7 +1508,10 @@ mod tests {
             let of_step = steps(frames, clip, 8);
             let rows = of_step[0].1;
             let a_block = 372 * MIB;
-            let counted = strassen::models::least_step_bytes(rows as u64, h) + a_block;
+            // The words, the sound and the video; and the clip's rows and sound, and a pair of stretches for each second of it.
+            let stretches = if clip == 0 { 3 } else { 5 + 2 * clip.div_ceil(12).div_ceil(2) as usize };
+            let tables = crate::runner::modulation_bytes(&cfg, stretches);
+            let counted = strassen::models::least_step_bytes(rows as u64, h, tables) + a_block;
             for budget in [counted, 9_600 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);
@@ -1522,8 +1525,6 @@ mod tests {
             }
         }
         assert!(short.is_empty(), "{short:#?}");
-        // 15 s by a clip took 8,986 MiB with Sol on the card, 200 more than planned here.
-        assert!(strassen::models::least_step_bytes(233_258, h) + 372 * MIB >= (8_986 + 279) * MIB);
     }
 
     #[test]

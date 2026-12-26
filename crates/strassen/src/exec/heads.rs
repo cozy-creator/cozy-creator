@@ -835,7 +835,8 @@ mod tests {
             let of = |shape: &[usize], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
             let inputs = [
                 ("x", of(&[ROWS, HIDDEN], DType::Bf16)),
-                ("rows", of(&[6, HIDDEN], DType::Bf16)),
+                // More than a plan keeps for its views by itself; the blocks read the first six.
+                ("rows", of(&[70, HIDDEN], DType::Bf16)),
                 ("cos", of(&[ROWS, WIDTH / 2], DType::F32)),
                 ("sin", of(&[ROWS, WIDTH / 2], DType::F32)),
             ];
@@ -866,6 +867,33 @@ mod tests {
             })
             .unwrap()
         }
+    }
+
+    /// What a merged step repeats is read when the step runs, later than the graph cuts it out of its table. So the table
+    /// stays until then, however large it is.
+    #[test]
+    fn a_table_stays_until_the_merged_steps_have_read_it() {
+        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let cut = in_groups(&h3_like::graph(AttentionMask::Dense, false, &h3_like::store(WeightEncoding::Int8)), 2).unwrap();
+        let ladder = compile_plan_ladder_prepared(&cut, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap();
+        let arena = &ladder.primary().unwrap().arena;
+        let table = cut.inputs[1];
+        let mut last = 0;
+        for (at, node) in cut.nodes.iter().enumerate() {
+            let mut sources: Vec<ValId> = node.inputs.iter().copied().filter(|input| cut.unwritten.contains(input)).collect();
+            while let Some(value) = sources.pop() {
+                let Some(made) = cut.nodes.iter().find(|node| node.outputs.contains(&value)) else {
+                    assert_eq!(value, table);
+                    last = at;
+                    continue;
+                };
+                if matches!(made.op, OpKind::Concat { .. } | OpKind::Expand { .. } | OpKind::Slice { .. } | OpKind::Reshape { .. }) {
+                    sources.extend(&made.inputs);
+                }
+            }
+        }
+        assert!(matches!(cut.nodes[last].op, OpKind::GateResidual { .. }));
+        assert!(arena.value_slices[&table].last_use >= last, "{} for {last}", arena.value_slices[&table].last_use);
     }
 
     /// A value without room is read by nobody but the merged steps, or the plan is refused.

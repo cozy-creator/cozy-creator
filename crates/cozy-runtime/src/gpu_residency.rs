@@ -201,7 +201,7 @@ pub fn estimate_invoke_activation_working_set(
             vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
         };
         let least = match cut {
-            0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest, h)).max(min_page),
+            0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest, h, g.tables_bytes)).max(min_page),
             cut => bytes(fewest, cut, pairs),
         };
         let beside_steps = vmm_align_saturating(g.beside_steps_bytes);
@@ -1642,12 +1642,15 @@ mod tests {
         let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol).1 / MIB;
         assert!((3800 + 210..3800 + 310).contains(&least(109_190)), "{} MiB", least(109_190));
         for copies in [AttentionCopies::None, EightBit, Sol] {
-            let admit = |limit, tokens| admit_in(copies, limit, video(tokens).with_sol_steps(true));
-            assert!(admit(6, 81_162).is_ok(), "5 s with a clip as long");
-            assert!(admit(6, 109_190).is_ok(), "15 s from text");
-            assert!(refused(admit(6, 150_000)));
-            assert!(refused(admit(8, 233_174)));
-            assert!(admit(10, 233_174).is_ok(), "15 s with a clip as long");
+            // Each stretch of tokens has 6 rows of modulation in each of 50 blocks.
+            let admit = |limit, tokens, stretches: u64| {
+                admit_in(copies, limit, video(tokens).with_sol_steps(true).with_tables_bytes(stretches * 50 * 6 * 5376 * 2))
+            };
+            assert!(admit(6, 81_162, 17).is_ok(), "5 s with a clip as long");
+            assert!(admit(6, 109_190, 3).is_ok(), "15 s from text");
+            assert!(refused(admit(6, 150_000, 3)));
+            assert!(refused(admit(8, 233_174, 37)));
+            assert!(admit(10, 233_174, 37).is_ok(), "15 s with a clip as long");
         }
         // On several it stays whole, and in 16 bits needs less, whoever chose it.
         let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies).1;

@@ -838,6 +838,11 @@ pub(crate) fn feed_forward_parts(recommended: usize, budget_bytes: u64) -> usize
     if budget_bytes > 0 && budget_bytes <= 8 * (1u64 << 30) + 512 * (1u64 << 20) { recommended.max(8) } else { recommended }
 }
 
+/// The bytes of a step's modulation: 6 rows in BF16 for each block and each stretch of tokens.
+pub(crate) fn modulation_bytes(cfg: &MinimaxH3Config, stretches: usize) -> u64 {
+    2 * 6 * cfg.num_layers as u64 * cfg.hidden_size as u64 * stretches as u64
+}
+
 /// One contiguous source run assembling rank-local `packed_hidden` in [`forward_h3_ref2va_dit_velocities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H3PackRun {

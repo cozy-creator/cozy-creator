@@ -448,10 +448,15 @@ fn allocate_arena_from_byte_lens(
                 _ => {}
             }
         }
+        // Rows that an `unwritten` value repeats: only the merged steps read them, later than the graph does.
+        let mut read_late = std::collections::BTreeSet::new();
         for (val, srcs) in tiny_expand_srcs {
             if let Some(&(_, end)) = intervals.get(&val) {
                 for src in srcs {
                     let root = resolve_alias_root(src, &alias_of);
+                    if graph.unwritten.contains(&val) {
+                        read_late.insert(root);
+                    }
                     if let Some(iv) = intervals.get_mut(&root) {
                         iv.1 = iv.1.max(end);
                     }
@@ -459,13 +464,16 @@ fn allocate_arena_from_byte_lens(
             }
         }
         // A small value stays until the last reader of what is cut out of it, so that Pass D of
-        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view.
+        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view. So does a value of any size
+        // that such late rows are cut out of: there's no room to write out what repeats them.
         for node in graph.nodes.iter().rev() {
             if view_offset(graph, node).is_none() {
                 continue;
             }
             let root = resolve_alias_root(node.inputs[0], &alias_of);
-            if value_byte_lens
+            if read_late.contains(&resolve_alias_root(node.outputs[0], &alias_of)) {
+                read_late.insert(root);
+            } else if value_byte_lens
                 .get(&root)
                 .is_none_or(|&len| len > KEPT_FOR_VIEWS_BYTES)
             {
