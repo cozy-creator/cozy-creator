@@ -2,10 +2,10 @@
 use std::time::Duration;
 
 use axum::{body::Bytes, extract::{Path, State}};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Landed, apply, files_room_tests::stage, folder::Version, plain_tests::deep, vault::{self, locking_tests::VAULT_TEST_SERIAL}};
-use crate::store::RunJournal as _;
+use super::{Landed, apply, assets, divide, files_room_tests::stage, folder::Version, plain_tests::{self, deep}, vault::{self, locking_tests::VAULT_TEST_SERIAL}};
+use crate::store::{MachineRow, RunFilter, RunJournal as _};
 
 /// A clip of `seconds` that shows `pattern`.
 fn filmed(at: &std::path::Path, pattern: &str, seconds: u32) {
@@ -82,6 +82,68 @@ fn an_encrypted_projects_interval_becomes_a_take_of_its_film() {
         let take = take().unwrap();
         let made = take.files.get("video").unwrap_or_else(|| panic!("{:?}", take.failure));
         assert!(*made != digest && *made != source, "the take is the film with the interval in it");
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot longer than H3 makes in one go is divided where H3 can end a go, by a run of `divide`, and its box can be saved with the answer.
+/// A picture its words name is only named there. A shot of one go asks nothing.
+#[test]
+fn a_long_shot_is_divided_where_its_model_ends_a_go() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let machines = api.calcifer.maintenance_store();
+        machines.put_machine(&MachineRow { state: api::calcifer::MachineState::Ready, ..machines.machine("rental").unwrap().unwrap() }).unwrap();
+        let made = json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "a walk"}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        // As the page saves it.
+        let save = async |shots: &Value| {
+            let timeline = json!({"version": 1, "frames": 1560, "fps": {"num": 24, "den": 1}, "generate": shots});
+            let body = Bytes::from(json!({"fields": {"video_timeline": timeline}}).to_string());
+            assets::patch(State(api.clone()), Path((project.id.clone(), "Walk".to_owned())), Ok(body)).await.map(drop).map_err(|refused| refused.0.to_string())
+        };
+        let divided = |shot: &str| divide::divide_shot(
+            State(api.clone()), Path((project.id.clone(), "Walk".into(), shot.to_owned())), Ok(Bytes::from(json!({"choose_length": false, "on": ["rental"]}).to_string())),
+        );
+        let words = "A minute with <Performer> on the quay. \"Morning, Tom!\"";
+        let mut shots = json!([
+            {"id": "short", "start": 0, "end": 120, "cut": true, "prompt": "The harbour."},
+            {"id": "long", "start": 120, "end": 1560, "cut": true, "prompt": words},
+        ]);
+        save(&shots).await.unwrap();
+        assert_eq!(divided("short").await.unwrap().0, json!({"segments": []}));
+
+        let asking = tokio::spawn(divided("long"));
+        let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
+        assert!(target.contains("prompt-enhancer/divide"), "{target}");
+        assert_eq!((&payload["prompt"], &payload["pictures"]), (&json!(words), &json!(["Performer"])));
+        let ends: Vec<f64> = payload["segments"].as_array().unwrap().iter().map(|segment| segment["end_s"].as_f64().unwrap() * 24.0).map(f64::round).collect();
+        assert_eq!(ends, [294.0, 583.0, 872.0, 1161.0, 1440.0]);
+        assert_eq!(payload["segments"][1]["start_s"], payload["segments"][0]["end_s"]);
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
+        let same = json!({"look": "Photorealistic film.", "people": ["<Performer>"], "place": "A quay.", "light": "", "camera": "", "sound": "", "music": ""});
+        let segments: Vec<Value> = (1..=5).map(|n| json!({"happens": format!("Part {n}."), "ends": format!("End {n}.")})).collect();
+        let result = json!({"status": "succeeded", "result": {"same": same, "segments": segments}});
+        store.mark_sent(run.id.as_str(), "rental").unwrap();
+        store.accept(run.id.as_str(), "rental", &serde_json::from_value(json!({"id": run.id, "number": 1, "state": "running"})).unwrap()).unwrap();
+        store.settle(run.id.as_str(), &serde_json::from_value(result).unwrap(), 1).unwrap();
+        let ended = api.calcifer.record(&store.run(run.id.as_str()).unwrap().unwrap()).unwrap();
+        api.calcifer.publish(&run.id, vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }]);
+        let said = tokio::time::timeout(Duration::from_secs(60), asking).await.unwrap().unwrap().unwrap_or_else(|refused| panic!("{:?}", refused.0)).0;
+        assert_eq!(said["same"], same);
+        let parts: Vec<_> = said["segments"].as_array().unwrap().iter().map(|part| (part["start"].as_u64().unwrap(), part["end"].as_u64().unwrap())).collect();
+        assert_eq!(parts, [(120, 414), (414, 703), (703, 992), (992, 1281), (1281, 1560)]);
+        assert_eq!((&said["segments"][4]["prompt"], &said["segments"][4]["ends"]), (&json!("Part 5."), &json!("End 5.")));
+
+        for key in ["same", "segments"] {
+            shots[1][key] = said[key].clone();
+        }
+        save(&shots).await.unwrap();
+        shots[1]["segments"][4]["end"] = json!(1500);
+        assert!(save(&shots).await.unwrap_err().contains("without gaps"));
         api.down().await.unwrap();
     });
 }

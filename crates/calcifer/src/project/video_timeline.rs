@@ -90,7 +90,10 @@ use strassen_media::{FrameGrid, timeline::{Goes, Kind, Plan, Prepared}};
 /// What `function` of the built-in `package` makes in one go.
 fn goes(package: &str, function: &str) -> Option<Goes> {
     let interface = api::builtins::find(package)?.interface();
-    let goes = interface.callables.iter().find(|callable| callable.name == function)?.goes_on.as_ref()?;
+    interface.callables.iter().find(|callable| callable.name == function)?.goes_on.as_ref().and_then(goes_of)
+}
+
+pub(super) fn goes_of(goes: &api::interface::GoesOn) -> Option<Goes> {
     let grid = FrameGrid::new(goes.every, goes.offset, goes.least, goes.most);
     Goes::new(goes.fps, grid, goes.carries)
 }
