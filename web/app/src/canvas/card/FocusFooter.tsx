@@ -1,4 +1,5 @@
 import { useRef } from "react"
+import { usdAnHour } from "../../panels/format"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -111,10 +112,6 @@ function WaitsNotice({ name, view }: { name: string; view: NodeRecord }) {
   )
 }
 
-function usdPerHour(micros: number): string {
-  return `$${(micros / 1_000_000).toFixed(2)}/h`
-}
-
 /** Whether `<Status>` has a live recovery or stall notice to display even outside an expanded draft footer. */
 export function hasStatusNotice(view: NodeRecord, will: string | null | undefined): boolean {
   if (will) return true
@@ -159,7 +156,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
     return (
       <div className="status bad">
         Stalled {since} on {stalled.machine}
-        {stalled.usd_micros_per_hour != null && ` · ${usdPerHour(stalled.usd_micros_per_hour)}`}{" "}
+        {stalled.usd_micros_per_hour != null && ` · ${usdAnHour(stalled.usd_micros_per_hour)}/h`}{" "}
         <Act
           label="Cancel"
           onClick={() => {

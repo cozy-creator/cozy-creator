@@ -1853,7 +1853,7 @@ impl Calcifer {
             if run.warnings.iter().any(|warning| warning.code == "no_progress") {
                 continue;
             }
-            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs ${:.2}/h", micros as f64 / 1e6));
+            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs {}/h", ::api::calcifer::usd_an_hour(micros)));
             let minutes = (store::now_ms() - stalled.since_ms) / 60_000;
             let warning = Warning {
                 code: "no_progress".into(),

@@ -9,7 +9,7 @@ import { useProjectHref, useProjectId } from "../../app/project"
 import { Bar, Confirm, Failure, KV, useAsk, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { textOf, typedInput } from "../newrun/fields"
-import { masked, usd, when } from "../format"
+import { masked, usdAnHour, when } from "../format"
 import { Outputs } from "./Outputs"
 import { Report } from "./Report"
 import { RunLog } from "./RunLog"
@@ -106,7 +106,7 @@ function NumberedRun() {
       {run.stalled && (
         <p className="failure" role="alert">
           {stalledWords(run.stalled, now)}. Cozy won't cancel it on its own.
-          {run.stalled.usd_micros_per_hour != null && <span className="remedy">{run.stalled.machine} costs {usd(run.stalled.usd_micros_per_hour)}/h in the meantime.</span>}
+          {run.stalled.usd_micros_per_hour != null && <span className="remedy">{run.stalled.machine} costs {usdAnHour(run.stalled.usd_micros_per_hour)}/h in the meantime.</span>}
         </p>
       )}
       {run.reason && (

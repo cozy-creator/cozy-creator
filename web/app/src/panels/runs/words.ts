@@ -1,5 +1,5 @@
 import type { Progress, Retry, Run, Stalled } from "../../api/calcifer"
-import { ordinal, percentOf, shown, span, usd } from "../format"
+import { ordinal, percentOf, shown, span, usd, usdAnHour } from "../format"
 import stages from "./stages.json"
 
 export const settled = (run: Run) => run.status === "completed" || run.status === "failed" || run.status === "canceled"
@@ -28,7 +28,7 @@ export const statusClass = (run: Run) =>
 export function stalledWords(stalled: Stalled, now: number): string {
   const minutes = Math.floor(Math.max(0, now - stalled.since_ms) / 60_000)
   const hourly = stalled.usd_micros_per_hour
-  const cost = hourly == null ? "" : ` (${usd((hourly * minutes) / 60)} so far at ${usd(hourly)}/h)`
+  const cost = hourly == null ? "" : ` (${usd((hourly * minutes) / 60)} so far at ${usdAnHour(hourly)}/h)`
   return `No progress for ${span(minutes * 60)} on ${stalled.machine}${cost}`
 }
 
