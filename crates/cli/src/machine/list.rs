@@ -335,6 +335,9 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
     if let Some(note) = held(m) {
         record = record.field("held", m.held.as_deref().unwrap_or_default()).note(note);
     }
+    if let Some(note) = super::takes_no_encrypted(m) {
+        record = record.note(note);
+    }
     if m.state != MachineState::Ended {
         record = record.field("running", m.running).field("queued", m.queued);
     }

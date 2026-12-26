@@ -1831,7 +1831,11 @@ impl Machines {
             if seen.stopped {
                 machine.state = MachineState::Stopped;
             }
-            machine.status = seen.frame.as_ref().map(|frame| self.visible(&row.name, frame));
+            machine.status = seen.frame.as_ref().map(|frame| {
+                let left_out = crate::placement::may_leave_ram(row, frame);
+                let takes_no_encrypted = left_out.map_or_else(String::new, |(why, what)| format!("it {why}, so an encrypted project's work doesn't go there. {what}"));
+                MachineStatus { takes_no_encrypted, ..self.visible(&row.name, frame) }
+            });
             held = seen.frame.as_ref().map(|f| f.runs.clone()).unwrap_or_default();
             activity = seen.frame.as_ref().map(|f| f.activity.clone()).unwrap_or_default();
             queue = seen.frame.as_ref().and_then(|f| f.queue.clone()).unwrap_or_default();
@@ -3733,6 +3737,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         others: vec![],
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
         locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:")).count() as u32,
+        takes_no_encrypted: String::new(),
     }
 }
 

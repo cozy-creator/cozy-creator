@@ -103,6 +103,7 @@ impl Service {
             false,
             api::config::EncryptObjects::Off,
             false,
+            crate::sealed_vault::no_swap,
         )
     }
 
@@ -127,6 +128,7 @@ impl Service {
             zero_trace,
             encrypt_objects,
             register_global_ephemeral,
+            crate::sealed_vault::no_swap,
         )
     }
 
@@ -138,6 +140,7 @@ impl Service {
         zero_trace: bool,
         encrypt_objects: api::config::EncryptObjects,
         register_global_ephemeral: bool,
+        swap: fn() -> api::machine::Swap,
     ) -> io::Result<Arc<Self>> {
         if parallelism == 0 {
             return Err(io::Error::new(
@@ -151,6 +154,7 @@ impl Service {
             zero_trace,
             encrypt_objects,
             register_global_ephemeral,
+            swap,
         )?;
         // A completed request does not prove its retained CUDA context ended. A prior
         // machine's executor cannot be adopted (nothing can reach it), so it is ended now
@@ -1564,7 +1568,7 @@ mod tests {
         for (encrypt, scope, says) in [(api::config::EncryptObjects::Ephemeral, Some("project:a"), ""), (api::config::EncryptObjects::Off, None, WHY)] {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::open(&dir.path().join("store")).unwrap();
-            let service = Service::open_with_options(&dir.path().join("engine"), &dir.path().join("generations"), 1, store, false, encrypt, false).unwrap();
+            let service = Service::open_with_options(&dir.path().join("engine"), &dir.path().join("generations"), 1, store, false, encrypt, false, crate::sealed_vault::no_swap).unwrap();
             if let Some(vault) = service.engine.sealed_vault() {
                 vault.unlock_scope("project:a", [1; 32], "actor").unwrap();
             }

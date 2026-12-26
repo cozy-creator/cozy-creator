@@ -64,7 +64,7 @@ impl<'a> Work<'a> {
 }
 
 /// The single authoritative candidate set produced by [`candidates`], carrying any warnings
-/// emitted when a named or pinned peer was skipped for an encrypted project.
+/// emitted when a named or pinned machine was skipped for an encrypted project.
 #[derive(Clone, Debug)]
 pub(crate) struct Candidates {
     pub encrypted: bool,
@@ -104,6 +104,23 @@ fn encrypted_peer_refusal(skipped: &[String]) -> Error {
     )
     .next("cozy run … --on new:<card>")
     .next("cozy machine rent")
+}
+
+/// Why no work of an encrypted project goes to machine `row`, and what to do. A machine that isn't its owner's own computer keeps such a
+/// project's files only in memory, and that may leave it, or its Cozy is too old to say. None: it stays there, or nobody knows yet.
+pub(crate) fn may_leave_ram(row: &crate::store::MachineRow, frame: &v1::StatusFrame) -> Option<(String, String)> {
+    let rental = row.kind == api::calcifer::MachineKind::Rental && frame.node.phase == v1::NodePhase::Ready;
+    if frame.files_memory_bytes.is_none() && !rental { return None; }
+    match frame.swap {
+        Some(swap) if swap.stays_in_ram() => None,
+        Some(_) => Some(("may write its memory to its disk".into(), "End it and rent another, or use it for other projects.".into())),
+        None => Some(("runs an older Cozy, which can't say whether its memory stays off its disk".into(), format!("Update it with `cozy machine update {}`.", row.name))),
+    }
+}
+
+/// Refusal when `why`, each of the machines that could take an encrypted project's work is one whose memory may leave it.
+fn swaps_refusal(why: &[String]) -> Error {
+    Error::new(Kind::Unavailable, "machine_swaps", why.join(" ")).remedy("Rent another machine with `--on new:<card>`.").next("cozy machine rent")
 }
 
 /// Verifies that `machine` is allowed to run new work for the project at `project_root`, yielding
@@ -152,9 +169,9 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 /// 1. Account's live machines (skipping migrated peers that still need pairing).
 /// 2. Encrypted-project rule: if `work.project` is encrypted, `Trust::Peer` machines are
 ///    never eligible (whatever their tier — `vault_peer` holds ciphertext only, never plaintext).
-///    Fails closed (returns an error) if `work.project` cannot be resolved.
+///    Fails closed (returns an error) if `work.project` cannot be resolved. Nor is a machine whose memory can go to a disk (`may_leave_ram`).
 /// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines, the pinned ones without those that are gone
-///    (`Machines::gone`): if a peer is
+///    (`Machines::gone`): if a peer, or one whose memory may leave it, is
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
 ///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
@@ -178,9 +195,17 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
         })
         .filter_map(|row| api.machines.picture(row).ok().map(|m| (row, m)))
         .collect();
+    let left_out: std::collections::BTreeMap<&str, String> = eligible
+        .iter()
+        .filter(|(row, _)| encrypted && !row.trust.is_peer())
+        .filter_map(|(row, _)| {
+            let (why, what) = may_leave_ram(row, &api.machines.frame(&row.name)?)?;
+            Some((row.name.as_str(), format!("{} {why}, so an encrypted project's work doesn't go there. {what}", row.name)))
+        })
+        .collect();
     let own_rows: Vec<api::calcifer::Machine> = eligible
         .iter()
-        .filter(|(row, _)| !row.trust.is_peer())
+        .filter(|(row, _)| !row.trust.is_peer() && !left_out.contains_key(row.name.as_str()))
         .map(|(_, m)| m.clone())
         .collect();
     let own_pool = api::calcifer::render_set(&own_rows);
@@ -229,6 +254,13 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
 
     let mut warnings = Vec::new();
     let machines = if requested.is_empty() {
+        // Said if this computer is all that's left and has no GPU: the machine a person pays for has one.
+        if full_pool.iter().all(On::is_local) && api.machines.frame("local").is_none_or(|frame| frame.gpus.is_empty()) {
+            warnings.extend(left_out.into_values());
+        }
+        if full_pool.is_empty() && !warnings.is_empty() {
+            return Err(swaps_refusal(&warnings));
+        }
         full_pool
     } else if encrypted {
         let mut kept = Vec::with_capacity(requested.len());
@@ -245,12 +277,16 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
                         warnings.push(encrypted_peer_warning(name));
                     }
                 }
+                On::Machine(name) if left_out.contains_key(name.as_str()) => {
+                    let why = &left_out[name.as_str()];
+                    if !warnings.contains(why) { warnings.push(why.clone()); }
+                }
                 _ => kept.push(on),
             }
         }
         if kept.is_empty() {
             if usable_own_pool.is_empty() {
-                return Err(encrypted_peer_refusal(&skipped));
+                return Err(if skipped.is_empty() { swaps_refusal(&warnings) } else { encrypted_peer_refusal(&skipped) });
             }
             usable_own_pool
         } else {
@@ -1423,7 +1459,27 @@ pub(crate) mod tests {
             assert_eq!(res.machines, vec![On::Machine("local".into())]);
         }
 
-        // 3. `verify_project_machine` refuses both peers for encrypted project, allows `local`.
+        // 3. cl-1585: nor does it get one of its own machines whose memory can go to a disk, or that doesn't say. Any other project does.
+        use v1::Swap::{Disk, Off, Unknown, Zram};
+        let rental = On::Machine("rental".into());
+        calcifer.put_machine(&crate::store::MachineRow { name: "rental".into(), kind: api::calcifer::MachineKind::Rental, rental_id: Some("r-1".into()), ..calcifer.store().machine("local").unwrap().unwrap() }).unwrap();
+        for (swap, goes) in [(Some(Off), true), (Some(Zram), true), (Some(Disk), false), (Some(Unknown), false), (None, false)] {
+            api.machines.record_test_frame("rental", v1::StatusFrame { files_memory_bytes: Some(1 << 30), swap, ..Default::default() });
+            let engine_before_both = v1::StatusFrame { node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() }, ..Default::default() };
+            let row = calcifer.store().machine("rental").unwrap().unwrap();
+            assert!(may_leave_ram(&row, &engine_before_both).is_some() && may_leave_ram(&row, &Default::default()).is_none(), "it's still starting");
+            let named = std::slice::from_ref(&rental);
+            for work in [Work::for_project(Some(&enc_str)), Work::named(Some(&enc_str), named)] {
+                let got = candidates(&api, &work).unwrap();
+                assert_eq!(got.machines.contains(&rental), goes, "{swap:?}");
+                // Said without being named too, as only this computer is left.
+                assert_eq!(got.warnings.iter().filter(|said| said.starts_with("rental ")).count(), usize::from(!goes), "{swap:?}: {:?}", got.warnings);
+                assert_eq!(got.warnings.iter().any(|said| said.contains("`cozy machine update rental`")), swap.is_none(), "{swap:?}: {:?}", got.warnings);
+            }
+            assert!(candidates(&api, &Work::named(Some(&plain_str), named)).unwrap().machines.contains(&rental));
+        }
+
+        // 4. `verify_project_machine` refuses both peers for encrypted project, allows `local`.
         assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "peer-compute").is_err());
         assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "peer-vault").is_err());
         assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "local").is_ok());

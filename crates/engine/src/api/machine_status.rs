@@ -262,6 +262,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         workload_key: crate::hub::workload_key().thumbprint().into(),
         receipt: identity.readiness.facts().unwrap_or_default(),
         reach_addresses: identity.reach_addresses.read().unwrap().clone(),
+        swap: Some(crate::sealed_vault::swap()),
         ..Default::default()
     }
 }

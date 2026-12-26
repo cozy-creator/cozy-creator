@@ -7,7 +7,7 @@
 //! which have a marker of their own.
 //!
 //! Not seen: a digest of what a project sent, and what the engine writes for a card. Needs FUSE, `mkfs.ext4`, `fuse2fs`, and
-//! `qemu-storage-daemon`, which keeps the log.
+//! `qemu-storage-daemon`, which keeps the log, and a computer that doesn't swap to a disk: its rental would refuse the encrypted runs.
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},

@@ -5309,6 +5309,7 @@ mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let publisher = Publisher::new(Machine::new(local_store, None).unwrap());

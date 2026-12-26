@@ -4948,6 +4948,10 @@ impl Pool {
         });
         let pool = Arc::downgrade(self);
         move |engine, id| {
+            // However long it waited for its place: a host may begin to swap at any time.
+            if engine.files_may_leave() {
+                return Err(io::Error::other(api::output_capacity::SWAPS));
+            }
             let take = || {
                 let inputs = engine.get(id)?.invocation.inputs;
                 let inline = inline && inputs.is_empty() && engine.is_ephemeral_child(id);
@@ -7353,8 +7357,12 @@ fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
     Ok(gone && (record.state == State::Starting || loading()?))
 }
 
-/// Why a run ends whose folder in memory filled up, or that found no room there again after a pause, by what was `said`.
+/// Why a run ends whose folder in memory filled up, that found no room there again after a pause, or whose files wouldn't stay there, by
+/// what was `said`.
 fn filled_memory(engine: &Engine, said: &str) -> Option<Failure> {
+    if said.contains(api::output_capacity::SWAPS) {
+        return Some(Failure::machine("machine_swaps", api::output_capacity::SWAPS));
+    }
     let no_room = api::output_capacity::NO_ROOM;
     (said.contains(no_room) || engine.files_in_memory() && said.contains("No space left on device"))
         .then(|| Failure::machine("machine_memory_small", no_room))
@@ -9038,6 +9046,7 @@ mod option_b_pool_tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .expect("engine");
         pool.wake_on_freed(&engine);
@@ -10340,18 +10349,21 @@ mod option_b_pool_tests {
         const RAM: u64 = 24 << 30;
         fn new() -> Self { Self::with(std::process::Command::new("sleep").arg("600")) }
         /// `worker` stands in for the worker's process, which takes no part in what it answers.
-        fn with(worker: &mut std::process::Command) -> Self { Self::open(worker, None) }
+        fn with(worker: &mut std::process::Command) -> Self { Self::open(worker, None, crate::sealed_vault::no_swap) }
         /// A rental with an encrypted project open, and functions whose files take a share of its RAM budget (percent).
         /// A run of one without a GPU starts until it's stopped.
         #[cfg(target_os = "linux")]
-        fn rental(takes: &[(&str, u64)]) -> Self {
+        fn rental(takes: &[(&str, u64)]) -> Self { Self::rental_by(takes, crate::sealed_vault::no_swap) }
+        /// Such a rental whose memory can go where `swap` says.
+        #[cfg(target_os = "linux")]
+        fn rental_by(takes: &[(&str, u64)], swap: fn() -> api::machine::Swap) -> Self {
             let functions = takes.iter().map(|&(name, percent)| {
                 let bytes = Self::ram(percent) / 2;
                 let files = bytes.div_ceil(api::output_capacity::DEFAULT_BYTES);
                 let file = |n| serde_json::json!({"name": format!("file{n}"), "type": {"asset": "file"}, "asset_bound": {"max_bytes": bytes / files}});
                 serde_json::json!({"name": name, "models": [], "result": {"fields": (0..files).map(file).collect::<Vec<_>>()}})
             });
-            let machine = Self::open(std::process::Command::new("sleep").arg("600"), Some(functions.collect()));
+            let machine = Self::open(std::process::Command::new("sleep").arg("600"), Some(functions.collect()), swap);
             machine.service.pool().unwrap().scheduler().files_room(u64::MAX);
             machine
         }
@@ -10379,7 +10391,7 @@ mod option_b_pool_tests {
             };
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         }
-        fn open(worker: &mut std::process::Command, rental: Option<Vec<serde_json::Value>>) -> Self {
+        fn open(worker: &mut std::process::Command, rental: Option<Vec<serde_json::Value>>, swap: fn() -> api::machine::Swap) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::open(&dir.path().join("store")).unwrap();
             let gpu = PhysicalGpuId::new("GPU-one");
@@ -10397,7 +10409,8 @@ mod option_b_pool_tests {
             let functions = rental.unwrap_or_else(|| vec![serde_json::json!({"name": "generate", "models": []})]);
             let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": functions});
             crate::published::publish_native_generation(&dir.path().join("gens"), Self::GENERATION, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
-            let service = crate::service::Service::open_with_zero_trace(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, false).unwrap();
+            let encrypt = if zero_trace { api::config::EncryptObjects::Ephemeral } else { api::config::EncryptObjects::Off };
+            let service = crate::service::Service::open_with_options(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, encrypt, false, swap).unwrap();
             if zero_trace {
                 service.engine.sealed_vault().unwrap().unlock_scope(Self::PROJECT, [0x77; 32], "u").unwrap();
                 (cfg.zero_trace, cfg.ephemeral_root, cfg.memory_root) = (true, Some(service.engine.run_data_root().to_path_buf()), service.engine.memory_root().map(Path::to_path_buf));
@@ -10554,6 +10567,39 @@ mod option_b_pool_tests {
         // What every executor shares: its folder with its logs is in memory, its place for temporary files isn't.
         let memory = machine.service.engine.memory_root().unwrap();
         assert!(pool.spawner_ctx.endpoint().unwrap().0.starts_with(memory) && !pool.spawner_ctx.ephemeral_tmp().unwrap().unwrap().starts_with(memory));
+    }
+
+    /// cl-1585: a host may begin to swap at any time. From then on no run of an encrypted project starts there, on a GPU or without, though it
+    /// was in line before, and each says why; the one that runs goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn once_memory_can_go_to_a_disk_no_encrypted_projects_run_starts() {
+        use std::sync::atomic::AtomicBool;
+        static SWAPS: AtomicBool = AtomicBool::new(false);
+        let machine = OneGpu::rental_by(&[("most", 60), ("none", 0)], || if SWAPS.load(Ordering::Acquire) { api::machine::Swap::Disk } else { api::machine::Swap::Off });
+        let engine = &machine.service.engine;
+        machine.in_project(|| {
+            let answers = machine.answers.lock().unwrap();
+            let first = machine.takes("first", "most", 1, None);
+            machine.comes_to(&first, State::Running);
+            let waits = machine.takes("waits", "most", 0, None);
+            machine.waits(&waits, "waiting for memory for its files");
+            let behind = machine.takes("behind", "none", 1, None);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while engine.get(&behind).unwrap().waiting.is_none() {
+                assert!(Instant::now() < until, "it isn't in the GPU's line");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            SWAPS.store(true, Ordering::Release);
+            drop(answers);
+            machine.comes_to(&first, State::Completed);
+            for run in [waits, behind, machine.takes("later", "none", 1, None)] {
+                machine.comes_to(&run, State::Failed);
+                let failure = engine.get(&run).unwrap().failure.unwrap();
+                assert!(failure.contains("machine_swaps") && failure.contains(api::output_capacity::SWAPS), "{failure}");
+            }
+        });
+        assert_eq!(engine.swap(), api::machine::Swap::Disk);
     }
 
     /// cl-1585: what an idle GPU's worker keeps loaded in the computer's RAM gives way to a run's files.
@@ -11971,7 +12017,7 @@ mod option_b_pool_tests {
         cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-a21-0".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
         let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default(), short: Default::default(), fault: Default::default(), forgot: Default::default(), shows: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
-        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).expect("engine");
+        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap).expect("engine");
         let vault = engine.sealed_vault().expect("sealed vault");
         vault.unlock_scope("project:a21-alpha", [0x11; 32], "shared-user").unwrap();
         vault.unlock_scope("project:a21-beta", [0x22; 32], "shared-user").unwrap();
@@ -12087,7 +12133,7 @@ mod option_b_pool_tests {
         let spawner = Arc::new(TwoCallsSpawner { inc: Default::default(), root: dir.path().join("w"), answer: Mutex::new(Some(answers)), given: Default::default() });
         let given = spawner.given.clone();
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
-        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).unwrap();
+        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap).unwrap();
         let callers = ["scratch:a", "scratch:b"];
         for (caller, key) in callers.iter().zip([[0x11; 32], [0x22; 32]]) { engine.sealed_vault().unwrap().unlock_scope(caller, key, "u").unwrap(); }
         let bin = dir.path().join("stub-runtime");

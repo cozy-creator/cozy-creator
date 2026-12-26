@@ -277,6 +277,8 @@ jobs:
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
         run: |
           set -euo pipefail
+          # J8's rental takes an encrypted project's runs only where memory can't go to a disk.
+          sudo swapoff -a
           mkdir -p "$RUNNER_TEMP/cli-artifacts"
           resolved_sha=$(git rev-parse HEAD)
           args=(--scope cpu --isolated-home --cozy-bin "$COZY_BIN" --git-sha "$resolved_sha" --artifacts "$RUNNER_TEMP/cli-artifacts")
