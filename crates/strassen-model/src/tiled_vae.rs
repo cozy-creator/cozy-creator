@@ -22,8 +22,7 @@ use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
 use strassen_media::tiling::{
     CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
-    stitch_tiles_f32, with_bounded_media_pool,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, with_bounded_media_pool,
 };
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
@@ -357,7 +356,7 @@ impl SpatialTileAccumulator {
 }
 
 /// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`
-/// using `EndpointRamp` (zero-copy Rayon fast path for `BF16`, `FP16`, and `F32`), `FeatherAccum`,
+/// using `EndpointRamp` (zero-copy Rayon 16-bit fast path for `BF16`/`FP16`), `FeatherAccum`,
 /// `CosineFeather`, or `HaloCrop`.
 pub fn stitch_host_tiles(
     out_h: &HostTensor,
@@ -370,17 +369,6 @@ pub fn stitch_host_tiles(
             return stitch_batched_tiles_16bit_to_ncthw_f32(
                 out_h.bytes(),
                 out_h.dtype() == DType::Fp16,
-                out_h.shape(),
-                num_rows,
-                num_cols,
-                &grid.y.overlaps,
-                &grid.x.overlaps,
-            )
-            .map_err(|e| tiled_err("stitch_host_tiles", e));
-        }
-        if out_h.dtype() == DType::F32 {
-            return stitch_batched_tiles_f32_to_ncthw_f32(
-                out_h.bytes(),
                 out_h.shape(),
                 num_rows,
                 num_cols,
@@ -448,7 +436,7 @@ where
         let (sub_buf, sub_sh) = slice_axis_f32(tiles_f32, tile_shape, 0, start, len).map_err(|e| tiled_err("slice_chunk", e))?;
         let host = decode_tile_batch(req, state, &sub_buf, &sub_sh).await?;
         let hdt = host.dtype();
-        if uniform_raw && matches!(hdt, DType::Bf16 | DType::Fp16 | DType::F32) && raw_dt.is_none_or(|p| p == hdt) {
+        if uniform_raw && matches!(hdt, DType::Bf16 | DType::Fp16) && raw_dt.is_none_or(|p| p == hdt) {
             if raw_dt.is_none() {
                 let per_tile_bytes = host.bytes().len() / host.shape()[0].max(1);
                 raw_bytes.reserve(per_tile_bytes.saturating_mul(tiles));
