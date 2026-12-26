@@ -1,4 +1,4 @@
-//! Registry and dispatcher for all 7 real end-to-end Cozy CLI journeys (J1–J7).
+//! Registry and dispatcher for all 8 real end-to-end Cozy CLI journeys (J1–J8).
 pub mod j1_vault;
 pub mod j2_authoring;
 pub mod j3_image_chain;
@@ -6,6 +6,7 @@ pub mod j4_llm_routing;
 pub mod j5_video_edit;
 pub mod j6_gpu_stress;
 pub mod j7_machine_vault_peer;
+pub mod j8_rental_disk;
 
 use std::{
     path::{Path, PathBuf},
@@ -35,6 +36,7 @@ pub enum JourneyId {
     J6b,
     J7a,
     J7b,
+    J8,
 }
 
 impl JourneyId {
@@ -49,6 +51,7 @@ impl JourneyId {
             Self::J6b => "J6b",
             Self::J7a => "J7a",
             Self::J7b => "J7b",
+            Self::J8 => "J8",
         }
     }
 
@@ -63,19 +66,20 @@ impl JourneyId {
             Self::J6b => "Background Video Render Preempted by Concurrent Interactive LLM",
             Self::J7a => "Machine Lifecycle & Two-Calcifer Zero-Knowledge VaultPeer Sync",
             Self::J7b => "Machine Hot-Swap & Post-Swap Real GPU Verification",
+            Self::J8 => "A Rental's Disk Holds Nothing of an Encrypted Project",
         }
     }
 
     pub fn tier(self) -> &'static str {
         match self {
-            Self::J1 | Self::J2 | Self::J7a => "cpu",
+            Self::J1 | Self::J2 | Self::J7a | Self::J8 => "cpu",
             Self::J3 | Self::J4 | Self::J5 | Self::J6a | Self::J6b | Self::J7b => "gpu",
         }
     }
 
     pub fn for_scope(scope: Scope) -> Vec<Self> {
         match scope {
-            Scope::Cpu => vec![Self::J1, Self::J2, Self::J7a],
+            Scope::Cpu => vec![Self::J1, Self::J2, Self::J7a, Self::J8],
             Scope::Gpu => vec![Self::J3, Self::J4, Self::J5, Self::J6a, Self::J6b, Self::J7b],
             Scope::All => vec![
                 Self::J1,
@@ -87,6 +91,7 @@ impl JourneyId {
                 Self::J6b,
                 Self::J7a,
                 Self::J7b,
+                Self::J8,
             ],
         }
     }
@@ -112,9 +117,10 @@ pub fn parse_journey_list(tokens: &[String]) -> Result<Vec<JourneyId>, String> {
             "J7" => &[JourneyId::J7a, JourneyId::J7b],
             "J7A" => &[JourneyId::J7a],
             "J7B" => &[JourneyId::J7b],
+            "J8" => &[JourneyId::J8],
             _ => {
                 return Err(format!(
-                    "unknown journey {raw:?}; expected one of J1, J2, J3, J4, J5, J6, J6a, J6b, J7, J7a, J7b"
+                    "unknown journey {raw:?}; expected one of J1, J2, J3, J4, J5, J6, J6a, J6b, J7, J7a, J7b, J8"
                 ));
             }
         };
@@ -292,6 +298,7 @@ async fn dispatch_journey(
         JourneyId::J6b => j6_gpu_stress::run_j6b(config, runner).await,
         JourneyId::J7a => j7_machine_vault_peer::run_j7a(config, runner).await,
         JourneyId::J7b => j7_machine_vault_peer::run_j7b(config, runner).await,
+        JourneyId::J8 => j8_rental_disk::run(config, runner).await,
     }
 }
 

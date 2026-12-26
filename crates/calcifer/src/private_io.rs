@@ -105,6 +105,13 @@ fn error(detail: &'static str) -> Error {
 /// Its folder isn't where it's open, or wasn't for a moment: no run fails for that.
 pub(crate) const MOVED_AWAY: &str = "project_moved";
 fn moved_away(detail: &'static str) -> Error { Error::new(Kind::Conflict, MOVED_AWAY, detail) }
+/// A look at a project's folder failed with `why`: the folder can go between two looks.
+fn unread(why: impl Into<std::io::Error>, detail: &'static str) -> Error {
+    match why.into().kind() {
+        std::io::ErrorKind::NotFound => moved_away(detail),
+        _ => error(detail),
+    }
+}
 
 /// Native project identity is checked before creating or reusing its owner proof. Preparation,
 /// source planning and uploads use this same scope, before any placement is accepted.
@@ -202,7 +209,7 @@ pub(crate) fn descriptor_for_mounted(
     generation: u64,
 ) -> Result<Scope, Error> {
     let view = platform::durable::canonical(view)
-        .map_err(|_| error("the private project view is unavailable"))?;
+        .map_err(|why| unread(why, "the private project view is unavailable"))?;
     let storage = LocalPrivateStorage {
         project_id: project_id.to_owned(),
         generation,
@@ -230,7 +237,7 @@ pub(crate) fn descriptor_for_mounted(
     let encoded = serde_json::to_vec(&marker)
         .map_err(|_| error("cannot encode the private execution marker"))?;
     platform::durable::replace(&path, &encoded, 0o600)
-        .map_err(|_| error("cannot retain the private execution marker"))?;
+        .map_err(|why| unread(why, "cannot retain the private execution marker"))?;
     let scope = Scope {
         storage,
         token: marker.token,
@@ -256,15 +263,15 @@ pub(crate) fn moved(from: &Path, to: &Path) -> Result<(), Error> {
     SCOPES.lock().unwrap().remove(from);
     if !to.join(LOCAL_PRIVATE_MARKER).exists() { return Ok(()); }
     let mut marker = read_marker(to)?;
-    marker.storage.view_root = platform::durable::canonical(to).map_err(|_| error("the renamed project is unavailable"))?;
+    marker.storage.view_root = platform::durable::canonical(to).map_err(|why| unread(why, "the renamed project is unavailable"))?;
     let encoded = serde_json::to_vec(&marker).map_err(|_| error("cannot encode the private execution marker"))?;
-    platform::durable::replace(&to.join(LOCAL_PRIVATE_MARKER), &encoded, 0o600).map_err(|_| error("cannot retain the private execution marker"))
+    platform::durable::replace(&to.join(LOCAL_PRIVATE_MARKER), &encoded, 0o600).map_err(|why| unread(why, "cannot retain the private execution marker"))
 }
 
 fn read_marker(view: &Path) -> Result<LocalPrivateMarker, Error> {
     let path = view.join(LOCAL_PRIVATE_MARKER);
     if fs::symlink_metadata(&path)
-        .map_err(|_| error("the private execution marker is unavailable"))?
+        .map_err(|why| unread(why, "the private execution marker is unavailable"))?
         .file_type()
         .is_symlink()
     {
@@ -274,7 +281,7 @@ fn read_marker(view: &Path) -> Result<LocalPrivateMarker, Error> {
     }
     let mut bytes = Vec::new();
     fs::File::open(path)
-        .map_err(|_| error("the private execution marker is unavailable"))?
+        .map_err(|why| unread(why, "the private execution marker is unavailable"))?
         .take(8193)
         .read_to_end(&mut bytes)
         .map_err(|_| error("the private execution marker is unreadable"))?;
@@ -292,7 +299,7 @@ pub(crate) fn retained_scope(root: &Path, project_id: &str) -> Result<Option<Sco
     let mut marker = read_marker(root)?;
     if marker.storage.project_id != project_id { return Ok(None); }
     validate_retained(&marker, project_id)?;
-    let view = platform::durable::canonical(root).map_err(|_| error("the retained project is unavailable"))?;
+    let view = platform::durable::canonical(root).map_err(|why| unread(why, "the retained project is unavailable"))?;
     if marker.storage.view_root != view {
         moved(&marker.storage.view_root, &view)?;
         marker.storage.view_root.clone_from(&view);
@@ -330,7 +337,7 @@ pub(crate) fn retained_copy_storage(root: &Path) -> Result<Option<LocalPrivateSt
 pub(crate) fn retained_view(root: &Path, project_id: &str) -> Result<PathBuf, Error> {
     let marker = read_marker(root)?;
     validate_retained(&marker, project_id)?;
-    let view = platform::durable::canonical(root).map_err(|_| error("the retained project is unavailable"))?;
+    let view = platform::durable::canonical(root).map_err(|why| unread(why, "the retained project is unavailable"))?;
     if marker.storage.view_root != view { return Err(error("the retained execution marker names another project location")); }
     Ok(view)
 }
@@ -341,7 +348,7 @@ pub(crate) fn of_output(out_dir: &Path) -> Result<Option<Scope>, Error> {
     };
     let logical = crate::project::vault::logical(project);
     if !crate::project::vault::encrypted(&logical) {
-        let id = crate::project::vault::plain_project_id(&logical).ok_or_else(|| error("This project isn't open right now. Open it, then try again."))?;
+        let id = crate::project::vault::plain_project_id(&logical).ok_or_else(|| moved_away("This project isn't open right now. Open it, then try again."))?;
         return scope_for_project(&id, &logical).map(Some);
     }
     let view = crate::project::vault::resolve_path(&logical)?;
