@@ -862,7 +862,8 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
-        // An engine before cl-1607 refuses every run of a batch with a priority it doesn't know. `Batch` went to an idle machine (above).
+        // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
+        // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
         priority: priority.max(::api::machine::Priority::Normal),
         ..Default::default()
     };
