@@ -80,6 +80,11 @@ pub fn detect_total_host_ram_bytes() -> Option<u64> {
     }
 }
 
+/// The most that may be pinned on this machine: the same each time, whatever else is in its RAM. [`global_pinned_host_budget`] can be lower.
+pub fn most_pinned_host_bytes() -> u64 {
+    compute_host_cache_limit_bytes(platform::contain::host_memory::computer(), None) as u64
+}
+
 /// Pure check whether `admission_bytes` (live `MemAvailable`/cgroup minus OS reserve) allows
 /// pinning `bytes`.
 #[inline]
