@@ -662,6 +662,10 @@ fn a_projects_run_says_the_priority_its_machine_gave_it() {
         let plain = api.projects.open(&api, &plain).unwrap();
         let module = wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/echo.wat")).unwrap();
         api.machines.local_up().await.unwrap();
+        // `batch` goes to an engine that said it knows it.
+        while api.machines.live_frame("local").is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         for project in [&plain.id, &vault.id] {
             let hold = |bytes: &[u8]| crate::runs::files::hold_in(&api, project, bytes).unwrap();
             let member = tree::Member { length: module.len() as u64, sha256: hold(&module).to_string().replace("sha256:", ""), executable: false };
