@@ -1014,7 +1014,8 @@ fn resolve_megapixels_value(
     height: u32,
 ) -> Option<Value> {
     use api::interface::Type;
-    let raw_mp = (f64::from(width) * f64::from(height)) / 1_000_000.0;
+    // As the models count them: 2048 x 2048 is 4.
+    let raw_mp = (f64::from(width) * f64::from(height)) / strassen_media::BINARY_MEGAPIXEL;
     if !raw_mp.is_finite() || raw_mp <= 0.0 {
         return None;
     }
@@ -3180,13 +3181,19 @@ esac
         assert!(!h3_img.supports_comfyui_case("edit"));
         assert!(klein.comfyui_cells.is_empty());
 
-        // 7. Canvas max_mp clamping matches `cozy-model-catalog` (qwen-image-2 caps at 4.0 MP).
-        let qwen = find_model_spec("qwen-image-2").unwrap();
-        let mut huge_case = t2i.clone();
-        huge_case.width = Some(4096);
-        huge_case.height = Some(4096);
-        let qwen_huge = build_cozy_bench_payload(&qwen, &huge_case, &huge_case.prompt);
-        assert_eq!(qwen_huge["megapixels"], json!(4.0));
+        // 7. Our arm makes the size that the case asks of ComfyUI, up to the model's own limit.
+        for (id, asked, sent) in [
+            ("qwen-image-2", (1024, 1024), 1.0),
+            ("qwen-image-2", (2048, 2048), 4.0),
+            ("qwen-image-2", (4096, 4096), 16.0),
+            ("qwen-image-2", (8192, 8192), 16.0),
+            ("minimax-h3-image", (2048, 2048), 4.0),
+            ("p-h3-image", (2048, 2048), 4.0),
+        ] {
+            let case = PromptCase { width: Some(asked.0), height: Some(asked.1), ..t2i.clone() };
+            let payload = build_cozy_bench_payload(&find_model_spec(id).unwrap(), &case, &case.prompt);
+            assert_eq!(payload["megapixels"], json!(sent), "{id} {asked:?}");
+        }
 
         // 8. Text receipt output extraction handles `result.texts`, `result.text`, `result.prompt`,
         //    and export files without mistaking echoed top-level input `prompt` for output.
