@@ -2,7 +2,7 @@ import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { AUTO_TOOL, AUTO_TOOL_HINT, AUTO_TOOL_LABEL, findAutoTool, isAutoEligibleKind, isAutoTool } from "./autoRoute"
 import { CHARACTER_TOOL, EDIT, TEXT_TOOL } from "./controls"
 import { chatField } from "./chat"
-import { madeHere, namesItsPackage } from "./shown"
+import { madeHere, namesItsPackage, toolName } from "./shown"
 
 // A picture, a video or a sound comes in as a file dropped, or a tool that makes it; words come in as Text. There's no list of blank
 // boxes (Paul, 11-16: "if you want an image node, just drag an image on there, or drag an image tool on there").
@@ -63,6 +63,8 @@ export function operationOf(tool: Tool): Operation | null {
 export const modelLabel = (tool: Tool) => {
   if (tool.id === EDIT) return "Video Timeline"
   if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
+  // Its package's title says nothing of what it makes of the words: its box calls itself by both, too.
+  if (operationOf(tool) === "text_tool") return toolName(tool)
   const title = tool.package_title || tool.label
   if (operationOf(tool) !== "video" || !changes(tool) || !tool.label || title.toLowerCase().endsWith(tool.label.toLowerCase())) return title
   return namesItsPackage(tool) ? tool.label : `${title} ${tool.label}`
