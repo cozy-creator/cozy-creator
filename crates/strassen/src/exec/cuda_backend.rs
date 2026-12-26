@@ -2178,6 +2178,31 @@ impl LiveExecBackend {
         Ok(())
     }
 
+    /// The last thing before a run starts: page-locked RAM takes long to get, and a run that finds no room on the card is
+    /// tried again.
+    fn get_ram_for_outputs(&mut self, plan: &CompiledPlan, to_ram: Vec<ValId>) -> Result<(), ExecError> {
+        let lens: Vec<usize> = to_ram.iter().map(|val| plan.arena.value_slices[val].len as usize).collect();
+        #[cfg(feature = "cuda")]
+        let card = self.engine.cuda_inner().ok().map(|cuda| (cuda.driver_arc(), cuda.context_handle()));
+        #[cfg(feature = "cuda")]
+        let lock = |len: usize| {
+            // Locking takes 0.1 s a GiB, so whoever waits for the card goes first.
+            let waits = |gate: &Arc<StepYieldGate>| gate.is_yield_requested() || gate.is_clean_yield_requested();
+            let (driver, context) = card.as_ref().filter(|_| !self.yield_gate.as_ref().is_some_and(waits))?;
+            HostBytes::lock(driver, *context, len)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let lock = |_: usize| None;
+        let ram = self.tensor_store.ram_for(&lens, &lock).map_err(|err| err.measured_by(self))?;
+        #[cfg(feature = "cuda")]
+        if !ram.is_empty() {
+            let locked: usize = ram.iter().filter_map(|ram| ram.bytes.locked()).map(|locked| locked.len()).sum();
+            tracing::info!(locked_mib = locked >> 20, of_mib = lens.iter().sum::<usize>() >> 20, "page-locked RAM for what travels with blocks");
+        }
+        self.outputs_in_ram = to_ram.into_iter().zip(ram).collect();
+        Ok(())
+    }
+
     /// What tensors take on the card beside the plan of this run, or of the last one, whose own peak has what travels
     /// with its blocks.
     fn tensors_beside_plan(&self) -> u64 {
@@ -9617,32 +9642,13 @@ impl ExecBackend for LiveExecBackend {
             .filter(|id| output_bindings.get(id).copied() == Some(ExecOutputBinding::Device))
             .partition(|&id| plan.away(graph, id));
         self.outputs_in_ram.clear();
-        let lens: Vec<usize> = to_ram.iter().map(|val| plan.arena.value_slices[val].len as usize).collect();
-        #[cfg(feature = "cuda")]
-        let card = self.engine.cuda_inner().ok().map(|cuda| (cuda.driver_arc(), cuda.context_handle()));
-        #[cfg(feature = "cuda")]
-        let lock = |len: usize| {
-            // Locking takes 0.1 s a GiB, so whoever waits for the card goes first.
-            let waits = |gate: &Arc<StepYieldGate>| gate.is_yield_requested() || gate.is_clean_yield_requested();
-            let (driver, context) = card.as_ref().filter(|_| !self.yield_gate.as_ref().is_some_and(waits))?;
-            HostBytes::lock(driver, *context, len)
-        };
-        #[cfg(not(feature = "cuda"))]
-        let lock = |_: usize| None;
-        let ram = self.tensor_store.ram_for(&lens, &lock).map_err(|err| err.measured_by(self))?;
-        #[cfg(feature = "cuda")]
-        if !ram.is_empty() {
-            let locked: usize = ram.iter().filter_map(|ram| ram.bytes.locked()).map(|locked| locked.len()).sum();
-            tracing::info!(locked_mib = locked >> 20, of_mib = lens.iter().sum::<usize>() >> 20, "page-locked RAM for what travels with blocks");
-        }
-        self.outputs_in_ram = to_ram.into_iter().zip(ram).collect();
         if device_out_ids.is_empty() {
             #[cfg(feature = "cuda")]
             if let Some(state) = self.cuda_state.as_mut() {
                 state.prepared_outputs.clear();
             }
             self.cpu_prepared_outputs.clear();
-            return Ok(());
+            return self.get_ram_for_outputs(plan, to_ram);
         }
 
         let surviving_bytes =
@@ -9705,7 +9711,7 @@ impl ExecBackend for LiveExecBackend {
                 witness.at_ready = witness.count();
             }
             self.allocations_at_ready = self.stats.total_device_allocations;
-            return Ok(());
+            return self.get_ram_for_outputs(plan, to_ram);
         }
 
         self.cpu_prepared_outputs.clear();
@@ -9724,7 +9730,7 @@ impl ExecBackend for LiveExecBackend {
                 self.stats.total_device_allocations.saturating_add(1);
         }
         self.allocations_at_ready = self.stats.total_device_allocations;
-        Ok(())
+        self.get_ram_for_outputs(plan, to_ram)
     }
 
     fn allocations_since_ready(&self) -> u64 {

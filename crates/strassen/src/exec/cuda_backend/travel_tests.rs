@@ -125,6 +125,21 @@ fn a_blocks_inputs_and_outputs_go_where_its_weights_go() {
     assert_eq!(read(&mut be, &inputs), before);
 }
 
+/// Fails if a run gets RAM, which takes long, before it knows that the card has room.
+#[test]
+fn ram_for_outputs_comes_after_their_room_on_the_card() {
+    let [_, graph] = graphs("model");
+    let (mut be, inputs) = backend();
+    let plan = plans(&graph).pop().unwrap();
+    let outputs = bindings(&graph, &inputs).1;
+    be.config.oom_limit_bytes = Some(plan.peak_total_vram_bytes);
+    let refused = be.prepare_device_outputs(&graph, &plan, &outputs).unwrap_err();
+    assert!(!refused.lacks_ram() && be.outputs_in_ram.is_empty(), "{refused:?}");
+    be.config.oom_limit_bytes = None;
+    be.prepare_device_outputs(&graph, &plan, &outputs).unwrap();
+    assert_eq!(be.outputs_in_ram.len(), BLOCKS);
+}
+
 #[test]
 fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
     let [_, graph] = graphs("model");
