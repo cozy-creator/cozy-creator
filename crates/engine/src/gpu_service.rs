@@ -11697,8 +11697,8 @@ mod option_b_pool_tests {
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
         let flow = engine.accept_runs("u", vec![crate::journal::Accepting { id: "flow", digest: "sha256:flow", invocation: crate::journal::Invocation { gpus: 0, degree: 0, ..invocation.clone() }, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
         engine.with_journal(|j| { assert!(j.claim(&flow.id, 0)?); j.register_process(&flow.id, Birth::own()?)?; j.running(&flow.id, None) }).unwrap();
-        let own = r#"{"position":4,"stage":"character / denoising","total":8}"#;
-        engine.observe_progress(&flow.id, 4, own.into()).unwrap();
+        let own = r#"{"stage":"Generating the front view","step_ms":0.0}"#;
+        engine.observe_progress(&flow.id, 1, own.into()).unwrap();
         let picture = engine.accept_child("u", "flow/0", "sha256:picture", invocation.clone(), &flow, Some(crate::journal::PREPARING)).unwrap().0.id;
         engine.bind_prepared(&picture, crate::journal::Invocation { parent: flow.id.clone(), ..invocation }, "", Default::default(), None).unwrap();
         machine.comes_to(&picture, State::Running);
@@ -11716,7 +11716,7 @@ mod option_b_pool_tests {
         until("the question is in line", &|| machine.service.job(&engine.run_key(&question)).is_some());
         assert_eq!(says(), own);
         pause.send(()).unwrap();
-        until("the workflow says it's paused", &|| says().contains(r#""stage":"character / paused""#));
+        until("the workflow says it's paused", &|| says().contains(r#""stage":"paused""#));
         drop(answer);
         machine.comes_to(&question, State::Completed);
         until("the workflow says what it said before", &|| says() == own);

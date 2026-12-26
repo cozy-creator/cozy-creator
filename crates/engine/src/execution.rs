@@ -7229,8 +7229,9 @@ pub(crate) mod tests {
         let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
         let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
         engine.with_journal(|j| { assert!(j.claim(&root.id, 0)?); j.register_process(&root.id, Birth::own()?)?; j.running(&root.id, None) }).unwrap();
-        let own = json!({"stage": "character / denoising", "position": 4, "total": 8}).to_string();
-        engine.observe_progress(&root.id, 4, own.clone()).unwrap();
+        // As a character says it: it has no count of its own.
+        let own = json!({"stage": "Generating the front view", "step_ms": 0.0}).to_string();
+        engine.observe_progress(&root.id, 1, own.clone()).unwrap();
         // A call at work until its end is dropped.
         let calls = |id: &str, caller: &str| {
             let call = engine.accept_child("actor", id, "sha256:call", Invocation::default(), &engine.get(caller).unwrap(), None).unwrap().0.id;
@@ -7243,7 +7244,7 @@ pub(crate) mod tests {
             (call, end)
         };
         let says = || engine.get(&root.id).unwrap().progress.unwrap();
-        let paused = |said: &str| said.contains(r#""stage":"character / paused""#) && said.contains(r#""position":4"#);
+        let paused = |said: &str| said.contains(r#""stage":"paused""#);
         let comes_to_paused = || {
             let until = Instant::now() + std::time::Duration::from_secs(10);
             while !paused(&says()) {
