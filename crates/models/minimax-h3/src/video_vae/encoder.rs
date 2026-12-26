@@ -163,6 +163,10 @@ pub fn forward_h3_vae_encoder_clip<'g>(
     ops.permute(h, &[0, 4, 1, 2, 3])
 }
 
+async fn encode_on_card<'r>(req: &mut Request<'r>, slot: &str, cfg: &H3VaeEncoderConfig, x: &Tensor<'r>) -> Result<Tensor<'r>> {
+    Ok(req.compute(x, |ops, x| forward_h3_vae_encoder_clip(&ops.slot(slot)?, cfg, x)).await?)
+}
+
 async fn run_encoder_clip_untiled(
     req: &mut Request<'_>,
     slot: &str,
@@ -171,22 +175,14 @@ async fn run_encoder_clip_untiled(
     shape: [usize; 5],
     act_dtype: DType,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    let host_in = HostTensor::from_f32_as(data_f32, shape.to_vec(), act_dtype)?;
-    let x_dev = req.import(host_in).await?;
-    let slot_owned = slot.to_owned();
-    let out_dev = req
-        .compute(&x_dev, |ops, x| {
-            let scoped = ops.slot(&slot_owned)?;
-            forward_h3_vae_encoder_clip(&scoped, cfg, x)
-        })
-        .await?;
-    let out_host = req.readback(&out_dev).await?;
-    let out_sh: [usize; 5] = out_host
+    let x = req.import(HostTensor::from_f32_as(data_f32, shape.to_vec(), act_dtype)?).await?;
+    let out = encode_on_card(req, slot, cfg, &x).await?;
+    let out = req.readback(&out).await?;
+    let shape = out
         .shape()
         .try_into()
-        .map_err(|_| MinimaxH3Error::Geometry(format!("expected 5D moments, got {:?}", out_host.shape())))?;
-    let vals = out_host.to_f32()?;
-    Ok((vals, out_sh))
+        .map_err(|_| MinimaxH3Error::Geometry(format!("expected 5D moments, got {:?}", out.shape())))?;
+    Ok((out.to_f32()?, shape))
 }
 
 /// Encode one clip `[B, 3, T, H, W]` with optional spatial `256×256` tiling + linear ramp stitch.
@@ -228,34 +224,33 @@ pub async fn encode_h3_vae_clip_f32(
         }
     }
 
+    // The clip goes to the card once and one graph cuts it there. The graph that encodes is the same for every tile.
+    let clip = req.import(HostTensor::from_f32_as(ncthw, shape.to_vec(), act_dtype)?).await?;
+    let batch = if t == 1 && grid.all_tiles_same_size() { cfg.tile_batch_size } else { 1 };
+    let cut = req
+        .compute_many(&clip, |ops, clip| {
+            let tile = |&(ys, yl, xs, xl): &(usize, usize, usize, usize)| ops.slice(ops.slice(clip, 3, ys, yl)?, 4, xs, xl);
+            let together = |tiles: &[(usize, usize, usize, usize)]| match tiles {
+                [one] => tile(one),
+                _ => ops.concat(&tiles.iter().map(tile).collect::<AuthorResult<Vec<_>>>()?, 0),
+            };
+            tile_coords.chunks(batch).map(together).collect()
+        })
+        .await?;
+    drop(clip);
     let mut encoded_tiles: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(tile_coords.len());
-    if t == 1 && grid.all_tiles_same_size() && cfg.tile_batch_size > 1 {
-        for chunk in tile_coords.chunks(cfg.tile_batch_size) {
-            req.check_cancelled()?;
-            let mut extracted = Vec::with_capacity(chunk.len());
-            for &(ys, yl, xs, xl) in chunk {
-                let (yt, ysh) = slice_axis_f32(ncthw, &shape, 3, ys, yl)?;
-                extracted.push(slice_axis_f32(&yt, &ysh, 4, xs, xl)?);
-            }
-            let refs: Vec<(&[f32], &[usize])> =
-                extracted.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-            let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-            let bsh5: [usize; 5] = bsh.try_into().unwrap();
-            let (out_b, out_sh) =
-                run_encoder_clip_untiled(req, slot, cfg, &batched, bsh5, act_dtype).await?;
-            for i in 0..chunk.len() {
-                encoded_tiles.push(slice_axis_f32(&out_b, &out_sh, 0, i * b, b)?);
-            }
+    // Reading back a row at a time costs the card no wait worth naming, and a run that's stopped waits for no more than that.
+    for row in cut.chunks(grid.num_cols()) {
+        req.check_cancelled()?;
+        let mut encoded = Vec::with_capacity(row.len());
+        for tiles in row {
+            encoded.push(encode_on_card(req, slot, cfg, tiles).await?);
         }
-    } else {
-        for &(ys, yl, xs, xl) in &tile_coords {
-            req.check_cancelled()?;
-            let (yt, ysh) = slice_axis_f32(ncthw, &shape, 3, ys, yl)?;
-            let (tile, tsh) = slice_axis_f32(&yt, &ysh, 4, xs, xl)?;
-            let tsh5: [usize; 5] = tsh.try_into().unwrap();
-            let (out_t, out_sh) =
-                run_encoder_clip_untiled(req, slot, cfg, &tile, tsh5, act_dtype).await?;
-            encoded_tiles.push((out_t, out_sh.to_vec()));
+        for host in req.readback_many(&encoded.iter().collect::<Vec<_>>()).await? {
+            let (values, shape) = (host.to_f32()?, host.shape().to_vec());
+            for at in (0..shape[0]).step_by(b) {
+                encoded_tiles.push(slice_axis_f32(&values, &shape, 0, at, b)?);
+            }
         }
     }
 
