@@ -197,6 +197,24 @@ fn blocks_take_their_own_along_where_all_of_it_fits_only_by_the_count() {
         assert!(made == want && away > 0, "{away}");
     }
     assert!(!card.tensor_store().is_in_host_ram_tier(&idles).unwrap());
+    assert!(card.backend_mut().refused_beside.is_some(), "the next picture would try it again");
+}
+
+/// The count is on the safe side. Fails if one byte too few by it sends a step's inputs to RAM.
+#[test]
+fn all_of_it_is_tried_on_the_card_where_the_count_lacks_little() {
+    let [plain, graph] = graphs("model");
+    let graph = plain.with_in_place(graph.in_place).with_room_beside();
+    let limit = 5 << 20;
+    let (mut card, inputs) = session(64, limit, BLOCKS);
+    let want = step(&mut card, &graph, &inputs).unwrap().0;
+    let (mut card, inputs) = session(64, limit, BLOCKS);
+    let whole = ladder(&graph.clone().with_all_beside());
+    let ids = inputs.iter().map(DeviceTensorId::id).collect();
+    let kept = card.backend_mut().kept_bytes(&ids, &BTreeSet::new());
+    let kept = kept + crate::exec::executor::surviving_bytes(&graph, &bindings(&graph, &inputs).1);
+    card.backend_mut().uncounted = limit + 1 - whole.taken(whole.last()) - kept;
+    assert_eq!(step(&mut card, &graph, &inputs).unwrap(), (want, 0));
 }
 
 /// Fails if a step brings its inputs back from RAM though its blocks can take them along, or sends them there though they

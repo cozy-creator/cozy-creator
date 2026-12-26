@@ -609,6 +609,8 @@ struct Ways {
     /// The graph with all of that on the card for the whole run, and whether it runs so.
     on_card: Arc<OpGraph>,
     stays: bool,
+    /// The tensors beside its plan then.
+    kept: u64,
 }
 
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
@@ -2182,10 +2184,10 @@ impl AuthorSession {
             None => {
                 let began = std::time::Instant::now();
                 let on_card = Arc::new(graph.clone().with_all_beside());
-                let stays = self.can_stay(graph, &on_card, inputs, output_bindings)?;
+                let (stays, kept) = self.can_stay(graph, &on_card, inputs, output_bindings)?;
                 let asked_us = began.elapsed().as_micros() as u64;
                 tracing::info!(stays, asked_us, "whether all that blocks of a step read or make alone stays on the card");
-                Ways { on_card, stays }
+                Ways { on_card, stays, kept }
             }
         };
         let on_card = Arc::clone(&ways.on_card);
@@ -2199,6 +2201,9 @@ impl AuthorSession {
         let other = done.as_ref().is_err_and(|err| if ways.stays { err.lacks_room_on_card() } else { err.lacks_ram() });
         if other && let Err(err) = &done {
             tracing::info!(ways.stays, "what blocks of a step read or make alone had no room: {err}");
+            if ways.stays {
+                self.backend.refuse(ways.kept);
+            }
             ways.stays = !ways.stays;
             let again = run(self, ways.stays);
             // If neither has room, what the way with blocks lacked says more: it takes less of the card.
@@ -2212,32 +2217,37 @@ impl AuthorSession {
         done
     }
 
-    /// Whether all that travels in `graph` can be on the card for the whole run, as it is in `on_card`: if none of it is in
-    /// RAM, as bringing it back costs a step more than it gains, and all of it has room beside the smallest plan.
+    /// Whether all that travels in `graph` can be on the card for the whole run, as it is in `on_card`, and the tensors
+    /// beside its plan then: if none of it is in RAM, as bringing it back costs a step more than it gains, and all of it has
+    /// room beside the smallest plan. Where less than a block lacks by the count, only a try tells whether it does.
     fn can_stay(
         &mut self,
         graph: &OpGraph,
         on_card: &OpGraph,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
-    ) -> AuthorResult<bool> {
+    ) -> AuthorResult<(bool, u64)> {
         for val in graph.travels.keys() {
             if let Some(ExecInput::DeviceDirect(tensor)) = inputs.get(val)
                 && self.backend.tensor_store().is_in_host_ram_tier(tensor)?
             {
-                return Ok(false);
+                return Ok((false, 0));
             }
         }
         let compiled = match self.resolve_compiled(on_card) {
-            Err(err) if err.lacks_room_on_card() => return Ok(false),
+            Err(err) if err.lacks_room_on_card() => return Ok((false, 0)),
             compiled => compiled?.0,
         };
         // The room has left out already what whole pages take beyond the tensors that are there, but not beyond the new ones.
         let made = surviving_bytes(on_card, output_bindings);
         let made = if on_card.leaving.is_empty() { made } else { made.max(on_card.beside) };
-        let kept = self.backend.kept_bytes(&tensors_of(inputs), &BTreeSet::new());
-        let needs = compiled.ladder.taken(compiled.ladder.last()).saturating_add(kept).saturating_add(made);
-        Ok(self.backend.room().is_none_or(|room| needs <= room))
+        let kept = self.backend.kept_bytes(&tensors_of(inputs), &BTreeSet::new()).saturating_add(made);
+        let ladder = &compiled.ladder;
+        let needs = ladder.taken(ladder.last()).saturating_add(kept);
+        let room = self.backend.room().unwrap_or(u64::MAX);
+        let nearly = needs < room.saturating_add(ladder.largest_block());
+        tracing::info!(needs_mib = needs >> 20, room_mib = room >> 20, nearly, "room for all of it beside the smallest plan");
+        Ok((needs <= room || nearly && self.backend.refused_beside.is_none_or(|refused| kept < refused), kept))
     }
 
     fn execute_planned(
