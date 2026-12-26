@@ -2,6 +2,7 @@ import { type ClipboardEvent, type ReactNode, useEffect, useLayoutEffect, useMem
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
+import { plain } from "../panels/common"
 import { follow } from "../panels/follow"
 import { settled } from "../panels/runs/words"
 import { CopyButton } from "../ui/Copyable"
@@ -38,12 +39,14 @@ const CUT: Record<string, string> = {
   memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
 }
 
-/** What turn `id`'s run thinks before it answers, as it comes. Heard to the run's end: its answer comes on another stream, which can be ahead. */
-function useThinking(id: string | undefined, run: number | undefined): string | undefined {
+/** What turn `id`'s run thinks before it answers, as it comes, and what it last warned of, such as why it's slow. Heard to the run's
+ *  end: its answer comes on another stream, which can be ahead. */
+function useThinking(id: string | undefined, run: number | undefined): { thinking?: string; warning?: string } {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
   const [, heard] = useState(0)
+  const [warned, setWarned] = useState<{ id: string; warning: string }>()
   useEffect(() => {
     if (!id || run === undefined || !project) return
     const stop = new AbortController()
@@ -72,6 +75,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
         try { event = JSON.parse(data) as RunEvent } catch { return }
         if ("sequence_number" in event) after = Math.max(after, event.sequence_number)
         if (event.type === "run.completed" || event.type === "run.failed" || event.type === "run.canceled") ended = true
+        if (event.type === "run.log" && event.level === "warning") setWarned({ id, warning: plain(event.text) })
         if (event.type !== "reasoning_text.delta") return
         if (event.attempt !== attempt) {
           attempt = event.attempt
@@ -90,7 +94,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
       if (timer !== undefined) keep()
     }
   }, [client, store, project, id, run])
-  return id ? store.thoughtOf(id) : undefined
+  return { thinking: id && store.thoughtOf(id), warning: warned?.id === id ? warned?.warning : undefined }
 }
 
 /** `words` laid out as JSON when they are, else as they are. */
@@ -273,7 +277,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
   if (now !== undefined) spoken.current.words = now
   const words = spoken.current.words
-  const thinking = useThinking(live?.id, live?.run)
+  const { thinking, warning } = useThinking(live?.id, live?.run)
 
   // What has landed is its version's from here.
   useEffect(() => {
@@ -486,6 +490,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
                 {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && warning && <p className="chat-note" role="status">{warning}</p>}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
