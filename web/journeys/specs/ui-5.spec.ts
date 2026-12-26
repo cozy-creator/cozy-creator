@@ -383,6 +383,14 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
     runCozy(["apply", "-f", "-"], proj.projectDir, ["one", "two", "theirs"].map((name) => `${name}:\n  kind: image\n  takes:\n    - file: ${picture(name)}\n`).join(""))
     write(["one", "two"])
     await page.addInitScript(() => {
+      const drags: unknown[] = ((window as unknown as { drags: unknown[] }).drags = [])
+      for (const type of ["dragenter", "dragover", "dragleave", "drop", "dragend"])
+        window.addEventListener(type, (event) => {
+          const { target, dataTransfer, clientX, clientY } = event as DragEvent, at = Math.round(performance.now())
+          const said = { type, at, on: (target as HTMLElement)?.className?.toString().slice(0, 60), x: Math.round(clientX), y: Math.round(clientY), effect: "", taken: false, long: 0 }
+          drags.push(said)
+          setTimeout(() => Object.assign(said, { taken: event.defaultPrevented, effect: dataTransfer?.dropEffect, long: Math.round(performance.now() - at) }))
+        }, true)
       const own = window.fetch, late: Late = { hold: null, waiting: [] }
       Object.assign(window, { lateSends: late })
       const wait = () => new Promise<void>((go) => late.waiting.push(go))
@@ -426,9 +434,24 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
       const last = page.locator(".tl-clip").last(), file = picture(name)
       await point(last)
       const { x, y, width, height } = (await last.boundingBox())!
-      for (const type of ["dragEnter", "dragOver", "drop"] as const)
+      const sent: string[] = [], t0 = Date.now()
+      const send = async (type: "dragEnter" | "dragOver" | "drop") => {
         await files.send("Input.dispatchDragEvent", { type, x: x + width * 0.8, y: y + height / 2, data: { items: [], files: [file], dragOperationsMask: 1 } })
-      await expect(clip(name)).toBeVisible()
+        sent.push(`${type} answered ${Date.now() - t0}`)
+      }
+      for (const type of ["dragEnter", "dragOver", "drop"] as const) await send(type)
+      try {
+        await expect(clip(name)).toBeVisible()
+      } catch (error) {
+        const heard = () => page.evaluate(() => (window as unknown as { drags: unknown[] }).drags.slice(-8))
+        console.log(`NODROP ${name} sent ${sent} heard ${JSON.stringify(await heard())}`)
+        await send("dragOver")
+        await page.waitForTimeout(300)
+        await send("drop")
+        await page.waitForTimeout(1500)
+        console.log(`NODROP ${name} let go once more: there ${await clip(name).count()} heard ${JSON.stringify(await heard())}`)
+        throw error
+      }
     }
     /** Each change of the clip `name`, just dropped behind `was`, and the clips there are then. */
     const changes: Record<string, (name: string, was: string[]) => Promise<string[]>> = {
