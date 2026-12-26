@@ -1337,7 +1337,7 @@ fn build_qwen2_layout(
     is_staged: bool,
 ) -> strassen_model::Result<(Qwen2ResolvedLayout, ImageDitPrepareSummary)> {
     validate_megapixels(f.megapixels)?;
-    // From two pictures of one person it draws two people, whatever the prompt says of them (cm-016).
+    // It draws a person once for each picture of them, unless the prompt gives each person a place (cm-016).
     f.body_sheets = join_character_sheets(&mut f.prompt);
     let (prompt_text, mut references, edit) =
         take_edit_references(std::mem::take(&mut f.prompt), "Qwen-Image 2.1", QWEN2_MAX_REFERENCES)?;
