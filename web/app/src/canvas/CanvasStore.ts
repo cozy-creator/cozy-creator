@@ -144,7 +144,7 @@ import {
   wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
-import { edits, endTrimmed, mergeValue, proseIn, same, wordsChanged } from "./words"
+import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -5050,7 +5050,14 @@ export class CanvasStore {
       if (same(said, base.value) || !heads.length) continue
       if (curDrafts && field in curDrafts) {
         nextDrafts ??= { ...curDrafts }
-        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said)
+        let two = false
+        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said, (was, ours, theirs) => {
+          const made = mergedOf(was, ours, theirs)
+          two ||= typeof made === "object"
+          return made === "letters" ? merge(was, ours, theirs) : made === "other" ? theirs : ours
+        })
+        // Of two texts, what's typed stays, and goes on the heads it was written on: only so can Calcifer tell that another one came (crdt.rs `typed`).
+        if (two) continue
       }
       Object.assign(base, { value: said, heads })
     }
