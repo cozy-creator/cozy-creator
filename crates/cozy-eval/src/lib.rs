@@ -1,15 +1,9 @@
 //! Native zero-Python Rust model quality evaluation harness for Cozy (`crates/cozy-eval`).
 //!
-//! Designed from first principles around three core workflows:
-//! 1. **Sanity checking & release qualification**: catching broken pipelines, missing edit/control
-//!    LoRAs, prompt-following collapse, verbatim-copy collapse, and runtime/quantization regressions.
-//! 2. **Fine-tuning & LoRA evaluation**: comparing base vs. candidate LoRA/fine-tune checkpoints
-//!    and multi-step checkpoint sweeps (`step_500`, `step_1000`, `step_2000`, ...) to measure
-//!    identity/style gain against prompt adherence and diversity (Pareto / overfitting / collapse).
-//! 3. **Training new models**: checkpoint-series trajectory analysis ([`EvalSeries`]), strict lane
-//!    separation ([`EvalLane::PairedParity`] vs. [`EvalLane::QualityBenchmark`] vs.
-//!    [`EvalLane::TrainingTrajectory`]), immutable protocol stamping ([`EvalProtocol`]), null
-//!    controls, and an extensible [`Metric`] / [`MetricRegistry`] surface.
+//! Catches broken pipelines, ignored edits, prompt-following collapse and runtime or quantization
+//! regressions, and compares base with candidate checkpoints: every report carries its
+//! [`EvalProtocol`] and one lane ([`EvalLane::PairedParity`], [`EvalLane::QualityBenchmark`] or
+//! [`EvalLane::TrainingTrajectory`]), so unlike runs are not compared as equals.
 //!
 //! Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
 
@@ -100,6 +94,7 @@ pub use manifest::{
     primary_video_model_names, resolve_hub_dataset, resolve_hub_dataset_with_calcifer,
     verify_file_sha256, verify_suite_references,
 };
+pub use metrics::CPU_METRIC_IMPLS;
 pub use metrics::clip::{
     CLIP_IMAGE_MEAN, CLIP_IMAGE_STD, CLIP_LAYER_NORM_EPS, ClipActivation, ClipVisionConfig,
     MAX_CLIP_SAFETENSORS_BYTES, NativeClipScorer, clip_cosine_similarity,
@@ -111,75 +106,57 @@ pub use metrics::dinov2::{
     NativeDinov2Scorer, dinov2_shortest_edge_resize_hw, interpolate_dinov2_pos_embeddings,
     preprocess_dinov2_image_rgb_u8,
 };
-pub use metrics::edit_probe::{
-    AlignmentEstimate, BLUR_SHARPNESS_RATIO_THRESHOLD, COPY_PASTE_DELTA_E_THRESHOLD,
-    COPY_PASTE_SSIM_THRESHOLD, CopyPasteCheckSummary, DEFAULT_COARSE_MAX_SIDE,
-    DEFAULT_PROBE_MAX_SIDE, EditProbeConfig, EditProbeReport, ReferenceComparison, SharpnessReport,
-    UNCHANGED_DELTA_E_THRESHOLD, UnchangedRegionStats, cie76_delta_e, compute_lab_delta_e_stats,
-    estimate_global_alignment, probe_copy_paste_against_refs, render_edit_probe_markdown,
-    run_edit_probe, srgb_u8_to_cie_lab, warp_output_to_source_grid,
-};
+pub use metrics::edit_probe::{cie76_delta_e, srgb_u8_to_cie_lab, verbatim_input_copy};
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
     PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
 };
 pub use metrics::similarity::{
-    ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
-    SubjectSimilarityScorer, compute_set_diversity, cosine_similarity_f64, dhash_64,
-    perceptual_hash_similarity, rgb_histogram_similarity,
+    ColorHistogramScorer, PairwiseDiversityReport, SubjectSimilarityScorer, cosine_similarity_f64,
+    dhash_64, perceptual_hash_similarity, rgb_histogram_similarity,
 };
 pub use metrics::ssim::{
-    CopyPasteConfig, CopyPasteReport, DEFAULT_SSIM_SIGMA, DEFAULT_SSIM_WINDOW, ImageSignalMetric,
-    ImageSignalStats, SsimMetric, compute_copy_paste_report, compute_image_signal_stats,
-    compute_ms_ssim_luma, compute_psnr, compute_ssim_luma, compute_ssim_rgb,
-    edge_preservation_diff,
+    CopyPasteConfig, CopyPasteReport, DEFAULT_SSIM_SIGMA, DEFAULT_SSIM_WINDOW, ImageSignalStats,
+    compute_copy_paste_report, compute_image_signal_stats, compute_ms_ssim_luma, compute_psnr,
+    compute_ssim_luma, compute_ssim_rgb, edge_preservation_diff,
 };
 pub use metrics::video::{
-    AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData,
-    STATIC_VIDEO_MOTION_THRESHOLD, VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig,
-    VideoExtractionOutcome, VideoFaceIdReport, VideoMotionMetrics, VideoProbeInfo,
-    VideoQualityMetrics, compute_audio_metrics, compute_audio_metrics_with_channels,
-    compute_video_face_id_consistency, compute_video_face_id_consistency_multi_ref,
-    compute_video_face_id_report, compute_video_face_id_report_multi_ref,
-    compute_video_frame_metrics, compute_video_motion_amplitude, evaluate_video_file,
-    extract_video_data, probe_video_file, render_filmstrip, save_filmstrip_png,
+    AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData, STATIC_VIDEO_MOTION_THRESHOLD,
+    VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, VideoExtractionOutcome, VideoFaceIdReport,
+    VideoMotionMetrics, VideoProbeInfo, VideoQualityMetrics, compute_audio_metrics_with_channels,
+    compute_video_face_id_report_multi_ref, compute_video_frame_metrics,
+    compute_video_motion_amplitude, evaluate_video_file, extract_video_data, probe_video_file,
+    render_filmstrip, save_filmstrip_png,
 };
 pub use metrics::vlm_judge::{
     DEFAULT_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_RETRIES, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
     HttpVlmJudge, MAX_VLM_BATCH_SIZE, PairwiseChoice, PairwiseVerdict, ScoredWithComponents,
     VLM_JUDGE_UNAVAILABLE, VieScore, VieScoreJudge, VlmAestheticRubricScore, VlmBatchItem,
     VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest, VlmRewardRubricScore, VlmRubricPreset,
-    build_pairwise_prompt, build_pairwise_prompt_with_refs, build_rubric_prompt,
-    build_rubric_prompt_with_refs, build_viescore_prompt, build_viescore_prompt_with_refs,
-    build_vlm_aesthetic_rubric_prompt, build_vlm_aesthetic_rubric_prompt_with_refs,
-    build_vlm_reward_rubric_prompt, build_vlm_reward_rubric_prompt_with_refs,
+    build_pairwise_prompt_with_refs, build_rubric_prompt_with_refs, build_viescore_prompt_with_refs,
+    build_vlm_aesthetic_rubric_prompt_with_refs, build_vlm_reward_rubric_prompt_with_refs,
     is_scene_reference_item, normalize_pair_for_arena, parse_pairwise_verdict,
-    parse_rubric_response, parse_rubric_response_with_components, parse_viescore_response,
+    parse_rubric_response_with_components, parse_viescore_response,
     parse_vlm_aesthetic_rubric_response, parse_vlm_reward_rubric_response, strip_think_blocks,
 };
-pub use metrics::{
-    Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
-};
 pub use protocols::{
-    DpgItemResult, DpgNodeResult, DpgProtocolSummary,
-    EvalProtocolMode, GEditCategoryScore, GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES,
-    GenEvalCategoryStats, GenEvalConstraintResult, GenEvalItemResult, GenEvalProtocolSummary,
-    MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult, OcrProtocolSummary, OcrTargetScore,
-    ProtocolReports, VBENCH2_PROXY_PROTOCOL_NOTE, VBench2ProtocolSummary, aggregate_dpg_protocol,
-    aggregate_gedit_protocol,
+    DpgItemResult, DpgNodeResult, DpgProtocolSummary, EvalProtocolMode, GEditCategoryScore,
+    GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES, GenEvalCategoryStats, GenEvalConstraintResult,
+    GenEvalItemResult, GenEvalProtocolSummary, MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult,
+    OcrProtocolSummary, OcrTargetScore, ProtocolReports, VBENCH2_PROXY_PROTOCOL_NOTE,
+    VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
     aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
-    build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt,
-    compute_protocol_reports, dpg_expected_count, dpg_expected_yes, effective_expected_text,
-    evaluate_dpg_dependency_graph, evaluate_geneval_results,
-    extract_quoted_text, format_dpg_question_for_vqa, grade_dpg_item,
+    build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt, compute_protocol_reports,
+    dpg_expected_count, dpg_expected_yes, effective_expected_text, evaluate_dpg_dependency_graph,
+    evaluate_geneval_results, extract_quoted_text, format_dpg_question_for_vqa, grade_dpg_item,
     grade_geneval_item, grade_ocr_item, grade_ocr_with_targets, is_counting_dpg_question,
-    levenshtein_distance, normalize_ocr_text, normalized_levenshtein_similarity,
-    parse_dpg_vqa_response, parse_expected_count, parse_geneval_response,
-    parse_ocr_response, parse_protocol_modes, resolve_dpg_questions, score_ocr_targets,
+    levenshtein_distance, normalize_ocr_text, parse_dpg_vqa_response, parse_expected_count,
+    parse_geneval_response, parse_ocr_response, parse_protocol_modes, resolve_dpg_questions,
+    score_ocr_targets,
 };
 pub use report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_null_control_markdown, render_trajectory_markdown, save_json_report,
+    save_json_report,
 };
 pub use runner::{
     CheckpointTarget, RunLog, RunRecord, RunStatus, RunnerConfig, build_cozy_command,
@@ -191,10 +168,8 @@ pub use sheet::{
     render_model_track_sheet,
 };
 pub use validity::{
-    CheckpointPoint, ComparisonConfig, ComparisonReport, EvalProtocol, EvalSeries, FailureFlag,
-    GateThresholds, GateVerdict, ItemEvalScore, MAX_BLANK_FRAME_RATIO, MetricDelta, MetricStats,
-    ModelAggregate, NullControlReport, PRESERVATION_GATE_MIN_VLM_SC, TrackAggregate,
-    TrajectoryAlert,
-    TrajectoryReport, Verdict, aggregate_report, analyze_trajectory, compare_reports,
-    evaluate_gate, measure_null_control, passes_preservation_gate, validate_lane_for_changes,
+    ComparisonConfig, ComparisonReport, EvalProtocol, FailureFlag, GateThresholds, GateVerdict,
+    ItemEvalScore, MAX_BLANK_FRAME_RATIO, MetricDelta, MetricStats, ModelAggregate,
+    PRESERVATION_GATE_MIN_VLM_SC, TrackAggregate, Verdict, aggregate_report, compare_reports,
+    evaluate_gate, passes_preservation_gate, validate_lane_for_changes,
 };

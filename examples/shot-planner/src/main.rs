@@ -63,8 +63,10 @@ struct Args {
     /// or `reference` (Akatz `<Video 1>` + `<Audio 1>` reference).
     #[arg(long, value_enum, default_value_t = VideoMode::Edit)]
     mode: VideoMode,
-    /// Target MiniMax-H3 audio policy (`original` = keep source audio without generating new audio,
-    /// `generate` = synthesize synchronized audio, `mute` = video-only).
+    /// Target MiniMax-H3 audio policy (`original` = hear_source_audio=true, generate_audio=false;
+    /// `resync` = hear_source_audio=true, generate_audio=true;
+    /// `generate` = hear_source_audio=false, generate_audio=true;
+    /// `mute` = hear_source_audio=false, generate_audio=false).
     #[arg(long, value_enum, default_value_t = AudioPlanMode::Original)]
     audio: AudioPlanMode,
     /// Prompt format written into `video_timeline.generate[].prompt` (`h3-six-section` or `concise`).
@@ -689,6 +691,8 @@ fn run(args: Args) -> Result<Value, String> {
         "has_unresolved_review_shots": planned.has_unresolved_review_shots,
         "mode": args.mode,
         "audio": args.audio,
+        "hear_source_audio": args.audio.hear_source_audio(),
+        "generate_audio": args.audio.generate_audio(),
         "prompt_format": args.prompt_format,
         "ref_layout": args.ref_layout,
         "source": source_meta,
@@ -1192,7 +1196,7 @@ mod tests {
             })),
         )];
 
-        // 1. `--mode reference --audio generate` over a with-audio source (`<Video 1>` + `<Audio 1>` + `audio reuse`
+        // 1. `--mode reference --audio resync` over a with-audio source (`<Video 1>` + `<Audio 1>` + `audio reuse`
         //    in direct h3_prompt; `video_timeline` span STILL targets `_/minimax-h3/edit`, so ZERO `<Video 1>`/`<Audio 1>`/`<Edit:Video>`!)
         let ref_plan = build_timeline_plan(
             Rate { num: 24, den: 1 },
@@ -1206,7 +1210,7 @@ mod tests {
                 h3: H3PromptOptions {
                     mode: VideoMode::Reference,
                     ref_layout: RefLayout::Sheets,
-                    audio: AudioPlanMode::Generate,
+                    audio: AudioPlanMode::Resync,
                     source_has_audio: true,
                 },
                 prompt_format: PromptFormat::H3SixSection,
@@ -1285,6 +1289,31 @@ mod tests {
         assert!(!edit_h3.contains("lip movement"));
         assert!(edit_h3.contains("overall_soundscape:\nN/A"));
         assert!(edit_h3.contains("non_diegetic_music:\nN/A"));
+
+        // 2b. `--audio generate` (Q4: hear_source_audio=false, generate_audio=true) must NOT emit
+        //     `overall_soundscape: N/A` (which would suppress generated sound!).
+        let gen_audio_plan = build_timeline_plan(
+            Rate { num: 24, den: 1 },
+            362,
+            SAMPLE_SHA.into(),
+            None,
+            &validated,
+            &studio_shot,
+            studio_report.clone(),
+            PlanBuildOptions {
+                h3: H3PromptOptions {
+                    mode: VideoMode::Edit,
+                    ref_layout: RefLayout::Portrait,
+                    audio: AudioPlanMode::Generate,
+                    source_has_audio: true,
+                },
+                prompt_format: PromptFormat::H3SixSection,
+            },
+        )
+        .unwrap();
+        let gen_audio_h3 = gen_audio_plan.shots[0].h3_prompt.as_deref().unwrap();
+        assert!(!gen_audio_h3.contains("overall_soundscape:\nN/A"));
+        assert!(!gen_audio_h3.contains("audio reuse"));
         assert!(edit_h3.contains("<Picture 1>"));
         assert!(!edit_h3.contains("<Picture 2>"));
         let edit_span = &edit_plan.video_timeline.generate[0].prompt;

@@ -123,7 +123,6 @@ impl Asking {
 #[derive(Debug)]
 pub(crate) struct BoxRewrite {
     pub(crate) prompt: String,
-    pub(crate) rewriter_label: Option<String>,
     pub(crate) latency: Duration,
 }
 
@@ -182,7 +181,7 @@ impl CalciferProject {
         let said: Value = serde_json::from_str(&said).map_err(|e| EvalError::Runner(format!("invalid Calcifer rewrite JSON: {e}")))?;
         let text = |field: &str| said.get(field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
         match (text("status").as_deref(), text("prompt")) {
-            (Some("enhanced" | "cached"), Some(prompt)) => Ok(BoxRewrite { prompt, rewriter_label: text("rewriter_label"), latency }),
+            (Some("enhanced" | "cached"), Some(prompt)) => Ok(BoxRewrite { prompt, latency }),
             (status, _) => Err(EvalError::Runner(format!(
                 "Calcifer rewrote nothing ({}): {}",
                 status.unwrap_or("no status"),

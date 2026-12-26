@@ -707,3 +707,113 @@ async fn asking_whether_a_folder_is_encrypted_leaves_a_backup_alone() {
     serving.abort();
     off(&api).await;
 }
+
+/// `/v1/project-files/<name>?project=<named>`, as a client asks.
+fn asks(api: &Arc<Api>, named: &str, name: &str) -> (State<Arc<Api>>, Query<crate::runs::files::UploadScope>, Path<String>) {
+    (State(api.clone()), Query::try_from_uri(&format!("/?project={named}").parse().unwrap()).unwrap(), Path(name.to_owned()))
+}
+
+/// The first half of `said` sent to the project `named` and held there, by a client that has yet to send the rest.
+async fn half_sent(api: &Arc<Api>, named: &str, said: &'static str) -> (tokio::sync::mpsc::Sender<axum::body::Bytes>, tokio::task::JoinHandle<Result<StatusCode, Error>>) {
+    use futures_util::StreamExt as _;
+    let name = ::api::ids::Digest::of(said.as_bytes()).to_string();
+    let (client, mut sent) = tokio::sync::mpsc::channel::<axum::body::Bytes>(1);
+    let body = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |cx| sent.poll_recv(cx)).map(Ok::<_, std::io::Error>));
+    let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_LENGTH, said.len().into())]);
+    let (state, scope, path) = asks(api, named, &name);
+    let answer = tokio::spawn(async move { crate::runs::files::project_put(state, scope, path, headers, body).await.map(|answer| answer.status()).map_err(|refused| refused.0) });
+    client.send(said[..said.len() / 2].into()).await.unwrap();
+    let began = Instant::now();
+    loop {
+        let (state, scope, path) = asks(api, named, &name);
+        let held = crate::runs::files::project_head(state, scope, path).await.map_err(|refused| refused.0).unwrap();
+        if held.headers()[::api::machine::HELD] == format!("0-{}", said.len() / 2 - 1) { return (client, answer) }
+        assert!(began.elapsed().as_secs() < 30, "its first half never landed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn sent_to(root: &FsPath, said: &str) -> Option<Vec<u8>> {
+    crate::runs::files::held_for(root, &::api::ids::Digest::of(said.as_bytes())).map(|held| std::fs::read(held).unwrap())
+}
+
+/// Moved by hand after files were sent to it, and back while one is: nothing of it stays open where it was. A file on its way goes on where
+/// the project is, or, if it isn't open there yet or its start isn't there, its sender is told and sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_are_sent_to_a_project_where_it_is_now() {
+    let ours = |at: &FsPath| tensorfs::store::StoreWriter::open_exclusive(at.join(".vault-uploads")).is_err();
+    for how in ["opened", "looked", "unnoticed", "copied"] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("sent-to-{how}");
+        let root = project(&temp.path().join("film"), &id);
+        let api = computer(temp.path());
+        api.projects.open(&api, &root).unwrap();
+        crate::runs::files::hold_in(&api, &id, b"sent before").unwrap();
+        let moved = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &moved).unwrap();
+        assert!(ours(&moved));
+        if how == "looked" { api.calcifer.at_rest(0).unwrap(); } else { api.projects.open(&api, &moved).unwrap(); }
+        until(|| !ours(&moved)).await;
+        api.projects.open(&api, &moved).unwrap();
+        let busy = tensorfs::store::StoreWriter::open_exclusive(moved.join(".vault-uploads")).unwrap();
+        let refused = crate::runs::files::hold_in(&api, &id, b"sent after").unwrap_err();
+        assert!(refused.code == "file_held" && refused.transient(), "{refused:?}");
+        let (state, scope, name) = asks(&api, &id, &::api::ids::Digest::of(b"sent before").to_string());
+        assert_eq!(crate::runs::files::project_head(state, scope, name).await.unwrap().status(), StatusCode::NOT_FOUND);
+        drop(busy);
+        crate::runs::files::hold_in(&api, &id, b"sent after").unwrap();
+        assert!(!root.exists(), "nothing is written where it was");
+
+        let said = "sent as it moved";
+        let (client, answer) = half_sent(&api, "elsewhere", said).await;
+        std::fs::rename(&moved, &root).unwrap();
+        // Copied to another drive before what was sent last.
+        if how == "copied" { std::fs::remove_dir_all(root.join(".vault-uploads/tmp")).unwrap(); }
+        match how {
+            "opened" | "copied" => { api.projects.open(&api, &root).unwrap(); }
+            "looked" => { api.calcifer.at_rest(0).unwrap(); }
+            _ => {}
+        }
+        // Refused already if it was looked for.
+        let _ = client.send(said[said.len() / 2..].into()).await;
+        drop(client);
+        let answer = answer.await.unwrap();
+        if how == "opened" {
+            assert_eq!(answer.unwrap(), StatusCode::CREATED);
+        } else {
+            assert_eq!(answer.unwrap_err().code, if how == "copied" { "file_held" } else { "project_unknown" }, "{how}");
+            if how != "copied" { until(|| !ours(&root)).await; }
+            api.projects.open(&api, &root).unwrap();
+            let (state, scope, name) = asks(&api, &id, &::api::ids::Digest::of(said.as_bytes()).to_string());
+            let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_LENGTH, said.len().into())]);
+            assert!(crate::runs::files::project_put(state, scope, name, headers, said.into()).await.unwrap().status().is_success(), "{how}");
+        }
+        for said in ["sent before", "sent after", said] { assert_eq!(sent_to(&root, said).as_deref(), Some(said.as_bytes()), "{how}"); }
+        assert!(!moved.exists(), "nothing is written where it was");
+        off(&api).await;
+    }
+}
+
+/// A copy is put where a project was, and the project stays beside it: files reach both, whichever opens first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_are_sent_to_a_moved_project_and_to_the_copy_in_its_place() {
+    for moved_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("sent-to-both-{moved_first}");
+        let root = project(&temp.path().join("film"), &id);
+        let api = computer(temp.path());
+        api.projects.open(&api, &root).unwrap();
+        crate::runs::files::hold_in(&api, &id, b"sent before").unwrap();
+        // It closes.
+        api.projects.lingering.lock().unwrap().clear();
+        let aside = root.with_file_name("film-old");
+        std::fs::rename(&root, &aside).unwrap();
+        copy(&aside, &root);
+        for at in if moved_first { [&aside, &root] } else { [&root, &aside] } {
+            let open = api.projects.open(&api, at).unwrap();
+            until(|| crate::runs::files::hold_in(&api, &open.id, b"sent after").is_ok()).await;
+            assert_eq!(sent_to(at, "sent after").as_deref(), Some(&b"sent after"[..]));
+        }
+        off(&api).await;
+    }
+}

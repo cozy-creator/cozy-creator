@@ -89,6 +89,8 @@ struct Held {
     /// The upcoming jobs' rows: the id their machine's downloads name, what it's for as the text names it, and the job's key (cl-967).
     ahead: Vec<(RunId, String, String, Ahead)>,
     said: Vec<Said>,
+    /// How many of `said` were before a take went elsewhere: said again if they're so there (cl-1676).
+    past: usize,
     errors: Vec<Error>,
     /// How the walk ended, once it has.
     end: Option<Ended>,
@@ -402,6 +404,12 @@ impl Jobs {
         held.ended.iter().filter(|job| name_key(&job.asset) == name_key(to)).cloned().collect()
     }
 
+    /// Every warning is said once more if it's so again.
+    pub(crate) fn say_anew(&self) {
+        let mut held = self.held.lock().expect("jobs lock");
+        held.past = held.said.len();
+    }
+
     /// Whether `asset` has said `message` already; it has now.
     pub(crate) fn warned(&self, asset: &str, message: &str) -> bool {
         !self.held.lock().expect("jobs lock").warned.insert((asset.to_owned(), message.to_owned()))
@@ -541,7 +549,7 @@ const CANCELED: &str = "canceled";
 impl Held {
     /// `message` said once, naming each asset whose it is: whether that changed what's said.
     fn warn(&mut self, message: String, name: Option<String>) -> bool {
-        match self.said.iter_mut().find(|said| said.level == NoteLevel::Warning && said.message == message) {
+        match self.said.iter_mut().skip(self.past).find(|said| said.level == NoteLevel::Warning && said.message == message) {
             Some(said) => match name.filter(|name| !said.names.contains(name)) {
                 Some(name) => {
                     said.names.push(name);

@@ -923,6 +923,13 @@ pub(crate) struct Ask {
     pub order: Option<crate::rentals::RenderOrder>,
 }
 
+impl Ask {
+    /// Where job `key` of it goes.
+    pub(crate) fn goes(&self, key: &str) -> &Target {
+        self.takes.iter().find(|take| take.key == key).map_or(&self.target, |take| &take.target)
+    }
+}
+
 fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
     *n == T::default()
 }
@@ -4188,6 +4195,32 @@ mod audit_tests {
             .unwrap();
         assert!(wrote);
         assert_eq!(std::fs::read(&ro_at).unwrap(), ro_payload);
+    }
+
+    /// A file that comes from its machine changes no document, and takes its row away.
+    #[test]
+    fn a_version_from_before_a_file_came_is_the_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("film");
+        std::fs::create_dir(&root).unwrap();
+        let folder = init_project(&root);
+        let landed = dir.path().join("landed.txt");
+        std::fs::write(&landed, b"what the render made").unwrap();
+        let sha = hash(&landed).unwrap();
+        folder.update_lock(|lock| {
+            lock.asset_mut("shot", "text").versions.push(Version { number: 1, run: Some(7), files: Files::from([("text".into(), sha.clone())]), ..Default::default() });
+        }).unwrap();
+        folder.stays(&sha, "m1", 20).unwrap();
+        let copied = |to: &str| {
+            let to = dir.path().join(to);
+            rusqlite::Connection::open(root.join("project.db")).unwrap().execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
+            to
+        };
+        let before = copied("before.db");
+        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().1.is_none());
+        let after = copied("after.db");
+        let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
+        assert!(newer(&after, &before) && !newer(&before, &after));
     }
 
     #[test]

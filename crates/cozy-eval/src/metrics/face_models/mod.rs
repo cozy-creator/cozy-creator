@@ -16,7 +16,7 @@ mod matcher;
 mod yunet;
 
 pub use align::{
-    ARCFACE_112_TEMPLATE, AlignTemplate, AlignedFace, SimilarityTransform,
+    ARCFACE_112_TEMPLATE, AlignTemplate, SimilarityTransform,
     estimate_similarity_transform, warp_affine_rgb_bilinear, warp_face_align,
 };
 pub use arcface::{

@@ -23,7 +23,7 @@ pub(crate) const WORK_PER_SIGN: u64 = 20_000_000_000_000;
 const WORK_PER_BYTE: u64 = WORK_PER_SIGN / 2_000_000_000;
 
 /// How often who waits looks for new ones.
-const LOOK_EVERY: Duration = Duration::from_secs(1);
+pub const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Where a graph gives its signs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +130,7 @@ impl Signs {
     /// Calls `told` when there are new signs, on a thread of its own, until `run` is over. Several between two looks count as one.
     ///
     /// A sign doesn't say whose it is: it counts for everyone who listens on this engine. That is right only as long as one run at a time
-    /// computes on it, since another's signs would hide that this one hangs.
+    /// computes on it, or those that do take turns in one worker, as chats do: another's signs would hide that this one hangs.
     pub fn with<T>(&self, told: impl Fn() + Send, run: impl FnOnce() -> T) -> T {
         struct Over<'a>(&'a Mutex<bool>, &'a Condvar);
         impl Drop for Over<'_> {

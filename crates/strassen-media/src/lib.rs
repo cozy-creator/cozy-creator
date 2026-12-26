@@ -136,6 +136,7 @@ pub use mux::{
     crossfade_video_frames_rgb8, detect_shot_cuts, detect_shot_cuts_with_config,
     ffmpeg_version_supports_fps_mode, find_shot_cut_near, nearest_shot_cut, parse_ffmpeg_version,
     splice_audio_crossfade_stereo_f32, splice_audio_waveform, try_decode_wav_stereo_f32,
+    try_decode_wav_stereo_f32_at_rate,
 };
 #[cfg(feature = "ffmpeg")]
 pub use mux::{
@@ -180,6 +181,7 @@ pub use video::{
 };
 #[cfg(feature = "ffmpeg")]
 pub use video::{
-    decode_audio_file_stereo_f32, decode_video_file_packed_rgb8_with_audio,
-    decode_video_file_resampled_rgb8, decode_video_file_rgb8_with_audio,
+    decode_audio_file_stereo_f32, decode_audio_file_stereo_f32_max_seconds,
+    decode_video_file_packed_rgb8_with_audio, decode_video_file_resampled_rgb8,
+    decode_video_file_rgb8_with_audio,
 };

@@ -3767,7 +3767,11 @@ after?: string | null,
 /**
  * A Character's: the destination Look id (`"default"` or a named Look's id).
  */
-character_look?: string | null, };
+character_look?: string | null,
+/**
+ * Queued, and none of the machines it may go to can run it, or what it waits for: why.
+ */
+why?: string | null, };
 
 /**
  * Bytes make_room took of one class (F, O, S, N, D, W, P).

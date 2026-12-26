@@ -64,39 +64,3 @@ pub fn read_ref_in(root: &Path, name: &str) -> Result<Option<Model>> {
     }
     Ok(model)
 }
-
-/// List all valid `cozytensors.model/1` ref names under `root/refs/` in sorted order.
-pub fn list_refs_in(root: &Path) -> Result<Vec<String>> {
-    let refs_dir = root.join("refs");
-    let entries = match fs::read_dir(&refs_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(fail("list", &refs_dir)(err)),
-    };
-    let mut names = Vec::new();
-    for org_entry in entries {
-        let org_entry = org_entry.map_err(fail("list", &refs_dir))?;
-        let org_path = org_entry.path();
-        if !org_entry
-            .file_type()
-            .map_err(fail("stat", &org_path))?
-            .is_dir()
-        {
-            continue;
-        }
-        for file_entry in fs::read_dir(&org_path).map_err(fail("list", &org_path))? {
-            let file_entry = file_entry.map_err(fail("list", &org_path))?;
-            let path = file_entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(model) = Model::from_json(&bytes) {
-                    names.push(model.name);
-                }
-            }
-        }
-    }
-    names.sort();
-    Ok(names)
-}

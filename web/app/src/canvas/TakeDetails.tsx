@@ -18,24 +18,22 @@ import "./TakeDetails.css"
 
 const LONG_ORIGINAL_PROMPT_CHARS = 90
 
-export type TakeDetailsPanelMode = "closed" | "details" | "expanded"
+/** The one panel open over the picture: the whole original prompt, its rewrite, or the take's details. */
+export type TakeDetailsPanel = "original" | "expanded" | "details"
 
 export interface TakeDetailsUiState {
   readonly scope: string
-  readonly mode: TakeDetailsPanelMode
-  readonly originalExpanded: boolean
+  readonly panel: TakeDetailsPanel | null
 }
 
 export type TakeDetailsUiAction =
   | { readonly type: "sync_scope"; readonly scope: string }
-  | { readonly type: "toggle_details"; readonly scope: string }
-  | { readonly type: "toggle_expanded"; readonly scope: string }
-  | { readonly type: "toggle_original"; readonly scope: string }
+  | { readonly type: "toggle"; readonly panel: TakeDetailsPanel; readonly scope: string }
   | { readonly type: "close"; readonly scope: string }
 
 /** Initial collapsed UI state scoped to `(name, versionNumber)`. */
 export function createTakeDetailsUiState(scope: string): TakeDetailsUiState {
-  return { scope, mode: "closed", originalExpanded: false }
+  return { scope, panel: null }
 }
 
 /**
@@ -58,26 +56,10 @@ export function reduceTakeDetailsUiState(
   switch (action.type) {
     case "sync_scope":
       return current
-    case "toggle_details": {
-      const nextMode: TakeDetailsPanelMode = current.mode === "details" ? "closed" : "details"
-      return {
-        ...current,
-        mode: nextMode,
-        originalExpanded: nextMode === "closed" ? current.originalExpanded : false,
-      }
-    }
-    case "toggle_expanded": {
-      const nextMode: TakeDetailsPanelMode = current.mode === "expanded" ? "closed" : "expanded"
-      return {
-        ...current,
-        mode: nextMode,
-        originalExpanded: nextMode === "closed" ? current.originalExpanded : false,
-      }
-    }
-    case "toggle_original":
-      return { ...current, originalExpanded: !current.originalExpanded }
+    case "toggle":
+      return { ...current, panel: current.panel === action.panel ? null : action.panel }
     case "close":
-      return current.mode === "closed" ? current : { ...current, mode: "closed" }
+      return current.panel === null ? current : { ...current, panel: null }
   }
 }
 
@@ -125,9 +107,7 @@ export interface TakeDetailsViewProps {
   panelId: string
   expandedPanelId: string
   wrapRef?: RefObject<HTMLDivElement | null>
-  onToggleDetails: () => void
-  onToggleExpanded: () => void
-  onToggleOriginal: () => void
+  onToggle: (panel: TakeDetailsPanel) => void
   onClose: () => void
   onPinAutoSetup?: () => void
 }
@@ -147,15 +127,13 @@ export function TakeDetailsView({
   panelId,
   expandedPanelId,
   wrapRef,
-  onToggleDetails,
-  onToggleExpanded,
-  onToggleOriginal,
+  onToggle,
   onClose,
   onPinAutoSetup,
 }: TakeDetailsViewProps) {
-  const open = uiState.mode === "details"
-  const expandedOpen = uiState.mode === "expanded"
-  const originalExpanded = uiState.originalExpanded
+  const open = uiState.panel === "details"
+  const expandedOpen = uiState.panel === "expanded"
+  const originalOpen = uiState.panel === "original"
 
   const originalPrompt = details?.originalPrompt ?? null
   const enhancedPrompt = details?.enhancedPrompt ?? null
@@ -168,7 +146,7 @@ export function TakeDetailsView({
 
   useEffect(() => {
     const el = originalTextRef.current
-    if (!el || !originalPrompt || originalExpanded) return
+    if (!el || !originalPrompt) return
     const measure = () => {
       const overflows = el.scrollHeight > el.clientHeight + 1
       setMeasuredOverflow((prev) =>
@@ -182,14 +160,14 @@ export function TakeDetailsView({
     const observer = new ResizeObserver(measure)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [originalPrompt, originalExpanded])
+  }, [originalPrompt])
 
   const hasMeasured = Boolean(
     originalPrompt && measuredOverflow && measuredOverflow.text === originalPrompt,
   )
   const isLongOriginal = Boolean(
     originalPrompt &&
-      (originalExpanded ||
+      (originalOpen ||
         (hasMeasured ? measuredOverflow!.overflows : isLongOriginalPrompt(originalPrompt))),
   )
   const hasDetailsBody = Boolean(
@@ -209,7 +187,7 @@ export function TakeDetailsView({
           ? "Hide expanded prompt"
           : "View the full enhanced prompt used for this take"
       }
-      onClick={onToggleExpanded}
+      onClick={() => onToggle("expanded")}
     >
       <span className="take-details-chevron" aria-hidden="true">
         <Icon name="forward" />
@@ -228,7 +206,7 @@ export function TakeDetailsView({
       aria-expanded={open}
       aria-controls={panelId}
       title={open ? "Hide take details" : "Inspect model, LoRAs, negative prompt, and seed for this take"}
-      onClick={onToggleDetails}
+      onClick={() => onToggle("details")}
     >
       <span className="take-details-chevron" aria-hidden="true">
         <Icon name="forward" />
@@ -242,8 +220,6 @@ export function TakeDetailsView({
       ref={wrapRef}
       className={`image-controls take-details canvas-control${hasOriginalBar ? " has-prompt-bar" : ""}`}
       data-take-details="true"
-      data-open={open ? "true" : undefined}
-      data-expanded-open={expandedOpen ? "true" : undefined}
     >
       {hasOriginalBar && originalPrompt ? (
         <div
@@ -262,20 +238,16 @@ export function TakeDetailsView({
                   <button
                     type="button"
                     className="take-prompt-more canvas-control"
-                    aria-expanded={originalExpanded}
-                    onClick={onToggleOriginal}
+                    aria-expanded={originalOpen}
+                    onClick={() => onToggle("original")}
                   >
-                    {originalExpanded ? "Show less" : "Show more"}
+                    {originalOpen ? "Show less" : "Show more"}
                   </button>
                 )}
                 <CopyPromptButton text={originalPrompt} label="original prompt" />
               </div>
             </div>
-            <p
-              ref={originalTextRef}
-              className={`take-prompt-original-text${originalExpanded ? " is-expanded" : ""}`}
-              data-original-expanded={originalExpanded ? "true" : undefined}
-            >
+            <p ref={originalTextRef} className="take-prompt-original-text">
               {originalPrompt}
             </p>
           </section>
@@ -299,187 +271,205 @@ export function TakeDetailsView({
         detailsToggleButton
       )}
 
-      {expandedOpen && (
-        <div
-          id={expandedPanelId}
-          className="take-details-panel take-expanded-panel canvas-control"
-          role="region"
-          aria-label={`Take v${versionNumber} expanded prompt`}
-          data-detail-section="enhanced-prompt"
-          onPointerDown={stopEvent}
-          onClick={stopEvent}
-          onWheel={stopEvent}
-        >
-          <div className="take-details-head">
-            <div className="take-details-title">
-              <span>Expanded prompt</span>
-              {!isLoading && !isPlaceholderData && enhancedPrompt?.rewriterLabel && (
-                <span className="take-details-badge">{enhancedPrompt.rewriterLabel}</span>
-              )}
+      {uiState.panel && (
+        <div className="take-details-room">
+          {originalOpen && originalPrompt && (
+            <div
+              className="take-details-panel take-expanded-panel canvas-control"
+              role="region"
+              aria-label={`Take v${versionNumber} whole prompt`}
+              data-detail-section="whole-prompt"
+              onPointerDown={stopEvent}
+              onClick={stopEvent}
+              onWheel={stopEvent}
+            >
+              <p className="take-details-prompt">{originalPrompt}</p>
             </div>
-            <div className="take-details-head-actions">
-              {!isLoading && !isPlaceholderData && enhancedPrompt && (
-                <CopyPromptButton text={enhancedPrompt.text} label="expanded prompt" />
-              )}
-              <button
-                type="button"
-                className="iconb take-details-close canvas-control"
-                aria-label="Close expanded prompt"
-                title="Close"
-                onClick={onClose}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-          </div>
-
-          {isLoading || isPlaceholderData ? (
-            <p className="take-details-empty" role="status">
-              Loading expanded prompt…
-            </p>
-          ) : enhancedPrompt ? (
-            <p className="take-details-prompt is-enhanced">{enhancedPrompt.text}</p>
-          ) : (
-            <p className="take-details-empty" role="status">
-              No expanded prompt recorded for this take.
-            </p>
           )}
-        </div>
-      )}
 
-      {open && (
-        <div
-          id={panelId}
-          className="take-details-panel canvas-control"
-          role="region"
-          aria-label={`Take v${versionNumber} details`}
-          onPointerDown={stopEvent}
-          onClick={stopEvent}
-          onWheel={stopEvent}
-        >
-          <div className="take-details-head">
-            <div className="take-details-title">
-              <span>Take details</span>
-              <span className="take-details-version">v{versionNumber}</span>
+          {expandedOpen && (
+            <div
+              id={expandedPanelId}
+              className="take-details-panel take-expanded-panel canvas-control"
+              role="region"
+              aria-label={`Take v${versionNumber} expanded prompt`}
+              data-detail-section="enhanced-prompt"
+              onPointerDown={stopEvent}
+              onClick={stopEvent}
+              onWheel={stopEvent}
+            >
+              <div className="take-details-head">
+                <div className="take-details-title">
+                  <span>Expanded prompt</span>
+                  {!isLoading && !isPlaceholderData && enhancedPrompt?.rewriterLabel && (
+                    <span className="take-details-badge">{enhancedPrompt.rewriterLabel}</span>
+                  )}
+                </div>
+                <div className="take-details-head-actions">
+                  {!isLoading && !isPlaceholderData && enhancedPrompt && (
+                    <CopyPromptButton text={enhancedPrompt.text} label="expanded prompt" />
+                  )}
+                  <button
+                    type="button"
+                    className="iconb take-details-close canvas-control"
+                    aria-label="Close expanded prompt"
+                    title="Close"
+                    onClick={onClose}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
+              </div>
+
+              {isLoading || isPlaceholderData ? (
+                <p className="take-details-empty" role="status">
+                  Loading expanded prompt…
+                </p>
+              ) : enhancedPrompt ? (
+                <p className="take-details-prompt is-enhanced">{enhancedPrompt.text}</p>
+              ) : (
+                <p className="take-details-empty" role="status">
+                  No expanded prompt recorded for this take.
+                </p>
+              )}
             </div>
-            <div className="take-details-head-actions">
-              {details?.routed && onPinAutoSetup && (
-                <button
-                  type="button"
-                  className="take-details-pin canvas-control"
-                  title="Switch this node to the Auto-chosen model, checkpoint, and LoRAs"
-                  onClick={onPinAutoSetup}
-                >
-                  Pin setup
-                </button>
+          )}
+
+          {open && (
+            <div
+              id={panelId}
+              className="take-details-panel canvas-control"
+              role="region"
+              aria-label={`Take v${versionNumber} details`}
+              onPointerDown={stopEvent}
+              onClick={stopEvent}
+              onWheel={stopEvent}
+            >
+              <div className="take-details-head">
+                <div className="take-details-title">
+                  <span>Take details</span>
+                  <span className="take-details-version">v{versionNumber}</span>
+                </div>
+                <div className="take-details-head-actions">
+                  {details?.routed && onPinAutoSetup && (
+                    <button
+                      type="button"
+                      className="take-details-pin canvas-control"
+                      title="Switch this node to the Auto-chosen model, checkpoint, and LoRAs"
+                      onClick={onPinAutoSetup}
+                    >
+                      Pin setup
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="iconb take-details-close canvas-control"
+                    aria-label="Close take details"
+                    title="Close"
+                    onClick={onClose}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
+              </div>
+
+              {isLoading || isPlaceholderData ? (
+                <p className="take-details-empty" role="status">
+                  Loading take details…
+                </p>
+              ) : isError ? (
+                <p className="take-details-empty" role="status">
+                  Couldn’t load details for this take.
+                </p>
+              ) : !details ? (
+                <p className="take-details-empty" role="status">
+                  {isImported
+                    ? "Imported file — no generation details."
+                    : "No generation details recorded for this take."}
+                </p>
+              ) : !hasDetailsBody ? (
+                <p className="take-details-empty" role="status">
+                  No additional model, LoRA, or seed details recorded for this take.
+                </p>
+              ) : (
+                <>
+                  {(details.model || details.loras.length > 0 || details.seed !== null) && (
+                    <dl className="take-details-meta">
+                      {details.model && (
+                        <div className="take-details-row" data-detail-row="model">
+                          <dt>Model</dt>
+                          <dd>
+                            <span className="take-details-model-label" title={details.model.toolId}>
+                              {details.model.toolLabel}
+                            </span>
+                            {details.model.routedViaAuto && (
+                              <span className="take-details-badge is-auto">via Auto</span>
+                            )}
+                            {details.model.checkpoint && (
+                              <span
+                                className="take-details-checkpoint"
+                                title={details.model.checkpoint.ref}
+                              >
+                                · {details.model.checkpoint.label}
+                              </span>
+                            )}
+                            {details.model.extraModels.map((extra) => (
+                              <span
+                                key={`${extra.slot}:${extra.ref}`}
+                                className="take-details-checkpoint"
+                                title={`${extra.slot}: ${extra.ref}`}
+                              >
+                                · {extra.label}
+                              </span>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+
+                      {details.loras.length > 0 && (
+                        <div className="take-details-row" data-detail-row="lora">
+                          <dt>{details.loras.length === 1 ? "LoRA" : "LoRAs"}</dt>
+                          <dd>
+                            <ul className="take-details-loras">
+                              {details.loras.map((lora) => (
+                                <li key={lora.ref}>
+                                  <span title={lora.ref}>{lora.label}</span>
+                                  {lora.strength !== undefined && (
+                                    <span className="take-details-strength">{lora.strength}</span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </dd>
+                        </div>
+                      )}
+
+                      {details.seed !== null && (
+                        <div className="take-details-row" data-detail-row="seed">
+                          <dt>Seed</dt>
+                          <dd>
+                            <code className="take-details-seed">{details.seed}</code>
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                  )}
+
+                  {details.negativePrompt && (
+                    <section
+                      className="take-details-prompt-section"
+                      data-detail-section="negative-prompt"
+                    >
+                      <div className="take-details-section-head">
+                        <span className="take-details-section-label">Negative prompt</span>
+                        <CopyPromptButton text={details.negativePrompt} label="negative prompt" />
+                      </div>
+                      <p className="take-details-prompt is-negative">{details.negativePrompt}</p>
+                    </section>
+                  )}
+                </>
               )}
-              <button
-                type="button"
-                className="iconb take-details-close canvas-control"
-                aria-label="Close take details"
-                title="Close"
-                onClick={onClose}
-              >
-                <Icon name="close" />
-              </button>
             </div>
-          </div>
-
-          {isLoading || isPlaceholderData ? (
-            <p className="take-details-empty" role="status">
-              Loading take details…
-            </p>
-          ) : isError ? (
-            <p className="take-details-empty" role="status">
-              Couldn’t load details for this take.
-            </p>
-          ) : !details ? (
-            <p className="take-details-empty" role="status">
-              {isImported
-                ? "Imported file — no generation details."
-                : "No generation details recorded for this take."}
-            </p>
-          ) : !hasDetailsBody ? (
-            <p className="take-details-empty" role="status">
-              No additional model, LoRA, or seed details recorded for this take.
-            </p>
-          ) : (
-            <>
-              {(details.model || details.loras.length > 0 || details.seed !== null) && (
-                <dl className="take-details-meta">
-                  {details.model && (
-                    <div className="take-details-row" data-detail-row="model">
-                      <dt>Model</dt>
-                      <dd>
-                        <span className="take-details-model-label" title={details.model.toolId}>
-                          {details.model.toolLabel}
-                        </span>
-                        {details.model.routedViaAuto && (
-                          <span className="take-details-badge is-auto">via Auto</span>
-                        )}
-                        {details.model.checkpoint && (
-                          <span
-                            className="take-details-checkpoint"
-                            title={details.model.checkpoint.ref}
-                          >
-                            · {details.model.checkpoint.label}
-                          </span>
-                        )}
-                        {details.model.extraModels.map((extra) => (
-                          <span
-                            key={`${extra.slot}:${extra.ref}`}
-                            className="take-details-checkpoint"
-                            title={`${extra.slot}: ${extra.ref}`}
-                          >
-                            · {extra.label}
-                          </span>
-                        ))}
-                      </dd>
-                    </div>
-                  )}
-
-                  {details.loras.length > 0 && (
-                    <div className="take-details-row" data-detail-row="lora">
-                      <dt>{details.loras.length === 1 ? "LoRA" : "LoRAs"}</dt>
-                      <dd>
-                        <ul className="take-details-loras">
-                          {details.loras.map((lora) => (
-                            <li key={lora.ref}>
-                              <span title={lora.ref}>{lora.label}</span>
-                              {lora.strength !== undefined && (
-                                <span className="take-details-strength">{lora.strength}</span>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      </dd>
-                    </div>
-                  )}
-
-                  {details.seed !== null && (
-                    <div className="take-details-row" data-detail-row="seed">
-                      <dt>Seed</dt>
-                      <dd>
-                        <code className="take-details-seed">{details.seed}</code>
-                      </dd>
-                    </div>
-                  )}
-                </dl>
-              )}
-
-              {details.negativePrompt && (
-                <section
-                  className="take-details-prompt-section"
-                  data-detail-section="negative-prompt"
-                >
-                  <div className="take-details-section-head">
-                    <span className="take-details-section-label">Negative prompt</span>
-                    <CopyPromptButton text={details.negativePrompt} label="negative prompt" />
-                  </div>
-                  <p className="take-details-prompt is-negative">{details.negativePrompt}</p>
-                </section>
-              )}
-            </>
           )}
         </div>
       )}
@@ -527,8 +517,9 @@ export function TakeDetails({
     setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "close", scope }))
 
   useClosesInPlace(
-    uiState.mode !== "closed",
-    (element) => Boolean(wrapRef.current?.contains(element)),
+    uiState.panel !== null,
+    // A video plays on with the text open, and is stopped and searched with it.
+    (element) => Boolean(wrapRef.current?.contains(element) || element.closest(".focus-under, .tl")),
     closePanels,
   )
 
@@ -563,14 +554,8 @@ export function TakeDetails({
       panelId={panelId}
       expandedPanelId={expandedPanelId}
       wrapRef={wrapRef}
-      onToggleDetails={() =>
-        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle_details", scope }))
-      }
-      onToggleExpanded={() =>
-        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle_expanded", scope }))
-      }
-      onToggleOriginal={() =>
-        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle_original", scope }))
+      onToggle={(panel) =>
+        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle", panel, scope }))
       }
       onClose={closePanels}
       onPinAutoSetup={pinAutoSetup}

@@ -505,11 +505,6 @@ pub fn build_viescore_prompt_with_refs(item: &EvalItem, ref_count: usize) -> Str
     }
 }
 
-/// Build the track-specific VIEScore rubric prompt for `item`.
-pub fn build_viescore_prompt(item: &EvalItem) -> String {
-    build_viescore_prompt_with_refs(item, item.all_reference_paths().len())
-}
-
 pub use api::think::strip_think_blocks;
 
 /// Collect all candidate balanced `{ ... }` JSON objects from `text`, trying fenced code blocks
@@ -706,12 +701,6 @@ pub fn build_vlm_reward_rubric_prompt_with_refs(item: &EvalItem, ref_count: usiz
     )
 }
 
-/// Build the multi-dimensional VLM reward rubric prompt for `item` across T2I, Ref-ID,
-/// ImageEdit, and Video tracks.
-pub fn build_vlm_reward_rubric_prompt(item: &EvalItem) -> String {
-    build_vlm_reward_rubric_prompt_with_refs(item, item.all_reference_paths().len())
-}
-
 /// Build the VLM aesthetic & preference rubric prompt for `item` with `ref_count` references.
 pub fn build_vlm_aesthetic_rubric_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
     let prompt_plain = item.effective_prompt_plain();
@@ -758,11 +747,6 @@ pub fn build_vlm_aesthetic_rubric_prompt_with_refs(item: &EvalItem, ref_count: u
     )
 }
 
-/// Build the VLM aesthetic & preference rubric prompt for `item`.
-pub fn build_vlm_aesthetic_rubric_prompt(item: &EvalItem) -> String {
-    build_vlm_aesthetic_rubric_prompt_with_refs(item, item.all_reference_paths().len())
-}
-
 /// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`] and `ref_count`.
 pub fn build_rubric_prompt_with_refs(
     item: &EvalItem,
@@ -778,11 +762,6 @@ pub fn build_rubric_prompt_with_refs(
             build_vlm_aesthetic_rubric_prompt_with_refs(item, ref_count)
         }
     }
-}
-
-/// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`].
-pub fn build_rubric_prompt(item: &EvalItem, preset: VlmRubricPreset) -> String {
-    build_rubric_prompt_with_refs(item, preset, item.all_reference_paths().len())
 }
 
 /// Build a strictly blind pairwise comparison prompt supporting `0..=N` input references (`Images 1..N`)
@@ -858,22 +837,6 @@ pub fn build_pairwise_prompt_with_refs(
          Respond ONLY with a valid JSON object:\n\
          {{\"winner\": <1 | 2 | \"tie\">, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
     )
-}
-
-/// Build a strictly blind pairwise comparison prompt labeling the two candidates as
-/// Candidate A (`1`) and Candidate B (`2`), never exposing model or checkpoint names.
-pub fn build_pairwise_prompt(
-    item: &EvalItem,
-    preset: VlmRubricPreset,
-    has_reference: bool,
-    is_video: bool,
-) -> String {
-    let ref_count = if has_reference {
-        item.all_reference_paths().len().max(1)
-    } else {
-        0
-    };
-    build_pairwise_prompt_with_refs(item, preset, ref_count, is_video)
 }
 
 /// Strictly parse a multi-dimensional VLM reward rubric JSON response.
@@ -1077,11 +1040,6 @@ pub fn parse_rubric_response_with_components(
     }
 }
 
-/// Parse a pointwise VLM response according to `preset`, returning [`VieScore`].
-pub fn parse_rubric_response(raw: &str, preset: VlmRubricPreset) -> Result<VieScore> {
-    parse_rubric_response_with_components(raw, preset).map(|(score, _)| score)
-}
-
 /// Strictly parse a blind pairwise VLM verdict JSON (`{"winner": 1 | 2 | "tie", "rationale": ...}`).
 pub fn parse_pairwise_verdict(raw: &str) -> Result<PairwiseVerdict> {
     let cleaned = strip_think_blocks(raw);
@@ -1239,7 +1197,7 @@ pub fn normalize_pair_for_arena(
     ))
 }
 
-/// Media payload for one item queued in [`VieScoreJudge::judge_batch`].
+/// Media payload for one item queued in [`VieScoreJudge::judge_batch_results_with_components`].
 #[derive(Debug, Clone)]
 pub enum VlmBatchMedia<'a> {
     /// Single rendered RGB image (T2I, Ref-ID, ImageEdit, or pre-rendered filmstrip).
@@ -1253,7 +1211,7 @@ pub enum VlmBatchMedia<'a> {
 }
 
 /// One multimodal evaluation item queued for batched VIEScore judging via
-/// [`VieScoreJudge::judge_batch`].
+/// [`VieScoreJudge::judge_batch_results_with_components`].
 #[derive(Debug, Clone)]
 pub struct VlmBatchItem<'a> {
     pub item: &'a EvalItem,
@@ -1299,11 +1257,6 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
 
     pub fn max_tokens(&self) -> u32 {
         self.max_tokens
-    }
-
-    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = max_tokens;
-        self
     }
 
     pub fn backend_name(&self) -> &str {
@@ -1418,84 +1371,6 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         }
     }
 
-    /// Judge an item using `output` and all input `references` (`Refs 1..N`).
-    pub fn judge_item_with_refs(
-        &self,
-        item: &EvalItem,
-        output: &RgbImage,
-        references: &[&RgbImage],
-    ) -> Result<VieScore> {
-        let request = self.build_image_request(item, output, references)?;
-        complete_and_parse_with_retry(&self.backend, &request, |raw| {
-            parse_rubric_response(raw, self.preset)
-        })
-    }
-
-    /// Judge an item using `output` (and optional single `reference` for Ref-ID / Edit / I2V tracks).
-    pub fn judge_item(
-        &self,
-        item: &EvalItem,
-        output: &RgbImage,
-        reference: Option<&RgbImage>,
-    ) -> Result<VieScore> {
-        let refs: Vec<&RgbImage> = reference.into_iter().collect();
-        self.judge_item_with_refs(item, output, &refs)
-    }
-
-    /// Judge an item and return both [`VieScore`] and any preset-specific component scores.
-    pub fn judge_item_with_components(
-        &self,
-        item: &EvalItem,
-        output: &RgbImage,
-        reference: Option<&RgbImage>,
-    ) -> Result<ScoredWithComponents> {
-        let refs: Vec<&RgbImage> = reference.into_iter().collect();
-        let request = self.build_image_request(item, output, &refs)?;
-        complete_and_parse_with_retry(&self.backend, &request, |raw| {
-            parse_rubric_response_with_components(raw, self.preset)
-        })
-    }
-
-    /// Alias for [`VieScoreJudge::judge_item`] for image evaluation.
-    pub fn judge_image(
-        &self,
-        item: &EvalItem,
-        output: &RgbImage,
-        reference: Option<&RgbImage>,
-    ) -> Result<VieScore> {
-        self.judge_item(item, output, reference)
-    }
-
-    /// Render an ordered keyframe sequence into a horizontal filmstrip and score it under the
-    /// configured [`VlmRubricPreset`].
-    pub fn judge_video_frames(
-        &self,
-        item: &EvalItem,
-        frames: &[RgbImage],
-        reference: Option<&RgbImage>,
-    ) -> Result<VieScore> {
-        let filmstrip = render_filmstrip(frames, 192, 0, 4)?;
-        self.judge_item(item, &filmstrip, reference)
-    }
-
-    /// Judge a rendered video file (`.mp4`/`.mov`/`.webm`).
-    ///
-    /// On backends supporting native video,
-    /// passes the video path directly via `videos: [path]`; on image-only backends, falls back to
-    /// keyframe filmstrip extraction.
-    pub fn judge_video_file(
-        &self,
-        item: &EvalItem,
-        video_path: &Path,
-        reference: Option<&RgbImage>,
-    ) -> Result<VieScore> {
-        let refs: Vec<&RgbImage> = reference.into_iter().collect();
-        let request = self.build_video_file_request(item, video_path, &refs)?;
-        complete_and_parse_with_retry(&self.backend, &request, |raw| {
-            parse_rubric_response(raw, self.preset)
-        })
-    }
-
     /// Judge a batch of multimodal items, returning both [`VieScore`] and preset-specific component
     /// scores per item so a single malformed JSON response never aborts the rest of a batch.
     pub fn judge_batch_results_with_components(
@@ -1557,24 +1432,6 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
                 )))
             })
             .collect())
-    }
-
-    /// Judge a batch of multimodal items in one or more batched backend invocations,
-    /// returning per-item [`Result<VieScore>`] so a single malformed JSON response never aborts
-    /// the rest of a batch.
-    pub fn judge_batch_results(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<Result<VieScore>>> {
-        Ok(self
-            .judge_batch_results_with_components(batch)?
-            .into_iter()
-            .map(|r| r.map(|(score, _)| score))
-            .collect())
-    }
-
-    /// Judge a batch of multimodal items, failing if any item in the batch fails to parse.
-    pub fn judge_batch(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<VieScore>> {
-        self.judge_batch_results(batch)?
-            .into_iter()
-            .collect()
     }
 }
 
