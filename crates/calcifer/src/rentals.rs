@@ -740,7 +740,7 @@ impl Machines {
                     self.unclaim_run_order(&ask.key);
                     if let Some(run) = &run {
                         let reason = Reason {
-                            code: "rental_refused".into(),
+                            code: error.code.clone(),
                             message: reason,
                             next: error.next.clone(),
                             ..Default::default()
