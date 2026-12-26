@@ -318,6 +318,21 @@ fn full_roundtrip_resolve_staged_and_exhaustive_into_fields() {
     assert!(!turbo);
 }
 
+/// A package hands the prompt it got on to another one as it reads it: written out, it reads the same.
+#[test]
+fn a_prompt_with_a_characters_sheets_reads_back_as_it_was_written() {
+    let sheet = |which: &str| {
+        json!({"key": which, "type": "image", "file": format!("mara-{which}"), "asset_type": "character", "role": "reference",
+               "metadata": {"character_id": "mara", "look_id": "default", "take_id": "t1", "sheet": which}})
+    };
+    let sent = json!({"text": "Mara (<image1>, <image2>) at sea.", "references": [sheet("face"), sheet("body")]});
+    let read = PromptInput::from_wire_value("prompt", sent).expect("as Calcifer sends it");
+    let whose: Vec<_> = read.references.iter().map(|r| r.character_sheet.clone().map(|s| (s.character_id, s.sheet))).collect();
+    assert_eq!(whose, ["face", "body"].map(|which| Some(("mara".to_owned(), which.to_owned()))));
+    let written = serde_json::to_value(&read).expect("a prompt can be written out");
+    assert_eq!(PromptInput::from_wire_value("prompt", written).expect("as it was written"), read);
+}
+
 #[test]
 fn defaults_apply_when_optional_fields_are_omitted() {
     let parsed = Flux3KleinInputs::from_wire_value(json!({})).expect("all defaults parse");

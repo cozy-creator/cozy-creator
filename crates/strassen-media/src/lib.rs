@@ -26,6 +26,7 @@ pub mod aspect;
 #[cfg(feature = "ffmpeg")]
 pub mod async_mux;
 pub mod audio;
+pub mod character_picture;
 pub mod color;
 pub mod edit_frame;
 pub mod edit_preserve;
@@ -130,6 +131,7 @@ pub use mask::{
 #[cfg(feature = "ffmpeg")]
 pub use async_mux::ThreadedMp4Muxer;
 pub use audio::{DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH, DEFAULT_RESAMPLE_ROLLOFF, KAISER_DEFAULT_BETA, LogMelConfig, ResampleWindow, StftPadMode, bessel_i0, fft_radix2_in_place, fft_radix2_in_place_f64, hann_window_periodic, kaiser_sinc_filter1d, resample_waveform, resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude, waveform_to_log_mel_f32};
+pub use character_picture::{character_picture, character_picture_size};
 pub use image_ops::{CroppedFaceTile, PadCropBox, PaddedTileCropConfig, RimBackdrop, apply_inpaint_mask_rgba8, bf16_ncthw_bytes_imagenet_to_rgb8, bf16_ncthw_to_rgb8, classify_rim_backdrop, composite_feathered_tile_rgba8, crop_face_tile_with_padding, crop_rgba8, feather_mask_f32, resize_bicubic_rgb8, resize_lanczos_reflect_pad_center_crop_rgb8, thumb_psnr_db};
 pub use mux::{
     AudioCrossfadePhase, AudioSpliceSide, DecodedAudioStereoF32, ShotCutConfig, blend_rgb8_frame,
