@@ -5,6 +5,7 @@
 //! what reading the same tokens once would leave.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1710,6 +1711,222 @@ fn a_saved_chat_leaves_the_card_before_one_being_written() {
         assert_eq!(said, want);
         assert!(left > 0, "there was room for all of it");
         assert_eq!(crosses, crossed, "of a state of {state} B");
+    });
+}
+
+/// What the saved prompts keep: how many tokens each has, and of every value whether it's the draft head's, its key, how it's kept and
+/// its tensor.
+fn saved(session: &AuthorSession) -> Vec<(usize, Vec<(bool, StateKey, Keep, DeviceTensorId)>)> {
+    let entries = session.llm_prefix_cache.entries.iter();
+    let values = |state: &ModelState<DeviceTensorId>| {
+        let states = [(false, Some(&state.target)), (true, state.head.as_ref().map(|head| &head.state))];
+        let all = states.into_iter().filter_map(|(head, state)| Some((head, state?)));
+        all.flat_map(|(head, state)| state.kept.iter().map(move |(key, (keep, t))| (head, *key, *keep, t.clone()))).collect()
+    };
+    entries.map(|entry| (entry.consumed, values(&entry.state))).collect()
+}
+
+/// The same as bytes, of rows only those of its tokens.
+fn saved_bytes(session: &mut AuthorSession) -> BTreeMap<(usize, bool, StateKey), Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for (consumed, values) in saved(session) {
+        for (head, key, keep, t) in values {
+            let mut bytes = session.readback_tensor(&t).unwrap();
+            if let Keep::Rows { axis, tokens } = keep {
+                assert!(t.desc().shape[..axis].iter().all(|&n| n == 1), "{key:?}: {:?}", t.desc().shape);
+                bytes.truncate(bytes.len() / t.desc().shape[axis] * consumed.div_ceil(tokens));
+            }
+            all.insert((consumed, head, key), bytes);
+        }
+    }
+    all
+}
+
+/// `ids` answered in a chat of its own, or in one that goes on from a saved prompt and is `saved`.
+fn ask<'r>(model: &'static Lm, req: &mut Request<'r>, ids: &[u32], max_tokens: u32, draft: DraftPolicy, saved: bool) -> Generated {
+    let mut s = req.session("m");
+    if saved {
+        s = s.reusable();
+    }
+    say(model, req, &mut s, ids, max_tokens, draft).unwrap()
+}
+
+/// Saves `ids`, with what the draft head keeps of them.
+fn save(host: &mut SessionRequestHost<'_>, model: &'static Lm, ids: &[u32]) {
+    with_request(host, |req| ask(model, req, ids, 0, DraftPolicy::Force(2), true));
+}
+
+/// A question in a saved chat writes on behind the rows that are saved, also once it's saved itself, before its answer. So does the
+/// next. Fails if one of them copies its rows into another buffer.
+#[test]
+fn a_question_writes_on_behind_the_saved_rows() {
+    everywhere(|host, model| {
+        // With turns only where the last one starts is saved, else the answer's end.
+        for (draft, turns) in [(DraftPolicy::Off, true), (DraftPolicy::Auto, true), (DraftPolicy::Off, false), (DraftPolicy::Auto, false)] {
+            host.session_mut().clear_llm_prefix_cache();
+            let (mut ids, mut buffers) = (vec![2, 9, 4, 11, 6, 13, 8], None);
+            for turn in 0..4 {
+                let mut prompt = Tokens::from_ids(&ids);
+                if turns {
+                    prompt.turn_boundaries = vec![ids.len() - 2];
+                }
+                let what = format!("{draft:?}, turns: {turns}, turn {turn}");
+                let said = with_request(host, |req| {
+                    let want = ask(model, req, &ids, 5, DraftPolicy::Off, false).tokens;
+                    let mut s = req.session("m").reusable();
+                    let got = say(model, req, &mut s, Prompt(prompt), 5, draft).unwrap();
+                    assert_eq!((&got.tokens, got.usage.cached > 0), (&want, turn > 0), "{what}");
+                    assert_as_if_read_once(model, req, &s, &what);
+                    want
+                });
+                let mut now: BTreeMap<(bool, StateKey), BTreeSet<u64>> = BTreeMap::new();
+                for (head, key, keep, t) in saved(host.session()).into_iter().flat_map(|(_, values)| values) {
+                    if matches!(keep, Keep::Rows { tokens: 1, .. }) {
+                        now.entry((head, key)).or_default().insert(t.id());
+                    }
+                }
+                assert!(now.len() >= 3 && now.values().all(|ids| ids.len() == 1), "{what}: {now:?}");
+                assert_eq!(*buffers.get_or_insert_with(|| now.clone()), now, "{what}");
+                ids.extend(said);
+                ids.extend([20 + turn as u32, 9]);
+            }
+        }
+    });
+}
+
+/// Two chats that go on from one saved prompt, a word each in turn, as a question and a summary made beside it do, or one question asked
+/// twice. Each says what it says alone, and so does a third after them. Fails if two write behind the same rows, or if the second writes
+/// where the first one's are.
+#[test]
+fn only_one_chat_writes_behind_the_same_saved_rows() {
+    let start = [2, 9, 4, 11, 6, 13, 8];
+    everywhere(|host, model| {
+        for (first, second) in [([15, 16], [21, 22]), ([15, 16], [15, 16])] {
+            for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
+                host.session_mut().clear_llm_prefix_cache();
+                save(host, model, &start);
+                let before = saved_bytes(host.session_mut());
+                with_request(host, |req| {
+                    let texts = [first, second].map(|more| [&start[..], &more].concat());
+                    let want = texts.clone().map(|ids| ask(model, req, &ids, 9, DraftPolicy::Off, false).tokens);
+                    let prompts = texts.clone().map(|ids| Tokens::from_ids(&ids));
+                    let opts = GenerateOptions { max_tokens: 9, draft, ..GenerateOptions::default() };
+                    let mut chats = [req.session("m").reusable(), req.session("m").reusable()];
+                    let [a, b] = &mut chats;
+                    let mut answers = [req.generate(a, &prompts[0], model, &opts), req.generate(b, &prompts[1], model, &opts)];
+                    while answers.iter_mut().fold(false, |any, answer| answer.step_one() || any) {}
+                    for (answer, want) in answers.into_iter().zip(&want) {
+                        let got = block_on(answer).unwrap();
+                        assert_eq!((&got.tokens, got.usage.cached), (want, start.len() as u32), "{draft:?}");
+                    }
+                    let mut third = req.session("m").reusable();
+                    let opts = GenerateOptions { draft: DraftPolicy::Off, ..opts };
+                    let other = [&start[..], &[24, 25]].concat();
+                    let got = answer(model, req, &mut third, &Tokens::from_ids(&other), &opts).unwrap();
+                    let alone = ask(model, req, &other, 9, DraftPolicy::Off, false);
+                    assert_eq!((got.tokens, got.usage.cached), (alone.tokens, start.len() as u32));
+                    for s in chats.iter().chain([&third]) {
+                        assert_as_if_read_once(model, req, s, "beside another");
+                    }
+                });
+                let after = saved_bytes(host.session_mut());
+                assert!(before.iter().all(|(key, bytes)| after.get(key).is_none_or(|now| now == bytes)), "{draft:?}");
+            }
+        }
+    });
+}
+
+/// What's saved stays bit for bit what it was, whatever becomes of an answer that writes behind it: stopped after any word, failed halfway
+/// through a step, or with its drafts taken back. The same question gets the same words after that. The prompt ends within a pool's group,
+/// whose row an answer goes on writing.
+#[test]
+fn saved_rows_stay_what_they_were() {
+    let start = [2, 9, 4, 11, 6, 13, 8, 15, 10, 5];
+    everywhere(|host, model| {
+        let ids = [&start[..], &[17, 18, 19]].concat();
+        let prompt = Tokens::from_ids(&ids);
+        let opts = |draft| GenerateOptions { max_tokens: 16, draft, ..GenerateOptions::default() };
+        let want = with_request(host, |req| ask(model, req, &ids, 16, DraftPolicy::Off, false).tokens);
+        assert_eq!(want.len(), 16);
+        host.session_mut().clear_llm_prefix_cache();
+        save(host, model, &start);
+        let before = saved_bytes(host.session_mut());
+        assert!(before.keys().all(|&(consumed, ..)| consumed == start.len()) && before.len() > 6);
+
+        let fault = host.speculative_repair_fault_injector();
+        for draft in [DraftPolicy::Off, DraftPolicy::Force(3)] {
+            for steps in 1..4 {
+                for stage in [None, Some("step_halfway")] {
+                    with_request(host, |req| {
+                        let (mut s, opts) = (req.session("m").reusable(), opts(draft));
+                        let mut answer = req.generate(&mut s, &prompt, model, &opts);
+                        (0..steps).for_each(|_| _ = answer.step_one());
+                        *fault.lock().unwrap() = stage;
+                        if stage.is_some() {
+                            while answer.step_one() {}
+                            assert!(block_on(answer).is_err());
+                        }
+                        *fault.lock().unwrap() = None;
+                    });
+                    assert!(saved_bytes(host.session_mut()) == before, "{draft:?}, {stage:?} after {steps} steps");
+                }
+            }
+        }
+        let wrong = |i: usize| (want.get(i).unwrap_or(&2) + 1) % 29 + 2;
+        let rounds = (1..want.len()).step_by(2).map(|i| vec![want[i], wrong(i + 1), wrong(i + 2)]).collect();
+        let got = with_request(host, |req| {
+            let mut s = req.session("m").reusable().with_diagnostic_draft_rounds(rounds);
+            let got = answer(model, req, &mut s, &prompt, &opts(DraftPolicy::Force(3))).unwrap();
+            assert_as_if_read_once(model, req, &s, "drafts taken back");
+            got
+        });
+        assert!(got.usage.cached as usize == start.len() && got.usage.accepted < got.usage.drafted);
+        let after = saved_bytes(host.session_mut());
+        assert!(before.iter().all(|(key, bytes)| after.get(key) == Some(bytes)), "after drafts that were taken back");
+        for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
+            let again = with_request(host, |req| ask(model, req, &ids, 16, draft, true));
+            assert_eq!((again.tokens, again.usage.cached > 0), (want.clone(), true), "{draft:?}");
+        }
+    });
+}
+
+/// Two saved chats on a card with room for little more than one. A question in the one that was read longest ago writes on behind its rows,
+/// so they're a running chat's, though a saved prompt has them too: the other's leave the card. Fails if its own do, as they'd cross the
+/// bus at every step from then on.
+#[test]
+fn rows_written_behind_stay_on_the_card() {
+    let start = [2, 9, 4, 11, 6, 13, 8];
+    // It has room for 512 tokens, to tell whose left.
+    let other: Vec<u32> = (0..300).map(|i| i * 7 % 29 + 2).collect();
+    let state = |session: &AuthorSession, tokens: usize| {
+        let of = saved(session).into_iter().find(|(consumed, _)| *consumed == tokens).unwrap().1;
+        of.iter().map(|(.., t)| t.byte_len()).sum::<u64>()
+    };
+    everywhere(|host, model| {
+        let run = |host: &mut SessionRequestHost<'_>, room: Option<(u64, u64)>| {
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
+            host.session_mut().clear_llm_prefix_cache();
+            save(host, model, &start);
+            save(host, model, &other);
+            let (own, others) = (state(host.session(), start.len()), state(host.session(), other.len()));
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = room.map(|(steps, state)| steps + state);
+            let before = host.session().stats().host_ram_evicted_bytes_total;
+            let ids = [&start[..], &[15, 16]].concat();
+            let said = with_request(host, |req| ask(model, req, &ids, 6, DraftPolicy::Off, true));
+            assert_eq!(said.usage.cached as usize, start.len());
+            let stats = host.session().stats();
+            let left = stats.host_ram_evicted_bytes_total - before;
+            (said.tokens, own, others, stats.host_to_device_input_bytes_last_run, left)
+        };
+        let (want, own, others, crossed, left) = run(host, None);
+        assert_eq!(left, 0);
+        let steps = host.session().peak_plan_vram_bytes();
+        // The first limit that is too low for both.
+        let mut lower = (0..=8).rev().map(|n| run(host, Some((steps, own + others * n / 8))));
+        let (said, .., crosses, left) = lower.find(|(.., left)| *left > 0).expect("nothing had to leave");
+        assert_eq!(said, want);
+        assert!(0 < left && left <= others, "{left} B left, {own} B are its own and {others} B the other's");
+        assert_eq!(crosses, crossed, "of a state of {own} B");
     });
 }
 
