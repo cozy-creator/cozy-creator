@@ -312,7 +312,7 @@ pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `ordered` has flushed its bytes, and NTFS journals its name.
+/// `ordered` has flushed its bytes. NTFS journals its name, which nobody waits for, as nowhere here.
 pub(in crate::durable) fn for_good(_path: &Path) -> io::Result<()> {
     Ok(())
 }

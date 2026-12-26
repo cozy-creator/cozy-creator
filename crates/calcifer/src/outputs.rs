@@ -926,7 +926,8 @@ impl Calcifer {
             // saved: nothing fetches it again then, and its machine drops its own. On a busy disk this takes long, so who serves files waits
             // for it only if this one replaced another, which the row still names.
             let placing = Some(placing).filter(|_| item.exported_rev.is_some());
-            platform::durable::for_good(&kept).map_err(|e| unstored(&kept, e))?;
+            // Refused, it's tried again, and the file stays: it may be an earlier take's of the same bytes.
+            platform::durable::for_good(&kept).map_err(|e| Failure::Unstored(e.to_string()))?;
             let _placing = placing.unwrap_or_else(|| lock(&self.exports.placing));
             let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
             if let Some(said) = unlisted {

@@ -185,8 +185,13 @@ async fn started(live: &Path) -> (Arc<Api>, Receiver<(crate::RunId, Event)>, Str
     (api, events, film)
 }
 
-/// Asks for a picture under `key`. Asked again, it's the same run.
+/// Asks for a picture of `key` under `key`. Asked again, it's the same run.
 async fn asks(api: &Arc<Api>, film: &str, key: &str) -> Run {
+    asks_for(api, film, key, key).await
+}
+
+/// Asks for a picture of `what`, whose bytes are the same each time.
+async fn asks_for(api: &Arc<Api>, film: &str, key: &str, what: &str) -> Run {
     let module = wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/paint.wat")).unwrap();
     let hold = |bytes: &[u8]| crate::runs::files::hold_in(api, film, bytes).unwrap();
     let member = tree::Member { length: module.len() as u64, sha256: hold(&module).to_string().replace("sha256:", ""), executable: false };
@@ -196,7 +201,7 @@ async fn asks(api: &Arc<Api>, film: &str, key: &str) -> Run {
         code: Some(code),
         on: vec![On::Machine("local".into())],
         project: Some(film.to_owned()),
-        input: json!({ "prompt": key }).as_object().cloned(),
+        input: json!({ "prompt": what }).as_object().cloned(),
         hub: "https://hub.invalid".into(),
         ..Default::default()
     };
@@ -285,6 +290,53 @@ fn a_run_is_watched() {
         fs::write(folder.join("watched.json"), serde_json::to_vec(&watched).unwrap()).unwrap();
         std::process::exit(0);
     });
+}
+
+/// In a process of its own: a run comes to the bytes that an earlier take has, and the disk refuses to flush them.
+#[test]
+fn a_flush_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(folder) = std::env::var_os(FOLDER).map(PathBuf::from) else { return };
+    deep(async move {
+        let live = folder.join(LIVE);
+        crate::outputs::NO_LINKS.store(true, std::sync::atomic::Ordering::Relaxed);
+        fs::create_dir_all(live.join("film")).unwrap();
+        made_new(&build_test_api(&live), &live.join("film"), "Film", false).unwrap();
+        let (api, _events, film) = started(&live).await;
+        let first = asks_for(&api, &film, "first", "the same").await;
+        let file = over(&api, &film, &first).await.output[0].path.clone().unwrap();
+        let opens = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        opens(0o000);
+        // Nothing is refused to root.
+        if fs::File::open(&file).is_err() {
+            let second = asks_for(&api, &film, "second", "the same").await;
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let row = api.projects.store(&api, &film).await.unwrap().run(second.id.as_str()).unwrap().unwrap();
+                assert!(file.exists(), "the earlier take's file went with the second run's flush");
+                if row.warnings.iter().any(|said| said.code == crate::slow::UNSTORED) {
+                    break;
+                }
+                assert!(Instant::now() < until, "nothing says that the disk refused it: {row:?}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            opens(0o444);
+            let second = over(&api, &film, &second).await;
+            assert_eq!((second.status, second.output[0].path.as_ref()), (Status::Completed, Some(&file)));
+        }
+        opens(0o444);
+        assert!(fs::read(&file).unwrap().starts_with(b"\x89PNG"));
+        std::process::exit(0);
+    });
+}
+
+#[test]
+fn a_refused_flush_takes_no_earlier_takes_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = platform::durable::canonical(temp.path()).unwrap();
+    fs::create_dir(folder.join(LIVE)).unwrap();
+    let failed = fixture("a_flush_is_refused", &folder);
+    assert!(failed.is_empty(), "{failed}");
 }
 
 /// How it went on after a power loss.
