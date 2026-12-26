@@ -2572,6 +2572,10 @@ mod tests {
             .unwrap();
 
         assert!(preview_ok);
+        // What it worked with stayed, and leaves before the weight does.
+        let worked_with = host.core.session.lock().unwrap().backend().idle_scratch_bytes();
+        assert!(worked_with > 0);
+        crate::exec_core::reclaim_idle_session(worked_with, &host.core.session, &host.core.residency);
         assert_eq!(host.resident_pinned_weight_count(), 1);
         assert_eq!(
             host.core

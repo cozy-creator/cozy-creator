@@ -1677,56 +1677,34 @@ impl LiveExecBackend {
         self.retain_pinned_within_budget = retain;
     }
 
-    /// Settle a completed healthy request while keeping pinned weights, the high-water activation
-    /// arena, and captured CUDA Graphs warm across back-to-back requests whenever VRAM headroom
-    /// comfortably allows (`pinned + arena + CROSS_PLAN_HEADROOM_BYTES <= usable_budget_bytes`). Falls back to
-    /// [`ExecBackend::drain_ephemeral_keep_pinned`] on CPU, under tight VRAM caps
-    /// (`--gpu-memory-limit 6GiB`), or when streaming ring slots were active.
+    /// Ends a healthy request. What it worked with stays for the next one: weights, working memory, the buffers that weights are
+    /// streamed through and captured graphs. Another model that asks for room gets the working memory back first.
     pub fn settle_request_keep_warm(&mut self) {
-        #[cfg(feature = "cuda")]
-        if self.retain_pinned_within_budget && self.engine.is_cuda() {
-            let usable_budget_bytes: u64 = self
-                .memory_limit()
-                .filter(|&b| b > 0)
-                .or_else(|| self.engine.mem_info().map(|(_, total)| total))
-                .unwrap_or(0);
-            let can_keep = self.cuda_state.as_ref().is_some_and(|state| {
-                let prepared_out_bytes = state
-                    .prepared_outputs
-                    .values()
-                    .fold(0usize, |acc, (b, _)| acc.saturating_add(b.bytes()));
-                let scratch_bytes = state
-                    .idle_scratch_bytes()
-                    .saturating_sub(prepared_out_bytes) as u64;
-                // The number of expert slots is chosen for all of a model's steps together.
-                let headroom = if experts::has_slots(&state.pinned) { 0 } else { CROSS_PLAN_HEADROOM_BYTES };
-                state.staged.is_empty()
-                    && usable_budget_bytes > 0
-                    && state
-                        .pinned
-                        .total_bytes()
-                        .saturating_add(scratch_bytes)
-                        .saturating_add(headroom)
-                        <= usable_budget_bytes
-            });
-            if can_keep {
-                let _ = self.engine.sync_compute();
-                let _ = self.engine.sync_copy();
-                if let Some(state) = self.cuda_state.as_mut() {
-                    state.prepared_outputs.clear();
-                    state.direct_device_input_ptrs.clear();
-                    state.import_staging_cursor = 0;
-                    state.cached_quant_act = None;
-                    state.alloc_witness = None;
-                }
-                self.cost_tracker.clear_in_flight();
-                self.inject_oom_once_at_node = None;
-                self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
-                self.sync_tensor_store_stats();
-                return;
-            }
+        if !self.retain_pinned_within_budget {
+            self.drain_ephemeral_internal(false, usize::MAX);
+            return;
         }
-        self.drain_ephemeral_internal(false, usize::MAX);
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let _ = self.engine.sync_compute();
+            let _ = self.engine.sync_copy();
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut() {
+            if state.dma_ring.as_mut().is_some_and(|ring| ring.drain().is_err()) {
+                state.dma_ring = None;
+            }
+            state.prepared_outputs.clear();
+            state.direct_device_input_ptrs.clear();
+            state.import_staging_cursor = 0;
+            state.cached_quant_act = None;
+            state.alloc_witness = None;
+        }
+        self.cpu_prepared_outputs.clear();
+        self.cost_tracker.clear_in_flight();
+        self.inject_oom_once_at_node = None;
+        self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
+        self.sync_tensor_store_stats();
     }
 
     /// Toggle strict CUDA execution enforcement (`MF10`).
@@ -8675,8 +8653,7 @@ impl<'a> ActiveDecodeFusions<'a> {
     }
 }
 
-/// Memory that must be left free for an arena to be larger than its step needs, and for the captured graphs to outlive a
-/// request.
+/// Memory that must be left free for an arena to be larger than its step needs.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 

@@ -727,6 +727,30 @@ mod tests {
         assert!(be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
     }
 
+    /// Once a request that ended near the limit threw away what it had worked with, and the next one made it again. Fails if that
+    /// comes back, or if whoever lacks room gets weights before it.
+    #[test]
+    fn what_a_request_worked_with_stays_until_somebody_lacks_room() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        for b in 0..3 {
+            be.insert_weight_f32("model", format!("a.{b}"), &vec![1.0; 256]);
+        }
+        let (g, ladder, inputs) = three_layers("model", "a", 16);
+        be.config.oom_limit_bytes = Some(ladder.primary().unwrap().peak_total_vram_bytes);
+        let mut request = |be: &mut LiveExecBackend| {
+            OomStepDownRunner::run(&g, &ladder, be, &inputs).unwrap();
+            be.settle_request_keep_warm();
+            (be.stats().total_device_allocations, be.stats().pinned_bytes_uploaded_total)
+        };
+        let first = request(&mut be);
+        assert_eq!(request(&mut be), first, "the second one has it all");
+        let worked_with = be.idle_scratch_bytes();
+        assert!(worked_with > 0);
+        be.reclaim_idle_storage(worked_with);
+        assert_eq!((be.idle_scratch_bytes(), be.resident_pinned_weight_count()), (0, 3));
+    }
+
     /// The GPU in a step, and RAM where a tensor should have gone there before it.
     #[test]
     fn a_run_ends_with_what_its_last_plan_lacked() {

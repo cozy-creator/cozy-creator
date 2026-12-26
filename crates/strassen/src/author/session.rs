@@ -1909,9 +1909,7 @@ impl AuthorSession {
         self.backend.evict_pinned_to_free_bytes(target_bytes)
     }
 
-    /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
-    /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
-    /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
+    /// Ends a healthy request. What it worked with stays: weights, working memory and captured graphs.
     pub fn settle_request_keep_warm(&mut self) {
         self.forget_request();
         self.backend.settle_request_keep_warm();
