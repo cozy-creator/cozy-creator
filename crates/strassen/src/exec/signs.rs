@@ -4,9 +4,7 @@
 //! graph keeps: the card itself sets it in page-locked memory once it has got there, and never if it has failed. No thread of the
 //! computer's is needed for that, so a busy computer doesn't hold up the card.
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "cuda")]
-use std::sync::Arc;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -88,7 +86,7 @@ fn work(graph: &OpGraph, node: &OpNode) -> u64 {
 /// An engine's signs.
 #[derive(Default)]
 pub struct Signs {
-    given: AtomicU64,
+    given: Arc<AtomicU64>,
     /// Set by the card. Marks since the last look count as one sign.
     #[cfg(feature = "cuda")]
     mark: Option<PinnedCounter>,
@@ -117,7 +115,7 @@ impl Signs {
     /// For an engine on a card.
     #[cfg(feature = "cuda")]
     pub(crate) fn on_card(driver: &Arc<CudaDriver>) -> crate::Result<Self> {
-        Ok(Self { given: AtomicU64::default(), mark: Some(PinnedCounter::new(Arc::clone(driver))?) })
+        Ok(Self { given: Arc::default(), mark: Some(PinnedCounter::new(Arc::clone(driver))?) })
     }
 
     /// Gives one once `stream` has done what is on it. While `stream` is being captured this becomes a node of the graph, which gives one
@@ -128,6 +126,7 @@ impl Signs {
     }
 
     /// Calls `told` when there are new signs, on a thread of its own, until `run` is over. Several between two looks count as one.
+    /// An FFmpeg that `run` starts gives them too: a finished video isn't lost because writing it takes long.
     ///
     /// A sign doesn't say whose it is: it counts for everyone who listens on this engine. That is right only as long as one run at a time
     /// computes on it, or those that do take turns in one worker, as chats do: another's signs would hide that this one hangs.
@@ -158,7 +157,7 @@ impl Signs {
                     }
                 }
             });
-            run()
+            strassen_media::signs::counted_in(&self.given, run)
         })
     }
 }
@@ -249,7 +248,16 @@ mod tests {
             }
         });
         signs.with(tell, || signs.give());
-        assert_eq!(told.into_inner(), 2, "the last one isn't left out");
+        assert_eq!(told.load(Ordering::Relaxed), 2, "the last one isn't left out");
+
+        // An encoder is fed on a thread of its own.
+        signs.with(tell, || {
+            let encoder = strassen_media::signs::Sign::of_this_run();
+            std::thread::spawn(move || encoder.give()).join().unwrap();
+        });
+        strassen_media::signs::Sign::of_this_run().give();
+        signs.with(tell, || ());
+        assert_eq!(told.into_inner(), 3, "once the run is over, nobody counts");
     }
 
     /// A graph recorded on a card keeps its signs: each run gives them, the first as well as the replayed ones, and computes the same.

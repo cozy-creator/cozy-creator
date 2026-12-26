@@ -19,11 +19,11 @@ use std::ffi::{OsStr, OsString};
 #[cfg(feature = "ffmpeg")]
 use std::fs::{self, DirBuilder, File, OpenOptions};
 #[cfg(feature = "ffmpeg")]
-use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 #[cfg(feature = "ffmpeg")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "ffmpeg")]
-use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 #[cfg(feature = "ffmpeg")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "ffmpeg")]
@@ -35,6 +35,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "ffmpeg")]
 use crate::image::RgbImage;
+#[cfg(feature = "ffmpeg")]
+use crate::signs::Sign;
 use crate::{MediaError, Result};
 
 /// Default shot-cut picture block-mean MAD threshold (`0.08`).
@@ -827,13 +829,14 @@ fn run_ffmpeg_stdout_bounded_cancellable(
         .take()
         .ok_or_else(|| MediaError::Runtime(format!("{context} missing piped stderr")))?;
     let stderr_handle = spawn_stderr_drain(stderr);
+    let sign = Sign::of_this_run();
     let (mut out, mut chunk) = (Vec::new(), [0u8; 64 * 1024]);
     let abort = |child: &mut Child, h: JoinHandle<Vec<u8>>, err: MediaError| { let _ = child.kill(); let _ = child.wait(); let _ = h.join(); Err(err) };
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return abort(&mut child, stderr_handle, MediaError::Runtime(format!("{context} cancelled"))); }
         match stdout.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => { out.extend_from_slice(&chunk[..n]); if (out.len() as u64) > max_stdout_bytes { return abort(&mut child, stderr_handle, MediaError::Geometry(format!("image_too_large: {context} output exceeded bounded limit of {max_stdout_bytes} bytes"))); } }
+            Ok(n) => { sign.give(); out.extend_from_slice(&chunk[..n]); if (out.len() as u64) > max_stdout_bytes { return abort(&mut child, stderr_handle, MediaError::Geometry(format!("image_too_large: {context} output exceeded bounded limit of {max_stdout_bytes} bytes"))); } }
             Err(e) => return abort(&mut child, stderr_handle, MediaError::Runtime(format!("failed reading {context} stdout: {e}"))),
         }
     }
@@ -955,6 +958,23 @@ fn spawn_stderr_drain(mut stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
     })
 }
 
+/// Reads what `-progress pipe:1` says until ffmpeg ends, and gives a sign whenever it has got further.
+#[cfg(feature = "ffmpeg")]
+fn hear_progress(stdout: ChildStdout) {
+    let sign = Sign::of_this_run();
+    thread::spawn(move || {
+        let mut reached = BTreeMap::new();
+        for line in BufReader::new(stdout).split(b'\n').map_while(std::io::Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            if let Some((what @ ("frame" | "out_time_us" | "total_size"), at)) = line.split_once('=')
+                && reached.insert(what.to_owned(), at.to_owned()).is_none_or(|before| before != at)
+            {
+                sign.give();
+            }
+        }
+    });
+}
+
 /// Parse `(major, minor)` from `ffmpeg -version` output (or bare `"4.4.2"`, `"n6.0"`, etc.).
 pub fn parse_ffmpeg_version(output: &str) -> Option<(u32, u32)> {
     let first = output.lines().find(|l| !l.trim().is_empty())?.trim();
@@ -1023,13 +1043,18 @@ pub fn ffprobe_available() -> bool {
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn run_ffmpeg_checked(args: &[&OsStr]) -> Result<()> {
-    let out = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
+        .args(["-progress", "pipe:1"])
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| MediaError::Runtime(format!("failed to invoke ffmpeg: {e}")))?;
+    if let Some(stdout) = child.stdout.take() {
+        hear_progress(stdout);
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(MediaError::Runtime(format!(
@@ -1234,19 +1259,18 @@ const MP4_STDIN_QUEUE_CAPACITY: usize = 4;
 
 #[cfg(feature = "ffmpeg")]
 fn spawn_stdin_writer(
-    stdin: ChildStdin,
-    buf_capacity: usize,
+    mut stdin: ChildStdin,
+    frame_bytes: usize,
     rx: Receiver<Vec<u8>>,
 ) -> JoinHandle<std::io::Result<()>> {
+    let sign = Sign::of_this_run();
     thread::spawn(move || {
-        let mut writer = BufWriter::with_capacity(buf_capacity, stdin);
         while let Ok(chunk) = rx.recv() {
-            writer.write_all(&chunk)?;
-        }
-        if let Err(err) = writer.flush()
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            return Err(err);
+            // Frame by frame: a decoder hands over dozens at once.
+            for frame in chunk.chunks(frame_bytes) {
+                stdin.write_all(frame)?;
+                sign.give();
+            }
         }
         Ok(())
     })
@@ -1324,6 +1348,8 @@ impl Mp4StreamWriter {
             "-y",
             "-loglevel",
             "error",
+            "-progress",
+            "pipe:1",
             "-protocol_whitelist",
             "file,pipe",
             "-f",
@@ -1386,7 +1412,7 @@ impl Mp4StreamWriter {
 
         cmd.arg(&target_arg)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -1396,6 +1422,10 @@ impl Mp4StreamWriter {
             ))
         })?;
         let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+        // What it still does after the last picture is heard only here.
+        if let Some(stdout) = child.stdout.take() {
+            hear_progress(stdout);
+        }
         let stdin = match child.stdin.take() {
             Some(s) => s,
             None => {
@@ -1409,7 +1439,7 @@ impl Mp4StreamWriter {
         };
 
         let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(MP4_STDIN_QUEUE_CAPACITY);
-        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes.min(4 * 1024 * 1024), video_rx);
+        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes, video_rx);
 
         Ok(Self {
             config,
@@ -2792,6 +2822,75 @@ mod tests {
         let bad_rat = Mp4StreamWriterConfig::new(dir.path().join("bad.mp4"), 16, 16)
             .with_fps_rational(0, 1001);
         assert!(bad_rat.validate().is_err());
+    }
+
+    /// cr-656: on a computer whose memory was full a finished video took minutes to be written, and at 240 s its run was ended as a hang. The
+    /// watch is the engine's own, with a limit of 1.5 s; what's in ffmpeg's place takes a frame of 196 KB every 0.25 s, or none.
+    #[cfg(all(feature = "ffmpeg", unix))]
+    #[test]
+    fn a_slow_encoder_is_not_taken_for_a_hang_and_a_stuck_one_is() {
+        use platform::liveness::{Evidence, Observation, Tracker};
+        use std::{os::unix::fs::PermissionsExt, sync::Arc, time::{Duration, Instant}};
+        const LIMIT: Duration = Duration::from_millis(1500);
+        const FRAMES: usize = 12;
+
+        let dir = tempfile::tempdir().unwrap();
+        let written = |name: &str, does: &str| {
+            let encoder = dir.path().join(name);
+            fs::write(&encoder, format!("#!/bin/sh\n{does}\n")).unwrap();
+            fs::set_permissions(&encoder, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = Mp4StreamWriterConfig::new(dir.path().join("out.mp4"), 256, 256);
+            config.ffmpeg_bin = Some(encoder);
+            let (signs, over) = (Arc::new(AtomicU64::new(0)), AtomicBool::new(false));
+            let started = Instant::now();
+            let ended_for = thread::scope(|scope| {
+                let watch = scope.spawn(|| {
+                    let mut tracker = Tracker::new(started).with_busy_without_progress_kill_after(LIMIT);
+                    let mut cpu_ns = 0;
+                    while !over.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(20));
+                        cpu_ns += 20_000_000;
+                        let seen = Observation { progress: signs.load(Ordering::Acquire), meters: BTreeMap::from([(1, Some((cpu_ns, 0)))]), ..Default::default() };
+                        if let Some(evidence) = tracker.observe(&seen, Instant::now()).evidence {
+                            return Some(evidence);
+                        }
+                    }
+                    None
+                });
+                crate::signs::counted_in(&signs, || {
+                    let mut writer = Mp4StreamWriter::start(config, None).unwrap();
+                    // All at once, as a decoder hands them over.
+                    writer.push_rgb8_chunk_owned(vec![0; 256 * 256 * 3 * FRAMES], FRAMES).unwrap();
+                    let _ = writer.finish();
+                });
+                over.store(true, Ordering::Release);
+                watch.join().unwrap()
+            });
+            (ended_for, signs.load(Ordering::Acquire) as usize, started.elapsed())
+        };
+
+        let (ended_for, signs, took) = written("slow", &format!("for n in $(seq {FRAMES}); do head -c 196608 > /dev/null; sleep 0.25; done"));
+        assert_eq!((ended_for, signs), (None, FRAMES), "after {took:?}");
+        assert!(took > LIMIT * 3 / 2, "too quick to show anything: {took:?}");
+        let (ended_for, signs, _) = written("stuck", "sleep 3");
+        assert_eq!((ended_for, signs), (Some(Evidence::BusyWithoutProgress), 0));
+    }
+
+    /// What an ffmpeg does with nothing from us to take is heard too: here a video of 2 s at the pace it plays, which says so every half second.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn an_ffmpeg_that_works_by_itself_gives_signs_as_it_gets_on() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = ffmpeg_file_arg(&dir.path().join("out.mp4")).unwrap();
+        let args = ["-y", "-loglevel", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc=s=64x64:d=2"].map(OsString::from);
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).chain([out.as_os_str()]).collect();
+        let signs = std::sync::Arc::new(AtomicU64::new(0));
+        crate::signs::counted_in(&signs, || run_ffmpeg_checked(&args)).unwrap();
+        assert!(signs.load(Ordering::Acquire) >= 3, "{signs:?}");
+        run_ffmpeg_checked(&[OsStr::new("-nonsense")]).unwrap_err();
     }
 
     /// Through both ffmpegs at once, a small picture with odd sides and one larger than a pipe holds: the size is kept and the look nearly so.

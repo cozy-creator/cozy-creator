@@ -36,6 +36,7 @@ pub mod mask;
 pub mod mux;
 pub mod rational;
 pub mod resize;
+pub mod signs;
 #[cfg(feature = "ffmpeg")]
 pub mod splice;
 pub mod tiling;
