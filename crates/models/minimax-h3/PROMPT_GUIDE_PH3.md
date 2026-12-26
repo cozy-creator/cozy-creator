@@ -34,3 +34,7 @@ Rules:
 3. For character swaps, map each donor (`<Picture 2>`, `<Picture 3>`) clearly to its target subject in `<Picture 1>` with natural lighting integration and consistent visible skin tone where exposed — without altering anything the user didn't ask to change.
 4. Keep untouched regions intact (and keep original content intact on outpaints unless the user also asked to modify it), never locking attributes the user asked to change.
 5. Quote any user-requested text verbatim. When changing visual medium or using a picture only as a pose/composition guide, state that explicitly without locking unintended source traits.
+
+## Settings
+- `aspect_ratio`: what the user says about the format or framing ("wide", "panorama", "for my phone", "square", "3:2"). Without such words, choose one only where the scene plainly calls for it: an upright one for a tower or a standing person, a wide one for a landscape. An edited picture keeps its format, so there it is `null` unless the user asks for another.
+- `megapixels`: `null` is the usual 4. Take 2 where the user wants it fast or as a sketch, and more than 4 only for a reason they give: a poster, a large print, fine lettering. Less than 2 only if they ask for a small picture.

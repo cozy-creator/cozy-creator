@@ -4,6 +4,7 @@ import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
+import { settingsOf, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 
@@ -38,17 +39,23 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
     const later = setTimeout(() => void store.estimate(name), SETTLE_MS)
     return () => clearTimeout(later)
   }, [store, name, asked, machines])
+  const tools = useSignal(store.tools)
+  // What a video costs goes by its length, so that stands beside Render whoever chose it.
+  const length = settingsOf(view, tools).find(({ field }) => field.unit === "s")
+  const video = length && `${settingWords(length.field, length.value)} video`
+  // Until the words are read, the length and the time are nobody's to name.
+  const unread = view.ui.reading === "now" ? "reading your words…" : view.ui.reading ? "reads your words first" : undefined
   const estimate = estimates.get(name)
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
-  if (runMs === undefined && !faster) return null
+  if (runMs === undefined && !faster && !video && !unread) return null
   const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
   const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
     <span className="render-notes">
-      {runMs !== undefined && (
-        <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts`}>
-          {about(runMs)}
+      {(runMs !== undefined || video || unread) && (
+        <span className="render-time" role="note" aria-label="Render time" title={runMs !== undefined && !unread ? `Typical time on ${where}, once it starts` : undefined}>
+          {unread ?? [video, runMs !== undefined && about(runMs)].filter(Boolean).join(" · ")}
         </span>
       )}
       {faster && (

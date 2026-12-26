@@ -403,6 +403,11 @@ impl Project {
     }
 }
 
+/// Whether `names` has a node that one of the jobs `mine` renders.
+fn board_names(jobs: &[Job], mine: &[String], names: &[String]) -> bool {
+    jobs.iter().any(|job| mine.contains(&job.id) && names.iter().any(|name| key(name) == key(&job.asset)))
+}
+
 /// What this render follows, as the board says it: each job of the named nodes and of what they wait for, said once as it lands.
 struct Follow<'a> {
     ctx: &'a Context,
@@ -486,6 +491,11 @@ impl<'a> Follow<'a> {
             match said.level {
                 NoteLevel::Warning => output::warn(&said.message),
                 NoteLevel::Info if self.progress() => output::say(self.ctx, &said.message),
+                // What's said of a node it renders, such as the settings read from its prompt, is for a script or an agent too.
+                NoteLevel::Info if board_names(&self.jobs, &self.mine, &said.names) => match self.ctx.json {
+                    true => output::ndjson(&json!({"type": "said", "names": said.names, "message": said.message})),
+                    false => output::say(self.ctx, &said.message),
+                },
                 NoteLevel::Info => {}
             }
         }

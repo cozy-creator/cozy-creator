@@ -22,8 +22,9 @@ const KLEIN_REGIONS_TYPE_JSON: &str = "{\"union\":[\"null\",{\"list\":{\"fields\
 pub struct GenerateInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, inferable, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default)]
@@ -45,8 +46,9 @@ pub struct GenerateInput {
 pub struct GenerateTurboInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, inferable, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default)]
@@ -66,9 +68,9 @@ pub struct ImageInput {
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(inferable, extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(choices(1, 2, 4), default = 4)]
+    #[cozy(choices(1, 2, 4), default = 4, inferable)]
     pub megapixels: i64,
     pub seed: Option<u64>,
     #[cozy(default)]
