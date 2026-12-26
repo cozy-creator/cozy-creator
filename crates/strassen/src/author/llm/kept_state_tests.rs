@@ -1725,14 +1725,15 @@ fn chats_that_take_turns_share_a_graph() {
     });
 }
 
-/// Two chats on a card with room for the state of both, but for no saved copy beside them. Fails if a question in the
-/// saved one pushes the other's state off the card: its rows would cross the bus at every step from then on.
+/// Two chats that take turns on a card with room for the state of both, but not for that of a saved one that nobody goes on from. Fails
+/// if a question pushes the state of either off the card, though unread for longer: its rows would cross the bus at every step from then on.
 #[test]
 fn a_saved_chat_leaves_the_card_before_one_being_written() {
     fn ask<'r>(model: &'static Lm, req: &mut Request<'r>, ids: &[u32], turn: usize) -> Generated {
         let mut prompt = Tokens::from_ids(ids);
         prompt.turn_boundaries = vec![turn];
-        let mut s = req.session("m").reusable();
+        // A token at a time, so that every step has the same plan.
+        let mut s = in_pieces(req, 1).reusable();
         say(model, req, &mut s, Prompt(prompt), 2, DraftPolicy::Off).unwrap()
     }
     let run = |host: &mut SessionRequestHost<'_>, model: &'static Lm, limit: Option<u64>| {
@@ -1741,10 +1742,12 @@ fn a_saved_chat_leaves_the_card_before_one_being_written() {
         let before = host.session().stats().host_ram_evicted_bytes_total;
         let (said, state) = with_request(host, |req| {
             ask(model, req, &[2, 9, 4], 2);
-            let mut written = req.session("m");
+            let mut written = in_pieces(req, 1);
             let mut ids = vec![3, 10, 5, 12];
             let begun = say(model, req, &mut written, &ids, 4, DraftPolicy::Off).unwrap();
             ids.extend(begun.tokens);
+            // Read last, and so the last to go if nothing else decided.
+            ask(model, req, &[7, 13, 8], 2);
             let answer = ask(model, req, &[2, 9, 4, 11, 6, 13, 8], 5);
             assert_eq!(answer.usage.cached, 2);
             let next = say(model, req, &mut written, &ids, 1, DraftPolicy::Off).unwrap();
@@ -1995,6 +1998,8 @@ fn rows_written_behind_stay_on_the_card() {
             save(host, model, &other);
             let (own, others) = (state(host.session(), start.len()), state(host.session(), other.len()));
             host.session_mut().backend_mut().config_mut().oom_limit_bytes = room.map(|(steps, state)| steps + state);
+            // Of the question's own steps: on a card a longer one can take whole pages more than these states do.
+            host.session_mut().clear_peak_plan_vram_bytes();
             let before = host.session().stats().host_ram_evicted_bytes_total;
             let ids = [&start[..], &[15, 16]].concat();
             let said = with_request(host, |req| ask(model, req, &ids, 6, DraftPolicy::Off, true));
