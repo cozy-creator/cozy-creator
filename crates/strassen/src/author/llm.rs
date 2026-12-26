@@ -6989,6 +6989,9 @@ fn run_step<'r>(
     let room = kv_bucket_capacity(step.room.max(step.cursor + n));
     // First, as making room for anything else could take these off the card.
     write_behind(host, session.state_read_by(head)?, step.cursor);
+    if let Some(next) = session.state.head.as_ref().filter(|_| !head) {
+        write_behind(host, &next.state, step.cursor);
+    }
     bring_back(host, session, head)?;
     let cap = session.state_read_by(head)?.cap.max(room);
 
