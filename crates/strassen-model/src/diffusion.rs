@@ -11,11 +11,14 @@ use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy,
     QuantPreference,
 };
-use strassen::diffusion::{SpatialRgbGuide, f32_to_bf16_bits};
+use strassen::diffusion::{
+    CompressedRefCoords, SpatialRefPruneConfig, SpatialRefPruneStats, SpatialRgbGuide,
+    compress_spatial_ref_tokens_with_rgb_guide, f32_to_bf16_bits,
+};
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches,
+    crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches, patch_places,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
@@ -862,6 +865,118 @@ pub async fn concat_optional_tensors<'r>(
     }
 }
 
+/// Packed token-sequence rank convention for [`compress_staged_ref_latents`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedRefLatentRank {
+    /// Unbatched 2D token sequence `[kept_tokens, channels]` (e.g. FLUX.3 Klein).
+    Rank2,
+    /// Batch-1 3D token sequence `[1, kept_tokens, channels]` (e.g. Qwen-Image 2.1).
+    Rank3Batch1,
+}
+
+impl StagedRefLatentRank {
+    fn shape(self, kept_tokens: usize, channels: usize) -> Vec<usize> {
+        match self {
+            Self::Rank2 => vec![kept_tokens, channels],
+            Self::Rank3Batch1 => vec![1, kept_tokens, channels],
+        }
+    }
+}
+
+/// Optionally apply RGB-guided pre-DiT spatial reference token compression (`cr-612`) and
+/// optional first-reference outpaint source cropping (`cr-629`) to already-encoded device
+/// reference latents while preserving each tensor's original dtype, model rank convention
+/// ([`StagedRefLatentRank::Rank2`] or [`StagedRefLatentRank::Rank3Batch1`]), protected first edit
+/// reference (`protect_first_ref`), and lone-reference protection (`ref_tensors.len() == 1`).
+#[allow(clippy::too_many_arguments)]
+pub async fn compress_staged_ref_latents<'r>(
+    req: &mut strassen::prelude::Request<'r>,
+    mut ref_tensors: Vec<strassen::prelude::Tensor<'r>>,
+    ref_grids: &[(u32, u32)],
+    rgb_guides: Option<&[SpatialRgbGuide]>,
+    channels: usize,
+    rank: StagedRefLatentRank,
+    protect_first_ref: bool,
+    first_ref_source_rect: Option<(u32, u32, u32, u32)>,
+    min_refs: usize,
+    prune_cfg: Option<&SpatialRefPruneConfig>,
+    op: &str,
+) -> strassen::prelude::Result<(
+    Vec<strassen::prelude::Tensor<'r>>,
+    Option<Vec<CompressedRefCoords>>,
+    SpatialRefPruneStats,
+)> {
+    let mut stats = SpatialRefPruneStats::default();
+    if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
+        return Ok((ref_tensors, None, stats));
+    }
+    let mut coords_per_ref: Vec<CompressedRefCoords> = vec![None; ref_tensors.len()];
+    if let Some(rect) = first_ref_source_rect {
+        let (grid_rows, grid_cols) = (ref_grids[0].0 as usize, ref_grids[0].1 as usize);
+        let (col, row, cols, rows) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
+        ref_tensors[0] = req
+            .compute(&ref_tensors[0], |ops, x| {
+                let rows_only = ops.slice(ops.reshape(x, [grid_rows, grid_cols, channels])?, 0, row, rows)?;
+                ops.reshape(ops.slice(rows_only, 1, col, cols)?, rank.shape(rows * cols, channels))
+            })
+            .await?;
+        coords_per_ref[0] = Some(patch_places(rect));
+    }
+    let Some(cfg) = prune_cfg else {
+        return Ok((ref_tensors, first_ref_source_rect.map(|_| coords_per_ref), stats));
+    };
+    if ref_tensors.len() < min_refs {
+        return Ok((ref_tensors, first_ref_source_rect.map(|_| coords_per_ref), stats));
+    }
+    if let Some(gs) = rgb_guides
+        && gs.len() != ref_tensors.len()
+    {
+        return Err(strassen::prelude::AuthorError::InvalidOp {
+            op: op.to_owned(),
+            detail: format!(
+                "rgb_guides len ({}) != ref_tensors len ({})",
+                gs.len(),
+                ref_tensors.len()
+            ),
+        });
+    }
+    // A lone reference is mostly the picture to change, whether or not the request says so.
+    let protect_first_ref =
+        protect_first_ref || ref_tensors.len() == 1 || first_ref_source_rect.is_some();
+    for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
+        let orig_tokens = (rh as usize).saturating_mul(rw as usize);
+        if idx == 0 && protect_first_ref {
+            stats.record_uncompressed(coords_per_ref[0].as_ref().map_or(orig_tokens, Vec::len));
+            continue;
+        }
+        let lat_f32 = req.readback(ref_t).await?.to_f32()?;
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
+            &lat_f32,
+            rh as usize,
+            rw as usize,
+            channels,
+            None,
+            rgb_guides.map(|gs| &gs[idx]),
+            cfg,
+        )
+        .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+            op: op.to_owned(),
+            detail: e.to_string(),
+        })?;
+        if stats.record_result(&res) {
+            let compressed_ht = strassen::prelude::HostTensor::from_f32_as(
+                &res.latents_f32,
+                rank.shape(res.kept_tokens, channels),
+                ref_t.dtype(),
+            )?;
+            *ref_t = req.import(compressed_ht).await?;
+            coords_per_ref[idx] = Some(res.coords_yx);
+        }
+    }
+    let any = coords_per_ref.iter().any(Option::is_some);
+    Ok((ref_tensors, any.then_some(coords_per_ref), stats))
+}
+
 /// Convert a decoded `[1, out_channels, H, W]` BF16/F32 [`strassen::prelude::HostTensor`] in
 /// `[-1, 1]` into packed RGBA8 bytes.
 pub fn decoded_host_tensor_to_rgba8(
@@ -1511,5 +1626,197 @@ mod tests {
             detect_component_quant_lane(&f16_base_with_bf16_lora),
             QuantLane::Fp16
         );
+    }
+
+    #[test]
+    fn compress_staged_ref_latents_supports_rank2_and_rank3_with_parity_and_guards() {
+        use std::sync::Arc;
+        use strassen::author::CheckpointWeightStore;
+        use strassen::prelude::HostTensor;
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut host = crate::HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store).unwrap();
+        let mut harness = LocalRunHarness::new();
+        let mut env = harness.env();
+
+        let ch = 4usize;
+        let r1_vals: Vec<f32> = (0..4 * ch).map(|i| (((i * 37 + 11) % 23) as f32 / 11.5) - 1.0).collect();
+        let r2_vals: Vec<f32> = (0..36 * ch).map(|i| (((i * 53 + 17) % 29) as f32 / 14.5) - 1.0).collect();
+        let r1_rgba = vec![128u8; 16 * 16 * 4];
+        let mut r2_rgba = vec![255u8; 48 * 48 * 4];
+        for py in 0..48 {
+            for px in 0..48 {
+                if (16..32).contains(&py) && (16..32).contains(&px) {
+                    let off = (py * 48 + px) * 4;
+                    let stripe = ((px + py) % 4) < 2;
+                    r2_rgba[off..off + 4].copy_from_slice(if stripe {
+                        &[210, 120, 80, 255]
+                    } else {
+                        &[25, 35, 140, 255]
+                    });
+                }
+            }
+        }
+        let guides = vec![
+            SpatialRgbGuide::from_rgba8_for_vae(&r1_rgba, 16, 16, 4, 2, 2).unwrap(),
+            SpatialRgbGuide::from_rgba8_for_vae(&r2_rgba, 48, 48, 4, 6, 6).unwrap(),
+        ];
+        let grids = vec![(2u32, 2u32), (6u32, 6u32)];
+        let cfg = SpatialRefPruneConfig::conservative();
+
+        host.run_request(&mut env, 1, move |req| {
+            Box::pin(async move {
+                // 1. Rank2 (Klein `[tokens, ch]`) vs Rank3Batch1 (Qwen2 `[1, tokens, ch]`):
+                //    identical coords, stats, dtype, and bit-exact compressed latent values.
+                let r1_2d = req.import(HostTensor::from_f32_as(&r1_vals, [4, ch], DType::Bf16)?).await?;
+                let r2_2d = req.import(HostTensor::from_f32_as(&r2_vals, [36, ch], DType::Bf16)?).await?;
+                let (out_2d, coords_2d, stats_2d) = compress_staged_ref_latents(
+                    req,
+                    vec![r1_2d.clone(), r2_2d.clone()],
+                    &grids,
+                    Some(&guides),
+                    ch,
+                    StagedRefLatentRank::Rank2,
+                    true,
+                    None,
+                    1,
+                    Some(&cfg),
+                    "test::rank2",
+                )
+                .await?;
+
+                let r1_3d = req.import(HostTensor::from_f32_as(&r1_vals, [1, 4, ch], DType::Bf16)?).await?;
+                let r2_3d = req.import(HostTensor::from_f32_as(&r2_vals, [1, 36, ch], DType::Bf16)?).await?;
+                let (out_3d, coords_3d, stats_3d) = compress_staged_ref_latents(
+                    req,
+                    vec![r1_3d, r2_3d],
+                    &grids,
+                    Some(&guides),
+                    ch,
+                    StagedRefLatentRank::Rank3Batch1,
+                    true,
+                    None,
+                    2,
+                    Some(&cfg),
+                    "test::rank3",
+                )
+                .await?;
+
+                assert_eq!(stats_2d, stats_3d);
+                assert_eq!(coords_2d, coords_3d);
+                assert_eq!(stats_2d.refs_compressed, 1);
+                assert_eq!(stats_2d.tokens_before, 40);
+                let kept_r2 = coords_2d.as_ref().unwrap()[1].as_ref().unwrap().len();
+                assert!(coords_2d.as_ref().unwrap()[0].is_none(), "protected ref0 must stay uncompressed");
+                assert_eq!(out_2d[0].shape(), &[4, ch]);
+                assert_eq!(out_2d[1].shape(), &[kept_r2, ch]);
+                assert_eq!(out_2d[1].dtype(), DType::Bf16);
+                assert_eq!(out_3d[0].shape(), &[1, 4, ch]);
+                assert_eq!(out_3d[1].shape(), &[1, kept_r2, ch]);
+                assert_eq!(out_3d[1].dtype(), DType::Bf16);
+                let bytes_2d = req.readback(&out_2d[1]).await?.bytes().to_vec();
+                let bytes_3d = req.readback(&out_3d[1]).await?.bytes().to_vec();
+                assert_eq!(bytes_2d, bytes_3d, "Rank2 and Rank3Batch1 compressed payloads must be bit-exact");
+
+                // 2. Original F32 dtype is preserved when compressing F32 tensors.
+                let r1_f32 = req.import(HostTensor::from_f32(&r1_vals, [4, ch])?).await?;
+                let r2_f32 = req.import(HostTensor::from_f32(&r2_vals, [36, ch])?).await?;
+                let (out_f32, coords_f32, _) = compress_staged_ref_latents(
+                    req,
+                    vec![r1_f32, r2_f32],
+                    &grids,
+                    Some(&guides),
+                    ch,
+                    StagedRefLatentRank::Rank2,
+                    true,
+                    None,
+                    1,
+                    Some(&cfg),
+                    "test::f32",
+                )
+                .await?;
+                assert!(coords_f32.is_some());
+                assert_eq!(out_f32[1].dtype(), DType::F32);
+
+                // 3. Lone-ref protection holds even when `min_refs = 1` and `protect_first_ref = false`.
+                let (lone_out, lone_coords, lone_stats) = compress_staged_ref_latents(
+                    req,
+                    vec![r2_2d.clone()],
+                    &grids[1..],
+                    Some(&guides[1..]),
+                    ch,
+                    StagedRefLatentRank::Rank2,
+                    false,
+                    None,
+                    1,
+                    Some(&cfg),
+                    "test::lone",
+                )
+                .await?;
+                assert!(lone_coords.is_none());
+                assert_eq!(lone_stats.refs_compressed, 0);
+                assert_eq!(lone_stats.tokens_before, 36);
+                assert_eq!(lone_stats.tokens_after, 36);
+                assert_eq!(lone_out[0].shape(), &[36, ch]);
+
+                // 4. `min_refs = 2` returns early with zeroed stats on a lone ref.
+                let (_, min2_coords, min2_stats) = compress_staged_ref_latents(
+                    req,
+                    vec![r2_2d.clone()],
+                    &grids[1..],
+                    Some(&guides[1..]),
+                    ch,
+                    StagedRefLatentRank::Rank2,
+                    false,
+                    None,
+                    2,
+                    Some(&cfg),
+                    "test::min2",
+                )
+                .await?;
+                assert!(min2_coords.is_none());
+                assert_eq!(min2_stats, SpatialRefPruneStats::default());
+
+                // 5. `prune_cfg = None` is a no-op; mismatched `rgb_guides` fails with caller `op`.
+                let (_, none_coords, none_stats) = compress_staged_ref_latents(
+                    req,
+                    vec![r1_2d.clone(), r2_2d.clone()],
+                    &grids,
+                    Some(&guides),
+                    ch,
+                    StagedRefLatentRank::Rank2,
+                    false,
+                    None,
+                    1,
+                    None,
+                    "test::disabled",
+                )
+                .await?;
+                assert!(none_coords.is_none());
+                assert_eq!(none_stats, SpatialRefPruneStats::default());
+
+                let err = compress_staged_ref_latents(
+                    req,
+                    vec![r1_2d, r2_2d],
+                    &grids,
+                    Some(&guides[..1]),
+                    ch,
+                    StagedRefLatentRank::Rank2,
+                    false,
+                    None,
+                    1,
+                    Some(&cfg),
+                    "test::bad_guides",
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(err, strassen::prelude::AuthorError::InvalidOp { ref op, .. } if op == "test::bad_guides"),
+                    "unexpected error: {err:?}"
+                );
+                Ok(())
+            })
+        })
+        .unwrap();
     }
 }

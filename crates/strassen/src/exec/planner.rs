@@ -1219,7 +1219,12 @@ pub fn plan_persistent_tensor_host_ram_tier(
     }
 }
 
-/// Recommend FFN row-stripe count (`1`, `2`, or `4`) from a resolved [`HardwareBudget`] and
+/// Effective VRAM cap (`8.5 GiB`) at or below which [`recommend_ffn_row_stripes`] enforces an
+/// 8-way FFN row-stripe floor so large multi-stream DiTs stay within single-slot activation
+/// budgets without model-side VRAM thresholds (`cr-657`).
+const LOW_VRAM_FFN_STRIPE_CAP_BYTES: u64 = 8 * (1u64 << 30) + 512 * (1u64 << 20);
+
+/// Recommend FFN row-stripe count (`1`, `2`, `4`, or `8`) from a resolved [`HardwareBudget`] and
 /// unstriped FFN activation working set (`rows * 5 * ffn_dim`) so model runners never hard-code
 /// VRAM thresholds locally.
 pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: usize) -> usize {
@@ -1230,12 +1235,17 @@ pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: 
     if cap == 0 || ffn_ws_bytes == 0 {
         return 1;
     }
-    if ffn_ws_bytes.saturating_mul(5) > cap {
+    let stripes = if ffn_ws_bytes.saturating_mul(5) > cap {
         4
     } else if ffn_ws_bytes.saturating_mul(7) > cap {
         2
     } else {
         1
+    };
+    if cap <= LOW_VRAM_FFN_STRIPE_CAP_BYTES {
+        stripes.max(8)
+    } else {
+        stripes
     }
 }
 
@@ -3075,5 +3085,42 @@ mod host_ram_tier_tests {
         let [arena, .., outputs] = resident_step_bytes(&g, &ladder).unwrap();
         assert_eq!(arena, ladder.primary().unwrap().arena.vmm_window_bytes);
         assert_eq!(outputs, (4 << 20) + (256 << 10), "3 MiB in whole pages, and 192 KiB in a shared one");
+    }
+
+    #[test]
+    fn recommend_ffn_row_stripes_enforces_low_vram_floor_at_or_below_8_5_gib() {
+        const GIB: u64 = 1u64 << 30;
+        const HALF_GIB: u64 = 512 * (1u64 << 20);
+        let mk_budget = |usable: u64, cap: Option<u64>| HardwareBudget {
+            usable_vram_bytes: usable,
+            vram_cap_bytes: cap,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        // Zero cap or zero FFN working set always returns 1.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(0, None), 4096, 12_288), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 0, 12_288), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 4096, 0), 1);
+
+        // Effective cap <= 8.5 GiB (native or capped) enforces the 8-stripe floor.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 1024, 12_288), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 1024, 12_288), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 1024, 12_288), 8);
+        assert_eq!(
+            recommend_ffn_row_stripes(&mk_budget(8 * GIB + HALF_GIB, None), 1024, 12_288),
+            8
+        );
+
+        // Effective cap > 8.5 GiB scales cleanly across 1 / 2 / 4 by FFN working set vs cap.
+        let just_above = mk_budget(8 * GIB + HALF_GIB + 1, None);
+        assert_eq!(recommend_ffn_row_stripes(&just_above, 1024, 12_288), 1);
+
+        let b12 = mk_budget(12 * GIB, None);
+        // 12 GiB / 7 ~= 1.714 GiB; 12 GiB / 5 = 2.4 GiB; ffn_ws = rows * 5 * 10_000.
+        assert_eq!(recommend_ffn_row_stripes(&b12, 30_000, 10_000), 1); // 1.50 GB (*7 <= 12 GiB)
+        assert_eq!(recommend_ffn_row_stripes(&b12, 40_000, 10_000), 2); // 2.00 GB (*7 > 12 GiB, *5 <= 12 GiB)
+        assert_eq!(recommend_ffn_row_stripes(&b12, 60_000, 10_000), 4); // 3.00 GB (*5 > 12 GiB)
     }
 }

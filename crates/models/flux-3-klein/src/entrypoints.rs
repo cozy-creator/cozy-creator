@@ -23,18 +23,18 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
-    is_pure_outpaint, outpaint_paste_allowed, patch_places, settle_pure_outpaint,
+    is_pure_outpaint, outpaint_paste_allowed, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
-    FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
+    FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
-    import_rope_pair, outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
-    validate_text_hidden_seq,
+    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compress_staged_ref_latents,
+    concat_optional_tensors, decoded_host_tensor_to_rgba8, enter_text_encode_stage,
+    finish_rgba8_webp_output, import_rope_pair, outpaint_early_clamp_steps,
+    prepare_flow_outpaint_from_device, prepare_staged_image_references,
+    reference_conditioned_torch_cpu_noise, validate_text_hidden_seq,
 };
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
@@ -444,85 +444,6 @@ fn flux3_klein_kv_cache_place(
             attention,
         )
     })
-}
-
-/// `source`: the patches of the first reference that the picture to extend fills. The model gets those alone, each at its place on the
-/// canvas (cr-629): what fills the rest for the VAE it would repeat.
-async fn maybe_compress_klein_ref_latents<'r>(
-    req: &mut Request<'r>,
-    mut ref_tensors: Vec<Tensor<'r>>,
-    ref_grids: &[(u32, u32)],
-    rgb_guides: Option<&[SpatialRgbGuide]>,
-    cond_in_ch: usize,
-    protect_first_ref: bool,
-    source: Option<(u32, u32, u32, u32)>,
-    prune_cfg: Option<&SpatialRefPruneConfig>,
-) -> Result<(
-    Vec<Tensor<'r>>,
-    Option<Vec<CompressedRefCoords>>,
-    SpatialRefPruneStats,
-)> {
-    let mut stats = SpatialRefPruneStats::default();
-    if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
-        return Ok((ref_tensors, None, stats));
-    }
-    if let Some(gs) = rgb_guides
-        && gs.len() != ref_tensors.len()
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "flux3_klein::spatial_prune".into(),
-            detail: format!("rgb_guides len ({}) != ref_tensors len ({})", gs.len(), ref_tensors.len()),
-        });
-    }
-    let mut coords_per_ref: Vec<CompressedRefCoords> = vec![None; ref_tensors.len()];
-    if let Some(rect) = source {
-        let (grid_rows, grid_cols) = (ref_grids[0].0 as usize, ref_grids[0].1 as usize);
-        let (col, row, cols, rows) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
-        ref_tensors[0] = req
-            .compute(&ref_tensors[0], |ops, x| {
-                let rows_only = ops.slice(ops.reshape(x, [grid_rows, grid_cols, cond_in_ch])?, 0, row, rows)?;
-                ops.reshape(ops.slice(rows_only, 1, col, cols)?, [rows * cols, cond_in_ch])
-            })
-            .await?;
-        coords_per_ref[0] = Some(patch_places(rect));
-    }
-    let Some(cfg) = prune_cfg else {
-        return Ok((ref_tensors, source.map(|_| coords_per_ref), stats));
-    };
-    // A lone reference is mostly the picture to change, whether or not the request says so.
-    let protect_first_ref = protect_first_ref || ref_tensors.len() == 1;
-    for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
-        let orig_tokens = (rh as usize) * (rw as usize);
-        if idx == 0 && protect_first_ref {
-            stats.record_uncompressed(coords_per_ref[0].as_ref().map_or(orig_tokens, Vec::len));
-            continue;
-        }
-        let lat_f32 = req.readback(ref_t).await?.to_f32()?;
-        let res = compress_spatial_ref_tokens_with_rgb_guide(
-            &lat_f32,
-            rh as usize,
-            rw as usize,
-            cond_in_ch,
-            None,
-            rgb_guides.map(|gs| &gs[idx]),
-            cfg,
-        )
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "flux3_klein::spatial_prune".into(),
-            detail: e.to_string(),
-        })?;
-        if stats.record_result(&res) {
-            let compressed_ht = HostTensor::from_f32_as(
-                &res.latents_f32,
-                [res.kept_tokens, cond_in_ch],
-                ref_t.dtype(),
-            )?;
-            *ref_t = req.import(compressed_ht).await?;
-            coords_per_ref[idx] = Some(res.coords_yx);
-        }
-    }
-    let any = coords_per_ref.iter().any(Option::is_some);
-    Ok((ref_tensors, any.then_some(coords_per_ref), stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1522,15 +1443,18 @@ async fn run_klein_entrypoint<'r>(
         let protect_first_ref =
             layout.has_edit_target || layout.edit_frame.is_some() || interior_preserve || layout.upscale;
         let source = prep_refs.overlap_tok_rect.filter(|_| interior_preserve && ref_grids.first() == Some(&(rows, cols)));
-        let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
+        let (ref_tensors, ref_compressed_coords, spatial_stats) = compress_staged_ref_latents(
             req,
             ref_tensors,
             &ref_grids,
             Some(&ref_rgb_guides),
             cfg.cond_in_channels,
+            StagedRefLatentRank::Rank2,
             protect_first_ref,
             source,
+            1,
             policy.spatial_prune.as_ref(),
+            "flux3_klein::spatial_prune",
         )
         .await?;
         if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
@@ -2701,8 +2625,18 @@ mod tests {
                         let wall = |rows: usize, cols: usize| {
                             SpatialRgbGuide::from_rgb8(&vec![255u8; rows * cols * 16 * 16 * 3], cols * 16, rows * 16, rows, cols).unwrap()
                         };
-                        let (refs, places, _) = maybe_compress_klein_ref_latents(
-                            req, refs, &[(4, 6), (2, 2)], Some(&[wall(4, 6), wall(2, 2)]), 2, true, Some((1, 1, 3, 2)), prune.as_ref(),
+                        let (refs, places, _) = compress_staged_ref_latents(
+                            req,
+                            refs,
+                            &[(4, 6), (2, 2)],
+                            Some(&[wall(4, 6), wall(2, 2)]),
+                            2,
+                            StagedRefLatentRank::Rank2,
+                            true,
+                            Some((1, 1, 3, 2)),
+                            1,
+                            prune.as_ref(),
+                            "flux3_klein::spatial_prune",
                         )
                         .await?;
                         Ok((req.readback(&refs[0]).await?.to_f32()?, places.unwrap()))
