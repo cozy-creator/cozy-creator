@@ -58,7 +58,7 @@ use crate::quantize::{self, QuantizeRequest};
 use crate::gpu_residency::{
     GpuDeviceResidency, LiveAdmissionRefusal, LiveAdmissionSpec, ModelResidencyTier,
     NodeGpuResidency as GpuMemoryAuthority,
-    RegimeWeightProfile, attention_is_quantized, estimate_invoke_activation_working_set, query_physical_gpu_uuid,
+    AttentionCopies, RegimeWeightProfile, estimate_invoke_activation_working_set, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -726,7 +726,7 @@ impl LoadedConstruction {
         geometry: Option<DenoiseGeometry>,
         steps: usize,
         ranks: usize,
-        quantized_attention: bool,
+        copies: AttentionCopies,
     ) -> LiveAdmissionSpec {
         let weight_bytes = self.estimated_gpu_weight_bytes();
         let (total_weight_bytes, pinned_weight_bytes, block_vmm_bytes) =
@@ -745,7 +745,7 @@ impl LoadedConstruction {
             hidden_dim,
             total_weight_bytes.max(weight_bytes),
             ranks,
-            quantized_attention,
+            copies,
         );
         LiveAdmissionSpec {
             total_weight_bytes,
@@ -5954,7 +5954,7 @@ impl ExecutorSession {
                 .and_then(Value::as_u64)
                 .and_then(|s| usize::try_from(s).ok())
                 .unwrap_or(1);
-            let quantized = attention_is_quantized(
+            let copies = AttentionCopies::of(
                 effective_profile,
                 effective_attention_backend,
                 self.live_arch().unwrap_or(self.config.target_arch),
@@ -5962,14 +5962,14 @@ impl ExecutorSession {
             let admission_spec = self
                 .constructions
                 .get(&invoke.construction)
-                .map(|c| c.live_admission_spec(prepared_app.geometry, steps, target_devs.len(), quantized))
+                .map(|c| c.live_admission_spec(prepared_app.geometry, steps, target_devs.len(), copies))
                 .unwrap_or_else(|| {
                     let (peak_act, min_act) = estimate_invoke_activation_working_set(
                         prepared_app.geometry,
                         3072,
                         0,
                         target_devs.len(),
-                        quantized,
+                        copies,
                     );
                     LiveAdmissionSpec {
                         total_weight_bytes: 0,
@@ -17385,7 +17385,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Some(DenoiseGeometry::image(1024, 1024)),
             8,
             1,
-            true,
+            AttentionCopies::EightBit,
         );
         assert!(spec.peak_activation_bytes > 0 && spec.min_activation_bytes > 0);
         assert!(!spec.block_vmm_bytes.is_empty());
@@ -18253,7 +18253,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
         let loaded = session.handle_command(sample_load_command(&header)).unwrap();
         assert!(loaded.ok, "{} ({})", loaded.code, loaded.detail);
-        let spec = session.constructions["c1"].live_admission_spec(None, 1, 1, false);
+        let spec = session.constructions["c1"].live_admission_spec(None, 1, 1, AttentionCopies::None);
         let admit = |usable: u64| {
             let card = usable + crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES;
             GpuDeviceResidency::new(-1, card).evaluate_live_admission(&spec, &BTreeSet::new())

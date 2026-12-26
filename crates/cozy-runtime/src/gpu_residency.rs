@@ -122,13 +122,32 @@ pub(crate) fn vmm_align_saturating(bytes: u64) -> u64 {
     strassen::exec::round_vmm_window(bytes).unwrap_or(u64::MAX)
 }
 
-/// Whether a run's attention computes in 8 bits from its first step on: then its kernel keeps copies of Q, K and V. Later
-/// steps with Sol always do, but a run that is let in too easily only fails, and one that is refused could have run.
-pub(crate) fn attention_is_quantized(profile: InferenceProfile, pinned: Option<AttentionBackend>, arch: SmArch) -> bool {
-    pinned
-        .filter(|&backend| backend != AttentionBackend::Auto)
-        .unwrap_or(AttentionTable::dense_step_backend(profile, ArchClass::from_sm_arch(arch)))
-        .is_quantized()
+/// What a run's attention kernel keeps beside Q, K and V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionCopies {
+    /// Nothing, in 16 bits.
+    None,
+    /// Each of them in 8 bits.
+    EightBit,
+    /// The same, and with Sol a scale for each row and what it chose for each pair of blocks.
+    Sol,
+}
+
+impl AttentionCopies {
+    pub(crate) fn of(profile: InferenceProfile, pinned: Option<AttentionBackend>, arch: SmArch) -> Self {
+        let class = ArchClass::from_sm_arch(arch);
+        let backend = pinned.filter(|&backend| backend != AttentionBackend::Auto).unwrap_or_else(|| {
+            match AttentionTable::dense_step_backend(profile, class) {
+                dense if dense.is_quantized() => class.sol_sparse_backend(),
+                dense => dense,
+            }
+        });
+        match backend {
+            backend if backend.is_sparse() => Self::Sol,
+            backend if backend.is_quantized() => Self::EightBit,
+            _ => Self::None,
+        }
+    }
 }
 
 /// Estimate non-zero per-rank `(peak_activation_bytes, min_activation_bytes)` working-set floors
@@ -139,7 +158,7 @@ pub fn estimate_invoke_activation_working_set(
     hidden_dim: usize,
     total_weight_bytes: u64,
     ranks: usize,
-    quantized_attention: bool,
+    copies: AttentionCopies,
 ) -> (u64, u64) {
     let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
     if let Some(g) = geometry {
@@ -162,22 +181,25 @@ pub fn estimate_invoke_activation_working_set(
         // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
         // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
         // Cut, attention needs the most: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V,
-        // together 90 (measured, cr-619). With several cards the buffers to exchange them come on top: Q, K, V and the
+        // together 90 (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of blocks of
+        // 64 and each of H3's 56 heads. With several cards the buffers to exchange them come on top: Q, K, V and the
         // result by heads, and packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards
         // (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors `[tokens of the card, h]`, and a
         // quarter of that.
         let cards = ranks.max(1) as u64;
         let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(cards) } else { 0 };
-        let (whole, cut) = match (g.sequence_tokens, quantized_attention) {
+        let sol = copies == AttentionCopies::Sol && g.sol_steps;
+        let (whole, cut) = match (g.sequence_tokens, copies) {
             (None, _) => (48, 12),
-            (Some(_), false) => (69 + exchange, 38 + exchange),
-            (Some(_), true) => (69 + exchange, 50 + exchange),
+            (Some(_), AttentionCopies::None) => (69 + exchange, 38 + exchange),
+            (Some(_), _) => (69 + exchange, if sol { 51 } else { 50 } + exchange),
         };
-        let bytes = |tokens: u64, each: u64| {
+        let pairs = if sol { fewest.saturating_mul(fewest) / 4096 * 119 / cards } else { 0 };
+        let bytes = |tokens: u64, each: u64, beside: u64| {
             let tokens = tokens.div_ceil(cards).max(1);
-            vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3)).max(min_page)
+            vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
         };
-        (bytes(most, whole), bytes(fewest, cut))
+        (bytes(most, whole, 0), bytes(fewest, cut, pairs))
     } else {
         let max_default = 256 * 1024 * 1024;
         let raw = (total_weight_bytes / 16).clamp(min_page, max_default);
@@ -1560,10 +1582,13 @@ mod tests {
     #[test]
     fn a_model_that_says_its_tokens_is_let_in_by_those() {
         // MiniMax H3 in int8.
-        let admit_in = |quantized, room: u64, geometry| {
+        use super::AttentionCopies::{EightBit, Sol};
+        // A limit of so many GiB leaves 701 MiB less on an RTX 4090 (cr-619).
+        let admit_in = |copies, limit: u64, geometry| {
             let (peak_activation_bytes, min_activation_bytes) =
-                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, quantized);
-            Arc::new(GpuDeviceResidency::new(-1, room * GIB)).evaluate_live_admission(
+                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies);
+            let card = limit * GIB - 701 * MIB + DEFAULT_DRIVER_OVERHEAD_BYTES;
+            Arc::new(GpuDeviceResidency::new(-1, card)).evaluate_live_admission(
                 &LiveAdmissionSpec {
                     total_weight_bytes: 18 * GIB,
                     pinned_weight_bytes: 80 * MIB,
@@ -1575,7 +1600,7 @@ mod tests {
                 &BTreeSet::new(),
             )
         };
-        let admit = |room, geometry| admit_in(true, room, geometry);
+        let admit = |limit, geometry| admit_in(EightBit, limit, geometry);
         let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
         // 15 s with a clip as long doesn't fit in 10 GiB, though it would by the video's size.
         let sized = strassen::DenoiseGeometry::video(1344, 768, 362);
@@ -1587,12 +1612,12 @@ mod tests {
         assert!(refused(admit(12, upscale)));
         assert!(admit(12, upscale.with_sequence_tokens(97_920, 97_920)).is_ok());
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
-        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, true);
+        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, EightBit);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
         // On every number of cards H3 offers, the least holds what the exchange allocates, and at most 2 % of it more.
         for cards in [2, 4, 7, 8] {
             let least = |ranks, tokens| {
-                estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, ranks, true).1
+                estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, ranks, EightBit).1
             };
             let plan = strassen::dist::UlyssesPlan::new(cards, 20_000 * cards, 56, 128).unwrap();
             let packed: usize = (1..cards).map(|other| plan.transfer_elems(0, other)).sum();
@@ -1602,28 +1627,39 @@ mod tests {
             assert!(held + page >= exchanged, "{cards} cards: {held} for {exchanged}");
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
         }
-        // On an RTX 4090 the least plan for 5 s with a clip as long took 7,040 MiB beside its weights. It ran at 8 GiB and
-        // couldn't at 6 (cr-619).
-        let least = estimate_invoke_activation_working_set(Some(video(81_162)), 5376, 0, 1, true).1;
-        assert!((6900 * MIB..=7040 * MIB).contains(&least), "{} MiB", least / MIB);
-        assert!(admit(8, video(81_162)).is_ok());
-        assert!(refused(admit(6, video(81_162))));
+        // 5 s with a clip as long, on cards: the least plan took 7,040 MiB beside its weights in dense steps. 75,463 tokens
+        // took 6,516 in those and 6,850 with Sol, 37,746 took 3,400 (cr-619).
+        let least = |copies, tokens| {
+            let geometry = video(tokens).with_sol_steps(true);
+            estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies).1 / MIB
+        };
+        for (copies, tokens, taken) in [(EightBit, 81_162, 7040), (EightBit, 75_463, 6516), (Sol, 75_463, 6850), (Sol, 37_746, 3400)] {
+            let least = least(copies, tokens);
+            assert!(least <= taken && least + 130 > taken, "{copies:?} {tokens}: {least} of {taken} MiB");
+        }
+        let clip = video(81_162);
+        assert!(refused(admit(6, clip)));
+        assert!(admit(8, clip).is_ok());
+        assert!(admit_in(Sol, 8, clip).is_ok(), "none of its steps come late enough for Sol");
+        assert!(refused(admit_in(Sol, 8, clip.with_sol_steps(true))));
+        assert!(admit_in(Sol, 10, clip.with_sol_steps(true)).is_ok());
         assert!(admit(6, video(37_838)).is_ok());
         // Attention in 16 bits needs less, whoever chose it: 5 s with 6 s of clip then fit in 8 GiB.
-        for (profile, pinned, arch, quantized) in [
-            (InferenceProfile::Fast, None, SmArch::Sm89, true),
-            (InferenceProfile::Fast, Some(AttentionBackend::Auto), SmArch::Sm120, true),
-            (InferenceProfile::Fast, Some(AttentionBackend::Cudnn), SmArch::Sm89, false),
-            (InferenceProfile::Exact, None, SmArch::Sm89, false),
-            (InferenceProfile::Quality, None, SmArch::Sm120, false),
-            (InferenceProfile::Quality, Some(AttentionBackend::Int8Mma), SmArch::Sm89, true),
-            (InferenceProfile::Fast, None, SmArch::Sm90, false),
+        for (profile, pinned, arch, copies) in [
+            (InferenceProfile::Fast, None, SmArch::Sm89, Sol),
+            (InferenceProfile::Fast, Some(AttentionBackend::Auto), SmArch::Sm120, Sol),
+            (InferenceProfile::Fast, Some(AttentionBackend::Int8Mma), SmArch::Sm120, EightBit),
+            (InferenceProfile::Fast, Some(AttentionBackend::Cudnn), SmArch::Sm89, AttentionCopies::None),
+            (InferenceProfile::Exact, None, SmArch::Sm89, AttentionCopies::None),
+            (InferenceProfile::Quality, None, SmArch::Sm120, AttentionCopies::None),
+            (InferenceProfile::Quality, Some(AttentionBackend::BlockSparseInt8Mma), SmArch::Sm89, Sol),
+            (InferenceProfile::Fast, None, SmArch::Sm90, AttentionCopies::None),
         ] {
-            assert_eq!(attention_is_quantized(profile, pinned, arch), quantized, "{profile:?} {pinned:?} {arch:?}");
-            assert_eq!(refused(admit_in(quantized, 8, video(90_000))), quantized);
+            assert_eq!(AttentionCopies::of(profile, pinned, arch), copies, "{profile:?} {pinned:?} {arch:?}");
+            assert_eq!(refused(admit_in(copies, 8, video(90_000))), copies != AttentionCopies::None);
         }
         // A clip counts as thinned out as it can be, but others make room for all of it.
-        let thinned = admit_in(false, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
+        let thinned = admit_in(AttentionCopies::None, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
         assert!(thinned.min_activation_bytes < 3800 * MIB);
     }

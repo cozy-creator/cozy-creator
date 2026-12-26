@@ -2041,8 +2041,18 @@ impl MinimaxH3PreparedRequest {
                 r.step_rows().ok(),
             ),
         };
+        // By the profile with the most dense steps, as the runtime may choose another. An upscale by windows computes each
+        // step by itself, and then none is late.
+        let sol_steps = match self {
+            Self::Standard(r) => {
+                let schedule = if r.turbo { h3_turbo_sparse_schedule } else { h3_regular_sparse_schedule };
+                r.steps > schedule(InferenceProfile::Fast).dense_first_steps
+            }
+            Self::Upscale(_) => false,
+            Self::Orbit(_) => true,
+        };
         match rows.map(|(fewest, most)| (u32::try_from(fewest), u32::try_from(most))) {
-            Some((Ok(fewest), Ok(most))) => geometry.with_sequence_tokens(fewest, most),
+            Some((Ok(fewest), Ok(most))) => geometry.with_sequence_tokens(fewest, most).with_sol_steps(sol_steps),
             _ => geometry,
         }
     }
@@ -2142,6 +2152,13 @@ mod tests {
             req.profile = profile;
             assert_eq!(tokens(&req), laid_out);
         }
+        // Turbo's last four of eight steps use Sol; without it the first ten don't.
+        let has_sol = |turbo, steps| {
+            let mut req = req.clone();
+            (req.turbo, req.steps) = (turbo, steps);
+            MinimaxH3PreparedRequest::Standard(req).denoise_geometry().sol_steps
+        };
+        assert_eq!([has_sol(true, 8), has_sol(true, 4), has_sol(false, 10), has_sol(false, 11)], [true, false, false, true]);
         // `full` keeps at least 35 % of a clip, however little moves in it.
         req.profile = InferenceProfile::Quality;
         assert_eq!(range(&req), (laid_out - 12 * clip_rows + 924, laid_out));
