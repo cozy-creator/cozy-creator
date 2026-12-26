@@ -100,7 +100,7 @@ describe("a video as shots (cl-1746)", () => {
   })
 })
 
-const { doneOf, markable, markedTo, shotsView, withMark } = await import("../src/canvas/timeline/shotsView.ts")
+const { doneOf, markable, markedTo, shotsView, unrendered, withMark } = await import("../src/canvas/timeline/shotsView.ts")
 
 const { QUIET_RENDER } = await import("../src/canvas/state/types.ts")
 
@@ -139,6 +139,14 @@ describe("what a video box is in Focus (cl-1746)", () => {
     const after = shotsView(filmed(), tools, before)
     assert.deepEqual([after.mark.prompt, after.from], ["green", "another video"])
     assert.match(shotsView(filmed({ video_timeline: oneShot("three shots", 60) }), tools).blocked, /aren't rendered yet/)
+  })
+
+  it("renders no more than Calcifer says it makes", () => {
+    const [one, long, two] = [oneShot("a", 15), oneShot("a", 60), withShot(oneShot("a", 5), "b", 120)]
+    const why = (plan, more) => unrendered(plan, { most: 15, longer: false, several: false, ...more })
+    assert.deepEqual([one, long, two].map((plan) => Boolean(why(plan))), [false, true, true])
+    assert.deepEqual([one, long, two].map((plan) => Boolean(why(plan, { longer: true }))), [false, false, true])
+    assert.deepEqual([one, long, two].map((plan) => why(plan, { longer: true, several: true })), [undefined, undefined, undefined])
   })
 
   it("counts the parts a growing film has", () => {

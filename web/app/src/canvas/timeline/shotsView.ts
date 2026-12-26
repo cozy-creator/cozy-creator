@@ -22,8 +22,10 @@ export interface Writes {
   least: number
   most: number
   usual: number
-  /** A render makes more than one go, so any length and several shots. */
+  /** A render makes a shot of any length. */
   longer: boolean
+  /** A render makes several shots, one film with cuts. */
+  several: boolean
 }
 
 export type ShotsView =
@@ -32,8 +34,8 @@ export type ShotsView =
   | { kind: "change"; plan: VideoPlan; take: SourceTake; mark?: GenerationSpan; from?: string; blocked?: string }
   | { kind: "making"; plan: VideoPlan }
 
-/** Said of a tool once Calcifer makes its goes within one run (cl-1580). */
-type LongerTool = Tool & { any_length?: boolean }
+/** Said of a tool once Calcifer makes its goes within one run, and once it makes several shots in one (cl-1580). */
+type LongerTool = Tool & { any_length?: boolean; several_shots?: boolean }
 
 function writes(view: NodeRecord, tools: Map<string, Tool>): Writes | undefined {
   const tool = lookupTool(tools, view.asset?.tool, "video")
@@ -42,7 +44,7 @@ function writes(view: NodeRecord, tools: Map<string, Tool>): Writes | undefined 
   const words = mainText(fields)
   const length = fields.find((field) => field.type === "number" && (field.field === "duration_s" || field.field === "duration"))
   if (!words || !length) return
-  return { words, length, least: length.min ?? 1, most: length.max ?? Number.POSITIVE_INFINITY, usual: Number(length.default) || USUAL_S, longer: Boolean((tool as LongerTool).any_length) }
+  return { words, length, least: length.min ?? 1, most: length.max ?? Number.POSITIVE_INFINITY, usual: Number(length.default) || USUAL_S, longer: Boolean((tool as LongerTool).any_length), several: Boolean((tool as LongerTool).several_shots) }
 }
 
 /** One shot, made in one go: saved as the box's words and length, as it always was. Only more than that is a timeline. */
@@ -106,6 +108,13 @@ export function shotsView(view: NodeRecord, tools: Map<string, Tool>, made?: unk
           ? { blocked: "This box's next take has shots that aren't rendered yet." }
           : {}),
   }
+}
+
+/** Why `plan` can't be rendered yet, if it can't. */
+export function unrendered(plan: VideoPlan, { most, longer, several }: Writes): string | undefined {
+  if (isOneGo(plan, most)) return
+  if (plan.generate.length > 1 && !several) return longer ? "Only one shot can be rendered for now, of any length" : `Only one shot of up to ${most} s can be rendered for now`
+  if (!longer) return `Only one shot of up to ${most} s can be rendered for now`
 }
 
 /** What's marked where nobody has said: all of it, or as much as goes from `frame` on. */
