@@ -1802,6 +1802,19 @@ impl Engine {
             None => self.with_journal(journal),
         }
     }
+    /// `read` of what planning left (`plans`), which of a project only a thread that nobody else waits for asks.
+    pub(crate) fn planned<T>(&self, read: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>) -> io::Result<T> {
+        if crate::private_io::current().is_some() { crate::private_journal::for_one()?; }
+        self.ask(|project| read(project).map_err(crate::project_objects::failed), |j| j.planned(&read))
+    }
+    /// `write` there, all of it or nothing.
+    pub(crate) fn plan_with(&self, write: impl Fn(&rusqlite::Connection) -> rusqlite::Result<()>) -> io::Result<()> {
+        let project = |project: &mut rusqlite::Connection| {
+            let tx = project.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::project_objects::failed)?;
+            write(&tx).and_then(|()| tx.commit()).map_err(crate::project_objects::failed)
+        };
+        self.put(project, |j| j.plan_with(&write))
+    }
     /// The current project's, or the machine's own, while a run takes object references or unneeded roots are released: one project's
     /// folder may take long, and stops no other's.
     pub(crate) fn hold_objects(&self) -> Custody<'_> {
@@ -1899,6 +1912,11 @@ impl Engine {
         let scope = self.current_vault_scope();
         let resource_actor = crate::private_io::resource_key(&record.actor);
         let alias = record.alias.clone();
+        // A project's plans first: a break in between costs only those.
+        let replaces = || self.installation(&record.actor, &alias).map_or(true, |was| was.is_some_and(|was| record.replaces(&was)));
+        if crate::private_io::current().is_some() && replaces() {
+            self.plan_with(|at| crate::plans::forget(at, &record.actor, &alias))?;
+        }
         let saved = self.with_journal(|j| j.bind_installation(record.clone()))?;
         self.run_table
             .invalidate_preparations_for_installation(scope.as_deref(), &resource_actor, &alias);
@@ -1912,6 +1930,9 @@ impl Engine {
     ) -> io::Result<Option<crate::journal::Installation>> {
         let scope = self.current_vault_scope();
         let resource_actor = crate::private_io::resource_key(actor);
+        if crate::private_io::current().is_some() {
+            self.plan_with(|at| crate::plans::forget(at, actor, alias))?;
+        }
         let gone = self.with_journal(|j| j.remove_installation(actor, alias))?;
         if gone.is_some() {
             self.run_table.invalidate_preparations_for_installation(
@@ -1943,7 +1964,7 @@ impl Engine {
         {
             return Ok(Some(cached));
         }
-        let found = self.read_journal(|j| j.preparation(actor, id))?;
+        let found = self.planned(|at| crate::plans::plan(at, actor, id))?;
         if let Some(ref prep) = found {
             let project_id = crate::private_io::current().map(|p| p.project_id);
             self.run_table
@@ -1952,35 +1973,54 @@ impl Engine {
         Ok(found)
     }
 
-    /// What planning run `caller` finds under `name`, and when that was read (`Journal::named`).
+    /// What planning run `caller` finds under `name`, and when that was read (`plans::named`).
     pub(crate) fn named(&self, caller: &str, name: &str) -> io::Result<Option<(String, i64)>> {
         match self.lists.named(caller, name) {
             Some(held) => Ok(Some(held)),
-            None => self.read_journal(|j| j.named(name)),
+            None => self.planned(|at| crate::plans::named(at, name)),
         }
     }
 
     pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
         match self.lists.keep_named(caller, name, &named) {
             true => Ok(()),
-            false => self.with_journal(|j| j.bind_named(name, &named)),
+            false => self.plan_with(|at| crate::plans::bind_named(at, name, &named)),
         }
+    }
+
+    /// `name` reads as `named` from now on. Whether that's new: then no plan made under the old is used again (`Journal::move_catalog`). A
+    /// project's name changes after that, as a break in between then costs only plans.
+    pub(crate) fn rename(&self, name: &str, named: &str) -> io::Result<bool> {
+        let moves = |held: Option<(String, i64)>| held.is_none_or(|(held, _)| held != named);
+        if crate::private_io::current().is_none() {
+            return self.with_journal(|j| {
+                let moved = moves(j.planned(|at| crate::plans::named(at, name))?);
+                j.plan_with(|at| crate::plans::bind_named(at, name, named))?;
+                if moved { j.move_catalog()?; }
+                Ok(moved)
+            });
+        }
+        let moved = moves(self.planned(|at| crate::plans::named(at, name))?);
+        if moved { self.with_journal(|j| j.move_catalog())?; }
+        self.plan_with(|at| crate::plans::bind_named(at, name, named))?;
+        Ok(moved)
     }
 
     pub(crate) fn bind_preparation(
         &self,
         record: crate::journal::Preparation,
     ) -> io::Result<crate::journal::Preparation> {
-        let resource_actor = crate::private_io::resource_key(&record.actor);
+        crate::journal::validate_scope(&record.actor, &record.id, &record.installation)?;
+        if self.installation(&record.actor, &record.installation)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Package installation '{}' is not registered on this machine. Retry the run to reinstall it.", record.installation),
+            ));
+        }
+        self.plan_with(|at| crate::plans::bind(at, &record))?;
         let project_id = crate::private_io::current().map(|p| p.project_id);
-        let saved = self.with_journal(|j| j.bind_preparation(record.clone()))?;
-        self.run_table.put_preparation(
-            self.current_vault_scope(),
-            resource_actor,
-            project_id,
-            saved.clone(),
-        );
-        Ok(saved)
+        self.run_table.put_preparation(self.current_vault_scope(), crate::private_io::resource_key(&record.actor), project_id, record.clone());
+        Ok(record)
     }
 
     /// The attempt stays with its dispatcher, awaiting a fresh executor; false if a cancel
@@ -6524,6 +6564,123 @@ pub(crate) mod tests {
         crate::private_journal::for_all(|| {
             assert_eq!(engine.get(&run.id).unwrap().submission.unwrap().preparation_id, "plan");
             assert_eq!(crate::private_io::within(scope(), || engine.preparation("actor", "plan")).unwrap(), Some(plan));
+        });
+    }
+
+    fn plan_of(id: &str) -> crate::journal::Preparation {
+        crate::journal::Preparation { actor: "actor".into(), id: id.into(), installation: "app".into(), document: b"{}".to_vec() }
+    }
+    fn app(generation: &str) -> crate::journal::Installation {
+        crate::journal::Installation { actor: "actor".into(), alias: "app".into(), generation: generation.repeat(32), package: "org/app".into(), interface: b"{}".to_vec(), ..Default::default() }
+    }
+    /// `request` came to plan `plan`, as planning keeps that.
+    fn planned(engine: &Engine, request: &str, plan: &str) -> io::Result<()> {
+        engine.bind_preparation(plan_of(plan))?;
+        engine.plan_with(|at| {
+            crate::plans::bind_resolution(at, "actor", request, "org/app", plan)?;
+            crate::plans::bind_named(at, &serde_json::json!(["warnings", request]).to_string(), "said")
+        })
+    }
+    fn rows(project: &api::machine::LocalPrivateStorage, sql: &str) -> i64 {
+        crate::project_objects::on(project, |project| project.query_row(sql, [], |row| row.get(0)).map_err(crate::project_objects::failed)).unwrap()
+    }
+
+    /// What planning a project's run leaves is in the project alone, and is there again as it opens anew. A package installed anew takes its
+    /// plans along.
+    #[test]
+    fn a_projects_plans_are_in_the_project() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let within = |engine: &Engine, work: &dyn Fn(&Engine) -> io::Result<()>| crate::private_io::within(Some(storage.clone()), || work(engine)).unwrap();
+        within(&engine, &|engine| {
+            engine.bind_installation(app("1"))?;
+            planned(engine, "qz7request", "qz7plan")?;
+            engine.keep_named("", "qz7name", "qz7answer".into())
+        });
+        let kept = |engine: &Engine| {
+            let plan = engine.planned(|at| crate::plans::resolution(at, "actor", "qz7request")).unwrap();
+            (plan, engine.preparation("actor", "qz7plan").unwrap(), engine.named("", "qz7name").unwrap().map(|(answer, _)| answer))
+        };
+        let all = (Some("qz7plan".to_owned()), Some(plan_of("qz7plan")), Some("qz7answer".to_owned()));
+        within(&engine, &|engine| { assert_eq!(kept(engine), all); Ok(()) });
+        assert_eq!(kept(&engine), (None, None, None), "no project's but its own");
+        drop(engine);
+        crate::private_io::close(&storage, "actor").unwrap();
+        for word in ["qz7request", "qz7plan", "qz7answer", "qz7name", &tensorfs::sha256::hex_digest(b"qz7name")] {
+            assert!(!crate::journal::holds(&dir.path().join("engine"), word), "{word}");
+        }
+
+        let engine = Engine::open(&dir.path().join("engine"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, &storage, &format!("{:064x}", 1), "actor").unwrap();
+        within(&engine, &|engine| {
+            assert_eq!(kept(engine), all);
+            engine.bind_installation(app("1"))?;
+            assert_eq!(kept(engine), all);
+            engine.bind_installation(app("2"))?;
+            assert_eq!(kept(engine), (None, None, all.2.clone()));
+            planned(engine, "qz7request", "qz7plan")?;
+            engine.remove_installation("actor", "app")?;
+            assert_eq!(kept(engine), (None, None, all.2.clone()));
+            Ok(())
+        });
+    }
+
+    /// The engine starts again, and the project opens there.
+    fn opened_again(engine: Arc<Engine>, dir: &Path, storage: &api::machine::LocalPrivateStorage) -> Arc<Engine> {
+        drop(engine);
+        crate::private_io::close(storage, "actor").unwrap();
+        let engine = Engine::open(&dir.join("engine"), crate::storage::open(&dir.join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, storage, &format!("{:064x}", 1), "actor").unwrap();
+        engine
+    }
+
+    /// A project keeps the plans of the requests it planned last. Others go as it opens without an unfinished run.
+    #[test]
+    fn a_project_keeps_the_plans_of_its_last_requests() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let run = waits_in(&engine, "waits", &storage);
+        let all = crate::plans::KEPT + 8;
+        crate::private_io::within(Some(storage.clone()), || {
+            engine.bind_installation(app("1"))?;
+            for n in 0..all { planned(&engine, &format!("request-{n}"), &format!("plan-{n}"))?; }
+            // Asked again, the first is one of the last.
+            planned(&engine, "request-0", "plan-0")?;
+            engine.bind_preparation(plan_of("of no request"))?;
+            engine.keep_named("", "a model", "an answer".into())
+        })
+        .unwrap();
+        let counts = || ["preparations", "resolutions", "held_names"].map(|table| rows(&storage, &format!("SELECT COUNT(*) FROM {table}")));
+        let engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(counts(), [all + 1, all, all + 1], "a run isn't over, and may need any of them");
+        engine.cancel(&run, "actor").unwrap();
+        let _engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(counts(), [crate::plans::KEPT, crate::plans::KEPT, crate::plans::KEPT + 1]);
+        let has = |n: i64| rows(&storage, &format!("SELECT COUNT(*) FROM preparations WHERE id='plan-{n}'")) == 1;
+        assert_eq!((has(0), has(1), has(9), has(all - 1)), (true, false, true, true));
+    }
+
+    /// A name that reads as something else in a project: the machine's catalog moves first, so if the project can't take the new name, its
+    /// plans are only made again.
+    #[test]
+    fn a_projects_name_changes_after_the_catalog() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        crate::private_io::within(Some(storage.clone()), || {
+            let catalog = || engine.read_journal(|j| j.catalog()).unwrap();
+            let reads = || engine.named("", "a model").unwrap().map(|(answer, _)| answer);
+            assert!(engine.rename("a model", "first").unwrap());
+            assert_eq!((catalog(), reads()), (1, Some("first".into())));
+            assert!(!engine.rename("a model", "first").unwrap());
+            assert_eq!(catalog(), 1);
+            let records = crate::private_io::records(&storage).unwrap();
+            records.full(true);
+            let second = "second".repeat(8192);
+            assert!(engine.rename("a model", &second).is_err());
+            assert_eq!((catalog(), reads()), (2, Some("first".into())));
+            records.full(false);
+            assert!(engine.rename("a model", &second).unwrap());
+            assert_eq!((catalog(), reads()), (3, Some(second)));
         });
     }
 
