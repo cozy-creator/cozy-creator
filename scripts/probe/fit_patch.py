@@ -28,7 +28,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             let mut asked = words_of(&told["prompt"]);
             if asked.trim().is_empty() { asked = given.pop().unwrap_or_default(); }
             read = count(&asked) + count(&words_of(&told["system"])) + given.iter().map(|text| count(text)).sum::<usize>();
-            refused = read >= own;
+            refused = read >= own || asked.contains("FAIL NOW");
             let all = given.join("\\n");
             let mut kept: Vec<&str> = vec![];
             for part in all.split("Remember: ").skip(1).chain(asked.split("Remember: ").skip(1)) {
@@ -58,7 +58,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
                     None => ("No, you haven't told me that.".to_owned(), 5),
                 }
             } else {
-                ("On this page the crew takes in sail before dusk, the mate writes down the depth, and the cook complains about the biscuits again. ".repeat(7).trim_end().to_owned(), 1)
+                ("On this page the crew takes in sail before dusk, the mate writes down the depth, and the cook complains about the biscuits again. ".repeat(7).trim_end().to_owned(), if asked.contains("TAKE YOUR TIME") { 60 } else { 1 })
             };
             if !refused {
                 for (i, word) in answer.split_inclusive(' ').enumerate() {
