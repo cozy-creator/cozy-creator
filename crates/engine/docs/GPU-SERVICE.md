@@ -181,7 +181,8 @@ thread.
   `memory.oom.group` 1. Each host look writes `memory.max` = what it holds that the kernel cannot
   reclaim + the host's available memory outside it − the reserve (`host_memory::reserve`: RAM/4
   in 4..16 GiB, plus what free swap is short of a quarter of it). A run that outgrows the computer
-  is OOM-killed inside it and fails `host_out_of_memory`. No `memory.high`: it throttles a run
+  is OOM-killed inside it and fails `host_out_of_memory`, as does one its worker has no more RAM
+  for (a page-locked budget, `varena::PinnedHostBudget`). No `memory.high`: it throttles a run
   that cannot shrink for a minute before the kill. Not delegated: one warning, in-process limits.
 - A GPU that drives a display keeps free at the driver what its display's programs use now plus
   256 MiB (384 MiB at least), read at Start and each Invoke (`display_limit`, its total less that),
