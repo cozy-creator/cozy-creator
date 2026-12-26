@@ -279,9 +279,10 @@ const fn plate_mode_from_edit(edit: H3EditMode) -> PlateMode {
     }
 }
 
+/// A person's `fast` isn't the runtime's: their `fast`, `standard` and `full` are its `Aggressive`, `Fast` and `Quality`.
 const fn profile_from_quality(quality: H3Quality) -> InferenceProfile {
     match quality {
-        H3Quality::Draft => InferenceProfile::Aggressive,
+        H3Quality::Fast => InferenceProfile::Aggressive,
         H3Quality::Standard => InferenceProfile::Fast,
         H3Quality::Full => InferenceProfile::Quality,
     }
@@ -289,7 +290,7 @@ const fn profile_from_quality(quality: H3Quality) -> InferenceProfile {
 
 const fn upscale_preset_from_quality(quality: H3Quality) -> UpscalePreset {
     match quality {
-        H3Quality::Draft => UpscalePreset::Draft,
+        H3Quality::Fast => UpscalePreset::Fast,
         H3Quality::Standard => UpscalePreset::Standard,
         H3Quality::Full => UpscalePreset::Full,
     }
@@ -1690,7 +1691,7 @@ fn upscale_preset_str(preset: UpscalePreset) -> &'static str {
     match preset {
         UpscalePreset::Full => "full",
         UpscalePreset::Standard => "standard",
-        UpscalePreset::Draft => "draft",
+        UpscalePreset::Fast => "fast",
     }
 }
 
@@ -1741,7 +1742,7 @@ fn build_upscale_request(
     let profile = match preset {
         UpscalePreset::Full => InferenceProfile::Quality,
         UpscalePreset::Standard => InferenceProfile::Fast,
-        UpscalePreset::Draft => InferenceProfile::Aggressive,
+        UpscalePreset::Fast => InferenceProfile::Aggressive,
     };
     Ok(MinimaxH3PreparedRequest::Upscale(Box::new(
         MinimaxH3UpscaleRequest {
@@ -2164,7 +2165,7 @@ mod tests {
             MinimaxH3PreparedRequest::Standard(req).denoise_geometry(None).sol_steps
         };
         assert_eq!([has_sol(true, 8), has_sol(true, 4), has_sol(false, 10), has_sol(false, 11)], [true, false, false, true]);
-        // `draft` keeps 20 to 65 % of a clip, depending on what moves in it, also if only the profile is pinned.
+        // `fast` keeps 20 to 65 % of a clip, depending on what moves in it, also if only the profile is pinned.
         let pinned = |profile| MinimaxH3PreparedRequest::Standard(req.clone()).denoise_geometry(Some(profile)).sequence_tokens;
         let beside = (laid_out - 12 * clip_rows) as u32;
         assert_eq!(pinned(InferenceProfile::Aggressive), Some((beside + 528, beside + 1716)));
@@ -2706,5 +2707,26 @@ mod tests {
         let music = edit(None);
         assert_eq!(music.original_audio_source(), Some(Path::new("sample.wav")));
         assert!(!music.should_encode_guide_audio() && music.warnings.is_empty(), "{:?}", music.warnings);
+    }
+
+    /// `fast` is what `draft` was, by another name (xs-222): each quality keeps its profile, its schedules and what it leaves out of a clip.
+    #[test]
+    fn each_quality_asks_the_engine_for_the_same_as_before() {
+        for (quality, profile, dense_steps, upscale_tau, thins_clips) in [
+            ("fast", InferenceProfile::Aggressive, [2, 6, 0], 175, true),
+            ("standard", InferenceProfile::Fast, [4, 10, 1], 100, false),
+            ("full", InferenceProfile::Quality, [4, 10, 1], 100, false),
+        ] {
+            let video = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": quality })).unwrap();
+            assert_eq!(prepare_generate_request(&video, (None, None)).unwrap().default_profile(), profile);
+            let shot = json!({ "video": "take_vid", "latents": null, "prompt": "A fox runs.", "seed": 7, "quality": quality });
+            let shot = prepare_regenerate_shot_request(&RegenerateShotInput::from_wire_value(shot).unwrap()).unwrap();
+            assert_eq!(shot.default_profile(), profile);
+            let schedules = [h3_turbo_sparse_schedule(profile), h3_regular_sparse_schedule(profile), h3_upscale_sparse_schedule(profile)];
+            assert_eq!((schedules.map(|schedule| schedule.dense_first_steps), schedules[2].tau_x100), (dense_steps, upscale_tau), "{quality}");
+            assert_eq!(crate::ref2va::clip_pruning(profile).is_some(), thins_clips, "{quality}");
+        }
+        let draft = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": "draft" })).unwrap_err();
+        assert!(draft.to_string().contains(r#"["fast", "standard", "full"]"#), "{draft}");
     }
 }

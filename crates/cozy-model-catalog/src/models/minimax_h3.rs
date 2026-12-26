@@ -539,10 +539,12 @@ pub enum H3EditMode {
     VfxEdit,
 }
 
-/// Sampling quality preset for MiniMax-H3 entrypoints (`draft`, `standard`, `full`).
+const H3_QUALITY_JSON: &str = "{\"description\":\"`fast` is the quickest, but people, hands and patterns taken from a clip may change.\"}";
+
+/// Sampling quality preset for MiniMax-H3 entrypoints (`fast`, `standard`, `full`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
 pub enum H3Quality {
-    Draft,
+    Fast,
     #[default]
     Standard,
     Full,
@@ -575,7 +577,7 @@ pub struct EditInput {
     pub duration_s: Option<f64>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
     pub seed: Option<u64>,
 }
@@ -591,7 +593,7 @@ pub struct Fl2vaSegmentInput {
     #[cozy(type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
     pub turbo: bool,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
     #[cozy(staged_media(image))]
     pub first_frame: Option<StagedMedia>,
@@ -635,7 +637,7 @@ pub struct GenerateInput {
     pub hear_source_audio: bool,
     #[cozy(default = true, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
     pub generate_audio: bool,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
     #[cozy(range(1..=100), advanced, extra_json = "{\"visible_when\":\"!turbo\"}", type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
@@ -697,7 +699,7 @@ pub struct Ref2vaSegmentInput {
     pub earlier_latents: Vec<H3StagedFileInput>,
     #[cozy(staged_media(video), default)]
     pub earlier_videos: Vec<StagedMedia>,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
     #[cozy(min_length = 1, max_length = 12, type_json = "{\"list\":{\"fields\":[{\"name\":\"asset\",\"type\":{\"asset\":\"file\"}},{\"name\":\"label\",\"type\":\"str\",\"wire\":\"optional\"},{\"name\":\"fidelity\",\"type\":{\"literal\":[\"auto\",\"high\",\"low\",\"medium\"]},\"wire\":\"optional\"}]}}")]
     pub assets: Vec<H3SegmentAssetInput>,
@@ -717,7 +719,7 @@ pub struct RegenerateShotInput {
     pub denoise: f64,
     #[cozy(type_json = "\"int\"")]
     pub seed: u64,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
 }
 
@@ -734,7 +736,7 @@ pub struct RetakeInput {
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
     pub seed: Option<u64>,
 }
