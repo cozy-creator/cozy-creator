@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { type ClipboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
@@ -10,17 +10,24 @@ import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
+import { selectionOffsets } from "./caret"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
 import { Asks, Changed, Did } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
+import { type Coming, pastedAfter, type Pasted, pastedIn, pastedOf } from "./pasted"
 import { RunFace } from "./RunFace"
 import { streamedWords } from "./streamed"
 import { type NodeRecord, suppressedTakesOf } from "./state"
 import { chipWords, withMentions } from "./text"
 import { ToolLine } from "./ToolLine"
 import "./ChatCard.css"
+
+/** What a copy made in a chat's composer carries besides its words. A page can write such a mark too, but it can't know which. */
+const COPIED = "application/x-cozy-words"
+/** The last such copy, and what of it was pasted. */
+let copied: { id: string; parts: Pasted } | undefined
 
 const CUT: Record<string, string> = {
   stopped: "You stopped this answer here.",
@@ -302,7 +309,46 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     look.current = undefined
   }, [said, words, thinking, status, work, sum, line])
 
-  const compose = (text: string) => store.setDraft(name, field.field, text)
+  // What was pasted is told by where it came from (cl-1745), never by comparing words: whatever a paste or a drop brings, but for what was cut,
+  // copied or dragged in here, which is what it was.
+  const pastedNow = () => store.get(name)?.ui.chat?.pasted
+  const coming = useRef<(Coming & { drops?: boolean }) | undefined>(undefined)
+  const dragged = useRef<Pasted | undefined>(undefined)
+  const selected = () => {
+    const held = element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")
+    const at = held && selectionOffsets(held)
+    return at && ([Math.min(at.anchor, at.focus), Math.max(at.anchor, at.focus)] as const)
+  }
+  const taken = () => {
+    const at = selected()
+    return at && at[0] < at[1] ? pastedIn(pastedNow() ?? [], ...at) : undefined
+  }
+  const copies = (event: ClipboardEvent) => {
+    const parts = taken()
+    if (!parts) return
+    copied = { id: crypto.randomUUID(), parts }
+    event.clipboardData.setData(COPIED, copied.id)
+  }
+  const pastes = (event: ClipboardEvent) => {
+    const at = selected()
+    const own = event.clipboardData.getData(COPIED)
+    if (at) coming.current = { at: at[0], cut: at[1] - at[0], parts: own && own === copied?.id ? copied.parts : undefined }
+  }
+  const comes = (was: string, text: string): Coming | undefined => {
+    const next = coming.current
+    if (!next?.drops) return next
+    // What's dragged from here goes from there first. Once dropped, it's what is selected.
+    const at = selected()
+    if (text.length <= was.length) return undefined
+    return { at: at && at[1] - at[0] === text.length - was.length ? at[0] : undefined, cut: 0, parts: next.parts }
+  }
+  const compose = (text: string, pasted?: Pasted) => {
+    const was = inComposer()
+    const parts = pasted ?? pastedAfter(pastedNow() ?? [], was, text, comes(was, text))
+    store.setDraft(name, field.field, text)
+    const now = store.get(name)?.ui.chat
+    if (parts.length || now?.pasted?.length) store.patchUi(name, { chat: { ...now, pasted: parts } })
+  }
   /** The turn that what's said next goes on from. */
   const from = last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last
   const send = () => {
@@ -310,36 +356,39 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     doing.current++
     atEnd.current = true
     const instead = turns.find((turn) => turn.id === editing?.turn)
-    compose(editing?.typed ?? "")
-    if (editing) store.patchUi(name, { chat: { ...chat, editing: undefined } })
-    if (editing?.message) store.changeMessage(name, editing.message, { text: typed })
-    else if (instead) void store.askAgain(name, instead, typed)
-    else if (behind) store.lineUp(name, typed, behind)
-    else store.ask(name, typed, from)
+    const pasted = chat?.pasted ?? []
+    compose(editing?.typed ?? "", editing?.pasted ?? [])
+    if (editing) store.patchUi(name, { chat: { ...chat, editing: undefined, pasted: editing.pasted } })
+    if (editing?.message) store.changeMessage(name, editing.message, { text: typed, pasted })
+    else if (instead) void store.askAgain(name, instead, typed, pasted)
+    else if (behind) store.lineUp(name, typed, behind, pasted)
+    else store.ask(name, typed, from, undefined, undefined, pasted)
     focusComposer()
   }
   const show = (change: ChatUi) => {
     doing.current++
-    if (editing) compose(editing.typed)
-    store.patchUi(name, { chat: { sent: chat?.sent, line: chat?.line, back: chat?.back, ...change } })
+    if (editing) compose(editing.typed, editing.pasted ?? [])
+    store.patchUi(name, { chat: { sent: chat?.sent, line: chat?.line, back: chat?.back, pasted: editing ? editing.pasted : chat?.pasted, ...change } })
+  }
+  /** Puts the `words` of `what` into the composer to be changed. What was being typed there comes back after. */
+  const composeInstead = (words: string, what: { turn?: string; message?: string }, pasted: Pasted) => {
+    const now = store.get(name)?.ui.chat
+    const was = now?.editing ?? { typed: inComposer(), pasted: now?.pasted }
+    store.patchUi(name, { chat: { ...now, editing: { ...what, typed: was.typed, pasted: was.pasted } } })
+    compose(words, pasted)
+    focusComposer()
   }
   const edit = async (turn: Turn) => {
     const mine = ++doing.current
     const words = turn.asked?.cut ? await store.wordsOf(name, turn) : turn.asked?.text
     if (words === undefined || doing.current !== mine) return
-    const now = store.get(name)?.ui.chat
-    store.patchUi(name, { chat: { ...now, editing: { turn: turn.id, typed: now?.editing?.typed ?? inComposer() } } })
-    compose(words)
-    focusComposer()
+    composeInstead(words, { turn: turn.id }, pastedOf({ text: words, pasted: turn.asked?.pasted }))
   }
   const change = async (message: MessageNow) => {
     const mine = ++doing.current
-    const words = await store.messageOf(name, message)
-    if (words === undefined || doing.current !== mine) return
-    const now = store.get(name)?.ui.chat
-    store.patchUi(name, { chat: { ...now, editing: { message: message.take, typed: now?.editing?.typed ?? inComposer() } } })
-    compose(words)
-    focusComposer()
+    const whole = await store.messageOf(name, message)
+    if (whole === undefined || doing.current !== mine) return
+    composeInstead(whole.text, { message: message.take }, pastedOf(whole))
   }
   /** Lets it go on from `answer`, where its work stopped. */
   const goOn = (answer: string) => (
@@ -351,8 +400,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   )
   const leaveEdit = () => {
     doing.current++
-    if (editing) compose(editing.typed)
-    store.patchUi(name, { chat: { ...chat, editing: undefined } })
+    if (editing) compose(editing.typed, editing.pasted ?? [])
+    store.patchUi(name, { chat: { ...chat, editing: undefined, pasted: editing?.pasted } })
     focusComposer()
   }
 
@@ -497,7 +546,19 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             <button type="button" className="tb" onClick={leaveEdit}>Cancel</button>
           </p>
         )}
-        <div className="chat-write">
+        <div
+          className="chat-write"
+          onCopyCapture={copies}
+          onCutCapture={copies}
+          onPasteCapture={pastes}
+          onPaste={() => void (coming.current = undefined)}
+          onDragStartCapture={() => void (dragged.current = taken())}
+          onDragEndCapture={() => void (dragged.current = undefined)}
+          onDropCapture={() => void (coming.current = { cut: 0, parts: dragged.current, drops: true })}
+          onInput={(event) => {
+            if ((event.nativeEvent as InputEvent).inputType === "insertFromDrop") coming.current = undefined
+          }}
+        >
           <MentionText
             asset={name}
             place={field.field}
@@ -507,6 +568,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             placeholder={said.length ? "Reply" : "Message"}
             missing={view.asset?.missing ?? []}
             enterSubmits
+            pasted={pastedNow}
             onDraft={compose}
             onSave={() => void store.save(name)}
             onSubmit={send}

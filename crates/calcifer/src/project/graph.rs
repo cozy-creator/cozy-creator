@@ -270,6 +270,18 @@ pub(crate) fn bracketed(text: &str) -> Vec<&str> {
     found
 }
 
+/// `text` in parts that a rename of what it mentions leaves as many as they were: each character, and each `<…>` as one.
+pub(crate) fn parts(text: &str) -> Vec<&str> {
+    let (mut parts, mut rest) = (vec![], text);
+    while let Some(first) = rest.chars().next() {
+        let end = rest[first.len_utf8()..].find(['<', '>', '\n']).filter(|&end| first == '<' && end > 0 && rest.as_bytes()[end + 1] == b'>');
+        let (part, after) = rest.split_at(end.map_or(first.len_utf8(), |end| end + 2));
+        parts.push(part);
+        rest = after;
+    }
+    parts
+}
+
 /// `text` with each mention `with` has words for replaced by them, brackets and all. The rest stays as written.
 pub(crate) fn mentions_replaced(text: &str, with: &mut dyn FnMut(&str) -> Option<String>) -> String {
     let (mut said, mut rest) = (String::with_capacity(text.len()), text);

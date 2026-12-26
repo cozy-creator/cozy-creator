@@ -1,4 +1,5 @@
 import type { Called, ErrorBody, MessageNow, Question, SummaryNow, SumNow, Tool, ToolField } from "../api/calcifer"
+import type { Pasted } from "./pasted"
 import type { NodeRecord } from "./state"
 
 // A chat (cl-1462): a box whose tool reads `messages`. Each of its versions is one turn, the question and its answer, and goes on from the
@@ -25,7 +26,9 @@ export interface ChatUi {
   readonly line?: readonly MessageNow[]
   readonly back?: readonly string[]
   /** The turn whose question, or the message in line, being written again in the composer, and what was being typed there. */
-  readonly editing?: { readonly turn?: string; readonly message?: string; readonly typed: string }
+  readonly editing?: { readonly turn?: string; readonly message?: string; readonly typed: string; readonly pasted?: Pasted }
+  /** What of the words in the composer was pasted. */
+  readonly pasted?: Pasted
 }
 
 export interface Turn {
