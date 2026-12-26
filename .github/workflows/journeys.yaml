@@ -423,6 +423,8 @@ jobs:
               pid=$(jq -r '.pid // empty' "$ISO_HOME/.cozy/run/calcifer.lock.holder" || true)
               [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
             fi
+            # The folder of an ended view stays closed (mode 0) until a restart.
+            find "$ISO_HOME" -xdev -type d -perm 0 -exec chmod 700 {} \; 2>/dev/null || true
             rm -rf "$ISO_HOME"
           }
           trap cleanup EXIT
@@ -1192,6 +1194,7 @@ jobs:
             [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
             sleep 1
           fi
+          find "$ISO_HOME" -xdev -type d -perm 0 -exec chmod 700 {} \; 2>/dev/null || true
           rm -rf "$ISO_HOME"
           rm -f "$RUNNER_TEMP/gpu-iso-home.txt" "$RUNNER_TEMP/rented-pod.env"
           echo "Verified GPU rental terminated (\$0.00/hr) and cleaned up isolated home."
