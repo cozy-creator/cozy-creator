@@ -1376,12 +1376,12 @@ pub(crate) mod follow_tests {
             out_dir, warnings: vec![], inputs: vec![], wants: None, agreed: None,
             stays: vec![], batch: String::new(), job: None, task: Task::None,
         }).unwrap();
-        assert!(take(store, &id, "pod-test"));
+        assert!(take(store, &id, "pod-test", "running"));
         id
     }
 
-    /// `machine` takes run `id`. False: it was canceled first.
-    fn take(store: &impl RunJournal, id: &RunId, machine: &str) -> bool {
+    /// `machine` takes run `id`, in `state` there. False: it was canceled first.
+    fn take(store: &impl RunJournal, id: &RunId, machine: &str, state: &str) -> bool {
         store.place(id.as_str(), machine).unwrap();
         if !store.mark_sent(id.as_str(), machine).unwrap() {
             return false;
@@ -1393,7 +1393,7 @@ pub(crate) mod follow_tests {
                 &v1::RunState {
                     id: id.to_string(),
                     number: 1,
-                    state: "running".into(),
+                    state: state.into(),
                     ..Default::default()
                 },
             )
@@ -1401,16 +1401,22 @@ pub(crate) mod follow_tests {
         true
     }
 
-    /// The machine run `id` waits for takes it. False: it was canceled first.
-    pub(crate) fn begin(calcifer: &Calcifer, id: &RunId) -> bool {
+    /// The machine run `id` waits for takes it, in `state` there. False: it was canceled first.
+    pub(crate) fn begin(calcifer: &Calcifer, id: &RunId, state: &str) -> bool {
         let store = calcifer.run_store(id.as_str()).unwrap();
         let machine = store.run(id.as_str()).unwrap().unwrap().machine.unwrap();
-        take(&store, id, &machine)
+        take(&store, id, &machine, state)
+    }
+
+    /// Run `id`'s machine, which prepared it, has it in line, waiting `why`, as an engine says it.
+    pub(crate) async fn in_line(calcifer: &Calcifer, id: &RunId, why: &str) {
+        let queued = v1::RunState { id: id.to_string(), state: "queued".into(), waiting: why.into(), ..Default::default() };
+        hear(calcifer, id, "preparing", vec![v1::Event::State(queued)]).await;
     }
 
     /// The same, and ends it with `outcome`.
     pub(crate) async fn answer(calcifer: &Calcifer, id: &RunId, outcome: v1::Outcome) -> bool {
-        let taken = begin(calcifer, id);
+        let taken = begin(calcifer, id, "running");
         if taken {
             tell(calcifer, id, vec![v1::Event::Outcome(outcome)]).await;
         }
@@ -1435,7 +1441,7 @@ pub(crate) mod follow_tests {
     pub(crate) fn lose(calcifer: &Calcifer, id: &RunId) {
         let store = calcifer.run_store(id.as_str()).unwrap();
         store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap();
-        assert!(take(&store, id, "pod-test"));
+        assert!(take(&store, id, "pod-test", "running"));
     }
 
     /// Run `id`'s machine says `said`, and ends it with `result`.
@@ -1459,10 +1465,14 @@ pub(crate) mod follow_tests {
         tell(calcifer, id, events).await;
     }
 
-    /// Calcifer hears `events` of run `id` from its machine.
-    async fn tell(calcifer: &Calcifer, id: &RunId, events: Vec<v1::Event>) {
+    /// Calcifer hears `events` of run `id`, which runs, from its machine.
+    pub(crate) async fn tell(calcifer: &Calcifer, id: &RunId, events: Vec<v1::Event>) {
         let running = v1::Event::State(v1::RunState { id: id.to_string(), state: "running".into(), ..Default::default() });
-        let events = std::iter::once(running).chain(events);
+        hear(calcifer, id, "running", std::iter::once(running).chain(events).collect()).await;
+    }
+
+    /// Calcifer hears `events` of run `id`, last known in `state`, from its machine.
+    async fn hear(calcifer: &Calcifer, id: &RunId, state: &str, events: Vec<v1::Event>) {
         let events = futures_util::stream::iter((1u64..).zip(events).map(|(sequence, event)| {
             Ok(v1::RunEvent {
                 sequence,
@@ -1481,7 +1491,7 @@ pub(crate) mod follow_tests {
                 &link,
                 &tokio::sync::Notify::new(),
                 false,
-                "running".into(),
+                state.into(),
             )
             .await;
         if let Err(stop) = followed {
