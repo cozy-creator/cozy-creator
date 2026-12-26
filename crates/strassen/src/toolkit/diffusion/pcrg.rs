@@ -1302,8 +1302,7 @@ fn prune_static_video_tokens_inner(
         };
     let threshold = effective_base_threshold;
     let tile_quantile = f64::from(cfg.tile_score_quantile);
-    let min_keep = ratio_to_count(total_tokens, cfg.min_keep_ratio);
-    let max_keep = cfg.most_kept(total_tokens);
+    let (min_keep, max_keep) = cfg.kept_range(total_tokens);
 
     let mut keep_mask = vec![false; total_tokens];
     let mut kept_tokens = 0usize;
@@ -1756,10 +1755,10 @@ fn ratio_to_count(total_tokens: usize, ratio: f32) -> usize {
 }
 
 impl PcrgPruneConfig {
-    /// The most of `total_tokens` that [`prune_static_video_tokens`] keeps, unless its full frames alone are more.
-    pub fn most_kept(&self, total_tokens: usize) -> usize {
-        ratio_to_count(total_tokens, self.max_keep_ratio)
-            .max(ratio_to_count(total_tokens, self.min_keep_ratio))
+    /// The fewest and the most of `total_tokens` that are kept, unless the frames kept whole are already more.
+    pub fn kept_range(&self, total_tokens: usize) -> (usize, usize) {
+        let fewest = ratio_to_count(total_tokens, self.min_keep_ratio);
+        (fewest, ratio_to_count(total_tokens, self.max_keep_ratio).max(fewest))
     }
 }
 

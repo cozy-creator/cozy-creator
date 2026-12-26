@@ -330,8 +330,8 @@ pub struct MinimaxH3Request {
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     pub warnings: Vec<String>,
-    /// The tokens of a step that admission was told, for the log.
-    pub counted_tokens: Option<u32>,
+    /// The fewest and the most tokens of a step, as admission was told, for the log.
+    pub counted_tokens: Option<(u32, u32)>,
 }
 
 pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) -> (u32, u32) {
@@ -1707,7 +1707,7 @@ pub struct MinimaxH3UpscaleRequest {
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     /// As in [`MinimaxH3Request`].
-    pub counted_tokens: Option<u32>,
+    pub counted_tokens: Option<(u32, u32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1878,7 +1878,7 @@ pub struct OrbitRequest {
     pub turbo: bool,
     pub aspect_ratio: Option<String>,
     /// As in [`MinimaxH3Request`].
-    pub counted_tokens: Option<u32>,
+    pub counted_tokens: Option<(u32, u32)>,
 }
 
 pub fn prepare_orbit_request(
@@ -2041,9 +2041,9 @@ impl MinimaxH3PreparedRequest {
                 r.step_rows().ok(),
             ),
         };
-        match rows.and_then(|rows| u32::try_from(rows).ok()) {
-            Some(rows) => geometry.with_sequence_tokens(rows),
-            None => geometry,
+        match rows.map(|(fewest, most)| (u32::try_from(fewest), u32::try_from(most))) {
+            Some((Ok(fewest), Ok(most))) => geometry.with_sequence_tokens(fewest, most),
+            _ => geometry,
         }
     }
 
@@ -2089,7 +2089,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (clip, picture) = (dir.path().join("clip.mp4"), dir.path().join("picture.png"));
         let mut writer = Mp4StreamWriter::start(
-            Mp4StreamWriterConfig::new(&clip, 640, 352).with_silent().with_fps(24),
+            Mp4StreamWriterConfig::new(&clip, 640, 352).with_fps(24),
+            None,
         )
         .unwrap();
         writer.push_rgb8_chunk(&vec![90; 640 * 352 * 3 * 48], 48).unwrap();
@@ -2108,11 +2109,18 @@ mod tests {
             kind,
             source: MediaSource::Staged(path.clone()),
             has_audio: Some(false),
+            lends_voice: false,
         };
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
-        let tokens = |req: &MinimaxH3Request| {
+        let range = |req: &MinimaxH3Request| {
             let prepared = MinimaxH3PreparedRequest::Standard(Box::new(req.clone()));
-            prepared.denoise_geometry().sequence_tokens.expect("H3 says its tokens") as usize
+            let (fewest, most) = prepared.denoise_geometry().sequence_tokens.expect("H3 says its tokens");
+            (fewest as usize, most as usize)
+        };
+        let tokens = |req: &MinimaxH3Request| {
+            let (fewest, most) = range(req);
+            assert_eq!(fewest, most);
+            fewest
         };
 
         // Two pairs of the clip's frames and the picture go to the text encoder as well.
@@ -2130,15 +2138,18 @@ mod tests {
         )
         .unwrap()
         .total_tokens();
-        req.profile = InferenceProfile::Exact;
-        assert_eq!(tokens(&req), laid_out);
-        // Otherwise at most two fifths of a clip are kept.
+        for profile in [InferenceProfile::Exact, InferenceProfile::Fast] {
+            req.profile = profile;
+            assert_eq!(tokens(&req), laid_out);
+        }
+        // `full` keeps at least 35 % of a clip, however little moves in it.
+        req.profile = InferenceProfile::Quality;
+        assert_eq!(range(&req), (laid_out - 12 * clip_rows + 924, laid_out));
         req.profile = InferenceProfile::Fast;
-        assert_eq!(tokens(&req), laid_out - 12 * clip_rows + 1056);
 
-        // With a clip of 2 s cr-595 measured 39,284, 1,056 of them the clip's: the same but for the prompt's words.
+        // Beside the clip's own rows cr-595 measured 38,228: the same but for the prompt's words.
         req.references.truncate(1);
-        assert_eq!(tokens(&req), 39_334);
+        assert_eq!(tokens(&req) - 12 * clip_rows, 38_278);
 
         // A context counts with the frames its file holds, here 39, whatever was asked for.
         let context = dir.path().join("context.safetensors");
@@ -2165,7 +2176,7 @@ mod tests {
         let mut redone = |frames: usize, start_s, end_s| {
             let take = dir.path().join(format!("take-{frames}.mp4"));
             let mut writer =
-                Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&take, 64, 64).with_silent().with_fps(24)).unwrap();
+                Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&take, 64, 64).with_fps(24), None).unwrap();
             writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * frames], frames).unwrap();
             writer.finish().unwrap();
             req.retake = Some(RetakeRequest { start_s, end_s, source_video: Some(MediaSource::Staged(take)) });
@@ -2183,7 +2194,8 @@ mod tests {
         };
         (upscale.video, upscale.resolution) = (MediaSource::Staged(clip), UpscaleResolution::R768p);
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry();
-        assert_eq!(geometry.sequence_tokens, Some(17 * clip_rows as u32));
+        let window = 17 * clip_rows as u32;
+        assert_eq!(geometry.sequence_tokens, Some((window, window)));
     }
 
     #[test]

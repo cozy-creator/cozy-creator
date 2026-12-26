@@ -1405,10 +1405,11 @@ fn resolve_reference_image_short_edge(
 }
 
 impl MinimaxH3Request {
-    /// Rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, without decoding a picture or a video. The prompt's
+    /// The fewest and the most rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, without decoding a picture
+    /// or a video: how much of a clip is thinned out depends on what it shows. The prompt's
     /// own words are taken for 128; sound that is carried in, given as a reference or kept from a clip (80 rows a second)
     /// isn't counted, nor is a file that isn't there yet.
-    pub(crate) fn step_rows(&self) -> Result<usize> {
+    pub(crate) fn step_rows(&self) -> Result<(usize, usize)> {
         let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
         let redo = match &self.retake {
             Some(RetakeRequest { source_video: Some(source), .. }) => {
@@ -1418,8 +1419,8 @@ impl MinimaxH3Request {
         };
         let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
         let pruning = H3CondOptConfig::for_profile(self.profile, 0).pcrg;
-        // A clip in which little moves keeps fewer.
-        let kept = |rows: usize| pruning.as_ref().map_or(rows, |p| p.most_kept(rows));
+        let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
+        let mut may_stay = 0;
 
         let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))
             .map(|guide| {
@@ -1435,7 +1436,9 @@ impl MinimaxH3Request {
             H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
         let mut rows = target.total_tokens - if self.generate_audio { 0 } else { target.audio_tokens };
         if let Some(plate) = plate {
-            rows += kept(plate.guide_video_latents as usize * target.rows_per_frame) + plate.guide_audio_rows;
+            let (fewest, most) = kept(plate.guide_video_latents as usize * target.rows_per_frame);
+            rows += fewest + plate.guide_audio_rows;
+            may_stay += most - fewest;
         }
 
         let last = self.last_frame.is_some()
@@ -1483,7 +1486,9 @@ impl MinimaxH3Request {
                     let clip = clip_canvas_size(probe.width, probe.height).map_err(geometry)?;
                     let latent_frames = encoded_latent_frames(frames as u32) as usize;
                     vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));
-                    rows += kept(latent_frames * rows_of(clip.width, clip.height));
+                    let (fewest, most) = kept(latent_frames * rows_of(clip.width, clip.height));
+                    rows += fewest;
+                    may_stay += most - fewest;
                     if reference.has_audio.unwrap_or(false) {
                         rows += audio_latent_num_frames(frames as u32) as usize * H3_AUDIO_CHANNELS as usize;
                     }
@@ -1498,7 +1503,7 @@ impl MinimaxH3Request {
             rows += rows_of(w, h);
             vision += reference_image_vision_tokens(w, h);
         }
-        Ok(rows + vision)
+        Ok((rows + vision, rows + vision + may_stay))
     }
 
     /// What a redo of a part of `source` renders.
@@ -1562,18 +1567,18 @@ struct RetakeWindow {
 
 impl MinimaxH3UpscaleRequest {
     /// Rows of one step, which computes one window of the video.
-    pub(crate) fn step_rows(&self) -> Option<usize> {
+    pub(crate) fn step_rows(&self) -> Option<(usize, usize)> {
         let (probe, frames) = self.video.probe_video()?;
         let latent_frames = video_latent_num_frames(align_num_frames(frames as u32).ok()?).ok()?;
         let draft = resolve_upscale_draft_hw(probe.height, probe.width, self.resolution);
         let plan =
             Upscale2kPlan::build(latent_frames as usize, draft, self.resolution, self.strength, self.preset).ok()?;
-        plan.windows.iter().map(|window| window.num_rows).max()
+        plan.windows.iter().map(|window| (window.num_rows, window.num_rows)).max()
     }
 }
 
 impl OrbitRequest {
-    pub(crate) fn step_rows(&self) -> Result<usize> {
+    pub(crate) fn step_rows(&self) -> Result<(usize, usize)> {
         let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
         let pinned = self.loop_mode == OrbitLoopMode::Pinned;
         MinimaxH3Request::for_orbit(
@@ -3222,7 +3227,7 @@ fn ticks_before(frame: usize) -> (usize, usize) {
     (samples / tick, samples % tick)
 }
 
-fn log_step_tokens(counted: Option<u32>, plan: &Ref2VaPackedPlan, from_text_encoder: usize) {
+fn log_step_tokens(counted: Option<(u32, u32)>, plan: &Ref2VaPackedPlan, from_text_encoder: usize) {
     tracing::info!(
         ?counted,
         laid_out = plan.total_tokens(),

@@ -19,9 +19,10 @@ pub struct DenoiseGeometry {
     pub text_tokens: u32,
     /// Extra concatenated reference image tokens (multi-image edit).
     pub reference_tokens: u32,
-    /// All tokens of one step, where the model says so. Then nothing is worked out from the sizes above.
+    /// The fewest and the most tokens one step can have, where the model says so. Then nothing is worked out from the
+    /// sizes above.
     #[serde(default)]
-    pub sequence_tokens: Option<u32>,
+    pub sequence_tokens: Option<(u32, u32)>,
 }
 
 impl DenoiseGeometry {
@@ -105,8 +106,8 @@ impl DenoiseGeometry {
         self
     }
 
-    pub const fn with_sequence_tokens(mut self, sequence_tokens: u32) -> Self {
-        self.sequence_tokens = Some(sequence_tokens);
+    pub const fn with_sequence_tokens(mut self, fewest: u32, most: u32) -> Self {
+        self.sequence_tokens = Some((fewest, most));
         self
     }
 
