@@ -3105,7 +3105,18 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         let ck_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/comfy_kitchen.cu"))
             .expect("read comfy_kitchen.cu");
+        assert!(ck_src.contains("const int raw_sink_k = (sink_k_tokens > 0) ? ceil_div_i32(sink_k_tokens, 64) : 0;"));
+        assert!(ck_src.contains("const int sink_end = (raw_sink_k < num_k_blk) ? raw_sink_k : num_k_blk;"));
         assert!(ck_src.contains("const int rem_sink_q = (sink_q_tokens > eff_q_start) ? (sink_q_tokens - eff_q_start) : 0;"));
         assert!(ck_src.contains("const int sink_q_end = (raw_sink_q < num_q_blk) ? raw_sink_q : num_q_blk;"));
+
+        let sel_src = std::fs::read_to_string(
+            manifest_dir.join("csrc/custom/block_sparse_select.cu"),
+        )
+        .expect("read block_sparse_select.cu");
+        assert!(sel_src.contains("const bool q0_sink = qi0_active && (qi0 < sink_q_end_blk);"));
+        assert!(sel_src.contains("const bool q1_sink = qi1_active && (qi1 < sink_q_end_blk);"));
+        assert!(sel_src.contains("const bool k_sink = (j < sink_k_end_blk);"));
+        assert!(sel_src.contains("if (q0_sink || k_sink || near0) {"));
     }
 }
