@@ -56,6 +56,17 @@ with sync_playwright() as pw:
         g.do(f"{tag}: a far take clicked", lambda: rail(0), "true", after=3000, kind="click", roi=roi, quiet=True); g.shot(f"{tag}-far"); check("and the far one", g.js(f"() => {RES}") == "original")
         for i in range(3): g.do(f"{tag}: one step {i+1}", lambda: g.p.keyboard.press("ArrowDown"), "true", after=2500, kind="keydown", roi=roi, quiet=True)
         esc(); g.do(f"{tag}: the same card opened again", lambda: dbl("hero"), f"{RES} === 'original'", after=2000, kind="dblclick", roi=roi, quiet=True); esc()
+    def far():
+        """A take far from the one shown, clicked: when its small picture stands there, and when its own file does. By the page's own marks, and by the screen's."""
+        g.warm(("hero",)); dbl("hero"); g.until(f"{RES} === 'original'", 15000); g.wait(3000); rows = []
+        for k in (12, 0, 16, 4, 20, 8, 13, 1, 17, 5):
+            g.p.locator(".take[data-take]").nth(k).scroll_into_view_if_needed(); g.wait(2500)
+            g.js("""() => { const s = window.__far = { at: 0, seen: [] }, b = document.querySelector('.buffered-image'); addEventListener('click', () => { s.at ||= performance.now() }, { capture: true, once: true });
+              new MutationObserver(() => s.seen.push([performance.now(), b.dataset.displayedSha, b.dataset.displayedResolution])).observe(b, { attributes: true, attributeFilter: ['data-displayed-sha', 'data-displayed-resolution'] }) }""")
+            f = len(g.frames); last = g.frames[-1] if g.frames else None; g.p.locator(".take[data-take]").nth(k).click(); g.wait(2500); w = g.js("() => window.__far"); t0 = g.js("(t) => performance.timeOrigin + t", w["at"])
+            when = lambda res: next((round(t - w["at"]) for t, _, r in w["seen"] if r == res), None); px = pixels(last, g.frames[f:], t0, roi); rows.append((when("thumbnail"), when("original"), *px)); check("a far take ends on its own file", g.js(f"() => {RES}") == "original")
+        mid = lambda i: sorted(r[i] for r in rows if r[i] is not None)[len([r for r in rows if r[i] is not None]) // 2] if any(r[i] is not None for r in rows) else None
+        print(f"FAR {tag} thumbnail/original marked, first/last on the screen:", rows, "middle", [mid(i) for i in range(4)], flush=True); esc()
     def rail(k): el = g.p.locator(".take[data-take]").nth(k); el.scroll_into_view_if_needed(); g.wait(400); el.click()
     def tabs():
         P = "window.__i().cards().every((c) => !c.visible || !c.rendered?.media || c.rendered.media.ready !== false)"; tab = lambda name: g.p.locator(".ptab", has_text=name).first.click()
@@ -85,5 +96,5 @@ with sync_playwright() as pw:
         o = h.cozy("vault", "unlock", "--passphrase-file", W/"film.pass", cwd=film); print("unlock", o.returncode); g.wait(6000); again = [r for r in g.reqs[n:] if "/thumbs/" in r["u"] and r.get("status") == 200]; print("pictures asked for after the unlock", len(again)); check("unlocked, its pictures are asked for again: none was kept through the lock", len(again) > 20 or tag.startswith("base"), len(again)); g.shot(f"{tag}-unlocked")
     g.open(small); g.wait(2500); g.p.keyboard.press("f"); g.wait(1200); g.casting(); part(videos); part(lora)
     g.open(film); g.wait(2500); g.p.keyboard.press("f"); g.wait(2500); g.casting()
-    for f in (pictures, tabs, assets, away, *(() if PLAIN else (locked,))): part(f)
+    for f in (far, pictures, tabs, assets, away, *(() if PLAIN else (locked,))): part(f)
     bad = [(r["u"][:90], r["status"]) for r in g.reqs if r.get("status", 0) >= 500]; print("5xx", bad); print("console", g.bad[:12]); print("FAILS", tag, len(FAILS), FAILS, flush=True); g.close()
