@@ -400,14 +400,16 @@ pub(crate) fn calcifer_id(sent: &str) -> &str {
     sent.rsplit_once('~').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(sent, |(id, _)| id)
 }
 
-/// How many times a run is sent in all when its machine's GPU fails under it (cl-935).
+/// How many times a run is sent in all when its machine's GPU fails under it (cl-935), or other programs take its RAM.
 const ATTEMPTS: u32 = 3;
 
-/// A failure that is the machine's GPU's, not the run's: a driver fault on its GPU, or its GPU's
-/// memory lost to a killed process stuck in the kernel. It is sent again; a model or package
-/// failure never is.
+/// Its machine stopped the run, as other programs needed the RAM. It starts none again before there is some.
+const RAM_TAKEN: &str = "ram_taken";
+
+/// A failure that is the machine's, not the run's: a driver fault on its GPU, its GPU's memory lost to a killed process stuck in the
+/// kernel, or its RAM taken by other programs. It is sent again; a model or package failure never is.
 fn machine_failure(outcome: &v1::Outcome) -> bool {
-    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost"))
+    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost" | RAM_TAKEN))
 }
 
 /// Which runs a listing answers, newest first.
@@ -1533,6 +1535,10 @@ pub(crate) trait RunJournal {
                 let rental = match row.machine.as_deref() { Some(name) => self.journal_rental(tx, name)?, None => false };
                 let reason = outcome.reason.clone().unwrap_or_default();
                 let machine = row.machine.clone().unwrap_or_default();
+                if reason.code == RAM_TAKEN {
+                    let why = format!("other programs needed {machine}'s RAM");
+                    return again(tx, &row, false, &format!("stopped, as {why}: it starts again once some is free"), &why);
+                }
                 // A run asked on its machine (`--on`) is sent again there only, never placed elsewhere (cl-1316).
                 let elsewhere = reason.code == "gpu_lost" && rental && !row.pinned;
                 let whither = match elsewhere {

@@ -1468,6 +1468,30 @@ impl DeviceTensorStore {
         self.release_tensor(handle)
     }
 
+    /// Drops what only saved chats have in RAM, what was used longest ago first, until `bytes` are free there. Those chats have to
+    /// be read again. Returns how many are.
+    pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
+        let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
+        let idle = self.entries.iter().filter(|(_, entry)| entry.refcount == entry.saved && in_ram(entry));
+        let mut idle: Vec<_> = idle.map(|(&id, entry)| (entry.touch_seq, id, entry.byte_len)).collect();
+        idle.sort_unstable();
+        let mut freed = 0;
+        for (_, id, len) in idle {
+            if freed >= bytes {
+                break;
+            }
+            self.entries.remove(&id);
+            freed += len;
+        }
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(freed);
+        freed
+    }
+
+    /// Whether the tensor is still kept.
+    pub(crate) fn has(&self, handle: &DeviceTensorId) -> bool {
+        self.validate_handle(handle, None, None, "has").is_ok()
+    }
+
     /// Whether the tensor belongs to a saved chat and no running one writes behind it. So it's the first to leave the card,
     /// even if a running one still holds it: that one goes on in a copy.
     pub(crate) fn is_saved(&self, id: u64) -> bool {
