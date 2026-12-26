@@ -3648,6 +3648,17 @@ impl OpGraph {
         self
     }
 
+    /// The large inputs that blocks read: those a step gains by reading where they lie. Its working memory is fullest in its
+    /// blocks, and a copy of an input stays in it until the last read. What is used up before the blocks would take its own room
+    /// on the card from them for nothing.
+    pub fn large_inputs_of_blocks(&self) -> BTreeSet<ValId> {
+        // Small ones may be what a kernel looks up in the arena before it launches.
+        let large = |val: &ValId| self.value_desc(*val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let read = self.nodes.iter().filter(|node| node.block.is_some()).flat_map(|node| node.inputs.iter().copied());
+        let inputs: BTreeSet<ValId> = self.inputs.iter().copied().filter(|val| large(val) && !self.outputs.contains(val)).collect();
+        read.filter(|val| inputs.contains(val)).collect()
+    }
+
     /// See [`Self::leaving`].
     pub fn with_leaving(mut self, outputs: BTreeSet<ValId>) -> Self {
         self.leaving = outputs;

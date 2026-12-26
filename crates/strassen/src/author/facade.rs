@@ -4897,10 +4897,9 @@ impl<'r> Request<'r> {
     /// memory.
     fn large_inputs_on_card(&self, graph: &OpGraph, first: usize, handles: &[u64]) -> BTreeSet<ValId> {
         let h = self.host.borrow();
-        // Small ones may be what a kernel looks up in the arena before it launches.
-        let large = |val| graph.value_desc(val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let read = graph.large_inputs_of_blocks();
         let steady = graph.inputs[first..].iter().zip(handles);
-        let stay = steady.filter(|&(&val, &handle)| large(val) && !graph.outputs.contains(&val) && h.is_on_card(handle));
+        let stay = steady.filter(|&(val, &handle)| read.contains(val) && h.is_on_card(handle));
         held_once(graph, stay.map(|(&val, _)| val).collect()).unwrap_or_default()
     }
 
@@ -9007,8 +9006,11 @@ mod step_sync_tests {
             let t = (0..=STEPS).map(|i| i as f32 / STEPS as f32).collect();
             Sampler::new(SamplerKind::Euler, Grid::Times { t, increasing: true }, PredictionKind::Velocity).unwrap()
         };
+        // The first one is used up before the block, so it would only take room from it.
         fn sum<'g>(o: &Ops<'g>, x: Value<'g>, keys: &[Value<'g>]) -> AuthorResult<Value<'g>> {
-            keys.iter().try_fold(x, |x, &key| o.add(x, o.slice(key, 1, 0, 4)?))
+            let add = |o: &Ops<'g>, x, key| o.add(x, o.slice(key, 1, 0, 4)?);
+            let x = add(o, x, keys[0])?;
+            o.block(0, "blocks", |o| keys[1..].iter().try_fold(x, |x, &key| add(o, x, key)))
         }
         // 256 MiB each, and half of that together with a small one.
         for (key, held) in [(1 << 26, 2), (1 << 25, 0)] {
@@ -9020,7 +9022,7 @@ mod step_sync_tests {
                 with_request(&mut host, |req| {
                     let f32s = |n| TensorDesc::contiguous([1, n], DType::F32);
                     let x = req.zeros(f32s(4))?;
-                    let keys = vec![req.zeros(f32s(key))?, req.zeros(f32s(key))?];
+                    let keys = vec![req.zeros(f32s(1 << 20))?, req.zeros(f32s(key))?, req.zeros(f32s(key))?];
                     match way {
                         "sample" => {
                             block_on(req.sample(x, &base(), &keys, |o, x, _, keys| sum(o, x, &keys)))?;
