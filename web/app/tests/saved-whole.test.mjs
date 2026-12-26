@@ -139,3 +139,13 @@ it("leaves the newest standing as the page goes with a save on its way", async (
   store.leaving()
   assert.deepEqual(sent.at(-1).body, { fields: { character: hero("<n1>"), aspect_ratio: "1:1" } })
 })
+
+it("saves by the heads read last, though the box says the same as before", async () => {
+  const { store, queue, sent } = page("hero", "image", { aspect_ratio: "1:1" })
+  // Put back from an older copy, the project has none of the heads from before: Calcifer would refuse words typed on them.
+  store.applyState({ ...store.state, heads: ["h9"], seq: 9 })
+  void store.setFields("hero", { aspect_ratio: "16:9" })
+  queue.shift().send(undefined, { action: "one" })
+  await tick()
+  assert.deepEqual(sent[0].body.made_on, { aspect_ratio: ["h9"] })
+})

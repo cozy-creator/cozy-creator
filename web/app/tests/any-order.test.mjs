@@ -10,12 +10,13 @@ globalThis.window = globalThis.document = { visibilityState: "visible", addEvent
 for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
 for (const kind of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, kind, { value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true })
 
-let vite, Bridge, CanvasStore, projectQuery, QueryClient, PLATFORM_FIELDS
+let vite, Bridge, CanvasStore, Client, projectQuery, QueryClient, PLATFORM_FIELDS
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ Bridge } = await vite.ssrLoadModule("/src/app/Connection.tsx"))
   ;({ projectQuery } = await vite.ssrLoadModule("/src/api/queries.ts"))
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
+  ;({ Client } = await vite.ssrLoadModule("/src/api/client.ts"))
   ;({ PLATFORM_FIELDS } = await vite.ssrLoadModule("/src/canvas/platformFields.ts"))
   ;({ QueryClient } = await vite.ssrLoadModule("@tanstack/react-query"))
 })
@@ -202,6 +203,46 @@ it("shows what another writer made of a field just saved here, whatever comes la
     while (page.reads.length) { page.reads.shift()(); await settled() }
     assert.deepEqual(says(), both, `${kind}, ${order}, after the late read`)
   }
+})
+
+/** Every method of the page's client that a change goes by. */
+const WRITES = {
+  patchProjectView: (client, write) => client.patchProjectView("p", {}, write),
+  import: (client, write) => client.import("p", "key", {}, write),
+  approve: (client, write) => client.approve("p", "hero", "1", write),
+  unpin: (client, write) => client.unpin("p", "hero", write),
+  render: (client, write) => client.render("p", ["hero"], [], "key", {}, write),
+  chatWork: (client, write) => client.chatWork("p", "hero", { say: "go_on", answer: "a", on: [] }, write),
+  newAsset: (client, write) => client.newAsset("p", "key", {}, write),
+  copies: (client, write) => client.copies("p", "key", {}, write),
+  patchAsset: (client, write) => client.patchAsset("p", "hero", { fields: {} }, write),
+  deleteAsset: (client, write) => client.deleteAsset("p", "hero", write),
+  addVersion: (client, write) => client.addVersion("p", "hero", "sha256:a", write),
+  discardVersion: (client, write) => client.discardVersion("p", "hero", 1, write),
+  seen: (client, write) => client.seen("p", "hero", 1, write),
+  putDraft: (client, write) => client.putDraft("p", "hero", "a", null, write),
+  cropAsset: (client, write) => client.cropAsset("p", "hero", {}, write),
+  undo: (client, write) => client.undo("p", {}, write),
+  redo: (client, write) => client.redo("p", {}, write),
+  rename: (client, write) => client.rename("p", "hero", "heroine", write),
+  moveCards: (client, write) => client.moveCards("p", {}, {}, write),
+}
+
+it("tells every change the revision its own answer names, by the page's real client", async () => {
+  // Calcifer names one in its answer to each write with a key.
+  const transport = { fetch: async (_, init) => new Response("{}", { headers: new Headers(init.headers).has("Idempotency-Key") ? { "Cozy-Revision": "7" } : {} }) }
+  const client = new Client(transport, { signedOut() {}, attempt() {} })
+  const source = readFileSync(new URL("../src/api/client.ts", import.meta.url), "utf8")
+  const takes = [...source.matchAll(/^  (?:async )?(\w+)\(((?:[^()]|\([^()]*\))*)\): [^\n]*\{$/gm)].flatMap(([, name, given]) => (/\bWrite(InTurn)?\b/.test(given) ? [name] : []))
+  assert.deepEqual(takes.sort(), Object.keys(WRITES).sort(), "each method that takes a Write is in WRITES")
+  const silent = []
+  for (const [name, ask] of Object.entries(WRITES)) {
+    const heard = []
+    await ask(client, { once: new AbortController().signal, action: "k", heard: (at) => heard.push(at) })
+    if (heard.join() !== "7") silent.push(name)
+  }
+  // Said twice they are said once, so they have no key: what they change is settled by a row that has it.
+  assert.deepEqual(silent, ["seen", "putDraft"])
 })
 
 it("lets each answer settle its own change, though one of a later change came first", async () => {

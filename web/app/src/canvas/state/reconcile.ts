@@ -214,14 +214,18 @@ export function reconcileSnapshot(
 
     if (result.dropRecord) continue
 
-    const updatedServerAsset =
-      result.effects.some((e) => e.type === "reconcile_asset") && incoming ? incoming : record.serverAsset
+    const taken = incoming && result.effects.some((e) => e.type === "reconcile_asset") ? incoming : undefined
+    const updatedServerAsset = taken ?? record.serverAsset
+    // Also of a row that says the same: put back from an older copy, the project doesn't have those from before.
+    const heads = taken ? snapshot.headsOf(taken.name) : record.serverHeads
+    const serverHeads = sameStringList(heads, record.serverHeads) ? record.serverHeads : heads
     const nextAsset =
       updatedServerAsset === record.serverAsset && result.overlay === record.overlay
         ? record.asset
         : deriveEffectiveAsset(updatedServerAsset, result.overlay, record.localName)
     if (
       updatedServerAsset === record.serverAsset &&
+      serverHeads === record.serverHeads &&
       nextAsset === record.asset &&
       result.overlay === record.overlay
     ) {
@@ -230,7 +234,7 @@ export function reconcileSnapshot(
       const nextRecord: NodeRecord = {
         ...record,
         serverAsset: updatedServerAsset,
-        serverHeads: updatedServerAsset === record.serverAsset ? record.serverHeads : snapshot.headsOf(updatedServerAsset!.name),
+        serverHeads,
         asset: nextAsset,
         overlay: result.overlay,
       }

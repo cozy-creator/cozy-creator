@@ -684,9 +684,9 @@ export class Client {
     on: string[],
     key: string,
     also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned">,
-    { once }: WriteInTurn,
+    write: WriteInTurn,
   ): Promise<Asked> {
-    return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
+    return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */

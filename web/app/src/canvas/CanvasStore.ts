@@ -2526,7 +2526,6 @@ export class CanvasStore {
       const nextRecord: NodeRecord = {
         ...cur,
         serverAsset: asset,
-        serverHeads: asset === cur.serverAsset ? cur.serverHeads : this.headsOf(asset.name),
         asset: nextAsset,
         overlay: nextOverlay,
         render: renderRes.render,
@@ -4421,7 +4420,7 @@ export class CanvasStore {
       ...(take.id && cur.ui.characterPreview === take.id ? { ui: { ...cur.ui, characterPreview: undefined } } : {}),
     }))
 
-    const making = take.id ? null : { making: asset.making?.filter((num) => num !== take.run) }
+    const making = take.id ? null : ({ making }: Asset) => ({ making: making?.filter((num) => num !== take.run) })
     const send =
       run !== undefined
         ? (_: string, write: Write) => this.client.cancelRun({ project, run }, write.once)
