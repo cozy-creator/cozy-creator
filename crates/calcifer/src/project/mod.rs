@@ -1527,6 +1527,12 @@ pub(crate) fn resume(api: &Arc<Api>) {
     });
 }
 
+/// The same for the project just unlocked at `root`: it was locked as this Calcifer started, and nobody need ask for it first.
+pub(super) async fn resume_unlocked(api: &Arc<Api>, root: &FsPath) {
+    let known = tokio::task::block_in_place(|| api.calcifer.store().known_projects()).unwrap_or_default();
+    if let Some(entry) = known.into_iter().find(|entry| entry.path == root) { resume_one(api, &entry).await; }
+}
+
 async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
     let Some(entry) = tokio::task::block_in_place(|| owing(api, entry)) else { return };
     if let Err(error) = api.projects.store(api, &entry.id).await {
