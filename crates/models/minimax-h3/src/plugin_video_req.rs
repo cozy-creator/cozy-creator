@@ -2091,10 +2091,10 @@ impl MinimaxH3PreparedRequest {
             ),
         };
         // 5 s is the shortest video, and an orbit always has the same length. An upscale computes its windows one by one, some
-        // 47 KB for each of their rows, but enlarges the latents of all frames before that.
+        // 39 KB for each of their rows, but enlarges the latents of all frames before that.
         let length_counts = match self {
             Self::Standard(r) => r.num_frames > H3_MIN_FRAMES || r.references.iter().any(|reference| matches!(reference.kind, RefKind::Video)),
-            Self::Upscale(_) => rows.is_some_and(|(_, most)| geometry.beside_steps_bytes > most as u64 * (47 << 10)),
+            Self::Upscale(_) => rows.is_some_and(|rows| geometry.beside_steps_bytes > rows.most as u64 * 39_000),
             Self::Orbit(_) => false,
         };
         let geometry = geometry.with_length_counts(length_counts);
@@ -2107,8 +2107,10 @@ impl MinimaxH3PreparedRequest {
             Self::Upscale(_) => true,
             Self::Orbit(_) => true,
         };
-        match rows.map(|(fewest, most)| (u32::try_from(fewest), u32::try_from(most))) {
-            Some((Ok(fewest), Ok(most))) => geometry.with_sequence_tokens(fewest, most).with_sol_steps(sol_steps),
+        match rows.map(|rows| (u32::try_from(rows.fewest), u32::try_from(rows.most), rows.stretches)) {
+            Some((Ok(fewest), Ok(most), stretches)) => {
+                geometry.with_sequence_tokens(fewest, most).with_sol_steps(sol_steps).with_tables_bytes(crate::runner::modulation_bytes(&crate::MinimaxH3Config::fl2va(), stretches))
+            }
             _ => geometry,
         }
     }
