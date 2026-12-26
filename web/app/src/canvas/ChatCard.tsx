@@ -11,7 +11,7 @@ import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
-import { Asks, Did } from "./ChatWork"
+import { Asks, Changed, Did } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
@@ -436,6 +436,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 )}
                 {turn === last && turn.unsummed && <p className="chat-note">Cozy couldn't sum up the older messages: {turn.unsummed}. It tries again when the conversation is longer.</p>}
                 {turn === last && turn.slow && !sum && <p className="chat-note">This conversation is long for this GPU, so answers can be slow.</p>}
+                {!goesOn && !working && turn !== live && <Changed question={said[question]!.id} />}
                 {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
               </div>
               {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
