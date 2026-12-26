@@ -158,7 +158,7 @@ function ToggleField({ field, bound, label }: Drawn) {
   if (field.auto) {
     const options: [string, boolean | null][] = [["Auto", null], ["On", true], ["Off", false]]
     return (
-      <div className="slide" role="radiogroup" aria-label={label}>
+      <div className="slide" role="radiogroup" aria-label={label} title={field.description ?? undefined}>
         <span className="ctl-name">{field.label}</span>
         <span className="segments">
           {options.map(([word, is]) => (
@@ -171,7 +171,7 @@ function ToggleField({ field, bound, label }: Drawn) {
     )
   }
   return (
-    <label className="slide toggle-row">
+    <label className="slide toggle-row" title={field.description ?? undefined}>
       <span className="ctl-name">{field.label}</span>
       <input className="toggle-switch canvas-control" type="checkbox" role="switch" aria-label={label} checked={value === true} onChange={(event) => bound.write(event.target.checked)} />
       <Reset field={field} bound={bound} />
@@ -210,7 +210,7 @@ function NumberField({ field, bound, label }: Drawn) {
     setMoving(null)
   }
   return (
-    <label className={`slide ${auto ? "auto" : ""}`} title={field.label}>
+    <label className={`slide ${auto ? "auto" : ""}`} title={field.description ?? field.label}>
       <span className="ctl-name">{field.label}</span>
       <input
         className="canvas-control"
@@ -259,7 +259,7 @@ function Described({ field, bound, label }: Drawn) {
   const says = at < 0 ? undefined : field.descriptions?.[String(options[at])]
   const unset = field.auto && automatic === undefined
   return (
-    <div className="slide described">
+    <div className="slide described" title={field.description ?? undefined}>
       <span className="ctl-name">{field.label}</span>
       <select className="field canvas-control" aria-label={label} value={at} onChange={(event) => Number(event.target.value) < 0 ? bound.unset() : bound.write(options[Number(event.target.value)])}>
         <option value={-1} disabled={!unset} hidden={!unset}>{field.placeholder ?? (unset ? "Auto" : "Choose…")}</option>
@@ -289,7 +289,7 @@ function ChoiceField(props: Drawn) {
   const unsetChoice = field.auto && automatic === undefined
   if (options.length + Number(unsetChoice) <= 4) {
     return (
-      <div className="slide" role="radiogroup" aria-label={label}>
+      <div className="slide" role="radiogroup" aria-label={label} title={field.description ?? undefined}>
         <span className="ctl-name">{field.label}</span>
         <span className="segments">
           {unsetChoice && <button type="button" role="radio" aria-checked={at < 0} className={`seg canvas-control ${at < 0 ? "on" : ""}`} onClick={bound.unset}>{unset}</button>}
@@ -304,7 +304,7 @@ function ChoiceField(props: Drawn) {
     )
   }
   return (
-    <label className="slide">
+    <label className="slide" title={field.description ?? undefined}>
       <span className="ctl-name">{field.label}</span>
       <select className="field canvas-control" aria-label={label} value={at} onChange={(event) => Number(event.target.value) < 0 ? bound.unset() : bound.write(options[Number(event.target.value)])}>
         <option value={-1} disabled={!unsetChoice} hidden={!unsetChoice}>
@@ -492,7 +492,7 @@ function SlotField({ name, field, bound, view, label, place }: Drawn) {
       role="group"
       aria-label={label}
     >
-      <span className="ctl-name">{field.label}</span>
+      <span className="ctl-name" title={field.description ?? undefined}>{field.label}</span>
       {why && <span className="refusal">{why}</span>}
       {held.map((one, i) => (
         <Held key={`${i}:${baseOf(one)}`} name={name} mention={one} label={field.label} wrong={view.asset?.unused?.find((unused) => unused.at === place && unused.mention === one)?.why ?? null} onOff={() => write(held.filter((other) => other !== one))} onRange={(next) => write(held.map((other) => (other === one ? next : other)))} />
@@ -762,7 +762,7 @@ function BlockGroup({ name, field, bound, view, place, label }: Drawn) {
   return (
     <div className="group-block" role="group" aria-label={label} data-field={place}>
       <div className="group-head">
-        <span className="ctl-name">{field.label}</span>
+        <span className="ctl-name" title={field.description ?? undefined}>{field.label}</span>
         {!field.required && (
           <button type="button" className="iconb canvas-control" aria-label={`Remove ${field.label.toLowerCase()}`} title={`Remove ${field.label.toLowerCase()}`} onClick={bound.unset}>
             <Icon name="trash" />
