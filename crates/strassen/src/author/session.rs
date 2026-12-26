@@ -33,7 +33,7 @@ use crate::exec::executor::{
     ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, surviving_bytes, tensors_of,
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
-use crate::exec::heads::in_groups;
+use crate::exec::heads::{has_groups, in_groups};
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
     CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
@@ -102,7 +102,7 @@ pub struct CompiledForward {
     pub(crate) ladder: PlanLadder,
     pub(crate) used_slots: BTreeSet<String>,
     target: TargetInfo,
-    /// The room these plans were chosen for. With less a step goes in more groups of heads, and with more in fewer.
+    /// The room these plans are the right ones for. With less a step goes in more groups of heads, and with more in fewer.
     room: Range<u64>,
 }
 
@@ -1983,10 +1983,12 @@ impl AuthorSession {
     }
 
     /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
-    /// which it does; and the room for which they are the right ones.
+    /// which it does; and the room for which they are the right ones. They're given up for others only once there's a block's
+    /// weights more room than those need, so that two steps don't make each other change plans.
     fn plans_that_fit(&self, graph: &OpGraph) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
         let (room, mut chosen_for) = (self.room_beside(graph), 0..u64::MAX);
+        let block = graph.blocks.iter().map(|block| block.weight_bytes).max().unwrap_or(0);
         let least = |plans: &Result<PlanLadder, PlanError>| match plans {
             Ok(ladder) => ladder.least_bytes().ok(),
             Err(PlanError::InfeasibleFloor { min_floor_bytes, .. }) => Some(*min_floor_bytes),
@@ -1996,7 +1998,7 @@ impl AuthorSession {
         for groups in [2, 4, 8] {
             let Some(needs) = least(&plans) else { break };
             if needs <= room {
-                chosen_for.start = needs;
+                chosen_for.start = if groups > 2 || has_groups(graph) { needs } else { 0 };
                 break;
             }
             let Some(cut) = in_groups(graph, groups) else { break };
@@ -2004,7 +2006,7 @@ impl AuthorSession {
             let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, ..policy });
             // Less than the whole needs, and no refusal in place of plans that run.
             if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
-                (plans, chosen_for.end) = (cut, needs);
+                (plans, chosen_for.end) = (cut, needs + block);
             }
         }
         plans.map(|plans| (plans, chosen_for))
@@ -2733,14 +2735,17 @@ mod tests {
         const ROWS: usize = 8192;
         let store = Arc::new(CheckpointWeightStore::new());
         for name in ["to_q", "to_k", "to_v", "to_out"] {
-            store.insert_f32("model", format!("{name}.weight"), [64, 64], &vec![0.0; 64 * 64]).unwrap();
+            store.insert_f32("model", format!("blocks.0.{name}.weight"), [64, 64], &vec![0.0; 64 * 64]).unwrap();
         }
+        let block = 4 * 64 * 64 * 4;
         let graph = Net::record(&[("x", TensorDesc::contiguous([ROWS, 64], crate::DType::F32))], &store, |net, xs| {
-            let normed = net.scale(xs[0], 2.0)?;
-            let split = |name: &str| net.reshape(net.linear(name, normed, 64)?, [1, ROWS, 8, 8]);
-            let params = crate::exec::graph::AttentionParams { heads: 8, kv_heads: 8, head_dim: 8, mask: crate::exec::graph::AttentionMask::Dense, scale: None };
-            let attended = net.attention(split("to_q")?, split("to_k")?, split("to_v")?, params)?;
-            net.linear("to_out", net.reshape(attended, [ROWS, 64])?, 64)
+            net.block(0, "blocks", |net| {
+                let normed = net.scale(xs[0], 2.0)?;
+                let split = |name: &str| net.reshape(net.linear(name, normed, 64)?, [1, ROWS, 8, 8]);
+                let params = crate::exec::graph::AttentionParams { heads: 8, kv_heads: 8, head_dim: 8, mask: crate::exec::graph::AttentionMask::Dense, scale: None };
+                let attended = net.attention(split("to_q")?, split("to_k")?, split("to_v")?, params)?;
+                net.linear("to_out", net.reshape(attended, [ROWS, 64])?, 64)
+            })
         })
         .unwrap();
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
@@ -2755,10 +2760,20 @@ mod tests {
         assert_eq!((whole, room.end), (1, u64::MAX));
         let made = (ROWS * 64 * 4) as u64;
         let (in_two, room_of_two, planned) = groups(Some(room.start + made - 1));
-        assert_eq!((in_two, room_of_two.end, planned), (2, room.start, 2));
-        assert_eq!(groups(Some(room_of_two.start + made)), (2, room_of_two.clone(), 2), "there is just room for it still");
+        assert_eq!((in_two, room_of_two.end, planned), (2, room.start + block, 2));
+        assert_eq!(groups(Some(room.start + made)), (2, room_of_two.clone(), 2), "the whole would only just fit");
+        assert_eq!(groups(Some(room.start + block + made)), (1, room.clone(), 3), "now with a block's weights to spare");
+        assert_eq!(groups(Some(room.start + made)), (1, room, 3));
+        assert_eq!(groups(Some(room_of_two.start + made)), (2, room_of_two.clone(), 4));
         assert_eq!(groups(Some(room_of_two.start + made - 1)).0, 4);
-        assert_eq!(groups(Some(room.start + made)), (1, room, 4), "the whole fits again");
+
+        // What can't go in groups is planned once, however little room there is.
+        let (mut session, [graph, _], [all, least]) = eight_blocks();
+        for limit in [all, least, all] {
+            session.backend_mut().config_mut().oom_limit_bytes = Some(limit);
+            assert_eq!(session.resolve_compiled(&graph).unwrap().0.room, 0..u64::MAX);
+        }
+        assert_eq!(session.plan_cache_misses(), 1);
     }
 
     /// The other chat had to wait until this answer was finished, only for it to be faster.
