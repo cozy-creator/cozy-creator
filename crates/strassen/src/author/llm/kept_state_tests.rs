@@ -1052,6 +1052,30 @@ fn experts_come_back_within_an_answer() {
     }
 }
 
+/// A prompt is read a token at a time here, as its last piece can be as short. Fails if experts come back from slots before an answer's
+/// first word, or not after it.
+#[test]
+fn experts_come_back_from_slots_only_after_the_first_word() {
+    let (store, names) = weights();
+    insert_mixture(&store, "m");
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    session.card_to_fit = Some(2 << 30);
+    let ask = |session: &mut AuthorSession, prompt: &[u32], max_tokens| {
+        with_request(&mut host_of(session, &store, &names), |req| {
+            let mut s = in_pieces(req, 1);
+            say(&MIXED, req, &mut s, prompt, max_tokens, DraftPolicy::Off).unwrap();
+        });
+        session.expert_fit.slots
+    };
+    assert_eq!(ask(&mut session, &[2, 9, 4], 2), None);
+    assert!(session.expert_fit.resident && !session.expert_fit.layers.is_empty());
+    // For no layer, so that it costs nothing to go back.
+    let slots = Some(crate::exec::expert_slots::SlotLayers { layers: 0, slots: 8 });
+    session.expert_fit.slots = slots;
+    assert_eq!(ask(&mut session, &words(60), 0), slots, "60 steps, and it's due after 16");
+    assert_eq!(ask(&mut session, &[2, 9, 4], 4), None);
+}
+
 /// An answer goes on from a saved prompt in a copy, and saves that where its own turn starts, before the rest is read in
 /// another. Fails if a saved one is counted beside the copy: it can leave the card, so no expert has to.
 #[test]
