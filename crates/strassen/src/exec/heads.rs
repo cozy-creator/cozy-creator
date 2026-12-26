@@ -57,8 +57,20 @@ pub fn in_groups(graph: &OpGraph, groups: usize) -> Option<OpGraph> {
     longer_in_groups(graph, groups, FEWEST_ROWS)
 }
 
+/// Whether [`in_groups`] can take anything of `graph` apart.
+pub fn has_groups(graph: &OpGraph) -> bool {
+    goes_in_groups(graph) && {
+        let old = Old::new(graph, FEWEST_ROWS);
+        (0..graph.nodes.len()).any(|at| old.cut(at).is_some())
+    }
+}
+
+fn goes_in_groups(graph: &OpGraph) -> bool {
+    graph.states.is_empty() && graph.growing.is_empty() && graph.ulysses_rank.world_size <= 1
+}
+
 fn longer_in_groups(graph: &OpGraph, groups: usize, fewest_rows: usize) -> Option<OpGraph> {
-    if groups < 2 || !graph.states.is_empty() || !graph.growing.is_empty() || graph.ulysses_rank.world_size > 1 {
+    if groups < 2 || !goes_in_groups(graph) {
         return None;
     }
     let old = Old::new(graph, fewest_rows);
