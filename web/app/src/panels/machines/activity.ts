@@ -431,7 +431,7 @@ export const namedOf = (activity: Operation[], run: Run, on: Operation | undefin
 /** A run waiting on these, in words: `Waiting for MiniMax H3 to download`, `Waiting for MiniMax H3 and Qwen3 VL to download`,
  *  `Waiting for sdxl to install`. */
 export function waitingWords(on: Operation[]): string {
-  const names = on.map(operationName)
+  const names = on.map((operation) => operationName(operation))
   const listed = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : (names[0] ?? "")
   return `Waiting for ${listed} to ${on[0]?.kind === "install" ? "install" : "download"}`
 }
