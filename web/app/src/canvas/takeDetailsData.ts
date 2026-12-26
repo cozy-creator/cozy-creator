@@ -51,6 +51,7 @@ export interface TakeDetailsData {
   negativePrompt: string | null
   seed: string | null
   routed: AutoRouteProvenance | null
+  selectedSlots?: number[]
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -502,7 +503,19 @@ export function extractTakeDetails(
   const negativePrompt = extractNegativePrompt(fields)
   const seed = extractClientSeed(fields)
 
-  if (!model && loras.length === 0 && !originalPrompt && !enhancedPrompt && !negativePrompt && !seed) {
+  const selectedSlots = Array.isArray(take.selected_slots)
+    ? take.selected_slots.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1)
+    : []
+
+  if (
+    !model &&
+    loras.length === 0 &&
+    !originalPrompt &&
+    !enhancedPrompt &&
+    !negativePrompt &&
+    !seed &&
+    selectedSlots.length === 0
+  ) {
     return null
   }
 
@@ -514,5 +527,6 @@ export function extractTakeDetails(
     negativePrompt,
     seed,
     routed: take.routed ?? null,
+    selectedSlots,
   }
 }

@@ -4,7 +4,7 @@
 use std::{collections::HashSet, fmt};
 
 use api::{
-    canonical_prompt::{CanonicalPrompt, contains_media_label},
+    canonical_prompt::{CanonicalMedia, CanonicalPrompt, contains_media_label},
     think::{has_unclosed_think_block, strip_think_blocks},
 };
 
@@ -16,6 +16,7 @@ pub enum ValidationError {
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
+    DanglingMediaLabel(String),
 }
 
 impl fmt::Display for ValidationError {
@@ -31,6 +32,9 @@ impl fmt::Display for ValidationError {
             }
             Self::MissingMediaLabel(label) => {
                 write!(f, "enhancer dropped required media reference label {label:?}")
+            }
+            Self::DanglingMediaLabel(label) => {
+                write!(f, "enhancer left dangling out-of-range media reference label {label:?}")
             }
         }
     }
@@ -138,6 +142,26 @@ pub fn validate_enhanced_output(
     canonical: &CanonicalPrompt,
     raw: &str,
 ) -> Result<String, ValidationError> {
+    let original_labels: Vec<String> = canonical.media.iter().map(|m| m.label.clone()).collect();
+    validate_enhanced_output_for_media(
+        canonical,
+        &canonical.media,
+        &original_labels,
+        raw,
+    )
+}
+
+/// Like [`validate_enhanced_output`], validating against a filtered & atomically renumbered
+/// `kept_media` list (`xs-294`):
+/// - Every kept slot whose original label appeared in `canonical.prompt` must have its current
+///   (renumbered) label present in the cleaned output.
+/// - No stale label from `canonical.media` outside `kept_media`'s labels may linger in the output.
+pub fn validate_enhanced_output_for_media(
+    canonical: &CanonicalPrompt,
+    kept_media: &[CanonicalMedia],
+    kept_original_labels: &[String],
+    raw: &str,
+) -> Result<String, ValidationError> {
     if has_unclosed_think_block(raw) {
         return Err(ValidationError::UnclosedThink);
     }
@@ -184,13 +208,18 @@ pub fn validate_enhanced_output(
         }
     }
 
-    for media in &canonical.media {
+    let mut kept_label_keys: HashSet<String> = HashSet::with_capacity(kept_media.len());
+    for (media, orig_label) in kept_media.iter().zip(kept_original_labels.iter()) {
         let label = media.label.trim();
-        if label.is_empty() {
+        if !label.is_empty() {
+            kept_label_keys.insert(label.to_ascii_lowercase());
+        }
+        let orig = orig_label.trim();
+        if label.is_empty() || orig.is_empty() {
             continue;
         }
         // Only require labels that were actually emitted into the compiled prompt.
-        if !contains_media_label(&canonical.prompt, label) {
+        if !contains_media_label(&canonical.prompt, orig) {
             continue;
         }
         if !contains_media_label(cleaned, label) {
@@ -198,6 +227,16 @@ pub fn validate_enhanced_output(
         }
     }
 
+    // Ensure no dropped/out-of-range label from the pre-selection media list lingers in `cleaned`.
+    for orig in &canonical.media {
+        let label = orig.label.trim();
+        if label.is_empty() || kept_label_keys.contains(&label.to_ascii_lowercase()) {
+            continue;
+        }
+        if contains_media_label(cleaned, label) {
+            return Err(ValidationError::DanglingMediaLabel(label.to_owned()));
+        }
+    }
     Ok(cleaned.to_owned())
 }
 
@@ -367,6 +406,9 @@ mod tests {
                     label: "<Picture 1>".into(),
                     asset: "sha256:1111".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 2,
@@ -375,6 +417,9 @@ mod tests {
                     label: "<Picture 2>".into(),
                     asset: "sha256:2222".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 3,
@@ -383,6 +428,9 @@ mod tests {
                     label: "<Picture 3>".into(),
                     asset: "sha256:3333".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             ],
             negative_prompt: None,
@@ -405,6 +453,9 @@ mod tests {
                 label: label.into(),
                 asset: "sha256:1111".into(),
                 description: None,
+                character_group: None,
+                sheet_kind: None,
+                pinned: true,
             }],
             negative_prompt: None,
             edit_mode: None,
@@ -488,6 +539,9 @@ mod tests {
                     label: "image 1".into(),
                     asset: "sha256:aaaa".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 2,
@@ -496,6 +550,9 @@ mod tests {
                     label: "image 2".into(),
                     asset: "sha256:bbbb".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             ],
             negative_prompt: None,

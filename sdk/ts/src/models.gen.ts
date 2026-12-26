@@ -943,8 +943,8 @@ export interface PromptEnhancerDivideRequest {
 export interface PromptEnhancerEnhanceRequest {
   /** Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`). */
   prompt: string;
-  /** Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`). */
-  media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null }>;
+  /** Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description?, character_group?, sheet_kind?, pinned? }`). */
+  media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null; character_group?: string | null; sheet_kind?: string | null; pinned?: boolean }>;
   /** Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`). */
   images?: ModelMediaInput[];
   /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */

@@ -130,6 +130,8 @@ export interface EnhanceAssetResponse {
   rewriter_label?: string | null
   reused?: boolean
   timing_ms?: number
+  inferred_params?: Record<string, JsonValue>
+  selected_slots?: number[]
   note?: string
 }
 
@@ -160,6 +162,8 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
+  inferred_params?: Record<string, JsonValue>
+  selected_slots?: number[]
   seed?: number
   fields?: Record<string, JsonValue> | null
   error?: ErrorBody | null

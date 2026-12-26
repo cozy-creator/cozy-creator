@@ -1568,6 +1568,9 @@ pub struct Version {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, Value>,
+    /// 1-indexed media slots selected by dynamic reference-image selection during enhancement (`xs-294`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_slots: Vec<u32>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,

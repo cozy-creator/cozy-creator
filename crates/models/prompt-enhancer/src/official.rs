@@ -505,6 +505,9 @@ mod tests {
                     label: format!("<Picture {slot}>"),
                     asset: format!("sha256:{slot:04}"),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 })
                 .collect(),
             edit_mode: None,

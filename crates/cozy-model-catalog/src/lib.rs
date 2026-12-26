@@ -586,11 +586,11 @@ mod tests {
     #[test]
     fn prompt_guide_markdown_is_exported_in_package_manifests_for_core_models() {
         let required: &[(&str, &[&str])] = &[
-            ("_/flux.3-klein", &["image 1", "image 2", "canvas_expansion"]),
-            ("_/qwen-image-2", &["<image1>", "<image2>", "canvas_expansion"]),
-            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:"]),
-            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\"", "canvas_expansion"]),
-            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>", "canvas_expansion"]),
+            ("_/flux.3-klein", &["image 1", "image 2", "canvas_expansion", "selected_slots", "character references"]),
+            ("_/qwen-image-2", &["<image1>", "<image2>", "canvas_expansion", "selected_slots", "character references"]),
+            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:", "selected_slots", "character references"]),
+            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\"", "canvas_expansion", "selected_slots", "character references"]),
+            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>", "canvas_expansion", "selected_slots", "character references"]),
         ];
         for &(id, expected_tokens) in required {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));
@@ -598,6 +598,10 @@ mod tests {
                 .prompt_guide
                 .unwrap_or_else(|| panic!("{id} must export prompt_guide from PROMPT_GUIDE*.md"));
             assert!(!guide.trim().is_empty(), "{id} prompt_guide must be non-empty");
+            assert!(
+                !guide.to_ascii_lowercase().contains("character plate"),
+                "{id} prompt_guide must use 'character references'/'reference pictures', never 'character plate'"
+            );
             let manifest = spec.to_package_manifest_json();
             let emitted = manifest
                 .get("prompt_guide")

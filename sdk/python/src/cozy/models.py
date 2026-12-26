@@ -1091,6 +1091,9 @@ class PromptEnhancerEnhanceMediaItem(TypedDict, total=False):
     label: str
     asset: str
     description: str | None
+    character_group: str | None
+    sheet_kind: str | None
+    pinned: bool
 
 
 class PromptEnhancerEnhanceRequest(TypedDict, total=False):

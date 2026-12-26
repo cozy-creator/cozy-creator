@@ -731,11 +731,17 @@ pub struct AskedPrompt {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// 1-indexed media slots selected by dynamic reference-image selection during enhancement (`xs-294`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_slots: Vec<u32>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty()
+            && self.rewriter.is_none()
+            && self.inferred_params.is_empty()
+            && self.selected_slots.is_empty()
     }
 }
 

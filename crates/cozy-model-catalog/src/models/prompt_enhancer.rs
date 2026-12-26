@@ -9,10 +9,10 @@ use serde_json::Value;
 use crate::shared::{OPT_FLOAT_TYPE_JSON, RETIRED_INSTRUCTIONS};
 
 /// Ordered media item schema matching `api::canonical_prompt::CanonicalMedia`.
-pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"}]}}"#;
+pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"},{"name":"character_group","type":{"union":["str","null"]},"wire":"optional"},{"name":"sheet_kind","type":{"union":["str","null"]},"wire":"optional"},{"default":false,"name":"pinned","type":"bool","wire":"optional"}]}}"#;
 
 /// Typed JSON output schema for `_/prompt-enhancer/enhance`.
-pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"}]}"#;
+pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"},{"name":"selected_slots","type":{"list":"int"},"wire":"optional"}]}"#;
 
 /// Execution mode for `_/prompt-enhancer/enhance` (`"qwen4"` or `"official"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
@@ -34,7 +34,7 @@ pub struct EnhanceInput {
     /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
     #[cozy(max_length = 1048576)]
     pub prompt: String,
-    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
+    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description?, character_group?, sheet_kind?, pinned? }`).
     #[cozy(default, max_length = 32, type_json = ENHANCE_MEDIA_TYPE_JSON)]
     pub media: Vec<Value>,
     /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
