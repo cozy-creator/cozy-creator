@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
@@ -57,18 +58,16 @@ use crate::engine::CudaEngineInner;
 const FP8_E4M3_MAX: f32 = 448.0;
 /// Safe positive scale floor preventing `1.0 / scale` overflow to infinity on tiny/zero tensors.
 const FP8_SCALE_FLOOR: f32 = 1e-30;
-/// Plaintext KV disk slab magic (`SKV2` — 16-byte aligned packed layout with `seq_axis`).
-const DISK_PLAIN_MAGIC: [u8; 4] = *b"SKV2";
-/// Plaintext KV disk slab format version.
-const DISK_PLAIN_VERSION: u8 = 2;
-/// Plaintext header byte length (`magic(4) + ver(1) + storage(1) + gran(1) + seq_axis(1) + packed_len(8)`).
-const DISK_PLAIN_HEADER_LEN: usize = 16;
-/// Encrypted KV disk slab envelope magic (`SKVE`).
+/// Encrypted KV disk slab envelope magic (`SKVE`). The first part's nonce, the sealed parts and their tags follow.
 const DISK_ENC_MAGIC: [u8; 4] = *b"SKVE";
 /// AES-256-GCM nonce length (96 bits).
 const GCM_NONCE_LEN: usize = 12;
 /// AES-256-GCM authentication tag length (128 bits).
 const GCM_TAG_LEN: usize = 16;
+/// A layer is sealed in parts of this size, so that several threads can do it.
+const DISK_PART_LEN: usize = 8 * 1024 * 1024;
+/// As many threads as seal a layer while the card waits for it.
+const DISK_SEALERS: usize = 8;
 /// Domain separation prefix bound as AAD for every encrypted Tier 2 slab.
 const DISK_AAD_DOMAIN: &[u8; 24] = b"strassen.kv_cache.diskv2";
 /// Bounded background worker count for async Tier 2 disk prefetch & decryption.
@@ -1308,16 +1307,59 @@ impl DiskEncryptionState {
         })
     }
 
-    fn next_nonce(&mut self) -> Result<[u8; GCM_NONCE_LEN], ExecError> {
-        self.next_counter = self.next_counter.checked_add(1).ok_or_else(|| ExecError::Backend {
+    /// The first of `parts` nonces that follow one another ([`part_nonce`]).
+    fn next_nonces(&mut self, parts: usize) -> Result<[u8; GCM_NONCE_LEN], ExecError> {
+        let first = self.next_counter;
+        self.next_counter = first.checked_add(parts as u64).ok_or_else(|| ExecError::Backend {
             context: "kv_disk_nonce".to_owned(),
             detail: "AES-256-GCM nonce counter exhausted".to_owned(),
         })?;
         let mut nonce = [0u8; GCM_NONCE_LEN];
         nonce[..4].copy_from_slice(&self.nonce_salt);
-        nonce[4..].copy_from_slice(&self.next_counter.to_le_bytes());
+        nonce[4..].copy_from_slice(&first.to_le_bytes());
         Ok(nonce)
     }
+}
+
+/// The nonce of a layer's part, if its first part has `first`.
+fn part_nonce(mut first: [u8; GCM_NONCE_LEN], part: usize) -> Nonce {
+    let (_, counter) = first.split_last_chunk_mut::<8>().expect("a nonce is longer");
+    *counter = (u64::from_le_bytes(*counter) + part as u64).to_le_bytes();
+    Nonce::assume_unique_for_key(first)
+}
+
+/// What a layer's part is bound to: the layer's own `aad` and its place in the layer.
+fn part_aad(aad: &[u8], part: usize) -> Aad<Vec<u8>> {
+    Aad::from([aad, &(part as u64).to_le_bytes()].concat())
+}
+
+/// Seals `packed` where it lies, on several threads, and returns the parts' tags.
+fn seal_parts(key: &LessSafeKey, first: [u8; GCM_NONCE_LEN], aad: &[u8], packed: &mut [u8]) -> Result<Vec<u8>, Unspecified> {
+    let parts = packed.len().div_ceil(DISK_PART_LEN);
+    let mut tags = vec![0; parts * GCM_TAG_LEN];
+    let left = Mutex::new(packed.chunks_mut(DISK_PART_LEN).zip(tags.chunks_mut(GCM_TAG_LEN)).enumerate());
+    let seal = || -> Result<(), Unspecified> {
+        loop {
+            let Some((i, (part, tag))) = left.lock().unwrap_or_else(|e| e.into_inner()).next() else { return Ok(()) };
+            tag.copy_from_slice(key.seal_in_place_separate_tag(part_nonce(first, i), part_aad(aad, i), part)?.as_ref());
+        }
+    };
+    std::thread::scope(|scope| {
+        // If there's no other thread, this one seals it all.
+        let start = |_| std::thread::Builder::new().spawn_scoped(scope, seal).ok();
+        let others: Vec<_> = (1..parts.min(DISK_SEALERS)).filter_map(start).collect();
+        let own = seal();
+        others.into_iter().map(|other| other.join().unwrap_or(Err(Unspecified))).fold(own, Result::and)
+    })?;
+    Ok(tags)
+}
+
+/// Opens where it lies what [`seal_parts`] sealed.
+fn open_parts(key: &LessSafeKey, first: [u8; GCM_NONCE_LEN], aad: &[u8], sealed: &mut [u8], tags: &[u8]) -> Result<(), Unspecified> {
+    for (i, (part, tag)) in sealed.chunks_mut(DISK_PART_LEN).zip(tags.chunks(GCM_TAG_LEN)).enumerate() {
+        key.open_in_place_separate_tag(part_nonce(first, i), part_aad(aad, i), tag, part)?;
+    }
+    Ok(())
 }
 
 /// Build authenticated AAD binding cache/layer/write identity, storage encoding, `seq_axis`,
@@ -1366,29 +1408,6 @@ fn build_disk_aad(
     aad
 }
 
-fn serialize_plain_packed_slab(
-    storage_dtype: KvStorageDType,
-    granularity: KvScaleGranularity,
-    seq_axis: usize,
-    packed: &[u8],
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(DISK_PLAIN_HEADER_LEN + packed.len() + GCM_TAG_LEN);
-    buf.extend_from_slice(&DISK_PLAIN_MAGIC);
-    buf.push(DISK_PLAIN_VERSION);
-    buf.push(match storage_dtype {
-        KvStorageDType::Bf16 => 0,
-        KvStorageDType::Fp8E4m3 => 1,
-    });
-    buf.push(match granularity {
-        KvScaleGranularity::PerHead => 0,
-        KvScaleGranularity::PerTensor => 1,
-    });
-    buf.push(u8::try_from(seq_axis).unwrap_or(255));
-    buf.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    buf.extend_from_slice(packed);
-    buf
-}
-
 fn open_disk_slab_readonly(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -1429,10 +1448,11 @@ fn read_and_authenticate_disk_packed_slab<'a>(
     let read_bytes = storage_buf.len() as u64;
 
     let (key, expected_nonce) = encryption;
-    let min_len = DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + GCM_TAG_LEN;
-    if storage_buf.len() < min_len {
+    let (head, tags) = (DISK_ENC_MAGIC.len() + GCM_NONCE_LEN, expected_packed_len.div_ceil(DISK_PART_LEN) * GCM_TAG_LEN);
+    let whole = head + expected_packed_len + tags;
+    if storage_buf.len() != whole {
         return Err(lost(format!(
-            "encrypted disk KV slab for layer {layer} truncated ({} B < {min_len} B)",
+            "encrypted disk KV slab for layer {layer} has {} B, not {whole} B",
             storage_buf.len()
         )));
     }
@@ -1459,61 +1479,13 @@ fn read_and_authenticate_disk_packed_slab<'a>(
         k_desc,
         v_desc,
     );
-    let sealed = &mut storage_buf[4 + GCM_NONCE_LEN..];
-    let opened = key.open_in_place(Nonce::assume_unique_for_key(stored_nonce), Aad::from(aad.as_slice()), sealed);
-    let plaintext: &[u8] = opened.map_err(|_| {
+    let (packed, tags) = storage_buf[head..].split_at_mut(expected_packed_len);
+    open_parts(&key, stored_nonce, &aad, packed, tags).map_err(|_| {
         lost(format!(
             "encrypted disk KV slab for layer {layer} failed AES-256-GCM authentication (corrupted or tampered)"
         ))
     })?;
-
-    if plaintext.len() < DISK_PLAIN_HEADER_LEN {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} truncated: {} B < {DISK_PLAIN_HEADER_LEN} B header",
-            plaintext.len()
-        )));
-    }
-    if plaintext[0..4] != DISK_PLAIN_MAGIC || plaintext[4] != DISK_PLAIN_VERSION {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} has invalid magic/version"
-        )));
-    }
-    let storage = match plaintext[5] {
-        0 => KvStorageDType::Bf16,
-        1 => KvStorageDType::Fp8E4m3,
-        other => {
-            return Err(lost(format!(
-                "disk KV slab for layer {layer} has unknown storage tag {other}"
-            )));
-        }
-    };
-    let granularity = match plaintext[6] {
-        0 => KvScaleGranularity::PerHead,
-        1 => KvScaleGranularity::PerTensor,
-        other => {
-            return Err(lost(format!(
-                "disk KV slab for layer {layer} has unknown scale granularity tag {other}"
-            )));
-        }
-    };
-    let seq_axis = plaintext[7] as usize;
-    if storage != expected_storage
-        || granularity != expected_granularity
-        || seq_axis != expected_seq_axis
-    {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} metadata mismatch"
-        )));
-    }
-    let packed_len = usize::try_from(u64::from_le_bytes(plaintext[8..16].try_into().unwrap()))
-        .map_err(|_| lost("packed_len overflow".into()))?;
-    if packed_len != expected_packed_len || plaintext.len() != DISK_PLAIN_HEADER_LEN + packed_len {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} length mismatch: expected {expected_packed_len} B payload, got {} B",
-            plaintext.len().saturating_sub(DISK_PLAIN_HEADER_LEN)
-        )));
-    }
-    Ok((&plaintext[DISK_PLAIN_HEADER_LEN..], read_bytes))
+    Ok((&*packed, read_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2844,7 +2816,7 @@ impl TieredKvStore {
                             &k_desc,
                             &v_desc,
                             layout,
-                            &packed_bytes,
+                            packed_bytes,
                             logical_bytes,
                         )?;
                         self.commit_layer_entry(ctx.store, layer, next_seq, entry);
@@ -2877,7 +2849,7 @@ impl TieredKvStore {
             &k_desc,
             &v_desc,
             layout,
-            &packed_bytes,
+            packed_bytes,
             logical_bytes,
         )
     }
@@ -3170,7 +3142,7 @@ impl TieredKvStore {
             &k_merged_desc,
             &v_merged_desc,
             merged_layout,
-            &packed_bytes,
+            packed_bytes,
             merged_logical_bytes,
         )
     }
@@ -3798,7 +3770,7 @@ impl TieredKvStore {
         k_desc: &TensorDesc,
         v_desc: &TensorDesc,
         layout: PackedKvLayout,
-        packed_bytes: &[u8],
+        packed_bytes: Vec<u8>,
         logical_bytes: u64,
     ) -> Result<KvTier, ExecError> {
         let needed = layout.total_bytes as u64;
@@ -3809,7 +3781,7 @@ impl TieredKvStore {
                 k_desc,
                 v_desc,
                 layout,
-                packed_bytes,
+                &packed_bytes,
                 logical_bytes,
                 next_seq,
             )? {
@@ -3964,17 +3936,11 @@ impl TieredKvStore {
         k_desc: &TensorDesc,
         v_desc: &TensorDesc,
         layout: PackedKvLayout,
-        packed: &[u8],
+        mut packed: Vec<u8>,
         logical_bytes: u64,
     ) -> Result<LayerEntry, ExecError> {
-        let mut buf = serialize_plain_packed_slab(
-            self.config.storage_dtype,
-            self.config.scale_granularity,
-            self.config.seq_axis,
-            packed,
-        );
         let crypto = &mut self.disk_crypto;
-        let nonce = crypto.next_nonce()?;
+        let nonce = crypto.next_nonces(packed.len().div_ceil(DISK_PART_LEN))?;
         let aad = build_disk_aad(
             crypto.cache_id,
             layer,
@@ -3985,18 +3951,11 @@ impl TieredKvStore {
             k_desc,
             v_desc,
         );
-        crypto
-            .key
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad.as_slice()),
-                &mut buf,
-            )
-            .map_err(|_| ExecError::Backend {
-                context: "kv_disk_encrypt".to_owned(),
-                detail: format!("AES-256-GCM seal failed for layer {layer}"),
-            })?;
-        let parts: [&[u8]; 3] = [&DISK_ENC_MAGIC, &nonce, &buf];
+        let tags = seal_parts(&crypto.key, nonce, &aad, &mut packed).map_err(|_| ExecError::Backend {
+            context: "kv_disk_encrypt".to_owned(),
+            detail: format!("AES-256-GCM seal failed for layer {layer}"),
+        })?;
+        let parts: [&[u8]; 4] = [&DISK_ENC_MAGIC, &nonce, &packed, &tags];
 
         let file_bytes = parts.iter().map(|part| part.len() as u64).sum::<u64>();
         let path = self
@@ -5171,6 +5130,26 @@ mod tests {
                 assert!(!d.exists(), "ephemeral disk dir must be deleted on Drop");
             }
         }
+    }
+
+    #[test]
+    fn a_layer_sealed_in_parts_opens_only_with_each_in_its_place() {
+        let mut crypto = DiskEncryptionState::new(7).unwrap();
+        let plain: Vec<u8> = (0..2 * DISK_PART_LEN + 5).map(|i| (i / 3) as u8).collect();
+        let (first, next) = (crypto.next_nonces(3).unwrap(), crypto.next_nonces(1).unwrap());
+        assert!((0..3).all(|part| *part_nonce(first, part).as_ref() != next), "no nonce is used twice");
+
+        let mut sealed = plain.clone();
+        let mut tags = seal_parts(&crypto.key, first, b"layer", &mut sealed).unwrap();
+        let mut opened = sealed.clone();
+        open_parts(&crypto.key, first, b"layer", &mut opened, &tags).unwrap();
+        assert!(opened == plain && sealed != plain);
+
+        let (one, two) = sealed.split_at_mut(DISK_PART_LEN);
+        one.swap_with_slice(&mut two[..DISK_PART_LEN]);
+        let (one, two) = tags.split_at_mut(GCM_TAG_LEN);
+        one.swap_with_slice(&mut two[..GCM_TAG_LEN]);
+        assert!(open_parts(&crypto.key, first, b"layer", &mut sealed, &tags).is_err());
     }
 
     #[test]
