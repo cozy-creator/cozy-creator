@@ -132,7 +132,7 @@ impl SpatialRefPruneConfig {
         use crate::adapter::InferenceProfile;
         match profile {
             InferenceProfile::Exact => None,
-            InferenceProfile::Quality => Some(Self { rgb_uniform_drop_threshold: 0.0, ..Self::conservative() }),
+            InferenceProfile::Quality => Some(Self { rgb_uniform_drop_threshold: 0.0, rgb_pool_2x2_threshold: 0.0175, ..Self::conservative() }),
             InferenceProfile::Fast => Some(Self::default()),
             InferenceProfile::Aggressive => Some(Self::aggressive()),
         }
