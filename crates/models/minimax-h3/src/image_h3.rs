@@ -855,6 +855,8 @@ pub fn pack_h3_image_condition_and_target_latents(
 /// patchified VAE latent. In both modes, emitted tokens carry the exact `noise_aug`-mixed 1×1
 /// patches (bit-identical to unpruned!) and F64-averaged 2×2 pooled mixed patches at exact
 /// `(y + 0.5, x + 0.5)` centroid coordinates. Target image latents are NEVER pruned.
+///
+/// A lone reference stays whole: it's mostly the picture to change, whether or not the request says so.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_h3_image_condition_and_target_latents_with_prune(
     references: &[(u32, u32, &[f32])],
@@ -885,6 +887,7 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
     let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(references.len());
     let mut stats = SpatialRefPruneStats::default();
     let mut any_compressed = false;
+    let protect_first_ref = protect_first_ref || references.len() == 1;
 
     for (idx, (&(rh, rw, r_vals), &(nh, nw, n_vals))) in
         references.iter().zip(reference_noise.iter()).enumerate()
