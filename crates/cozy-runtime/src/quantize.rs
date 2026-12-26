@@ -1414,7 +1414,10 @@ mod tests {
             ("transformer/diffusion_pytorch_model.safetensors", json!(["transformer_blocks.0.attn.to_q.weight"])),
             ("text_encoder/config.json", json!({"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": "qwen3_vl"})),
             ("text_encoder/model.safetensors", json!([
+                "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.language_model.layers.0.self_attn.o_proj.weight",
+                "model.language_model.layers.0.self_attn.q_norm.weight",
+                "model.language_model.layers.0.self_attn.k_norm.weight",
                 "model.language_model.layers.0.mlp.down_proj.weight",
                 "model.language_model.embed_tokens.weight",
                 "model.visual.blocks.0.attn.qkv.weight",
@@ -1422,7 +1425,10 @@ mod tests {
         ]).id();
         let mut iface = api::builtins::find("qwen-image-2").unwrap().interface_value();
         let want = [
+            ("text_encoder.blk.0.attn_k_norm.weight", None),
             ("text_encoder.blk.0.attn_output.weight", Some("ggml.q8_0")),
+            ("text_encoder.blk.0.attn_q.weight", Some("ggml.q8_0")),
+            ("text_encoder.blk.0.attn_q_norm.weight", None),
             ("text_encoder.blk.0.ffn_down.weight", Some("ggml.q8_0")),
             ("text_encoder.token_embd.weight", None),
             ("text_encoder.v.blk.0.attn_qkv.weight", None),

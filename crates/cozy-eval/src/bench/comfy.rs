@@ -467,6 +467,7 @@ impl ComfyRunner {
         case: &PromptCase,
         base_fingerprint: &BTreeMap<String, Value>,
     ) -> Result<CacheRecord> {
+        let case = &super::runners::at_our_size(model, case);
         let gpu_norm = normalize_gpu_id(gpu_sku);
         let profile: Option<&GpuProfile> = gpu_profile(&gpu_norm);
 

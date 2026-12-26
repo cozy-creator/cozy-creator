@@ -13,6 +13,8 @@ pub(super) struct FakeMount {
     unread: Arc<AtomicBool>,
     /// How often it was looked at.
     looks: Arc<std::sync::atomic::AtomicUsize>,
+    /// A look at it panics, with its session held.
+    breaks: Arc<AtomicBool>,
     forced_end: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
@@ -32,6 +34,7 @@ impl MountHandle for FakeMount {
 
     fn reconcile(&mut self) -> project_mount::Result<()> {
         self.looks.fetch_add(1, Ordering::AcqRel);
+        assert!(!self.breaks.load(Ordering::Acquire), "this look breaks off");
         Ok(())
     }
 
@@ -140,6 +143,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         busy_unmount: Arc::new(AtomicBool::new(false)),
         unread: Arc::default(),
         looks: Arc::default(),
+        breaks: Arc::default(),
         forced_end: Arc::new(AtomicBool::new(false)),
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
@@ -1372,7 +1376,7 @@ async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
 
 fn past_its_limit(root: &FsPath) {
     let session = held(root).unwrap();
-    let mut session = session.lock().unwrap();
+    let mut session = entered(&session);
     (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
     session.timer = timer(1, 0);
 }
@@ -1388,6 +1392,55 @@ async fn a_deadline_s_lock_that_broke_off_is_begun_again() {
     past_its_limit(&vault.root);
     lock_aside(&tokio::runtime::Handle::current(), vault.root.clone(), |_| panic!("this lock breaks off"));
     start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+/// A look at one project that panics ends neither the clock nor the looks at the others, brings no looks of its own, and is said once.
+/// Once it works again, that project locks at its limit too, though the panic held its session. In a process of its own: another test's
+/// clock would look at these as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_panics_keeps_no_project_open() {
+    if std::env::var_os("COZY_LOOK_BREAKS_FIXTURE").is_none() {
+        let name = "project::vault::locking_tests::a_look_that_panics_keeps_no_project_open";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"])
+            .env("COZY_LOOK_BREAKS_FIXTURE", "1").output().unwrap();
+        return assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let home = api.machines.hubs.home();
+    crate::health::install(home, false, None).unwrap();
+    let shown = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| { crate::health::panicked(panic); shown(panic); }));
+    // Looked at in this order.
+    let breaks = open_test_vault(&api, temp.path(), "a", "one");
+    let other = open_test_vault(&api, temp.path(), "b", "two");
+    breaks.mount.breaks.store(true, Ordering::Release);
+    stir();
+    start_tests::until("a look that breaks off", || breaks.mount.looks.load(Ordering::Acquire) > 0 && held(&breaks.root).unwrap().is_poisoned()).await;
+    past_its_limit(&other.root);
+    stir();
+    start_tests::until("the other one locks", || status(&other.root).state == "locked").await;
+
+    // Short of its limit nobody looks unless something stirs, and past it only now and then.
+    let looks = async || {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = breaks.mount.looks.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        breaks.mount.looks.load(Ordering::Acquire) - before
+    };
+    assert_eq!(looks().await, 0);
+    past_its_limit(&breaks.root);
+    stir();
+    let past = looks().await;
+    assert!(past <= 1, "{past} looks in 5 s");
+    let said = fs::read_to_string(home.calcifer_health()).unwrap().lines().filter(|line| line.contains("panicked")).count();
+    assert!(breaks.mount.looks.load(Ordering::Acquire) > 1 && said == 1, "said {said} times");
+
+    breaks.mount.breaks.store(false, Ordering::Release);
+    let stands = status(&breaks.root);
+    assert_eq!((stands.state.as_str(), stands.next), ("locking", vec!["cozy vault lock".to_owned()]));
+    stir();
+    start_tests::until("it locks too", || status(&breaks.root).state == "locked").await;
 }
 
 /// While a run goes on past its project's limit, the clock looks at it now and then, not without a pause. As the run ends, it looks at once.

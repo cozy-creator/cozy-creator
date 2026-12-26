@@ -388,6 +388,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -405,6 +408,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -493,6 +499,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
         assert_eq!(
             validate_enhanced_output(&canonical, "Keep image 10 steady using image 2."),
@@ -522,6 +531,9 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: Some("1:1".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
 
         let tool_leak = "<tool_call>// Text-to-Image\n<function=think>plan</function></tool_call>\nA red fox standing in fresh snow.";

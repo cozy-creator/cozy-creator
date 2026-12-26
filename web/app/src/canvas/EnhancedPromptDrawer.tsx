@@ -81,8 +81,8 @@ export function EnhancedPromptDrawer({
   const models = JSON.stringify(store.valueOf(name, "models") ?? null)
   const basis = view.asset?.basis
   const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
-  // Only one written from what the box says now, by the rewriter it asks for, is sent.
-  const entry = off || !basis ? undefined : Object.values(enhancedMap).find((held) => held.basis === basis && held.rewriter === enhancerMode)
+  // Only one written from what the box says now, by the rewriter it asks for, is sent. One saved without a length and sound stands for any (`basis_holds`).
+  const entry = off || !basis ? undefined : Object.values(enhancedMap).find((held) => [basis, basis.split("+")[0]].includes(held.basis ?? "") && held.rewriter === enhancerMode)
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
   const outdated = !rewrite && Object.values(enhancedMap).some((held) => held.prompt)

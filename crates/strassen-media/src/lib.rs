@@ -133,7 +133,14 @@ pub use mask::{
 };
 #[cfg(feature = "ffmpeg")]
 pub use async_mux::ThreadedMp4Muxer;
-pub use audio::{DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH, DEFAULT_RESAMPLE_ROLLOFF, KAISER_DEFAULT_BETA, LogMelConfig, ResampleWindow, StftPadMode, bessel_i0, fft_radix2_in_place, fft_radix2_in_place_f64, hann_window_periodic, kaiser_sinc_filter1d, resample_waveform, resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude, waveform_to_log_mel_f32};
+pub use audio::{
+    DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH, DEFAULT_RESAMPLE_ROLLOFF, KAISER_DEFAULT_BETA,
+    LogMelConfig, PreprocessedVoiceTimbre, ResampleWindow, StftPadMode, VoiceTimbrePrepConfig,
+    VoiceTimbrePrepStats, bessel_i0, fft_radix2_in_place, fft_radix2_in_place_f64,
+    hann_window_periodic, kaiser_sinc_filter1d, preprocess_voice_timbre_reference,
+    preprocess_voice_timbre_reference_with_config, resample_waveform,
+    resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude, waveform_to_log_mel_f32,
+};
 pub use image_ops::{CroppedFaceTile, PadCropBox, PaddedTileCropConfig, RimBackdrop, apply_inpaint_mask_rgba8, bf16_ncthw_bytes_imagenet_to_rgb8, bf16_ncthw_to_rgb8, classify_rim_backdrop, composite_feathered_tile_rgba8, crop_face_tile_with_padding, crop_rgba8, feather_mask_f32, resize_bicubic_rgb8, resize_lanczos_reflect_pad_center_crop_rgb8, thumb_psnr_db};
 pub use mux::{
     AudioCrossfadePhase, AudioSpliceSide, DecodedAudioStereoF32, ShotCutConfig, blend_rgb8_frame,
@@ -149,8 +156,7 @@ pub use mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
-    mux_video_with_source_audio,
-    ffprobe_available,
+    ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
@@ -177,13 +183,13 @@ pub use tiling::{
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
-    stitch_tiles_f32, temporal_blend_weights,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
     DecodedPackedRgb8Video, DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames,
-    extract_stereo_audio_window, frames_shown, select_aac_sample_rate, trim_stereo_audio_to_frames,
+    extract_stereo_audio_window, extract_stereo_audio_window_at_frame, frames_shown,
+    select_aac_sample_rate, slice_stereo_audio_for_frame_range, trim_stereo_audio_to_frames,
 };
 #[cfg(feature = "ffmpeg")]
 pub use video::{

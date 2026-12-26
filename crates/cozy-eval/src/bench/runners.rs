@@ -1014,7 +1014,8 @@ fn resolve_megapixels_value(
     height: u32,
 ) -> Option<Value> {
     use api::interface::Type;
-    let raw_mp = (f64::from(width) * f64::from(height)) / 1_000_000.0;
+    // As the models count them: 2048 x 2048 is 4.
+    let raw_mp = (f64::from(width) * f64::from(height)) / strassen_media::BINARY_MEGAPIXEL;
     if !raw_mp.is_finite() || raw_mp <= 0.0 {
         return None;
     }
@@ -1057,6 +1058,28 @@ fn resolve_megapixels_value(
     }
     let rounded = (mp * 100.0).round() / 100.0;
     Some(json!(rounded))
+}
+
+/// `case` at the size that our arm makes of it: a model has a least and a most number of pixels, so it can be another than was asked for.
+pub(crate) fn at_our_size(model: &ModelBenchSpec, case: &PromptCase) -> PromptCase {
+    // The grid of the models that have such a bound.
+    const GRID: f64 = 32.0;
+    let mut case = case.clone();
+    let target = model.cozy_target_for_case(&case);
+    let callable = lookup_builtin_callable(target);
+    if let (Some(w), Some(h)) = (case.width, case.height)
+        && let Some(sent) = callable
+            .as_ref()
+            .and_then(|c| resolve_megapixels_value(target, c.field("megapixels")?, w, h)?.as_f64())
+    {
+        let asked = f64::from(w) * f64::from(h) / strassen_media::BINARY_MEGAPIXEL;
+        // It's sent in hundredths.
+        if (sent - asked).abs() > 0.01 {
+            let side = |px: u32| ((f64::from(px) * (sent / asked).sqrt() / GRID).round().max(1.0) * GRID) as u32;
+            (case.width, case.height) = (Some(side(w)), Some(side(h)));
+        }
+    }
+    case
 }
 
 fn uses_inline_prompt_references(
@@ -3180,13 +3203,38 @@ esac
         assert!(!h3_img.supports_comfyui_case("edit"));
         assert!(klein.comfyui_cells.is_empty());
 
-        // 7. Canvas max_mp clamping matches `cozy-model-catalog` (qwen-image-2 caps at 4.0 MP).
-        let qwen = find_model_spec("qwen-image-2").unwrap();
-        let mut huge_case = t2i.clone();
-        huge_case.width = Some(4096);
-        huge_case.height = Some(4096);
-        let qwen_huge = build_cozy_bench_payload(&qwen, &huge_case, &huge_case.prompt);
-        assert_eq!(qwen_huge["megapixels"], json!(4.0));
+        // 7. Our arm makes the size that the case asks of ComfyUI, up to the model's own limit.
+        for (id, asked, sent) in [
+            ("qwen-image-2", (1024, 1024), 1.0),
+            ("qwen-image-2", (2048, 2048), 4.0),
+            ("qwen-image-2", (4096, 4096), 16.0),
+            ("qwen-image-2", (8192, 8192), 16.0),
+            ("minimax-h3-image", (2048, 2048), 4.0),
+            ("p-h3-image", (2048, 2048), 4.0),
+        ] {
+            let case = PromptCase { width: Some(asked.0), height: Some(asked.1), ..t2i.clone() };
+            let payload = build_cozy_bench_payload(&find_model_spec(id).unwrap(), &case, &case.prompt);
+            assert_eq!(payload["megapixels"], json!(sent), "{id} {asked:?}");
+        }
+        // What ComfyUI is asked for. H3-Image makes no less than 4 MP; these are the sizes of pictures it made of such cases.
+        for (id, asked, made) in [
+            ("minimax-h3-image", (1024, 1024), (2048, 2048)),
+            ("minimax-h3-image", (1248, 832), (2496, 1664)),
+            ("minimax-h3-image", (832, 1248), (1664, 2496)),
+            ("minimax-h3-image", (896, 1200), (1760, 2368)),
+            ("minimax-h3-image", (2048, 2048), (2048, 2048)),
+            ("p-h3-image", (1024, 1024), (1024, 1024)),
+            ("qwen-image-2", (1024, 1024), (1024, 1024)),
+            ("qwen-image-2", (896, 1200), (896, 1200)),
+        ] {
+            let case = PromptCase { width: Some(asked.0), height: Some(asked.1), ..t2i.clone() };
+            let ours = at_our_size(&find_model_spec(id).unwrap(), &case);
+            assert_eq!((ours.width, ours.height), (Some(made.0), Some(made.1)), "{id} {asked:?}");
+        }
+        // Of all models only that one can't make the usual square.
+        let square = PromptCase { width: Some(1024), height: Some(1024), ..t2i.clone() };
+        let others: Vec<_> = default_model_specs().into_iter().filter(|model| at_our_size(model, &square).width != Some(1024)).map(|model| model.id).collect();
+        assert_eq!(others, ["minimax-h3-image"]);
 
         // 8. Text receipt output extraction handles `result.texts`, `result.text`, `result.prompt`,
         //    and export files without mistaking echoed top-level input `prompt` for output.

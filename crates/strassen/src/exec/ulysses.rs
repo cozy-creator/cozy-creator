@@ -306,6 +306,256 @@ impl UlyssesShardPlan {
     }
 }
 
+/// Find contiguous runs `(start_in_modality, len)` of rows whose packed global index falls inside
+/// `[lo, hi)`, returning `(runs, total_local_rows)`.
+pub fn build_local_row_runs(indices: &[usize], lo: usize, hi: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut total = 0usize;
+    for (local_i, &packed_idx) in indices.iter().enumerate() {
+        if packed_idx >= lo && packed_idx < hi {
+            if let Some(last) = runs.last_mut()
+                && last.0 + last.1 == local_i
+            {
+                last.1 += 1;
+            } else {
+                runs.push((local_i, 1));
+            }
+            total += 1;
+        }
+    }
+    (runs, total)
+}
+
+/// Extract contiguous row runs from row-major `src` (`[_, cols]`).
+pub fn gather_row_runs_f32(src: &[f32], runs: &[(usize, usize)], cols: usize) -> Vec<f32> {
+    let total_rows: usize = runs.iter().map(|&(_, l)| l).sum();
+    let mut out = Vec::with_capacity(total_rows * cols);
+    for &(start, len) in runs {
+        out.extend_from_slice(&src[start * cols..(start + len) * cols]);
+    }
+    out
+}
+
+/// Validate counts, checked byte products, and shard byte length, then scatter ragged
+/// little-endian `f32` rank shards gathered on rank 0 back into `[total_rows, cols]`.
+pub fn scatter_rank_shards_f32(
+    gathered_bytes: &[u8],
+    all_runs: &[Vec<(usize, usize)>],
+    total_rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, PlanError> {
+    let total_elems = total_rows.checked_mul(cols).ok_or_else(|| PlanError::ArithmeticOverflow {
+        context: "scatter_rank_shards_f32 total_rows * cols".into(),
+    })?;
+    let row_bytes = cols
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| PlanError::ArithmeticOverflow {
+            context: "scatter_rank_shards_f32 cols * 4".into(),
+        })?;
+    if !gathered_bytes.len().is_multiple_of(std::mem::size_of::<f32>()) {
+        return Err(PlanError::InvalidGraph(format!(
+            "scatter_rank_shards_f32 gathered_bytes len {} is not a multiple of 4",
+            gathered_bytes.len()
+        )));
+    }
+
+    let mut expected_rows = 0usize;
+    for (rank, runs) in all_runs.iter().enumerate() {
+        for &(start, len) in runs {
+            let end = start.checked_add(len).ok_or_else(|| PlanError::ArithmeticOverflow {
+                context: format!("scatter_rank_shards_f32 rank {rank} run end"),
+            })?;
+            if end > total_rows {
+                return Err(PlanError::InvalidGraph(format!(
+                    "scatter_rank_shards_f32 rank {rank} run {start}..{end} exceeds total_rows={total_rows}"
+                )));
+            }
+            expected_rows = expected_rows.checked_add(len).ok_or_else(|| {
+                PlanError::ArithmeticOverflow {
+                    context: "scatter_rank_shards_f32 expected_rows".into(),
+                }
+            })?;
+        }
+    }
+    let expected_bytes = expected_rows.checked_mul(row_bytes).ok_or_else(|| {
+        PlanError::ArithmeticOverflow {
+            context: "scatter_rank_shards_f32 expected_rows * row_bytes".into(),
+        }
+    })?;
+    if gathered_bytes.len() != expected_bytes {
+        return Err(PlanError::InvalidGraph(format!(
+            "scatter_rank_shards_f32 gathered_bytes len {} != expected {} ({expected_rows} rows * {cols} cols * 4 B)",
+            gathered_bytes.len(),
+            expected_bytes
+        )));
+    }
+
+    let mut out = vec![0.0_f32; total_elems];
+    let mut cursor = 0usize;
+    let chunks = gathered_bytes.as_chunks::<4>().0;
+    for runs in all_runs {
+        for &(start, len) in runs {
+            let n = len * cols;
+            let dst = &mut out[start * cols..(start + len) * cols];
+            for (d, &b) in dst.iter_mut().zip(&chunks[cursor..cursor + n]) {
+                *d = f32::from_le_bytes(b);
+            }
+            cursor += n;
+        }
+    }
+    Ok(out)
+}
+
+/// Rank-local Ulysses shard plan for one target modality embedded in a globally packed sequence.
+///
+/// Partitions by global padded sequence chunks `s_r = ceil(global_seq / world_size)` and maps
+/// each modality's `target_packed_indices` against each rank's global range `[r * s_r, (r + 1) * s_r)`.
+/// This preserves exact per-rank ragged counts (e.g. `global_seq = 137`, `target = 19..112` on
+/// 2 ranks splits at global index `69` into `50` and `43` rows, not naive `47` and `46`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UlyssesRowShardPlan {
+    pub rank_cfg: UlyssesRankConfig,
+    pub global_seq: usize,
+    pub s_r: usize,
+    pub local_range: (usize, usize),
+    pub pad_len: usize,
+    pub local_runs: Vec<(usize, usize)>,
+    pub local_row_count: usize,
+    pub rank_row_counts: Vec<usize>,
+    pub all_rank_runs: Vec<Vec<(usize, usize)>>,
+}
+
+impl UlyssesRowShardPlan {
+    /// Partition `target_packed_indices` across `rank_cfg.world_size` uniform padded sequence
+    /// chunks `s_r = ceil(global_seq / world_size)`.
+    pub fn build(
+        global_seq: usize,
+        rank_cfg: UlyssesRankConfig,
+        target_packed_indices: &[usize],
+    ) -> Self {
+        let ws = rank_cfg.world_size.max(1);
+        let rank = rank_cfg.rank;
+        assert!(
+            rank < ws,
+            "invalid UlyssesRankConfig rank={rank} for world_size={ws}"
+        );
+        let s_r = global_seq.div_ceil(ws);
+        let r_start = rank.saturating_mul(s_r).min(global_seq);
+        let r_end = (rank + 1).saturating_mul(s_r).min(global_seq);
+        let valid_local = r_end.saturating_sub(r_start);
+        let pad_len = s_r.saturating_sub(valid_local);
+
+        let mut all_rank_runs = Vec::with_capacity(ws);
+        let mut rank_row_counts = Vec::with_capacity(ws);
+        for r in 0..ws {
+            let lo = r.saturating_mul(s_r).min(global_seq);
+            let hi = (r + 1).saturating_mul(s_r).min(global_seq);
+            let (runs, count) = build_local_row_runs(target_packed_indices, lo, hi);
+            all_rank_runs.push(runs);
+            rank_row_counts.push(count);
+        }
+        let local_runs = all_rank_runs[rank].clone();
+        let local_row_count = rank_row_counts[rank];
+
+        Self {
+            rank_cfg,
+            global_seq,
+            s_r,
+            local_range: (r_start, r_end),
+            pad_len,
+            local_runs,
+            local_row_count,
+            rank_row_counts,
+            all_rank_runs,
+        }
+    }
+
+    /// Gather this rank's local rows from the full `[total_rows, cols]` host buffer, returning a
+    /// 1-row zero placeholder when `local_row_count == 0` so device state tensors stay non-empty.
+    pub fn gather_local_rows_f32(&self, full_rows: &[f32], cols: usize) -> Vec<f32> {
+        if self.local_row_count > 0 {
+            gather_row_runs_f32(full_rows, &self.local_runs, cols)
+        } else {
+            vec![0.0_f32; cols]
+        }
+    }
+
+    /// Validate plan tables, run bounds, and checked `f32` byte products, returning
+    /// `(rank_byte_counts, total_gathered_bytes)`.
+    pub fn checked_rank_byte_counts(
+        &self,
+        total_rows: usize,
+        cols: usize,
+    ) -> Result<(Vec<usize>, usize), PlanError> {
+        self.rank_cfg.validate()?;
+        let ws = self.rank_cfg.world_size;
+        let rank = self.rank_cfg.rank;
+        if self.rank_row_counts.len() != ws || self.all_rank_runs.len() != ws {
+            return Err(PlanError::InvalidGraph(format!(
+                "UlyssesRowShardPlan rank table mismatch: world_size={ws}, rank_row_counts={}, all_rank_runs={}",
+                self.rank_row_counts.len(),
+                self.all_rank_runs.len()
+            )));
+        }
+        if self.local_row_count != self.rank_row_counts[rank]
+            || self.local_runs != self.all_rank_runs[rank]
+        {
+            return Err(PlanError::InvalidGraph(format!(
+                "UlyssesRowShardPlan rank {rank} local fields disagree with rank tables"
+            )));
+        }
+        let _total_elems = total_rows.checked_mul(cols).ok_or_else(|| {
+            PlanError::ArithmeticOverflow {
+                context: "UlyssesRowShardPlan total_rows * cols".into(),
+            }
+        })?;
+        let row_bytes = cols
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| PlanError::ArithmeticOverflow {
+                context: "UlyssesRowShardPlan cols * 4".into(),
+            })?;
+
+        let mut rank_byte_counts = Vec::with_capacity(ws);
+        let mut total_bytes = 0usize;
+        for r in 0..ws {
+            let mut run_rows = 0usize;
+            for &(start, len) in &self.all_rank_runs[r] {
+                let end = start.checked_add(len).ok_or_else(|| PlanError::ArithmeticOverflow {
+                    context: format!("UlyssesRowShardPlan rank {r} run end"),
+                })?;
+                if end > total_rows {
+                    return Err(PlanError::InvalidGraph(format!(
+                        "UlyssesRowShardPlan rank {r} run {start}..{end} exceeds total_rows={total_rows}"
+                    )));
+                }
+                run_rows = run_rows.checked_add(len).ok_or_else(|| {
+                    PlanError::ArithmeticOverflow {
+                        context: format!("UlyssesRowShardPlan rank {r} run row sum"),
+                    }
+                })?;
+            }
+            if run_rows != self.rank_row_counts[r] {
+                return Err(PlanError::InvalidGraph(format!(
+                    "UlyssesRowShardPlan rank {r} run row sum ({run_rows}) != rank_row_counts[{r}] ({})",
+                    self.rank_row_counts[r]
+                )));
+            }
+            let bytes = self.rank_row_counts[r].checked_mul(row_bytes).ok_or_else(|| {
+                PlanError::ArithmeticOverflow {
+                    context: format!("UlyssesRowShardPlan rank {r} byte count"),
+                }
+            })?;
+            total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
+                PlanError::ArithmeticOverflow {
+                    context: "UlyssesRowShardPlan total gathered bytes".into(),
+                }
+            })?;
+            rank_byte_counts.push(bytes);
+        }
+        Ok((rank_byte_counts, total_bytes))
+    }
+}
+
 /// Direction/kind of a runtime-owned Ulysses collective op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -638,5 +888,132 @@ mod tests {
         }
         // Degree 3 does not divide 56 heads and must be rejected.
         assert!(UlyssesShardPlan::new(UlyssesRankConfig::new(0, 3).unwrap(), 737, heads, heads, hd).is_err());
+    }
+
+    #[test]
+    fn ulysses_row_shard_plan_counterexample_noncontiguous_empty_ranks_and_validation() {
+        // Auditor counterexample (`tracker#386` / `cr-659`):
+        // global_seq = 137 splits at s_r = ceil(137 / 2) = 69 on world_size = 2.
+        // Target packed indices 19..112 (93 rows) MUST split into 50 and 43 rows (NOT 47 and 46).
+        let global_seq = 137usize;
+        let target_indices: Vec<usize> = (19..112).collect();
+        let cols = 4usize;
+        let p0 = UlyssesRowShardPlan::build(
+            global_seq,
+            UlyssesRankConfig::new(0, 2).unwrap(),
+            &target_indices,
+        );
+        let p1 = UlyssesRowShardPlan::build(
+            global_seq,
+            UlyssesRankConfig::new(1, 2).unwrap(),
+            &target_indices,
+        );
+        assert_eq!(p0.s_r, 69);
+        assert_eq!(p0.local_range, (0, 69));
+        assert_eq!(p0.pad_len, 0);
+        assert_eq!(p0.local_row_count, 50);
+        assert_eq!(p0.local_runs, vec![(0, 50)]);
+        assert_eq!(p0.rank_row_counts, vec![50, 43]);
+        assert_eq!(p1.local_range, (69, 137));
+        assert_eq!(p1.pad_len, 1);
+        assert_eq!(p1.local_row_count, 43);
+        assert_eq!(p1.local_runs, vec![(50, 43)]);
+        assert_eq!(p1.rank_row_counts, vec![50, 43]);
+
+        // Round-trip reconstruction across world sizes 1, 2, 4, 7, 8 including -0.0 bit preservation.
+        let mut orig: Vec<f32> = (0..target_indices.len() * cols)
+            .map(|i| (i as f32) * 0.25 - 3.0)
+            .collect();
+        orig[0] = -0.0_f32;
+        for ws in [1usize, 2, 4, 7, 8] {
+            let mut gathered = Vec::new();
+            let mut all_runs = Vec::new();
+            for rank in 0..ws {
+                let rc = UlyssesRankConfig::new(rank, ws).unwrap();
+                let plan = UlyssesRowShardPlan::build(global_seq, rc, &target_indices);
+                let (rank_bytes, total_bytes) =
+                    plan.checked_rank_byte_counts(target_indices.len(), cols).unwrap();
+                assert_eq!(total_bytes, target_indices.len() * cols * 4);
+                let local = if plan.local_row_count > 0 {
+                    plan.gather_local_rows_f32(&orig, cols)
+                } else {
+                    // Empty rank still builds a 1-row zero device placeholder but transmits 0 bytes.
+                    assert_eq!(plan.gather_local_rows_f32(&orig, cols), vec![0.0_f32; cols]);
+                    assert_eq!(rank_bytes[rank], 0);
+                    Vec::new()
+                };
+                assert_eq!(local.len() * 4, rank_bytes[rank]);
+                gathered.extend(local.iter().flat_map(|f| f.to_le_bytes()));
+                if rank == 0 {
+                    all_runs = plan.all_rank_runs.clone();
+                }
+            }
+            let reconstructed =
+                scatter_rank_shards_f32(&gathered, &all_runs, target_indices.len(), cols).unwrap();
+            assert_eq!(
+                reconstructed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                orig.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "ws={ws} ragged scatter bit mismatch"
+            );
+        }
+
+        // Separate video & audio mappings with noncontiguous indices and empty ranks across 1, 2, 4, 7, 8.
+        let packed_seq = 137usize;
+        let audio_indices = vec![20usize, 21, 22, 23, 24, 25]; // strictly inside early ranks -> trailing ranks empty on ws >= 4
+        let video_indices = vec![2usize, 3, 18, 68, 69, 70, 12, 13, 130, 136]; // noncontiguous & unsorted across ranks
+        let a_cols = 3usize;
+        let v_cols = 5usize;
+        let orig_a: Vec<f32> = (0..audio_indices.len() * a_cols).map(|i| -(i as f32) - 0.5).collect();
+        let orig_v: Vec<f32> = (0..video_indices.len() * v_cols).map(|i| (i as f32) * 1.5 + 0.125).collect();
+
+        for ws in [1usize, 2, 4, 7, 8] {
+            for (indices, orig_buf, c) in [
+                (&audio_indices, &orig_a, a_cols),
+                (&video_indices, &orig_v, v_cols),
+            ] {
+                let mut gathered = Vec::new();
+                let mut all_runs = Vec::new();
+                let mut saw_empty = false;
+                for rank in 0..ws {
+                    let plan = UlyssesRowShardPlan::build(
+                        packed_seq,
+                        UlyssesRankConfig::new(rank, ws).unwrap(),
+                        indices,
+                    );
+                    let (rank_bytes, _) = plan.checked_rank_byte_counts(indices.len(), c).unwrap();
+                    if plan.local_row_count == 0 {
+                        saw_empty = true;
+                        assert_eq!(plan.gather_local_rows_f32(orig_buf, c), vec![0.0_f32; c]);
+                        assert_eq!(rank_bytes[rank], 0);
+                    } else {
+                        let local = plan.gather_local_rows_f32(orig_buf, c);
+                        assert_eq!(local.len() * 4, rank_bytes[rank]);
+                        gathered.extend(local.iter().flat_map(|f| f.to_le_bytes()));
+                    }
+                    if rank == 0 {
+                        all_runs = plan.all_rank_runs.clone();
+                    }
+                }
+                if ws >= 4 && std::ptr::eq(indices, &audio_indices) {
+                    assert!(saw_empty, "ws={ws} audio shard must exercise empty ranks");
+                }
+                let out = scatter_rank_shards_f32(&gathered, &all_runs, indices.len(), c).unwrap();
+                assert_eq!(out, *orig_buf, "ws={ws} noncontiguous roundtrip mismatch");
+            }
+        }
+
+        // Validation guards before scatter: truncated/extra/unaligned bytes, OOB runs, and overflows.
+        let valid_bytes = vec![0u8; target_indices.len() * cols * 4];
+        assert!(scatter_rank_shards_f32(&valid_bytes[..valid_bytes.len() - 4], &p0.all_rank_runs, target_indices.len(), cols).is_err());
+        assert!(scatter_rank_shards_f32(&valid_bytes[..valid_bytes.len() - 1], &p0.all_rank_runs, target_indices.len(), cols).is_err());
+        let mut extra_bytes = valid_bytes.clone();
+        extra_bytes.extend_from_slice(&[0u8; 4]);
+        assert!(scatter_rank_shards_f32(&extra_bytes, &p0.all_rank_runs, target_indices.len(), cols).is_err());
+        assert!(scatter_rank_shards_f32(&valid_bytes, &p0.all_rank_runs, target_indices.len() - 1, cols).is_err());
+        assert!(p0.checked_rank_byte_counts(target_indices.len() - 1, cols).is_err());
+        assert!(p0.checked_rank_byte_counts(target_indices.len(), usize::MAX).is_err());
+        let mut bad_plan = p0.clone();
+        bad_plan.rank_row_counts[0] += 1;
+        assert!(bad_plan.checked_rank_byte_counts(target_indices.len(), cols).is_err());
     }
 }

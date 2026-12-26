@@ -356,6 +356,9 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: Some("16:9".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 

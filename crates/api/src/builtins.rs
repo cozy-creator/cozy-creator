@@ -1056,7 +1056,7 @@ mod tests {
         }
         for (pkg, expected_lanes) in [
             ("flux.3-klein", &["fp8", "int8", "nvfp4", "w4a8"][..]),
-            ("qwen-image-2", &["int8", "svdq-nvfp4", "w4a8"][..]),
+            ("qwen-image-2", &["int8", "w4a8"][..]),
             ("p-h3-image", &["fp8", "int8", "nvfp4"][..]),
             ("minimax-h3", &["bf16", "fp8", "int8", "nvfp4"][..]),
         ] {
