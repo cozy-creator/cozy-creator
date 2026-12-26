@@ -1,17 +1,16 @@
 import type {
   Account,
-  Appearance,
   Agreed,
+  Appearance,
   Approved,
   Asked,
   AssetDeleted,
   AssetMade,
   AssetPatch,
   AssetPatched,
-  AssetVersions,
   AssetsRead,
+  AssetVersions,
   AutoRouteProvenance,
-  ReadAssets,
   Browsed,
   CalciferStatus,
   Canvas,
@@ -26,6 +25,7 @@ import type {
   ErrorBody,
   Families,
   Fit,
+  Function as CozyFunction,
   HeldAnswer,
   HeldFile,
   HeldRequest,
@@ -34,9 +34,9 @@ import type {
   HistoryStepped,
   Import,
   Imported,
-  InstallPackageRequest,
   InstalledPackage,
   InstalledPackages,
+  InstallPackageRequest,
   JsonValue,
   Keepalive,
   Machine,
@@ -46,8 +46,8 @@ import type {
   ModelEdit,
   ModelEdited,
   ModelReleased,
-  ModelUnpublished,
   ModelSearch,
+  ModelUnpublished,
   NewAsset,
   Open,
   Opened,
@@ -58,13 +58,14 @@ import type {
   ProjectAddress,
   ProjectMachines,
   ProjectMoved,
+  Projects,
+  ProjectShowReply,
   ProjectState,
   ProjectView,
   ProjectViewPatch,
-  ProjectShowReply,
-  Projects,
   Proven,
   Quote,
+  ReadAssets,
   Renamed,
   RentalSku,
   RentalSkus,
@@ -74,6 +75,7 @@ import type {
   RunQuote,
   RunRequest,
   Runs,
+  Setting,
   Settings,
   SignedOut,
   Submitted,
@@ -82,14 +84,13 @@ import type {
   UninstalledPackage,
   Unpinned,
   Updating,
-  VersionMoved,
   VaultAsk,
-  VaultStatus,
   VaultChanged,
   VaultEvent,
+  VaultStatus,
+  VersionMoved,
   WorkNow,
   WorkSay,
-  Function as CozyFunction,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -161,7 +162,7 @@ export interface NodeTakeSnapshot {
   error?: ErrorBody | null
   execution_ms?: number
   /** Its settings that a rewriter may choose, as sent, and who chose each. */
-  settings?: Record<string, { value: JsonValue; by: "person" | "words" | "rewriter" | "default" }>
+  settings?: Record<string, Setting>
   warnings?: string[]
   width?: number
   height?: number

@@ -178,9 +178,9 @@ typed?: { [key in string]: string },
  */
 rewriter?: string | null,
 /**
- * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+ * The settings the rewriter chose of those they left unset, by field.
  */
-inferred_params?: { [key in string]: JsonValue }, };
+chosen?: { [key in string]: ChosenSetting }, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -643,6 +643,20 @@ slot: string,
  * What it holds: the box's `models.<slot>.ref`, else the slot's default.
  */
 model: string, };
+
+/**
+ * Who chose a setting of a call.
+ */
+export type ChosenBy = "person" | "words" | "rewriter" | "default";
+
+/**
+ * A setting that a rewriter chose for a call.
+ */
+export type ChosenSetting = { value: JsonValue,
+/**
+ * The person's own words it was read from. Empty: chosen without any.
+ */
+said?: string, };
 
 /**
  * A run another client sent a machine, as the machine says it (cl-1193): what it runs, for which computer, and how far it is. Nothing of
@@ -3567,6 +3581,11 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
 export type Sent = { "file": Digest } | { "tree": Digest };
 
 /**
+ * A setting as a call was sent.
+ */
+export type Setting = { value: JsonValue, by: ChosenBy, };
+
+/**
  * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
  */
 export type Settings = {
@@ -3936,7 +3955,7 @@ field: string, type: FieldType, label: string, required?: boolean, default?: Jso
  */
 auto?: boolean,
 /**
- * The rewriter may choose it while nobody has set it: unset is Auto, and its default is only what a render falls back to.
+ * A prompt's rewriter may set it while nobody has: unset is Auto, and its own default is in `usual`.
  */
 inferable?: boolean,
 /**
@@ -4321,9 +4340,9 @@ fields?: { [key in string]: JsonValue } | null,
  */
 routed?: AutoRouteProvenance | null,
 /**
- * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+ * Its settings that a rewriter may choose (length, ratio, size, sound), as they were sent, and who chose each.
  */
-inferred_params?: { [key in string]: JsonValue },
+settings?: { [key in string]: Setting },
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */

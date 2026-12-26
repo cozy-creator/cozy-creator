@@ -1,4 +1,4 @@
-import type { Tool, ToolField } from "../api/calcifer"
+import type { ChosenBy, ChosenSetting, Tool, ToolField } from "../api/calcifer"
 import { empty, fieldsOf, mainText, optionWord } from "./controls"
 import { ratioWords } from "./ratios"
 import { ratioOf, valueIn } from "./shown"
@@ -27,13 +27,13 @@ export function grouped(settings: Setting[]): { words: string; said?: string; he
 export interface Setting {
   field: ToolField
   value: unknown
-  by: "person" | "words" | "rewriter" | "default"
+  by: ChosenBy
   said?: string
 }
 
 interface Rewrite {
   basis?: string
-  chosen?: Record<string, { value: unknown; said?: string }>
+  chosen?: Record<string, ChosenSetting>
 }
 
 /** Whether the saved prompt is what's typed: until it is, a rewrite of it says nothing about the words now. */
