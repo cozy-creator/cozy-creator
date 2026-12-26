@@ -16,7 +16,7 @@ use strassen::prelude::*;
 use strassen::QuantLane;
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
-    crop_edit_frame_overlap_rgb8, overlap_patches, prepare_edit_frame_with_options,
+    build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8, overlap_patches, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
@@ -42,7 +42,7 @@ use crate::checkpoints::{
     align_h3_dit_on_store, h3_trunk_need_set, load_base_adaln_tables_from_checkpoint,
     load_side_file_adaln_tables,
 };
-use crate::image_h3::unpatchify_h3_image_rows;
+use crate::image_h3::{H3_IMAGE_LATENT_CHANNELS, unpatchify_h3_image_rows};
 use crate::pdd::AdalnTableLayout;
 use crate::runner::{
     H3AdalnSource, H3BlockKvMode, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
@@ -54,6 +54,7 @@ use crate::runner::{
 use crate::video_vae::decoder::{H3ViTDecoderConfig, decode_h3_vit_image_rgb8};
 use crate::{
     MinimaxH3Config, MinimaxH3Modulation, build_h3_rope_tables, h3_token_tags_from_token_kinds,
+    patchify_video_latents,
 };
 
 pub(crate) const VAE_ENCODER_SLOT: &str = "vae_encoder";
@@ -145,7 +146,7 @@ pub(crate) fn latent_outpaint(
     if (*lh, *lw) != (target_lat_h, target_lat_w) {
         return Ok(None);
     }
-    let z0 = patchify_video_latents(vals, crate::image_h3::H3_IMAGE_LATENT_CHANNELS, 1, *lh as usize, *lw as usize)
+    let z0 = patchify_video_latents(vals, H3_IMAGE_LATENT_CHANNELS, 1, *lh as usize, *lw as usize)
         .map_err(|e| invalid_op("patchify_h3_z0", e))?;
     Ok(Some((z0, build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, rect, 1))))
 }

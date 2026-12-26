@@ -17,9 +17,9 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
-    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect, settle_pure_outpaint,
+    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
+    outpaint_paste_allowed, prepare_edit_frame, resolve_inherited_canvas_aspect,
+    settle_pure_outpaint,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -33,7 +33,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::mount_h3_vae_on_store;
 use crate::image_h3::{
-    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_LATENT_CHANNELS, H3_IMAGE_MAX_PICTURES,
+    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
     H3_IMAGE_NOISE_AUG, H3_IMAGE_STEPS, H3_IMAGE_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_VAE_SHORT_EDGES,
     H3_IMAGE_VISION_SHORT_EDGES, MinimaxH3ImageConfig, bound_short_edge,
     build_h3_image_packed_layout_with_compressed_refs, draw_h3_image_rng,
@@ -47,13 +47,13 @@ use crate::plugin_image_shared::{
     build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
     decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
     h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
-    pictures_to_look_at, push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    latent_outpaint, pictures_to_look_at, push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
     unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
-use crate::{MinimaxH3Modulation, patchify_video_latents};
+use crate::MinimaxH3Modulation;
 
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
 const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
