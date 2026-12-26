@@ -1628,6 +1628,19 @@ impl ExecutorSession {
         self.vram_cap_bytes.filter(|&cap| cap <= self.vram_budget_bytes)
     }
 
+    fn short_at_admission(&self, gpu_id: i32, asked: u64, free: u64, geometry: Option<DenoiseGeometry>) -> Shortage {
+        let limit = self.own_vram_limit();
+        let card = self.query_device_physical_total_mem(gpu_id).unwrap_or(0);
+        Shortage {
+            asked: Some(asked),
+            free: Some(free),
+            limit,
+            by_length: geometry.is_some_and(|geometry| geometry.length_counts),
+            by_limit: limit.is_some_and(|limit| limit.saturating_sub(free).saturating_add(asked) <= card),
+            ..Shortage::of(Memory::Gpu, ShortAt::Admission)
+        }
+    }
+
     pub fn loaded_construction_count(&self) -> usize {
         self.constructions.len() + self.wasm_constructions.len()
     }
@@ -6026,7 +6039,7 @@ impl ExecutorSession {
                             } => {
                                 let needs = needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes);
                                 let [required_bytes, available_bytes, shortfall_bytes] = refused_for(required_bytes, shortfall_bytes);
-                                let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit(), prepared_app.geometry);
+                                let short = self.short_at_admission(gpu_id, required_bytes, available_bytes, prepared_app.geometry);
                                 let detail = format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
                                 );
@@ -6081,7 +6094,7 @@ impl ExecutorSession {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     let [required_bytes, available_bytes, shortfall_bytes] = refused_for(insuff.needed_bytes, insuff.shortfall_bytes);
-                    let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit(), prepared_app.geometry);
+                    let short = self.short_at_admission(insuff.gpu_id, required_bytes, available_bytes, prepared_app.geometry);
                     let detail = format!(
                         "insufficient VRAM on gpu={}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)",
                         insuff.gpu_id
@@ -7359,11 +7372,6 @@ fn map_varena_reclaim_invoke_err(err: varena::Error) -> InvokeError {
 fn refused_for(required: u64, shortfall: u64) -> [u64; 3] {
     let [required, shortfall] = [required, shortfall].map(executor_api::whole_mib);
     [required, required.saturating_sub(shortfall), shortfall]
-}
-
-fn short_at_admission(asked: u64, free: u64, limit: Option<u64>, geometry: Option<DenoiseGeometry>) -> Shortage {
-    let video = geometry.is_some_and(|geometry| geometry.frames > 1);
-    Shortage { asked: Some(asked), free: Some(free), limit, video, ..Shortage::of(Memory::Gpu, ShortAt::Admission) }
 }
 
 fn out_of_memory(OutOfMemory { short, detail }: OutOfMemory) -> InvokeError {
@@ -17358,7 +17366,10 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(outcome.code, "device_out_of_memory");
         let required_bytes = refused.fields["required_bytes"].as_u64().unwrap_or(0);
         let available_bytes = refused.fields["available_bytes"].as_u64().unwrap_or(0);
-        assert_eq!(refused.short, Some(short_at_admission(required_bytes, available_bytes, Some(768 * MIB), None)));
+        assert_eq!(refused.short, Some(tight_sess.short_at_admission(0, required_bytes, available_bytes, None)));
+        // A higher limit helps up to what the GPU has, here 2 GiB: 268 MiB of the limit weren't free.
+        let by_limit = |asked| tight_sess.short_at_admission(0, asked, 500 * MIB, None).by_limit;
+        assert_eq!([by_limit(1780 * MIB), by_limit(1781 * MIB)], [true, false]);
         assert!(outcome.message.contains("768 MiB is Cozy's limit"), "{}", outcome.message);
         let min_act_bytes = refused.fields["min_activation_bytes"].as_u64().unwrap_or(0);
         assert!(

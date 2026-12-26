@@ -2043,6 +2043,8 @@ impl MinimaxH3PreparedRequest {
                 r.step_rows(profile).ok(),
             ),
         };
+        // An upscale computes its windows one by one, and an orbit always has the same length.
+        let geometry = DenoiseGeometry { length_counts: matches!(self, Self::Standard(_)), ..geometry };
         // An upscale by windows computes each step by itself, and then none is late.
         let sol_steps = match self {
             Self::Standard(r) => {
@@ -2217,6 +2219,7 @@ mod tests {
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
         let window = 17 * clip_rows as u32;
         assert_eq!(geometry.sequence_tokens, Some((window, window)));
+        assert!(!geometry.length_counts, "a shorter video has the same windows");
     }
 
     #[test]
