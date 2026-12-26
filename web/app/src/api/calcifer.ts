@@ -3892,7 +3892,7 @@ native_rewriter?: ToolRewriter | null,
  */
 role?: ToolRole,
 /**
- * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+ * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `text_tool`).
  */
 category?: string,
 /**

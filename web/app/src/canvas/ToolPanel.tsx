@@ -51,10 +51,11 @@ function ToolRow({ entry, tool, label, top, onPlace }: { entry: PaletteEntry; to
 /** An operation of several tools opens to them; one of a single tool is that tool, called what the operation is, with nothing to open (Paul, 11-16:
  *  "why do I have a video timeline tool, section, for just one node"); one of none says there's none. */
 function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open: boolean; toggle(): void; onPlace?: (tool: Tool) => void }) {
+  const makes = entry.label.replace(/ Tools$/, "")
   if (entry.variants.length === 1) return <ToolRow entry={entry} tool={entry.variants[0]} label={entry.label} top onPlace={onPlace} />
   return (
     <li className="tool-group" data-entry={entry.key} data-kind={entry.makes}>
-      <button type="button" className="tool tool-category" data-operation={entry.key} data-kind={entry.makes} aria-expanded={open} aria-disabled={!entry.variants.length} disabled={!entry.variants.length} title={entry.variants.length ? `Choose ${indefiniteArticle(entry.label)} ${entry.label} tool` : `No ${entry.label} tool available`} onClick={toggle}>
+      <button type="button" className="tool tool-category" data-operation={entry.key} data-kind={entry.makes} aria-expanded={open} aria-disabled={!entry.variants.length} disabled={!entry.variants.length} title={entry.variants.length ? `Choose ${indefiniteArticle(makes)} ${makes} tool` : `No ${makes} tool available`} onClick={toggle}>
         <b>{entry.label}</b>
         <m.span className="tool-chevron" aria-hidden="true" animate={{ rotate: open ? 90 : 0 }} transition={{ duration: 0.2, ease: EASE }}>
           <Icon name="forward" />

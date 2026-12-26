@@ -110,6 +110,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_tool("Caption", "caption")
+        // A chat describes a picture when it's asked to. A box that is one already goes on.
+        .with_hidden_in_palette(true)
         .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
     entrypoint_spec::<WriteInput>(OutputKind::Text)
