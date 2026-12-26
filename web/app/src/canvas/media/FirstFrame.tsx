@@ -13,6 +13,8 @@ export class FirstFrames {
   private unread = new Set<string>()
   private wanted: string[] = []
   private reading?: { path: string; stop(): void }
+  /** The player of the one shown has drawn. */
+  private drew = false
 
   constructor(private transport: Pick<Transport, "media">) {}
 
@@ -22,14 +24,22 @@ export class FirstFrames {
 
   /** `path` is shown, `beside` it these, the likeliest first. */
   want(path: string, beside: string[]) {
+    if (this.wanted[0] !== path) {
+      // The one stepped to loads alone: its player comes first.
+      this.reading?.stop()
+      this.drew = false
+    }
     this.wanted = [path, ...beside]
     for (const held of this.held.keys()) if (!this.wanted.includes(held)) this.held.delete(held)
     if (this.reading && !this.wanted.includes(this.reading.path)) this.reading.stop()
+    // A take that landed beside the one shown.
+    if (this.drew) this.next()
   }
 
   /** The player of `path` has drawn. */
   drawn(path: string, video: HTMLVideoElement) {
     if (this.wanted[0] !== path) return
+    this.drew = true
     if (!video.currentTime) this.keep(path, video)
     this.next()
   }

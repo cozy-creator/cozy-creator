@@ -341,9 +341,9 @@ export function addLora(store: ReturnType<typeof useCanvasStore>, name: string, 
   const edit = store.newStep(`Added a LoRA to ${name}`, [name])
   put(edit)
   void store.modelDetail(model).then((detail) => {
-    const now = (id && store.nameOfId(id)) ?? name
-    // Taken off meanwhile, by Undo or by hand: it brings nothing.
-    if (!store.active || !lorasOn(store, now).includes(identityOf(model))) return
+    const now = id ? store.nameOfId(id) : name
+    // Its box is gone, or it was taken off meanwhile, by Undo or by hand: it brings nothing.
+    if (!store.active || !now || !lorasOn(store, now).includes(identityOf(model))) return
     const words = withTriggers(store, now, added(detail.triggers ?? []))
     if (Object.keys(words).length) store.putOn(now, words, edit)
   }, () => {})

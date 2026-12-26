@@ -702,8 +702,10 @@ export async function connect(): Promise<Boot> {
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {
     if (id) protectProjectView(id, true)
     if (state === "unlocked") { outbox.allowProject(id); return }
-    if (id) retireProject(id)
-    else privateViewEpoch.set(privateViewEpoch.get() + 1)
+    if (id) return retireProject(id)
+    // The connection was gone, and nothing is known of any project since: their pictures are asked for again.
+    forgetPictures()
+    privateViewEpoch.set(privateViewEpoch.get() + 1)
   }, true)
   // Before a lock, a storage change or a stop closes a project, Calcifer asks for what its pages typed of it: this tab writes its own now
   // and, once each is answered, says so. One that can't be written says why in its box; the project closes all the same.
