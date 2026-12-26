@@ -1897,7 +1897,7 @@ impl LiveExecBackend {
     }
 
     /// Whether the weights that steps from `step` on have read stay where they are when another, which reads `needed`,
-    /// takes `bytes` beside them. `prepare` lets those go first that were unread longest.
+    /// takes `bytes` beside them. `prepare` lets those go first that are needed last.
     pub(crate) fn weights_stay_beside(&self, bytes: u64, step: u64, needed: &BTreeSet<WeightKey>) -> bool {
         let lacking = self.beyond_limit(bytes);
         if !self.retain_pinned_within_budget || lacking == 0 {
@@ -2118,7 +2118,7 @@ impl LiveExecBackend {
 
     /// Live state in host memory would cross the bus at every step. So as long as the GPU has no `len` bytes for what
     /// `make` does, others leave first: idle tensors, then the working memory and the graphs that the next step makes
-    /// again, then weights, unread longest first, and last what other running requests keep. `in_use` stays.
+    /// again, then weights, those needed last first, and last what other running requests keep. `in_use` stays.
     fn making_room<T>(
         &mut self,
         len: u64,
@@ -2160,7 +2160,7 @@ impl LiveExecBackend {
         }
     }
 
-    /// Weights leave, unread longest first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
+    /// Weights leave, those needed last first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
     fn idle_weights_leave(&mut self, bytes: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_ref() {
@@ -12532,7 +12532,7 @@ impl LiveExecBackend {
             }
         }
 
-        // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, unread longest first;
+        // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, those needed last first;
         //    without cross-plan retention all of them do (#5331).
         let victims = match retains {
             true => state.pinned.idle_victims(lacking, |key| required_pinned.contains_key(key)),
