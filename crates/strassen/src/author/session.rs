@@ -1287,12 +1287,13 @@ impl AuthorSession {
     }
 
     /// What the expert slots were chosen for; everything if they are fixed, or there are none. Asked before each step:
-    /// while layers are streamed nothing is, so that the experts come back as soon as they fit.
+    /// while layers are streamed nothing is, so that the experts come back as soon as they fit. With slots nothing is now
+    /// and then, so that they come back within an answer that is long enough for it.
     pub(crate) fn expert_fitted(&self, step: GraphFingerprint) -> ExpertFitted {
         let (fit, fixed) = (&self.expert_fit, self.expert_slots_are_fixed());
         let current = fit.weights == self.weights_revision_pair();
         let counted = |it: bool| fixed || (current && it);
-        let stays = fit.resident || fit.layers.is_empty();
+        let stays = fit.layers.is_empty() || fit.resident && !fit.is_due();
         ExpertFitted { step: counted(stays && fit.seen.contains(&step)), draft_head: counted(fit.draft_head) }
     }
 
@@ -1306,10 +1307,12 @@ impl AuthorSession {
             self.expert_fit = ExpertFit::of(Vec::new(), weights);
         }
         self.expert_fit.loaded = loaded;
+        let mut only_due = self.expert_fit.is_due() && state <= self.expert_fit.state();
         for &(graph, draft_head) in steps {
             if self.expert_fit.seen.contains(&graph.fingerprint) {
                 continue;
             }
+            only_due = false;
             // Another model in the same session.
             let mut layers = if draft_head { Vec::new() } else { graph.expert_layers() };
             // Adapters are merged on the card, so adapted experts can't come from RAM.
@@ -1340,6 +1343,8 @@ impl AuthorSession {
         }
         if fit.can_come_back(limits, state) {
             fit.copied = self.backend.expert_bytes_copied(&fit.layers);
+        } else if only_due {
+            return Ok(false);
         }
         let changed = fit.choose(limits, state, |layers| self.backend.has_ram_for_experts(layers));
         if changed {
