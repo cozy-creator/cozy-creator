@@ -61,7 +61,7 @@ with sync_playwright() as pw:
         return g.at(name)
     def dbl(name): at = found(name); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(2200)
     def ns(): return g.js(f"() => {names}")
-    def text(sel="body"): return g.js("(s) => document.querySelector(s)?.innerText ?? ''", sel)
+    def text(sel="body"): return g.js("(s) => (document.querySelector(s)?.innerText ?? '').replace(/cozy1-[0-9a-f-]+/g, 'cozy1-…')", sel)
     def writes(n): return [(r["m"], r["u"].split("?")[0].split("/", 3)[-1][-60:], r["body"]) for r in g.reqs[n:] if r["m"] not in ("GET", "HEAD") and not r["u"].split("?")[0].endswith(("/vault", "/focus", "/held", "/estimate", "/read"))]
     def part(f):
         say("--", f.__name__); 

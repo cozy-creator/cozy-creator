@@ -152,10 +152,11 @@ class Page:
         if ready: s.ready()
     def ready(s, ms=60000):
         at = s.until("window.__i()?.resources().graphics?.state === 'ready' && window.__i().names().length > 0 && window.__i().idleNow()", ms)
-        if not at: say("!! canvas not ready", s.p.url, s.js("() => document.body.innerText.slice(0, 400)"), s.bad[:5], [(r["u"][:80], r.get("status")) for r in s.reqs if r.get("status", 0) >= 400][:8])
+        if not at: say("!! canvas not ready", s.p.url, s.js("() => document.body.innerText.replace(/cozy1-[0-9a-f-]+/g, 'cozy1-…').slice(0, 400)"), s.bad[:5], [(r["u"][:80], r.get("status")) for r in s.reqs if r.get("status", 0) >= 400][:8])
         return at
     def at(s, name, part="body"): return s.js("([n, p]) => window.__i().pointFor(n, p)", [name, part])
     def shot(s, name, w=900):
+        if s.js("() => /cozy1-[0-9a-f]/.test(document.body?.innerText ?? '')"): return say("no screenshot of", name, "as it shows a recovery secret")
         im = Image.open(io.BytesIO(s.p.screenshot(type="jpeg", quality=70))); im.thumbnail((w, w)); send(im, name)
     def do(s, name, act, shown, after=600, kind=None, ms=20000, quiet=False, roi=None):
         """One thing a person does: from its last input event until `shown` holds and until the screen last changed, with what it cost."""
