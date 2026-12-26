@@ -135,6 +135,11 @@ impl AuthorError {
         }
     }
 
+    /// Whether RAM was short, not the card.
+    pub(crate) fn lacks_ram(&self) -> bool {
+        matches!(self, Self::Exec(err) if err.lacks_ram())
+    }
+
     /// Returns `true` when this error represents a recoverable GPU VRAM exhaustion condition
     /// (preserving typed OOM recovery for tiled VAE decode retries inside pure `#[entrypoint]`s).
     pub fn is_oom(&self) -> bool {

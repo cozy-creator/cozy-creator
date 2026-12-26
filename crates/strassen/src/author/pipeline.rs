@@ -534,6 +534,7 @@ mod streaming_policy_tests {
             growing: Default::default(),
             outputs: Vec::new(),
             leaving: Default::default(),
+            travels: Default::default(),
             beside: 0,
             states: Vec::new(),
             nodes: Vec::new(),
