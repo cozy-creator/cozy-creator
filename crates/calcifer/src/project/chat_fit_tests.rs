@@ -309,6 +309,13 @@ impl Chat {
         store.unsettled().unwrap().iter().filter_map(|id| store.run(id.as_str()).unwrap()).collect()
     }
 
+    /// Run `id` has begun there, and says its first words.
+    async fn writes(&self, id: &RunId) {
+        assert!(follow_tests::begin(&self.api.calcifer, id, "running"));
+        follow_tests::say(&self.api.calcifer, id, &[(false, "The person")], None).await;
+        self.till("its first words", |chat| chat.api.calcifer.run_now(id).unwrap().text.iter().any(|text| !text.text.is_empty())).await;
+    }
+
     /// Whether run `id` is asked to stop.
     fn stopping(&self, id: &RunId) -> bool {
         self.api.calcifer.run_now(id).unwrap().cancel_requested
@@ -401,7 +408,7 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
         let runs = chat.runs().await;
         assert_eq!((runs.len(), runs[0].spec.priority), (1, v1::Priority::Batch));
         let behind = runs[0].id.clone();
-        assert!(follow_tests::begin(&chat.api.calcifer, &behind, "preparing"));
+        chat.writes(&behind).await;
 
         chat.sends("chat", "RECALL", Some(7), 1).await;
         chat.till("an answer meanwhile", |chat| chat.newest("chat") == 8 && chat.rests()).await;
@@ -442,7 +449,7 @@ fn past_its_target_a_chat_that_fits_is_answered_at_once() {
         let shown = chat.shown("chat").await;
         assert!(shown.iter().all(|(_, _, _, summary, failure)| summary.is_none() && failure.is_none()));
         assert_eq!((shown[8].2.as_str(), chat.model.heard().pop().unwrap().messages().len()), (FACTS, 16));
-        chat.till("its summary's run", |chat| chat.keyed_now("compact-") == 1).await;
+        chat.till("its summary's run", |chat| super::chat_fit::sums_now(&chat.project, &chat.project.folder.walk_now().unwrap()).values().flatten().any(|sum| sum.run.is_some())).await;
         let (sums, runs) = (chat.row("chat").await.sums, chat.runs().await);
         assert_eq!((sums.len(), &sums[0].answer, runs.len(), runs[0].spec.priority), (1, &chat.id_of(7), 1, v1::Priority::Batch));
 
@@ -466,7 +473,7 @@ fn a_summary_makes_way_for_other_runs() {
         chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
         chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
         let summary = chat.runs().await[0].id.clone();
-        assert!(follow_tests::begin(&chat.api.calcifer, &summary, "running"));
+        chat.writes(&summary).await;
         chat.sends("other", "HOLD on", None, 1).await;
         chat.till("the other run", |chat| chat.keyed_now("") == 9).await;
         let other = chat.runs().await.into_iter().find(|run| run.spec.payload.as_ref().unwrap().get().contains("HOLD")).unwrap();
@@ -591,6 +598,37 @@ fn a_chat_longer_than_fits_its_card_goes_on() {
         let response: Value = chat.http.post(format!("{}/responses", app(&chat).await)).json(&json!({"model": SMALL, "input": input})).send().await.unwrap().json().await.unwrap();
         assert_eq!((&response["status"], kinds(&response)), (&json!("completed"), vec!["message"]), "{response}");
         assert!(read(chat.model.heard().last().unwrap()) > 4_096);
+        chat.down().await;
+    });
+}
+
+/// Until its first word a summary made ahead of time makes way for whatever someone waits for on its machine: both would read a whole
+/// conversation side by side, each half as fast. It's asked for again once that's answered, and one that writes goes on beside a question.
+#[test]
+fn a_summary_makes_way_for_a_question_until_its_first_word() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        chat.talks(5).await;
+        chat.model.sums(Sums::Later);
+        chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
+        chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
+        let reads = chat.runs().await[0].id.clone();
+        assert!(follow_tests::begin(&chat.api.calcifer, &reads, "running"));
+
+        chat.sends("chat", "HOLD on. RECALL", Some(7), 1).await;
+        chat.till("the summary to be called off", |chat| chat.stopping(&reads)).await;
+        chat.api.calcifer.ended_here(&reads, Err(Error::new(Kind::Conflict, "canceled", "It was canceled.")));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((chat.runs().await.len(), chat.keyed_now("compact-"), chat.newest("chat")), (1, 1, 7), "only the question goes on");
+        *chat.model.holds.lock().unwrap() = false;
+        chat.till("its answer, then the summary again", |chat| chat.newest("chat") == 8 && chat.rests() && chat.keyed_now("compact-") == 2).await;
+        assert_eq!(chat.shown("chat").await.pop().unwrap().2, FACTS);
+
+        let writes = chat.runs().await[0].id.clone();
+        chat.writes(&writes).await;
+        chat.sends("chat", "RECALL", Some(8), 1).await;
+        chat.till("an answer beside it", |chat| chat.newest("chat") == 9 && chat.rests()).await;
+        assert!(!chat.stopping(&writes) && chat.keyed_now("compact-") == 2);
         chat.down().await;
     });
 }
