@@ -1533,6 +1533,7 @@ pub(crate) struct Seen {
     /// Set once a counted stage reaches completion (`done >= 1.0`), distinguishing post-work
     /// epilogue stages (e.g. `decoding`) from pre-work stages (e.g. `encoding prompt`).
     counted_stage_done: bool,
+    pub(crate) times: crate::stage_times::StageTimes,
 }
 
 /// The overall share short of the run's end: only its end is done.
@@ -1684,7 +1685,9 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     // `advance` is the attempt's monotone position in completed units (Runtime
     // `Telemetry`); a zero one is telemetry, not work.
     seen.completed = seen.completed.max(seen.before.saturating_add(frame.advance));
-    let mut payload = json!({"stage": frame.stage.chars().take(STAGE_CHARS).collect::<String>(), "step_ms": frame.step_ms.unwrap_or(0.0)});
+    let stage = frame.stage.chars().take(STAGE_CHARS).collect::<String>();
+    seen.times.saw(&stage, frame, crate::machine::lifecycle::now_ms() as u64);
+    let mut payload = json!({"stage": stage, "step_ms": frame.step_ms.unwrap_or(0.0)});
     // A count of bytes (the Runtime's `loading <component>`) is bytes: a rate and a time left, never steps (cl-921).
     let bytes = frame.unit == BYTES;
     for (name, value) in [

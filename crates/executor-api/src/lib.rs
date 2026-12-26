@@ -1332,10 +1332,7 @@ pub struct Frame {
     /// `start`: the executor's legs, `[[name, ms], ...]`; read leniently.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub stages: Value,
-    /// `invoke`: the executor's stage and step tracks, its ranks' execution records and its
-    /// observation tail; read leniently, kept as the run's measurements.
-    #[serde(skip_serializing_if = "Value::is_null")]
-    pub attribution: Value,
+    /// `invoke`: its ranks' execution records and its observation tail; read leniently, kept as the run's measurements.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub execution: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
