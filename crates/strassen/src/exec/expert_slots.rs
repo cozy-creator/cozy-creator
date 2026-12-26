@@ -181,7 +181,7 @@ const BESIDE_BYTES: u64 = 640 << 20;
 pub(crate) struct ExpertFitted {
     /// A step of this kind, and its layers aren't streamed.
     pub step: bool,
-    /// Whether to ask in a short step if experts come back from slots.
+    /// Whether to ask in a step of an answer if experts come back from slots.
     pub due: bool,
     pub draft_head: bool,
 }

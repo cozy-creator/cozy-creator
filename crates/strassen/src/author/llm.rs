@@ -6447,6 +6447,8 @@ struct Step<'a, 'r> {
     room: usize,
     /// How many tokens the next step reads, where that is known.
     next: Option<usize>,
+    /// Whether it reads a prompt, so that nobody has seen a word of the answer yet.
+    prompt: bool,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
     logits: bool,
@@ -6912,8 +6914,7 @@ fn fit_experts<'r>(
         host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>());
     }
     let counted = host.expert_fit(recorded.graph.fingerprint);
-    // Not while a prompt is read: that would hold up the first word.
-    if more == 0 && counted.step && !(counted.due && step.ids.len() <= SHORT_STEP) {
+    if more == 0 && counted.step && !(counted.due && !step.prompt) {
         return Ok(false);
     }
     let first_drafted = step.hidden && !counted.draft_head && model.draft.is_some();
@@ -7375,6 +7376,7 @@ fn head_reads<'r>(
             cursor: step.cursor + skip,
             room: step.room,
             next: step.next,
+            prompt: step.prompt,
             media: step.media,
             carry: Some(&carry),
             ..Step::default()
@@ -8293,6 +8295,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let want = Step {
                             room,
                             next,
+                            prompt: true,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             round_cost: drafting.then_some(round_cost),
