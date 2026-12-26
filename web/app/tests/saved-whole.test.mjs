@@ -8,13 +8,12 @@ globalThis.window = globalThis.document = { visibilityState: "visible", addEvent
 for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
 for (const kind of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, kind, { value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true })
 
-let vite, CanvasStore, mergeValue, removeRaw, nextProjectOrder
+let vite, CanvasStore, mergeValue, removeRaw
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
   ;({ mergeValue } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ removeRaw } = await vite.ssrLoadModule("/src/canvas/character/edit.ts"))
-  ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
 })
 after(() => vite.close())
 
@@ -65,16 +64,16 @@ const tick = () => new Promise((done) => setImmediate(done))
 /** A page that read box `name` with `fields` at `h1`, the saves it queued, and what it sent. */
 const page = (name, kind, fields) => {
   const queue = [], sent = []
+  let revision = 1
   const client = { patchAsset: (_project, _name, body) => new Promise((answer) => sent.push({ body: structuredClone(body), answer })) }
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
   store.attach(new Proxy({}, { get: () => () => undefined }))
-  store.ports = { ...store.ports, readAgain() {}, readWhole() {}, onFirstRead() {} }
+  store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
   store.applyCanvas({ [name]: { x: 0, y: 0 } })
-  const wholeBegan = nextProjectOrder()
   const row = (etag, fields) => ({ name, kind, etag, versions: 0, prefixes: [], takes: [], making: [], fields })
-  store.applyState({ id: "p", name: "p", assets: [row("e1", fields)], queue: [], entities: [], heads: ["h1"], began: wholeBegan, wholeBegan })
+  store.applyState({ id: "p", name: "p", assets: [row("e1", fields)], queue: [], entities: [], heads: ["h1"], seq: 1 })
   /** The box as an event says it, at `heads`. */
-  const news = (heads, fields) => store.applyState({ id: "p", name: "p", assets: [row(heads, fields)], queue: [], entities: [], heads: ["h1"], headsOf: { [name]: [heads] }, began: nextProjectOrder(), wholeBegan })
+  const news = (heads, fields) => store.applyState({ id: "p", name: "p", assets: [row(heads, fields)], queue: [], entities: [], heads: ["h1"], headsOf: { [name]: [heads] }, seq: 1, seqOf: { [name]: ++revision } })
   return { store, queue, sent, news }
 }
 
@@ -139,4 +138,14 @@ it("leaves the newest standing as the page goes with a save on its way", async (
   void store.setFields("hero", { character: hero("<n1>"), aspect_ratio: "1:1" })
   store.leaving()
   assert.deepEqual(sent.at(-1).body, { fields: { character: hero("<n1>"), aspect_ratio: "1:1" } })
+})
+
+it("saves by the heads read last, though the box says the same as before", async () => {
+  const { store, queue, sent } = page("hero", "image", { aspect_ratio: "1:1" })
+  // Put back from an older copy, the project has none of the heads from before: Calcifer would refuse words typed on them.
+  store.applyState({ ...store.state, heads: ["h9"], seq: 9 })
+  void store.setFields("hero", { aspect_ratio: "16:9" })
+  queue.shift().send(undefined, { action: "one" })
+  await tick()
+  assert.deepEqual(sent[0].body.made_on, { aspect_ratio: ["h9"] })
 })

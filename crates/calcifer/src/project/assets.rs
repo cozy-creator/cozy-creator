@@ -469,7 +469,7 @@ pub(super) async fn read_many(State(api): State<Arc<Api>>, Path(id): Path<String
     let model = model::of(&api, &project).await.map_err(Refusal)?;
     let (found, gone): (Vec<_>, Vec<_>) = asked.names.into_iter().map(|name| (model.doc.find(&name), name)).partition(|(i, _)| i.is_some());
     let is: Vec<usize> = found.iter().filter_map(|(i, _)| *i).collect();
-    Ok(Json(AssetsRead { found: model.rows_of(&project, &is), gone: gone.into_iter().map(|(_, name)| name).collect(), heads: model.heads(), covered }))
+    Ok(Json(AssetsRead { found: model.rows_of(&project, &is), gone: gone.into_iter().map(|(_, name)| name).collect(), heads: model.heads(), seq: model.seq(), covered }))
 }
 
 #[derive(Deserialize)]

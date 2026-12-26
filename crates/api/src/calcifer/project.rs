@@ -502,6 +502,10 @@ pub struct State {
     /// The project document's heads its boxes were read at: what words typed on them were typed on (`AssetPatch.typed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heads: Vec<String>,
+    /// The project's revision its boxes were read at: one more with each commit, whoever made it. What's said of a box at a lower one is older.
+    /// The answer to a write says in `Cozy-Revision` which revision has it.
+    #[serde(default)]
+    pub seq: u64,
     /// What is running and what is queued, in the order it goes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<Queued>,
@@ -1112,6 +1116,9 @@ pub struct AssetsRead {
     /// The project document's heads they were read at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heads: Vec<String>,
+    /// The project's revision they were read at, as a project's `seq`.
+    #[serde(default)]
+    pub seq: u64,
     /// These boxes are at least as new as this event; what a later one says of them is newer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered: Option<super::ProjectEventCursor>,

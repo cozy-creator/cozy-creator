@@ -1,5 +1,5 @@
 import type { Card } from "../../api/calcifer"
-import type { MutationSeq, PoseOverlay } from "./types"
+import type { PoseOverlay } from "./types"
 
 export const samePlace = (a: { x: number; y: number }, b: { x: number; y: number }): boolean =>
   Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01
@@ -68,7 +68,6 @@ export function queueMovePose(
     baseCanvasSeq,
     edits,
     stage: "queued",
-    ackSeq: null,
   }
 }
 
@@ -82,7 +81,6 @@ export function ackMovePose(
   opts: {
     sentTarget: Card
     sentEdits: ReadonlySet<string>
-    ackSeq: MutationSeq
     ackAt: number
     ackCanvasSeq?: number
     keptRow?: Card | null
@@ -99,7 +97,6 @@ export function ackMovePose(
         ...pose,
         stage: "acked",
         edits: new Set(),
-        ackSeq: opts.ackSeq,
         ackAt: opts.ackAt,
         ackCanvasSeq: opts.ackCanvasSeq,
       },
