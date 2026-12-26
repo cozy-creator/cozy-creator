@@ -27,6 +27,9 @@ struct Ask {
 struct Divided {
     same: Value,
     segments: Vec<Words>,
+    /// What the person should know of these words.
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,11 +112,11 @@ pub(super) async fn divide_shot(
     };
     let said = Box::pin(vlm::run_json_call(&api, place, DIVIDE, input)).await.map_err(Refusal)?;
     let answer = |why: String| Refusal(Error::new(Kind::Internal, "shot_divided", why));
-    let Divided { same, segments } = serde_json::from_value(said).map_err(|error| answer(format!("The division can't be read: {error}")))?;
+    let Divided { same, segments, warnings } = serde_json::from_value(said).map_err(|error| answer(format!("The division can't be read: {error}")))?;
     if segments.len() != ends.len() {
         return Err(answer(format!("The shot was divided into {} segments, not {}.", segments.len(), ends.len())));
     }
     let segments: Vec<Value> = std::iter::once(&0).chain(&ends).zip(&ends).zip(segments)
         .map(|((start, end), said)| json!({"start": from + start, "end": from + end, "prompt": said.happens, "ends": said.ends})).collect();
-    Ok(Json(json!({"same": same, "segments": segments})))
+    Ok(Json(json!({"same": same, "segments": segments, "warnings": warnings})))
 }

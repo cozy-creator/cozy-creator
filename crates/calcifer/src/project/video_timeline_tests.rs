@@ -126,14 +126,14 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
         let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
         let same = json!({"look": "Photorealistic film.", "people": ["<Performer>"], "place": "A quay.", "light": "", "camera": "", "sound": "", "music": ""});
         let segments: Vec<Value> = (1..=5).map(|n| json!({"happens": format!("Part {n}."), "ends": format!("End {n}.")})).collect();
-        let result = json!({"status": "succeeded", "result": {"same": same, "segments": segments}});
+        let result = json!({"status": "succeeded", "result": {"same": same, "segments": segments, "warnings": ["A line is lost."]}});
         store.mark_sent(run.id.as_str(), "rental").unwrap();
         store.accept(run.id.as_str(), "rental", &serde_json::from_value(json!({"id": run.id, "number": 1, "state": "running"})).unwrap()).unwrap();
         store.settle(run.id.as_str(), &serde_json::from_value(result).unwrap(), 1).unwrap();
         let ended = api.calcifer.record(&store.run(run.id.as_str()).unwrap().unwrap()).unwrap();
         api.calcifer.publish(&run.id, vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }]);
         let said = tokio::time::timeout(Duration::from_secs(60), asking).await.unwrap().unwrap().unwrap_or_else(|refused| panic!("{:?}", refused.0)).0;
-        assert_eq!(said["same"], same);
+        assert_eq!((&said["same"], &said["warnings"]), (&same, &json!(["A line is lost."])));
         let parts: Vec<_> = said["segments"].as_array().unwrap().iter().map(|part| (part["start"].as_u64().unwrap(), part["end"].as_u64().unwrap())).collect();
         assert_eq!(parts, [(120, 414), (414, 703), (703, 992), (992, 1281), (1281, 1560)]);
         assert_eq!((&said["segments"][4]["prompt"], &said["segments"][4]["ends"]), (&json!("Part 5."), &json!("End 5.")));

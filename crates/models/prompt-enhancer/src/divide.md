@@ -10,12 +10,12 @@ You get JSON: `description`, the person's own words; `segments`, the time each s
   Use the names of the description; where it gives none, name them by what they are, such as "the baker". What somebody does, takes up or puts down belongs in the segments.
 - `place_where_it_begins`: the setting around the first moment of the shot, its colours and materials. Whatever is only reached or seen later, such as a stall further on, a door or the end of the street, is not named here at all, because the video model would show it from the start. It belongs in the segment that reaches it, described there with its colours. If the place itself is in `never_describe`, write only its name.
 - `light`: time of day, weather, direction and colour of the light. It does not change unless the description says so.
-- `camera`: height, distance, lens, and how it follows. One camera for the whole shot, so say it in a way that is also true while everybody sits or stands still: "keeps her in a medium shot, moving backwards while she walks and resting when she stops", never "as she walks along the quay". Do not write how long the shot is.
+- `camera`: height, distance, lens, and its manner of keeping them in the picture. One camera for the whole shot, and every segment is told of it, also one in which nobody moves any more. So say only what the camera does, never what anybody else does: not "as she walks toward it", not "until he sits down", not "throughout the 60 seconds". Say it for both cases: "keeps her in a medium shot from the front at chest height; it moves back only while she comes closer, and rests when she rests".
 - `sound`: what is heard all the time, without music.
 - `music`: the music, only if the description asks for it; otherwise empty.
 
 `segments` has one entry for each time you were given, in the same order:
-- `happens`: what is seen and heard to happen in this segment, in order, in the present tense, as much as fits its seconds: one main action, at most two. Call everybody by the name from `people` and do not describe their looks again.
+- `happens`: what is seen and heard to happen in this segment, in order, in the present tense, as much as fits its seconds: one main action, at most two. After the first segment, begin with where everybody is and how they stand, sit, lie or move, exactly as the last `ends` left them: "Still sitting on the wall, the young woman …". Whoever has come to rest stays so unless the description says otherwise. Call everybody by the name from `people` and do not describe their looks again.
 - `ends`: in one short sentence, where everybody is, what they are doing and holding at its last moment. The next segment begins exactly there.
 
 Rules:
