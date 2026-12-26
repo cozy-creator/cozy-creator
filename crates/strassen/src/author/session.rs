@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,8 @@ pub struct CompiledForward {
     pub(crate) ladder: PlanLadder,
     pub(crate) used_slots: BTreeSet<String>,
     target: TargetInfo,
+    /// The room these plans were chosen for. With less a step goes in more groups of heads, and with more in fewer.
+    room: Range<u64>,
 }
 
 fn graph_used_slots(graph: &OpGraph) -> BTreeSet<String> {
@@ -1953,29 +1956,37 @@ impl AuthorSession {
         self.sync_store_if_mutated();
         let target = self.target();
         let key = self.executable_key(graph);
-        if let Some(hit) = self.plan_cache.get(&key) {
+        if let Some(hit) = self.plan_cache.get(&key)
+            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_beside(graph)))
+        {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
         } else {
-            let ladder = self.plans_that_fit(graph)?;
+            let (ladder, room) = self.plans_that_fit(graph)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
                 ladder,
                 target,
+                room,
             });
+            self.fits.remove(&key);
             self.plan_cache.insert(key.clone(), Arc::clone(&c));
             self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
             Ok((c, false, key))
         }
     }
 
-    /// The plans of `graph`: whole wherever that fits, and else with its attention in the fewest groups of heads with
-    /// which it does.
-    fn plans_that_fit(&self, graph: &OpGraph) -> Result<PlanLadder, PlanError> {
-        let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
-        // Beside the step the card holds the run's tensors, and what the step gives out.
+    /// What a step of `graph` may take: beside it the card holds the run's tensors, and what the step gives out.
+    fn room_beside(&self, graph: &OpGraph) -> u64 {
         let kept = self.backend.tensor_store().resident_tensor_bytes() + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
-        let room = self.backend.memory_limit().unwrap_or(u64::MAX).min(budget.effective_cap_bytes()).saturating_sub(kept);
+        self.backend.memory_limit().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept)
+    }
+
+    /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
+    /// which it does; and the room for which they are the right ones.
+    fn plans_that_fit(&self, graph: &OpGraph) -> Result<(PlanLadder, Range<u64>), PlanError> {
+        let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
+        let (room, mut chosen_for) = (self.room_beside(graph), 0..u64::MAX);
         let least = |plans: &Result<PlanLadder, PlanError>| match plans {
             Ok(ladder) => ladder.least_bytes().ok(),
             Err(PlanError::InfeasibleFloor { min_floor_bytes, .. }) => Some(*min_floor_bytes),
@@ -1983,16 +1994,20 @@ impl AuthorSession {
         };
         let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
         for groups in [2, 4, 8] {
-            let Some(needs) = least(&plans).filter(|&needs| needs > room) else { break };
+            let Some(needs) = least(&plans) else { break };
+            if needs <= room {
+                chosen_for.start = needs;
+                break;
+            }
             let Some(cut) = in_groups(graph, groups) else { break };
             tracing::info!(groups, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and its attention goes by groups of heads");
             let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, ..policy });
             // Less than the whole needs, and no refusal in place of plans that run.
             if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
-                plans = cut;
+                (plans, chosen_for.end) = (cut, needs);
             }
         }
-        plans
+        plans.map(|plans| (plans, chosen_for))
     }
 
     fn query_free_vram_bytes(&self) -> Option<u64> {
@@ -2709,6 +2724,41 @@ mod tests {
             assert_eq!(ran.1.streamed_bytes_h2d_last_run, 0, "every block stays");
             assert_eq!(session.drafting_cost(1.86), None);
         }
+    }
+
+    /// A step planned while the card was fuller isn't left in groups of heads once there's room for the whole, nor whole once
+    /// there isn't.
+    #[test]
+    fn a_step_is_planned_anew_when_the_room_for_it_changes() {
+        const ROWS: usize = 8192;
+        let store = Arc::new(CheckpointWeightStore::new());
+        for name in ["to_q", "to_k", "to_v", "to_out"] {
+            store.insert_f32("model", format!("{name}.weight"), [64, 64], &vec![0.0; 64 * 64]).unwrap();
+        }
+        let graph = Net::record(&[("x", TensorDesc::contiguous([ROWS, 64], crate::DType::F32))], &store, |net, xs| {
+            let normed = net.scale(xs[0], 2.0)?;
+            let split = |name: &str| net.reshape(net.linear(name, normed, 64)?, [1, ROWS, 8, 8]);
+            let params = crate::exec::graph::AttentionParams { heads: 8, kv_heads: 8, head_dim: 8, mask: crate::exec::graph::AttentionMask::Dense, scale: None };
+            let attended = net.attention(split("to_q")?, split("to_k")?, split("to_v")?, params)?;
+            net.linear("to_out", net.reshape(attended, [ROWS, 64])?, 64)
+        })
+        .unwrap();
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        session.rebind_weights(store);
+        let mut groups = |limit: Option<u64>| {
+            session.backend_mut().config_mut().oom_limit_bytes = limit;
+            let plans = session.resolve_compiled(&graph).unwrap().0;
+            let groups = plans.ladder.graph.nodes.iter().filter(|node| matches!(node.op, crate::exec::graph::OpKind::Attention(_))).count();
+            (groups, plans.room.clone(), session.plan_cache_misses())
+        };
+        let (whole, room, _) = groups(None);
+        assert_eq!((whole, room.end), (1, u64::MAX));
+        let made = (ROWS * 64 * 4) as u64;
+        let (in_two, room_of_two, planned) = groups(Some(room.start + made - 1));
+        assert_eq!((in_two, room_of_two.end, planned), (2, room.start, 2));
+        assert_eq!(groups(Some(room_of_two.start + made)), (2, room_of_two.clone(), 2), "there is just room for it still");
+        assert_eq!(groups(Some(room_of_two.start + made - 1)).0, 4);
+        assert_eq!(groups(Some(room.start + made)), (1, room, 4), "the whole fits again");
     }
 
     /// The other chat had to wait until this answer was finished, only for it to be faster.
