@@ -802,6 +802,29 @@ async fn a_run_says_that_it_waits_until_its_moved_project_is_opened() {
     off(&api).await;
 }
 
+/// Its project's folder moved, a run's journal can't be read where it was: its driver lets the project go, and doesn't ask for good.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_driver_that_can_t_read_its_moved_project_lets_it_go() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "lets-it-go");
+    let api = computer(temp.path());
+    working(&api, &root).await.unwrap();
+    let was = api.projects.open(&api, &root).unwrap();
+    let going = asked(&api, &root).await;
+    crate::lock(&api.calcifer.run_owners).insert(going.to_string(), Some(RunOwner::of(&was, &api.calcifer)));
+    let moved = root.with_file_name("elsewhere");
+    std::fs::rename(&root, &moved).unwrap();
+    let wake = Notify::new();
+    tokio::time::timeout(std::time::Duration::from_secs(30), api.calcifer.follow_to_end(&going, &wake)).await.unwrap();
+
+    assert_eq!(api.projects.open(&api, &moved).unwrap().id, "lets-it-go");
+    until(|| stands(&api, &moved, &going).0 == crate::store::State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!(stands(&api, &moved, &going).1.as_deref(), Some("invalid_source"));
+    off(&api).await;
+}
+
 const KILLED: &str = "COZY_KILLED_CALCIFER_FIXTURE";
 
 /// `a_run_waits_for_a_project_held_as_it_opens`, up to the kill: its machine has had something of the project.

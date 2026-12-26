@@ -2851,6 +2851,7 @@ impl Calcifer {
                 Ok(Some(run)) => run,
                 Ok(None) => return,
                 Err(StoreError::Locked(code)) if code!="project_busy" => return,
+                Err(_) if self.waits_for_folder(id) => return,
                 Err(e) => {
                     warn!(run = %id, "{e}");
                     pause.wait(wake, None).await;
