@@ -149,11 +149,12 @@ pub enum InferenceProfile {
     /// Fast profile: per-`ArchClass` dense (`Int8Mma` on `MmaSync`, `Cudnn` on datacenter
     /// `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN) and H3 Sol `4+4` (Turbo)
     /// / `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, with exact 16-bit outlier
-    /// layers and consumer INT8 H3 Video VAE.
+    /// layers and consumer INT8 H3 Video VAE. Image models thin what is flat in several references: a plain wall's colour and small
+    /// writing may change.
     Fast,
     /// Opt-in aggressive profile: tighter H3 Sol window (`2+6` Turbo / `6+24` Regular / `0+all`
     /// `tau = 1.75` Regenerate-2K) and per-`ArchClass` 8-bit dense on image DiTs — strictly zero
-    /// 4-bit attention defaults.
+    /// 4-bit attention defaults. References are thinned more than in `Fast`.
     Aggressive,
 }
 
@@ -372,6 +373,15 @@ impl AttentionTable {
     const EXACT_OUTLIERS_NONE: &'static [usize] = &[];
     const EXACT_OUTLIERS_BLOCK0: &'static [usize] = &[0];
 
+    /// What the dense steps of a model with Sol attention compute with, unless a request pins something else.
+    pub const fn dense_step_backend(profile: InferenceProfile, arch_class: ArchClass) -> AttentionBackend {
+        match (profile, arch_class) {
+            (InferenceProfile::Exact | InferenceProfile::Quality, _) => AttentionBackend::Auto,
+            (_, ArchClass::Wgmma | ArchClass::Tcgen05) => AttentionBackend::Cudnn,
+            (_, ArchClass::MmaSync) => arch_class.dense_8bit_backend(),
+        }
+    }
+
     /// Look up the canonical attention configuration for a caller-supplied
     /// [`SparseAttentionSchedule`] under `(profile, arch_class)`.
     #[inline]
@@ -393,10 +403,7 @@ impl AttentionTable {
                 outlier_layers: Self::EXACT_OUTLIERS_NONE,
             };
         }
-        let dense_backend = match arch_class {
-            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn,
-            ArchClass::MmaSync => arch_class.dense_8bit_backend(),
-        };
+        let dense_backend = Self::dense_step_backend(profile, arch_class);
         AttentionTableEntry {
             workload: ModelWorkload::VideoDit,
             profile,

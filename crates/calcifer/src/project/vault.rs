@@ -332,6 +332,9 @@ struct Session {
     active_ms: i64,
     began_ms: i64,
     closing: bool,
+    /// The runs its lock didn't wait for, by machine: another machine is told as its scope is locked there, and `local` ends them once
+    /// the view is gone (`Machines::pay_owed`).
+    let_go: BTreeMap<String, Vec<String>>,
     readable: Arc<AtomicBool>,
     runtime: PathBuf,
     record_path: Option<PathBuf>,
@@ -723,7 +726,16 @@ pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], 
 /// Computes `(machine_name, scope_id_W)` pairs ONLY for live own remote machines (`Trust::Own`)
 /// that actually unlocked/used this project's scope, right before session keys are dropped on lock.
 /// Never sends scope IDs to unrelated peers or machines that never touched the project.
-fn worker_scope_targets_for_session(machines: &crate::machines::Machines, session: &Session) -> Vec<(String, String)> {
+/// A project's scope on a machine that holds it.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteScope {
+    pub machine: String,
+    pub scope: String,
+    /// The runs there that its lock didn't wait for, by the names they were sent under.
+    pub cancel: Vec<String>,
+}
+
+fn worker_scope_targets_for_session(machines: &crate::machines::Machines, session: &Session) -> Vec<RemoteScope> {
     if session.unlocked_remote_scopes.is_empty() {
         return Vec::new();
     }
@@ -731,14 +743,14 @@ fn worker_scope_targets_for_session(machines: &crate::machines::Machines, sessio
         .live_own_remote_machines()
         .into_iter()
         .filter_map(|(name, pin)| {
-            let scope_id = session.unlocked_remote_scopes.get(&pin)?.clone();
-            Some((name, scope_id))
+            let scope = session.unlocked_remote_scopes.get(&pin)?.clone();
+            Some(RemoteScope { cancel: session.let_go.get(&name).cloned().unwrap_or_default(), machine: name, scope })
         })
         .collect()
 }
 
-/// Every open project's scope on each machine that holds it, as (machine, scope).
-pub(crate) fn remote_scopes(machines: &crate::machines::Machines) -> Vec<(String, String)> {
+/// Every open project's scope on each machine that holds it.
+pub(crate) fn remote_scopes(machines: &crate::machines::Machines) -> Vec<RemoteScope> {
     let sessions: Vec<Held> = SESSIONS.lock().expect("vault sessions").values().cloned().collect();
     sessions.iter().flat_map(|session| worker_scope_targets_for_session(machines, &session.lock().expect("vault session"))).collect()
 }
@@ -746,7 +758,7 @@ pub(crate) fn remote_scopes(machines: &crate::machines::Machines) -> Vec<(String
 /// Bounded best-effort timeout when locking a project's remote worker vault scopes.
 pub(crate) const REMOTE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn lock_remote_project_scopes(api: &Api, targets: Vec<(String, String)>) {
+fn lock_remote_project_scopes(api: &Api, targets: Vec<RemoteScope>) {
     if targets.is_empty() {
         return;
     }
@@ -2222,6 +2234,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
         active_ms,
         began_ms,
         closing: false,
+        let_go: BTreeMap::new(),
         readable: Arc::new(AtomicBool::new(true)),
         runtime,
         record_path: Some(record_path),
@@ -2533,6 +2546,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
                 active_ms: effective_active_ms,
                 began_ms: record.began_ms,
                 closing: false,
+                let_go: BTreeMap::new(),
                 readable: Arc::new(AtomicBool::new(true)),
                 runtime: record.runtime.clone(),
                 record_path: Some(record_path),
@@ -2815,6 +2829,8 @@ pub(crate) async fn save_open() {
 
 /// What a lock says when `local` didn't answer it (cl-1064).
 const OWED_LINE: &str = "locked; local didn't answer, so its clean-up for this project runs when it next answers";
+/// What it says when a run on this computer hadn't stopped yet.
+const LEFT_LINE: &str = "locked; a run on this computer was in the middle of a step, so it was canceled and ends there by itself";
 /// What each project's last lock said of it, for the lock's answer.
 static OWED_SAID: LazyLock<Mutex<BTreeMap<PathBuf, String>>> = LazyLock::new(Mutex::default);
 
@@ -2824,24 +2840,44 @@ fn unanswered_seal() -> Error {
 }
 
 /// A lock's runs of the project on a `local` that doesn't answer (cl-1064): settled here as canceled. Whether it didn't answer.
-/// Its journal is read only for a project with runs going whose local doesn't answer: a lock whose local answers reads nothing more
-/// than it did (43969581564). Under the lock's own transition (`close`) the journal is read and written through it, as any other read
-/// of it by the transition's holder would wait on itself (cl-1259); outside it, its reads wait their turn on the project.
+/// Its journal is read only for a project with runs going. Under the lock's own transition (`close`) the journal is read and written
+/// through it, as any other read of it by the transition's holder would wait on itself (cl-1259); outside it, its reads wait their turn
+/// on the project.
 fn settle_unanswered(api: &Arc<Api>, root: &FsPath, transition: Option<&ProjectTransition>) -> Result<bool, Error> {
     let Some(id) = project_id(root).filter(|_| encrypted(root)) else { return Ok(false) };
-    if !api.calcifer.has_runs(&id) || tokio::runtime::Handle::current().block_on(api.machines.answers("local")) {
+    if !api.calcifer.has_runs(&id) {
         return Ok(false);
     }
+    // Asked only for a run there: one that's stopped takes seconds to be sure of.
+    let answers = || tokio::runtime::Handle::current().block_on(api.machines.answers("local"));
     if let Some(transition) = transition {
         let store = api.projects.transition_store(api, &id, transition)?;
+        if !api.calcifer.unsettled_on_sealing(&store, "local").map_err(refused("run_cancel", "the project's work could not be read"))? || answers() {
+            return Ok(false);
+        }
         let settled = api.calcifer.cancel_unanswered_sealing(&store, "local").map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
         return Ok(!settled.is_empty());
     }
-    if !api.calcifer.unsettled_on(&id, "local").map_err(refused("run_cancel", "the project's work could not be read"))? {
+    if !api.calcifer.unsettled_on(&id, "local").map_err(refused("run_cancel", "the project's work could not be read"))? || answers() {
         return Ok(false);
     }
     api.calcifer.cancel_unanswered_for_lock(&id, "local").map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     Ok(true)
+}
+
+/// A lock's runs that haven't settled yet settle here as canceled: the view waits for no machine. Another machine hears of it as its
+/// scope is locked there, or closes the project by itself (`Machines::lock_project_scopes`); `local` is owed it, as one that doesn't
+/// answer.
+fn settle_here(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
+    let Some(id) = project_id(root).filter(|_| encrypted(root)) else { return Ok(()) };
+    let mut going = api.calcifer.unsettled_by_machine(&id).map_err(refused("run_cancel", "the project's work could not be read"))?;
+    // Only Linux says whose file is open in the view, so elsewhere it isn't taken from under a run here.
+    if !cfg!(target_os = "linux") { going.remove("local"); }
+    for (machine, runs) in going {
+        if let Some(session) = held(root) { session.lock().expect("vault session").let_go.insert(api.calcifer.machine_name_now(&machine), runs); }
+        api.calcifer.cancel_unanswered_for_lock(&id, &machine).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
+    }
+    Ok(())
 }
 
 /// What `root`'s last lock says of a machine that didn't answer it, once.
@@ -2873,6 +2909,19 @@ fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resul
     close_marked(api, root, transition)
 }
 
+/// Another program with a file open in the project's view keeps it from locking, however the view would end: what that hasn't saved is never
+/// lost for a lock. Whether this computer's machine is `silent` too is said with it.
+fn free_of_others(api: &Api, root: &FsPath, silent: bool) -> Result<(), Error> {
+    let Some(view) = held(root).filter(|_| encrypted(root)).map(|session| session.lock().expect("vault session").mount.view().to_owned()) else { return Ok(()) };
+    let others = others_using(&view);
+    if others.is_empty() { return Ok(()); }
+    let silent = silent || (api.machines.local.running() && !tokio::runtime::Handle::current().block_on(api.machines.answers("local")));
+    let by = others.join(", ");
+    holds_by(root, FILES, by.clone());
+    let silent = if silent { ", and this computer's machine doesn't answer" } else { "" };
+    Err(Error::new(Kind::Conflict, "project_busy", format!("{by} still has a file of the project open{silent}.")).remedy("Close it, then try again."))
+}
+
 fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
     // A lock never waits on a machine that doesn't answer (cl-1064): the project's runs on local settle here as the lock ends them,
     // and what local ran in its view is owed a clean-up for when it answers.
@@ -2885,7 +2934,13 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     })?;
     // Its view gone already, there's nothing to ask its machine: what that has of it is cleaned up as for one that doesn't answer.
     let gone = held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().is_ok_and(|mounted| !mounted));
-    let sealed = match unanswered || gone {
+    if !gone && let Err(used) = free_of_others(api, root, unanswered) {
+        // What it ended is over, so the next try asks nothing more of the project.
+        if let Some(id) = project_id(root) { api.calcifer.retire_project(&id); }
+        return Err(used);
+    }
+    let left_running = held(root).is_some_and(|session| session.lock().expect("vault session").let_go.contains_key("local"));
+    let sealed = match unanswered || gone || left_running {
         true => crate::private_io::let_go(root),
         false => tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root))?,
     };
@@ -2934,7 +2989,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
                     return Err(provider(why));
                 }
                 // Its machine wasn't asked if the view was gone before.
-                let line = if unanswered || !gone { OWED_LINE } else { "locked" };
+                let line = if left_running && !unanswered { LEFT_LINE } else if unanswered || !gone { OWED_LINE } else { "locked" };
                 let line = if said.is_empty() { line.to_owned() } else { format!("{line}; {said}") };
                 if line != "locked" { OWED_SAID.lock().expect("owed said").insert(root.to_owned(), line.clone()); }
                 say(root, "owed", || line);
@@ -2962,6 +3017,10 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         nudge();
         forget_views(root);
         lock_remote_project_scopes(api, remote_lock_targets);
+        if left_running {
+            let machines = api.machines.clone();
+            tokio::runtime::Handle::current().spawn(async move { machines.pay_owed().await });
+        }
         if let Ok(keybag) = Keybag::load(&root.join(KEYBAG_FILE)) {
             let state = status(root);
             crate::events::project_vault(&keybag.info().project_id, &state.state);
@@ -2976,39 +3035,44 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     Ok(())
 }
 
-/// The programs with a file open in `view` (or working in it), by name and pid as Linux's `/proc` says: what a mount still in use is
-/// said held by. Elsewhere, and when none is found, "another program".
+/// The programs with a file open in `view` (or working in it), by name and pid: what a mount still in use is said held by. When none
+/// is found, "another program".
 fn using(view: &FsPath) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        // Inside the view, not the view itself: a mount holds a handle on the directory beneath its own mount point (project-mount's
-        // `ViewGuard`, the underlay), which `/proc` names by the view's path and which keeps nothing of the view busy.
-        let within = |to: &FsPath| to.starts_with(view) && to != view;
-        let inside = |link: PathBuf| fs::read_link(link).is_ok_and(|to| within(&to));
-        let mut held = BTreeSet::new();
-        for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Some(pid) = process.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
-            let open: Vec<PathBuf> = fs::read_dir(process.path().join("fd")).into_iter().flatten().flatten()
-                .filter_map(|fd| fs::read_link(fd.path()).ok()).filter(|to| within(to)).collect();
-            if !open.is_empty() || inside(process.path().join("cwd")) {
-                let name = fs::read_to_string(process.path().join("comm")).unwrap_or_default();
-                // Cozy's own: what of the project it has open, by kind only (Calcifer's own files, else "a project file"). Another
-                // program's files are never named: this is said outside the project.
-                let what = if pid == std::process::id() {
-                    let kinds: BTreeSet<&str> = open.iter().map(|to| match to.strip_prefix(view).ok().map(|rest| rest.components().next().and_then(|part| part.as_os_str().to_str())) {
-                        Some(Some(own @ (".vault-calcifer" | ".vault-uploads" | ".vault-journal" | ".vault-inputs" | ".vault-machine" | ".thumbs" | "files" | "project.db" | "project.db-wal" | "project.db-shm" | api::machine::LOCAL_PRIVATE_MARKER))) => own,
-                        _ => "a project file",
-                    }).collect();
-                    format!(": {}", kinds.into_iter().collect::<Vec<_>>().join(", "))
-                } else { String::new() };
-                held.insert(format!("{} ({pid}){what}", name.trim()));
-            }
-        }
-        if !held.is_empty() { return held.into_iter().collect::<Vec<_>>().join(", "); }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = view;
-    "another program".into()
+    let held: BTreeSet<String> = open_in(view).into_iter().map(|(pid, name, open)| {
+        // Cozy's own: what of the project it has open, by kind only (Calcifer's own files, else "a project file"). Another program's
+        // files are never named: this is said outside the project.
+        let what = if pid == std::process::id() {
+            let kinds: BTreeSet<&str> = open.iter().map(|to| match to.strip_prefix(view).ok().map(|rest| rest.components().next().and_then(|part| part.as_os_str().to_str())) {
+                Some(Some(own @ (".vault-calcifer" | ".vault-uploads" | ".vault-journal" | ".vault-inputs" | ".vault-machine" | ".thumbs" | "files" | "project.db" | "project.db-wal" | "project.db-shm" | api::machine::LOCAL_PRIVATE_MARKER))) => own,
+                _ => "a project file",
+            }).collect();
+            format!(": {}", kinds.into_iter().collect::<Vec<_>>().join(", "))
+        } else { String::new() };
+        format!("{name} ({pid}){what}")
+    }).collect();
+    if held.is_empty() { "another program".into() } else { held.into_iter().collect::<Vec<_>>().join(", ") }
+}
+
+/// The programs `using` names but for Cozy's own processes: none that it knows of, elsewhere than on Linux.
+fn others_using(view: &FsPath) -> Vec<String> {
+    let open = open_in(view);
+    if open.is_empty() { return vec![]; }
+    let own: BTreeSet<u32> = platform::process::tree(std::process::id()).iter().map(|process| process.birth().pid).collect();
+    open.into_iter().filter(|(pid, ..)| !own.contains(pid)).map(|(pid, name, _)| format!("{name} ({pid})")).collect()
+}
+
+/// The processes with a file open in `view`, or working in it, as Linux's `/proc` says (elsewhere none): each one's pid, name and files.
+fn open_in(view: &FsPath) -> Vec<(u32, String, Vec<PathBuf>)> {
+    // Inside the view, not the view itself: a mount holds a handle on the directory beneath its own mount point (project-mount's
+    // `ViewGuard`, the underlay), which `/proc` names by the view's path and which keeps nothing of the view busy.
+    let within = |to: &FsPath| to.starts_with(view) && to != view;
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|process| {
+        let pid = process.file_name().to_str()?.parse::<u32>().ok()?;
+        let open: Vec<PathBuf> = fs::read_dir(process.path().join("fd")).into_iter().flatten().flatten()
+            .filter_map(|fd| fs::read_link(fd.path()).ok()).filter(|to| within(to)).collect();
+        if open.is_empty() && !fs::read_link(process.path().join("cwd")).is_ok_and(|to| within(&to)) { return None; }
+        Some((pid, fs::read_to_string(process.path().join("comm")).unwrap_or_default().trim().to_owned(), open))
+    }).collect()
 }
 
 /// Whether this process has a file open in `view` (Linux's `/proc/self/fd`; elsewhere, not that it knows). Its mount's own handle on the
@@ -3215,6 +3279,8 @@ fn wait(alarm: Option<&platform::alarm::Alarm>, at: Option<SystemTime>) {
 
 /// How long an explicit lock, decrypt, encrypt, rotate or move waits its turn on the project, and for what it ends, before it refuses.
 pub(crate) const LOCK_DRAIN: Duration = Duration::from_secs(10);
+/// How long an explicit lock gives the project's runs to settle on their machines.
+const LOCK_SETTLE: Duration = Duration::from_millis(1500);
 /// How long a deadline lock waits for what holds its project, from when it asks for it, before it forces the close (`force_close`):
 /// a security lock never stays open past it.
 const LOCK_FORCE: Duration = Duration::from_secs(60);
@@ -3506,6 +3572,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let (mut ended, mut cut, mut deferred) = (vec![], vec![], vec![]);
     let mut unanswered = false;
     if ask.action == "lock" {
+        HOLDING.lock().expect("vault holders").remove(root); // as this lock finds it
         // A lock that found the project busy already revoked its view: this one finishes it, and admits no receipt into
         // a view that can no longer be opened.
         let revoked = held(root).is_some_and(|session| lapsed(&session.lock().expect("vault session")));
@@ -3534,9 +3601,12 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         // Give cancelled runs a bounded window to settle cleanly before draining saves and closing,
         // so locking a project with in-process runs normally completes in `"locked"`.
         let until = Instant::now() + LOCK_DRAIN;
-        if !ended.is_empty() && !unanswered {
+        if !ended.is_empty() {
             progress.phase("ending its runs");
-            stirred_until(until, || runs_settled(api, root));
+            if !stirred_until(Instant::now() + LOCK_SETTLE, || runs_settled(api, root)) {
+                settle_here(api, root)?;
+            }
+            if !unanswered { stirred_until(until, || runs_settled(api, root)); }
         }
         // A run that settled just before isn't among those it ended, and its driver may still be handing on: `close` refuses until then.
         if let Some(id) = project_id(root) { stirred_until(until, || api.calcifer.settling_into(&id).is_none()); }
@@ -3568,7 +3638,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let closes = if matches!(ask.action.as_str(), "lock" | "decrypt") { Closing::Closes } else { Closing::Stays };
     let transition = match transition(api, root, closes, Instant::now() + LOCK_DRAIN) {
         Ok(transition) => transition,
-        Err(busy) if settling && busy.code == "project_busy" => {
+        Err(busy) if settling && busy.code == "project_busy" && holding_now(root).0 != FILES => {
             holds(root, RUNS);
             progress.readable = readable_token(root);
             return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] });
@@ -3587,7 +3657,8 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     if encrypted(root) { index_encrypted(api, root); }
     let mut changed = match made {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
-        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
+        // Another program's file is no work of its own: the lock says whose it is, as without a run.
+        Err(busy) if settling && busy.code == "project_busy" && holding_now(root).0 != FILES => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
         changed => changed.map_err(failed)?,
     };
     changed.ended = ended;
@@ -3830,6 +3901,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     session.sync_keys = sync_keys;
                     session.keybag = keybag;
                     session.closing = false;
+                    session.let_go.clear();
                     revoke(&session.readable);
                     session.readable = Arc::new(AtomicBool::new(true));
                     session.began_ms = super::now_ms(); session.active_ms = session.began_ms;
@@ -3872,18 +3944,11 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let id = opened.id.clone();
             let store = api.projects.transition_store(api, &id, transition)?;
             drop(opened);
-            // What a disk that refuses each save has of the project can still be read.
-            let saves = match progress.admit_receipt(&store) {
-                Err(why) if why.code == super::folder::DISK_FAILED => {
-                    unfinished.get_or_insert_with(|| format!("The project is unlocked, but it can't save anything now: {}", why.message));
-                    false
-                }
-                admitted => admitted.map(|()| true)?,
-            };
+            let saves = opens_unsaved(progress.admit_receipt(&store), &mut unfinished)?;
             if unfinished.is_none() && receipt_path(root).is_file() { opens_all_the_same(finish_conversion(root), &mut unfinished)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
             crate::events::project_vault(&id, if held(root).is_some() { "unlocked" } else { "plain" });
-            if saves { progress.finish_receipt(&store, "completed")?; }
+            if saves { opens_unsaved(progress.finish_receipt(&store, "completed"), &mut unfinished)?; }
         }
         "lock" => {
             if !encrypted(root) { return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked")); }
@@ -3945,6 +4010,18 @@ fn opens_all_the_same(cleaned_up: Result<(), Error>, unfinished: &mut Option<Str
             Ok(())
         }
         cleaned_up => cleaned_up,
+    }
+}
+
+/// What a disk that refuses each save has of the project can still be read, so an unlock goes on without its record. Whether that's saved.
+fn opens_unsaved(recorded: Result<(), Error>, unfinished: &mut Option<String>) -> Result<bool, Error> {
+    match recorded {
+        Err(why) if why.code == super::folder::DISK_FAILED => {
+            let said = unfinished.take().map(|said| format!("{}. It also", said.trim_end_matches('.')));
+            *unfinished = Some(format!("{} can't save anything now: {}", said.as_deref().unwrap_or("The project is unlocked, but it"), why.message));
+            Ok(false)
+        }
+        recorded => recorded.map(|()| true),
     }
 }
 
@@ -4016,7 +4093,7 @@ fn say(root: &FsPath, what: &'static str, said: impl FnOnce() -> String) {
 /// Whether every run of the project at `root` has finished driving and settled in its journal.
 /// Exporters are paused cleanly by `stop_saves` rather than waited out here (`cl-1374` §6).
 fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
-    if let Some(id) = project_id(root) && !api.calcifer.driven_into(&id).is_empty() {
+    if let Some(id) = project_id(root) && api.calcifer.held_into(&id) {
         return false;
     }
     let mounted = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
@@ -4024,7 +4101,7 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
         return true;
     }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
-        if !api.calcifer.driven_into(&project.id).is_empty() {
+        if api.calcifer.held_into(&project.id) {
             return false;
         }
         let Ok(inspection) = inspection(root) else { return false };
@@ -4041,15 +4118,17 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
 /// Request cancellation in the owning journal before the exclusive close gate,
 /// so existing drivers can still settle their bounded work transactions.
 fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
-    let mut ended = BTreeSet::new();
+    let (id, locks) = (project_id(root).or_else(|| plain_project_id(root)), encrypted(root));
+    let runs = || id.as_ref().map_or(Ok(vec![]), |id| api.calcifer.cancel_all(id, locks)).map_err(refused("run_cancel", "the project's work could not be cancelled"));
+    // First, so each says that it was the lock.
+    let mut ended = BTreeSet::from_iter(runs()?);
     let all = [super::format::ALL.to_owned()];
+    let why = if locks { "the project was locked" } else { "the project was moved to the trash" };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
-        let cancelled = super::cancelled(api, project, &all, &[], &|name| format!("{name}: the project was locked")).map_err(|refused| refused.0)?;
+        let cancelled = super::cancelled(api, project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
         ended.extend(cancelled.canceled);
     }
-    if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) {
-        ended.extend(api.calcifer.cancel_for_lock(&id).map_err(refused("run_cancel", "the project's work could not be cancelled"))?);
-    }
+    ended.extend(runs()?);
     Ok(ended.into_iter().collect())
 }
 
@@ -5625,7 +5704,7 @@ pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
             Some(0) => "Nothing is missing".to_owned(),
             Some(1) => "At most one save is missing".to_owned(),
             Some(saves) => format!("At most {saves} saves are missing"),
-            None => "How many saves are missing isn't known".to_owned(),
+            None => "The last saves may be missing, and it can't be told how many".to_owned(),
         };
         format!(
             "A power loss or a full disk damaged the end of {what}. {missing}. The database and its log as they were are in {} and {}. Cozy doesn't delete them: check the project, then delete both.",

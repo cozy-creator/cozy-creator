@@ -124,15 +124,14 @@ impl SpatialRefPruneConfig {
 
     /// Resolve the default spatial reference-token compression configuration for an
     /// [`crate::adapter::InferenceProfile`]:
-    /// - `Exact`: `None` (100% unpruned bit-exact control).
-    /// - `Quality`: `Some(Self::conservative())` (border-only uniform dropping + tight 2×2 pooling).
+    /// - `Exact` and `Quality`: `None`. Thinned even by [`Self::conservative`], a plain wall changed its colour and once took on
+    ///   another reference's pattern (`cr-612`).
     /// - `Fast`: `Some(Self::default())`.
     /// - `Aggressive`: `Some(Self::aggressive())`.
     pub fn for_profile(profile: crate::adapter::InferenceProfile) -> Option<Self> {
         use crate::adapter::InferenceProfile;
         match profile {
-            InferenceProfile::Exact => None,
-            InferenceProfile::Quality => Some(Self::conservative()),
+            InferenceProfile::Exact | InferenceProfile::Quality => None,
             InferenceProfile::Fast => Some(Self::default()),
             InferenceProfile::Aggressive => Some(Self::aggressive()),
         }
@@ -2077,10 +2076,7 @@ mod tests {
         use crate::adapter::InferenceProfile;
 
         assert!(SpatialRefPruneConfig::for_profile(InferenceProfile::Exact).is_none());
-        assert_eq!(
-            SpatialRefPruneConfig::for_profile(InferenceProfile::Quality),
-            Some(SpatialRefPruneConfig::conservative())
-        );
+        assert!(SpatialRefPruneConfig::for_profile(InferenceProfile::Quality).is_none(), "by default every reference stays whole");
         assert_eq!(
             SpatialRefPruneConfig::for_profile(InferenceProfile::Fast),
             Some(SpatialRefPruneConfig::default())

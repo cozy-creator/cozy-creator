@@ -13,6 +13,20 @@ use serde::{Deserialize, Serialize};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::exec::graph::TensorDesc;
 
+/// The one line for an encode or decode that ran out of memory and goes on in smaller tiles, or fewer at once. `prev` and
+/// `next` are the tiles at once and their size in pixels, `None` for the whole picture; the same twice is another try with
+/// more memory free.
+pub fn log_tile_step_down(
+    rank: usize,
+    distributed: bool,
+    attempt: usize,
+    prev: (usize, Option<usize>),
+    next: (usize, Option<usize>),
+    error: &AuthorError,
+) {
+    tracing::warn!(rank, attempt, distributed, prev_batch = prev.0, prev_px = ?prev.1, next_batch = next.0, next_px = ?next.1, error = %error, "tiled_vae OOM; stepping down and retrying");
+}
+
 /// Overlap blending window family (`API-REVISION.md` A12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -317,8 +317,8 @@ impl Default for KleinPrefixOptPolicy {
 }
 
 impl KleinPrefixOptPolicy {
-    /// Derive the default FLUX.3 Klein policy for `profile`: `Exact` is unpruned and uncached, `Quality` prunes references conservatively,
-    /// `Fast` by default, `Aggressive` aggressively. Where [`KEEPS_KV`], all three keep K and V from Step 4 on, not earlier: taken in the first
+    /// Derive the default FLUX.3 Klein policy for `profile`: `Exact` is unpruned and uncached, `Quality` unpruned, `Fast` prunes
+    /// references by default, `Aggressive` aggressively. Where [`KEEPS_KV`], all three keep K and V from Step 4 on, not earlier: taken in the first
     /// step, a woman was in the picture twice. `Quality` refreshes them once at `total_steps / 2`, `Fast` at `total_steps / 3`.
     pub fn for_profile(profile: InferenceProfile) -> Self {
         let spatial_prune = SpatialRefPruneConfig::for_profile(profile);
@@ -480,6 +480,8 @@ async fn maybe_compress_klein_ref_latents<'r>(
     }
     let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(ref_tensors.len());
     let mut any_compressed = false;
+    // A lone reference is mostly the picture to change, whether or not the request says so.
+    let protect_first_ref = protect_first_ref || ref_tensors.len() == 1;
     for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
         let orig_tokens = (rh as usize) * (rw as usize);
         if idx == 0 && protect_first_ref {
@@ -3035,7 +3037,7 @@ mod tests {
         );
         let quality = KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality);
         assert!(
-            quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
+            quality.spatial_prune.is_none()
                 && quality.kv_warmup_steps == 4
                 && quality.kv_refresh_schedule == KleinKvRefreshSchedule::Half
                 && quality.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS

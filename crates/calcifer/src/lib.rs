@@ -577,6 +577,17 @@ impl Drop for Driving {
     }
 }
 
+/// The machines with a run in `store` not yet settled, and their names for each.
+fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let mut machines: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in store.unsettled()? {
+        if let Some(row) = store.run(id.as_str())? && let Some(machine) = row.machine.clone() {
+            machines.entry(machine).or_default().push(row.sent_id().as_str().to_owned());
+        }
+    }
+    Ok(machines)
+}
+
 /// A project's unsettled runs on `$machine`, which doesn't answer, each settled canceled through `$store` (cl-1064): the
 /// project's own store, or a lock's transition's (cl-1259), whose journal methods are the same. Its driver let go, its events
 /// published; the machine cancels each when it next answers, before anything else is sent to it. Its numbers.
@@ -587,7 +598,7 @@ macro_rules! cancel_unanswered {
         for id in store.unsettled()? {
             let Some(row) = store.run(id.as_str())? else { continue };
             if row.machine.as_deref() != Some(machine) { continue; }
-            let mut events = store.request_cancel(id.as_str())?;
+            let mut events = store.cancel_for_lock(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
             calcifer.publish(&id, events); calcifer.wake(&id); canceled.push(row.number);
@@ -1337,14 +1348,14 @@ impl Calcifer {
         Ok(ended)
     }
 
-    pub(crate) fn cancel_for_lock(&self,project:&str)->Result<Vec<u64>,Error> {
+    pub(crate) fn cancel_all(&self,project:&str,locks:bool)->Result<Vec<u64>,Error> {
         let Some(owner)=self.owner_of(project) else {return Ok(vec![]);};
         let store=owner.store()?;
         let ids=store.unsettled()?.into_iter().chain(store.unsettled_here()?).collect::<Vec<_>>();
         let mut canceled=vec![];
         for id in ids {
             let Some(row)=store.run(id.as_str())? else {continue;};
-            let events=store.request_cancel(id.as_str())?;
+            let events=if locks {store.cancel_for_lock(id.as_str())?} else {store.request_cancel(id.as_str())?};
             self.publish(&id,events); self.wake(&id); canceled.push(row.number);
         }
         Ok(canceled)
@@ -1352,14 +1363,22 @@ impl Calcifer {
 
     /// Whether `project` has a run on `machine` not yet settled.
     pub(crate) fn unsettled_on(&self, project: &str, machine: &str) -> Result<bool, Error> {
-        let Some(owner) = self.owner_of(project) else { return Ok(false) };
-        let store = owner.store()?;
-        for id in store.unsettled()? {
-            if store.run(id.as_str())?.is_some_and(|row| row.machine.as_deref() == Some(machine)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.unsettled_by_machine(project)?.contains_key(machine))
+    }
+
+    /// [`Self::unsettled_on`] inside a lock's own transition, through its store (`cancel_unanswered_sealing`).
+    pub(crate) fn unsettled_on_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<bool, Error> {
+        Ok(unsettled_by_machine(store)?.contains_key(machine))
+    }
+
+    /// The machines with runs of `project` not yet settled, and their names for each.
+    pub(crate) fn unsettled_by_machine(&self, project: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?))
+    }
+
+    /// Whether a run of `project` is driven here still, other than those a lock let go of (`cancel_unanswered_for_lock`).
+    pub(crate) fn held_into(&self, project: &str) -> bool {
+        self.driven_into(project).iter().any(|id| !lock(&self.let_go).contains(id))
     }
 
     /// A lock ends `project`'s runs on `machine`, which doesn't answer (cl-1064): each settles here as canceled, never waiting for
@@ -2485,11 +2504,10 @@ impl Calcifer {
     /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says,
     /// scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`).
     fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec) -> Option<eta::Prior> {
-        let input: serde_json::Map<String, serde_json::Value> =
-            spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-        let steps = input.get("steps").and_then(serde_json::Value::as_u64);
+        let asked = eta::Asked::of(spec);
+        let steps = asked.input.get("steps").and_then(serde_json::Value::as_u64);
         let limit = self.memory_limit_of(machine);
-        eta::Prior::of(&self.history_for(target, limit), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
+        eta::Prior::of(&self.history_like(target, limit, &asked), machine, &self.gpu_of(machine), megapixels(&asked.input)).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
@@ -2515,14 +2533,14 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on one GPU of each card it ran on away from this computer, by those runs: each card's
     /// name as its machine said it, and ms (cl-897).
     pub(crate) fn away_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, f64)> {
-        let away: Vec<eta::Took> = self.history_for(target, 0).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
+        let away: Vec<eta::Took> = self.history_like(target, 0, &eta::Asked { input: input.clone(), files: None }).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
         let mut cards: Vec<String> = away.iter().filter(|took| !took.gpu.is_empty()).map(|took| took.gpu.clone()).collect();
         cards.sort();
         cards.dedup();
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
         (cards.into_iter())
             .filter_map(|gpu| {
-                let ms = eta::Prior::of(&away, "", &gpu, megapixels(input))?.with_steps(steps).total_ms(steps);
+                let ms = eta::Prior::of(&away, "", &gpu, megapixels(input))?.with_steps(steps).total_ms();
                 Some((gpu, ms))
             })
             .collect()
@@ -2531,8 +2549,8 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on this computer, by its own runs of it.
     pub(crate) fn here_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let prior = eta::Prior::of(&self.history_for(target, self.memory_limit_of("local")), "local", "", megapixels(input))?;
-        (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms(steps))
+        let prior = eta::Prior::of(&self.history_like(target, self.memory_limit_of("local"), &eta::Asked { input: input.clone(), files: None }), "local", "", megapixels(input))?;
+        (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms())
     }
 
     /// Completed runs of `target` executed under the matching GPU VRAM cap regime (`0`: uncapped, `cl-1452`).
@@ -2541,6 +2559,13 @@ impl Calcifer {
             .into_iter()
             .filter(|took| took.memory_limit_bytes == memory_limit_bytes)
             .collect()
+    }
+
+    /// Those of them that time a run asked `asked` (`eta::Asked::scales`).
+    fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
+        let mut history = self.history_for(target, memory_limit_bytes);
+        history.retain(|took| asked.scales(&took.asked, took.megapixels.is_some()));
+        history
     }
 
     /// The completed runs of `target`, whatever its release, newest first, each by its phases.
@@ -2558,9 +2583,9 @@ impl Calcifer {
                 let made = result.as_ref().and_then(|result| Some(result.get("width")?.as_f64()? * result.get("height")?.as_f64()? / 1e6));
                 let took = eta::Took::of(row.machine.as_deref()?, &outcome.gpu, row.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), made)?;
                 // Its size as its machine kept it, its function's own variables (cl-1286); else as its input is guessed.
-                let input: serde_json::Value = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-                let size = if took.size.values.is_empty() { v1::JobSize::of(&input) } else { took.size.clone() };
-                Some(eta::Took { size, ..took })
+                let asked = eta::Asked::of(&row.spec);
+                let size = if took.size.values.is_empty() { v1::JobSize::of(&serde_json::Value::Object(asked.input.clone())) } else { took.size.clone() };
+                Some(eta::Took { size, asked, ..took })
             })
             .collect()
     }

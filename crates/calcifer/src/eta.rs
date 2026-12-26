@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 
 use api::{
     calcifer::{EtaBasis, Progress},
-    machine::{Basis, JobSize, TimedRun},
+    machine::{Basis, InputFile, JobSize, RunSpec, TimedRun},
 };
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 /// How many of the newest runs like it a prior stands on.
 const RECENT: usize = 5;
@@ -43,6 +44,7 @@ pub(crate) struct Took {
     /// Its size as its machine kept it (its function's own variables, cl-1286), else as `JobSize::of` reads its input: what a quote
     /// scales it from (`like`).
     pub size: JobSize,
+    pub asked: Asked,
     /// Effective per-GPU VRAM cap in bytes under which this run executed (`0`: uncapped, `cl-1452`).
     pub memory_limit_bytes: u64,
 }
@@ -143,6 +145,7 @@ impl Took {
             stages,
             tail_ms,
             size: measured.size,
+            asked: Asked::default(),
             memory_limit_bytes: measured.memory_limit_bytes,
         })
     }
@@ -169,6 +172,69 @@ impl Took {
         scaled.megapixels = Some(want);
         (scaled, true)
     }
+}
+
+/// What a run is asked.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Asked {
+    pub input: Map<String, Value>,
+    /// The files it reads: a video or a sound by its digest, as its length is the run's, any other as one more. None: whoever asks doesn't
+    /// know.
+    pub files: Option<Vec<String>>,
+}
+
+impl Asked {
+    pub(crate) fn of(spec: &RunSpec) -> Self {
+        let one = |file: &InputFile| match file.media_type.split('/').next() {
+            Some("video" | "audio") => file.digest.clone(),
+            _ => String::new(),
+        };
+        let mut files: Vec<String> = spec.inputs.iter().map(one).collect();
+        files.sort();
+        Asked { input: spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default(), files: Some(files) }
+    }
+
+    /// Whether `ran` asked for as much, and so times this: for the same in all but its words, its seed and which pictures it reads (cr-627).
+    /// Each function names its own sizes (`duration_s`, `to`, `resolution`, `turbo`), so a run that differs in any other field times
+    /// nothing, and its machine's quote does.
+    pub(crate) fn as_much(&self, ran: &Asked) -> bool {
+        self.files.as_ref().zip(ran.files.as_ref()).is_none_or(|(want, had)| want == had) && sizes(&self.input) == sizes(&ran.input)
+    }
+
+    /// The same, but for its pixels and its steps where this names them, as `Prior` scales its time by those. One it doesn't name is its
+    /// function's own. `pixels`: whether it's known how many `ran` made.
+    pub(crate) fn scales(&self, ran: &Asked, pixels: bool) -> bool {
+        let (mut want, mut had) = (self.clone(), ran.clone());
+        let named = |names: &[&str]| names.iter().all(|name| self.input.contains_key(*name));
+        let mut free = vec![];
+        if pixels && (named(&["megapixels"]) || named(&["width", "height"])) {
+            free.extend(["megapixels", "width", "height", "aspect_ratio"]);
+        }
+        if named(&["steps"]) {
+            free.push("steps");
+        }
+        for name in free {
+            want.input.remove(name);
+            had.input.remove(name);
+        }
+        want.as_much(&had)
+    }
+}
+
+/// `input` without its words, its seed and which files it reads. A choice is one word (`1080p`, `16:9`), and a number is one however it's
+/// written.
+fn sizes(input: &Map<String, Value>) -> Map<String, Value> {
+    fn size(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(sizes(map)),
+            Value::Array(items) => items.iter().map(size).collect(),
+            Value::String(text) if text.contains(char::is_whitespace) || text.starts_with("sha256:") => Value::Null,
+            Value::Number(number) => number.as_f64().into(),
+            other => other.clone(),
+        }
+    }
+    let words = |name: &str, value: &Value| value.is_string() && matches!(name, "prompt" | "negative_prompt" | "text" | "content" | "key");
+    input.iter().filter(|(name, value)| *name != "seed" && !words(name, value)).map(|(name, value)| (name.clone(), size(value))).collect()
 }
 
 fn steps_of(track: &Track) -> Option<Steps> {
@@ -267,33 +333,30 @@ impl Prior {
         Prior { basis, runs: 0, lead_ms: ms, stages: vec![], tail_ms: 0.0, confidence, weight: GPU_WEIGHT }
     }
 
-    /// As asked for `steps` steps, where its input says: each stage that steps takes that many.
+    /// As asked for `steps` steps, where its input says: the stage that steps longest takes that many. What another counts is its own,
+    /// such as the clips of a reference video.
     pub(crate) fn with_steps(mut self, steps: Option<u64>) -> Self {
-        for each in self.stages.iter_mut().filter_map(|stage| stage.steps.as_mut()) {
-            each.count = steps.filter(|n| *n > 0).unwrap_or(each.count);
+        let longest = self.stages.iter_mut().filter_map(|stage| stage.steps.as_mut()).max_by(|a, b| a.ms(a.count).total_cmp(&b.ms(b.count)));
+        if let (Some(longest), Some(steps)) = (longest, steps.filter(|n| *n > 0)) {
+            longest.count = steps;
         }
         self
     }
 
-    /// Its stage's time, at `steps` steps when it steps and they're known.
-    fn stage_ms(&self, at: usize, steps: Option<u64>) -> f64 {
+    fn stage_ms(&self, at: usize) -> f64 {
         let stage = &self.stages[at];
-        match (stage.steps, steps) {
-            (Some(each), Some(count)) => each.ms(count),
-            (Some(each), None) => each.ms(each.count),
-            _ => stage.ms,
-        }
+        stage.steps.map_or(stage.ms, |steps| steps.ms(steps.count))
     }
 
-    /// The whole run, from its start: at `steps` steps where it steps.
-    pub(crate) fn total_ms(&self, steps: Option<u64>) -> f64 {
-        self.lead_ms + (0..self.stages.len()).map(|at| self.stage_ms(at, steps)).sum::<f64>() + self.tail_ms
+    /// The whole run, from its start.
+    pub(crate) fn total_ms(&self) -> f64 {
+        self.lead_ms + (0..self.stages.len()).map(|at| self.stage_ms(at)).sum::<f64>() + self.tail_ms
     }
 
     /// What follows stage `after` (none: all of them), to its end.
     fn rest_ms(&self, after: Option<usize>) -> f64 {
         let from = after.map_or(0, |at| at + 1);
-        (from..self.stages.len()).map(|at| self.stage_ms(at, None)).sum::<f64>() + self.tail_ms
+        (from..self.stages.len()).map(|at| self.stage_ms(at)).sum::<f64>() + self.tail_ms
     }
 }
 
@@ -565,7 +628,7 @@ impl Clock {
             (None, ..) => {
                 let queued = self.quoted.and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
                 let fetching = self.fetching_ms.unwrap_or(0.0);
-                ((fetching, 1.0), (prior?.total_ms(None)).max(queued - fetching))
+                ((fetching, 1.0), (prior?.total_ms()).max(queued - fetching))
             }
             // The whole run's time alone: what's left of it, or what its own steps say once they say more.
             (Some(started), stage, Some(whole)) => {
@@ -590,7 +653,7 @@ impl Clock {
                 let stepping = self.steps.as_ref().filter(|steps| steps.stage == *name && steps.total > 0);
                 let current = match (stepping, index) {
                     (Some(steps), _) => self.steps_left(steps, *index, *at, now)?,
-                    (None, Some(index)) => left_of(prior?.stage_ms(*index, None), now - at),
+                    (None, Some(index)) => left_of(prior?.stage_ms(*index), now - at),
                     // A stage the prior doesn't know: nothing is known of it.
                     (None, None) => {
                         prior?;
@@ -703,6 +766,58 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_timed_by_those_that_asked_for_as_much() {
+        let file = |kind: &str, digest: &str| InputFile { media_type: kind.into(), digest: format!("sha256:{digest}"), ..Default::default() };
+        let asked = |input: Value, files: &[InputFile]| Asked::of(&RunSpec { payload: Some(api::machine::Json::parse(input.to_string()).unwrap()), inputs: files.to_vec(), ..Default::default() });
+        let (cat, dogs, clip, longer) = (file("image/png", "cat"), file("image/webp", "dogs"), file("video/mp4", "clip"), file("video/mp4", "longer"));
+        let words = |text: &str, key: &str| serde_json::json!({ "text": text, "references": [{ "key": key, "type": "image", "role": "edit", "file": format!("sha256:{key}") }] });
+        let ran = asked(serde_json::json!({ "prompt": words("a cat", "cat"), "duration_s": 5, "megapixels": 1, "aspect_ratio": "1:1", "steps": 8, "seed": 7 }), &[cat.clone()]);
+        let with = |change: Value, files: &[InputFile]| {
+            let mut input = serde_json::json!({ "prompt": words("two dogs run", "dogs"), "duration_s": 5.0, "megapixels": 1.0, "aspect_ratio": "1:1", "steps": 8 });
+            for (name, value) in change.as_object().unwrap() {
+                match value.is_null() {
+                    true => drop(input.as_object_mut().unwrap().remove(name)),
+                    false => input[name] = value.clone(),
+                }
+            }
+            let asked = asked(input, files);
+            (asked.as_much(&ran), asked.scales(&ran, true), asked.scales(&ran, false))
+        };
+        assert_eq!(with(serde_json::json!({}), &[dogs.clone()]), (true, true, true));
+        // Its pixels and steps scale its time, where it names them, and the pixels only where it's known how many the other made.
+        assert_eq!(with(serde_json::json!({ "megapixels": 4, "aspect_ratio": "16:9" }), &[dogs.clone()]), (false, true, false));
+        assert_eq!(with(serde_json::json!({ "steps": 30 }), &[dogs.clone()]), (false, true, true));
+        assert_eq!(with(serde_json::json!({ "megapixels": null }), &[dogs.clone()]), (false, false, false));
+        assert_eq!(with(serde_json::json!({ "steps": null }), &[dogs.clone()]), (false, false, false));
+        // Whatever else is another: a longer video, a size by any other name, a switch, one more picture to read.
+        for other in [serde_json::json!({ "duration_s": 15 }), serde_json::json!({ "to": "2160p" }), serde_json::json!({ "turbo": true })] {
+            assert_eq!(with(other, &[dogs.clone()]), (false, false, false));
+        }
+        assert_eq!(with(serde_json::json!({}), &[dogs.clone(), cat]), (false, false, false));
+        // A video that it reads may be longer than the other's.
+        let edits = |files: &[InputFile]| asked(serde_json::json!({ "to": "1080p" }), files);
+        assert!(edits(&[clip.clone()]).as_much(&edits(&[clip.clone()])) && !edits(&[longer]).as_much(&edits(&[clip])));
+    }
+
+    /// A video made with three reference clips, asked for again with twice the steps: the clips stay three (cr-627).
+    #[test]
+    fn the_asked_steps_are_the_samplers_and_no_other_stages() {
+        let measured = serde_json::json!({ "attribution": {
+            "stages": {
+                "encoding references": { "started_unix_ms": 1_000.0, "ended_unix_ms": 13_000.0, "total_ms": 12_000.0 },
+                "denoising": { "started_unix_ms": 13_000.0, "ended_unix_ms": 33_000.0, "total_ms": 20_000.0 }
+            },
+            "steps": {
+                "encoding references": { "count": 3, "series": [[5_000.0, 4_000.0], [9_000.0, 4_000.0], [13_000.0, 4_000.0]] },
+                "denoising": { "count": 20, "first_ms": 1_000.0, "total_ms": 20_000.0 }
+            }
+        } });
+        let took = Took::of("here", "", 1_000, 32_000, &measured.to_string(), None).unwrap();
+        let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
+        assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
+    }
+
+    #[test]
     fn uncapped_history_does_not_seed_6gib_capped_prior_across_steps_and_decode() {
         const CAP_6G: u64 = 6 << 30;
         let uncapped_json = serde_json::json!({
@@ -769,9 +884,9 @@ mod tests {
         let warm_6g: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();
         let prior_6g = Prior::of(&warm_6g, "pod-1", "RTX 4090", Some(1.0)).unwrap();
         assert_eq!(prior_6g.basis, EtaBasis::Machine);
-        assert!(prior_6g.total_ms(Some(40)) > 150_000.0);
+        assert!(prior_6g.total_ms() > 150_000.0);
         let warm_uncapped: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == 0).cloned().collect();
         let prior_uncapped = Prior::of(&warm_uncapped, "pod-1", "RTX 4090", Some(1.0)).unwrap();
-        assert!(prior_uncapped.total_ms(Some(40)) < 20_000.0);
+        assert!(prior_uncapped.total_ms() < 20_000.0);
     }
 }

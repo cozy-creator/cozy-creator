@@ -808,7 +808,9 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
     }
     let mut fields: HashMap<String, Vec<(String, serde_json::Value)>> = HashMap::new();
     for row in read(FIELDS, "SELECT box, ord, field, value FROM fields ORDER BY box, ord")? {
-        fields.entry(text(&row[0])?).or_default().push((text(&row[2])?, value(&row[3])?));
+        let (name, held) = (text(&row[2])?, value(&row[3])?);
+        let held = if name == "character" { super::character::listed(held) } else { held };
+        fields.entry(text(&row[0])?).or_default().push((name, held));
     }
     let mut boxes = Vec::new();
     for row in read(BOXES, "SELECT key, name, ord, id FROM boxes ORDER BY ord")? {

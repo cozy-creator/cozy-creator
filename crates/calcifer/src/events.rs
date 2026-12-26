@@ -1022,6 +1022,7 @@ impl Watch {
                     assets: None,
                     rows: None,
                     heads: vec![],
+                    seq: None,
                     gone: vec![],
                     head: false,
                     state: None,

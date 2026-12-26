@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use strassen::author::{
     AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore, HostTensor, Value,
 };
+use strassen::author::tile::log_tile_step_down;
 use strassen::exec::{
     AccumulationMask, ExecError, PlanError, PrecisionReq, WeightEncoding,
 };
@@ -933,26 +934,29 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
 ) -> AuthorResult<Tensor<'r>> {
     cfg.validate()?;
     let rgb_dev = req.import(rgb_nchw).await?;
-    match req
+    let mut lacked = match req
         .compute(&rgb_dev, |ops, x| {
             flux2_vae_encode_tokens(&ops.slot(vae_slot)?, x, cfg)
         })
         .await
     {
         Ok(toks) => return Ok(toks),
-        Err(err) if is_oom_or_infeasible(&err) => {}
+        Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
-    }
+    };
 
     let shape = rgb_dev.shape();
     let scale = cfg.spatial_scale_factor();
     let (h_lat, w_lat) = (shape[2] / scale, shape[3] / scale);
     let max_lat = h_lat.max(w_lat);
-    let mut last_err = None;
+    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
     for tile_lat in [128usize, 64, 32] {
         if tile_lat >= max_lat && tile_lat > 32 {
             continue;
         }
+        let next = Some(tile_lat * scale);
+        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
+        (attempt, tried) = (attempt + 1, next);
         let ov_lat = (tile_lat / 4).min(16);
         if h_lat == 0 || w_lat == 0 {
             return Err(AuthorError::InvalidShape {
@@ -986,14 +990,11 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
                     })
                     .await;
             }
-            Err(err) if is_oom_or_infeasible(&err) => last_err = Some(err),
+            Err(err) if is_oom_or_infeasible(&err) => lacked = err,
             Err(err) => return Err(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| AuthorError::InvalidOp {
-        op: "encode_flux2_rgb_adaptive".into(),
-        detail: "exhausted adaptive VAE encode tile sizes".into(),
-    }))
+    Err(lacked)
 }
 
 /// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`], stepping down
@@ -1007,16 +1008,16 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<Tensor<'r>> {
     cfg.validate()?;
-    match req
+    let mut lacked = match req
         .compute(tokens, |ops, z| {
             flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
         })
         .await
     {
         Ok(rgb_dev) => return Ok(rgb_dev),
-        Err(err) if is_oom_or_infeasible(&err) => {}
+        Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
-    }
+    };
 
     let unpatched_dev = req
         .compute(tokens, |ops, z| {
@@ -1027,11 +1028,14 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
     let (h_lat, w_lat) = (rows * cfg.patch_size, cols * cfg.patch_size);
     let scale = cfg.decoder_spatial_scale_factor();
     let max_lat = h_lat.max(w_lat);
-    let mut last_err = None;
+    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
     for tile_lat in [128usize, 64, 32] {
         if tile_lat >= max_lat && tile_lat > 32 {
             continue;
         }
+        let next = Some(tile_lat * scale);
+        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
+        (attempt, tried) = (attempt + 1, next);
         let ov_lat = (tile_lat / 4).min(16);
         if h_lat == 0 || w_lat == 0 {
             return Err(AuthorError::InvalidShape {
@@ -1059,14 +1063,11 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
             .await
         {
             Ok(rgb_dev) => return Ok(rgb_dev),
-            Err(err) if is_oom_or_infeasible(&err) => last_err = Some(err),
+            Err(err) if is_oom_or_infeasible(&err) => lacked = err,
             Err(err) => return Err(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| AuthorError::InvalidOp {
-        op: "decode_flux2_tokens_adaptive".into(),
-        detail: "exhausted adaptive VAE decode tile sizes".into(),
-    }))
+    Err(lacked)
 }
 
 fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {

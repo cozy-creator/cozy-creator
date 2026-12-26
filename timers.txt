@@ -78,7 +78,8 @@ crates/calcifer/src/project/vault.rs | once_locked | instant_deadline | dyn | e 
 crates/calcifer/src/project/vault.rs | open_cloned_mount | instant_deadline | LOCK_DRAIN | e | vault transition drain bound while opening cloned mount
 crates/calcifer/src/project/vault.rs | operate | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
 crates/calcifer/src/project/vault.rs | operate#2 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
-crates/calcifer/src/project/vault.rs | operate#3 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
+crates/calcifer/src/project/vault.rs | operate#3 | instant_deadline | LOCK_SETTLE | e | how long a lock gives its runs to settle on their machines before they settle here
+crates/calcifer/src/project/vault.rs | operate#4 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
 crates/calcifer/src/project/vault.rs | relocate | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault relocation
 crates/calcifer/src/project/vault.rs | relocate#2 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault relocation
 crates/calcifer/src/project/vault.rs | sync_supervisor | elapsed_cmp | 5s | n | periodic vault sync supervisor cadence

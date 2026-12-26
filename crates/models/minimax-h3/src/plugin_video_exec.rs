@@ -28,7 +28,9 @@ use strassen::author::{CheckpointWeightStore, WeightResolver};
 use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_media::fit::{FrameFit, cover_within_aspect, fit_resampled_rgb8_frames};
+use strassen_media::fit::{
+    FrameFit, cover_within_aspect, fit_resampled_rgb8_frames, resample_frame_count_at_fps,
+};
 use strassen_media::mux::{
     Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary,
     ffmpeg_available, mux_video_with_source_audio,
@@ -67,8 +69,8 @@ use crate::continuation::{
     RetakePlan, align_context_rows, carries, export_context, unprotect_carried,
 };
 use crate::orbit::{
-    OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config, plan_bridged_loop,
-    plan_pinned_loop,
+    ORBIT_GENERATED_FRAMES, OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json,
+    orbit_mp4_config, plan_bridged_loop, plan_pinned_loop,
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
@@ -77,9 +79,9 @@ use crate::plugin::{
 };
 use crate::plugin_video_req::{
     H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
-    MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
-    build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
-    h3_upscale_sparse_schedule, prepare_orbit_plan,
+    MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest, RetakeRequest,
+    build_orbit_h3_request, encoded_latent_frames, h3_regular_sparse_schedule,
+    h3_turbo_sparse_schedule, h3_upscale_sparse_schedule, prepare_orbit_plan,
 };
 use crate::prompt_format as h3_prompt;
 use crate::ref2va::{
@@ -114,11 +116,11 @@ use crate::video_vae::tiling::{
 };
 use crate::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
-    H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES, H3_TEXT_TAG,
-    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor, MinimaxH3Config,
-    MinimaxH3Modulation, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
-    h3_token_tags_from_token_kinds, patchify_video_latents, unpatchify_video_latents,
-    video_latent_num_frames,
+    H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES, H3_PATCH_SIZE, H3_TEXT_TAG,
+    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, H3SequenceGeometry, KeyframeAnchor,
+    MinimaxH3Config, MinimaxH3Error, MinimaxH3Modulation, MinimaxH3Variant, align_num_frames,
+    audio_latent_num_frames, h3_token_tags_from_token_kinds, patchify_video_latents,
+    unpatchify_video_latents, video_latent_num_frames,
 };
 
 fn invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
@@ -1367,6 +1369,13 @@ fn reference_video_vision_tokens(w: u32, h: u32, num_frames: usize, source_fps: 
     })
 }
 
+fn default_reference_image_short_edge(profile: InferenceProfile) -> u32 {
+    match profile {
+        InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
+        _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
+    }
+}
+
 fn resolve_reference_image_short_edge(
     raw_image_dims: &[(u32, u32)],
     default_short_edge: u32,
@@ -1393,6 +1402,191 @@ fn resolve_reference_image_short_edge(
         }
     }
     *candidates.last().unwrap_or(&256)
+}
+
+impl MinimaxH3Request {
+    /// The fewest and the most rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, without decoding a picture
+    /// or a video: how much of a clip is thinned out depends on what it shows. The prompt's
+    /// own words are taken for 128; sound that is carried in, given as a reference or kept from a clip (80 rows a second)
+    /// isn't counted, nor is a file that isn't there yet. `profile` is the one it runs in, which the request may pin beside
+    /// its quality.
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
+        let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
+        let redo = match &self.retake {
+            Some(RetakeRequest { source_video: Some(source), .. }) => {
+                Some(self.retake_window(source).map_err(|e| Error::Config(e.to_string()))?)
+            }
+            _ => None,
+        };
+        let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
+        let pruning = H3CondOptConfig::for_profile(profile, 0).pcrg;
+        let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
+        let mut may_stay = 0;
+
+        let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))
+            .map(|guide| {
+                let heard = self.should_encode_guide_audio();
+                H3GuideWindow::resolve(self.num_frames, guide.video_frames_at_24fps(), heard)
+            });
+        let frames = match (&redo, &plate) {
+            (Some(redo), _) => redo.sample_frames,
+            (None, Some(plate)) => plate.target_frames,
+            (None, None) => self.num_frames,
+        };
+        let target =
+            H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
+        let mut rows = target.total_tokens - if self.generate_audio { 0 } else { target.audio_tokens };
+        if let Some(plate) = plate {
+            let (fewest, most) = kept(plate.guide_video_latents as usize * target.rows_per_frame);
+            rows += fewest + plate.guide_audio_rows;
+            may_stay += most - fewest;
+        }
+
+        let last = self.last_frame.is_some()
+            || redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some());
+        let keyframes = usize::from(self.first_frame.is_some()) + usize::from(last);
+        let seen = if self.qwen3vl_mode_str() == "fl2va" {
+            reference_image_vision_tokens(self.width, self.height)
+        } else {
+            0
+        };
+        rows += keyframes * (target.rows_per_frame + seen);
+
+        let taken = |frames: u32| encoded_latent_frames(frames) as usize * target.rows_per_frame;
+        rows += match (&self.continuation, &redo, &self.pickup) {
+            // What the file holds, which needn't be what was asked for.
+            (Some(context), _, _) => {
+                let held = AVContext::decode_safetensors(&read_media_raw_bytes(&context.source)?).map_err(geometry)?;
+                held.video.map_or(0, |v| {
+                    v.shape[2] * (v.shape[3] / H3_PATCH_SIZE[1] as usize) * (v.shape[4] / H3_PATCH_SIZE[2] as usize)
+                })
+            }
+            (None, Some(redo), _) => taken(redo.prefix_frames),
+            (None, None, Some(pickup)) if pickup.take_video.is_some() => {
+                taken(pickup.frames_carried(pickup.frames_before()).unwrap_or(CONTEXT_FRAMES[0]))
+            }
+            _ => 0,
+        };
+        if let Some(redo) = redo.filter(|redo| redo.suffix_frames > 0) {
+            rows += taken(redo.suffix_frames);
+        }
+
+        let (mut pictures, mut vision) = (Vec::new(), 0);
+        for reference in &self.references {
+            match reference.kind {
+                RefKind::Image if matches!(reference.source, MediaSource::PlateOpening) => {
+                    pictures.push((self.width, self.height));
+                }
+                RefKind::Image => pictures.extend(reference.source.probe_image_dimensions()),
+                RefKind::Video => {
+                    let Some((frames, probe)) = reference.source.probe_video().and_then(|(probe, frames)| {
+                        Some((resample_frame_count_at_fps(frames, probe.fps(), H3_FPS)?, probe))
+                    }) else {
+                        continue;
+                    };
+                    let clip = clip_canvas_size(probe.width, probe.height).map_err(geometry)?;
+                    let latent_frames = encoded_latent_frames(frames as u32) as usize;
+                    vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));
+                    let (fewest, most) = kept(latent_frames * rows_of(clip.width, clip.height));
+                    rows += fewest;
+                    may_stay += most - fewest;
+                    if reference.has_audio.unwrap_or(false) {
+                        rows += audio_latent_num_frames(frames as u32) as usize * H3_AUDIO_CHANNELS as usize;
+                    }
+                }
+                RefKind::Audio => {}
+            }
+        }
+        let default_edge = default_reference_image_short_edge(profile);
+        let short_edge = resolve_reference_image_short_edge(&pictures, default_edge, vision);
+        for (w, h) in pictures {
+            let (w, h) = resolve_reference_image_grid(w, h, short_edge)?;
+            rows += rows_of(w, h);
+            vision += reference_image_vision_tokens(w, h);
+        }
+        Ok((rows + vision, rows + vision + may_stay))
+    }
+
+    /// What a redo of a part of `source` renders.
+    fn retake_window(&self, source: &MediaSource) -> AuthorResult<RetakeWindow> {
+        let retake = self.retake.as_ref().ok_or_else(|| invalid_op("retake", "no part to redo"))?;
+        let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
+        let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
+        let total_f = source
+            .video_frames_at_24fps()
+            .ok_or_else(|| invalid_op("retake", "couldn't read the video to redo a part of"))?
+            as u32;
+        if start_f >= total_f {
+            return Err(invalid_op(
+                "retake",
+                format!(
+                    "invalid retake window: start {:.2}s (frame {start_f}) is at or past source video end ({total_f} frames at {H3_FPS} fps)",
+                    retake.start_s
+                ),
+            ));
+        }
+        let plan = RetakePlan::plan(start_f, end_f, total_f, false, None)
+            .map_err(|e| invalid_op("RetakePlan::plan", e))?;
+        if plan.lengths.len() > 1 {
+            return Err(invalid_op(
+                "retake",
+                format!(
+                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({} frames) exceeds single-pass ceiling ({H3_MAX_FRAMES} frames)",
+                    retake.start_s,
+                    retake.end_s,
+                    plan.end.saturating_sub(plan.start)
+                ),
+            ));
+        }
+        let prefix_frames = self.continuation.as_ref().map_or(RETAKE_PREFIX_FRAMES, |c| c.carry_frames);
+        let replacement_frames = plan.end.saturating_sub(plan.start).max(1);
+        let suffix_frames = if plan.suffix { RETAKE_SUFFIX_FRAMES } else { 0 };
+        let raw_sample = align_num_frames(prefix_frames + replacement_frames + suffix_frames)
+            .map_err(|e| invalid_op("align_num_frames", e))?;
+        if raw_sample > H3_MAX_FRAMES {
+            return Err(invalid_op(
+                "retake",
+                format!(
+                    "minimax-h3 single-pass retake requires {raw_sample} frames, exceeding the {H3_MAX_FRAMES}-frame ({H3_MAX_DURATION_S} s) single-pass ceiling"
+                ),
+            ));
+        }
+        let sample_frames = raw_sample.max(H3_MIN_FRAMES);
+        Ok(RetakeWindow { plan, prefix_frames, replacement_frames, suffix_frames, sample_frames })
+    }
+}
+
+/// The part of a take that a redo renders, with the frames it carries in from before it and, unless it runs to the
+/// take's end, from after it.
+struct RetakeWindow {
+    plan: RetakePlan,
+    prefix_frames: u32,
+    replacement_frames: u32,
+    suffix_frames: u32,
+    sample_frames: u32,
+}
+
+impl MinimaxH3UpscaleRequest {
+    /// Rows of one step, which computes one window of the video.
+    pub(crate) fn step_rows(&self) -> Option<(usize, usize)> {
+        let (probe, frames) = self.video.probe_video()?;
+        let latent_frames = video_latent_num_frames(align_num_frames(frames as u32).ok()?).ok()?;
+        let draft = resolve_upscale_draft_hw(probe.height, probe.width, self.resolution);
+        let plan =
+            Upscale2kPlan::build(latent_frames as usize, draft, self.resolution, self.strength, self.preset).ok()?;
+        plan.windows.iter().map(|window| (window.num_rows, window.num_rows)).max()
+    }
+}
+
+impl OrbitRequest {
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
+        let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
+        let pinned = self.loop_mode == OrbitLoopMode::Pinned;
+        MinimaxH3Request::for_orbit(
+            "", Vec::new(), w, h, Vec::new(), self.width, self.height, ORBIT_GENERATED_FRAMES, self.seed, self.turbo, pinned,
+        )?
+        .step_rows(profile)
+    }
 }
 
 /// What a video is decoded for, which decides the size of its frames.
@@ -2219,10 +2413,6 @@ fn prepare_or_resume_h3_inputs<'r>(
         }));
     }
 
-    let default_ref_short_edge = match profile {
-        InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
-        _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
-    };
     let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
     let needs_opening = eff_req
         .references
@@ -2244,7 +2434,7 @@ fn prepare_or_resume_h3_inputs<'r>(
     let decoded_refs = decode_all_reference_media(
         &eff_req.references,
         decoded_guide.as_ref(),
-        default_ref_short_edge,
+        default_reference_image_short_edge(profile),
     )?;
     let decoded_first = match eff_req.first_frame.as_ref() {
         Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
@@ -2256,52 +2446,9 @@ fn prepare_or_resume_h3_inputs<'r>(
     };
 
     let retake_exec: Option<RetakeExecutionPlan> = if let Some(ref retake) = eff_req.retake {
-        let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
-        let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
         if let Some(ref src_vid) = retake.source_video {
-            let total_f = src_vid
-                .video_frames_at_24fps()
-                .ok_or_else(|| invalid_op("retake", "couldn't read the video to redo a part of"))?
-                as u32;
-            if start_f >= total_f {
-                return Err(invalid_op(
-                    "retake",
-                    format!(
-                        "invalid retake window: start {:.2}s (frame {start_f}) is at or past source video end ({total_f} frames at {H3_FPS} fps)",
-                        retake.start_s
-                    ),
-                ));
-            }
-            let plan = RetakePlan::plan(start_f, end_f, total_f, false, None)
-                .map_err(|e| invalid_op("RetakePlan::plan", e))?;
-            if plan.lengths.len() > 1 {
-                return Err(invalid_op(
-                    "retake",
-                    format!(
-                        "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({} frames) exceeds single-pass ceiling ({H3_MAX_FRAMES} frames)",
-                        retake.start_s,
-                        retake.end_s,
-                        plan.end.saturating_sub(plan.start)
-                    ),
-                ));
-            }
-            let prefix_frames = eff_req
-                .continuation
-                .as_ref()
-                .map_or(RETAKE_PREFIX_FRAMES, |c| c.carry_frames);
-            let replacement_frames = plan.end.saturating_sub(plan.start).max(1);
-            let suffix_frames = if plan.suffix { RETAKE_SUFFIX_FRAMES } else { 0 };
-            let raw_sample = align_num_frames(prefix_frames + replacement_frames + suffix_frames)
-                .map_err(|e| invalid_op("align_num_frames", e))?;
-            if raw_sample > H3_MAX_FRAMES {
-                return Err(invalid_op(
-                    "retake",
-                    format!(
-                        "minimax-h3 single-pass retake requires {raw_sample} frames, exceeding the {H3_MAX_FRAMES}-frame ({H3_MAX_DURATION_S} s) single-pass ceiling"
-                    ),
-                ));
-            }
-            let sample_frames = raw_sample.max(H3_MIN_FRAMES);
+            let RetakeWindow { plan, prefix_frames, replacement_frames, suffix_frames, sample_frames } =
+                eff_req.retake_window(src_vid)?;
             let source_from = (plan.start as usize).saturating_sub(CONTEXT_FRAMES[2] as usize);
             let source_to = (plan.end + suffix_frames) as usize;
             let source = decode_video_source(
@@ -2335,6 +2482,8 @@ fn prepare_or_resume_h3_inputs<'r>(
                 sample_frames,
             })
         } else {
+            let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
+            let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
             let total_f = end_f.max(eff_req.num_frames).max(start_f + 40);
             let _ = RetakePlan::plan(start_f, end_f, total_f, true, None)
                 .map_err(|e| invalid_op("RetakePlan::plan", e))?;
@@ -2628,8 +2777,7 @@ async fn prepare_and_encode_h3_conditions(
             .as_ref()
             .and_then(|p| p.take_video.as_ref().map(|v| (p, v)))
         {
-            // Ending exactly at the pickup, wherever that falls between two of H3's frames.
-            let before = ((pick.start_s * f64::from(H3_FPS) + 1e-3) as usize).clamp(1, CONTEXT_FRAMES[2] as usize);
+            let before = pick.frames_before();
             let want_pickup_audio =
                 pick.carry_audio && (eff_req.generate_audio || eff_req.hear_source_audio);
             let decoded = decode_video_source(
@@ -2644,12 +2792,7 @@ async fn prepare_and_encode_h3_conditions(
                 return Err(invalid_op("pickup", "the take has no frames before the pickup"));
             }
             let fb = (decoded.width as usize) * (decoded.height as usize) * 3;
-            let valid_carry = CONTEXT_FRAMES
-                .iter()
-                .copied()
-                .filter(|&c| c <= pick.carry_frames && (c as usize) <= end)
-                .max();
-            let (carried_rgb, carry_n) = if let Some(c) = valid_carry {
+            let (carried_rgb, carry_n) = if let Some(c) = pick.frames_carried(end) {
                 let cu = c as usize;
                 (decoded.rgb_frames[(end - cu) * fb..end * fb].to_vec(), cu)
             } else {
@@ -3085,6 +3228,15 @@ fn ticks_before(frame: usize) -> (usize, usize) {
     (samples / tick, samples % tick)
 }
 
+fn log_step_tokens(counted: Option<(u32, u32)>, plan: &Ref2VaPackedPlan, from_text_encoder: usize) {
+    tracing::info!(
+        ?counted,
+        laid_out = plan.total_tokens(),
+        from_text_encoder,
+        "MiniMax-H3 tokens of a step, as admission was told and as they are"
+    );
+}
+
 /// Stage 4: Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order, guide/carried/reference
 /// video Sol unprotection, modular PCRG static-patch pruning, `H3DualSchedule`, and delivery metadata.
 fn assemble_h3_denoise_plan<'r>(
@@ -3239,6 +3391,8 @@ fn assemble_h3_denoise_plan<'r>(
             );
         }
     }
+
+    log_step_tokens(eff_req.counted_tokens, &plan, prompt.token_tags.len());
 
     let schedule = H3DualSchedule::build(eff_req.steps, eff_req.turbo)
         .map_err(|e| invalid_op("H3DualSchedule::build", e))?;
@@ -4346,9 +4500,7 @@ async fn run_upscale_denoise_pass<'r>(
     req: &mut Request<'r>,
     meta: &H3VideoSessionMeta,
     adapters: &H3RequestAdapterBundle,
-    token_tags: &[u8],
-    comp_wh: (u32, u32),
-    win_pix_frames: u32,
+    packed_plan: &mut Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
     video_latents: Vec<f32>,
     audio_latents: Vec<f32>,
@@ -4356,19 +4508,13 @@ async fn run_upscale_denoise_pass<'r>(
     attn_policy: &AttentionPolicy,
     report_steps: bool,
 ) -> AuthorResult<Option<Vec<f32>>> {
-    let cfg = &meta.model_cfg;
-    let patch_u32 = [cfg.patch_size[0] as u32, cfg.patch_size[1] as u32, cfg.patch_size[2] as u32];
-    let mut packed_plan = Ref2VaPackedPlan::build(
-        token_tags, &[], comp_wh.0, comp_wh.1, win_pix_frames,
-        patch_u32, cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize,
-    ).map_err(|e| invalid_op("Ref2VaPackedPlan::build", e))?;
     packed_plan.video_latents = video_latents;
     packed_plan.audio_latents = audio_latents;
     packed_plan.build_timestep_plan(schedule).map_err(|e| invalid_op("build_timestep_plan", e))?;
-    let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), &packed_plan, schedule).await?;
+    let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), packed_plan, schedule).await?;
     let cond_opt = H3CondOptConfig::disabled();
     let out = denoise_h3_ref2va_on_request(
-        req, cfg, &packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
+        req, &meta.model_cfg, packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
         &adaln_src, attn_policy, &meta.outlier_key_blocks, meta.block_norm_weights.as_deref(),
         &cond_opt, report_steps,
     ).await?;
@@ -4398,14 +4544,22 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     let v_channels = meta.model_cfg.in_channels as usize;
     let frame_stride = (target_lat_h / 2) * (target_lat_w / 2) * (meta.model_cfg.video_patch_dim() as usize);
     let ((comp_h, comp_w), (kept_h, kept_w)) = (plan.computed_hw, plan.kept_hw);
+    // Every window has the same rows; only their values and timesteps differ.
+    let cfg = &meta.model_cfg;
+    let mut packed_plan = Ref2VaPackedPlan::build(
+        &token_tags, &[], comp_w, comp_h, win_pix_frames,
+        [cfg.patch_size[0] as u32, cfg.patch_size[1] as u32, cfg.patch_size[2] as u32],
+        cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize,
+    ).map_err(|e| invalid_op("Ref2VaPackedPlan::build", e))?;
     if is_leader {
+        log_step_tokens(up_req.counted_tokens, &packed_plan, token_tags.len());
         req.stage("denoising");
     }
 
     let refined_rows = if plan.windows.len() == 1 {
         let schedule = H3DualSchedule::upscale_2k(&plan).map_err(|e| invalid_op("H3DualSchedule::upscale_2k", e))?;
         run_upscale_denoise_pass(
-            req, meta, adapters, &token_tags, (comp_w, comp_h), win_pix_frames,
+            req, meta, adapters, &mut packed_plan,
             &schedule, video_rows, silent_audio_rows, &hs_dev, attn_policy, is_leader,
         ).await?
     } else {
@@ -4419,7 +4573,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
             for win in &plan.windows {
                 let (lo, hi) = (win.start_frame * frame_stride, (win.start_frame + win.num_frames) * frame_stride);
                 if let Some(out) = run_upscale_denoise_pass(
-                    req, meta, adapters, &token_tags, (comp_w, comp_h), win_pix_frames,
+                    req, meta, adapters, &mut packed_plan,
                     &step_sched, cur_rows[lo..hi].to_vec(), silent_audio_rows.clone(), &hs_dev, attn_policy, false,
                 ).await? {
                     win_outputs.push(out);

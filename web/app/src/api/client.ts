@@ -94,7 +94,7 @@ import type {
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
-import type { InTurn } from "./outbox"
+import type { Heard, InTurn } from "./outbox"
 import type { Transport } from "./transport"
 
 export type { VaultAsk, VaultStatus, VaultChanged } from "./calcifer"
@@ -246,10 +246,11 @@ export interface Options {
   action?: string
   /** It goes on as the page goes (`fetch`'s `keepalive`). */
   keepalive?: boolean
+  heard?: Heard
 }
 
 /** One try of a write, the edit it's of, and its action. */
-export type Write = Pick<Options, "once" | "edit" | "action" | "keepalive">
+export type Write = Pick<Options, "once" | "edit" | "action" | "keepalive" | "heard">
 
 /** A write in its turn behind every file dropped before it (`Action.uses`). What starts a run of the project takes only this. */
 export type WriteInTurn = Write & { readonly once: InTurn }
@@ -361,6 +362,8 @@ export class Client {
       let failure: ApiError
       try {
         const response = await this.transport.fetch(path, options.once ? { ...init, signal: options.once } : init)
+        const revision = Number(response.headers.get("Cozy-Revision"))
+        if (revision) options.heard?.(revision)
         if (response.ok || options.accept?.includes(response.status)) {
           if (attempt > 1) say(0)
           return response
@@ -685,9 +688,9 @@ export class Client {
     on: string[],
     key: string,
     also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned">,
-    { once }: WriteInTurn,
+    write: WriteInTurn,
   ): Promise<Asked> {
-    return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
+    return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */

@@ -1540,6 +1540,7 @@ impl PluginHost {
             residency_mode: meta.residency_mode.clone(),
             single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
             encode_only: meta.encode_only,
+            profile: crate::pinned_profile(obj)?,
         };
         let (boundary_state, mut hints) = pkg
             .begin_prepare(effective_entrypoint, sanitized.clone(), &prepare_meta)
@@ -3350,6 +3351,18 @@ mod tests {
             err.to_string().contains("missing"),
             "expected missing tensor error, got: {err}"
         );
+    }
+
+    #[test]
+    fn a_pinned_profile_counts_for_admission_as_the_run_uses_it() {
+        let host = PluginHost::default_builtin();
+        let meta = HostPrepareMeta { application: "h3:app", variant_name: "minimax-h3", block_count: 50, ..Default::default() };
+        let has_sol = |profile: Value| {
+            let payload = json!({ "prompt": "a red fox", "turbo": false, "steps": 8, "profile": profile });
+            host.prepare_request("minimax-h3", "generate", &payload, &meta).unwrap().geometry.unwrap().sol_steps
+        };
+        // The first ten steps are dense, in `aggressive` only the first six.
+        assert_eq!([has_sol(Value::Null), has_sol(json!("aggressive"))], [false, true]);
     }
 
     #[test]

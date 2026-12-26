@@ -617,8 +617,19 @@ fn said(models: &[String]) -> String {
 
 impl ProgressSnapshot {
     pub(crate) fn overlay(&self, record: &mut Execution) -> bool {
-        if self.revision <= record.revision || self.completed_units < record.completed_units {
+        if self.completed_units < record.completed_units {
             return false;
+        }
+        if self.revision <= record.revision {
+            // The record has changed since: its width, its needs, a fetch that ended. That takes back nothing a run at work has said.
+            let at_work = matches!(record.state, State::Starting | State::Running) && self.waiting.is_none();
+            let new = self.completed_units > record.completed_units || !self.detail.is_empty() && record.progress.as_ref() != Some(&self.detail);
+            if at_work && new {
+                record.completed_units = self.completed_units;
+                record.progress = Some(self.detail.clone()).filter(|detail| !detail.is_empty()).or(record.progress.take());
+                record.progress_at_ms = self.at_ms;
+            }
+            return at_work && new;
         }
         record.completed_units = self.completed_units;
         if !self.detail.is_empty() {

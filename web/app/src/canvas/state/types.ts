@@ -1,4 +1,5 @@
 import type { ChatUi } from "../chat"
+import { same } from "../words"
 import type { Agreed, Asset, Card, JsonValue, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
@@ -7,7 +8,7 @@ export type NodeId = string & { readonly __brand: "NodeId" }
 
 export const asNodeId = (raw: string): NodeId => raw as NodeId
 
-/** Monotonic project order counter (`nextProjectOrder()`), never wall-clock `performance.now()`. */
+/** A revision of the project: one more with each commit, whoever made it (cl-1704). */
 export type MutationSeq = number
 
 export const NOT_YET: MutationSeq = Number.POSITIVE_INFINITY
@@ -52,6 +53,8 @@ export interface OverlayPatch {
   readonly seq: MutationSeq
   /** The take it adds (a crop, a dropped file): a row that holds it has the change, whenever it was read. */
   readonly adds?: number
+  /** Its answer named no revision: a row of which it changes nothing has it. */
+  readonly unnamed?: boolean
 }
 
 /** Optimistic take tile created immediately on Render click until Calcifer lists it. */
@@ -70,8 +73,10 @@ export interface PendingWriteState {
   readonly baseRev: string | null
   readonly ownEtags: ReadonlySet<string>
   readonly lastOwnEtag: string | null
-  /** `NOT_YET` while `inFlightCount > 0`; finite `ackSeq` once drained; `-1` when no sent write awaits readback. */
+  /** `NOT_YET` while `inFlightCount > 0`; `acked` once drained; `-1` when no sent write awaits readback. */
   readonly seq: MutationSeq
+  /** The revision that has every write of it answered so far. */
+  readonly acked?: MutationSeq
 }
 
 /** Snapshot captured on delete so refusal or Undo restores the exact record and detached notes. */
@@ -125,9 +130,7 @@ export type NodeOverlay =
       readonly kind: "deleting"
       readonly serverName: string
       readonly snapshot: GoneSnapshot
-      readonly startedSeq: MutationSeq
       readonly ackSeq: MutationSeq | null
-      readonly sawConcurrentRecreate: boolean
       readonly baseRev: string | null
     }
 
@@ -143,7 +146,6 @@ export type PoseOverlay =
       readonly baseCanvasSeq: number
       readonly edits: ReadonlySet<string>
       readonly stage: "queued" | "in_flight" | "acked"
-      readonly ackSeq: MutationSeq | null
       readonly ackAt?: number
       readonly ackCanvasSeq?: number
     }
@@ -236,6 +238,8 @@ export interface NodeRecord {
   readonly localName: string
   readonly serverName: string | null
   readonly serverAsset?: Asset
+  /** The project document's heads `serverAsset` was read at. */
+  readonly serverHeads?: string[]
   readonly serverEntity?: Entity
   readonly serverCard?: Card
   /** Effective asset (`serverAsset` or `creating.initialAsset` merged with active overlay patches, named `localName`). */
@@ -296,9 +300,18 @@ export function writeStateOf(overlay: NodeOverlay): PendingWriteState | undefine
   }
 }
 
+const edited = ({ row }: OverlayPatch, asset: Asset) => (typeof row === "function" ? row(asset) : row)
+
 export function applyOverlayPatches(base: Asset, patches: ReadonlyArray<OverlayPatch>): Asset {
   if (!patches.length) return base
-  return patches.reduce<Asset>((acc, p) => ({ ...acc, ...(typeof p.row === "function" ? p.row(acc) : p.row) }), base)
+  return patches.reduce<Asset>((acc, p) => ({ ...acc, ...edited(p, acc) }), base)
+}
+
+/** Whether `asset`, a row of revision `at`, has the change `patch` makes. */
+export function hasPatch(patch: OverlayPatch, asset: Asset, at: MutationSeq): boolean {
+  if (patch.seq === NOT_YET) return false
+  if (patch.adds !== undefined && asset.prefixes?.some((held) => held.number === patch.adds)) return true
+  return patch.unnamed ? Object.entries(edited(patch, asset)).every(([field, value]) => same(asset[field as keyof Asset], value)) : at >= patch.seq
 }
 
 export function deriveEffectiveAsset(
