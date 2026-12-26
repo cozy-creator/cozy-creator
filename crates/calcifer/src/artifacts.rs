@@ -658,13 +658,7 @@ impl Calcifer {
             return Ok(path.clone());
         }
         if let Some(project_id) = project {
-            let root = crate::project::private_upload_root(api, project_id)?.ok_or_else(|| {
-                Error::new(
-                    Kind::Conflict,
-                    "private_storage_unavailable",
-                    "This project's private storage is unavailable.",
-                )
-            })?;
+            let (_, root) = crate::project::private_upload_root(api, project_id)?;
             if let Some(path) = crate::runs::files::held_for(&root, &resolved.digest) {
                 return Ok(path);
             }
@@ -739,13 +733,7 @@ impl Calcifer {
             ));
         }
         if let Some(project_id) = project {
-            let root = crate::project::private_upload_root(api, project_id)?.ok_or_else(|| {
-                Error::new(
-                    Kind::Conflict,
-                    "private_storage_unavailable",
-                    "This project's private storage is unavailable.",
-                )
-            })?;
+            let (_, root) = crate::project::private_upload_root(api, project_id)?;
             crate::runs::files::hold_in(api, project_id, &bytes)?;
             return crate::runs::files::held_for(&root, &resolved.digest).ok_or_else(|| {
                 Error::new(
