@@ -21,7 +21,7 @@ db = sqlite3.connect(h.dir / ".cozy/calcifer/state.db", timeout=30); db.execute(
 h.kill(signal.SIGTERM); h.start(); time.sleep(3); say("machines:", h.cozy("machine", "ls").out.strip()[-600:])
 def rows(p):
     view = p.dir if (p.dir / "project.db").exists() else p.view(); c = sqlite3.connect(f"file:{view}/project.db?mode=ro", uri=True, timeout=20)
-    try: got = [json.loads(r[0]) for r in c.execute("SELECT record FROM versions WHERE key = 'chat' ORDER BY number")]; walk = json.loads((c.execute("SELECT record FROM walk").fetchone() or ["{}"])[0])
+    try: c.isolation_level = None; c.execute("BEGIN"); got = [json.loads(r[0]) for r in c.execute("SELECT record FROM versions WHERE key = 'chat' ORDER BY number")]; walk = json.loads((c.execute("SELECT record FROM walk").fetchone() or ["{}"])[0])
     finally: c.close()
     return got, walk
 new = lambda: "project-" + os.urandom(16).hex()

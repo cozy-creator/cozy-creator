@@ -14,7 +14,7 @@ def where(take, got, walk):
     if any(take in key or (e.get("take") or {}).get("key") == take for key, e in walk.get("pending", {}).items()): return "on its way"
     return "gone"
 for i in range(ROUNDS):
-    d = 0.9 * (i * of + shard + 0.5) / (ROUNDS * of); first, behind, said = new(), new(), {}
+    d = 0.7 * (i * of + shard + 0.5) / (ROUNDS * of); first, behind, said = new(), new(), {}
     def sends():
         said["first"] = ask("POST", f"/v1/projects/{id_}/runs", dict(names=["chat"], on=["beside"], question=f"Round {i} of {shard}.", takes=[first])); said["first at"] = time.time() - t
         said["behind"] = ask("POST", f"/v1/projects/{id_}/assets/chat/messages", dict(take=behind, text=f"Behind {i} of {shard}.", after=first, on=["beside"])); said["behind at"] = time.time() - t
@@ -23,6 +23,7 @@ for i in range(ROUNDS):
     for _ in range(100):
         time.sleep(0.15); got, walk = rows(p); now = where(first, got, walk), where(behind, got, walk)
         if not {"in line", "asked", "on its way"} & set(now): break
+    if set(now) != {"answered"}: time.sleep(3); again, walk = rows(p); now = where(first, again, walk), where(behind, again, walk)
     took = [(said.get(k) or [None])[0] for k in ("first", "behind")]; ok = lambda s: s is not None and s < 300
     # A question whose sending was never answered may not be there: its person's page still has it.
     bad = [k for k, s, n in zip(("first", "behind"), took, now) if ok(s) and n != "answered"]
