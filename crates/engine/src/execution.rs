@@ -2516,6 +2516,12 @@ impl Engine {
         Ok(again)
     }
 
+    /// Whether run `id` is to be prepared and nothing here does that.
+    pub(crate) fn left_preparing(&self, id: &str) -> bool {
+        let preparing = |run: Option<Execution>| run.is_some_and(|run| run.state == State::Queued && run.waiting_reason.as_deref() == Some(crate::journal::PREPARING));
+        !self.owns_key(&self.run_key(id)) && self.going(id).is_ok_and(preparing)
+    }
+
     /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
     /// with the access that stayed off this machine's disk.
     pub(crate) fn park(&self, id: &str) -> io::Result<()> {
