@@ -251,9 +251,10 @@ pub fn forward_h3_adaln_block_proj<'g>(
 
 /// Per-step execution policy for the shared 50-block MiniMax-H3 DiT stack.
 ///
-/// Crucially, all dense steps (`step_idx < dense_first_steps`) produce the EXACT same `OpGraph`
-/// and `GraphFingerprint`, and all sparse steps (`step_idx >= dense_first_steps`) produce ONE
-/// shared `OpGraph` and `GraphFingerprint` -> zero pinned weight eviction across all steps!
+/// Crucially, all dense steps (`step_idx < dense_first_steps` or
+/// `step_idx + dense_last_steps >= total_steps`) produce the EXACT same `OpGraph` and
+/// `GraphFingerprint`, and all sparse steps produce ONE shared `OpGraph` and `GraphFingerprint` ->
+/// zero pinned weight eviction across all steps!
 #[derive(Debug, Clone)]
 pub struct H3DitBlockSpec {
     pub segments: Vec<H3PackedSegment>,
@@ -261,6 +262,11 @@ pub struct H3DitBlockSpec {
     pub total_steps: usize,
     pub global_seq_len: usize,
     pub protected_prefix: usize,
+    /// Key-side exact Sol sink token count (`>= protected_prefix`, clamped to `global_seq_len`,
+    /// `cr-678`). When strictly greater than `protected_prefix` (e.g. Turbo Target Frame-0 key
+    /// sink), emits asymmetric `Approx::sol_block_sparse_asymmetric(protected_prefix, sink_k, tau)`
+    /// so late video queries always attend exact to Target Frame 0 while Frame 0 queries stay sparse.
+    pub sink_k_tokens: usize,
     pub attn_policy: AttentionPolicy,
     pub outlier_key_blocks: Vec<bool>,
     pub sequence_parallel: bool,
@@ -277,6 +283,15 @@ pub struct H3DitBlockSpec {
 }
 
 impl H3DitBlockSpec {
+    /// Effective Sol key-side exact sink token count (`>= protected_prefix`, clamped to
+    /// `global_seq_len`).
+    #[inline]
+    pub fn effective_sink_k_tokens(&self) -> usize {
+        self.sink_k_tokens
+            .max(self.protected_prefix)
+            .min(self.global_seq_len)
+    }
+
     #[cfg(test)]
     pub(crate) fn block_attention_approx(&self, blk_idx: usize) -> Approx {
         self.block_attention_approx_with_sink_q(blk_idx, None)
@@ -294,7 +309,10 @@ impl H3DitBlockSpec {
         let is_dense_layer = self.attn_policy.dense_layers.contains(&blk_idx)
             || (self.attn_policy.backend.is_sparse() && blk_idx <= 1);
         let in_sparse_window = self.step_idx >= self.attn_policy.dense_first_steps
-            && self.step_idx + self.attn_policy.dense_last_steps < self.total_steps;
+            && self
+                .step_idx
+                .saturating_add(self.attn_policy.dense_last_steps)
+                < self.total_steps;
         let use_sol = self.attn_policy.backend.is_sparse()
             && !is_dense_layer
             && in_sparse_window
@@ -302,10 +320,12 @@ impl H3DitBlockSpec {
             && self.protected_prefix < self.global_seq_len;
 
         if use_sol {
+            let sink_k = self.effective_sink_k_tokens();
             match sink_q {
-                Some(sq) => Approx::sol_block_sparse_asymmetric(
-                    sq,
+                Some(sq) => Approx::sol_block_sparse_asymmetric(sq, sink_k, self.attn_policy.tau),
+                None if sink_k > self.protected_prefix => Approx::sol_block_sparse_asymmetric(
                     self.protected_prefix,
+                    sink_k,
                     self.attn_policy.tau,
                 ),
                 None => Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau),
@@ -1408,6 +1428,7 @@ fn h3_ref2va_step_predict<'g>(
     num_steps: usize,
     global_seq: usize,
     protected_prefix: usize,
+    sink_k_tokens: usize,
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
     is_sp: bool,
@@ -1440,6 +1461,7 @@ fn h3_ref2va_step_predict<'g>(
             total_steps: num_steps,
             global_seq_len: global_seq,
             protected_prefix,
+            sink_k_tokens,
             attn_policy: attn_policy.clone(),
             outlier_key_blocks: outlier_key_blocks.to_vec(),
             sequence_parallel: is_sp,
@@ -1737,7 +1759,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
 
         let in_sparse = attn_policy.backend.is_sparse()
             && s_idx >= attn_policy.dense_first_steps
-            && s_idx + attn_policy.dense_last_steps < num_steps;
+            && s_idx.saturating_add(attn_policy.dense_last_steps) < num_steps;
         let regime = usize::from(in_sparse);
         if !seen_regime[regime] {
             seen_regime[regime] = true;
@@ -1802,11 +1824,16 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     // 3. Execute on-device denoising strictly via `Request::sample_streams`
     //    (at most 2 recorded graphs -> 51/51 distributed CUDA Graphlets!).
     let protected_prefix = plan.protected_prefix();
+    let sink_k_tokens =
+        plan.sol_sink_k_tokens(has_pdd_heads && attn_policy.backend.is_sparse());
     tracing::info!(
         start_step = step_lo,
         total_steps = num_steps,
         seq_len = stage.s_r,
         protected_prefix,
+        sink_k_tokens,
+        dense_first_steps = attn_policy.dense_first_steps,
+        dense_last_steps = attn_policy.dense_last_steps,
         effective_vram_mib = effective_vram >> 20,
         ff_stripes,
         fold_norm_weights,
@@ -1836,6 +1863,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
                         num_steps,
                         stage.global_seq,
                         protected_prefix,
+                        sink_k_tokens,
                         attn_policy,
                         outlier_key_blocks,
                         is_sp,
@@ -1871,6 +1899,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
                     num_steps,
                     stage.global_seq,
                     protected_prefix,
+                    sink_k_tokens,
                     attn_policy,
                     outlier_key_blocks,
                     is_sp,
@@ -2283,6 +2312,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
             total_steps: 1,
             global_seq_len: 6,
             protected_prefix: 2,
+            sink_k_tokens: 2,
             attn_policy: AttentionPolicy::default(),
             outlier_key_blocks: vec![false; cfg.num_layers],
             sequence_parallel: false,
@@ -3464,5 +3494,221 @@ mod tests {
         assert_eq!(tables.lookup_norm_out_row(0.25).unwrap().len(), 2 * h);
         assert_eq!(tables.lookup_block_row(0, 0.25, H3_VIDEO_TAG).unwrap().len(), 6 * h);
         assert!(tables.lookup_norm_out_row(0.25).unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn turbo_sol_3_4_1_and_frame0_sink_capture_safe_on_sm89_and_sm120() {
+        use strassen::adapter::InferenceProfile;
+        use strassen::exec::{
+            AttentionMask, ExecTarget, HardwareBudget, OpKind, bind_cuda_plan,
+            compile_plan_ladder_prepared,
+        };
+        use crate::plugin_video_req::h3_turbo_sparse_schedule;
+
+        let make_spec = |profile: InferenceProfile, step_idx: usize, sink_k_tokens: usize| {
+            let mut policy = AttentionPolicy::from_sparse_schedule(
+                h3_turbo_sparse_schedule(profile),
+                profile,
+                SmArch::Sm120,
+            );
+            policy.min_seq_len = 256;
+            H3DitBlockSpec {
+                segments: vec![
+                    H3PackedSegment { start: 0, len: 130, t_slot: 0, tag: H3_TEXT_TAG },
+                    H3PackedSegment { start: 130, len: 894, t_slot: 0, tag: H3_VIDEO_TAG },
+                ],
+                step_idx,
+                total_steps: 8,
+                global_seq_len: 1_024,
+                protected_prefix: 130,
+                sink_k_tokens,
+                attn_policy: policy,
+                outlier_key_blocks: vec![false; 3],
+                sequence_parallel: false,
+                ff_stripes: 1,
+                fold_norm_weights: true,
+            }
+        };
+
+        // 1. Canonical Fast (`3+4+1`): dense on [0, 1, 2, 7], asymmetric Sol w/ Frame-0 key sink
+        //    on [3, 4, 5, 6]; dense layers 0/1 always Int8Dense.
+        let mut dense_steps_fast = Vec::new();
+        let mut sparse_steps_fast = Vec::new();
+        for s in 0..8 {
+            let spec = make_spec(InferenceProfile::Fast, s, 256);
+            assert_eq!(spec.block_attention_approx(0), Approx::Int8Dense);
+            assert_eq!(spec.block_attention_approx(1), Approx::Int8Dense);
+            match spec.block_attention_approx(2) {
+                Approx::Int8Dense => dense_steps_fast.push(s),
+                Approx::SolBlockSparse {
+                    sink_tokens: 256,
+                    sink_q_tokens: Some(130),
+                    ..
+                } => sparse_steps_fast.push(s),
+                other => panic!("unexpected approx on 3+4+1 step {s}: {other:?}"),
+            }
+        }
+        assert_eq!(dense_steps_fast, vec![0, 1, 2, 7]);
+        assert_eq!(sparse_steps_fast, vec![3, 4, 5, 6]);
+
+        // 2. Canonical Aggressive (`2+6+0`): dense on [0, 1], asymmetric Sol w/ Frame-0 key sink
+        //    on [2..8].
+        let mut dense_steps_agg = Vec::new();
+        let mut sparse_steps_agg = Vec::new();
+        for s in 0..8 {
+            let spec = make_spec(InferenceProfile::Aggressive, s, 256);
+            match spec.block_attention_approx(2) {
+                Approx::Int8Dense => dense_steps_agg.push(s),
+                Approx::SolBlockSparse {
+                    sink_tokens: 256,
+                    sink_q_tokens: Some(130),
+                    ..
+                } => sparse_steps_agg.push(s),
+                other => panic!("unexpected approx on 2+6+0 step {s}: {other:?}"),
+            }
+        }
+        assert_eq!(dense_steps_agg, vec![0, 1]);
+        assert_eq!(sparse_steps_agg, vec![2, 3, 4, 5, 6, 7]);
+
+        // 3. Symmetric sink fallback (`sink_k == protected_prefix`, e.g. `[P | U | TV]` or Regular):
+        //    emits symmetric `Approx::sol_block_sparse` (`sink_q_tokens: None`).
+        assert_eq!(
+            make_spec(InferenceProfile::Fast, 3, 130).block_attention_approx(2),
+            Approx::sol_block_sparse(130, 1.0)
+        );
+        assert_eq!(
+            make_spec(InferenceProfile::Fast, 7, 130).block_attention_approx(2),
+            Approx::Int8Dense
+        );
+
+        // 4. Verify `bind_cuda_plan` is 100% `capture_safe` on BOTH Sm89 and Sm120 for:
+        //    - Sparse step with asymmetric Frame-0 key sink (sink_q=130, sink_k=256)
+        //    - Trailing Step-7 Dense Int8 (`3+4+1`)
+        let mut dit_cfg = MinimaxH3Config::ref2va();
+        dit_cfg.num_layers = 3;
+        dit_cfg.hidden_size = 256;
+        dit_cfg.num_attention_heads = 2;
+        dit_cfg.attention_head_dim = 128;
+        dit_cfg.ffn_dim = 512;
+
+        let mut r = strassen::author::MemoryWeightResolver::new();
+        for i in 0..dit_cfg.num_layers {
+            let p = format!("transformer_blocks.{i}");
+            r.insert_bf16("model", format!("{p}.norm1.weight"), vec![256])
+                .unwrap();
+            r.insert_bf16("model", format!("{p}.norm2.weight"), vec![256])
+                .unwrap();
+            r.insert_bf16("model", format!("{p}.attn.norm_q.weight"), vec![128])
+                .unwrap();
+            r.insert_bf16("model", format!("{p}.attn.norm_k.weight"), vec![128])
+                .unwrap();
+            for k in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+                r.insert_shaped(
+                    "model",
+                    format!("{p}.{k}.weight"),
+                    vec![256, 256],
+                    WeightEncoding::Int8,
+                )
+                .unwrap();
+            }
+            r.insert_shaped(
+                "model",
+                format!("{p}.ff.net.0.proj.weight"),
+                vec![1024, 256],
+                WeightEncoding::Int8,
+            )
+            .unwrap();
+            r.insert_shaped(
+                "model",
+                format!("{p}.ff.net.2.weight"),
+                vec![256, 512],
+                WeightEncoding::Int8,
+            )
+            .unwrap();
+        }
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 8,
+            block_compute_ms_hint: 1.0,
+        };
+
+        for (label, spec, expected_prefix) in [
+            (
+                "sparse_frame0_sink",
+                make_spec(InferenceProfile::Fast, 3, 256),
+                "block_sparse_attention_int8_mma",
+            ),
+            (
+                "step7_dense_int8",
+                make_spec(InferenceProfile::Fast, 7, 256),
+                "attention_int8_mma",
+            ),
+        ] {
+            let g = Ops::record(
+                &[
+                    ("x", TensorDesc::contiguous(vec![1_024, 256], DType::Bf16)),
+                    ("adaln", TensorDesc::contiguous(vec![3, 2, 6, 256], DType::Bf16)),
+                    ("cos", TensorDesc::contiguous(vec![1_024, 48], DType::F32)),
+                    ("sin", TensorDesc::contiguous(vec![1_024, 48], DType::F32)),
+                ],
+                &r,
+                |ops, xs| {
+                    forward_h3_dit_blocks(ops, &dit_cfg, &spec, xs[0], xs[1], xs[2], xs[3])
+                },
+            )
+            .unwrap();
+
+            if label == "sparse_frame0_sink" {
+                assert!(
+                    g.nodes.iter().any(|n| matches!(
+                        n.op,
+                        OpKind::Attention(ref p)
+                            if matches!(
+                                p.mask,
+                                AttentionMask::SolBlockSparse {
+                                    block_size: 64,
+                                    sink_tokens: 256,
+                                    sink_q_tokens: Some(130),
+                                    ..
+                                }
+                            )
+                    )),
+                    "sparse Frame-0 sink graph must record asymmetric SolBlockSparse(sink_q=130, sink_k=256)"
+                );
+            }
+
+            for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder =
+                    compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(1 << 20)).unwrap();
+                let plan = ladder.primary().unwrap();
+                bind_cuda_plan(&g, plan)
+                    .unwrap_or_else(|e| panic!("{label} must bind cleanly on {target:?}: {e}"));
+                assert!(
+                    plan.arena.kernel_choices.iter().all(|c| c.capture_safe),
+                    "{label} on {target:?} must be 100% CUDA-graph capture_safe; non-safe: {:?}",
+                    plan.arena
+                        .kernel_choices
+                        .iter()
+                        .filter(|c| !c.capture_safe)
+                        .map(|c| c.kernel_id.as_str())
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    plan.arena
+                        .kernel_choices
+                        .iter()
+                        .any(|c| c.kernel_id.starts_with(expected_prefix)),
+                    "{label} on {target:?} expected kernel starting with {expected_prefix}, got {:?}",
+                    plan.arena
+                        .kernel_choices
+                        .iter()
+                        .map(|c| c.kernel_id.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

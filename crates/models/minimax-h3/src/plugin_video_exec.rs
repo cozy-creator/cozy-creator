@@ -5763,6 +5763,7 @@ mod tests {
             total_steps: 1,
             global_seq_len: 133_200,
             protected_prefix: 128,
+            sink_k_tokens: 128,
             attn_policy: policy,
             outlier_key_blocks: vec![false; 50],
             sequence_parallel: false,
