@@ -10,13 +10,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value as Json;
 use strassen::author::{
-    CheckpointMount, CheckpointWeightStore, GgufMetadata, GgufMountOptions, GgufValue,
-    WeightResolver, is_lm_head_key,
+    CheckpointMount, CheckpointWeightStore, WeightResolver, is_lm_head_key,
 };
 use strassen::prelude::Lm;
 use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
@@ -30,12 +28,11 @@ use tensorfs::ExecLayout;
 
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY, LlmArchRegistry,
-    LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts, MountedLlmRuntime,
-    ParsedLlmConfig, compact_arch_tag, config_arch_tags, default_resolve_reasoning,
-    extract_eos_token_ids, global_llm_arch_by_id, global_llm_arch_for_config,
-    global_llm_arch_for_tag, register_global_llm_arch, register_global_llm_archs,
-    register_global_prompt_asset_loader, with_global_llm_arch_registry,
+    DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, LlmArchRegistry, LlmArchSpec,
+    LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts, MountedLlmRuntime, ParsedLlmConfig,
+    config_arch_tags, default_resolve_reasoning, extract_eos_token_ids, global_llm_arch_by_id,
+    register_global_llm_arch, register_global_llm_archs, register_global_prompt_asset_loader,
+    with_global_llm_arch_registry,
 };
 
 /// In every config handed to an [`LlmArchSpec`]: whether the weights hold llama.cpp's converter's values
@@ -418,98 +415,6 @@ pub fn inspect_cozytensors_llm_arch(
     with_global_llm_arch_registry(|reg| {
         inspect_cozytensors_llm_arch_with_registry(reg, ckpt, component)
     })
-}
-
-pub fn inspect_gguf_te_arch(gguf_path: &Path) -> Result<LlmArchProbe> {
-    let meta = GgufMetadata::from_file(gguf_path)
-        .map_err(|e| Error::Unsupported(format!("inspect GGUF '{}': {e}", gguf_path.display())))?;
-    if meta.architecture.trim().is_empty() {
-        return Err(Error::Unsupported(format!(
-            "GGUF '{}' metadata missing general.architecture",
-            gguf_path.display()
-        )));
-    }
-    Ok(match global_llm_arch_for_tag(&meta.architecture) {
-        Some(spec) => LlmArchProbe::Registered(spec.id()),
-        None => LlmArchProbe::Unregistered(meta.architecture),
-    })
-}
-
-/// Build an HF-compatible config JSON payload from standard [`GgufMetadata`] fields (shared by
-/// standalone `.gguf` [`LlmArchSpec`] parsers).
-pub fn gguf_meta_to_common_hf_json(meta: &GgufMetadata) -> Result<Json> {
-    let mut val: Json = serde_json::from_slice(
-        &meta
-            .to_hf_config_json()
-            .map_err(|e| Error::Config(e.to_string()))?,
-    )
-    .map_err(|e| Error::Config(format!("parse synthesized GGUF config json: {e}")))?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert(GGUF_VALUES.into(), Json::Bool(true));
-        if let Some(sections) = meta.rope_dimension_sections() {
-            obj.insert(
-                "rope_scaling".into(),
-                serde_json::json!({ "mrope_section": sections }),
-            );
-        }
-        if let Some(v) = meta
-            .arch_get("full_attention_interval")
-            .and_then(GgufValue::as_u64)
-        {
-            obj.insert("full_attention_interval".into(), Json::from(v));
-        }
-        if let Some(v) = meta.arch_get("ssm.conv_kernel").and_then(GgufValue::as_u64) {
-            obj.insert("linear_conv_kernel_dim".into(), Json::from(v));
-        }
-        if let Some(v) = meta.arch_get("ssm.group_count").and_then(GgufValue::as_u64) {
-            obj.insert("linear_num_key_heads".into(), Json::from(v));
-        }
-        if let Some(v) = meta
-            .arch_get("ssm.time_step_rank")
-            .and_then(GgufValue::as_u64)
-        {
-            obj.insert("linear_num_value_heads".into(), Json::from(v));
-        }
-        if let Some(v) = meta.arch_get("ssm.state_size").and_then(GgufValue::as_u64) {
-            obj.insert("linear_key_head_dim".into(), Json::from(v));
-        }
-        if let Some(rot_dim) = meta
-            .arch_get("rope.dimension_count")
-            .and_then(GgufValue::as_u64)
-            && let Some(hd) = meta.key_length
-            && hd > 0
-        {
-            obj.insert(
-                "partial_rotary_factor".into(),
-                Json::from((rot_dim as f64) / (hd as f64)),
-            );
-            obj.insert("partial_rotary_dim".into(), Json::from(rot_dim));
-        }
-        if let Some(v) = meta.arch_get("expert_count").and_then(GgufValue::as_u64) {
-            obj.insert("num_experts".into(), Json::from(v));
-        }
-        if let Some(v) = meta
-            .arch_get("expert_used_count")
-            .and_then(GgufValue::as_u64)
-        {
-            obj.insert("num_experts_per_tok".into(), Json::from(v));
-        }
-        if let Some(v) = meta.arch_get("expert_feed_forward_length").and_then(|val| {
-            val.as_u64().or_else(|| {
-                val.as_i32_slice()
-                    .and_then(|s| s.iter().copied().find(|&x| x > 0).map(|x| x as u64))
-            })
-        }) {
-            obj.insert("moe_intermediate_size".into(), Json::from(v));
-        }
-        if let Some(v) = meta
-            .arch_get("expert_shared_feed_forward_length")
-            .and_then(GgufValue::as_u64)
-        {
-            obj.insert("shared_expert_intermediate_size".into(), Json::from(v));
-        }
-    }
-    Ok(val)
 }
 
 fn unwrap_preprocessor_json_object(
@@ -1032,126 +937,6 @@ pub fn mount_cozytensors_llm_into_store(
     })
 }
 
-/// Locate a sibling `mmproj*.gguf` vision projector alongside `gguf_path`, if present.
-pub fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<std::path::PathBuf> {
-    let parent = gguf_path.parent()?;
-    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(parent)
-        .ok()?
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    let lower = n.to_ascii_lowercase();
-                    lower.contains("mmproj") && lower.ends_with(".gguf")
-                })
-        })
-        .collect();
-    candidates.sort();
-    candidates.into_iter().next()
-}
-
-/// Mount a standalone `.gguf` (+ optional sibling `mmproj*.gguf`) checkpoint lazily into `store`
-/// under `slot` using an explicit [`LlmArchRegistry`] (`cr-445`, `cr-470`).
-pub fn mount_gguf_llm_into_store_with_registry(
-    registry: &LlmArchRegistry,
-    store: &CheckpointWeightStore,
-    slot: &str,
-    gguf_path: &Path,
-    mmproj_path: Option<&Path>,
-    headless: bool,
-) -> Result<MountedNativeLlm> {
-    let (meta, spec) = store
-        .mount_gguf_file_resolving(slot, gguf_path, |meta| {
-            let spec = registry.match_tag(&meta.architecture).ok_or_else(|| {
-                strassen::author::AuthorError::InvalidOp {
-                    op: "mount_gguf_llm".into(),
-                    detail: format!("unregistered GGUF architecture {:?}", meta.architecture),
-                }
-            })?;
-            let mut opts = GgufMountOptions::new();
-            if let Some(mapper) = spec.weight_key_map() {
-                opts = opts.with_key_map(mapper);
-            }
-            if headless {
-                opts = opts.without_lm_head();
-            }
-            Ok((opts, spec))
-        })
-        .map_err(|e| Error::Unsupported(format!("mount GGUF '{}': {e}", gguf_path.display())))?;
-
-    let mm_meta = if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
-        Some(
-            store
-                .mount_gguf_mmproj_file(slot, mp, GgufMountOptions::new())
-                .map_err(|e| {
-                    Error::Weights(format!("mount mmproj GGUF '{}': {e}", mp.display()))
-                })?,
-        )
-    } else {
-        None
-    };
-
-    let sibling_cfg_bytes = gguf_path
-        .parent()
-        .map(|p| p.join("config.json"))
-        .filter(|p| p.is_file())
-        .and_then(|p| std::fs::read(&p).ok());
-
-    let tokenizer = if let Some(parent) = gguf_path.parent()
-        && parent.join("tokenizer.json").is_file()
-    {
-        Tokenizer::from_hf_dir(parent)?
-    } else {
-        meta.build_tokenizer()
-            .map_err(|e| Error::Unsupported(format!("GGUF tokenizer load: {e}")))?
-    };
-
-    let parsed = spec.parse_gguf_config(&GgufConfigCtx {
-        store,
-        slot,
-        meta: &meta,
-        mmproj_meta: mm_meta.as_ref(),
-        sibling_config_json: sibling_cfg_bytes.as_deref(),
-        tokenizer: &tokenizer,
-    })?;
-
-    let mut approx_weight_bytes = std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0);
-    if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
-        approx_weight_bytes =
-            approx_weight_bytes.saturating_add(std::fs::metadata(mp).map(|m| m.len()).unwrap_or(0));
-    }
-
-    Ok(MountedNativeLlm {
-        spec,
-        arch_id: spec.id(),
-        model: spec.model(),
-        config_json: parsed.config_json,
-        tokenizer,
-        declared_layers: parsed.facts.declared_layers,
-        retained_layers: parsed.facts.retained_layers,
-        hidden_size: parsed.facts.hidden_size,
-        has_vision: parsed.facts.has_vision,
-        facts: parsed.facts,
-        has_output_norm: store.contains(slot, "output_norm.weight")
-            || store.contains(slot, "output_hc_norm.weight"),
-        approx_weight_bytes,
-    })
-}
-
-/// Mount a standalone `.gguf` (+ optional sibling `mmproj*.gguf`) checkpoint lazily into `store`
-/// under `slot` using the process-wide default [`LlmArchRegistry`] (`cr-445`, `cr-470`).
-pub fn mount_gguf_llm_into_store(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    gguf_path: &Path,
-    mmproj_path: Option<&Path>,
-    headless: bool,
-) -> Result<MountedNativeLlm> {
-    with_global_llm_arch_registry(|reg| {
-        mount_gguf_llm_into_store_with_registry(reg, store, slot, gguf_path, mmproj_path, headless)
-    })
-}
-
 /// Prioritized component list for resolving checkpoint-bundled prompt assets without leaking
 /// prompts from unrelated sibling weight-bearing components in multi-component checkpoints.
 pub fn prompt_asset_search_components<'a>(
@@ -1432,10 +1217,6 @@ mod tests {
             "test.mock_lm/1"
         }
 
-        fn matches_tag(&self, raw_tag: &str) -> bool {
-            compact_arch_tag(raw_tag) == "mocklm"
-        }
-
         fn model(&self) -> &'static Lm {
             &MOCK_LM
         }
@@ -1470,10 +1251,6 @@ mod tests {
                     has_mtp_draft: mtp,
                 },
             })
-        }
-
-        fn parse_gguf_config(&self, _ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-            Err(Error::Unsupported("mock gguf unsupported".into()))
         }
     }
 
@@ -1694,7 +1471,12 @@ mod tests {
         registry.register(&MOCK_ARCH);
         let comp_ref = ck.header().component("model").unwrap();
         let cfg = resolve_cozytensors_raw_config(&ck, comp_ref).unwrap();
-        assert!(registry.match_config_json(&cfg).is_none());
+        assert_eq!(cfg["architectures"], json!(["UnsupportedMoe"]));
+        assert!(cfg.get("model_type").is_none());
+        assert_eq!(
+            inspect_cozytensors_te_arch_with_registry(&registry, &ck, None).unwrap(),
+            LlmArchProbe::Unregistered("test.unknown_moe/1".into())
+        );
     }
 
     #[test]

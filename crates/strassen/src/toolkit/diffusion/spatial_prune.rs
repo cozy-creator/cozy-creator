@@ -163,15 +163,6 @@ pub struct SpatialRgbGuide {
     pub intra_detail: Vec<f32>,
 }
 
-#[inline]
-fn composite_over_white_u8(c: u8, a: u8) -> u8 {
-    match a {
-        255 => c,
-        0 => 255,
-        _ => ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a)) + 127) / 255) as u8,
-    }
-}
-
 impl SpatialRgbGuide {
     /// Compute per-patch normalized sRGB mean and intra-patch detail energy from packed RGB8
     /// (`channels == 3`) or straight RGBA8 (`channels == 4`) pixel bytes over an arbitrary
@@ -311,9 +302,15 @@ impl SpatialRgbGuide {
                         let (r, g, b, a) = if composite_rgba {
                             let a = pixels[off + 3];
                             (
-                                composite_over_white_u8(pixels[off], a),
-                                composite_over_white_u8(pixels[off + 1], a),
-                                composite_over_white_u8(pixels[off + 2], a),
+                                strassen_media::image::composite_channel_over_white(pixels[off], a),
+                                strassen_media::image::composite_channel_over_white(
+                                    pixels[off + 1],
+                                    a,
+                                ),
+                                strassen_media::image::composite_channel_over_white(
+                                    pixels[off + 2],
+                                    a,
+                                ),
                                 255u8,
                             )
                         } else if track_alpha {
@@ -348,9 +345,15 @@ impl SpatialRgbGuide {
                         let (r, g, b, a) = if composite_rgba {
                             let a = pixels[off + 3];
                             (
-                                composite_over_white_u8(pixels[off], a),
-                                composite_over_white_u8(pixels[off + 1], a),
-                                composite_over_white_u8(pixels[off + 2], a),
+                                strassen_media::image::composite_channel_over_white(pixels[off], a),
+                                strassen_media::image::composite_channel_over_white(
+                                    pixels[off + 1],
+                                    a,
+                                ),
+                                strassen_media::image::composite_channel_over_white(
+                                    pixels[off + 2],
+                                    a,
+                                ),
                                 255u8,
                             )
                         } else if track_alpha {

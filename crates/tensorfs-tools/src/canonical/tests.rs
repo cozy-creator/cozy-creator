@@ -520,6 +520,104 @@ fn synth_qwen4_gguf_and_hf_qwen35_configs_preserve_canonical_fields_and_gguf_fla
 }
 
 #[test]
+fn qwen4_gguf_recurrent_layers_dense_and_sparse_indexer_enrichment() {
+    let make_tensor = |key: &str, shape: Vec<u64>| Tensor {
+        key: key.into(),
+        dtype: Dtype::BF16,
+        shape,
+        body: Body::Data(Location {
+            chunk: 0,
+            offset: 0,
+            length: 0,
+        }),
+    };
+    let qwen4_comp = Component {
+        name: "model".into(),
+        class: ClassRef::default(),
+        config: Config::new(),
+        tensors: vec![
+            make_tensor("token_embd.weight", vec![64, 16]),
+            make_tensor("blk.0.hc_attn_norm.weight", vec![64]),
+        ],
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+
+    // 1. Standalone GGUF `<arch>.attention.recurrent_layers` sets `layer_is_recurrent` without
+    //    `compress_ratios` (trimming trailing MTP entries) and does NOT synthesize `qsa`.
+    let dense_gguf: Config = serde_json::from_value(json!({
+        "general.architecture": "qwen4exp",
+        "qwen4exp.vocab_size": 64,
+        "qwen4exp.embedding_length": 16,
+        "qwen4exp.block_count": 5,
+        "qwen4exp.nextn_predict_layers": 1,
+        "qwen4exp.attention.head_count": 2,
+        "qwen4exp.attention.head_count_kv": 1,
+        "qwen4exp.attention.key_length": 8,
+        "qwen4exp.rope.dimension_count": 4,
+        "qwen4exp.rope.dimension_sections": [1, 1, 0, 0],
+        "qwen4exp.expert_count": 4,
+        "qwen4exp.expert_used_count": 2,
+        "qwen4exp.expert_feed_forward_length": 16,
+        "qwen4exp.attention.recurrent_layers": [true, false, true, false, false]
+    }))
+    .unwrap();
+    let dense_out =
+        synth_qwen_lm_config(COZY_ARCH_QWEN4_LM, &qwen4_comp, &dense_gguf).unwrap();
+    assert_eq!(dense_out.get("num_hidden_layers"), Some(&json!(4)));
+    assert_eq!(
+        dense_out.get("layer_is_recurrent"),
+        Some(&json!([true, false, true, false]))
+    );
+    assert!(
+        !dense_out.contains_key("qsa"),
+        "dense attention without compress_ratios/indexer keys must not synthesize qsa"
+    );
+
+    // 2. All-zero `compress_ratios` still defers to explicit `attention.recurrent_layers` and
+    //    does NOT synthesize `qsa`.
+    let mut zero_compress = dense_gguf.clone();
+    zero_compress.insert(
+        "qwen4exp.attention.compress_ratios".into(),
+        json!([0, 0, 0, 0, 0]),
+    );
+    let zero_out =
+        synth_qwen_lm_config(COZY_ARCH_QWEN4_LM, &qwen4_comp, &zero_compress).unwrap();
+    assert_eq!(
+        zero_out.get("layer_is_recurrent"),
+        Some(&json!([true, false, true, false]))
+    );
+    assert!(
+        !zero_out.contains_key("qsa"),
+        "all-zero compress_ratios without indexer keys must not synthesize qsa"
+    );
+
+    // 3. Explicit sparse-indexer keys + `qsa.pool_size` synthesize `qsa` while preserving
+    //    `layer_is_recurrent` and falling back `rotary_dim` to `rope.dimension_count`.
+    let mut indexed = dense_gguf;
+    indexed.insert("qwen4exp.attention.indexer.head_count".into(), json!(8));
+    indexed.insert("qwen4exp.attention.indexer.key_length".into(), json!(64));
+    indexed.insert("qwen4exp.attention.indexer.top_k".into(), json!(1024));
+    indexed.insert("qwen4exp.qsa.pool_size".into(), json!(8));
+    let indexed_out =
+        synth_qwen_lm_config(COZY_ARCH_QWEN4_LM, &qwen4_comp, &indexed).unwrap();
+    assert_eq!(
+        indexed_out.get("layer_is_recurrent"),
+        Some(&json!([true, false, true, false]))
+    );
+    assert_eq!(
+        indexed_out.get("qsa"),
+        Some(&json!({
+            "indexer_heads": 8,
+            "indexer_dim": 64,
+            "kpool": 8,
+            "top_k_tokens": 1024,
+            "rotary_dim": 4
+        }))
+    );
+}
+
+#[test]
 fn synth_minimax_h3_dit_and_video_vae_configs_emit_valid_canonical_defaults() {
     let make_tensor = |key: &str, shape: Vec<u64>| Tensor {
         key: key.into(),

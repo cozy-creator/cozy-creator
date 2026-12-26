@@ -16,7 +16,7 @@ use crate::entrypoint_pkg::{
     TypedEntrypointPackage,
 };
 use crate::geometry::{ImageCanvasSpec, author_edit_frame, validated_edit_frame};
-use crate::media::probe_staged_image_dims;
+use crate::staged_media::probe_staged_image_dims;
 use crate::text_encoder::TextEncodeRequest;
 use crate::{ModelError, Result};
 

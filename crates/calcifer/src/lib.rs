@@ -1337,6 +1337,7 @@ impl Calcifer {
         lock(&self.warm).clear();
         for behind in lock(&self.behind).values_mut() { behind.retain(|id,_|!ids.contains(id)); }
         crate::project::purge::forget(&self.store, project);
+        if let Some(api) = self.api() { api.enhancer.forget(project); }
     }
 
     /// Existing accepted work can settle after viewing closes. This never

@@ -422,28 +422,4 @@ impl BiRefNetConfig {
         cfg.validate_component_weights(component)?;
         Ok(cfg)
     }
-
-    /// Resolve [`BiRefNetConfig`] from a `cozytensors/2` [`Header`], refusing legacy
-    /// `cozytensors/1` headers loudly and verifying the component's canonical `arch` tag.
-    pub fn from_v2_header(
-        header: &tensorfs::format::Header,
-        component_name: &str,
-    ) -> Result<Self> {
-        if !header.is_v2() {
-            return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header.component(component_name).ok_or_else(|| {
-            Error::Weights(format!(
-                "birefnet checkpoint missing component {component_name:?}"
-            ))
-        })?;
-        if header.component_arch(component_name) != Some(tensorfs::format::COZY_ARCH_BIREFNET) {
-            return Err(Error::Weights(format!(
-                "component {component_name:?} has arch {:?}, expected {:?}",
-                header.component_arch(component_name),
-                tensorfs::format::COZY_ARCH_BIREFNET
-            )));
-        }
-        Self::from_config(comp)
-    }
 }

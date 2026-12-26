@@ -3830,13 +3830,18 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
                 detail: e.to_string(),
             })
         }
-        (ImageCodec::Png | ImageCodec::Jpeg, _) => {
+        (ImageCodec::Png, _) => {
             let rgb = host.to_rgb8()?;
             strassen_media::image::encode_png_rgb(&rgb, w, h).map_err(|e| AuthorError::InvalidOp {
                 op: "encode_host_image".into(),
                 detail: e.to_string(),
             })
         }
+        (ImageCodec::Jpeg, _) => Err(AuthorError::Unsupported {
+            op: "encode_host_image".into(),
+            detail: "JPEG image encoding is not supported (use ImageCodec::Png or ImageCodec::Webp)"
+                .into(),
+        }),
     }
 }
 
@@ -4099,5 +4104,167 @@ mod tests {
         let opened_rgb = store.resolve_image(&reg_rgb).unwrap();
         assert_eq!(opened_rgb.format(), HostPixelFormat::Rgba8);
         assert_eq!(opened_rgb.bytes(), &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn public_author_image_encode_rejects_jpeg_and_verifies_png_webp_ranges_and_nonfinite() {
+        use crate::author::facade::{SessionRequestHost, with_request};
+        use crate::author::{AuthorSession, OperationId, RequestSpec};
+        use crate::exec::HardwareBudget;
+        use crate::{Engine, SmArch};
+
+        let store = Arc::new(Mutex::new(ArtifactStore::new()));
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut session = AuthorSession::new(
+            Engine::cpu(SmArch::Sm120),
+            RequestSpec::new(1, OperationId::new("test", "encode"), budget),
+        );
+        let mut host = SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&store));
+
+        // Known 3x1 RGBA image with distinct channel order and transparent / half-transparent / opaque alpha.
+        let rgba_pixels = vec![
+            17u8, 134, 241, 128, // half-transparent -> white composite (136, 194, 248)
+            255, 0, 127, 0,      // fully transparent -> white composite (255, 255, 255)
+            10, 200, 50, 255,    // opaque -> exact (10, 200, 50)
+        ];
+        let known_host = HostImage::from_rgba8(3, 1, rgba_pixels.clone()).unwrap();
+
+        with_request(&mut host, |req| {
+            // 1. JPEG must fail loudly BEFORE registering any artifact (both image_from_host and image).
+            for channels in [ImageChannels::Rgb, ImageChannels::Rgba] {
+                let jpeg_enc = ImageEncode {
+                    channels,
+                    codec: ImageCodec::Jpeg,
+                    range: PixelRange::ZeroToOne,
+                };
+                let err = block_on(req.image_from_host(known_host.clone(), &jpeg_enc))
+                    .expect_err("ImageCodec::Jpeg must be rejected instead of tagging PNG as image/jpeg");
+                assert!(
+                    matches!(err, AuthorError::Unsupported { ref op, .. } if op == "encode_host_image"),
+                    "expected AuthorError::Unsupported from encode_host_image, got {err:?}"
+                );
+            }
+            let dev_rgb = block_on(
+                req.import(HostTensor::from_f32(&[0.0; 12], [1, 3, 2, 2]).unwrap()),
+            )
+            .unwrap();
+            let err = block_on(req.image(
+                &dev_rgb,
+                &ImageEncode {
+                    channels: ImageChannels::Rgb,
+                    codec: ImageCodec::Jpeg,
+                    range: PixelRange::ZeroToOne,
+                },
+            ))
+            .expect_err("req.image with ImageCodec::Jpeg must be rejected");
+            assert!(
+                matches!(err, AuthorError::Unsupported { ref op, .. } if op == "encode_host_image")
+            );
+            assert!(
+                store.lock().unwrap().is_empty(),
+                "rejected JPEG encode must register zero artifacts"
+            );
+
+            // 2. PNG RGBA & lossless WebP RGBA preserve exact dimensions, MIME, channel order, and alpha.
+            let png_rgba =
+                block_on(req.image_from_host(known_host.clone(), &ImageEncode::png())).unwrap();
+            assert_eq!((png_rgba.media_type(), png_rgba.size()), ("image/png", [3, 1]));
+            let webp_rgba =
+                block_on(req.image_from_host(known_host.clone(), &ImageEncode::webp())).unwrap();
+            assert_eq!(
+                (webp_rgba.media_type(), webp_rgba.size()),
+                ("image/webp", [3, 1])
+            );
+
+            // 3. PNG RGB & WebP RGB composite straight alpha over white with exact half-transparent rounding.
+            let png_rgb =
+                block_on(req.image_from_host(known_host.clone(), &ImageEncode::rgb_png())).unwrap();
+            assert_eq!((png_rgb.media_type(), png_rgb.size()), ("image/png", [3, 1]));
+            let webp_rgb =
+                block_on(req.image_from_host(known_host, &ImageEncode::rgb_webp())).unwrap();
+            assert_eq!(
+                (webp_rgb.media_type(), webp_rgb.size()),
+                ("image/webp", [3, 1])
+            );
+
+            let expected_rgb = vec![136u8, 194, 248, 255, 255, 255, 10, 200, 50];
+            let expected_rgb_as_rgba =
+                vec![136u8, 194, 248, 255, 255, 255, 255, 255, 10, 200, 50, 255];
+            {
+                let guard = store.lock().unwrap();
+                let png_bytes = guard.resolve_image_encoded_bytes(&png_rgba).unwrap();
+                assert_eq!(png_bytes[25], 6);
+                assert_eq!(
+                    strassen_media::image::try_decode_png(png_bytes, true),
+                    Some((3, 1, rgba_pixels.clone()))
+                );
+                let webp_bytes = guard.resolve_image_encoded_bytes(&webp_rgba).unwrap();
+                assert!(
+                    strassen_media::image::decode_webp_lossless_header(webp_bytes)
+                        .unwrap()
+                        .alpha_is_used
+                );
+                assert_eq!(
+                    strassen_media::image::decode_webp_lossless_rgba(webp_bytes).unwrap(),
+                    (rgba_pixels, 3, 1)
+                );
+                let png_rgb_bytes = guard.resolve_image_encoded_bytes(&png_rgb).unwrap();
+                assert_eq!(png_rgb_bytes[25], 2);
+                assert_eq!(
+                    strassen_media::image::try_decode_png(png_rgb_bytes, false),
+                    Some((3, 1, expected_rgb))
+                );
+                let webp_rgb_bytes = guard.resolve_image_encoded_bytes(&webp_rgb).unwrap();
+                assert_eq!(
+                    strassen_media::image::decode_webp_lossless_rgba(webp_rgb_bytes).unwrap(),
+                    (expected_rgb_as_rgba, 3, 1)
+                );
+            }
+
+            // 4. Range conversion (ZeroToOne, NegOneToOne, ZeroTo255) and non-finite -> 0 via req.image.
+            let nonfinite = HostTensor::from_f32(
+                &[
+                    f32::NAN, 0.5,         // R plane
+                    f32::INFINITY, 1.5,    // G plane
+                    f32::NEG_INFINITY, -0.5, // B plane
+                ],
+                [1, 3, 1, 2],
+            )
+            .unwrap();
+            let h_01 = host_tensor_to_image(
+                &nonfinite,
+                &ImageEncode::rgb_png().with_range(PixelRange::ZeroToOne),
+            )
+            .unwrap();
+            assert_eq!(h_01.bytes(), &[0, 0, 0, 128, 255, 0]);
+            let h_neg = host_tensor_to_image(
+                &nonfinite,
+                &ImageEncode::rgb_png().with_range(PixelRange::NegOneToOne),
+            )
+            .unwrap();
+            assert_eq!(h_neg.bytes(), &[0, 0, 0, 191, 255, 64]);
+
+            let t_255 =
+                HostTensor::from_f32(&[12.0, 300.0, 34.0, -5.0, 56.0, 128.0], [1, 3, 1, 2])
+                    .unwrap();
+            let dev_255 = block_on(req.import(t_255)).unwrap();
+            let img_255 = block_on(req.image(
+                &dev_255,
+                &ImageEncode::webp().with_range(PixelRange::ZeroTo255),
+            ))
+            .unwrap();
+            let guard = store.lock().unwrap();
+            let bytes_255 = guard.resolve_image_encoded_bytes(&img_255).unwrap();
+            assert_eq!(
+                strassen_media::image::decode_webp_lossless_rgba(bytes_255).unwrap(),
+                (vec![12, 34, 56, 255, 255, 0, 128, 255], 2, 1)
+            );
+        });
     }
 }

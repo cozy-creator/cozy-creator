@@ -496,6 +496,26 @@ fn operated(api: &Arc<Api>, vault: &TestVault, action: &str, passphrase: Option<
     tokio::task::block_in_place(|| operate(api, &vault.root, &mut asked(action, passphrase), &mut Progress::quiet()))
 }
 
+/// How a prompt was rewritten is kept for its own project, until that's locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_forgets_how_the_projects_prompts_were_rewritten() {
+    use crate::enhance::{EnhanceOutcome, EnhancerPackageReply};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let reused = async |project: &str| {
+        let rewrites = || async { Ok(EnhancerPackageReply { prompt: "a boat at sea".into(), ..Default::default() }) };
+        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), Default::default(), false, true, rewrites).await.unwrap() {
+            EnhanceOutcome::Enhanced(done) => done.reused,
+            _ => panic!("not rewritten"),
+        }
+    };
+    assert_eq!([reused(&vault.id).await, reused("another").await, reused(&vault.id).await], [false, false, true]);
+    operated(&api, &vault, "lock", None).unwrap();
+    assert_eq!([reused(&vault.id).await, reused("another").await], [false, true]);
+}
+
 /// A lock waits for no machine: neither for a rental that takes a run and says nothing more of it, nor for this computer's own in the middle
 /// of a step. The view closes all the same, and the run is canceled, which the project says once it's open again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
