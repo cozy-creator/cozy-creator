@@ -158,14 +158,23 @@ fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_des
     assert_eq!(partial_vae.in_channels, 3);
     assert_eq!(partial_vae.out_channels, 3);
 
-    // v2 headers deserialize cleanly while legacy v1 headers are refused loudly.
+    // Declarative mount plan & `from_config`: deserialize v2 configs cleanly while refusing
+    // legacy v1 headers, empty configs, and wrong-arch v2 checkpoints loudly.
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use strassen::author::CheckpointWeightStore;
+    use strassen_model::{HostAuthorSession, LocalRunHarness, WeightSlots};
     use tensorfs::format::{
-        COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE, ClassRef, Component, ComponentV2, Header,
-        Metadata, V2_REQUIRED_ERROR,
+        COZY_ARCH_SEEDVR2_CONDITIONING, COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE, ClassRef,
+        Component, ComponentV2, Header, Metadata, V2_REQUIRED_ERROR,
     };
+    use crate::config::{
+        CONDITIONING_COMPONENT_NAME, DIT_COMPONENT_NAME, SeedVr2DitConfig, SeedVr2VaeConfig,
+        VAE_COMPONENT_NAME,
+    };
+
     let dit_comp = Component {
-        name: crate::config::DIT_COMPONENT_NAME.into(),
+        name: DIT_COMPONENT_NAME.into(),
         class: ClassRef::default(),
         config: serde_json::to_value(&partial_dit)
             .unwrap()
@@ -177,7 +186,7 @@ fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_des
         config_file: None,
     };
     let vae_comp = Component {
-        name: crate::config::VAE_COMPONENT_NAME.into(),
+        name: VAE_COMPONENT_NAME.into(),
         class: ClassRef::default(),
         config: serde_json::to_value(&partial_vae)
             .unwrap()
@@ -188,53 +197,145 @@ fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_des
         assets: BTreeMap::new(),
         config_file: None,
     };
-    let v1 = Header::new(
-        Vec::new(),
-        None,
-        vec![dit_comp.clone(), vae_comp.clone()],
-        Metadata::new(),
-    )
-    .unwrap();
+    let cond_comp = Component {
+        name: CONDITIONING_COMPONENT_NAME.into(),
+        class: ClassRef::default(),
+        config: serde_json::Map::new(),
+        tensors: Vec::new(),
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+
+    // Empty config refused loudly via `from_config`.
+    let mut empty_dit = dit_comp.clone();
+    empty_dit.config.clear();
     assert!(
-        crate::config::SeedVr2DitConfig::from_v2_header(&v1)
+        SeedVr2DitConfig::from_config(&empty_dit)
             .unwrap_err()
             .to_string()
             .contains(V2_REQUIRED_ERROR)
     );
+    let mut empty_vae = vae_comp.clone();
+    empty_vae.config.clear();
     assert!(
-        crate::config::SeedVr2VaeConfig::from_v2_header(&v1)
+        SeedVr2VaeConfig::from_config(&empty_vae)
             .unwrap_err()
             .to_string()
             .contains(V2_REQUIRED_ERROR)
     );
-    let v2 = Header::new_v2(
-        Vec::new(),
-        None,
-        vec![
-            ComponentV2 {
-                component: dit_comp,
-                arch: COZY_ARCH_SEEDVR2_DIT.into(),
-                groups: BTreeMap::new(),
-                tensor_groups: Vec::new(),
-            },
-            ComponentV2 {
-                component: vae_comp,
-                arch: COZY_ARCH_SEEDVR2_VAE.into(),
-                groups: BTreeMap::new(),
-                tensor_groups: Vec::new(),
-            },
-        ],
-        Metadata::new(),
+
+    // Direct `from_config` parses both components cleanly.
+    assert_eq!(SeedVr2DitConfig::from_config(&dit_comp).unwrap(), partial_dit);
+    assert_eq!(SeedVr2VaeConfig::from_config(&vae_comp).unwrap(), partial_vae);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
+    let view = |hdr: &Header| {
+        Arc::new(
+            tfs_store
+                .view(&hdr.to_cbor().unwrap(), &[])
+                .expect("view checkpoint"),
+        )
+    };
+    let make_v2 = |dit_arch: &str, vae_arch: &str| {
+        Header::new_v2(
+            Vec::new(),
+            None,
+            vec![
+                ComponentV2 {
+                    component: dit_comp.clone(),
+                    arch: dit_arch.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
+                },
+                ComponentV2 {
+                    component: vae_comp.clone(),
+                    arch: vae_arch.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
+                },
+                ComponentV2 {
+                    component: cond_comp.clone(),
+                    arch: COZY_ARCH_SEEDVR2_CONDITIONING.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap()
+    };
+
+    let v1_ckpt = view(
+        &Header::new(
+            Vec::new(),
+            None,
+            vec![dit_comp.clone(), vae_comp.clone(), cond_comp.clone()],
+            Metadata::new(),
+        )
+        .unwrap(),
+    );
+    let wrong_dit_ckpt = view(&make_v2("cozy.wrong/1", COZY_ARCH_SEEDVR2_VAE));
+    let wrong_vae_ckpt = view(&make_v2(COZY_ARCH_SEEDVR2_DIT, "cozy.wrong/1"));
+    let v2_ckpt = view(&make_v2(COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE));
+
+    // Legacy cozytensors/1 checkpoint refused loudly by declarative mount plan.
+    let mut v1_slots = WeightSlots::new();
+    v1_slots.insert_checkpoint("model", v1_ckpt, None);
+    let v1_plan = pkg.build_mount_plan(&v1_slots, &hints).unwrap().unwrap();
+    let mut v1_host = HostAuthorSession::open_cpu(
+        Engine::cpu(SmArch::Sm120),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
     )
     .unwrap();
-    assert_eq!(
-        crate::config::SeedVr2DitConfig::from_v2_header(&v2).unwrap(),
-        (crate::config::DIT_COMPONENT_NAME.into(), partial_dit)
-    );
-    assert_eq!(
-        crate::config::SeedVr2VaeConfig::from_v2_header(&v2).unwrap(),
-        (crate::config::VAE_COMPONENT_NAME.into(), partial_vae)
-    );
+    let v1_err = v1_host.mount_plan(&v1_slots, &v1_plan).unwrap_err().to_string();
+    assert!(v1_err.contains(V2_REQUIRED_ERROR), "{v1_err}");
+
+    // Wrong-arch cozytensors/2 checkpoints refused loudly for both `dit` and `vae`.
+    for (ckpt, expected_arch) in [
+        (wrong_dit_ckpt, COZY_ARCH_SEEDVR2_DIT),
+        (wrong_vae_ckpt, COZY_ARCH_SEEDVR2_VAE),
+    ] {
+        let mut slots = WeightSlots::new();
+        slots.insert_checkpoint("model", ckpt, None);
+        let plan = pkg.build_mount_plan(&slots, &hints).unwrap().unwrap();
+        let mut host = HostAuthorSession::open_cpu(
+            Engine::cpu(SmArch::Sm120),
+            Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+        )
+        .unwrap();
+        let err = host.mount_plan(&slots, &plan).unwrap_err().to_string();
+        assert!(
+            err.contains(expected_arch),
+            "expected arch refusal mentioning `{expected_arch}`, got: {err}"
+        );
+    }
+
+    // Valid cozytensors/2 checkpoint mounts cleanly and exposes both typed slot configs.
+    let mut slots = WeightSlots::new();
+    slots.insert_checkpoint("model", v2_ckpt, None);
+    let plan = pkg.build_mount_plan(&slots, &hints).unwrap().unwrap();
+    let eng = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_cpu(
+        Arc::clone(&eng),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+    )
+    .unwrap();
+    host.mount_plan(&slots, &plan).unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+    let (mounted_dit, mounted_vae): (SeedVr2DitConfig, SeedVr2VaeConfig) = host
+        .run_request(&mut env, 1, |req| {
+            Box::pin(async move {
+                Ok((
+                    req.config(DIT_COMPONENT_NAME)?,
+                    req.config(VAE_COMPONENT_NAME)?,
+                ))
+            })
+        })
+        .unwrap();
+    assert_eq!(mounted_dit, partial_dit);
+    assert_eq!(mounted_vae, partial_vae);
 }
 
 /// The engine ends a run that shows no progress for 240 s, and the colors of a long video take longer than that (cr-607).
