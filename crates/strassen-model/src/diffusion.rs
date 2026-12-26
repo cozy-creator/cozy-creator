@@ -15,7 +15,7 @@ use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgba8,
+    crop_edit_frame_overlap_rgba8, overlap_patches,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
@@ -1135,10 +1135,8 @@ where
         let framed = prepare_conditioned_edit_frame_rgba_with_fill(
             rgba, src_dims, canvas_dims, cond_dims, &ef, use_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
         )?;
-        let (ox, oy, ow, oh) = framed.overlap_rect;
-        let p = policy.patch_px.max(1);
-        let overlap_tok_rect = (policy.outpaint_blend == OutpaintBlendMode::LatentEarly)
-            .then(|| framed.outpaint_mask.as_ref().map(|_| (ox / p, oy / p, ow.div_ceil(p), oh.div_ceil(p))))
+        let overlap_tok_rect = (policy.outpaint_blend == OutpaintBlendMode::LatentEarly && framed.outpaint_mask.is_some())
+            .then(|| overlap_patches(framed.overlap_rect, policy.patch_px))
             .flatten();
         return Ok(PreparedImageRefRgba {
             rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),

@@ -965,6 +965,12 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
     for request in &batch.runs {
         run_id(&request.id)?;
     }
+    // Someone else's computer never pauses this machine's owner's work (cl-1607).
+    if !m.identity.authority.keys.trusts(&caller.actor.public_key) {
+        for run in &mut batch.runs {
+            run.spec.priority = run.spec.priority.min(v1::Priority::Normal);
+        }
+    }
     // The run the answer goes on following (cl-1172): its events need no second round trip.
     let follow = batch.runs.iter().position(|run| run.id == batch.follow).filter(|_| wants_events(&headers));
     let followed_id = std::mem::take(&mut batch.follow);
@@ -2472,7 +2478,9 @@ mod tests {
         let warm = v1::WarmItem { entrypoint: "draw".into(), level: v1::WarmLevel::Installed, ..Default::default() };
         crate::sealed_vault::within_scope(SCOPE.into(), || {
             crate::in_process::keep_warm(&runs, &actor, std::slice::from_ref(&warm)).unwrap();
-            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation: Default::default(), objects: &[], spec: b"{}" };
+            // A model's download, made ahead.
+            let invocation = crate::journal::Invocation { prepares: true, background: true, ..Default::default() };
+            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation, objects: &[], spec: b"{}" };
             runs.service.engine.accept_runs(&actor, vec![accepting], false).unwrap().remove(0).unwrap();
         });
         let mut followed = app.clone();
@@ -2486,6 +2494,7 @@ mod tests {
                 said.push_str(std::str::from_utf8(&stream.next().await.unwrap().unwrap()).unwrap());
             }
             let data = said.lines().find_map(|line| line.strip_prefix("data:")).unwrap();
+            assert!(!data.contains(r#""batch""#), "a Calcifer from before cl-1607 can't read the word: {data}");
             let frame: v1::StatusFrame = serde_json::from_str(data).unwrap();
             let warm: Vec<_> = frame.warm.into_iter().map(|item| (item.entrypoint, item.level)).collect();
             (stream, frame.queue.unwrap().len(), warm)
@@ -2736,6 +2745,53 @@ mod tests {
             let answer = String::from_utf8(answer.to_vec()).unwrap();
             assert!(answer.contains("expected") && answer.contains(field) && !answer.contains("fox"), "{answer}");
         }
+    }
+
+    /// The owner's question pauses a render, also from a computer they joined with `--tier vault`. Someone else's takes its turn. Each
+    /// says which run it waits for, and whether that one pauses for it.
+    #[tokio::test]
+    async fn only_the_owner_asks_for_interactive() {
+        use api::machine::{LocalPrivateStorage, PeerTier, Priority::{Batch, Interactive, Normal}, capability::MlDsa65Keypair, pair::encode_public_key};
+
+        let dir = tempfile::tempdir().unwrap();
+        let [owner, laptop, guest] = [0x61u8, 0x62, 0x63].map(|seed| MlDsa65Keypair::from_seed(&[seed; 32]).unwrap());
+        let tiers = [(&laptop, PeerTier::VaultPeer), (&guest, PeerTier::Compute)];
+        let home = crate::api::auth::HomeKeys {
+            keys: tiers.iter().map(|(key, _)| key.verifying_key()).collect(),
+            tiers: tiers.iter().map(|(key, tier)| (encode_public_key(&key.verifying_key()), *tier)).collect(),
+        };
+        let keys = crate::api::auth::Keys::read(vec![owner.verifying_key()], move || Ok(home.clone()), || [(0, None); 2]).unwrap();
+        let worker_id = "worker-priority-1";
+        let (mut app, runs) = test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Off);
+        let asked = [Batch, Normal, Interactive];
+        let kept = |key: &MlDsa65Keypair, id: &str| {
+            let actor = crate::runs::actor_id(VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: false, owns_machine: false });
+            runs.service.engine.get_public(Some(&actor), id).unwrap()
+        };
+        for (who, key, held) in [("owner", &owner, asked), ("laptop", &laptop, asked), ("guest", &guest, [Batch, Normal, Normal])] {
+            let model = v1::ModelChoice { parameter: "model".into(), model: "author/model".into(), ..Default::default() };
+            let request = |at: usize| v1::RunRequest {
+                id: format!("{who}-{at}"),
+                spec: v1::RunSpec { kind: v1::RunKind::Warm, models: vec![model.clone()], priority: asked[at], ..Default::default() },
+            };
+            let batch = v1::RunBatch { runs: (0..3).map(request).collect(), ..Default::default() };
+            let request = Request::builder().method("POST").uri("/v1/runs/batch").header(header::AUTHORIZATION, machine_cap(key, worker_id));
+            let answer = send(&mut app, request.body(Body::from(serde_json::to_vec(&batch).unwrap())).unwrap()).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{who}");
+            assert_eq!([0, 1, 2].map(|at| kept(key, &format!("{who}-{at}")).invocation.priority), held, "{who}");
+        }
+        let waits = |asked: &str, on: (&MlDsa65Keypair, &str), pauses| runs.service.gpu_wait(&None, &kept(&owner, asked), &[(&None, &kept(on.0, on.1), pauses)]);
+        let render = (&owner, "owner-1");
+        assert_eq!(waits("owner-2", render, true), "waiting for owner-1 to pause");
+        assert_eq!(waits("owner-2", render, false), "waiting for owner-1 to finish");
+        // Nobody reads another's run's name, nor a project's outside it.
+        assert_eq!(waits("owner-2", (&guest, "guest-1"), true), "waiting for another project's run to pause");
+        let mut private = kept(&owner, "owner-1");
+        private.invocation.local_private = Some(LocalPrivateStorage { project_id: "p".into(), generation: 1, view_root: "/p".into(), ordinary: false });
+        for (asks, held) in [((&guest, "guest-2"), kept(&owner, "owner-1")), ((&owner, "owner-1"), private)] {
+            assert_eq!(runs.service.gpu_wait(&None, &kept(asks.0, asks.1), &[(&None, &held, false)]), "waiting for another project's run to finish");
+        }
+        assert_eq!(runs.service.gpu_wait(&None, &kept(&owner, "owner-2"), &[]), "waiting for a free GPU");
     }
 
     /// A paired peer's run may upload what its own run made; `local/` stays its machine owner's to name and to copy.

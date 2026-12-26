@@ -2134,10 +2134,10 @@ struct H3EncodedConditions {
     ref_entries: Vec<RefLayoutEntry>,
     owned_vis_conds: Vec<([usize; 5], Vec<f32>)>,
     owned_aud_conds: Vec<Vec<f32>>,
-    /// Clean (`t = 1.0`) target-aligned audio latents placed at `target_video[0]`'s exact
-    /// `rotary_time` via [`Ref2VaPackedPlan::apply_locked_target_audio`] for Q1 Exact Audio Lock
+    /// Clean (`t = 1.0`) target-aligned audio latents, and the tick after `target_video[0]` they start
+    /// at, for [`Ref2VaPackedPlan::apply_locked_target_audio`]'s Q1 Exact Audio Lock
     /// (`hear_source_audio=true, generate_audio=false` with `<Audio 1>` or `<Video 1>` audio).
-    owned_locked_audio: Option<Vec<f32>>,
+    owned_locked_audio: Option<(usize, Vec<f32>)>,
     owned_guide: Option<H3EncodedGuide>,
     owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)>,
 }
@@ -2170,6 +2170,7 @@ struct H3DecodedMuxResult {
     video: Mp4Probe,
     num_frames: u32,
     seams: Vec<u32>,
+    sound_warning: Option<String>,
     video_ncthw_f32: Vec<f32>,
     f_lat: usize,
     h_lat: usize,
@@ -2812,16 +2813,42 @@ async fn prepare_and_encode_h3_conditions(
     let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
     let mut owned_vis_conds: Vec<([usize; 5], Vec<f32>)> = Vec::new();
     let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
-    let mut owned_locked_audio: Option<Vec<f32>> = None;
+    let mut owned_locked_audio: Option<(usize, Vec<f32>)> = None;
     let guide_has_audio = prep_guide.as_ref().is_some_and(|g| g.audio_pcm.is_some());
     let target_audio_ticks = audio_latent_num_frames(effective_num_frames) as usize;
 
-    for (dr, prep_ref) in decoded_refs.iter().zip(prep_refs) {
-        let aud_rows_vec = if let Some((ref l, ref r)) = dr.audio_stereo {
-            Some(encode_audio_condition_on_request(req, meta, l, r).await?)
-        } else {
-            None
+    // The video gets its sound from its first delivered frame on, so that's where H3 hears it too.
+    let carried = carried_context.as_ref().map_or(Carry::NONE, AVContext::carry);
+    let sound_from = first_delivered_frame(eff_req, carried, retake_exec.is_some(), plate_num_frames);
+    for ((dr, prep_ref), input) in decoded_refs.iter().zip(prep_refs).zip(&eff_req.references) {
+        // Exact Audio Lock (Q1): `<Audio 1>` is only heard at the target's own time, not in an earlier
+        // reference-prefix slot out of phase with it. `<Video 1>` (Akatz) keeps its audio paired with its
+        // reference frames too, and locks a copy when neither `<Audio 1>` nor plate audio supplies one.
+        let locks = eff_req.preserves_source_audio()
+            && owned_locked_audio.is_none()
+            && match input.kind {
+                RefKind::Image => false,
+                RefKind::Video => !guide_has_audio && !eff_req.has_explicit_audio_ref(),
+                RefKind::Audio => !input.lends_voice,
+            };
+        let aud_rows_vec = match dr.audio_stereo {
+            Some((ref l, ref r)) if !(locks && input.kind == RefKind::Audio) => {
+                Some(encode_audio_condition_on_request(req, meta, l, r).await?)
+            }
+            _ => None,
         };
+        if locks && let Some((ref l, ref r)) = dr.audio_stereo {
+            let (first_tick, silence) = ticks_before(sound_from);
+            let rows = match aud_rows_vec {
+                Some(ref rows) if sound_from == 0 => rows.clone(),
+                _ => {
+                    let from_tick = |ch: &[f32]| [&vec![0.0; silence][..], ch].concat();
+                    encode_audio_condition_on_request(req, meta, &from_tick(l), &from_tick(r)).await?
+                }
+            };
+            let ticks = target_audio_ticks.saturating_sub(first_tick);
+            owned_locked_audio = Some((first_tick, trim_stereo_audio_latent_ticks(rows, a_channels, ticks)));
+        }
         let audio_rows = aud_rows_vec.as_ref().map_or(0, |v| v.len() / a_channels);
 
         match prep_ref.kind {
@@ -2849,39 +2876,14 @@ async fn prepare_and_encode_h3_conditions(
                     audio_rows,
                 ));
                 owned_vis_conds.push((shape, latents));
-                if let Some(a) = aud_rows_vec {
-                    // Exact Audio Lock (Q1 Akatz): keep `<Video 1>`'s ref audio paired with its
-                    // reference frames AND prepend a target-trimmed locked copy at `target_video[0]`'s
-                    // exact `rotary_time` when neither `<Audio 1>` nor plate audio supplies the lock.
-                    if eff_req.preserves_source_audio()
-                        && owned_locked_audio.is_none()
-                        && !guide_has_audio
-                        && !eff_req.has_explicit_audio_ref()
-                    {
-                        owned_locked_audio = Some(trim_stereo_audio_latent_ticks(
-                            a.clone(),
-                            a_channels,
-                            target_audio_ticks,
-                        ));
-                    }
-                    owned_aud_conds.push(a);
-                }
+                owned_aud_conds.extend(aud_rows_vec);
+            }
+            RefKind::Audio if dr.audio_stereo.is_none() => {
+                return Err(invalid_op("encode_audio_ref", "audio reference decoded with no audio samples"));
             }
             RefKind::Audio => {
-                let a = aud_rows_vec.ok_or_else(|| {
-                    invalid_op("encode_audio_ref", "audio reference decoded with no audio samples")
-                })?;
-                if eff_req.preserves_source_audio() && owned_locked_audio.is_none() {
-                    // Exact Audio Lock (Q1 standalone `<Audio 1>`): trim to target render length
-                    // and place at `target_video[0]`'s exact `rotary_time` instead of an earlier
-                    // reference-prefix slot out of phase with the target video.
-                    owned_locked_audio = Some(trim_stereo_audio_latent_ticks(
-                        a,
-                        a_channels,
-                        target_audio_ticks,
-                    ));
-                } else {
-                    ref_entries.push(RefLayoutEntry::audio(a.len() / a_channels));
+                if let Some(a) = aud_rows_vec {
+                    ref_entries.push(RefLayoutEntry::audio(audio_rows));
                     owned_aud_conds.push(a);
                 }
             }
@@ -2969,6 +2971,27 @@ async fn prepare_and_encode_h3_conditions(
     ))
 }
 
+/// The first of the sampled frames that's delivered. Those carried in come before it, sampled again as
+/// the head of the new part. A part that goes into a video keeps one of them, and one after its end, for
+/// the sound to cross over.
+fn first_delivered_frame(eff_req: &MinimaxH3Request, carried: Carry, retake: bool, plate_frames: Option<usize>) -> usize {
+    let head = carried.head_frames() as usize;
+    if retake || eff_req.pickup.as_ref().is_some_and(|pickup| pickup.joined) {
+        head - 1
+    } else if plate_frames.is_some_and(|frames| frames > 0) {
+        0
+    } else {
+        head
+    }
+}
+
+/// The whole audio ticks before a frame, and the samples between the last of them and the frame.
+fn ticks_before(frame: usize) -> (usize, usize) {
+    let samples = (frame * H3_AUDIO_SAMPLING_RATE as usize + H3_FPS as usize / 2) / H3_FPS as usize;
+    let tick = (H3_AUDIO_SAMPLING_RATE / AUDIO_TICKS as u32) as usize;
+    (samples / tick, samples % tick)
+}
+
 /// Stage 4: Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order, guide/carried/reference
 /// video Sol unprotection, modular PCRG static-patch pruning, `H3DualSchedule`, and delivery metadata.
 fn assemble_h3_denoise_plan<'r>(
@@ -3040,8 +3063,8 @@ fn assemble_h3_denoise_plan<'r>(
     )
     .map_err(|e| invalid_op("pack_ref2va_noised_latents", e))?;
 
-    if let Some(ref locked_audio) = conds.owned_locked_audio {
-        plan.apply_locked_target_audio(locked_audio)
+    if let Some((first_tick, ref locked_audio)) = conds.owned_locked_audio {
+        plan.apply_locked_target_audio(first_tick, locked_audio)
             .map_err(|e| invalid_op("apply_locked_target_audio", e))?;
     }
 
@@ -3113,9 +3136,8 @@ fn assemble_h3_denoise_plan<'r>(
         .as_ref()
         .map(AVContext::carry)
         .unwrap_or(Carry::NONE);
-    // The frames carried in are sampled again as the head of the new part. A part that goes into a
-    // video keeps one of them, and one after its end, for the sound to cross over.
     let head = carried_in.head_frames() as usize;
+    let first = first_delivered_frame(eff_req, carried_in, retake_exec.is_some(), conds.plate_num_frames);
     let sampled = conds.effective_num_frames as usize;
     let one_frame_s = 1.0 / f64::from(H3_FPS);
     let (deliver_start_frame, deliver_end_frame, splice) = if let Some(rexec) = retake_exec {
@@ -3127,16 +3149,16 @@ fn assemble_h3_denoise_plan<'r>(
             end_s: Some(f64::from(end_f) / f64::from(H3_FPS)),
             overlap_s: one_frame_s,
         };
-        (head - 1, last.min(sampled), Some(at))
+        (first, last.min(sampled), Some(at))
     } else if let Some(pickup) = eff_req.pickup.as_ref().filter(|pickup| pickup.joined) {
         let at = SpliceAt { start_s: pickup.start_s, end_s: None, overlap_s: one_frame_s };
-        (head - 1, sampled, Some(at))
+        (first, sampled, Some(at))
     } else if let Some(plate_n) = conds.plate_num_frames
         && plate_n > 0
     {
-        (0, sampled.min(plate_n), None)
+        (first, sampled.min(plate_n), None)
     } else {
-        (head, sampled, None)
+        (first, sampled, None)
     };
     let post_meta = H3PostDenoiseMeta {
         effective_num_frames: conds.effective_num_frames,
@@ -3304,28 +3326,12 @@ async fn decode_and_mux_h3_video_audio(
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
 
-    let prepared_mp4_path = if eff_req.preserves_source_audio()
-        && let Some(src_audio_path) = eff_req.original_audio_source()
-    {
-        let with_audio_path = work_dir.join("minimax-h3-original-audio.mp4");
-        let dur_s = f64::from(delivered_video_frames) / f64::from(H3_FPS);
-        let attached = mux_video_with_source_audio(
-            &raw_mp4_path,
-            src_audio_path,
-            &with_audio_path,
-            0.0,
-            dur_s,
-            post_meta.splice.is_some(),
-            &mp4_cfg.metadata,
-        )
-        .map_err(|e| invalid_op("mux_video_with_source_audio", e))?;
-        if attached {
-            with_audio_path
-        } else {
-            raw_mp4_path
+    let (prepared_mp4_path, sound_warning) = match eff_req.original_audio_source() {
+        Some(source) if eff_req.preserves_source_audio() => {
+            let seconds = f64::from(delivered_video_frames) / f64::from(H3_FPS);
+            with_source_sound(raw_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
         }
-    } else {
-        raw_mp4_path
+        _ => (raw_mp4_path, None),
     };
 
     let (mp4_path, video, seams) = match post_meta.splice {
@@ -3351,11 +3357,34 @@ async fn decode_and_mux_h3_video_audio(
         num_frames: video.frame_count.map_or(delivered_video_frames, |frames| frames as u32),
         video,
         seams,
+        sound_warning,
         video_ncthw_f32,
         f_lat,
         h_lat,
         w_lat,
     })
+}
+
+/// The finished video with the first `seconds` of the source's sound, or as it is, with a warning, if that can't be added.
+fn with_source_sound(
+    video: PathBuf,
+    source: &Path,
+    seconds: f64,
+    lossless: bool,
+    metadata: &BTreeMap<String, String>,
+) -> (PathBuf, Option<String>) {
+    let out = video.with_file_name("minimax-h3-original-audio.mp4");
+    match mux_video_with_source_audio(&video, source, &out, 0.0, seconds, lossless, metadata) {
+        Ok(true) => (out, None),
+        Ok(false) => (video, None),
+        Err(err) => {
+            // A log line names no file of a project.
+            let files = [(source, "the source"), (video.as_path(), "the video"), (out.as_path(), "the new file")];
+            let said = files.iter().fold(err.to_string(), |said, (path, name)| said.replace(&*path.to_string_lossy(), name));
+            tracing::warn!("the source's sound couldn't be added: {said}");
+            (video, Some("the source's sound couldn't be added, so it's missing here".into()))
+        }
+    }
 }
 
 /// Stage 7: Export `AVContext` v3 `.safetensors` continuation sidecar + provenance metadata. It is the end of
@@ -3704,6 +3733,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
 
                 let mut out_warnings = local.h3_req.warnings.clone();
                 out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                out_warnings.extend(decoded.sound_warning);
 
                 Ok(MinimaxH3ExecOutput {
                     mp4_bytes: decoded.mp4_bytes,
@@ -4577,6 +4607,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_pickup_hears_its_sound_from_the_first_delivered_frame_on() {
+        use cozy_plugin_spec::ModelInputs as _;
+        let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "She sings on."}})).unwrap();
+        let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else { panic!() };
+        assert_eq!(first_delivered_frame(&req, Carry::NONE, false, None), 0);
+        for frames in CONTEXT_FRAMES {
+            let carried = Carry::new(frames, true).unwrap();
+            let pickup = |joined| crate::plugin_video_req::PickupRequest { take_video: None, start_s: 4.0, carry_frames: frames, carry_audio: true, joined };
+            req.pickup = Some(pickup(false));
+            assert_eq!(first_delivered_frame(&req, carried, false, None), frames as usize);
+            // One frame before the cut, for the sound to cross over.
+            req.pickup = Some(pickup(true));
+            let first = first_delivered_frame(&req, carried, false, None);
+            assert_eq!(first, frames as usize - 1);
+            let (tick, silence) = ticks_before(first);
+            let heard_at = (tick * 800 + silence) as f64 / 32_000.0;
+            assert!(silence < 800 && (heard_at - first as f64 / 24.0).abs() < 1.0 / 32_000.0, "{frames}: {heard_at}");
+        }
+        assert_eq!(ticks_before(0), (0, 0));
+    }
+
+    #[test]
+    fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let (video, source) = (dir.path().join("video.mp4"), dir.path().join("source.mkv"));
+        let picture = ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=1"];
+        let sound = ["-f", "lavfi", "-i", "sine=d=1", "-c:a", "aac"];
+        for (args, out) in [(&picture[..], &video), (&[&picture[..], &sound].concat(), &source)] {
+            assert!(std::process::Command::new("ffmpeg").args(args).arg(out).status().unwrap().success());
+        }
+        let (with_sound, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+        assert_eq!(warning, None);
+        assert!(Mp4Reader::probe(&with_sound).unwrap().has_audio);
+
+        let mut unknown_codec = fs::read(&source).unwrap();
+        let at = unknown_codec.windows(5).position(|name| name == b"A_AAC").unwrap();
+        unknown_codec[at..at + 5].copy_from_slice(b"A_XYZ");
+        let log = dir.path().join("log");
+        let to_log = tracing_subscriber::fmt().with_writer(Arc::new(fs::File::create(&log).unwrap())).finish();
+        tracing::subscriber::with_default(to_log, || {
+            for broken in [&unknown_codec[..], b"no video"] {
+                fs::write(&source, broken).unwrap();
+                let (kept, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+                assert_eq!(kept, video);
+                assert_eq!(Mp4Reader::probe(&kept).unwrap().frame_count, Some(24));
+                assert_eq!(warning.as_deref(), Some("the source's sound couldn't be added, so it's missing here"));
+            }
+        });
+        let said = fs::read_to_string(&log).unwrap();
+        assert_eq!(said.matches("the source's sound couldn't be added: ").count(), 2, "{said}");
+        assert!(said.contains("ffprobe failed on the source"), "{said}");
+        assert!(!said.contains(dir.path().to_str().unwrap()), "{said}");
     }
 
     #[test]

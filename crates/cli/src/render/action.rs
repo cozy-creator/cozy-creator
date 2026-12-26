@@ -94,6 +94,7 @@ pub(super) async fn submit(
             answer.added
         );
         if args.detach {
+            answer.said.iter().filter(|said| said.level == NoteLevel::Warning).for_each(|said| output::warn(&said.message));
             output::next(ctx, &[&next]);
         }
     }

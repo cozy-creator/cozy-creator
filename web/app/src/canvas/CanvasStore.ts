@@ -3382,21 +3382,22 @@ export class CanvasStore {
     )
   }
 
-  /** Says `said` to chat `name` as it works on the project: what it's doing then, or nothing when it was refused, which is said, or taken back. */
-  async sayToChat(name: string, said: WorkSay): Promise<WorkNow[] | undefined> {
+  /** Says `said` to chat `name` as it works on the project. A refusal is said. */
+  async sayToChat(name: string, said: WorkSay): Promise<void> {
     this.acceptNames()
     const id = this.idOf(name)
     const project = this.projectId
     if (!id || !project) return
-    this.patchUiById(id, { saying: said.answer })
+    this.patchUiById(id, { saying: said.answer, asksAgain: undefined })
     try {
-      if (said.say === "refuse") return await this.client.refuseWork(project, this.servedName(name), said)
-      return await new Promise<WorkNow[] | undefined>((done, refused) =>
-        this.start<WorkNow[]>(id, [id, said.answer], { send: (served, write) => this.client.chatWork(project, served, said, write), done, gone: () => done(undefined), refused }))
+      if (said.say === "refuse") return void (await this.client.refuseWork(project, this.servedName(name), said))
+      const now = await new Promise<WorkNow[]>((done, refused) =>
+        this.start<WorkNow[]>(id, [id, said.answer], { send: (served, write) => this.client.chatWork(project, served, said, write), done, gone: () => done([]), refused }))
+      if (said.say === "agree" && now.some((work) => work.answer === said.answer && work.asks?.call === said.asked.call)) this.patchUiById(id, { asksAgain: said.asked.call })
     } catch (error) {
       if (error !== CANCELED) this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
     } finally {
-      this.patchUiById(id, { saying: undefined })
+      if (this.records.get(id)?.ui.saying === said.answer) this.patchUiById(id, { saying: undefined })
     }
   }
 

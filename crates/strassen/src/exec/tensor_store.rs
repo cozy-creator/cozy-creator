@@ -409,6 +409,8 @@ struct TensorEntry {
     byte_len: u64,
     refcount: usize,
     touch_seq: u64,
+    /// [`DeviceTensorStore::stays_on_device`].
+    stays: bool,
     backing: TensorBacking,
 }
 
@@ -695,6 +697,7 @@ impl DeviceTensorStore {
                 byte_len: declared,
                 refcount: 1,
                 touch_seq,
+                stays: false,
                 backing,
             },
         );
@@ -971,9 +974,17 @@ impl DeviceTensorStore {
         }
     }
 
+    /// `handle` isn't moved to host RAM when a step lacks memory, however long nobody has used it.
+    pub(crate) fn stays_on_device(&mut self, handle: &DeviceTensorId) {
+        if let Some(entry) = self.entries.get_mut(&handle.id).filter(|entry| entry.generation == handle.generation) {
+            entry.stays = true;
+        }
+    }
+
     /// Return coldest (LRU) currently device-resident handles covering at least `target_bytes`,
     /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
-    /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers).
+    /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers)
+    /// and those that [`Self::stays_on_device`].
     pub(crate) fn evict_lru_to_host_ram_candidates_excluding(
         &self,
         target_bytes: u64,
@@ -989,6 +1000,7 @@ impl DeviceTensorStore {
             .filter_map(|(&id, e)| {
                 if matches!(e.backing, TensorBacking::HostRamTier { .. })
                     || e.byte_len == 0
+                    || e.stays
                     || never_evict_ids.contains(&id)
                 {
                     return None;

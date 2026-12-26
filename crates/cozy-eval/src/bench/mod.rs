@@ -41,7 +41,7 @@ pub use report::{
 pub use runners::{
     ConsecutiveFailureGuard, CozyRunner, CozyRunnerConfig, DEFAULT_MAX_CONSECUTIVE_FAILURES,
     FalRunner, MachineBuildInfo, PodManager, PodRentOutcome, PromptRewriter, RentedPod,
-    RewriteOutcome, detect_git_rc_tag, detect_machine_info,
+    RewriteOutcome, detect_git_rc_tag, detect_machine_info, gpu_memory_limit,
     is_fatal_preflight_error, resolve_rc_version,
 };
 pub use schema::{

@@ -99,9 +99,8 @@ pub(crate) struct ChatRequest {
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) thinking: bool,
     pub(crate) stop: Vec<String>,
-    /// Scheduling priority (`Interactive` for foreground user-blocked calls; `Speculative` for
-    /// background typing preparation strictly below active renders).
-    pub(crate) priority: ::api::machine::RequestPriority,
+    /// `Interactive` where someone waits for the answer, `Normal` for a part of a render, `Batch` for what is prepared while they type.
+    pub(crate) priority: ::api::machine::Priority,
     /// Whether this call is allowed to rent a new GPU (`On::New`). Always `false` for speculative
     /// background drafting (`cl-1426`).
     pub(crate) allow_rent: bool,
@@ -302,7 +301,7 @@ pub(crate) struct ChatExecution {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) executed_machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) effective_priority: Option<::api::machine::RequestPriority>,
+    pub(crate) effective_priority: Option<::api::machine::Priority>,
 }
 
 impl ChatExecution {
@@ -698,16 +697,12 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
-    let crate::enhance::Place { project, on, placed, hub, speculative, cancel } = place;
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
     } else {
         hub.to_owned()
-    };
-    let priority = match speculative {
-        true => ::api::machine::RequestPriority::Speculative,
-        false => ::api::machine::RequestPriority::Interactive,
     };
     let ended = async {
         let asked = submit_internal_run(
@@ -723,7 +718,7 @@ pub(crate) async fn run_json_call(
             Vec::new(),
             true,
             priority,
-            !speculative,
+            priority > ::api::machine::Priority::Batch,
             cancel,
         )
         .await?;
@@ -805,7 +800,7 @@ async fn submit_internal_run(
     terms: Vec<String>,
     loras: Vec<String>,
     plain: bool,
-    priority: ::api::machine::RequestPriority,
+    priority: ::api::machine::Priority,
     allow_rent: bool,
     mut cancel: Option<watch::Receiver<bool>>,
 ) -> Result<Asked, Error> {
@@ -817,7 +812,7 @@ async fn submit_internal_run(
             .cloned()
             .collect()
     };
-    if priority.is_speculative() {
+    if priority == ::api::machine::Priority::Batch {
         // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
         // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
         // placement to already-ready, currently idle machines (running == 0).
@@ -833,27 +828,19 @@ async fn submit_internal_run(
                     .collect()
             })
             .unwrap_or_default();
-        let filtered: Vec<On> = if effective_on.is_empty()
-            || effective_on.iter().any(|o| matches!(o, On::Any))
-        {
-            idle_ready.into_iter().map(On::Machine).collect()
-        } else {
-            effective_on
-                .into_iter()
-                .filter(|o| match o {
-                    On::Machine(name) => idle_ready.iter().any(|r| r == name),
-                    _ => false,
-                })
-                .collect()
-        };
-        if filtered.is_empty() {
+        if effective_on.contains(&On::Any) {
+            effective_on.clear();
+        }
+        // Of its project's machines, when it names none.
+        effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
+        effective_on.retain(|on| matches!(on, On::Machine(name) if idle_ready.contains(name)));
+        if effective_on.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
                 "speculative_deferred",
                 "All ready machines are busy; prompt enhancement will run when you press Render.",
             ));
         }
-        effective_on = filtered;
     }
 
     let ask = RunRequest {
@@ -867,6 +854,8 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
+        // An engine before cl-1607 refuses every run of a batch with a priority it doesn't know. `Batch` went to an idle machine (above).
+        priority: priority.max(::api::machine::Priority::Normal),
         ..Default::default()
     };
 
@@ -889,19 +878,10 @@ async fn submit_internal_run(
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
-        // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
-        // run at `RequestPriority::Interactive`; speculative drafting prep is gated above to idle
-        // ready machines (no rentals, no busy GPUs) and sent on the wire as `Background` so
-        // pre-#4909 remote GPU engines accept the batch JSON without serde unknown-variant errors.
-        let wire_priority = if priority.is_speculative() {
-            ::api::machine::RequestPriority::Background
-        } else {
-            priority
-        };
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask) = (api.clone(), ask.clone());
         let submitting = async move {
-            let submitted = crate::runs::request_vlm(&owner, &key, ask, wire_priority, placed).await?;
+            let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
             Ok::<_, Error>((submitted, guard))
         };
@@ -962,10 +942,10 @@ mod tests {
 
     #[test]
     fn a_route_says_where_and_at_which_priority_its_chat_ran() {
-        use ::api::machine::{Outcome, RequestPriority};
+        use ::api::machine::{Outcome, Priority};
 
         let said = |outcome: Outcome| serde_json::to_value(ChatExecution::of("pod".into(), &outcome)).unwrap();
-        let ran = Outcome { status: "succeeded".into(), priority: Some(RequestPriority::Interactive), ..Default::default() };
+        let ran = Outcome { status: "succeeded".into(), priority: Some(Priority::Interactive), ..Default::default() };
         assert_eq!(said(ran.clone()), json!({"executed_machine": "pod", "effective_priority": "interactive"}));
         assert_eq!(said(Outcome { priority: None, ..ran.clone() }), json!({"executed_machine": "pod"}));
         assert_eq!(said(Outcome { memoized: true, ..ran.clone() }), json!({}));
@@ -1393,7 +1373,7 @@ mod tests {
             presence_penalty: None,
             thinking: false,
             stop: Vec::new(),
-            priority: ::api::machine::RequestPriority::Interactive,
+            priority: ::api::machine::Priority::Interactive,
             allow_rent: true,
             cancel: None,
         };

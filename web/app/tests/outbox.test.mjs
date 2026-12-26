@@ -94,6 +94,30 @@ describe("Outbox: what waits for an upload", () => {
     video.resolve()
   })
 
+  it("doesn't try again what's taken back while Calcifer doesn't answer, whose earlier try may have landed", async () => {
+    const port = outbox.scoped(() => "p", "p")
+    const gone = () => new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" })
+    let tries = 0
+    add("render c", [], { uses: ["c"], send: async () => { tries++; throw gone() } })
+    await settle()
+    assert.deepEqual([port.giveUp(new Error(), "c"), refused], [false, []], "it may have landed")
+    add("cancel c", [], { atOnce: true })
+    await settle()
+    assert.deepEqual([tries, refused, sent], [1, ["render c"], ["cancel c"]], "between two tries")
+    const trying = [Promise.withResolvers(), Promise.withResolvers()]
+    add("render d", [], { uses: ["d"], send: () => trying[0].promise })
+    add("render e", [], { uses: ["e"], send: () => trying[1].promise.then(() => sent.push("render e")) })
+    await settle()
+    assert.equal(port.giveUp(new Error(), "d"), false)
+    trying[0].reject(gone())
+    await settle()
+    assert.deepEqual(refused.splice(0), ["render c", "render d"], "in the middle of one that's lost")
+    assert.equal(port.giveUp(new Error(), "e"), false)
+    trying[1].resolve()
+    await settle()
+    assert.deepEqual([refused, sent], [[], ["cancel c", "render e"]], "in the middle of one that lands")
+  })
+
   it("gives what's being made its new name before anything says it", async () => {
     const video = upload("video", ["a"])
     add("a's name in c", [], { after: ["c", "a"] })
