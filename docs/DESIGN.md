@@ -183,7 +183,14 @@ Canvas offers `<FirstFrame:Opening>` and `<LastFrame:Closing>` for tools with th
 
 ### Ordinary video authoring in Canvas
 
-Player is the entry view for a video. Timeline expands its existing frame controls into Source and Generate rows with a shared per-span prompt. The selected take is only an implicit source until the first authored edit. When a rendered take differs from the pinned source, Timeline defaults to playing that selected take with an explicit View source toggle (switching automatically when trimming or editing source settings) while keeping the source pin immutable. Dragging either edge scrubs the affected interval in frames and commits one history step on release. Clearing an edit exposes its source without shifting later ranges. A gap or a pending edit is labeled while previewing. Only Render interval requests generation. The editor does not auto-join drafts or convert a box to the legacy Edit tool.
+In Focus a video box is a player, its timeline under it, and one text field under that (`timeline/Shots.tsx`, cl-1746). What's picked on the timeline has its words in the field; everything else its tool asks for is out of sight, but for the model, the format and the megapixels.
+
+- **Writing one.** A shot is what's typed for it. A length in the words is the shot's (`lengthIn`), its end can be pulled, and the empty part of the timeline makes the next shot. Shots stand one after another, without gaps. One shot that its model makes in one go is saved as the box's words and length; only more than that is a `video_timeline`, without a `source`.
+- **Its parts.** A video that's more than one go is divided by Qwen4 (`POST …/assets/{name}/shots/{span}/segments`): `same` holds in all of a shot, `segments` say what happens in each part, in the timeline's frames. They're thin ticks, no cuts, and go with the words and the length they were made of. Whether a render makes a shot of any length is the tool's `any_length`, and several shots its `several_shots`; without them Render is off and says so.
+- **Changing one.** On a finished video one part is marked, 5 to 15 s of a 24 fps file, and its words say what should change. The mark pins the take it's on as `source`; a take made from it shows the same mark and words, and can be changed itself instead.
+- **While it's made,** the player plays what's there, and the parts that are done are counted by the run's `video_progress`.
+
+What's dragged is written once, on release. Upscales, edits by a tool of their own and a video that continues another keep the earlier view.
 
 ### Character preparation
 

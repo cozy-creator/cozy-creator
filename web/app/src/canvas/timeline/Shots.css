@@ -1,0 +1,268 @@
+/* A video in Focus: its player, its timeline, one field for words (cl-1746). */
+.card.focus-card.has-shots {
+  grid-template-rows: minmax(0, 1fr) auto auto auto auto;
+}
+.focus-card.has-shots > .shots-panel {
+  grid-column: 1;
+  grid-row: 2;
+}
+/* A take that can be redone from a seam has its bar under it. */
+.focus-card.has-shots.plays > .tl-take { grid-row: 3; }
+.focus-card.has-shots > .image-controls,
+.focus-card.has-shots.plays > .image-controls { grid-row: 4; }
+.focus-card.has-shots > .shots-status {
+  grid-column: 1;
+  grid-row: 5;
+}
+.focus-card.has-shots.has-refs > :is(.shots-panel, .shots-status) { grid-column: 2; }
+.focus-card.has-shots > .shots-status:empty { display: none; }
+.shots-panel .tl-track.shots { padding-bottom: 0; }
+/* Its frame before anything is made, and its words once: they're under the timeline. */
+.has-shots .media.blank.writing { background-color: color-mix(in srgb, var(--panel) 45%, transparent); }
+.has-shots .making-words { display: none; }
+.shots-row {
+  position: relative;
+  height: 76px;
+  overflow: hidden;
+  background: var(--well);
+  touch-action: none;
+}
+.shots-row[data-next] { cursor: copy; }
+.shot-film {
+  position: absolute;
+  inset: 0;
+  opacity: 0.75;
+}
+.shot {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  min-width: 0;
+  border-left: 3px solid var(--ember);
+  background: color-mix(in srgb, var(--ember) 19%, var(--panel));
+}
+[data-film] .shot { background: color-mix(in srgb, var(--panel) 72%, transparent); }
+.shot[data-on] {
+  outline: 2px solid var(--select);
+  outline-offset: -2px;
+  z-index: 2;
+}
+.shot-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 26px 0 10px;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 500 var(--body) / 1.3 var(--sans);
+  text-align: left;
+  cursor: pointer;
+}
+[data-film] .shot-face { padding-left: 26px; }
+.shot-face > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shot-face > i {
+  flex: none;
+  color: var(--mute);
+  font: normal var(--small) / 1.5 var(--mono);
+}
+/* One line over its parts, two where it has none. */
+.shot:not(:has(> .shot-parts)) > .shot-face > span {
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+}
+/* The parts a long shot is made of: thin ticks along its foot, no cuts. */
+.shot-parts {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 22px;
+}
+.shot-parts > button {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.shot-parts > button + button::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 12px;
+  border-left: 1px solid var(--mute);
+}
+.shot-parts > button::after {
+  content: "";
+  position: absolute;
+  inset: auto 2px 2px 2px;
+  height: 3px;
+  border-radius: 2px;
+}
+.shot-parts > button:hover::after { background: var(--line2); }
+.shot-parts > button[aria-pressed="true"]::after { background: var(--select); }
+[data-making] .shot:not([data-there]) { background: color-mix(in srgb, var(--ember) 7%, var(--panel)); }
+[data-making] .shot-parts > button[data-there]::after { background: var(--ember); }
+.shot-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 3;
+  width: 14px;
+  cursor: ew-resize;
+  touch-action: none;
+  background: var(--select);
+  color: var(--well);
+}
+.shot-handle.start { left: 0; }
+.shot-handle.end { right: 0; }
+.shot-handle::before {
+  content: "";
+  position: absolute;
+  top: calc(50% - 9px);
+  left: 5px;
+  height: 18px;
+  width: 3px;
+  border-inline: 1px solid currentColor;
+}
+.shot-handle > b {
+  position: absolute;
+  top: 6px;
+  right: 20px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--ink);
+  color: var(--well);
+  font: 14px var(--mono);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.shot-handle.start > b { right: auto; left: 20px; }
+.shot.ghost {
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--select);
+  background: none;
+  color: var(--select);
+  pointer-events: none;
+}
+[data-film] .shot.ghost {
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  color: var(--ink);
+}
+.shot-next {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: grid;
+  align-items: center;
+  padding-left: 16px;
+  color: var(--mute);
+  font: 500 var(--body) var(--sans);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.shot-words { padding: 10px 12px 0; }
+.shot-words:last-child { padding-bottom: 12px; }
+.shot-of {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  min-height: 30px;
+  color: var(--mute);
+  font-size: var(--small);
+}
+.shot-of b { color: var(--ink); font-weight: 600; }
+.shots-panel > .shot-of { margin: 0; padding: 10px 12px; }
+.shot-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--mute);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.shot-back:hover { color: var(--ink); }
+.shot-back .icon { width: 16px; height: 16px; }
+.shot-words .mention-text {
+  min-height: 74px;
+  max-height: 20vh;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--well);
+  color: var(--ink);
+  font-size: var(--body);
+  line-height: 1.4;
+}
+.shot-said {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--body);
+}
+.shot-warned {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px 0;
+  color: var(--mute);
+  font-size: var(--small);
+}
+.shot-warned .icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--ood);
+}
+.shot-set {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px 10px;
+}
+.focus-card .shot-set .image-tool {
+  flex: none;
+  min-width: 0;
+}
+.focus-card .shot-set :is(.image-tool-name, .tool-switcher-caret) { font-size: var(--small); }
+.shot-format {
+  height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round);
+  background: var(--panel);
+  color: var(--ink);
+  font: var(--small) var(--sans);
+}
+.render-shots .render-notes:has(> .render-time)::before {
+  content: "·";
+  color: var(--mute);
+}
+.render-why {
+  color: var(--mute);
+  font-size: var(--small);
+}
+.focus-actions .run:disabled { opacity: 0.5; cursor: default; }

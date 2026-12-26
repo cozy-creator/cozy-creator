@@ -41,7 +41,7 @@ const hasSource = (fields: ToolField[], kind: string): boolean => fields.some((f
 
 /** A tool that changes what it's given, of the kind it makes: declared `edit`/`post_process` role or a required source slot.
  *  A video one is a row of Video called what it does (`modelLabel`). */
-const changes = (tool: Tool) =>
+export const changes = (tool: Tool) =>
   tool.role === "edit" || tool.role === "post_process" || hasSource(tool.fields, tool.makes)
 
 /** Operations describe the result, driven declaratively by Calcifer's `Tool.category`, `Tool.hidden_in_palette`, and `Tool.role`. */

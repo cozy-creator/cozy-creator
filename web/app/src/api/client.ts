@@ -1,3 +1,4 @@
+import type { Division } from "../canvas/timeline/shots"
 import type {
   Account,
   Appearance,
@@ -834,6 +835,12 @@ export class Client {
       undefined,
       { once: signal },
     )
+  }
+
+  /** Qwen4's division of one shot of a video's timeline into the parts its model makes in one go, and with
+   *  `chooseLength` how long it is, nobody having said (cl-1580). A Calcifer that can't make such a shot has no such call. */
+  divideShot(id: string, name: string, shot: string, chooseLength: boolean, signal?: AbortSignal): Promise<Division> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/shots/${encodeURIComponent(shot)}/segments`, { choose_length: chooseLength }, undefined, { once: signal })
   }
 
   /** Crops an image asset (`POST /v1/projects/{id}/assets/{name}/crop`) to normalized `[0..1]` source coordinates and creates a new version. */
