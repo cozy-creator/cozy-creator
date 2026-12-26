@@ -7,7 +7,7 @@ use rustix::{
         Pid, PidfdFlags, Signal, getpid, getppid, pidfd_open, pidfd_send_signal, set_child_subreaper,
         set_parent_process_death_signal, setpriority_process,
     },
-    thread::gettid,
+    thread::{disable_transparent_huge_pages, gettid, transparent_huge_pages_are_disabled},
 };
 use std::{
     fs, io,
@@ -187,15 +187,11 @@ pub(super) fn meter(pid: u32) -> Option<(u64, u64)> {
 pub(super) fn spawn_without_huge_pages(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: both calls take and give numbers only.
-    let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } != 0;
-    let switch = |off: libc::c_ulong| unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, off, 0, 0, 0) };
-    if !off {
-        switch(1);
-    }
+    // Where the kernel or a sandbox doesn't have the switch, the start goes on without it.
+    let switched = transparent_huge_pages_are_disabled() == Ok(false) && disable_transparent_huge_pages(true).is_ok();
     let child = cmd.spawn();
-    if !off {
-        switch(0);
+    if switched {
+        let _ = disable_transparent_huge_pages(false);
     }
     child
 }
