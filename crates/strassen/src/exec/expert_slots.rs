@@ -291,7 +291,7 @@ impl ExpertFit {
     }
 
     /// Whether the slots that `to` changes have copied in as much as it takes to load what `to` keeps there instead, and to
-    /// make the room again. So a few short answers move nothing, and at the worst twice as much is copied as had to be.
+    /// make the room again. So a few short answers move nothing. What a saved chat has to be moved for it isn't counted.
     fn worth_it(&self, to: Option<SlotLayers>) -> bool {
         let (mut takes, mut copied) = (0, 0u64);
         for (i, layer) in self.layers.iter().enumerate() {
