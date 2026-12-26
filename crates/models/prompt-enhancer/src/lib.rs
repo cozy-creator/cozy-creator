@@ -425,6 +425,9 @@ fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (Str
     (prompt, params)
 }
 
+/// What the second request for a rewrite says after the guide.
+const ONCE_MORE: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
+
 /// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, and the settings that `specs` ask for.
 fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse, specs: &[InferableParamSpec]) -> Result<(String, BTreeMap<String, Value>)> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
@@ -630,7 +633,7 @@ pub mod ops {
 
             let mut payload = Map::new();
             payload.insert("prompt".into(), Value::String(user_json));
-            payload.insert("system".into(), Value::String(system));
+            payload.insert("system".into(), Value::String(system.clone()));
             if !capped_images.is_empty() {
                 payload.insert(
                     "images".into(),
@@ -645,12 +648,10 @@ pub mod ops {
             payload.insert("top_k".into(), json!(40));
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
-            // The same question has the same answer, so a rewrite that can't be used is asked for once more, with another seed.
+            // A rewrite that can't be used is asked for once more, and told what counts. Another seed alone gave the same notes again.
             let mut unusable = None;
-            for seed in [None, Some(1)] {
-                if let Some(seed) = seed {
-                    payload.insert("seed".into(), json!(seed));
-                }
+            for system in [system.clone(), format!("{system}\n\n{ONCE_MORE}")] {
+                payload.insert("system".into(), Value::String(system));
                 let env = ChildAskEnvelope {
                     envelope: true,
                     payload: Value::Object(payload.clone()),
@@ -750,7 +751,7 @@ mod tests {
                 schema_hash,
                 payload: parsed,
             });
-            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["seed"] == 1);
+            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["system"].as_str().is_some_and(|system| system.ends_with(ONCE_MORE)));
             let response = self.response.lock().unwrap();
             let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
             Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
@@ -1128,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_that_cant_be_used_is_asked_for_once_more_with_another_seed() {
+    fn a_rewrite_that_cant_be_used_is_asked_for_once_more() {
         let dir = tempfile::tempdir().expect("tempdir");
         let notes = "1.  **Analyze the Request:**\n    *   **User Prompt:** \"a red moth\"\n\nA red moth on black velvet.";
         let ask = |again: &str| {
@@ -1138,10 +1139,10 @@ mod tests {
         };
         let (prompt, calls) = ask("A red moth rests on black velvet.");
         assert_eq!(prompt.unwrap(), "A red moth rests on black velvet.");
-        let mut first = calls[0].payload.clone();
-        assert_ne!(first["payload"]["seed"], 1);
-        first["payload"]["seed"] = json!(1);
-        assert_eq!((calls.len(), &first), (2, &calls[1].payload));
+        let mut second = calls[1].payload.clone();
+        let system = second["payload"]["system"].as_str().unwrap().strip_suffix(ONCE_MORE).expect("told what counts").trim_end().to_owned();
+        second["payload"]["system"] = json!(system);
+        assert_eq!((calls.len(), &second), (2, &calls[0].payload));
         let (prompt, calls) = ask(notes);
         assert!(prompt.is_err());
         assert_eq!(calls.len(), 2);
