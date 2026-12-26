@@ -1219,12 +1219,13 @@ pub fn plan_persistent_tensor_host_ram_tier(
     }
 }
 
-/// Post-reserve effective VRAM cap (`7.0 GiB`, matching `8.5 GiB` raw VRAM minus `~1.5 GiB`
-/// driver/workspace reserve) at or below which [`recommend_ffn_row_stripes`] applies an 8-way FFN
-/// row-stripe floor for large FFN scratch (`>= 512 MiB`), so 6–8 GiB GPUs get 8-way video FFN
-/// striping while 10 GiB GPUs (`~8.27 GiB` usable) and 1 MP image DiTs (`~300 MiB` FFN scratch)
-/// avoid unnecessary weight re-reads (`cr-657`).
-const LOW_VRAM_FFN_STRIPE_USABLE_CAP_BYTES: u64 = 7 * (1u64 << 30);
+/// Post-reserve effective VRAM cap (`8.0 GiB`, matching `8.5 GiB * 15 / 16 = 7.97 GiB` from
+/// `compute_monotonic_usable_vram`) at or below which [`recommend_ffn_row_stripes`] applies an
+/// 8-way FFN row-stripe floor for large FFN scratch (`>= 512 MiB`), so 6 GiB (`~5.57 GiB` usable)
+/// and 8 GiB (`~7.50 GiB` usable) GPUs get 8-way video FFN striping while 10 GiB GPUs
+/// (`~9.16 GiB` usable) and 1 MP image DiTs (`~300 MiB` FFN scratch) avoid unnecessary weight
+/// re-reads (`cr-657`).
+const LOW_VRAM_FFN_STRIPE_USABLE_CAP_BYTES: u64 = 8 * (1u64 << 30);
 
 /// Minimum unstriped FFN activation working set (`512 MiB`) before the low-VRAM 8-way stripe
 /// floor engages in [`recommend_ffn_row_stripes`].
@@ -3118,25 +3119,27 @@ mod host_ram_tier_tests {
         assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 4096, 0), 1);
         assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 127, 1_000_000), 1);
 
-        // (a) 5s / 15s H3-Video @ 6 GiB & 8 GiB post-reserve usable (ffn_ws >= 512 MiB, usable <= 7 GiB) -> 8.
+        // (a) 5s / 15s H3-Video @ 6 GiB (~5.57 GiB usable), 8 GiB (~7.50 GiB usable), and 8.0 GiB
+        //     boundary (ffn_ws >= 512 MiB, usable <= 8.0 GiB) -> 8.
         //     5s clip: 18_000 * 5 * 14_336 ~= 1.20 GiB; 15s clip: 45_000 * 5 * 14_336 ~= 3.00 GiB.
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 18_000, 14_336), 8);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 45_000, 14_336), 8);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB, None), 18_000, 14_336), 8);
-        // Exact 512 MiB / 7 GiB / 512-row boundary engages 8 stripes; 1 byte below either threshold stays 1.
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB, None), 512, 209_716), 8);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB, None), 512, 209_715), 1);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB + 1, None), 512, 209_716), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(5 * GIB + 584 * MIB, None), 18_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 45_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB + 512 * MIB, None), 18_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 18_000, 14_336), 8);
+        // Exact 512 MiB / 8.0 GiB / 512-row boundary engages 8 stripes; 1 byte outside stays 1.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 512, 209_716), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 512, 209_715), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB + 1, None), 512, 209_716), 1);
 
         // (b) 1 MP H3-Image @ 6 GiB (s_r ~= 4200, ffn_ws ~= 301 MiB < 512 MiB) -> 1 (no 8x weight re-read!).
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 4200, 14_336), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(5 * GIB + 584 * MIB, None), 4200, 14_336), 1);
         assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 4200, 14_336), 1);
 
-        // (c) 10 GiB GPU (~8.27 GiB post-reserve usable > 7 GiB) uses normal 1/2/4 ratios, NOT forced 8.
-        let b10_usable = mk_budget(8 * GIB + 276 * MIB, None);
-        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 10_000, 14_336), 1); // ~0.67 GiB (*7 <= 8.27 GiB)
-        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 18_000, 14_336), 2); // ~1.20 GiB (*7 > 8.27, *5 <= 8.27)
-        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 30_000, 14_336), 4); // ~2.00 GiB (*5 > 8.27 GiB)
+        // (c) 10 GiB RTX 3080 (~9.16 GiB post-reserve usable > 8.0 GiB) uses normal 1/2/4 ratios, NOT forced 8.
+        let b10_usable = mk_budget(9 * GIB + 164 * MIB, None);
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 10_000, 14_336), 1); // ~0.67 GiB (*7 <= 9.16 GiB)
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 22_000, 14_336), 2); // ~1.47 GiB (*7 > 9.16, *5 <= 9.16)
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 30_000, 14_336), 4); // ~2.00 GiB (*5 > 9.16 GiB)
 
         // (d) Row-count clamp prevents `stripes * 64 > rows` inversion (e.g. 384 rows -> clamped <= 4, never 8).
         assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 384, 300_000), 4);
