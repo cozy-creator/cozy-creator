@@ -1297,7 +1297,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let Some(goes) = whole.and_then(|whole| goes::of(callable, &whole, &submit.spec.inputs, false)) {
         if ask.project.is_none() && purpose == For::Run {
             let said = format!("{named} makes this in {} segments, each kept in a project as it's done. Run it in one.", goes.count());
-            return Err(Error::new(Kind::Usage, "project_needed", said).next("cozy project create"));
+            return Err(Error::new(Kind::Usage, "project_needed", said).next("cozy new <directory>"));
         }
         let (payload, files, _) = goes.go(false);
         (submit.spec.payload, submit.spec.inputs) = (Some(bind::json_object(&payload)), files);

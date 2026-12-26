@@ -85,7 +85,7 @@ use super::{format, written::Written};
 use api::calcifer::project::Runs;
 use serde_json::json;
 use std::path::PathBuf;
-use strassen_media::{FrameGrid, timeline::{Goes, Kind, Plan, Prepared}};
+use strassen_media::{FrameGrid, timeline::{Goes, Kind, Plan, Prepared, Span}};
 
 /// What `function` of the built-in `package` makes in one go.
 fn goes(package: &str, function: &str) -> Option<Goes> {
@@ -122,6 +122,36 @@ fn one(draft: &Timeline, id: &str) -> Result<(Plan, usize), Error> {
         ));
     }
     Ok((plan, index))
+}
+
+/// The one shot of a timeline without a source video. None: it has a source, or no shot yet.
+fn shot(value: &Value) -> Result<Option<(Timeline, Span)>, Error> {
+    let Some(draft) = parse(value)?.filter(|draft| draft.source.is_none()) else { return Ok(None) };
+    match draft.generate.as_slice() {
+        [] => Ok(None),
+        [span] => Ok(Some((draft.clone(), span.clone()))),
+        _ => Err(bad("Only one shot can be rendered for now, of any length.")),
+    }
+}
+
+/// A box with one shot on its timeline is rendered with that shot's words and length, whatever its own fields say.
+pub(super) fn shoot(held: &mut super::written::Boxed, length: impl Fn(&str) -> Option<String>) -> Result<(), Error> {
+    let Some((draft, span)) = held.get(VIDEO_TIMELINE).map(shot).transpose()?.flatten() else { return Ok(()) };
+    let Some(length) = held.get("tool").and_then(Value::as_str).and_then(length) else { return Ok(()) };
+    let seconds = f64::from(span.end - span.start) * f64::from(draft.fps.den) / f64::from(draft.fps.num);
+    held.set("prompt", json!(span.prompt));
+    held.set(&length, json!(seconds));
+    Ok(())
+}
+
+/// What happens in each segment of the shot on `timeline`, as it was divided there.
+pub(super) fn divided(timeline: &Value) -> Option<api::calcifer::goes::Divided> {
+    use api::calcifer::goes::{Divided, Same, Segment};
+    let (_, span) = shot(timeline).ok()??;
+    let (same, segments) = (span.same.unwrap_or_default(), span.segments?);
+    let strassen_media::timeline::Same { look, people, place, light, camera, sound, music } = same;
+    let segments = segments.into_iter().map(|part| Segment { happens: part.prompt, ends: part.ends }).collect();
+    Some(Divided { same: Same { look, people, place, light, camera, sound, music }, segments })
 }
 
 /// Only the frozen request becomes an edit. The original box, model, prompt and approval stay put.
