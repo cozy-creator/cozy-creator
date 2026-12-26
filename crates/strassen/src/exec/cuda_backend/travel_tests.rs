@@ -145,39 +145,73 @@ fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
     assert_eq!(be.readback_device_tensor(&made[BLOCKS]).unwrap(), want);
 }
 
-/// Fails if something goes to RAM that has room on the card, or if a step says that the card is full where RAM is.
+/// On a card of `card_mib` with a limit of `limit` bytes, and RAM for so many rows.
+fn session(card_mib: u64, limit: u64, rows: usize) -> (AuthorSession, Vec<DeviceTensorId>) {
+    let spec = RequestSpec::new(1, OperationId::new("test", "travel"), budget(card_mib));
+    let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+    let inputs = fill(session.backend_mut());
+    session.backend_mut().config_mut().oom_limit_bytes = Some(limit);
+    session.backend_mut().set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(rows * ROW as usize));
+    (session, inputs)
+}
+
+/// What a run makes, and how many rows are in RAM after it.
+fn step(session: &mut AuthorSession, graph: &OpGraph, inputs: &[DeviceTensorId]) -> crate::author::AuthorResult<(Vec<Vec<u8>>, u64)> {
+    let (bound, device) = bindings(graph, inputs);
+    let ran = session.execute_graph_with_bindings(graph, &bound, &device)?.0;
+    let mut read = |out: &ValId| session.backend_mut().readback_device_tensor(&ran.device_outputs[out]).unwrap();
+    let made = graph.outputs.iter().map(&mut read).collect();
+    Ok((made, session.stats().host_ram_tier_bytes / ROW))
+}
+
+/// Fails if something goes to RAM that has room on the card, or if a run says that the card is full where RAM is.
 #[test]
 fn all_of_it_stays_on_the_card_where_a_plan_has_room_beside_it() {
     let [_, graph] = graphs("model");
-    // Beside the plans of the larger card there's room for all rows, and one block's stay on the smaller one.
-    let session = |card_mib: u64, limit_mib: u64, rows: usize| {
-        let spec = RequestSpec::new(1, OperationId::new("test", "travel"), budget(card_mib));
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
-        let inputs = fill(session.backend_mut());
-        session.backend_mut().config_mut().oom_limit_bytes = Some(limit_mib << 20);
-        session.backend_mut().set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(rows * ROW as usize));
-        (session, inputs)
-    };
-    let step = |session: &mut AuthorSession, inputs: &[DeviceTensorId]| {
-        let (bound, device) = bindings(&graph, inputs);
-        let ran = session.execute_graph_with_bindings(&graph, &bound, &device)?.0;
-        let mut read = |out: &ValId| session.backend_mut().readback_device_tensor(&ran.device_outputs[out]).unwrap();
-        let made: Vec<Vec<u8>> = graph.outputs.iter().map(&mut read).collect();
-        Ok::<_, crate::author::AuthorError>((made, session.stats().host_ram_tier_bytes / ROW))
-    };
-    let (mut large, inputs) = session(64, 26, 0);
-    let (want, away) = step(&mut large, &inputs).unwrap();
+    let (mut large, inputs) = session(64, 26 << 20, 0);
+    let (want, away) = step(&mut large, &graph, &inputs).unwrap();
     assert_eq!(away, 0);
-    assert_eq!(step(&mut large, &inputs).unwrap(), (want.clone(), 0));
+    assert_eq!(step(&mut large, &graph, &inputs).unwrap(), (want.clone(), 0));
 
-    let (mut small, inputs) = session(16, 11, 2 * BLOCKS);
-    let (made, away) = step(&mut small, &inputs).unwrap();
+    let (mut small, inputs) = session(16, 11 << 20, 2 * BLOCKS);
+    let (made, away) = step(&mut small, &graph, &inputs).unwrap();
     assert!(made == want && away > 0 && away % 2 == 0, "{away}");
 
-    let (mut full, inputs) = session(16, 11, 1);
-    let refused = step(&mut full, &inputs).unwrap_err();
-    assert!(refused.lacks_room_on_card() && matches!(&refused, crate::author::AuthorError::Exec(err) if err.lacks_ram()), "{refused:?}");
+    let (mut full, inputs) = session(16, 11 << 20, 1);
+    let refused = step(&mut full, &graph, &inputs).unwrap_err();
+    assert!(refused.lacks_room_on_card() && refused.lacks_ram(), "{refused:?}");
     assert_eq!(full.stats().host_ram_tier_bytes, 0);
+}
+
+/// Something idle that has no room in RAM leaves four rows on the card beside the smallest plan. Fails if a run ends once
+/// all of its rows turn out not to fit, or if the lack of RAM for what idles ends the blocks' own way.
+#[test]
+fn blocks_take_their_own_along_where_all_of_it_fits_only_by_the_count() {
+    let [_, graph] = graphs("model");
+    let want = { let (mut large, inputs) = session(64, 26 << 20, 0); step(&mut large, &graph, &inputs).unwrap().0 };
+    let idle = 24 << 20;
+    let (mut card, inputs) = session(64, idle + (4 << 20) + 4 * ROW, 3 * BLOCKS);
+    let idles = card.import_tensor(TensorDesc::contiguous([idle as usize / 4], DType::F32), &vec![0; idle as usize]).unwrap();
+    for _ in 0..2 {
+        let (made, away) = step(&mut card, &graph, &inputs).unwrap();
+        assert!(made == want && away > 0, "{away}");
+    }
+    assert!(!card.tensor_store().is_in_host_ram_tier(&idles).unwrap());
+}
+
+/// Fails if a step brings its inputs back from RAM though its blocks can take them along, or sends them there though they
+/// have room where they are.
+#[test]
+fn a_steps_inputs_stay_where_they_are() {
+    let [plain, graph] = graphs("model");
+    let graph = plain.with_in_place(graph.in_place).with_room_beside();
+    // Room for all of them beside the smallest plan.
+    let (mut session, inputs) = session(64, 5 << 20, BLOCKS);
+    let (want, away) = step(&mut session, &graph, &inputs).unwrap();
+    assert_eq!(away, 0);
+    session.settle_request_keep_warm();
+    session.backend_mut().tensor_store.evict_to_host_ram_cpu(&inputs[1]).unwrap();
+    assert_eq!(step(&mut session, &graph, &inputs).unwrap(), (want, BLOCKS as u64));
 }
 
 /// Fails if what the plan counts already is counted beside it too: then no weight seems to help.

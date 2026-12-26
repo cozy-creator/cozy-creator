@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -379,6 +379,27 @@ fn validate_write_slice_run_bounds(
         }
     }
     Ok(())
+}
+
+/// Where RAM lacks for what travels with a graph's blocks.
+pub(crate) const TRAVELLING: &str = "what_travels_with_blocks";
+
+/// Writes to new RAM, which the system gives page by page as that happens. One thread takes longer for it than the card
+/// for its copy.
+fn write_to_all<'a>(ram: impl Iterator<Item = &'a mut Vec<u8>>) {
+    let parts: Vec<&mut [u8]> = ram.flat_map(|bytes| bytes.chunks_mut(16 << 20)).collect();
+    let (threads, parts) = (parts.len().min(8), Mutex::new(parts));
+    let write = || loop {
+        let Some(part) = parts.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return };
+        part.fill(1);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // If there's no other thread, this one writes it all.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, &write);
+        }
+        write();
+    });
 }
 
 /// See [`DeviceTensorStore::ram_for`].
@@ -865,22 +886,17 @@ impl DeviceTensorStore {
 
     /// Refuses `bytes` that RAM has no room for, like [`Self::ram_for`], and takes none.
     pub(crate) fn has_ram_for(&self, bytes: u64) -> Result<(), ExecError> {
-        self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, "what_travels_with_blocks").map(drop)
+        self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, TRAVELLING).map(drop)
     }
 
-    /// RAM for tensors of `lens` bytes that are still to be made. The system gives pages only as they are written to,
-    /// which takes one thread longer than the card's copy later.
+    /// RAM for tensors of `lens` bytes that are still to be made.
     pub(crate) fn ram_for(&self, lens: &[usize]) -> Result<Vec<RamForTensor>, ExecError> {
-        let reserve = |&len: &usize| self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "ram_for_output");
-        let reserved = lens.iter().map(reserve).collect::<Result<Vec<_>, _>>()?;
-        let mut ram: Vec<_> = reserved.into_iter().map(|reserved| RamForTensor { bytes: Vec::new(), reserved }).collect();
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
-        std::thread::scope(|scope| {
-            for part in ram.chunks_mut(lens.len().div_ceil(threads).max(1)) {
-                // Zeros would be promised, not written.
-                scope.spawn(|| part.iter_mut().for_each(|ram| ram.bytes = vec![1; ram.reserved.bytes()]));
-            }
-        });
+        let of = |&len: &usize| {
+            let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, TRAVELLING)?;
+            Ok(RamForTensor { bytes: vec![0; len], reserved })
+        };
+        let mut ram = lens.iter().map(of).collect::<Result<Vec<_>, ExecError>>()?;
+        write_to_all(ram.iter_mut().map(|ram| &mut ram.bytes));
         Ok(ram)
     }
 
@@ -1134,6 +1150,7 @@ impl DeviceTensorStore {
         })?;
         let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cuda")?;
         let mut host_bytes = vec![0u8; len];
+        write_to_all(std::iter::once(&mut host_bytes));
         {
             let entry = self.entries.get(&handle.id).expect("validated");
             match &entry.backing {

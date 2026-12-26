@@ -30,7 +30,7 @@ use crate::exec::planner::{
     ScheduleOp, SlotRef, VMM_PAGE_GRANULARITY_BYTES, tiled_tensor_desc,
 };
 use crate::exec::tensor_store::{
-    BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, TRAVELLING,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::{Memory, ShortAt, Shortage};
@@ -1520,7 +1520,7 @@ impl OomStepDownRunner {
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
             // Each smaller plan sends more of what travels to RAM.
-            let no_ram_to_travel = !graph.travels.is_empty() && outcome.as_ref().is_err_and(ExecError::lacks_ram);
+            let no_ram_to_travel = matches!(&outcome, Err(ExecError::OutOfMemory { location, .. }) if location == TRAVELLING);
             // A smaller plan begins with the weights that are there: most of them are its own too. All of them
             // leave only before the smallest gives up.
             if last_try && !no_ram_to_travel && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
