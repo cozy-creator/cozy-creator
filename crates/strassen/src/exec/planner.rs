@@ -98,11 +98,11 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
-    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `by_segment` values: past
+    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `unwritten` values: past
     /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
 
-    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody a `by_segment` value.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody an `unwritten` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
     }

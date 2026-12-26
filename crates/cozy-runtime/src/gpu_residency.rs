@@ -181,8 +181,7 @@ pub fn estimate_invoke_activation_working_set(
         // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
         // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
         // Cut, attention needs the most. On one card it goes by up to 8 groups of heads (`strassen::exec::heads`), whose last
-        // needs the hidden rows, their norm in both widths, its own Q, K and V and the results of all before it. On several
-        // it's whole: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V, together 90
+        // needs the hidden rows, its own Q, K and V and the results of all before it. On several it's whole: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V, together 90
         // (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of blocks of
         // 64 and each of H3's 56 heads. With several cards the buffers to exchange them come on top: Q, K, V and the
         // result by heads, and packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards
@@ -193,7 +192,7 @@ pub fn estimate_invoke_activation_working_set(
         let sol = copies == AttentionCopies::Sol && g.sol_steps;
         let (whole, cut) = match (g.sequence_tokens, copies) {
             (None, _) => (48, 12),
-            (Some(_), _) if cards == 1 => (69, 26),
+            (Some(_), _) if cards == 1 => (69, 21),
             (Some(_), AttentionCopies::None) => (69 + exchange, 38 + exchange),
             (Some(_), _) => (69 + exchange, if sol { 51 } else { 50 } + exchange),
         };
@@ -1606,11 +1605,11 @@ mod tests {
         };
         let admit = |limit, geometry| admit_in(EightBit, limit, geometry);
         let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
-        // 15 s with a clip as long doesn't fit in 10 GiB, though it would by the video's size.
+        // 15 s with much to go by don't fit in 10 GiB, though they would by the video's size.
         let sized = strassen::DenoiseGeometry::video(1344, 768, 362);
         let video = |tokens| sized.with_sequence_tokens(tokens, tokens);
         assert!(admit(10, sized).is_ok());
-        assert!(refused(admit(10, video(233_174))));
+        assert!(refused(admit(10, video(300_000))));
         // An upscale to 2160p computes one window at a time, and that does fit.
         let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
         assert!(refused(admit(12, upscale)));
@@ -1635,17 +1634,17 @@ mod tests {
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
         }
         // On one card the attention goes by groups of heads where a step doesn't fit whole. The planner's least for 15 s from
-        // text is 4,754 MiB beside the weights, dense and with Sol (minimax-h3's
+        // text is 3,800 MiB beside the weights, dense and with Sol (minimax-h3's
         // `a_step_of_15_s_fits_in_6_gib_by_groups_of_heads`).
         let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol).1 / MIB;
-        assert!((4754..4754 + 100).contains(&least(109_190)), "{} MiB", least(109_190));
+        assert!((3800..3800 + 150).contains(&least(109_190)), "{} MiB", least(109_190));
         for copies in [AttentionCopies::None, EightBit, Sol] {
             let admit = |limit, tokens| admit_in(copies, limit, video(tokens).with_sol_steps(true));
             assert!(admit(6, 81_162).is_ok(), "5 s with a clip as long");
             assert!(admit(6, 109_190).is_ok(), "15 s from text");
-            assert!(refused(admit(6, 120_000)));
-            assert!(refused(admit(10, 233_174)));
-            assert!(admit(12, 233_174).is_ok(), "15 s with a clip as long");
+            assert!(refused(admit(6, 150_000)));
+            assert!(refused(admit(8, 233_174)));
+            assert!(admit(10, 233_174).is_ok(), "15 s with a clip as long");
         }
         // On several it stays whole, and in 16 bits needs less, whoever chose it.
         let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies).1;
@@ -1665,7 +1664,7 @@ mod tests {
         // A clip counts as thinned out as it can be, but others make room for all of it.
         let thinned = admit_in(AttentionCopies::None, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
-        assert!(thinned.min_activation_bytes < 2600 * MIB);
+        assert!(thinned.min_activation_bytes < 2100 * MIB);
     }
 
     #[test]

@@ -8199,6 +8199,10 @@ fn resolve_cuda_input_ptr(
     if let Some(&direct) = state.direct_device_input_ptrs.get(&val_id) {
         return Ok(direct);
     }
+    // A norm that went straight to 8 bits lies nowhere else. Its projections find it there by its number.
+    if slice.is_outside() && state.cached_quant_act.is_some_and(|cached| cached.x_val == val_id) {
+        return Ok(0);
+    }
     arena
         .ptr_at(slice.offset as usize)
         .map_err(|e| map_strassen_err(ctx, 0, e))
@@ -13564,10 +13568,7 @@ impl LiveExecBackend {
             if let Some(&scratch) = state.scratch_val_ptrs.get(val_id) {
                 return Ok(scratch);
             }
-            if let Some(&direct) = state.direct_device_input_ptrs.get(val_id) {
-                return Ok(direct);
-            }
-            ptr_of(slice)
+            resolve_cuda_input_ptr(state, arena, *val_id, slice, &node.name)
         };
 
         // Maintain activation quantization dedup cache: only `Linear`, `Reshape`, `Slice`

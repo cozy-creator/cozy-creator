@@ -2059,10 +2059,10 @@ impl MinimaxH3PreparedRequest {
             ),
         };
         // 5 s is the shortest video, and an orbit always has the same length. An upscale computes its windows one by one, some
-        // 47 KB for each of their rows, but enlarges the latents of all frames before that.
+        // 38 KB for each of their rows, but enlarges the latents of all frames before that.
         let length_counts = match self {
             Self::Standard(r) => r.num_frames > H3_MIN_FRAMES || r.references.iter().any(|reference| matches!(reference.kind, RefKind::Video)),
-            Self::Upscale(_) => rows.is_some_and(|(_, most)| geometry.beside_steps_bytes > most as u64 * (47 << 10)),
+            Self::Upscale(_) => rows.is_some_and(|(_, most)| geometry.beside_steps_bytes > most as u64 * 38_000),
             Self::Orbit(_) => false,
         };
         let geometry = geometry.with_length_counts(length_counts);

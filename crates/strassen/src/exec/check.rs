@@ -305,7 +305,7 @@ fn check_input_in_backing(
     }
 }
 
-/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only a `by_segment` value may lie outside.
+/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only an `unwritten` value may lie outside.
 fn check_output_in_backing(
     graph: &OpGraph,
     val: ValId,
@@ -313,7 +313,7 @@ fn check_output_in_backing(
     arena_backing_bytes: u64,
     context: &str,
 ) -> Result<(u64, u64), CheckError> {
-    match graph.by_segment.contains(&val) {
+    match graph.unwritten.contains(&val) {
         true => check_input_in_backing(slice, arena_backing_bytes, context),
         false => check_slice_in_backing(slice, arena_backing_bytes, context),
     }
@@ -583,7 +583,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
-        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.by_segment.contains(&val_id) || graph.inputs.contains(&val_id))) {
+        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.unwritten.contains(&val_id) || graph.inputs.contains(&val_id))) {
             return Err(CheckError::InvalidVmmReservation {
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
@@ -1985,16 +1985,28 @@ fn verify_segment_opts(
         }
     }
 
+    // Which merged norm `QuantActScratch` holds, and for which stretch.
+    let mut in_8_bits: Option<(usize, ValId)> = None;
     for (idx, op) in plan.schedule.iter().enumerate() {
-        let ScheduleOp::ComputeNode { input_slices, output_slices, .. } = op else { continue };
-        let opt = plan.segment_opts.iter().find(|seg| (seg.start_op..seg.end_op).contains(&idx)).map(|seg| &seg.plan);
+        let ScheduleOp::ComputeNode { node_id, kernel_id, input_slices, output_slices, .. } = op else { continue };
+        let seg = plan.segment_opts.iter().find(|seg| (seg.start_op..seg.end_op).contains(&idx));
+        let (opt, start) = (seg.map(|seg| &seg.plan), seg.map_or(usize::MAX, |seg| seg.start_op));
         let skipped = opt.is_some_and(|opt| opt.skip_ops.contains(&idx));
-        let by_segment = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val));
-        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped);
-        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && !graph.in_place.contains(val) && !skipped && !by_segment(val));
+        let merged = opt.and_then(|opt| opt.fused_mod_quant.get(&idx));
+        if let Some(&norm) = merged {
+            in_8_bits = Some((start, norm));
+        }
+        let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "gemm_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
+        let of_norm = graph.node(*node_id).is_some_and(|node| matches!(node.op, OpKind::Linear { .. })) && kernel_id == "gemm_int8_mma";
+        let has_it = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val)) || (of_norm && in_8_bits == Some((start, *val)));
+        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped && merged.is_none());
+        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && !graph.in_place.contains(val) && !skipped && !has_it(val));
+        if quantizes && !skipped && in_8_bits.is_some_and(|(_, norm)| input_slices.iter().all(|&(val, _)| val != norm)) {
+            in_8_bits = None;
+        }
         if let Some((val, _)) = written.or(read) {
             return Err(CheckError::InvalidScheduleOpt {
-                context: format!("by_segment[{val}]"),
+                context: format!("unwritten[{val}]"),
                 detail: format!("op {idx} needs it whole, and the plan has no room for it"),
             });
         }
