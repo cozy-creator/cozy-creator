@@ -1,5 +1,5 @@
 """How often the line of a summary under way shows how far it is: many first summaries, each watched every 20 ms, beside what Calcifer tells of them on its stream."""
-import http.client
+import http.client, threading
 from fit_page import *
 p = Project(h, "plain", True); installed(p); chatted(p); told = []
 def listens():
