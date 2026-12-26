@@ -253,7 +253,7 @@
 }
 /* Zoomed in past one screen pixel to each of its own, a picture's or a video's pixels as they are, as an image editor draws them:
    smoothed, they'd show what isn't in its file (cl-1184, cl-1190). Fitted, and a thumbnail standing in, smoothed. */
-.focus-image-transform[data-pixelated] :is(.buffered-image[data-displayed-resolution="original"] img, video.live, .orbit-video) {
+.focus-image-transform[data-pixelated] :is(.buffered-image[data-displayed-resolution="original"] img, video.live, .first-frame canvas, .orbit-video) {
   image-rendering: pixelated;
 }
 .focus-image-transform > .tl {
@@ -858,6 +858,17 @@ button.focus-ref-card:focus-visible {
    thumbnail and never black. Nothing over the picture blurs it. */
 .focus-image-transform .media .live:not([data-drawn]) {
   background: none;
+}
+/* One stepped to shows its first frame, already read, until then (cl-1594). */
+.first-frame,
+.first-frame canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.media:has(> .live[data-drawn]) .first-frame {
+  visibility: hidden;
 }
 /* Full screen (cl-1080): the picture letterboxed on black at its own aspect, its track and transport over its bottom, dark whatever the
    theme, as a player's are. While it plays they go once the pointer rests, and come back as it moves. */

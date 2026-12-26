@@ -1,4 +1,4 @@
-import { hashKey, type Query, useQuery, useQueryClient } from "@tanstack/react-query"
+import { CancelledError, hashKey, type Query, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Board } from "./board/Board"
 import { BoardProvider, useBoard, useCameraValue, useNodesValue } from "./board/context"
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
@@ -279,7 +279,7 @@ type CanvasProps = {
 }
 
 const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: CanvasProps) {
-  const { client, stream, outbox, canvases, keepCanvas } = useConnection()
+  const { client, queries, stream, outbox, canvases, keepCanvas } = useConnection()
   const flow = useBoard()
   const navigate = useNavigate()
   const to = useTo()
@@ -378,12 +378,15 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
         leaveHere: camera.leaveHere,
         hereRenamed: camera.hereRenamed,
         duplicate: (names) => selectOnly(placer.duplicate(names)),
+        modelDetail: (name) => queries.fetchQuery({ queryKey: ["model", name], queryFn: () => client.model(name), staleTime: 60_000, retry: false })
+          // A card closed meanwhile takes back what it had asked itself: this one still wants it.
+          .catch((error) => error instanceof CancelledError ? client.model(name) : Promise.reject(error)),
         placeFiles: (files, dropper, near) => {
           const by = near ? store.position(near) : null
           placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), dropper)
         },
       }),
-    [store, camera.enterFocus, camera.openHere, camera.leaveHere, camera.hereRenamed, selectOnly, placer, visibleCentre],
+    [store, client, queries, camera.enterFocus, camera.openHere, camera.leaveHere, camera.hereRenamed, selectOnly, placer, visibleCentre],
   )
 
   const drops = useProjectDropHandler({ active, store, flow, placer, stage, visibleCentre, selectOnly })

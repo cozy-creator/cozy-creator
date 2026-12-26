@@ -58,10 +58,6 @@ impl ViewGuard {
             .map_err(io_error("seal private mount underlay"))
     }
 
-    pub(crate) fn path_now(&self) -> Option<PathBuf> {
-        platform::durable::path_now(&self.directory)
-    }
-
     #[cfg(test)]
     pub(crate) fn for_test(view: &Path) -> Result<Self> {
         Self::prepare(view)

@@ -452,6 +452,7 @@ async fn maybe_compress_klein_ref_latents<'r>(
     req: &mut Request<'r>,
     mut ref_tensors: Vec<Tensor<'r>>,
     ref_grids: &[(u32, u32)],
+    rgb_guides: Option<&[SpatialRgbGuide]>,
     cond_in_ch: usize,
     protect_first_ref: bool,
     source: Option<(u32, u32, u32, u32)>,
@@ -464,6 +465,14 @@ async fn maybe_compress_klein_ref_latents<'r>(
     let mut stats = SpatialRefPruneStats::default();
     if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
         return Ok((ref_tensors, None, stats));
+    }
+    if let Some(gs) = rgb_guides
+        && gs.len() != ref_tensors.len()
+    {
+        return Err(AuthorError::InvalidOp {
+            op: "flux3_klein::spatial_prune".into(),
+            detail: format!("rgb_guides len ({}) != ref_tensors len ({})", gs.len(), ref_tensors.len()),
+        });
     }
     let mut coords_per_ref: Vec<CompressedRefCoords> = vec![None; ref_tensors.len()];
     if let Some(rect) = source {
@@ -487,12 +496,13 @@ async fn maybe_compress_klein_ref_latents<'r>(
             continue;
         }
         let lat_f32 = req.readback(ref_t).await?.to_f32()?;
-        let res = compress_spatial_ref_tokens(
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
             &lat_f32,
             rh as usize,
             rw as usize,
             cond_in_ch,
             None,
+            rgb_guides.map(|gs| &gs[idx]),
             cfg,
         )
         .map_err(|e| AuthorError::InvalidOp {
@@ -1451,6 +1461,7 @@ async fn run_klein_entrypoint<'r>(
             ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
         }
         let mut ref_grids = prep_refs.grids;
+        let mut ref_rgb_guides = prep_refs.rgb_guides;
         let primary_ref_latent = ref_tensors
             .first()
             .zip(ref_grids.first())
@@ -1486,32 +1497,51 @@ async fn run_klein_entrypoint<'r>(
             if is_single_upscale_canvas {
                 ref_tensors.push(encoded_canvas.clone());
                 ref_grids.push((rows, cols));
+                ref_rgb_guides.push(
+                    SpatialRgbGuide::from_rgba8_for_vae(
+                        &canvas_rgba,
+                        layout.width as usize,
+                        layout.height as usize,
+                        vae_cfg.in_channels,
+                        rows as usize,
+                        cols as usize,
+                    )
+                    .map_err(|e| AuthorError::InvalidOp {
+                        op: "flux3_klein::rgb_guide_init".into(),
+                        detail: e.to_string(),
+                    })?,
+                );
             }
             if layout.denoise < 1.0 {
                 start_latent = Some(encoded_canvas);
             }
         }
 
-        let protect_first_ref = interior_preserve || layout.upscale;
+        let protect_first_ref =
+            layout.has_edit_target || layout.edit_frame.is_some() || interior_preserve || layout.upscale;
         let source = prep_refs.overlap_tok_rect.filter(|_| interior_preserve && ref_grids.first() == Some(&(rows, cols)));
         let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
             req,
             ref_tensors,
             &ref_grids,
+            Some(&ref_rgb_guides),
             cfg.cond_in_channels,
             protect_first_ref,
             source,
             policy.spatial_prune.as_ref(),
         )
         .await?;
-        if spatial_stats.refs_compressed > 0 {
+        if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
+            let kept_ratio = spatial_stats.tokens_after as f64 / spatial_stats.tokens_before as f64;
             tracing::info!(
                 refs_compressed = spatial_stats.refs_compressed,
                 tokens_before = spatial_stats.tokens_before,
                 tokens_after = spatial_stats.tokens_after,
+                kept_ratio = format_args!("{kept_ratio:.4}"),
                 full_res = spatial_stats.full_res_tokens,
                 pooled_2x2 = spatial_stats.pooled_2x2_tokens,
                 dropped_uniform = spatial_stats.dropped_uniform_tokens,
+                rgb_guided = !ref_rgb_guides.is_empty(),
                 "FLUX.3 Klein spatial reference token compression complete"
             );
         }

@@ -9,6 +9,10 @@ pub(super) struct FakeMount {
     view: PathBuf,
     mounted: Arc<AtomicBool>,
     busy_unmount: Arc<AtomicBool>,
+    /// Whether it's mounted can't be read.
+    unread: Arc<AtomicBool>,
+    /// How often it was looked at.
+    looks: Arc<std::sync::atomic::AtomicUsize>,
     forced_end: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
@@ -21,15 +25,13 @@ impl MountHandle for FakeMount {
         &self.view
     }
 
-    fn view_now(&self) -> Option<PathBuf> {
-        Some(self.view.clone())
-    }
-
     fn is_mounted(&self) -> project_mount::Result<bool> {
+        if self.unread.load(Ordering::Acquire) { return Err(project_mount::Error::Invalid("the mount table can't be read")); }
         Ok(self.mounted.load(Ordering::Acquire))
     }
 
     fn reconcile(&mut self) -> project_mount::Result<()> {
+        self.looks.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -84,12 +86,19 @@ pub(crate) struct TestVault {
 pub(super) struct CleanupRoot {
     pub(super) id: String,
     pub(super) root: PathBuf,
+    pub(super) views: PathBuf,
+}
+
+/// The closed folders in a test's `views` would keep its own from being deleted.
+pub(super) fn remove_outsides(views: &FsPath) {
+    for outside in fs::read_dir(views).into_iter().flatten().flatten() { let _ = remove_outside(&outside.path()); }
 }
 
 impl Drop for CleanupRoot {
     fn drop(&mut self) {
         SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
-        ROOTS.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, logical| logical != &self.root);
+        forget_views(&self.root);
+        remove_outsides(&self.views);
         HOLDING.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
         LOCK_NEXT.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
         TRUSTED_KEYS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.root);
@@ -121,21 +130,23 @@ pub(in crate::project) fn clocks_off(root: &FsPath) { LOCKING.lock().unwrap().in
 pub(in crate::project) fn lapse(api: &Arc<Api>, root: &FsPath) { lock_lapsed(api, root, false); }
 
 /// The encrypted project at `root` unlocked, its mount stood in for by the directory `view`.
-pub(super) fn hold(root: &FsPath, view: &FsPath, keybag: Keybag, secret: ProjectSecret) -> FakeMount {
-    // Runtime dir has an empty `view` subdir so `retire_runtime` removes it cleanly on unmount,
-    // while `view` holds the live test SQLite project database across the session.
-    let runtime = project_runtime(root).unwrap();
-    fs::create_dir_all(runtime.join("view")).unwrap();
+pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secret: ProjectSecret) -> FakeMount {
+    // The place of its mount is there, as on unmount, while `view` holds the live test SQLite project database across the session.
+    let runtime = project_runtime(api, root).unwrap();
+    fs::create_dir_all(view_path(&runtime).unwrap()).unwrap();
     let mount = FakeMount {
         view: view.to_owned(),
         mounted: Arc::new(AtomicBool::new(true)),
         busy_unmount: Arc::new(AtomicBool::new(false)),
+        unread: Arc::default(),
+        looks: Arc::default(),
         forced_end: Arc::new(AtomicBool::new(false)),
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
         gone_first: Arc::default(),
     };
     ROOTS.lock().unwrap().insert(view.to_owned(), root.to_owned());
+    RUNTIMES.lock().unwrap().insert(root.to_owned(), (runtime.clone(), outside(&runtime)));
     TRUSTED_KEYS.lock().unwrap().insert(root.to_owned(), keybag.clone());
     KEY_ROOTS.lock().unwrap().insert(keybag.info().project_id, root.to_owned());
     let worker_scope = ProjectWorkerScope::derive(&secret);
@@ -178,7 +189,7 @@ pub(crate) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphr
     let created = Keybag::create(&id, SecretString::from(passphrase.to_owned())).unwrap();
     created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
 
-    let view = platform::durable::canonical(base).unwrap().join(format!("mounted-{name}-{}", fresh()));
+    let view = platform::durable::canonical(&api.machines.hubs.home().calcifer()).unwrap().join(platform::paths::VAULT_VIEWS).join(fresh()).join("view");
     fs::create_dir_all(&view).unwrap();
     let db_path = view.join(db::DB);
     db::create(&db_path, &db::Stored { written: written::Written::default().into(), ..Default::default() }, &[], &[]).unwrap();
@@ -189,7 +200,7 @@ pub(crate) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphr
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
     }
 
-    let mount = hold(&root, &view, created.keybag, created.secret);
+    let mount = hold(api, &root, &view, created.keybag, created.secret);
     api.calcifer.store().project_opened(&id, name, &root, None, None).unwrap();
     let opened = api.projects.open(api, &root).unwrap();
     let owner = super::super::RunOwner::of(&opened, &api.calcifer);
@@ -200,7 +211,7 @@ pub(crate) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphr
         root: root.clone(),
         passphrase: passphrase.to_owned(),
         mount,
-        _guard: CleanupRoot { id, root },
+        _guard: CleanupRoot { id, root, views: api.machines.hubs.home().vault_views().unwrap() },
     }
 }
 
@@ -516,7 +527,7 @@ async fn a_copy_of_a_locked_project_gets_an_id_of_its_own() {
         assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "locked");
         let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
         let secret = keybag.unlock(Credential::Passphrase(SecretString::from("one".to_owned()))).unwrap();
-        hold(&vault.root, &vault.mount.view, keybag, secret);
+        hold(&api, &vault.root, &vault.mount.view, keybag, secret);
         assert_eq!(api.projects.open(&api, &vault.root).unwrap().id, vault.id);
     }
 }
@@ -907,7 +918,7 @@ async fn a_run_without_a_machine_is_placed_once_its_project_is_unlocked() {
 
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
-    hold(&vault.root, &vault.mount.view, keybag, secret);
+    hold(&api, &vault.root, &vault.mount.view, keybag, secret);
     api.projects.open(&api, &vault.root).unwrap();
     drop(api.projects.store(&api, &vault.id).await.unwrap());
     assert!(placing(&api).await);
@@ -1113,37 +1124,157 @@ async fn a_project_with_a_view_nobody_took_over_is_not_locked() {
         tokio::task::block_in_place(|| operate(&api, root, &mut ask, &mut Progress::quiet())).map(|changed| changed.vault)
     };
     assert_eq!(ask("lock", None).unwrap().state, "locked");
-    let runtime = project_runtime(root).unwrap();
-    let at = project_mount::view_path(&runtime).unwrap();
-    let served = platform::lock::LockFile::new(runtime.join("supervisor.lock")).try_lock(platform::lock::Kind::Exclusive).unwrap().unwrap();
-    assert_eq!(status(root).state, "locked", "off the mount table, it is mounted no more");
-    ON_TABLE.lock().unwrap().insert(at.clone());
-    let left = || { let now = status(root); (now.state, now.holding, now.next) };
-    let expected = ("locking".to_owned(), "left".to_owned(), vec!["cozy vault lock".to_owned()]);
-    assert_eq!(left(), expected);
-    assert!(view(root).unwrap_err().message.contains("isn't locked yet"));
-    let refused = ask("unlock", Some(vault.passphrase.clone())).unwrap_err();
-    assert!(refused.message.contains("isn't locked yet") && held(root).is_none(), "{refused:?}");
-    // This one can't be ended here, so the lock doesn't say that it is.
-    ask("lock", None).unwrap_err();
-    assert_eq!(left(), expected);
-    // Once it can, its end is announced as what the project is then.
-    let copy = change_left(root, None);
-    let mut heard = crate::events::heard();
-    for state in ["storage_update_required", "locked"] {
+    let other_home = make_api(&temp.path().join("other-home"));
+    for whose in ["its own", "another home's", "an earlier build's"] {
+        let runtime = match whose {
+            "its own" => project_runtime(&api, root).unwrap(),
+            "another home's" => project_runtime(&other_home, root).unwrap(),
+            _ => root.join(RUNTIME_DIR).join("one"),
+        };
+        fs::create_dir_all(&runtime).unwrap();
+        let at = view_path(&runtime).unwrap();
+        let served = platform::lock::LockFile::new(runtime.join("supervisor.lock")).try_lock(platform::lock::Kind::Exclusive).unwrap().unwrap();
+        assert_eq!(status(root).state, "locked", "off the mount table, it is mounted no more");
         ON_TABLE.lock().unwrap().insert(at.clone());
-        ENDS.lock().unwrap().insert(at.clone());
+        let left = || { let now = status(root); (now.state, now.holding, now.next) };
+        let expected = ("locking".to_owned(), "left".to_owned(), vec!["cozy vault lock".to_owned()]);
         assert_eq!(left(), expected);
-        ask("lock", None).unwrap();
-        let id = project_id(root).unwrap();
-        let said = std::iter::from_fn(|| heard.try_recv().ok()).filter_map(|event| match event { api::calcifer::StreamEvent::ProjectVault { id: of, state } if of == id => Some(state), _ => None }).collect::<Vec<_>>();
-        assert_eq!((said, status(root).state.as_str()), (vec![state.to_owned()], state));
-        let _ = fs::remove_dir_all(&copy);
-        // The lock removed the view's folder, as nothing serves it.
-        fs::create_dir_all(&at).unwrap();
+        assert!(view(root).unwrap_err().message.contains("isn't locked yet"));
+        let refused = ask("unlock", Some(vault.passphrase.clone())).unwrap_err();
+        assert!(refused.message.contains("isn't locked yet") && held(root).is_none(), "{refused:?}");
+        // A copy of the folder isn't what is open, though it came with the same.
+        if whose != "an earlier build's" {
+            let (copy, said) = (root.with_file_name("copied-open"), FsPath::new(RUNTIME_DIR).join(runtime.file_name().unwrap()));
+            fs::create_dir_all(copy.join(&said)).unwrap();
+            for file in [AT, "supervisor.lock"] { fs::copy(root.join(&said).join(file), copy.join(&said).join(file)).unwrap(); }
+            assert!(left_open(&copy).is_empty(), "{whose}");
+            retire_orphaned_views(&copy).unwrap();
+            assert!(!copy.join(&said).exists() && view_path(&runtime).unwrap() == at && at.parent().unwrap().read_dir().is_ok(), "{whose}");
+        }
+        // This one can't be ended here, so the lock doesn't say that it is.
+        ask("lock", None).unwrap_err();
+        assert_eq!(left(), expected);
+        // Once it can, its end is announced as what the project is then.
+        let copy = change_left(root, None);
+        let mut heard = crate::events::heard();
+        for state in ["storage_update_required", "locked"] {
+            ON_TABLE.lock().unwrap().insert(at.clone());
+            ENDS.lock().unwrap().insert(at.clone());
+            assert_eq!(left(), expected);
+            ask("lock", None).unwrap();
+            let id = project_id(root).unwrap();
+            let said = std::iter::from_fn(|| heard.try_recv().ok()).filter_map(|event| match event { api::calcifer::StreamEvent::ProjectVault { id: of, state } if of == id => Some(state), _ => None }).collect::<Vec<_>>();
+            assert_eq!((said, status(root).state.as_str()), (vec![state.to_owned()], state));
+            let _ = fs::remove_dir_all(&copy);
+            // The lock removed the view's folder, as nothing serves it.
+            fs::create_dir_all(&at).unwrap();
+        }
+        ENDS.lock().unwrap().remove(&at);
+        drop(served);
     }
-    ENDS.lock().unwrap().remove(&at);
-    drop(served);
+    remove_outsides(&other_home.machines.hubs.home().vault_views().unwrap());
+}
+
+/// The clock gives way to an operation that's going at a project's deadline, however short, and looks again as it ends: the project
+/// locks then, with nothing else going on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "past-its-limit", "one");
+    clocks_off(&vault.root);
+    past_its_limit(&vault.root);
+    let going = operating_now(&vault.root).unwrap();
+    LOCKING.lock().unwrap().remove(&vault.root);
+    stir();
+    // The clock's look comes to nothing meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status(&vault.root).state, "unlocked");
+    drop(going);
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+fn past_its_limit(root: &FsPath) {
+    let session = held(root).unwrap();
+    let mut session = session.lock().unwrap();
+    (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
+    session.timer = timer(1, 0);
+}
+
+/// A deadline's lock that broke off is begun again: the clock looks at the project once that one has ended, however it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_s_lock_that_broke_off_is_begun_again() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "broke-off", "one");
+    clocks_off(&vault.root);
+    past_its_limit(&vault.root);
+    lock_aside(&tokio::runtime::Handle::current(), vault.root.clone(), |_| panic!("this lock breaks off"));
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+/// While a run goes on past its project's limit, the clock looks at it now and then, not without a pause. As the run ends, it looks at once.
+/// In a process of its own: another test's clock doesn't know of the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_past_its_project_s_limit_is_asked_for_now_and_then() {
+    if std::env::var_os("COZY_RUNS_ON_FIXTURE").is_none() {
+        let name = "project::vault::locking_tests::a_run_past_its_project_s_limit_is_asked_for_now_and_then";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"])
+            .env("COZY_RUNS_ON_FIXTURE", "1").output().unwrap();
+        return assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "runs-on", "one");
+    clocks_off(&vault.root);
+    let open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+    let (end, ends) = tokio::sync::oneshot::channel::<()>();
+    let work = |_| async move {
+        let _ = ends.await;
+        Err(error("ended", "it ends"))
+    };
+    api.calcifer.here(Some(&open.id), "own", "digest", "test/own".into(), Default::default(), &Default::default(), vec![], work).await.unwrap();
+    past_its_limit(&vault.root);
+    LOCKING.lock().unwrap().remove(&vault.root);
+    stir();
+    // The first ask is through by then: no machine answers here, so it's made three times, and the run isn't on one.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = vault.mount.looks.load(Ordering::Acquire);
+    assert!(before > 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let looks = vault.mount.looks.load(Ordering::Acquire) - before;
+    assert!(looks < 20, "{looks} looks in a second");
+    assert_eq!(status(&vault.root).state, "unlocked");
+    drop(open);
+    end.send(()).unwrap();
+    let ended = Instant::now();
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+    // Sooner than by the next ask, which is due 8 s from here.
+    assert!(ended.elapsed() < Duration::from_secs(7), "{:?}", ended.elapsed());
+}
+
+/// The clock's one thread looks at every open project. It asks for no other project's folder there, though it can't read this one: a folder
+/// that doesn't answer would keep them all from locking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clock_s_look_at_a_project_asks_for_no_other() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unread", "one");
+    clocks_off(&vault.root);
+    let _open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+    // Its folder is gone: whoever looks through the known projects lets go of it, as opening one does.
+    let store = api.calcifer.store();
+    let known = || store.known_project("elsewhere").unwrap().is_some();
+    store.project_opened("elsewhere", "elsewhere", &temp.path().join("gone"), None, None).unwrap();
+    vault.mount.unread.store(true, Ordering::Release);
+    assert!(known());
+    assert_eq!(working(&api, &vault.root).map(|work| work.why), Some("a journal it cannot read"));
+    assert!(known());
+    vault.mount.unread.store(false, Ordering::Release);
+    assert_eq!(working(&api, &vault.root).map(|work| work.why), None);
 }
 
 /// A lock past its deadline too: its session goes before its view does.
@@ -1379,8 +1510,9 @@ async fn retire_orphaned_views_skips_live_supervisor_lock_and_retires_dead_ones(
     let root = platform::durable::canonical(temp.path()).unwrap().join("orphan-lock-proj");
     fs::create_dir_all(&root).unwrap();
 
-    let live_rt = project_runtime(&root).unwrap();
-    let dead_rt = project_runtime(&root).unwrap();
+    let api = make_api(temp.path());
+    let live_rt = project_runtime(&api, &root).unwrap();
+    let dead_rt = project_runtime(&api, &root).unwrap();
     fs::create_dir_all(live_rt.join("view")).unwrap();
     fs::create_dir_all(dead_rt.join("view")).unwrap();
 
@@ -1393,6 +1525,19 @@ async fn retire_orphaned_views_skips_live_supervisor_lock_and_retires_dead_ones(
     retire_orphaned_views(&root).unwrap();
     assert!(live_rt.exists(), "runtime held by live supervisor.lock must NOT be retired");
     assert!(!dead_rt.exists(), "orphaned runtime with unheld lock must be retired");
+
+    // One a machine owes a clean-up stays until that's done, and then goes only by its own view.
+    let owed_rt = project_runtime(&api, &root).unwrap();
+    fs::write(owed_rt.join(OWED_MARK), b"").unwrap();
+    retire_orphaned_views(&root).unwrap();
+    let (view, outside) = (view_path(&owed_rt).unwrap(), outside(&owed_rt));
+    assert!(owed_rt.exists() && retire_owed_view(&root, temp.path()).is_err());
+    fs::create_dir_all(&view).unwrap();
+    retire_owed_view(&root, &view).unwrap();
+    assert!(!owed_rt.exists());
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt as _; assert_eq!(fs::metadata(outside.unwrap()).unwrap().permissions().mode() & 0o777, 0); }
+    remove_outsides(&api.machines.hubs.home().vault_views().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1519,7 +1664,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     let live_rec_path = mounts_dir.join(format!("{live_nonce}.json"));
     let live_sock_path = mounts_dir.join(format!("{live_nonce}.sock"));
     fs::write(&live_sock_path, b"").unwrap();
-    let live_rt = proj_root.join(RUNTIME_DIR).join("live");
+    let live_rt = project_runtime(&api, &proj_root).unwrap();
     let live_rec = MountRecord {
         version: MOUNT_RECORD_VERSION,
         mount_nonce: live_nonce,
@@ -1527,7 +1672,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
         key_id: created.keybag.info().key_id.clone(),
         generation: created.keybag.info().generation,
         root: proj_root.clone(),
-        view: if cfg!(windows) { PathBuf::from("Z:\\") } else { live_rt.join("view") },
+        view: if cfg!(windows) { PathBuf::from("Z:\\") } else { view_path(&live_rt).unwrap() },
         runtime: live_rt,
         socket_path: live_sock_path.clone(),
         ctl_token: Zeroizing::new("c".repeat(64)),
@@ -2324,12 +2469,6 @@ async fn a_project_moved_while_it_s_unlocked_locks_where_it_is_now() {
         let api = make_api(&base);
         let vault = open_test_vault(&api, &was, "film", "one");
         let (from, to, now) = if above { (was, base.join("now"), base.join("now/film")) } else { (was.join("film"), base.join("now"), base.join("now")) };
-        // The stand-in for its mount is outside its folder: here one that moves with it.
-        if !above {
-            let mut roots = ROOTS.lock().unwrap();
-            roots.retain(|_, root| root != &vault.root);
-            roots.insert(vault.root.join(RUNTIME_DIR).join("one/view"), vault.root.clone());
-        }
         fs::rename(&from, &to).unwrap();
         if linked { std::os::unix::fs::symlink(&to, &from).unwrap(); }
         let what = format!("{asked}, a folder above: {above}, a link left: {linked}");
@@ -2348,7 +2487,7 @@ async fn a_project_moved_while_it_s_unlocked_locks_where_it_is_now() {
         }
         assert!(held(&vault.root).is_none(), "{what}");
         if linked { assert_eq!(store.known_projects().unwrap().iter().map(|known| known.path.clone()).collect::<Vec<_>>(), [now.clone()], "{what}"); }
-        let database = [&vault.mount.view, &to.join(vault.mount.view.file_name().unwrap())].into_iter().map(|view| view.join(db::DB)).find(|at| at.is_file()).unwrap();
+        let database = vault.mount.view.join(db::DB);
         assert_eq!(db::identity(&db::open(&database).unwrap()).unwrap().0, vault.id, "{what}");
     }
 }
@@ -2415,4 +2554,134 @@ async fn an_unlocked_project_keeps_its_name() {
     fs::create_dir(&elsewhere).unwrap();
     let other = open_test_vault(&api, &elsewhere, "film", "two");
     assert_eq!(relocked(&other), "film_2");
+}
+
+/// The folder a project was unlocked in, moved, isn't there though another took its place, another project's or a copy of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_whose_place_another_folder_took_locks() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let now = vault.root.with_file_name("now");
+    fs::rename(&vault.root, &now).unwrap();
+    fs::create_dir_all(vault.root.join(BACKING)).unwrap();
+    fs::copy(now.join(KEYBAG_FILE), vault.root.join(KEYBAG_FILE)).unwrap();
+    assert_eq!(status(&vault.root).state, "locking");
+    assert_eq!(status(&location(&api, now.to_str().unwrap()).unwrap()).state, "locked");
+    assert!(held(&vault.root).is_none());
+}
+
+/// Where an encrypted project is readable is in no project's folder, is its user's alone, and says nothing of the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_is_readable_only_outside_its_folder() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "a-secret-film", "one");
+    let runtime = held(&vault.root).unwrap().lock().unwrap().runtime.clone();
+    let held_in = |at: &FsPath| fs::read_dir(at).unwrap().flatten().map(|entry| entry.file_name()).collect::<BTreeSet<_>>();
+    assert_eq!(held_in(&vault.root), [BACKING, KEYBAG_FILE, RUNTIME_DIR].map(Into::into).into());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |at: &FsPath| fs::metadata(at).unwrap().permissions().mode() & 0o777;
+        // Of what is there while it's open, one file says where the view is, and no more.
+        assert_eq!(held_in(&runtime), [AT.into()].into());
+        let outside = outside(&runtime).unwrap();
+        assert_eq!(fs::read_to_string(runtime.join(AT)).unwrap(), format!("{outside:?}"));
+        assert_eq!(outside.parent().unwrap(), api.machines.hubs.home().vault_views().unwrap());
+        assert!(!outside.starts_with(&vault.root) && !outside.to_str().unwrap().contains("film"));
+        assert_eq!((mode(&outside), mode(outside.parent().unwrap())), (0o700, 0o700));
+        // Locked, that folder is closed and stays there, so a program that saves to the view can't make its path again.
+        let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+        assert_eq!((mode(&outside), runtime.exists()), (0, false));
+        assert!(platform::process::effective_uid() == 0 || fs::create_dir_all(outside.join("view/clips")).is_err());
+    }
+}
+
+/// A lock that waits says who has a file of the project open, also where a link leads to Cozy's runtime folder: `/proc` names a file without
+/// the link.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_has_a_file_open_is_known_behind_a_link() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (base, link) = (temp.path().join("base"), temp.path().join("link"));
+    fs::create_dir(&base).unwrap();
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let api = make_api(&link);
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let view = view_path(&project_runtime(&api, &vault.root).unwrap()).unwrap();
+    fs::create_dir(&view).unwrap();
+    assert!(!own_files(&view));
+    let _open = fs::File::create(view.join("clip.mp4")).unwrap();
+    assert!(own_files(&view));
+    assert!(using(&view).contains(&format!("({})", std::process::id())), "{}", using(&view));
+}
+
+/// Once a project's view is closed, or its Calcifer has gone, a path in it is a locked project's to all that asks by a path, whatever
+/// is there. Which project's can't be told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_in_a_view_that_isn_t_open_is_a_locked_projects() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let view = vault.mount.view.clone();
+    fs::create_dir_all(view.join("clips")).unwrap();
+    fs::write(view.join("clips/shot.mp4"), b"a shot").unwrap();
+    let inside = [view.clone(), view.join("clips"), view.join("clips/shot.mp4"), view.join("clips/made later.mp4"), view.join(super::super::folder::RUNS)];
+    let code = |answer: Result<(), Error>| answer.err().map(|why| why.code.clone());
+    for path in &inside {
+        assert!(encrypted_within(path) && !ordinary_storage(path) && !hidden(path) && readable_token(path).is_some(), "{}", path.display());
+        assert_eq!(resolve_path(path).unwrap(), *path);
+        // A project is asked for by a folder.
+        if path.is_dir() { for asked in [location(&api, path.to_str().unwrap()), super::super::named(&api, path.to_str().unwrap())] { assert_eq!(asked.unwrap(), vault.root, "{}", path.display()); } }
+        assert_eq!(super::super::source_project(path).unwrap(), Some(vault.root.clone()), "{}", path.display());
+    }
+    SESSIONS.lock().unwrap().remove(&vault.root);
+    forget_views(&vault.root);
+    for path in &inside {
+        let what = path.display();
+        assert!(encrypted(path) && encrypted_within(path) && !ordinary_storage(path) && hidden(path) && readable_token(path).is_none(), "{what}");
+        let locked = [require_path(path), resolve_path(path).map(drop), seal_payload(path, "test", b"kept").map(drop), crate::private_io::of_path(path).map(drop),
+            crate::private_io::of_output(&super::super::landing(path)).map(drop)];
+        for (at, answer) in locked.into_iter().enumerate() { assert_eq!(code(answer).as_deref(), Some("project_locked"), "{at}: {what}"); }
+        assert!(crate::private_io::scope_for_project(&vault.id, path).is_err(), "{what}");
+        let asked = path.to_str().unwrap();
+        for (at, answer) in [location(&api, asked), super::super::named(&api, asked)].into_iter().enumerate() {
+            assert_eq!(code(answer.map(drop)).as_deref(), Some("project_gone"), "{at}: {what}");
+        }
+    }
+    // With the project's own database in it, it isn't taken for a copy of it.
+    assert_eq!(code(super::super::identify(&api, &view).map(drop)).as_deref(), Some("project_gone"));
+    assert_eq!(db::identity(&db::open(&view.join(db::DB)).unwrap()).unwrap().0, vault.id);
+}
+
+/// As Calcifer starts, the folder of a view that has ended is closed. It goes once the computer has restarted, unless a file is in it. One
+/// that's still mounted is left alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_folder_of_an_ended_view_stays_closed_until_the_computer_restarts() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let home = api.machines.hubs.home();
+    let views = home.vault_views().unwrap();
+    let [ended, mounted] = ["ended", "mounted"].map(|name| views.join(format!("{}-{name}", this_boot())));
+    let [before, written] = ["before", "written"].map(|name| views.join(name));
+    for outside in [&ended, &mounted, &before, &written] { fs::create_dir_all(outside.join("view")).unwrap(); }
+    fs::write(written.join("view/clip.mp4"), b"a clip").unwrap();
+    ON_TABLE.lock().unwrap().insert(mounted.join("view"));
+    let closed = |at: &FsPath| fs::metadata(at).unwrap().permissions().mode() & 0o777 == 0;
+    for _ in 0..2 {
+        sweep_views(home);
+        assert!(closed(&ended) && !closed(&mounted) && !before.exists());
+        assert_eq!(fs::read(written.join("view/clip.mp4")).unwrap(), b"a clip");
+    }
+    ON_TABLE.lock().unwrap().remove(&mounted.join("view"));
+    remove_outsides(&views);
 }

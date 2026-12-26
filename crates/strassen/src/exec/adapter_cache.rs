@@ -232,6 +232,24 @@ impl CacheInner {
         true
     }
 
+    fn oldest_unborrowed(&self) -> Option<BakedWeightKey> {
+        let unborrowed = |k: &&BakedWeightKey| self.entries.get(*k).is_some_and(|(v, _)| Arc::strong_count(v) == 1);
+        self.lru.values().find(unborrowed).cloned()
+    }
+
+    /// Drops the oldest entries until the machine has `enough` RAM. What is borrowed stays: dropping it would free
+    /// nothing, and a plan that holds its copies counts on them.
+    fn make_room_in_ram(&mut self, enough: impl Fn() -> bool) -> bool {
+        while !enough() {
+            let Some(victim) = self.oldest_unborrowed() else {
+                return false;
+            };
+            self.remove_key(&victim);
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        }
+        true
+    }
+
     fn insert(&mut self, key: BakedWeightKey, bytes: Arc<Vec<u8>>) -> Result<(), ExecError> {
         let len = bytes.len();
         if self.stats.max_bytes == 0 || len > self.stats.max_bytes {
@@ -241,16 +259,7 @@ impl CacheInner {
         self.reap_retired();
         self.remove_key(&key);
         while self.stats.current_bytes.saturating_add(len) > self.stats.max_bytes {
-            let victim = self
-                .lru
-                .values()
-                .find(|k| {
-                    self.entries
-                        .get(*k)
-                        .is_some_and(|(v, _)| Arc::strong_count(v) == 1)
-                })
-                .cloned();
-            let Some(victim) = victim else {
+            let Some(victim) = self.oldest_unborrowed() else {
                 let free = self.stats.max_bytes.saturating_sub(self.stats.current_bytes) as u64;
                 return Err(ExecError::OutOfMemory {
                     location: "baked weight cache: host buffers still in use".into(),
@@ -270,25 +279,10 @@ impl CacheInner {
         }
         // Under multi-process / container cgroup memory pressure (e.g. 2-GPU Ulysses upscale with
         // a 5.8 GiB rank-576 LoRA on a 62 GB cgroup host), re-check live OS/cgroup headroom before
-        // retaining additional baked host copies: evict oldest LRU entries until headroom allows,
-        // or skip host caching (the caller still holds `Arc<Vec<u8>>` for immediate H2D upload).
-        if self.dynamic_host_ceiling.is_some() {
-            while !self.lru.is_empty() && !varena::live_host_admission_allows(len) {
-                let Some((&oldest_seq, _)) = self.lru.iter().next() else {
-                    break;
-                };
-                if let Some(evicted_key) = self.lru.remove(&oldest_seq)
-                    && let Some((evicted, _)) = self.entries.remove(&evicted_key)
-                {
-                    self.stats.current_bytes =
-                        self.stats.current_bytes.saturating_sub(evicted.len());
-                    self.stats.evictions = self.stats.evictions.saturating_add(1);
-                }
-            }
-            if !varena::live_host_admission_allows(len) {
-                self.stats.entries = self.entries.len();
-                return Ok(());
-            }
+        // retaining additional baked host copies, or skip host caching (the caller still holds
+        // `Arc<Vec<u8>>` for immediate H2D upload). This copy is in RAM already, so it counts.
+        if self.dynamic_host_ceiling.is_some() && !self.make_room_in_ram(varena::live_host_ram_suffices) {
+            return Ok(());
         }
         let seq = self.next_seq();
         self.stats.current_bytes = self.stats.current_bytes.saturating_add(len);
@@ -1723,6 +1717,18 @@ mod tests {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
+    }
+
+    #[test]
+    fn short_ram_drops_no_copy_that_a_plan_holds() {
+        let key = |n| BakedWeightKey::new(n, 1, "model", "proj", 0, [0; 32], WeightEncoding::Int8, 0);
+        let mut cache = CacheInner::new(64, Some(64));
+        let held = Arc::new(vec![0; 8]);
+        cache.insert(key(1), Arc::clone(&held)).unwrap();
+        cache.insert(key(2), Arc::new(vec![0; 8])).unwrap();
+        assert!(!cache.make_room_in_ram(|| false));
+        assert!(cache.entries.keys().eq([&key(1)]));
+        assert_eq!((cache.stats.current_bytes, cache.stats.evictions), (8, 1));
     }
 
     #[test]

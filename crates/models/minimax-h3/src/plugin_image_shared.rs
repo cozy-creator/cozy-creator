@@ -2676,6 +2676,7 @@ mod tests {
             4,
             H3_IMAGE_NOISE_AUG,
             Some(&cons),
+            None,
             false,
             None,
         )
@@ -2690,6 +2691,7 @@ mod tests {
             4,
             H3_IMAGE_NOISE_AUG,
             Some(&cons),
+            None,
             true,
             None,
         )
@@ -2698,7 +2700,65 @@ mod tests {
         assert!(protected.ref_compressed_coords.is_none());
         assert_eq!(pruned.target_rows, protected.target_rows);
 
-        // An extended picture (cr-629): the model gets the source's 4×3 patches alone, at the places the whole canvas gives them.
+        // 2a. RGB-guided H3 packing compresses noisy unit-variance VAE latents cleanly over a
+        //     2×2-patched `(rh/2 × rw/2 = 12×12)` grid while preserving exact mixed 1×1 vectors!
+        let noisy_ref_lat: Vec<f32> = (0..ref_lat.len())
+            .map(|i| ((((i.wrapping_mul(1_103_515_245).wrapping_add(12345)) >> 8) & 0xff) as f32 / 128.0) - 1.0)
+            .collect();
+        let (img_h, img_w) = (12 * 16usize, 12 * 16usize);
+        let mut sheet_rgb = vec![255u8; img_w * img_h * 3];
+        for py in 0..img_h {
+            let gy = py / 16;
+            for px in 0..img_w {
+                let gx = px / 16;
+                if (4..8).contains(&gy) && (4..8).contains(&gx) {
+                    let off = (py * img_w + px) * 3;
+                    let stripe = ((px + py) % 4) < 2;
+                    sheet_rgb[off] = if stripe { 200 } else { 30 };
+                    sheet_rgb[off + 1] = if stripe { 120 } else { 40 };
+                    sheet_rgb[off + 2] = if stripe { 80 } else { 150 };
+                }
+            }
+        }
+        let rgb_guide = SpatialRgbGuide::from_rgb8(&sheet_rgb, img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
+        let noisy_latent_only = pack_h3_image_condition_and_target_latents_with_prune(
+            &[(rh, rw, &noisy_ref_lat)],
+            &[(rh, rw, &ref_noise)],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            Some(&cons),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(noisy_latent_only.cond_row_count, 144, "noisy VAE latents alone must drop 0");
+        let noisy_rgb_guided = pack_h3_image_condition_and_target_latents_with_prune(
+            &[(rh, rw, &noisy_ref_lat)],
+            &[(rh, rw, &ref_noise)],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            Some(&cons),
+            Some(&[rgb_guide]),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            noisy_rgb_guided.cond_row_count < 80,
+            "RGB-guided H3 packing must compress white margins on noisy latents, got {}",
+            noisy_rgb_guided.cond_row_count
+        );
+        assert!(noisy_rgb_guided.ref_compressed_coords.is_some());
+        assert_eq!(noisy_rgb_guided.target_rows, protected.target_rows);
+
+        // An extended picture (cr-629): the model gets the source's 4×3 patches alone, at the places the whole canvas gives them. None is
+        // thinned out, though a flat wall is just what the thinning drops: the added sides grow from it.
+        let wall = SpatialRgbGuide::from_rgb8(&vec![255u8; img_w * img_h * 3], img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
         let extended = pack_h3_image_condition_and_target_latents_with_prune(
             &[(rh, rw, &ref_lat)],
             &[(rh, rw, &ref_noise)],
@@ -2707,6 +2767,7 @@ mod tests {
             4,
             H3_IMAGE_NOISE_AUG,
             Some(&cons),
+            Some(&[wall]),
             true,
             Some((4, 5, 4, 3)),
         )

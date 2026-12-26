@@ -1,7 +1,8 @@
 //! Merges adapters into a weight that is already on the GPU, in place, on the copy stream.
 //!
 //! The upload of an adapted weight is its checkpoint bytes followed by this merge, whether the
-//! weight stays on the card or lands in a streaming slot. A failed merge leaves the weight half
+//! weight stays on the card or lands in a streaming slot. The merge of a quantized one starts by
+//! itself behind the copies, while the next weights are read. A failed merge leaves the weight half
 //! changed: the caller must drop the buffer or refill it.
 
 use std::sync::Arc;
@@ -16,29 +17,31 @@ use crate::exec::executor::{ExecError, map_strassen_err};
 use crate::exec::graph::WeightEncoding;
 
 const PART_ALIGN: usize = 256;
+/// How much of `up @ down` is on the GPU at a time when a quantized weight is merged, and the workspace of its GEMM.
+const PRODUCT_BYTES: usize = 8 * 1024 * 1024;
+const PRODUCT_GEMM_BYTES: usize = 2 * 1024 * 1024;
 
-/// GPU memory a merge needs besides the weight itself.
+/// GPU memory a merge needs besides the weight itself. One serves every merge on the copy stream, as they run one after the other.
 pub(crate) struct MergeWork {
     mem: Arc<DeviceBuf>,
-    /// cuBLASLt picks its algorithm by workspace size, so this one is as large as the engine's.
     gemm: Option<DeviceBuf>,
+    /// The card had no room for the products.
+    least: bool,
 }
 
+/// Bytes of the two parts of a [`MergeWork`].
+type WorkSize = (usize, usize);
+
 impl MergeWork {
-    pub(crate) fn alloc(
-        cuda: &CudaEngineInner,
-        bytes: usize,
-        dense: bool,
-    ) -> Result<Self, ExecError> {
+    fn alloc(cuda: &CudaEngineInner, (bytes, gemm): WorkSize) -> Result<Self, ExecError> {
         let alloc = |len: usize| {
             DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, cuda.copy_stream())
                 .map_err(|e| map_merge_err("adapter merge memory", len, e))
         };
         Ok(Self {
             mem: Arc::new(alloc(bytes.max(PART_ALIGN))?),
-            gemm: dense
-                .then(|| alloc(cuda.cublas_workspace().bytes()))
-                .transpose()?,
+            gemm: (gemm > 0).then(|| alloc(gemm)).transpose()?,
+            least: false,
         })
     }
 
@@ -46,12 +49,39 @@ impl MergeWork {
         self.mem.bytes() + self.gemm.as_ref().map_or(0, DeviceBuf::bytes)
     }
 
-    pub(crate) fn holds(&self, bytes: usize, dense: bool) -> bool {
-        self.mem.bytes() >= bytes && (!dense || self.gemm.is_some())
+    fn holds(&self, (bytes, gemm): WorkSize) -> bool {
+        self.mem.bytes() >= bytes && self.gemm.as_ref().map_or(0, DeviceBuf::bytes) >= gemm
+    }
+
+    /// Enough for each of `merges`. If the card has no room for the products of quantized weights, those do without, more slowly.
+    pub(crate) fn alloc_for(
+        cuda: &CudaEngineInner,
+        merges: &[&WeightAdapters],
+    ) -> Result<Self, ExecError> {
+        let most = |size: fn(&WeightAdapters, &CudaEngineInner) -> WorkSize| {
+            let sizes = merges.iter().map(|merge| size(merge, cuda));
+            sizes.fold((0, 0), |(bytes, gemm), (b, g)| (bytes.max(b), gemm.max(g)))
+        };
+        let (full, least) = (most(WeightAdapters::work_size), most(WeightAdapters::least_work_size));
+        match Self::alloc(cuda, full) {
+            Err(ExecError::OutOfMemory { .. }) if least != full => Ok(Self { least: true, ..Self::alloc(cuda, least)? }),
+            work => work,
+        }
+    }
+
+    pub(crate) fn is_least(&self) -> bool {
+        self.least
+    }
+
+    pub(crate) fn say_if_least(&self) {
+        if self.least {
+            tracing::info!("the card has no room for a LoRA's product: quantized weights are merged more slowly");
+        }
     }
 }
 
-/// Byte offsets of the parts of [`MergeWork::mem`]. The factors come first, `up` at 0.
+/// Byte offsets of the parts of [`MergeWork::mem`]. The factors come first, `up` at 0, and `up @ down` last.
+#[derive(Clone, Copy)]
 struct WorkLayout {
     down: usize,
     /// DoRA row gains, or NVFP4's running maximum.
@@ -73,7 +103,8 @@ impl WeightAdapters {
         let (base_len, delta_len) = match self.encoding() {
             WeightEncoding::F32 => (0, f32_bytes),
             WeightEncoding::Bf16 | WeightEncoding::F16 => (f32_bytes, f32_bytes),
-            _ => (0, 0),
+            WeightEncoding::NvFp4 => (0, 0),
+            _ => (0, self.product_rows().min(rows).saturating_mul(cols).saturating_mul(4)),
         };
         let delta_f32 = next(base_f32, base_len);
         WorkLayout {
@@ -85,71 +116,104 @@ impl WeightAdapters {
         }
     }
 
-    /// Size of the [`MergeWork`] this merge needs, and whether it includes a GEMM workspace.
-    pub(crate) fn work_size(&self) -> (usize, bool) {
-        let dense = matches!(
-            self.encoding(),
-            WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32
-        );
-        (self.work_layout().end, dense)
+    /// Rows of `up @ down` that are on the GPU at a time.
+    fn product_rows(&self) -> usize {
+        (PRODUCT_BYTES / (self.shape().1.max(1) * 4)).max(16)
     }
 
-    /// Merges into the checkpoint bytes at `weight[offset..]`. `reserved` serves merges while a
-    /// plan runs, when nothing may be allocated.
+    /// The [`MergeWork`] this merge needs.
+    pub(crate) fn work_size(&self, cuda: &CudaEngineInner) -> WorkSize {
+        let gemm = match self.encoding() {
+            // cuBLASLt picks its algorithm by workspace size, so this one is as large as the engine's.
+            WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
+                cuda.cublas_workspace().bytes()
+            }
+            WeightEncoding::NvFp4 => 0,
+            _ => PRODUCT_GEMM_BYTES,
+        };
+        (self.work_layout().end, gemm)
+    }
+
+    /// Without the product: a quantized weight's kernel can add the factors itself.
+    fn least_work_size(&self, cuda: &CudaEngineInner) -> WorkSize {
+        if self.quantized() { (self.work_layout().delta_f32, 0) } else { self.work_size(cuda) }
+    }
+
+    fn quantized(&self) -> bool {
+        !matches!(
+            self.encoding(),
+            WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32
+        )
+    }
+
+    pub(crate) fn can_use(&self, cuda: &CudaEngineInner, work: &MergeWork) -> bool {
+        work.holds(self.work_size(cuda)) || work.least && work.holds(self.least_work_size(cuda))
+    }
+
+    /// Merges into the checkpoint bytes at `weight[offset..]`. `work` is what an earlier merge left, for the next ones too. While a
+    /// plan runs, when nothing may be allocated, it is large enough for all of them.
     pub(crate) fn merge_on_gpu(
-        &self,
-        cuda: &CudaEngineInner,
+        self: &Arc<Self>,
+        cuda: &Arc<CudaEngineInner>,
         ring: &mut PinnedDmaRing,
-        reserved: Option<&MergeWork>,
-        weight: &DeviceBuf,
+        work: &mut Option<Arc<MergeWork>>,
+        weight: &Arc<DeviceBuf>,
         offset: usize,
     ) -> Result<(), ExecError> {
-        self.merge_in_place(cuda, ring, reserved, weight, offset)
+        self.merge_in_place(cuda, ring, work, weight, offset)
             .map_err(|e| self.explain(e))
     }
 
     fn merge_in_place(
-        &self,
-        cuda: &CudaEngineInner,
+        self: &Arc<Self>,
+        cuda: &Arc<CudaEngineInner>,
         ring: &mut PinnedDmaRing,
-        reserved: Option<&MergeWork>,
-        weight: &DeviceBuf,
+        work: &mut Option<Arc<MergeWork>>,
+        weight: &Arc<DeviceBuf>,
         offset: usize,
     ) -> Result<(), ExecError> {
-        let (bytes, dense) = self.work_size();
-        let own;
-        let work = match reserved {
-            Some(work) if work.holds(bytes, dense) => work,
-            _ => {
-                own = MergeWork::alloc(cuda, bytes, dense)?;
-                &own
+        let work = match work.as_ref().filter(|work| self.can_use(cuda, work)) {
+            Some(enough) => Arc::clone(enough),
+            None => {
+                let own = Arc::new(ring.making_room(work, || MergeWork::alloc_for(cuda, &[self]))?);
+                own.say_if_least();
+                // A dense weight's merge takes several times its size, so the next weights get that back.
+                *work = self.quantized().then(|| Arc::clone(&own));
+                own
             }
         };
         let mut merge = GpuMerge {
-            cuda,
             ring,
-            work,
-            at: self.work_layout(),
-            stream: cuda.copy_stream(),
-            weight,
-            offset,
-            adapters: self,
+            card: OnCard {
+                cuda: Arc::clone(cuda),
+                work,
+                at: self.work_layout(),
+                stream: cuda.copy_stream(),
+                weight: Arc::clone(weight),
+                offset,
+                adapters: Arc::clone(self),
+            },
         };
-        for deltas in self.passes() {
+        for (pass, deltas) in self.passes().into_iter().enumerate() {
+            // Only a requantization can wait in the ring. The others put work on the stream at once.
+            let dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
+            if dora || !self.quantized() {
+                merge.ring.start_queued()?;
+            }
             match self.encoding() {
-                WeightEncoding::F32 => merge.dense(&deltas, None)?,
-                WeightEncoding::Bf16 => merge.dense(&deltas, Some(1))?,
-                WeightEncoding::F16 => merge.dense(&deltas, Some(2))?,
-                WeightEncoding::Int8 if deltas.iter().any(|d| d.dora_magnitude.is_some()) => {
+                WeightEncoding::F32 => merge.dense(pass, &deltas, None)?,
+                WeightEncoding::Bf16 => merge.dense(pass, &deltas, Some(1))?,
+                WeightEncoding::F16 => merge.dense(pass, &deltas, Some(2))?,
+                WeightEncoding::Int8 if dora => {
                     for d in &deltas {
                         merge.int8_one_by_one(d)?;
                     }
                 }
                 WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
                     reject_refit_dora(&deltas, self.name())?;
-                    merge.quantized(&deltas)?;
+                    merge.quantized(pass)?;
                 }
-                _ => merge.quantized(&deltas)?,
+                _ => merge.quantized(pass)?,
             }
         }
         self.count_gpu_merge();
@@ -158,17 +222,30 @@ impl WeightAdapters {
 }
 
 struct GpuMerge<'a> {
-    cuda: &'a CudaEngineInner,
     ring: &'a mut PinnedDmaRing,
-    work: &'a MergeWork,
-    at: WorkLayout,
-    stream: StreamHandle,
-    weight: &'a DeviceBuf,
-    offset: usize,
-    adapters: &'a WeightAdapters,
+    card: OnCard,
 }
 
-impl GpuMerge<'_> {
+/// The part of a merge that runs on the card. It keeps alive what it uses until it has started.
+#[derive(Clone)]
+struct OnCard {
+    cuda: Arc<CudaEngineInner>,
+    work: Arc<MergeWork>,
+    at: WorkLayout,
+    stream: StreamHandle,
+    weight: Arc<DeviceBuf>,
+    offset: usize,
+    adapters: Arc<WeightAdapters>,
+}
+
+impl std::ops::Deref for GpuMerge<'_> {
+    type Target = OnCard;
+    fn deref(&self) -> &OnCard {
+        &self.card
+    }
+}
+
+impl OnCard {
     fn err(&self, e: crate::Error) -> ExecError {
         map_merge_err(self.adapters.name(), self.adapters.bytes(), e)
     }
@@ -180,83 +257,6 @@ impl GpuMerge<'_> {
     fn weight_ptr(&self, part: u64) -> Result<CuDevicePtr, ExecError> {
         let base = self.weight.ptr_at(self.offset).map_err(|e| self.err(e))?;
         Ok(base + part)
-    }
-
-    fn send(&mut self, at: usize, bytes: Vec<u8>) -> Result<CuDevicePtr, ExecError> {
-        let len = bytes.len();
-        let bytes = UploadSource::bytes(bytes);
-        self.ring.queue(&self.work.mem, at, &bytes, len)?;
-        self.ring.start_queued()?;
-        self.work_ptr(at)
-    }
-
-    /// Uploads `up` and `down` of `rank`.
-    fn factors(
-        &mut self,
-        up: Vec<u8>,
-        down: Vec<u8>,
-        rank: usize,
-    ) -> Result<LoraBakeDeltaArgs, ExecError> {
-        let rank = i32::try_from(rank).map_err(|_| ExecError::Backend {
-            context: self.adapters.name().to_owned(),
-            detail: "adapter rank exceeds i32::MAX".into(),
-        })?;
-        let sent = if rank > 0 {
-            (
-                Some(self.send(0, up)?),
-                Some(self.send(self.at.down, down)?),
-            )
-        } else {
-            (None, None)
-        };
-        Ok(LoraBakeDeltaArgs {
-            up: sent.0,
-            down: sent.1,
-            rank,
-            ..Default::default()
-        })
-    }
-
-    /// Requantizes the weight once, with all of `deltas` added.
-    fn quantized(&mut self, deltas: &[LoraDelta<'_>]) -> Result<(), ExecError> {
-        let (rows, cols) = self.adapters.shape();
-        let (up, down, rank) = pack_stacked_lora_factors(deltas, rows, cols, self.adapters.name())?;
-        if rank == 0 {
-            return Ok(());
-        }
-        let args = self.factors(up, down, rank)?;
-        self.launch(&args)
-    }
-
-    /// One delta of an `int8.convrot` stack that has a DoRA in it. The row gains of a DoRA are
-    /// computed on the CPU from the weight as it is before this delta.
-    fn int8_one_by_one(&mut self, d: &LoraDelta<'_>) -> Result<(), ExecError> {
-        let (rows, cols) = self.adapters.shape();
-        let Some(mag) = d.dora_magnitude else {
-            let (up, down, rank) =
-                pack_single_delta_factors(d, d.effective_scale, rows, cols, self.adapters.name())?;
-            if rank == 0 {
-                return Ok(());
-            }
-            let args = self.factors(up, down, rank)?;
-            return self.launch(&args);
-        };
-        let mut packed = vec![0u8; self.adapters.bytes()];
-        self.weight
-            .download_at_sync(self.offset, &mut packed, self.stream)
-            .map_err(|e| self.err(e))?;
-        let (gains, up, down, rank) = compute_int8_convrot_dora_row_gains(
-            &packed,
-            self.part("scale")? as usize,
-            d,
-            mag,
-            rows,
-            cols,
-            self.adapters.name(),
-        )?;
-        let mut args = self.factors(up, down, rank)?;
-        args.row_gain = Some(self.send(self.at.rows, gains)?);
-        self.launch(&args)
     }
 
     fn part(&self, name: &str) -> Result<u64, ExecError> {
@@ -271,11 +271,44 @@ impl GpuMerge<'_> {
             })
     }
 
+    /// Adds `up @ down` and requantizes, some rows at a time: a matrix product takes a small part of the time the kernels need, which
+    /// go through all of `down` for each row. Only the order of its sums is another. NVFP4 has one scale for all rows, so its kernel does it.
     fn launch(&self, args: &LoraBakeDeltaArgs) -> Result<(), ExecError> {
-        let (rows, cols) = self.adapters.shape_i32()?;
+        let (rows, cols) = self.adapters.shape();
+        let room = self.work.holds(self.adapters.work_size(&self.cuda));
+        let (Some(up), Some(down), Some(workspace), true) =
+            (args.up, args.down, &self.work.gemm, room && self.adapters.encoding() != WeightEncoding::NvFp4)
+        else {
+            return self.requantize(0, rows, args);
+        };
+        let (rank, delta) = (args.rank as usize, self.work_ptr(self.at.delta_f32)?);
+        for first in (0..rows).step_by(self.adapters.product_rows()) {
+            let count = self.adapters.product_rows().min(rows - first);
+            self.cuda
+                .cublas()
+                .matmul_nn_f32(up + (first * rank * 4) as u64, down, delta, count, cols, rank, workspace, self.stream)
+                .map_err(|e| self.err(e))?;
+            let product = LoraBakeDeltaArgs {
+                up: None,
+                down: None,
+                rank: 0,
+                dense_delta: Some(delta),
+                row_gain: args.row_gain.map(|gain| gain + (first * 4) as u64),
+                ..*args
+            };
+            self.requantize(first, count, &product)?;
+        }
+        Ok(())
+    }
+
+    /// `args` are for the `count` rows from `first` on.
+    fn requantize(&self, first: usize, count: usize, args: &LoraBakeDeltaArgs) -> Result<(), ExecError> {
+        let (_, cols) = self.adapters.shape_i32()?;
+        let rows = i32::try_from(count).map_err(|_| self.err(crate::Error::Config("too many rows".into())))?;
         let ops = self.cuda.ops();
-        let w = self.weight_ptr(self.part("weight")?)?;
-        let s = self.weight_ptr(self.part("scale")?)?;
+        // One byte for each element, except for NVFP4, which is never taken by parts.
+        let w = self.weight_ptr(self.part("weight")? + (first * cols as usize) as u64)?;
+        let s = self.weight_ptr(self.part("scale")? + (first * 4) as u64)?;
         match self.adapters.encoding() {
             WeightEncoding::Int8 => {
                 ops.lora_bake_int8_convrot(w, s, w, s, rows, cols, args, self.stream)
@@ -291,21 +324,107 @@ impl GpuMerge<'_> {
         }
         .map_err(|e| self.err(e))
     }
+}
+
+impl GpuMerge<'_> {
+    fn queue(&mut self, at: usize, (bytes, len): Upload) -> Result<CuDevicePtr, ExecError> {
+        self.ring.queue(&self.card.work.mem, at, &bytes, len)?;
+        self.work_ptr(at)
+    }
+
+    /// Queues the bytes and starts all that is queued, for work that goes on the stream next.
+    fn send(&mut self, at: usize, bytes: Upload) -> Result<CuDevicePtr, ExecError> {
+        let ptr = self.queue(at, bytes)?;
+        self.ring.start_queued()?;
+        Ok(ptr)
+    }
+
+    /// Queues `up` and `down` of `rank`.
+    fn factors(
+        &mut self,
+        up: Upload,
+        down: Upload,
+        rank: usize,
+    ) -> Result<LoraBakeDeltaArgs, ExecError> {
+        let rank = i32::try_from(rank).map_err(|_| ExecError::Backend {
+            context: self.adapters.name().to_owned(),
+            detail: "adapter rank exceeds i32::MAX".into(),
+        })?;
+        let sent = if rank > 0 {
+            (
+                Some(self.queue(0, up)?),
+                Some(self.queue(self.at.down, down)?),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(LoraBakeDeltaArgs {
+            up: sent.0,
+            down: sent.1,
+            rank,
+            ..Default::default()
+        })
+    }
+
+    /// Requantizes the weight once, with all deltas of `pass` added, when it has arrived.
+    fn quantized(&mut self, pass: usize) -> Result<(), ExecError> {
+        let (up, down, rank) = self.adapters.stacked_factors(pass)?;
+        if rank == 0 {
+            return Ok(());
+        }
+        let args = self.factors(up, down, rank)?;
+        let card = self.card.clone();
+        self.ring.then(Box::new(move || {
+            card.launch(&args).map_err(|e| card.adapters.explain(e))
+        }))
+    }
+
+    /// One delta of an `int8.convrot` stack that has a DoRA in it. The row gains of a DoRA are
+    /// computed on the CPU from the weight as it is before this delta.
+    fn int8_one_by_one(&mut self, d: &LoraDelta<'_>) -> Result<(), ExecError> {
+        let (rows, cols) = self.adapters.shape();
+        let Some(mag) = d.dora_magnitude else {
+            let (up, down, rank) =
+                pack_single_delta_factors(d, d.effective_scale, rows, cols, self.adapters.name())?;
+            if rank == 0 {
+                return Ok(());
+            }
+            let args = self.factors(up, down, rank)?;
+            self.ring.start_queued()?;
+            return self.launch(&args);
+        };
+        let mut packed = vec![0u8; self.adapters.bytes()];
+        self.weight
+            .download_at_sync(self.offset, &mut packed, self.stream)
+            .map_err(|e| self.err(e))?;
+        let (gains, up, down, rank) = compute_int8_convrot_dora_row_gains(
+            &packed,
+            self.part("scale")? as usize,
+            d,
+            mag,
+            rows,
+            cols,
+            self.adapters.name(),
+        )?;
+        let mut args = self.factors(upload(up), upload(down), rank)?;
+        args.row_gain = Some(self.send(self.at.rows, upload(gains))?);
+        self.launch(&args)
+    }
 
     /// Adds `deltas` in FP32. `cast` is the weight's dtype code, or `None` for FP32 weights.
-    fn dense(&mut self, deltas: &[LoraDelta<'_>], cast: Option<i32>) -> Result<(), ExecError> {
+    fn dense(
+        &mut self,
+        pass: usize,
+        deltas: &[LoraDelta<'_>],
+        cast: Option<i32>,
+    ) -> Result<(), ExecError> {
         let (rows, cols) = self.adapters.shape();
         let count = (rows * cols) as i64;
         let dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
         let stacked = if dora {
             None
         } else {
-            Some(pack_stacked_lora_factors(
-                deltas,
-                rows,
-                cols,
-                self.adapters.name(),
-            )?)
+            Some(self.adapters.stacked_factors(pass)?)
         };
         if count == 0 || stacked.as_ref().is_some_and(|(_, _, rank)| *rank == 0) {
             return Ok(());
@@ -357,8 +476,8 @@ impl GpuMerge<'_> {
     /// `up @ down` in FP32.
     fn low_rank(
         &mut self,
-        up: Vec<u8>,
-        down: Vec<u8>,
+        up: Upload,
+        down: Upload,
         rank: usize,
     ) -> Result<CuDevicePtr, ExecError> {
         let (rows, cols) = self.adapters.shape();
@@ -386,7 +505,7 @@ impl GpuMerge<'_> {
     fn scale_rows(&mut self, x: CuDevicePtr, by: impl Fn(usize) -> f32) -> Result<(), ExecError> {
         let (rows, cols) = self.adapters.shape();
         let gains: Vec<u8> = (0..rows).flat_map(|o| by(o).to_le_bytes()).collect();
-        let gains = self.send(self.at.rows, gains)?;
+        let gains = self.send(self.at.rows, upload(gains))?;
         self.conv_ops()?
             .mul_spatial_gate_nchw(crate::DType::F32, x, gains, x, rows, cols, 1, self.stream)
             .map_err(|e| self.err(e))
@@ -449,13 +568,88 @@ fn map_merge_err(context: &str, requested: usize, err: crate::Error) -> ExecErro
     }
 }
 
+/// What goes to the card, and how many bytes.
+type Upload = (UploadSource, usize);
+
+fn upload(bytes: Vec<u8>) -> Upload {
+    let len = bytes.len();
+    (UploadSource::bytes(bytes), len)
+}
+
+fn put(out: &mut [u8], values: &[f32], scale: f32) {
+    for (out, v) in out.chunks_exact_mut(4).zip(values) {
+        out.copy_from_slice(&(v * scale).to_le_bytes());
+    }
+}
+
+impl WeightAdapters {
+    /// `up` and `down` of all deltas of a pass side by side, `up` with their scales in it, and their rank together.
+    fn stacked_factors(self: &Arc<Self>, pass: usize) -> Result<(Upload, Upload, usize), ExecError> {
+        let (rows, cols) = self.shape();
+        let mut rank = 0usize;
+        for d in &self.passes()[pass] {
+            let wrong = if d.out_features != rows || d.in_features != cols {
+                format!("shape [{}, {}] != [{rows}, {cols}]", d.out_features, d.in_features)
+            } else if !d.strength.is_finite() || !d.lora_scale.is_finite() || !d.effective_scale.is_finite() {
+                "has non-finite scale".to_owned()
+            } else {
+                rank = rank.saturating_add(d.rank);
+                continue;
+            };
+            return Err(ExecError::Backend {
+                context: self.name().to_owned(),
+                detail: format!("LoRA adapter {:?} {wrong}", d.adapter_name),
+            });
+        }
+        let (a, b) = (Arc::clone(self), Arc::clone(self));
+        let up = move |at: usize, out: &mut [u8]| {
+            let mut at = at / 4;
+            let deltas = &a.passes()[pass];
+            let mut left = out;
+            while !left.is_empty() {
+                let (row, mut col) = (at / rank, at % rank);
+                for d in deltas {
+                    if col >= d.rank {
+                        col -= d.rank;
+                        continue;
+                    }
+                    // Alone, a delta's rows lie one after the other.
+                    let run = if d.rank == rank { usize::MAX } else { d.rank - col };
+                    let n = run.min(left.len() / 4);
+                    let (now, rest) = std::mem::take(&mut left).split_at_mut(n * 4);
+                    put(now, &d.up[row * d.rank + col..][..n], d.effective_scale);
+                    (left, at) = (rest, at + n);
+                    break;
+                }
+            }
+        };
+        let down = move |at: usize, out: &mut [u8]| {
+            let (mut at, mut left) = (at / 4, out);
+            for d in &b.passes()[pass] {
+                if at >= d.down.len() {
+                    at -= d.down.len();
+                    continue;
+                }
+                let n = (d.down.len() - at).min(left.len() / 4);
+                let (now, rest) = std::mem::take(&mut left).split_at_mut(n * 4);
+                put(now, &d.down[at..][..n], 1.0);
+                (left, at) = (rest, 0);
+            }
+        };
+        let made = |make: Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, values: usize| {
+            (UploadSource::Made(make, 0), values * 4)
+        };
+        Ok((made(Arc::new(up), rows * rank), made(Arc::new(down), rank * cols), rank))
+    }
+}
+
 fn pack_single_delta_factors(
     d: &LoraDelta<'_>,
     scale: f32,
     out_features: usize,
     in_features: usize,
     ctx_name: &str,
-) -> Result<(Vec<u8>, Vec<u8>, usize), ExecError> {
+) -> Result<(Upload, Upload, usize), ExecError> {
     let ctx_err = |detail: String| ExecError::Backend {
         context: ctx_name.to_owned(),
         detail,
@@ -474,7 +668,7 @@ fn pack_single_delta_factors(
     }
     let r = d.rank;
     if r == 0 {
-        return Ok((Vec::new(), Vec::new(), 0));
+        return Ok((upload(Vec::new()), upload(Vec::new()), 0));
     }
     let mut up_bytes = vec![0u8; out_features * r * 4];
     for (i, &v) in d.up.iter().enumerate() {
@@ -484,7 +678,7 @@ fn pack_single_delta_factors(
     for (i, &v) in d.down.iter().enumerate() {
         down_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
-    Ok((up_bytes, down_bytes, r))
+    Ok((upload(up_bytes), upload(down_bytes), r))
 }
 
 /// Exact low-rank Hadamard-256 Gram DoRA row-gain & rescaled-`up` calculation (`GEMINI-NEXT-9` §3.5).
@@ -614,58 +808,45 @@ fn compute_int8_convrot_dora_row_gains(
     Ok((row_gain_bytes, up_bytes, down_bytes, rank))
 }
 
-fn pack_stacked_lora_factors(
-    deltas: &[LoraDelta<'_>],
-    out_features: usize,
-    in_features: usize,
-    ctx_name: &str,
-) -> Result<(Vec<u8>, Vec<u8>, usize), ExecError> {
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.to_owned(),
-        detail,
-    };
-    let mut total_rank = 0usize;
-    for d in deltas {
-        if d.out_features != out_features || d.in_features != in_features {
-            return Err(ctx_err(format!(
-                "LoRA adapter {:?} shape [{}, {}] != [{out_features}, {in_features}]",
-                d.adapter_name, d.out_features, d.in_features
-            )));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use crate::exec::adapter_cache::{BakedWeightCache, BakedWeightKey};
+
+    /// A piece can begin and end anywhere in the factors.
+    #[test]
+    fn stacked_factors_are_the_same_however_they_are_cut() {
+        let (rows, cols) = (5usize, 4usize);
+        let values = |n: usize, from: f32| (0..n).map(|i| from + i as f32).collect::<Vec<_>>();
+        let (ranks, strengths) = ([2usize, 3], [0.5_f32, 2.0]);
+        let mut set = LoraSet::empty();
+        for (i, (&rank, &strength)) in ranks.iter().zip(&strengths).enumerate() {
+            let (down, up) = (values(rank * cols, 100.0 * i as f32), values(rows * rank, 1000.0 * (i + 1) as f32));
+            let layer = LoraLayerDelta::new("m", cols, rows, rank, rank as f32, down, up, None, LoraFormat::StandardLora).unwrap();
+            set = set.with_adapter(LoraAdapter::from_layers(format!("a{i}"), LoraFormat::StandardLora, strength, vec![layer]));
         }
-        if !d.strength.is_finite() || !d.lora_scale.is_finite() || !d.effective_scale.is_finite() {
-            return Err(ctx_err(format!(
-                "LoRA adapter {:?} has non-finite scale",
-                d.adapter_name
-            )));
-        }
-        total_rank = total_rank
-            .checked_add(d.rank)
-            .ok_or_else(|| ctx_err("stacked rank overflow".into()))?;
-    }
-    if total_rank == 0 {
-        return Ok((Vec::new(), Vec::new(), 0));
-    }
-    let mut up_bytes = vec![0u8; out_features * total_rank * 4];
-    let mut down_bytes = vec![0u8; total_rank * in_features * 4];
-    let mut r_cursor = 0usize;
-    for d in deltas {
-        let (r, s) = (d.rank, d.effective_scale);
-        for o in 0..out_features {
-            for (ri, &v) in d.up[o * r..(o + 1) * r].iter().enumerate() {
-                let off = (o * total_rank + r_cursor + ri) * 4;
-                up_bytes[off..off + 4].copy_from_slice(&(v * s).to_le_bytes());
+        let key = BakedWeightKey::new(1, 1, "model", "m.weight", 1, [0; 32], WeightEncoding::Fp8, 0);
+        let adapters = WeightAdapters::new(key, "m", 0, vec![Arc::new(set)], Arc::new(BakedWeightCache::default())).unwrap();
+        let ((up, up_len), (down, down_len), rank) = Arc::new(adapters).stacked_factors(0).unwrap();
+        assert_eq!(rank, 5);
+        let mut want_up = Vec::new();
+        for row in 0..rows {
+            for i in 0..2 {
+                want_up.extend((0..ranks[i]).map(|r| (1000.0 * (i + 1) as f32 + (row * ranks[i] + r) as f32) * strengths[i]));
             }
         }
-        for ri in 0..r {
-            for (ci, &v) in d.down[ri * in_features..(ri + 1) * in_features]
-                .iter()
-                .enumerate()
-            {
-                let off = ((r_cursor + ri) * in_features + ci) * 4;
-                down_bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let want_down = [values(8, 0.0), values(12, 100.0)].concat();
+        for (source, len, want) in [(up, up_len, want_up), (down, down_len, want_down)] {
+            let want: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(len, want.len());
+            for from in (0..len).step_by(4) {
+                for to in (from + 4..=len).step_by(4) {
+                    let mut got = vec![0u8; to - from];
+                    source.skip(from).read(&mut got).unwrap();
+                    assert!(got == want[from..to], "{from}..{to}");
+                }
             }
         }
-        r_cursor += r;
     }
-    Ok((up_bytes, down_bytes, total_rank))
 }

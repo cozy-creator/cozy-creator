@@ -124,7 +124,7 @@ number: number, files: { [key in string]: ProjectFile },
  */
 path: string, warnings?: Array<string>,
 /**
- * What `If-Match` names from here on.
+ * Its ETag from here on.
  */
 etag?: string | null, };
 
@@ -292,7 +292,7 @@ reads?: Array<Read>,
  */
 fields?: { [key in string]: JsonValue },
 /**
- * Names what a write of its fields read: `If-Match` on `PATCH`. An edit of another node doesn't move it. None for what has no lines of its own.
+ * Names its fields as they are: equal to `PATCH`'s `was`, nobody else wrote them in between. An edit of another node doesn't move it. None for what has no lines of its own.
  */
 etag?: string | null,
 /**
@@ -337,7 +337,7 @@ drafts?: Drafts | null, };
 export type AssetDeleted = { name: string, at?: Card | null, };
 
 /**
- * What a write of an asset answers: its name, and what `If-Match` names from here on.
+ * What a write of an asset answers: its name, and its ETag from here on.
  */
 export type AssetMade = { name: string, etag: string,
 /**
@@ -350,6 +350,11 @@ kept?: { [key in string]: Card | null }, };
  * `tool` changes what makes it.
  */
 export type AssetPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null,
+/**
+ * The project document's heads each of `fields` was made on (a read's): what was written since then merges with it, and stands beside it. Where
+ * both changed the same value, this one stands. A field without heads is put whole.
+ */
+made_on?: { [key in string]: Array<string> },
 /**
  * Words typed, as splices made on the project at `heads`: merged by character with whatever was written since (cl-904).
  */
@@ -4111,7 +4116,7 @@ version?: number | null,
  */
 warnings?: Array<string>,
 /**
- * What `If-Match` names from here on.
+ * Its ETag from here on.
  */
 etag?: string | null, };
 

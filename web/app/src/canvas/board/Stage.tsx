@@ -239,10 +239,12 @@ export function Stage(props: StageProps) {
       })
 
       const resize = new ResizeObserver(() => {
+        // Covered (cl-1067), it keeps its cards: seen again, they're there at once.
+        if (!element.clientWidth || !element.clientHeight) return
         width = element.clientWidth
         height = element.clientHeight
         board.camera.measure()
-        if (width > 0 && height > 0 && renderer && viewport) {
+        if (renderer && viewport) {
           renderer.resize(width, height, devicePixelRatio || 1)
           viewport.resize(width, height)
           stage.hitArea = new Rectangle(0, 0, width, height)

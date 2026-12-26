@@ -73,7 +73,7 @@ impl Boxed {
         self.fields.iter().cloned().collect()
     }
 
-    /// What `PATCH`'s `If-Match` names: the digest of it, by value, so an edit of another moves nothing.
+    /// Its ETag: the digest of it, by value, so an edit of another moves nothing.
     pub(crate) fn etag(&self) -> String {
         let said = json!({"name": self.name, "fields": canonical(&Value::Object(self.map()))});
         format!("\"{}\"", hex::encode(Sha256::digest(said.to_string())))
