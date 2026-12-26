@@ -8378,6 +8378,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         detail: "prefill produced no logits".into(),
                     })?;
                     let prefill_us = prefill_t0.elapsed().as_micros() as u64;
+                    if let Some(home) = std::env::var_os("HOME") {
+                        let bytes: Vec<u8> = next_logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let _ = std::fs::write(std::path::Path::new(&home).join("logits.f32"), bytes);
+                    }
                     if host.should_capture_prefill_logits() {
                         host.record_prefill_logits(next_logits.clone());
                     }
