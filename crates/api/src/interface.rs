@@ -952,6 +952,11 @@ impl Field {
     pub fn is_inferable(&self) -> bool {
         self.extra.get("inferable").and_then(Value::as_bool) == Some(true)
     }
+
+    /// Whether its value `choice` works from a picture in the prompt (`extra.from_picture`), as an edit that puts somebody else into a video.
+    pub fn from_picture(&self, choice: &Value) -> bool {
+        self.extra.get("from_picture").and_then(Value::as_array).is_some_and(|choices| choices.contains(choice))
+    }
 }
 
 impl Struct {

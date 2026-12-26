@@ -93,6 +93,7 @@ import type {
   WorkNow,
   WorkSay,
   Function as CozyFunction,
+  Setting,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -123,7 +124,8 @@ export interface EnhanceAssetRequest {
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
 export interface EnhanceAssetResponse {
-  status: "enhanced" | "cached" | "skipped" | "off"
+  /** `later`: no running machine was free to read it ahead on, so a render does. */
+  status: "enhanced" | "cached" | "skipped" | "later" | "off"
   model_key?: string
   prompt?: string
   rewriter?: string | null
@@ -164,6 +166,8 @@ export interface NodeTakeSnapshot {
   fields?: Record<string, JsonValue> | null
   error?: ErrorBody | null
   execution_ms?: number
+  /** Its settings that a rewriter may choose, as sent, and who chose each. */
+  settings?: Record<string, Setting>
   warnings?: string[]
   width?: number
   height?: number

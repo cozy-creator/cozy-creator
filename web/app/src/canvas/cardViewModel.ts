@@ -208,16 +208,19 @@ export function compactAutoFrom(autoFrom: string): string {
   return stripRolePrefix(autoFrom.replace(/^<|>$/g, ""))
 }
 
+/** The ratio Auto makes, once nothing can choose another. */
+const autoRatio = (view: NodeRecord) => (view.ui.autoOpen ? undefined : view.ui.auto)
+
 /** Auto, as what it makes: `Auto · 9:16 from first frame` (se-128) for tooltip, and compact `Auto · 9:16` for display. */
 export const autoWords = (view: NodeRecord): string =>
-  view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` from ${view.ui.autoFrom}` : ""}` : "Auto"
+  autoRatio(view) ? `Auto · ${ratioWords(autoRatio(view)!)}${view.ui.autoFrom ? ` from ${view.ui.autoFrom}` : ""}` : "Auto"
 
 export const shortAutoWords = (view: NodeRecord): string =>
-  view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}` : "Auto"
+  autoRatio(view) ? `Auto · ${ratioWords(autoRatio(view)!)}` : "Auto"
 
 export const compactAutoWords = (view: NodeRecord): string =>
-  view.ui.auto
-    ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}`
+  autoRatio(view)
+    ? `Auto · ${ratioWords(autoRatio(view)!)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}`
     : "Auto"
 
 /** What a shape field makes with none set, past Auto: its default, else its first ratio, else 1:1. */

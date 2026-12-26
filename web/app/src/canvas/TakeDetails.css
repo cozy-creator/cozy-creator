@@ -304,6 +304,12 @@
   font: 600 var(--tiny) / 1.25 var(--sans);
   white-space: nowrap;
 }
+.take-details-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 12px;
+}
 .take-details-badge.is-auto {
   border-color: color-mix(in srgb, var(--ember) 40%, var(--line));
   background: color-mix(in srgb, var(--ember) 12%, var(--card));
