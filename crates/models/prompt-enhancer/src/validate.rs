@@ -206,14 +206,19 @@ pub fn validate_enhanced_output(
     }
 
     // Hard anti-talking guard (`cr-675`): reject enhancer-invented `<d>` / `</d>` or `(S1)`
-    // speaker tags when the user did not ask for speech/dialogue/singing, or when the target
-    // clip is explicitly silent (`generate_audio == Some(false)` without source audio).
+    // speaker tags when the user did not ask for speech/dialogue/singing (and no audio reference
+    // was attached), or when the target clip is explicitly silent (`generate_audio == Some(false)`
+    // without source audio).
     if let Some(marker) = find_dialogue_or_speaker_tag(cleaned) {
         let explicitly_silent = canonical.generate_audio == Some(false)
             && canonical.hear_source_audio != Some(true);
         let user_explicit_markup = find_dialogue_or_speaker_tag(&canonical.prompt).is_some();
-        if (explicitly_silent && !user_explicit_markup) || !prompt_requests_speech(&canonical.prompt)
-        {
+        let has_audio_media = canonical
+            .media
+            .iter()
+            .any(|m| m.kind.eq_ignore_ascii_case("audio"));
+        let speech_requested = has_audio_media || prompt_requests_speech(&canonical.prompt);
+        if (explicitly_silent && !user_explicit_markup) || !speech_requested {
             return Err(ValidationError::UnrequestedDialogue(marker));
         }
     }
@@ -257,6 +262,10 @@ const SPEECH_REQUEST_WORDS: &[&str] = &[
     "replies",
     "replying",
     "replied",
+    "respond",
+    "responds",
+    "responding",
+    "responded",
     "answer",
     "answers",
     "answering",
@@ -266,6 +275,8 @@ const SPEECH_REQUEST_WORDS: &[&str] = &[
     "singing",
     "sang",
     "sung",
+    "singer",
+    "singers",
     "song",
     "songs",
     "lyric",
@@ -273,19 +284,29 @@ const SPEECH_REQUEST_WORDS: &[&str] = &[
     "rap",
     "raps",
     "rapping",
+    "rapper",
+    "rapped",
     "chant",
     "chants",
     "chanting",
-    "hum",
-    "hums",
-    "humming",
     "lullaby",
     "aria",
+    "opera",
+    "karaoke",
+    "serenade",
+    "serenading",
     "duet",
     "choir",
     "chorus",
     "vocal",
     "vocals",
+    "vocalist",
+    "vocalists",
+    "voice",
+    "voiced",
+    "voicing",
+    "vo",
+    "v.o.",
     "whisper",
     "whispers",
     "whispering",
@@ -318,16 +339,36 @@ const SPEECH_REQUEST_WORDS: &[&str] = &[
     "monolog",
     "conversation",
     "converse",
+    "converses",
     "conversing",
+    "conversed",
     "chat",
     "chats",
     "chatting",
+    "chatted",
     "banter",
     "interview",
     "interviews",
     "interviewing",
+    "interviewed",
+    "interviewer",
+    "interviewee",
+    "podcast",
+    "podcaster",
+    "podcasting",
+    "presenter",
+    "presenting",
+    "broadcast",
+    "broadcaster",
+    "newscaster",
+    "commentator",
+    "commentary",
+    "vlog",
+    "vlogger",
+    "vlogging",
     "voiceover",
     "voice-over",
+    "aloud",
     "tell",
     "tells",
     "telling",
@@ -364,31 +405,39 @@ const SPEECH_REQUEST_WORDS: &[&str] = &[
     "argue",
     "argues",
     "arguing",
+    "argued",
     "debate",
     "debates",
     "debating",
+    "debated",
     "lecture",
     "lectures",
     "lecturing",
+    "lectured",
     "explain",
     "explains",
     "explaining",
+    "explained",
     "confess",
     "confesses",
     "confessing",
+    "confessed",
     "declare",
     "declares",
     "declaring",
+    "declared",
     "plead",
     "pleads",
     "pleading",
-    "pray",
-    "prays",
-    "praying",
-    "prayer",
+    "pleaded",
     "lip-sync",
     "lipsync",
+    "lip-syncing",
+    "lipsyncing",
+    "lip-synced",
+    "lipsynced",
     "dub",
+    "dubs",
     "dubbed",
     "dubbing",
 ];
@@ -396,32 +445,176 @@ const SPEECH_REQUEST_WORDS: &[&str] = &[
 const SPEECH_REQUEST_PHRASES: &[&str] = &[
     "voice over",
     "lip sync",
+    "lip syncing",
+    "lip synced",
+    "news anchor",
+    "out loud",
     "read aloud",
     "reads aloud",
     "reading aloud",
     "call out",
     "calls out",
     "calling out",
+    "called out",
 ];
 
+/// Unambiguous multi-character CJK/Japanese/Korean speech, dialogue, narration, and singing cues
+/// (avoids single-character false positives such as `"小说"` / `"说明"` / `"歌剧院"`).
 const SPEECH_REQUEST_CJK: &[&str] = &[
-    "说",
+    "说道",
+    "说话",
+    "说出",
+    "说着",
     "对话",
     "台词",
     "旁白",
-    "唱",
-    "歌",
+    "配音",
+    "朗读",
+    "独白",
+    "唱歌",
+    "歌唱",
+    "演唱",
+    "清唱",
+    "吟唱",
+    "歌声",
+    "歌词",
     "話す",
     "言う",
+    "喋る",
+    "しゃべる",
     "セリフ",
     "台詞",
     "歌う",
     "ナレーション",
+    "吹き替え",
     "말하",
     "대사",
     "노래",
     "내레이션",
 ];
+
+const SPEECH_NEGATORS: &[&str] = &[
+    "no",
+    "not",
+    "never",
+    "without",
+    "zero",
+    "neither",
+    "nor",
+    "non",
+    "avoid",
+    "avoiding",
+    "forbid",
+    "ban",
+    "mute",
+    "muted",
+    "don't",
+    "dont",
+    "doesn't",
+    "doesnt",
+    "didn't",
+    "didnt",
+    "won't",
+    "wont",
+    "can't",
+    "cant",
+    "cannot",
+    "isn't",
+    "isnt",
+    "aren't",
+    "arent",
+    "wasn't",
+    "wasnt",
+    "weren't",
+    "werent",
+    "shouldn't",
+    "shouldnt",
+    "mustn't",
+    "mustnt",
+];
+
+const SPEECH_NEGATION_MODIFIERS: &[&str] = &[
+    "any",
+    "more",
+    "further",
+    "extra",
+    "audible",
+    "human",
+    "spoken",
+    "verbal",
+    "background",
+    "on-screen",
+    "off-screen",
+    "unrequested",
+    "added",
+    "new",
+    "other",
+    "at",
+    "all",
+    "ever",
+    "even",
+    "just",
+    "really",
+    "actually",
+    "to",
+    "a",
+    "an",
+    "the",
+];
+
+const SPEECH_NEGATION_LIST_CONJUNCTIONS: &[&str] = &["or", "nor", "and"];
+
+const SPEECH_NEGATION_EXTRA_AUDIO_NOUNS: &[&str] = &[
+    "vocalization",
+    "vocalizations",
+    "words",
+    "chatter",
+    "sound",
+    "sounds",
+    "audio",
+    "music",
+    "sfx",
+];
+
+const CLAUSE_CONTRAST_WORDS: &[&str] = &[
+    "but",
+    "however",
+    "except",
+    "while",
+    "instead",
+    "yet",
+    "although",
+    "though",
+];
+
+const SIGNAGE_PRECEDING_WORDS: &[&str] = &[
+    "sign",
+    "signs",
+    "reading",
+    "reads",
+    "labeled",
+    "labelled",
+    "label",
+    "labels",
+    "written",
+    "printed",
+    "engraved",
+    "carved",
+    "titled",
+    "logo",
+    "logos",
+    "text",
+    "banner",
+    "banners",
+    "inscribed",
+    "stamped",
+    "embroidered",
+    "billboard",
+    "poster",
+    "plaque",
+];
+
+const SIGNAGE_CONNECTOR_WORDS: &[&str] = &["with", "of", "as", "on", "in", "that"];
 
 /// Returns the first MiniMax-H3 dialogue tag (`<d>`, `</d>`) or speaker ID (`(S1)`, `(S1,S2)`)
 /// present in `text`, if any.
@@ -475,7 +668,89 @@ fn contains_speaker_tag(text: &str) -> bool {
     false
 }
 
-fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
+/// Tokenize a clause prefix into lowercase word tokens and comma markers (preserving contractions
+/// like `don't` and hyphenated compounds like `on-screen` / `lip-sync`).
+fn tokenize_clause_prefix(prefix: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, tokens: &mut Vec<String>| {
+        let trimmed = cur.trim_matches(['\'', '-']);
+        if !trimmed.is_empty() {
+            tokens.push(trimmed.to_ascii_lowercase());
+        }
+        cur.clear();
+    };
+    for ch in prefix.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '\'' | '-' | '.') {
+            cur.push(ch);
+        } else {
+            flush(&mut cur, &mut tokens);
+            if ch == ',' {
+                tokens.push(",".to_owned());
+            }
+        }
+    }
+    flush(&mut cur, &mut tokens);
+    tokens
+}
+
+/// Returns `true` when the speech cue starting at `match_start` sits inside a negated phrase
+/// such as `"no talking"`, `"no dialogue, speech, or vocals"`, `"without any voiceover"`,
+/// `"never speaks"`, or `"don't talk"`, without falsely negating across sentence boundaries or
+/// contrast conjunctions (`"No music, but she says hello."`, `"Without hesitation, she speaks."`).
+fn is_negated_at(prompt: &str, match_start: usize) -> bool {
+    let prefix = &prompt[..match_start];
+    let clause_start = prefix
+        .rfind(['.', '!', '?', ';', '\n'])
+        .map_or(0, |idx| idx + 1);
+    let mut tokens = tokenize_clause_prefix(&prefix[clause_start..]);
+    if let Some(pos) = tokens
+        .iter()
+        .rposition(|t| CLAUSE_CONTRAST_WORDS.contains(&t.as_str()))
+    {
+        tokens.drain(..=pos);
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+
+    // Direct negation (no comma boundary): up to 3 intervening modifier/filler words.
+    let mut idx = tokens.len();
+    let mut mods = 0usize;
+    while idx > 0 {
+        let tok = tokens[idx - 1].as_str();
+        if SPEECH_NEGATORS.contains(&tok) {
+            return true;
+        }
+        if tok == "," || mods >= 3 || !SPEECH_NEGATION_MODIFIERS.contains(&tok) {
+            break;
+        }
+        mods += 1;
+        idx -= 1;
+    }
+
+    // Coordinated negated list (`"no talking, dialogue, or human vocals"`, `"without speech or singing"`).
+    let mut j = tokens.len();
+    while j > 0 {
+        let tok = tokens[j - 1].as_str();
+        if SPEECH_NEGATORS.contains(&tok) {
+            return true;
+        }
+        let allowed_in_list = tok == ","
+            || SPEECH_NEGATION_LIST_CONJUNCTIONS.contains(&tok)
+            || SPEECH_NEGATION_MODIFIERS.contains(&tok)
+            || SPEECH_REQUEST_WORDS.contains(&tok)
+            || SPEECH_NEGATION_EXTRA_AUDIO_NOUNS.contains(&tok);
+        if !allowed_in_list {
+            break;
+        }
+        j -= 1;
+    }
+
+    false
+}
+
+fn contains_unnegated_ascii_word_ci(haystack: &str, needle: &str) -> bool {
     let hay = haystack.as_bytes();
     let ndl = needle.as_bytes();
     if ndl.is_empty() || ndl.len() > hay.len() {
@@ -488,25 +763,59 @@ fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
         }
         let left_ok = start == 0 || !hay[start - 1].is_ascii_alphanumeric();
         let right_ok = end == hay.len() || !hay[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
+        if left_ok && right_ok && !is_negated_at(haystack, start) {
             return true;
         }
     }
     false
 }
 
+fn is_signage_quote_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '-' | '=' | '(' | '[')
+    });
+    let words: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut idx = words.len();
+    let mut skipped = 0usize;
+    while idx > 0 {
+        let w = words[idx - 1].as_str();
+        if SIGNAGE_PRECEDING_WORDS.contains(&w) {
+            return true;
+        }
+        if skipped >= 2 || !SIGNAGE_CONNECTOR_WORDS.contains(&w) {
+            break;
+        }
+        skipped += 1;
+        idx -= 1;
+    }
+    false
+}
+
 fn has_quoted_speech(prompt: &str) -> bool {
-    for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}'), ('\u{300c}', '\u{300d}'), ('\u{300e}', '\u{300f}')] {
-        let mut rest = prompt;
-        while let Some(idx) = rest.find(open) {
-            let after_open = &rest[idx + open.len_utf8()..];
-            let Some(end) = after_open.find(close) else {
+    for (open, close) in [
+        ('"', '"'),
+        ('\u{201c}', '\u{201d}'),
+        ('\u{300c}', '\u{300d}'),
+        ('\u{300e}', '\u{300f}'),
+    ] {
+        let mut offset = 0usize;
+        while let Some(rel) = prompt[offset..].find(open) {
+            let open_pos = offset + rel;
+            let content_start = open_pos + open.len_utf8();
+            let Some(rel_end) = prompt[content_start..].find(close) else {
                 break;
             };
-            if after_open[..end].chars().any(char::is_alphanumeric) {
+            let content = &prompt[content_start..content_start + rel_end];
+            if content.chars().any(char::is_alphanumeric)
+                && !is_signage_quote_prefix(&prompt[..open_pos])
+            {
                 return true;
             }
-            rest = &after_open[end + close.len_utf8()..];
+            offset = content_start + rel_end + close.len_utf8();
         }
     }
     false
@@ -518,13 +827,13 @@ fn prompt_requests_speech(prompt: &str) -> bool {
     }
     if SPEECH_REQUEST_WORDS
         .iter()
-        .any(|w| contains_ascii_word_ci(prompt, w))
+        .any(|w| contains_unnegated_ascii_word_ci(prompt, w))
     {
         return true;
     }
     if SPEECH_REQUEST_PHRASES
         .iter()
-        .any(|p| contains_ascii_word_ci(prompt, p))
+        .any(|p| contains_unnegated_ascii_word_ci(prompt, p))
     {
         return true;
     }
@@ -954,12 +1263,17 @@ mod tests {
             Err(ValidationError::UnrequestedDialogue("<d>"))
         );
 
-        // Requested dialogue via speech verb, quoted line, or singing passes cleanly.
+        // Requested dialogue via speech verb, podcast, lip-syncing, quoted line, or singing passes cleanly.
         for prompt in [
             "The baker says welcome to the morning crowd.",
             "The woman turns to the camera: \"We leave at dawn.\"",
             "The sailor sings a quiet shanty in the rain.",
             "Off-screen voiceover describing the harbor.",
+            "A studio podcast host leans toward the microphone.",
+            "A close-up of a performer lip-syncing cleanly in warm stage light.",
+            "A vocalist performing opera under a spotlight.",
+            "No music, but the host says welcome back.",
+            "Without hesitation, she responds calmly.",
         ] {
             let speech = CanonicalPrompt {
                 prompt: prompt.into(),
@@ -972,6 +1286,80 @@ mod tests {
                 )
                 .is_ok(),
                 "expected speech prompt {prompt:?} to allow <d>/(S1)"
+            );
+        }
+
+        // Attached `kind == "audio"` reference allows `<d>` / `(S1)` (e.g. voice-timbre cloning).
+        let with_audio_ref = CanonicalPrompt {
+            prompt: "A portrait of <Picture 1> in a warm café using voice <Audio 1>.".into(),
+            media: vec![
+                CanonicalMedia {
+                    slot: 1,
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    label: "<Picture 1>".into(),
+                    asset: "sha256:1111".into(),
+                    description: None,
+                },
+                CanonicalMedia {
+                    slot: 2,
+                    role: "reference".into(),
+                    kind: "audio".into(),
+                    label: "<Audio 1>".into(),
+                    asset: "sha256:2222".into(),
+                    description: None,
+                },
+            ],
+            ..non_speech.clone()
+        };
+        assert!(
+            validate_enhanced_output(
+                &with_audio_ref,
+                "subject_definitions:\n<Subject 1> is the person in <Picture 1>.\n<Audio 1> is the voice-timbre reference for <Subject 1> (S1).\ndetailed_description:\n[Shot 1] <Subject 1> (S1) says <d>[English] Good morning.</d> Her lips close."
+            )
+            .is_ok()
+        );
+        // Even without a speech word in the prompt, an attached `kind == "audio"` media item allows `<d>`/`(S1)`.
+        let audio_media_only = CanonicalPrompt {
+            prompt: "<Picture 1> in a studio with <Audio 1>.".into(),
+            ..with_audio_ref
+        };
+        assert!(
+            validate_enhanced_output(
+                &audio_media_only,
+                "subject_definitions:\n<Subject 1> is <Picture 1>.\n<Audio 1> guides <Subject 1> (S1).\ndetailed_description:\n[Shot 1] <Subject 1> (S1) says <d>[English] Ready.</d>"
+            )
+            .is_ok()
+        );
+
+        // Negated speech instructions, ambient false triggers (hum / prayer flags / CJK 小说 / 歌剧院),
+        // and signage quotes (`neon sign reading "OPEN"`) MUST still reject hallucinated `<d>` / `(S1)`.
+        for non_dialogue in [
+            "No talking, no dialogue, just rain on cobblestone.",
+            "Quiet walk without any vocals or voiceover.",
+            "She never speaks as she walks past the doorway.",
+            "Don't talk while crossing the misty bridge.",
+            "Silent courtyard without dialogue, speech, or singing.",
+            "A neon sign humming above distant hum of traffic.",
+            "Colorful prayer flags fluttering beside a praying mantis.",
+            "A neon sign reading \"OPEN\" in a quiet rainy alley.",
+            "A ceramic mug labeled \"MORNING\" on a wooden table.",
+            "A bronze plaque engraved with \"1924\" in soft sunlight.",
+            "雨夜的歌剧院外，桌子上放着一本小说和说明书。",
+        ] {
+            let p = CanonicalPrompt {
+                prompt: non_dialogue.into(),
+                ..non_speech.clone()
+            };
+            assert!(
+                matches!(
+                    validate_enhanced_output(
+                        &p,
+                        "integrated_multimodal_description: [Shot 1] A figure (S1) says <d>[English] Hello.</d>"
+                    ),
+                    Err(ValidationError::UnrequestedDialogue(_))
+                ),
+                "expected non-dialogue prompt {non_dialogue:?} to reject hallucinated <d>/(S1)"
             );
         }
     }

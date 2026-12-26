@@ -100,7 +100,7 @@ impl PromptReferenceKind {
             "character" | "person" => Self::Character,
             "prop" | "object" => Self::Prop,
             "environment" | "background" | "scene" | "location" | "set" => Self::Background,
-            "world_state" | "world-state" | "layout" => Self::WorldState,
+            "world_state" | "world-state" | "world state" | "layout" => Self::WorldState,
             "" | "subject" | "reference" | "image" => Self::Subject,
             _ => Self::Subject,
         }
@@ -381,7 +381,8 @@ fn strip_dialogue_and_speaker_tags(text: &str) -> String {
         return text.to_owned();
     }
 
-    // Pass 1: remove `<d>...</d>` spans (case-insensitive), unclosed `<d>...` to EOL, or orphan `</d>`.
+    // Pass 1: remove `<d>...</d>` spans (case-insensitive) bounded to the current line, unclosed
+    // `<d>...` to EOL or next `<d>` (never eating following lines/shots), or orphan `</d>`.
     let mut after_d = String::with_capacity(text.len());
     let mut changed_lines: BTreeSet<usize> = BTreeSet::new();
     let mut line_idx = 0usize;
@@ -392,25 +393,17 @@ fn strip_dialogue_and_speaker_tags(text: &str) -> String {
             changed_lines.insert(line_idx);
             let mut j = i + 3;
             let mut close_at = None;
-            while j + 4 <= bytes.len() {
-                if bytes[j..j + 4].eq_ignore_ascii_case(b"</d>") {
+            while j < bytes.len() && bytes[j] != b'\n' {
+                if j + 3 <= bytes.len() && bytes[j..j + 3].eq_ignore_ascii_case(b"<d>") {
+                    break;
+                }
+                if j + 4 <= bytes.len() && bytes[j..j + 4].eq_ignore_ascii_case(b"</d>") {
                     close_at = Some(j + 4);
                     break;
                 }
                 j += 1;
             }
-            if let Some(end) = close_at {
-                // Keep newlines spanned by a multi-line `<d>...</d>` only as line-index accounting
-                // (do not emit dialogue lines).
-                i = end;
-            } else {
-                // Unclosed `<d>`: drop to end of current line (preserve `\n` and following lines).
-                let mut eol = i + 3;
-                while eol < bytes.len() && bytes[eol] != b'\n' {
-                    eol += 1;
-                }
-                i = eol;
-            }
+            i = close_at.unwrap_or(j);
             continue;
         }
         if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"</d>") {
@@ -499,24 +492,98 @@ fn speaker_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn clean_stripped_line(line: &str) -> String {
-    let mut collapsed = String::with_capacity(line.len());
-    let mut prev_space = false;
-    for ch in line.chars() {
-        if ch == ' ' || ch == '\t' {
-            if !prev_space {
-                collapsed.push(' ');
-                prev_space = true;
+fn strip_empty_quotes(line: &str) -> String {
+    let mut s = line.to_owned();
+    loop {
+        let prev_len = s.len();
+        for (open, close) in [
+            ('"', '"'),
+            ('\'', '\''),
+            ('\u{201c}', '\u{201d}'),
+            ('\u{2018}', '\u{2019}'),
+            ('\u{300c}', '\u{300d}'),
+            ('\u{300e}', '\u{300f}'),
+        ] {
+            let mut next = String::with_capacity(s.len());
+            let mut cursor = 0usize;
+            while cursor < s.len() {
+                if s[cursor..].starts_with(open) {
+                    let after_open = cursor + open.len_utf8();
+                    let ws_len: usize = s[after_open..]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .map(char::len_utf8)
+                        .sum();
+                    if s[after_open + ws_len..].starts_with(close) {
+                        cursor = after_open + ws_len + close.len_utf8();
+                        continue;
+                    }
+                }
+                let ch = s[cursor..].chars().next().unwrap();
+                next.push(ch);
+                cursor += ch.len_utf8();
             }
-        } else {
-            if prev_space && matches!(ch, ',' | '.' | ';' | ':' | '!' | '?') {
-                collapsed.pop();
-            }
-            collapsed.push(ch);
-            prev_space = false;
+            s = next;
+        }
+        if s.len() == prev_len {
+            break;
         }
     }
-    collapsed.trim().to_owned()
+    s
+}
+
+fn clean_stripped_line(line: &str) -> String {
+    let mut s = strip_empty_quotes(line);
+    loop {
+        let mut collapsed = String::with_capacity(s.len());
+        let mut prev_space = false;
+        for ch in s.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !prev_space {
+                    collapsed.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                if prev_space && matches!(ch, ',' | '.' | ';' | ':' | '!' | '?') {
+                    collapsed.pop();
+                }
+                collapsed.push(ch);
+                prev_space = false;
+            }
+        }
+        let mut fixed = collapsed;
+        for (pat, rep) in [
+            (",,", ","),
+            (",.", "."),
+            (":.", "."),
+            (";.", "."),
+            (",!", "!"),
+            (",?", "?"),
+            (":!", "!"),
+            (":?", "?"),
+            (":,", ","),
+            (",:", ":"),
+            ("::", ":"),
+        ] {
+            if fixed.contains(pat) {
+                fixed = fixed.replace(pat, rep);
+            }
+        }
+        if fixed == s {
+            break;
+        }
+        s = fixed;
+    }
+    let mut trimmed = s.trim();
+    // Strip dangling trailing `,` or `:` left when `<d>...</d>` sat at the end of the line
+    // (never strip a bare canonical section header like `detailed_description:`).
+    while trimmed.ends_with([',', ':'])
+        && parse_section_line(trimmed)
+            .is_none_or(|p| !trimmed[p.body_start..].trim().is_empty())
+    {
+        trimmed = trimmed[..trimmed.len() - 1].trim_end();
+    }
+    trimmed.to_owned()
 }
 
 fn is_standalone_audio_copy_line(line: &str) -> bool {
@@ -1041,6 +1108,7 @@ fn apply_author_subject_def_edits(
             // (`The person in <Picture 1> and <Picture 2> is <Subject 1>.`).
             let mentions = find_mentions(line);
             let mut slot_bound_on_line: BTreeSet<usize> = BTreeSet::new();
+            let mut slot_bound_images: BTreeSet<usize> = BTreeSet::new();
             for &(_, _, inner) in &mentions {
                 if let Some(label) = parse_media_label(&name_key(inner))
                     && let Some(&idx) = index.by_slot.get(&label)
@@ -1048,6 +1116,9 @@ fn apply_author_subject_def_edits(
                 {
                     own.entry((index.pool[idx].name.clone(), label.0)).or_insert(line_end);
                     slot_bound_on_line.insert(idx);
+                    if index.pool[idx].kind.ref_kind() == RefKind::Image {
+                        slot_bound_images.insert(idx);
+                    }
                 }
             }
             let mut named_image_mentions: Vec<(usize, usize, usize)> = Vec::new();
@@ -1067,11 +1138,12 @@ fn apply_author_subject_def_edits(
                     }
                 }
             }
-            // When a single grouped `<Subject N>` definition binds 2+ named image views
-            // (e.g. `<Subject 1> is the person in <front> and <profile>.`) and none of those
-            // names are used outside `subject_definitions:`, inline-resolve each `<name>` to its
-            // `<Picture N>` slot so `segment_call` does not append duplicate definition/retention lines.
-            if distinct_named_images.len() >= 2
+            // When a single grouped `<Subject N>` definition binds 2+ image views (either all
+            // named `<front>` + `<profile>`, or mixed `<Picture 1>` + `<profile>`) and none of
+            // the named views are used outside `subject_definitions:`, inline-resolve each
+            // `<name>` to its `<Picture N>` slot so `segment_call` does not append duplicates.
+            if !distinct_named_images.is_empty()
+                && distinct_named_images.len() + slot_bound_images.len() >= 2
                 && distinct_named_images
                     .iter()
                     .all(|idx| !outside_named.contains(idx))
@@ -1679,6 +1751,31 @@ detailed_description:
         );
         assert!(!c3.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c3.prompt);
         assert!(!c3.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c3.prompt);
+
+        // 4. Mixed slot + named multi-view grouping (`<Picture 1>` and `<profile>`) also resolves
+        //    cleanly without duplicating `<profile>`.
+        let mixed_grouped = "\
+subject_definitions:
+<Subject 1> is the person in <Picture 1> and <profile>.
+
+summary:
+[reference generation] <Subject 1> enters.
+
+retention_analysis:
+<Subject 1>: fully_preserved - retain both views.
+
+detailed_description:
+[Shot 1] <Subject 1> enters calmly.";
+        let c4 = segment_call(mixed_grouped, &refs, &opts);
+        assert!(c4.warnings.is_empty(), "warnings: {:?}", c4.warnings);
+        assert!(
+            c4.prompt
+                .contains("<Subject 1> is the person in <Picture 1> and <Picture 2>."),
+            "expected mixed slot+named grouping to resolve cleanly, got:\n{}",
+            c4.prompt
+        );
+        assert!(!c4.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c4.prompt);
+        assert!(!c4.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c4.prompt);
     }
 
     #[test]
@@ -1701,6 +1798,10 @@ detailed_description:
         );
         assert_eq!(
             PromptReferenceKind::from_image_asset_type("", true),
+            PromptReferenceKind::WorldState
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("world state", false),
             PromptReferenceKind::WorldState
         );
 
@@ -1773,12 +1874,39 @@ Synth beat.";
         assert!(clean_ref.contains("<Subject 1>, in a dark coat, turns and says Nearby, <Subject 2> nods."));
         assert!(clean_ref.contains("overall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"));
 
-        // Unclosed `<d>` scrubs only to end of line without eating following lines/sections.
-        let unclosed = "integrated_multimodal_description: [Shot 1] She whispers <d>[English] cut off\nNext visual beat.";
-        let clean_unclosed = enforce_silent_audio_sections(true, unclosed);
+        // Unclosed `<d>` scrubs only to end of line without eating following lines/shots, even
+        // when a later line contains another closed `<d>...</d>` block.
+        let unclosed_multi = "\
+integrated_multimodal_description: [Shot 1] She whispers <d>[English] cut off
+[Shot 2] The hero opens the red door and crosses the courtyard.
+[Shot 3] Another bystander says: \"<d>[English] Welcome!</d>\".";
+        let clean_unclosed = enforce_silent_audio_sections(true, unclosed_multi);
         assert!(!clean_unclosed.contains("<d>"));
+        assert!(!clean_unclosed.contains("</d>"));
         assert!(!clean_unclosed.contains("cut off"));
-        assert!(clean_unclosed.contains("Next visual beat."));
+        assert!(!clean_unclosed.contains("Welcome!"));
+        assert!(
+            clean_unclosed.contains("[Shot 2] The hero opens the red door and crosses the courtyard."),
+            "unclosed <d> must never swallow subsequent lines/shots:\n{clean_unclosed}"
+        );
+        assert!(
+            clean_unclosed.contains("[Shot 3] Another bystander says."),
+            "expected empty quotes and :. collision cleaned up:\n{clean_unclosed}"
+        );
+
+        // Punctuation collision & dangling separator cleanup on modified lines.
+        let punct = "\
+integrated_multimodal_description: [Shot 1] <Subject 1>, (S1), turns and says, <d>[English] Hi.</d>.
+[Shot 2] <Subject 2> whispers '<d>[English] Psst.</d>' and says: <d>[English] Bye!</d>";
+        let clean_punct = enforce_silent_audio_sections(true, punct);
+        assert!(
+            clean_punct.contains("[Shot 1] <Subject 1>, turns and says."),
+            "expected ,, and ,. collisions cleaned:\n{clean_punct}"
+        );
+        assert!(
+            clean_punct.contains("[Shot 2] <Subject 2> whispers and says\n"),
+            "expected empty '' and dangling trailing : cleaned:\n{clean_punct}"
+        );
     }
 
     #[test]

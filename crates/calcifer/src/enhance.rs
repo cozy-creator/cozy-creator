@@ -758,10 +758,9 @@ fn resolve_canonical_duration_s(
     fallback: Option<&Map<String, Value>>,
 ) -> Option<f64> {
     let extract = |map: &Map<String, Value>| {
-        map.get("duration_s")
-            .or_else(|| map.get("duration"))
-            .and_then(Value::as_f64)
-            .filter(|d| d.is_finite() && *d > 0.0)
+        ["duration_s", "duration"]
+            .into_iter()
+            .find_map(|k| map.get(k).and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0))
     };
     extract(primary)
         .or_else(|| fallback.and_then(extract))
@@ -2129,7 +2128,17 @@ mod tests {
         assert_eq!(edit_canonical.generate_audio, Some(false));
         assert_eq!(edit_canonical.hear_source_audio, Some(true));
 
-        // 4. Image models leave all three video/audio fields omitted (`None`).
+        // 4. Explicit `"duration_s": null` never shadows `"duration": 15.0`.
+        let null_shadow_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." },
+            "duration_s": null,
+            "duration": 15.0
+        }))
+        .unwrap();
+        let null_shadow = compile_bound_prompt(gen_call, &null_shadow_payload).unwrap();
+        assert_eq!(null_shadow.duration_s, Some(15.0));
+
+        // 5. Image models leave all three video/audio fields omitted (`None`).
         let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
         let klein_iface = klein.interface();
         let klein_call = klein_iface

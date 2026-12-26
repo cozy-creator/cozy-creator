@@ -222,12 +222,19 @@ impl CanonicalPrompt {
         mode: &EnhancerMode,
         guide_sha256: &str,
     ) -> String {
+        // Normalize `duration_s` to match `build_enhancer_input`: non-finite or non-positive
+        // values are treated as omitted (`None`), and finite positive floats keep canonical bits.
+        let mut normalized = self.clone();
+        normalized.duration_s = normalized
+            .duration_s
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| f64::from_bits(d.to_bits()));
         // The rewriter sees the full request, including roles and descriptions.
         let envelope = json!({
             "v": 2,
             "model_target": model_target.trim(),
             "mode": mode.as_str(),
-            "request": self,
+            "request": &normalized,
             "guide_sha256": guide_sha256,
         });
         sha256_hex(envelope.to_string().as_bytes())
@@ -507,6 +514,18 @@ mod tests {
             hear_on.cache_key("minimax-h3/edit", &EnhancerMode::Qwen4, &guide_a),
             hear_off.cache_key("minimax-h3/edit", &EnhancerMode::Qwen4, &guide_a)
         );
+
+        // Non-finite or non-positive `duration_s` normalizes identically to `None` in `cache_key`.
+        let k_none = base.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, &guide_a);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -5.0] {
+            let mut invalid_dur = base.clone();
+            invalid_dur.duration_s = Some(invalid);
+            assert_eq!(
+                invalid_dur.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, &guide_a),
+                k_none,
+                "invalid duration_s {invalid:?} must normalize to None in cache_key"
+            );
+        }
     }
 
     #[test]
