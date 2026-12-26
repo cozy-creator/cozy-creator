@@ -22,10 +22,11 @@ fields = [{ name = "image", type = { asset = "image" } }]
 o = h.cozy("package", "build", d, "--json"); check("the painting package builds", o.code == 0, o); shutil.copy(d/"manifest.json", d/"interface.json")
 h.start(); p = Project(h, "asks", True); installed(h, p)
 o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: image\n  {TOOL}:\n    prompt: "SAY 30 4"\n', text=True, capture_output=True); check("its box", o.returncode == 0, o)
-def got(): return p.cozy("get", "chat", "--takes", "--json").json() or {}
+NAME = "chat"
+def got(): return p.cozy("get", NAME, "--takes", "--json").json() or {}
 def takes(node):
     """How many answers the box has, and what it says."""
-    text = json.dumps(node); box = node.get("nodes", node); box = box[0] if isinstance(box, list) and box else box; box = box.get("chat", box) if isinstance(box, dict) else {}
+    text = json.dumps(node); box = node.get("nodes", node); box = box[0] if isinstance(box, list) and box else box; box = box.get(NAME, box) if isinstance(box, dict) else {}
     all_ = box.get("takes") or box.get("versions") or []; return len(all_) if isinstance(all_, list) else all_, text
 def settled(limit=60):
     t = time.time(); calm = 0
@@ -45,11 +46,11 @@ def commits(b):
         if end: out[-1:] = [at] if same else (out[-1:] + [at])
     return out
 had = commits(log.read_bytes()) if log.exists() else []
-subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: image\n  {TOOL}:\n    prompt: "SAY 31 4"\n', text=True, capture_output=True); asked = len(commits(log.read_bytes()))
-r = p.cozy("render", "chat", "--json"); say("the question:", r.code, (r.out + r.err)[-300:]); done = settled(); time.sleep(1); h.kill(); whole = log.read_bytes(); ends = commits(whole); after = T / "after"; shutil.copytree(h.dir, after / "home", symlinks=True); shutil.copytree(p.dir, after / "project", symlinks=True)
+subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'asked:\n  kind: image\n  {TOOL}:\n    prompt: "another picture"\n', text=True, capture_output=True); asked = len(commits(log.read_bytes()))
+r = p.cozy("render", "asked", "--json"); say("the question:", r.code, (r.out + r.err)[-300:]); done = settled(); time.sleep(1); h.kill(); whole = log.read_bytes(); ends = commits(whole); after = T / "after"; shutil.copytree(h.dir, after / "home", symlinks=True); shutil.copytree(p.dir, after / "project", symlinks=True)
 say(f"the log has {len(ends)} commits: {len(had)} as the project was opened, {asked} once the box had its new words; {len(done)} runs"); check("the log wasn't begun anew meanwhile", len(ends) > asked >= len(had), (len(had), asked, len(ends)))
 def restore(tree, to): shutil.rmtree(to, ignore_errors=True); shutil.copytree(tree, to, symlinks=True)
-ANSWERS = {}
+ANSWERS = {}; NAME = "asked"; first = 0
 for lists in ("before", "after"):
     for k in range(asked, len(ends) + 1):
         restore(T / lists / "home", h.dir); restore(after / "project", p.dir); log.write_bytes(whole[:ends[k - 1]] if k else b""); (p.dir / "project.db-shm").unlink(missing_ok=True)
