@@ -5,8 +5,10 @@ def sub(a, b):
 sub("    let shared_for_timeout = Arc::clone(&shared);\n    let ctx = PackageInvokeContext {\n", "    let asked_json = request_json.clone();\n    let shared_for_timeout = Arc::clone(&shared);\n    let ctx = PackageInvokeContext {\n")
 sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_res = package.invoke(ctx, sink, backend);
         let small_card = std::env::var("HOME").ok().and_then(|home| std::fs::read_to_string(format!("{home}/.cozy/config.toml")).ok()).is_some_and(|config| config.contains("gpu_memory_limit"));
-        let (own, card) = if small_card { (16_384, 10_240) } else { (4_096, 4_096) };
-        let limit_of = |read: usize| if read > 4_096 { card } else { own };
+        // A chat that no summary comes for outgrows its card, and later its model.
+        let unsummed = asked_json.contains("NOSUMMARY");
+        let (own, card) = if unsummed { (6_144, 4_096) } else if small_card { (16_384, 10_240) } else { (4_096, 4_096) };
+        let fits = |read: usize| if read > if unsummed { 2_000 } else { 4_096 } { card } else { own };
         let mut refused = false;
         let told: Value = serde_json::from_str(&asked_json).unwrap_or_default();
         let mut said = String::new();
@@ -26,10 +28,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             let mut asked = words_of(&told["prompt"]);
             if asked.trim().is_empty() { asked = given.pop().unwrap_or_default(); }
             read = count(&asked) + count(&words_of(&told["system"])) + given.iter().map(|text| count(text)).sum::<usize>();
-            let turns = told["messages"].as_array().cloned().unwrap_or_default();
-            let last = turns.iter().rposition(|one| one["role"] == "assistant");
-            let newest = turns.iter().skip(last.map_or(0, |at| at + 1)).map(|one| count(&words_of(&one["text"]))).sum::<usize>() + count(&words_of(&told["prompt"]));
-            refused = read >= own || (last.is_some() && read >= limit_of(read) && newest <= card / 3 * 2);
+            refused = read >= own;
             let all = given.join("\\n");
             let mut kept: Vec<&str> = vec![];
             for part in all.split("Remember: ").skip(1).chain(asked.split("Remember: ").skip(1)) {
@@ -77,7 +76,7 @@ sub('''    match exec_res {
         Ok(res) => {
 ''', '''    match exec_res {
         Ok(_) if refused => {
-            let message = format!("the conversation is {read} tokens and this model reads at most {}{}", limit_of(read), if read < own { " on this GPU" } else { "" });
+            let message = format!("the conversation is {read} tokens and this model reads at most {own}");
             engine.finish(id, Outcome::Failed(Failure::executor("failed", "request", "context_length_exceeded", &message)))?;
             Ok(())
         }
@@ -88,7 +87,7 @@ sub('''                Err(_) => json!({ "text": res.response_json }),
 ''', '''                Err(_) => json!({ "text": res.response_json }),
             };
             let value = if read == 0 { value } else {
-                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": limit_of(read), "target": limit_of(read) }, "usage": { "prompt_tokens": read - said.split_whitespace().count(), "completion_tokens": said.split_whitespace().count(), "cached_tokens": 0, "drafted_tokens": 0 } });
+                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "fits": fits(read), "target": fits(read) }, "usage": { "prompt_tokens": read - said.split_whitespace().count(), "completion_tokens": said.split_whitespace().count(), "cached_tokens": 0, "drafted_tokens": 0 } });
                 if said.starts_with("No room for more") { told["finish_reason"] = json!("capacity"); told["capacity_resource"] = json!("kv_cache"); }
                 told
             };

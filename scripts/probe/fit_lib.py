@@ -12,7 +12,7 @@ HOW = """  { name = "system", type = "str", default = "", wire = "optional" },
   { name = "max_tokens", type = "int", default = 1024, wire = "optional" },
 """
 RESULT = """[functions.result]
-fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "capacity_resource", type = "str", default = "", wire = "optional" }, { name = "context", type = { name = "Context", fields = [{ name = "tokens", type = "int" }, { name = "limit", type = "int" }] } }]
+fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "capacity_resource", type = "str", default = "", wire = "optional" }, { name = "context", type = { name = "Context", fields = [{ name = "tokens", type = "int" }, { name = "fits", type = "int" }] } }]
 """
 function = lambda name, fields: f"""
 [[functions]]

@@ -122,12 +122,14 @@ def talk(pw, p):
         g.ask(ASK); text, note = g.answer(); check(f"{tag}: a short one is answered without a summary", all(fact in text for fact in FACTS) and g.lines.count() == 0, (text, note, g.lines.count()))
 
         # No summary comes.
-        g.click("New conversation"); g.ask("NOSUMMARY. " + FIRST); g.answer(); k, seen = 1, ""
-        while k < 25:
+        g.click("New conversation"); g.ask("NOSUMMARY. " + FIRST); g.answer(); k, seen, slow = 1, "", 0
+        while k < 40:
             k += 1; g.ask(page_of_log(k)); text, note = g.answer(); g.page.wait_for_timeout(400); note = g.last()[2]
             if "couldn't sum up the older messages" in note and not seen: seen = note; g.shot("no-summary-comes")
+            if "answers can be slow" in note and not slow: slow = k; g.shot("long-for-this-gpu")
             if not text: break
-        g.page.wait_for_timeout(300); g.shot("no-summary-at-the-end"); check(f"{tag}: without a summary it says why, and goes on while it can", "its model wrote no summary" in seen and k > 7, (k, seen))
+        g.page.wait_for_timeout(300); g.shot("no-summary-at-the-end"); check(f"{tag}: without a summary it says why, and goes on while it can", "its model wrote no summary" in seen and "slow" not in seen and k > 7, (k, seen))
+        check(f"{tag}: past what fits its card it goes on, and says that it can be slow", 1 < slow < k - 1, (slow, k))
         check(f"{tag}: then it says why it can't", "couldn't sum up the older messages" in note and "longer than its model can read" in note, (k, text[:80], note))
         told = g.page.locator(".note", has_text="didn't render").count(); check(f"{tag}: and is told once", told == 1, told)
 
