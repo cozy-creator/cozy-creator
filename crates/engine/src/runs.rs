@@ -5265,6 +5265,9 @@ mod model_need_tests {
             assert_eq!(record.invocation.priority(), api::machine::Priority::Batch);
             let kept = serde_json::to_string(record).unwrap();
             assert!(!kept.contains("batch"), "an engine from before cl-1607 can't read the word: {kept}");
+            let mut newer = serde_json::to_value(&record.invocation).unwrap();
+            newer["priority"] = "later".into();
+            assert_eq!(serde_json::from_value::<crate::journal::Invocation>(newer).unwrap().priority, api::machine::Priority::Normal, "a stored word it doesn't know");
         }
 
         let (working, ended_ms) = journal.jobs(0).unwrap();

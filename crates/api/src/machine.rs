@@ -1349,7 +1349,8 @@ pub struct Outcome {
     /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
-    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word only a newer cozy knows.
+    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word this cozy doesn't know. An engine says
+    /// `normal` for a run it has stored with such a word.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "known_priority")]
     pub priority: Option<Priority>,
 }
@@ -2743,7 +2744,12 @@ mod tests {
         assert_eq!(serde_json::from_str::<RunSpec>("{}").unwrap().priority, Priority::Normal);
         assert!(Priority::Batch < Priority::Normal && Priority::Normal < Priority::Interactive);
         // A run's record is read whole, whatever word it has: release candidates of 0.30.0 had two others, and a newer cozy may have more.
-        assert_eq!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).unwrap().priority, Priority::Normal);
+        fn later<T: Serialize + serde::de::DeserializeOwned + Default>() -> T {
+            let mut said = serde_json::to_value(T::default()).unwrap();
+            said["priority"] = "later".into();
+            serde_json::from_value(said).unwrap()
+        }
+        assert_eq!([later::<RunSpec>().priority, later::<EstimateJob>().priority, later::<Queued>().priority], [Priority::Normal; 3]);
         let read = |word: &str| serde_json::from_value::<Outcome>(serde_json::json!({"status": "succeeded", "gpu_width": 2, "priority": word})).unwrap();
         for (word, priority) in [("later", None), ("speculative", Some(Priority::Batch)), ("batch", Some(Priority::Batch)), ("background", Some(Priority::Normal)), ("normal", Some(Priority::Normal)), ("interactive", Some(Priority::Interactive))] {
             assert_eq!(read(word), Outcome { status: "succeeded".into(), gpu_width: Some(2), priority, ..Default::default() });
