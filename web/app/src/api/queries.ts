@@ -1,9 +1,8 @@
 import { infiniteQueryOptions, keepPreviousData, queryOptions, replaceEqualDeep, type InfiniteData, type QueryClient } from "@tanstack/react-query"
-import type { Asset, CalciferStatus, ProjectEventCursor, Run, RunList, StreamEvent } from "./calcifer"
+import type { Asset, CalciferStatus, ProjectEventCursor, ProjectState, Run, RunList, StreamEvent } from "./calcifer"
 import type { Project } from "../types"
 import type { Client, RunFilter } from "./client"
 import type { EventStream } from "./events"
-import { nextProjectOrder } from "./projectOrder"
 import { rememberProjectView } from "../app/view"
 
 function isProject(value: unknown): value is Project {
@@ -14,7 +13,8 @@ function isProject(value: unknown): value is Project {
 function keepAssets(old: unknown, next: unknown): unknown {
   if (!isProject(next)) return replaceEqualDeep(old, next)
   if (!isProject(old)) return next
-  return { ...next, assets: kept(old.assets, next.assets), entities: kept(old.entities ?? [], next.entities ?? []) }
+  const now = newest(old, next)
+  return { ...now, assets: kept(old.assets, now.assets), entities: kept(old.entities ?? [], now.entities ?? []) }
 }
 
 function kept<T extends { name: string }>(before: T[], after: T[]): T[] {
@@ -33,52 +33,83 @@ export function isCursorAtOrPast(
   return Boolean(have && target && have.generation === target.generation && have.sequence >= target.sequence)
 }
 
-/** A state with these assets as they now are, each read at `heads`, these gone, and with `head`, all that's now said of the project besides them: what it no
- *  longer says isn't in it. Advances `covered` when a newer `cursor` is provided (cl-1360). */
-export function withAssets(
-  state: Project,
-  rows: Asset[],
-  gone: Iterable<string>,
-  head?: Project,
-  heads?: Record<string, string[]>,
-  cursor?: import("./calcifer").ProjectEventCursor | null,
-  beganOf?: Record<string, number>,
-  coveredOf?: Project["coveredOf"],
-): Project {
-  const fresh = new Map(rows.map((row) => [row.name, row]))
-  const left = new Set(gone)
-  const assets = state.assets.flatMap((row) => {
-    if (left.has(row.name)) return []
-    const now = fresh.get(row.name)
-    fresh.delete(row.name)
-    return [now ?? row]
-  })
-  assets.push(...fresh.values())
+/** The project's revision that what `state` says of `name` is from: a box, or that there's none by it. */
+export const seqAt = (state: Project | null | undefined, name: string): number => state?.seqOf?.[name] ?? state?.seq ?? 0
+
+type At = readonly [seq: number, told: number]
+const atOf = (state: Project, name: string): At =>
+  state.seqOf?.[name] === undefined ? [state.seq, state.told ?? 0] : [state.seqOf[name], state.toldOf?.[name] ?? 0]
+const headAt = (state: Project): At => (state.headSeq === undefined ? [state.seq, state.told ?? 0] : [state.headSeq, state.headTold ?? 0])
+/** What moves without a commit, as a render's progress, is told at the same revision: there the stream's events have the order. */
+const newer = ([seq, told]: At, [thanSeq, thanTold]: At) => seq > thanSeq || (seq === thanSeq && told > thanTold)
+
+/** What Calcifer said of a project at revision `seq`, all of it or some. */
+export interface Said {
+  seq: number
+  /** The stream's event it's of, or that it has if it was read. None known: it's taken for the newest at its revision. */
+  told?: number
+  rows?: Asset[]
+  gone?: Iterable<string>
+  /** All that's said of the project besides its boxes: what it no longer says isn't in it. */
+  head?: ProjectState
+  /** The heads `rows` were read at. */
+  heads?: string[]
+  /** The stream's event that this covers. */
+  cursor?: ProjectEventCursor | null
+  /** Which Calcifer said it (`ProjectEventCursor`), where no `cursor` does. */
+  generation?: string
+}
+
+/** `state` with what was `said`: of each name, and of the rest, only what isn't older than what's there (cl-1704). */
+export function withAssets(state: Project, said: Said): Project {
+  const { seq, head, cursor } = said
+  // Another Calcifer counts from where its project is, which may have been put back from a copy meanwhile.
+  const by = cursor?.generation ?? said.generation
+  if (by && state.covered && by !== state.covered.generation) state = { ...state, seq: 0, told: 0, seqOf: undefined, toldOf: undefined, headSeq: undefined, headTold: undefined, covered: undefined }
+  const isNews = (was: At) => !newer(was, [seq, said.told ?? Number.POSITIVE_INFINITY])
+  const toldBy = (was: At) => said.told ?? (was[0] === seq ? was[1] : 0)
+  const news = (name: string) => isNews(atOf(state, name))
+  const fresh = new Map((said.rows ?? []).flatMap((row) => (news(row.name) ? [[row.name, row] as const] : [])))
+  const left = new Set([...(said.gone ?? [])].filter((name) => !fresh.has(name) && news(name)))
+  const names = [...fresh.keys(), ...left]
+  const assets = state.assets.flatMap((row) => (left.has(row.name) ? [] : [fresh.get(row.name) ?? row]))
+  const held = new Set(state.assets.map(({ name }) => name))
+  assets.push(...[...fresh.values()].filter(({ name }) => !held.has(name)))
+  const top = head && isNews(headAt(state)) ? head : undefined
+  const each = <T>(value: (name: string) => T) => Object.fromEntries(names.map((name) => [name, value(name)]))
   const covered = cursor && !isCursorAtOrPast(state.covered, cursor) ? cursor : (state.covered ?? cursor ?? undefined)
-  const entities = head?.entities ?? state.entities
+  const { entities } = { ...state, ...top } as Project
   return {
-    ...(head ?? state),
+    ...(top ?? state),
     ...(entities !== undefined ? { entities } : {}),
     assets,
     covered,
-    heads: head?.heads ?? state.heads,
-    headsOf: { ...state.headsOf, ...heads },
-    wholeBegan: state.wholeBegan,
-    beganOf: { ...state.beganOf, ...beganOf },
-    coveredOf: { ...state.coveredOf, ...coveredOf },
+    // Those the boxes were read at, never newer ones: a list changed here is merged by what stood at them.
+    heads: state.heads,
+    headsOf: said.heads?.length ? { ...state.headsOf, ...Object.fromEntries([...fresh.keys()].map((name) => [name, said.heads!])) } : state.headsOf,
+    seq: state.seq,
+    told: state.told,
+    ...(names.length ? { seqOf: { ...state.seqOf, ...each(() => seq) }, toldOf: { ...state.toldOf, ...each((name) => toldBy(atOf(state, name))) } } : { seqOf: state.seqOf, toldOf: state.toldOf }),
+    ...(top ? { headSeq: seq, headTold: toldBy(headAt(state)) } : { headSeq: state.headSeq, headTold: state.headTold }),
   }
 }
 
-/** What the stream says of project `id` from here until `done`, for a read asked for now: `since` is what it said after that read's `covered`,
- *  so the read is older than that. After a restart Calcifer counts anew, and nothing is (cl-1681). */
-export function hearing(stream: Pick<EventStream, "subscribe">, id: string) {
-  const said: { event: Extract<StreamEvent, { type: "project.changed" }>; began: number }[] = []
-  const done = stream.subscribe((event) => {
-    if (event.type === "project.changed" && event.id === id) said.push({ event, began: nextProjectOrder() })
-  })
-  const since = (covered: ProjectEventCursor | null | undefined) =>
-    said.filter(({ event: { cursor } }) => cursor && covered && cursor.generation === covered.generation && cursor.sequence > covered.sequence)
-  return { since, done }
+/** The whole project as `read`, with what's newer of it in `held`: it was read before that came. */
+function newest(held: Project, read: Project): Project {
+  if (!read.covered || held.covered?.generation !== read.covered.generation) return read
+  if (held.seq > read.seq) return held
+  const later = Object.keys(held.seqOf ?? {}).filter((name) => newer(atOf(held, name), atOf(read, name)))
+  const headed = newer(headAt(held), headAt(read))
+  if (!later.length && !headed) return read
+  const rows = new Map(held.assets.map((row) => [row.name, row]))
+  let state = read
+  for (const name of later) {
+    const row = rows.get(name)
+    const [seq, told] = atOf(held, name)
+    state = withAssets(state, { seq, told, ...(row ? { rows: [row], heads: held.headsOf?.[name] ?? held.heads } : { gone: [name] }) })
+  }
+  const [seq, top] = headAt(held)
+  return headed ? withAssets(state, { seq, told: top, head: held, cursor: held.covered }) : state
 }
 
 export const projectQuery = (client: Client, stream: EventStream, id: string) =>
@@ -87,21 +118,24 @@ export const projectQuery = (client: Client, stream: EventStream, id: string) =>
     queryFn: async ({ signal }) => {
       await stream.whenShown(id, signal)
       signal.throwIfAborted()
-      const began = nextProjectOrder()
-      const heard = hearing(stream, id)
+      // What's told while it's first read has no state to go into yet: it's laid over it. What's told without its rows is `Bridge.read`'s to read,
+      // so nothing from that on is covered.
+      const told: Extract<StreamEvent, { type: "project.changed" }>[] = []
+      const done = stream.subscribe((event) => {
+        if (event.type === "project.changed" && event.id === id) told.push(event)
+      })
       try {
-        const read = await client.project(id, signal)
+        const said = await client.project(id, signal)
         signal.throwIfAborted()
-        // What changed while it was read is laid over it. A change told without its rows is `Bridge.read`'s to read, so nothing from it on is covered.
+        const read: Project = { ...said, told: said.covered?.sequence }
         let owed = false
-        return heard.since(read.covered).reduce<Project>((state, { event: { rows, gone, state: head, heads, cursor }, began }) => {
+        return told.reduce<Project>((state, { seq, rows, gone, state: head, heads, cursor }) => {
+          if (!cursor || cursor.generation !== read.covered?.generation || isCursorAtOrPast(read.covered, cursor)) return state
           owed ||= !rows
-          if (!rows) return state
-          const each = <T>(value: T) => Object.fromEntries(rows.map(({ name }) => [name, value]))
-          return { ...withAssets(state, rows, gone ?? [], head ?? undefined, heads?.length ? each(heads) : {}, owed ? null : cursor, each(began)), began }
-        }, { ...read, began, wholeBegan: began })
+          return rows ? withAssets(state, { seq: seq ?? 0, told: cursor.sequence, rows, gone, head: head ?? undefined, heads, cursor: owed ? null : cursor }) : state
+        }, read)
       } finally {
-        heard.done()
+        done()
       }
     },
     structuralSharing: keepAssets,

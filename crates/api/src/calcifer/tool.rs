@@ -367,7 +367,7 @@ pub struct Tool {
     /// Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
     #[serde(default, skip_serializing_if = "ToolRole::is_default")]
     pub role: ToolRole,
-    /// Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+    /// Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `text_tool`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
     /// Omit this tool from the Canvas palette and node switcher (e.g. workflow-only utilities or `cozy/auto`).
@@ -490,6 +490,9 @@ pub struct ToolField {
     #[serde(rename = "type")]
     pub ty: FieldType,
     pub label: String,
+    /// What it's for, in its author's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1206,7 +1209,7 @@ fn default_tool_category(makes: &str, role: ToolRole, fields: &[ToolField]) -> S
             if fields.iter().any(|f| f.role == Some(FieldRole::ChatHistory)) {
                 "chat".to_owned()
             } else {
-                "llm".to_owned()
+                "text_tool".to_owned()
             }
         }
         "image" => {
@@ -1566,6 +1569,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
     let mut out = ToolField {
         field: field.name.clone(),
         label: text("label").unwrap_or_else(|| capitalized(&words(&field.name))),
+        description: text("description"),
         required: field.wire == Wire::Required,
         default: default.filter(|value| !value.is_null()),
         auto: field.ty.optional(),
@@ -1910,6 +1914,10 @@ mod tests {
             let caption = iface.callables.iter().find(|c| c.name == "caption").expect("caption");
             assert!(!caption.ephemeral, "{pkg}/caption must not be ephemeral");
         }
+        // A box that is a caption keeps its tool; the page offers none (cl-1742).
+        let offered = |id: &str| crate::builtins::tool_of(id).is_some_and(|tool| !tool.hidden_in_palette);
+        assert!(crate::builtins::tool_of("qwen3/caption").is_some());
+        assert_eq!(["qwen3/caption", "qwen3.5/caption", "qwen4/caption", "qwen3/write", "qwen4/write"].map(offered), [false, false, false, true, true]);
         assert!(
             crate::builtins::find("qwen4")
                 .unwrap()

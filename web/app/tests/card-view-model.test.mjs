@@ -500,6 +500,14 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(derive(identityNode).savedFramePill, null)
   })
 
+  it("gives a tool that only asks for a picture that picture's shape while it's written", () => {
+    const pictureInFrame = { width: 896, height: 1184 }
+    const node = (hereWords) => makeNode({ asset: makeAsset({ kind: "image", tool: "birefnet/remove_background", fields: { image: "<woman>" } }), ui: { here: true, hereWords } })
+    assert.equal(derive(node(true), { pictureInFrame }).frameAspect, 896 / 1184)
+    assert.equal(derive(node(true), { pictureInFrame: null }).frameAspect, 16 / 9)
+    assert.equal(derive(node(false), { pictureInFrame }).frameAspect, derive(node(false)).frameAspect)
+  })
+
   it("7. image_viewing handles viewing rendered takes, rest state, and watching pending takes", () => {
     const node = makeNode({
       asset: makeAsset({

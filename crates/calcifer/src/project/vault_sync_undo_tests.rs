@@ -32,36 +32,6 @@ fn pieces(seen: &BTreeMap<String, Value>) -> BTreeSet<String> {
     found
 }
 
-/// Both replace the same words, and then both edits are undone. Each brings back what it took out itself, so the words are there twice:
-/// better than to lose any, and Redo still gets back to what was merged.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn words_that_both_replaced_come_back_from_each() {
-    let f = Fixture::new().await;
-    edit(&f.a, |_, written| {
-        written.stamp_vocab();
-        written.boxes[0].set("description", json!("x"));
-    });
-    f.replicas().await;
-    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
-    for (of, words) in [(&a, "A"), (&b, "B")] {
-        assert_eq!(ask("PATCH", of, "assets/one", json!({"fields": {"description": words}})).await.0, 200);
-    }
-    for of in [&a, &b, &a] {
-        f.sync_open(&of.1, &of.0).await.unwrap();
-    }
-    let words = || names::opened(&a.1).written.boxes[0].get("description").cloned().unwrap();
-    let merged = words();
-    assert!([json!("A B"), json!("B A")].contains(&merged), "{merged}");
-    let mut steps = vec![];
-    for way in ["undo", "undo", "redo", "redo"] {
-        assert_eq!(ask("POST", &a, &format!("history/{way}"), json!({})).await.0, 200);
-        steps.push(words());
-    }
-    let [one, none, again, all] = &steps[..] else { unreachable!() };
-    assert!(["A x", "x A", "B x", "x B"].iter().any(|words| one == words), "{one}");
-    assert_eq!((none, again, all), (&json!("x x"), one, &merged));
-}
-
 /// B writes before and after the words that A changes. A's Undo gives A's old words back in their place, between B's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_puts_words_back_between_another_computers() {
@@ -529,4 +499,244 @@ async fn undo_and_redo_after_any_edits_and_syncs() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A field saved whole, made on a read that another writer's change came after: what they added stays, what either took out is gone, and where
+/// both set one value the later save stands. Sent twice, it lands once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
+    let f = Fixture::new().await;
+    let hero = |photos: &[(&str, Value)]| {
+        let (raws, pins): (Vec<_>, Vec<_>) = photos.iter().cloned().unzip();
+        json!({"raws": raws, "rawPins": pins, "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]})
+    };
+    let cut = |clips: Value| json!({"tracks": [{"clips": clips}]});
+    let plain = |names: &[&'static str]| hero(&names.iter().map(|name| (*name, Value::Null)).collect::<Vec<_>>());
+    let bare = |names: &[&'static str]| { let mut hero = plain(names); hero.as_object_mut().unwrap().remove("rawPins"); hero };
+    let pin = |of: char| json!({"sha256": format!("sha256:{}", of.to_string().repeat(64))});
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        written.boxes[0].set("tool", json!("qwen-image-2/image"));
+        for (name, tool, fields) in [("cut", "cozy/edit", json!({"tracks": [{"clips": []}]})), ("hero", "", json!({"node_kind": "image", "character": plain(&[])}))] {
+            written.added(name, tool, fields.as_object().unwrap()).unwrap();
+        }
+    });
+    let a = calcifer(&f, "ca", &f.a).await;
+    let read = async |name: &str, field: &str| {
+        let said: Value = serde_json::from_str(&ask("POST", &a, "read", json!({"names": [name]})).await.1).unwrap();
+        (said["found"][0]["fields"][field].clone(), said["heads"].clone())
+    };
+    let save = async |name: &str, body: Value| {
+        let (status, said) = ask("PATCH", &a, &format!("assets/{name}"), body).await;
+        assert_eq!(status, 200, "{name}: {said}");
+        serde_json::from_str::<Value>(&said).unwrap()
+    };
+    let as_read = |field: &str, value: Value| if field == "character" { crate::project::character::listed(value) } else { value };
+    let nowhere = json!(["0".repeat(64)]);
+    // The page says `1` for the `1.0` that `cozy apply` wrote.
+    let of_the_page = |names: &[&str]| names.iter().map(|name| json!({"ref": name, "strength": 1})).collect::<Value>();
+    for (name, field, was, theirs, mine, right) in [
+        ("hero", "character", plain(&["<n1>", "<n2>", "<n3>"]), plain(&["<n1>", "<n2>", "<n3>", "<hat>"]), plain(&["<n2>", "<n3>"]), plain(&["<n2>", "<n3>", "<hat>"])),
+        ("hero", "character", plain(&["<n1>", "<n2>", "<n3>"]), plain(&["<n1>", "<n3>"]), plain(&["<n2>", "<n3>"]), plain(&["<n3>"])),
+        ("hero", "character", plain(&["<n1>", "<n2>"]), bare(&["<n1>", "<n2>", "<hat>"]), plain(&["<n2>"]), plain(&["<n2>", "<hat>"])),
+        ("hero", "character", plain(&["<n1>"]), plain(&[]), plain(&["<n1>", "<hat>"]), plain(&["<hat>"])),
+        ("hero", "character", plain(&["<n1>"]), plain(&["<n1>", "<n2>"]), plain(&[]), plain(&["<n2>"])),
+        ("hero", "character", plain(&["<n1>"]), plain(&[]), plain(&[]), plain(&[])),
+        ("hero", "character",
+            hero(&[("<n1.1>", pin('a')), ("<n2>", json!(null)), ("<n3>", json!(null))]),
+            hero(&[("<n4.2>", pin('d')), ("<n1.1>", pin('a')), ("<n2>", json!(null)), ("<n3>", json!(null)), ("<n5.1>", pin('e'))]),
+            hero(&[("<n1.1>", pin('a')), ("<n3>", json!(null)), ("<n6.1>", pin('f'))]),
+            hero(&[("<n4.2>", pin('d')), ("<n1.1>", pin('a')), ("<n3>", json!(null)), ("<n6.1>", pin('f')), ("<n5.1>", pin('e'))])),
+        ("one", "lora", json!(null), loras(&["b"]), of_the_page(&["a"]), of_the_page(&["a", "b"])),
+        ("one", "lora", loras(&["a"]), loras(&["a", "b"]), json!(null), of_the_page(&["b"])),
+        ("one", "lora", loras(&["a"]), json!(null), of_the_page(&["a", "b"]), of_the_page(&["b"])),
+        ("one", "images", json!(["<a>", "<b>", "<c>"]), json!(["<a>", "<c>"]), json!(["<a>", "<b>", "<c>", "<d>"]), json!(["<a>", "<c>", "<d>"])),
+        ("one", "images", json!(["<a>"]), json!(["<b>"]), json!(["<c>"]), json!(["<c>", "<b>"])),
+        ("one", "aspect_ratio", json!("1:1"), json!("4:3"), json!("16:9"), json!("16:9")),
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<a>"}, {"clip": "<b>", "out": 9}])), cut(json!([{"clip": "<a>"}, {"clip": "<b>"}, {"clip": "<c>"}])),
+            cut(json!([{"clip": "<a>"}, {"clip": "<b>", "out": 9}, {"clip": "<c>"}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<d>"}])), cut(json!([{"clip": "<a>"}, {"clip": "<b>", "in": 3}])),
+            cut(json!([{"clip": "<b>", "in": 3}, {"clip": "<d>"}]))),
+        // What either moved stays one, and goes where it was put.
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<a>"}])), cut(json!([{"clip": "<a>", "out": 40}, {"clip": "<b>"}])),
+            cut(json!([{"clip": "<b>"}, {"clip": "<a>", "out": 40}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<a>"}])), cut(json!([{"clip": "<b>"}])), cut(json!([{"clip": "<b>"}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}, {"clip": "<c>"}])), cut(json!([{"clip": "<a>", "out": 40}, {"clip": "<b>"}, {"clip": "<c>"}, {"clip": "<d>"}])),
+            cut(json!([{"clip": "<b>"}, {"clip": "<c>"}, {"clip": "<a>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<c>"}, {"clip": "<a>", "out": 40}, {"clip": "<d>"}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>", "out": 9}, {"clip": "<a>", "in": 9}, {"clip": "<b>"}])), cut(json!([{"clip": "<a>", "in": 9}, {"clip": "<b>"}, {"clip": "<a>", "out": 9}])),
+            cut(json!([{"clip": "<a>", "out": 5}, {"clip": "<a>", "in": 9}, {"clip": "<b>"}])), cut(json!([{"clip": "<a>", "in": 9}, {"clip": "<b>"}, {"clip": "<a>", "out": 5}]))),
+        ("one", "images", json!(["<a>", "<b>"]), json!(["<b>", "<a>"]), json!(["<b>"]), json!(["<b>"])),
+        // Where a clip begins and ends is one value.
+        ("cut", "timeline", cut(json!([{"clip": "<a>", "out": 100}])), cut(json!([{"clip": "<a>", "in": 50, "out": 100}])), cut(json!([{"clip": "<a>", "out": 40}])), cut(json!([{"clip": "<a>", "out": 40}]))),
+        ("one", "lora", loras(&["a", "b"]), json!([{"ref": "b", "strength": 0.4}]), of_the_page(&["a", "b", "c"]), json!([{"ref": "b", "strength": 0.4}, {"ref": "c", "strength": 1}])),
+        // Added by both.
+        ("one", "lora", json!(null), json!([{"ref": "a", "strength": 0.4}]), json!([{"ref": "a", "strength": 0.8}]), json!([{"ref": "a", "strength": 0.8}])),
+    ] {
+        let case = format!("{name}'s {field}: {was} to {theirs} and {mine}");
+        save(name, json!({"fields": {field: was}})).await;
+        let (_, heads) = read(name, field).await;
+        save(name, json!({"fields": {field: theirs}})).await;
+        for _ in 0..2 {
+            let said = save(name, json!({"fields": {field: mine}, "made_on": {field: heads}})).await;
+            let right = as_read(field, right.clone());
+            assert_eq!((&said["fields"][field], &read(name, field).await.0), (&right, &right), "{case}");
+        }
+        // Made on what it's at, on heads nobody has, or on none, it's what was sent.
+        for on in [read(name, field).await.1, nowhere.clone(), Value::Null] {
+            let body = if on.is_null() { json!({"fields": {field: mine}}) } else { json!({"fields": {field: mine}, "made_on": {field: on}}) };
+            save(name, body).await;
+            assert_eq!(read(name, field).await.0, as_read(field, mine.clone()), "{case}");
+            save(name, json!({"fields": {field: theirs}})).await;
+        }
+    }
+}
+
+/// Two computers each change the photos of one Character and sync: each photo keeps its own pin, what either took out is gone, and it can be
+/// saved. As two lists, two of three photos without pins taken out left one photo and two pins, and no save went through any more (cl-1687).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_computers_change_the_photos_of_a_character() {
+    let pin = |of: char| json!({"sha256": format!("sha256:{}", of.to_string().repeat(64))});
+    let hero = |photos: &[(&str, Value)]| {
+        let (raws, pins): (Vec<_>, Vec<_>) = photos.iter().cloned().unzip();
+        json!({"raws": raws, "rawPins": pins, "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]})
+    };
+    let (n1, n2, n3) = (("<n1>", Value::Null), ("<n2>", Value::Null), ("<n3>", Value::Null));
+    let (p1, p2, p3, p4) = (("<n1.1>", pin('a')), ("<n2.1>", pin('b')), ("<n3.2>", pin('c')), ("<n4.1>", pin('d')));
+    for (start, one, other, right) in [
+        (vec![n1.clone(), n2.clone(), n3.clone()], vec![n2.clone(), n3.clone()], vec![n1.clone(), n3.clone()], vec![n3.clone()]),
+        (vec![p1.clone(), n2.clone(), n3.clone()], vec![p1.clone(), n3.clone()], vec![p1.clone(), n2.clone()], vec![p1.clone()]),
+        (vec![n1.clone(), n2.clone(), p3.clone()], vec![n2.clone(), p3.clone()], vec![n1.clone(), n2.clone(), p3.clone(), p4.clone()], vec![n2.clone(), p3.clone(), p4.clone()]),
+        (vec![p1.clone(), p2.clone()], vec![p2.clone()], vec![p1.clone(), p2.clone(), p3.clone()], vec![p2.clone(), p3.clone()]),
+        (vec![n1.clone(), n2.clone()], vec![n1.clone(), n2.clone(), p3.clone()], vec![p4.clone(), n1.clone(), n2.clone()], vec![p4.clone(), n1.clone(), n2.clone(), p3.clone()]),
+    ] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.added("hero", "", json!({"node_kind": "image", "character": hero(&start)}).as_object().unwrap()).unwrap();
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        for (of, photos) in [(&a, &one), (&b, &other)] {
+            let (status, said) = ask("PATCH", of, "assets/hero", json!({"fields": {"character": hero(photos)}})).await;
+            assert_eq!(status, 200, "{said}");
+        }
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let right = crate::project::character::listed(hero(&right));
+        for of in [&a, &b] {
+            let is = names::opened(&of.1).written.get("hero").unwrap().get("character").cloned().unwrap();
+            assert_eq!(is, right);
+            let mut next = is.clone();
+            next["looks"][0]["prompt"] = json!("in the rain");
+            let (status, said) = ask("PATCH", of, "assets/hero", json!({"fields": {"character": next}})).await;
+            assert_eq!(status, 200, "{said}");
+        }
+    }
+}
+
+/// A photo is added, and the next edit puts another one in its place. Of the first edit nothing is left to take back, and Undo says so, for
+/// photos with pins and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_a_photo_that_is_gone_already_does_nothing() {
+    let hero = |photos: &[&str]| {
+        let pins: Vec<_> = photos.iter().map(|photo| if photo.contains('.') { json!({"sha256": format!("sha256:{}", "a".repeat(64))}) } else { Value::Null }).collect();
+        json!({"raws": photos, "rawPins": pins, "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]})
+    };
+    for [first, added, other] in [["<a>", "<x>", "<b>"], ["<a.1>", "<x.1>", "<b.1>"]] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.added("hero", "", json!({"node_kind": "image", "character": hero(&[first])}).as_object().unwrap()).unwrap();
+        });
+        let a = calcifer(&f, "ca", &f.a).await;
+        let mut edits = vec![];
+        for photos in [[first, added], [first, other]] {
+            let (status, said) = ask("PATCH", &a, "assets/hero", json!({"fields": {"character": hero(&photos)}})).await;
+            assert_eq!(status, 200, "{said}");
+            edits.push(history(&a).await.undo);
+        }
+        let (status, said) = ask("POST", &a, "history/undo", json!({"entry": edits[0]})).await;
+        assert!(status == 409 && said.contains("hero's character changed since"), "{status}: {said}");
+        assert_eq!(history(&a).await.undo, edits[1]);
+    }
+}
+
+/// Only the document keeps pins by photo: what a client sends so goes past the check of `rawPins`, and isn't taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_sends_no_pins_by_photo() {
+    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        written.added("hero", "", json!({"node_kind": "image", "character": {"raws": ["<n1.1>"], "looks": looks}}).as_object().unwrap()).unwrap();
+    });
+    let a = calcifer(&f, "ca", &f.a).await;
+    let mut sent = json!({"raws": ["<n1.1>"], "pins": {"<n1.1>": {"sha256": "nonsense"}}, "looks": looks});
+    for _ in 0..2 {
+        let (status, said) = ask("PATCH", &a, "assets/hero", json!({"fields": {"character": sent}})).await;
+        assert_eq!(status, 200, "{said}");
+        sent = names::opened(&a.1).written.get("hero").unwrap().get("character").cloned().unwrap();
+        assert_eq!(sent, json!({"raws": ["<n1.1>"], "looks": looks}));
+    }
+}
+
+/// Each computer adds a box of the same name and a photo of its own one to a Character, and one of the boxes is called anew as they sync. The
+/// photo goes with the new name, and so does its pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_follows_its_photo_to_a_new_name() {
+    let pin = json!({"sha256": format!("sha256:{}", "a".repeat(64))});
+    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        for hero in ["hero", "rival"] {
+            written.added(hero, "", json!({"node_kind": "image", "character": {"raws": [], "looks": looks}}).as_object().unwrap()).unwrap();
+        }
+    });
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let mut photos = vec![];
+    for (of, hero) in [(&a, "hero"), (&b, "rival")] {
+        let (status, said) = ask("POST", of, "assets", json!({"name": "photo", "tool": "", "fields": {"text": "x"}})).await;
+        assert!((200..300).contains(&status), "{said}");
+        photos.push((hero, names::opened(&of.1).written.get("photo").unwrap().id.clone()));
+        let (status, said) = ask("PATCH", of, &format!("assets/{hero}"), json!({"fields": {"character": {"raws": ["<photo.1>"], "rawPins": [pin], "looks": looks}}})).await;
+        assert_eq!(status, 200, "{said}");
+    }
+    for of in [&a, &b, &a] {
+        f.sync_open(&of.1, &of.0).await.unwrap();
+    }
+    for of in [&a, &b] {
+        let is = names::opened(&of.1).written;
+        let called = |id: &str| is.boxes.iter().find(|held| held.id == id).unwrap().name.clone();
+        assert_ne!(called(&photos[0].1), called(&photos[1].1));
+        for (hero, id) in &photos {
+            let hero = is.get(hero).unwrap().get("character").unwrap();
+            assert_eq!((&hero["raws"], &hero["rawPins"]), (&json!([format!("<{}.1>", called(id))]), &json!([pin])));
+        }
+    }
+}
+
+/// Which takes the cards show is the view of who sits here (cl-1711): no edit of the project, so nothing for Undo, and no other computer gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_cards_show_is_no_edit_and_stays_on_its_computer() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let (status, said) = ask("POST", &a, "assets", json!({"name": "note", "tool": "", "fields": {"text": "x"}})).await;
+    assert!((200..300).contains(&status), "{said}");
+    let project = async || (names::opened(&a.1).seq, ask("GET", &a, "history?limit=200", Value::Null).await.1);
+    let viewed = async |of: &Computer| serde_json::from_str::<Value>(&ask("GET", of, "view", Value::Null).await.1).unwrap()["viewed"].clone();
+    let before = project().await;
+    let (status, said) = ask("PATCH", &a, "view", json!({"viewed": ["a-take"]})).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(project().await, before);
+    for of in [&a, &b, &a] {
+        f.sync_open(&of.1, &of.0).await.unwrap();
+    }
+    assert!(names::opened(&b.1).written.get("note").is_some());
+    // The rest of the view is saved by itself, and leaves this as it is.
+    assert_eq!(ask("PATCH", &a, "view", json!({"selection": ["note"]})).await.0, 200);
+    assert_eq!((viewed(&a).await, viewed(&b).await), (json!(["a-take"]), json!([])));
 }

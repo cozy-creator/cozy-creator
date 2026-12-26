@@ -177,7 +177,7 @@ fn resolve_h3_entrypoint_alias(application: &str, entrypoint: &str) -> Option<&'
 }
 
 fn finalize_h3_hints(
-    req: MinimaxH3PreparedRequest,
+    mut req: MinimaxH3PreparedRequest,
     ctx: &TypedPrepareCtx<'_>,
 ) -> ModelResult<EntrypointPrepareHints> {
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
@@ -187,7 +187,14 @@ fn finalize_h3_hints(
         hints.set_feature("residency_mode", mode.clone());
     }
 
-    hints.geometry = Some(req.denoise_geometry());
+    let geometry = req.denoise_geometry(ctx.meta.profile);
+    let counted = geometry.sequence_tokens;
+    match &mut req {
+        MinimaxH3PreparedRequest::Standard(r) => r.counted_tokens = counted,
+        MinimaxH3PreparedRequest::Upscale(r) => r.counted_tokens = counted,
+        MinimaxH3PreparedRequest::Orbit(r) => r.counted_tokens = counted,
+    }
+    hints.geometry = Some(geometry);
     hints.variant_override = match &req {
         MinimaxH3PreparedRequest::Standard(r) => Some(minimax_h3_active_variant_name(
             &ctx.meta.variant_name,
@@ -447,6 +454,19 @@ mod tests {
     use crate::plates::PlateMode;
     use crate::plugin_video_req::MediaSource;
     use crate::upscale::UpscaleResolution;
+
+    /// Cozy keeps and passes on only the outputs an interface declares, and these latents only as `latents`.
+    #[test]
+    fn latents_are_handed_out_as_every_interface_declares_them() {
+        for function in ["generate", "edit", "retake", "fl2va_segment", "ref2va_segment"] {
+            let entrypoint = cozy_model_catalog::models::minimax_h3::SPEC.entrypoint(function).unwrap();
+            let result: serde_json::Value = serde_json::from_str(entrypoint.result_json.unwrap()).unwrap();
+            let declared = result["fields"].as_array().unwrap().iter()
+                .find(|field| field["name"] == crate::plugin_video_exec::H3_LATENTS_OUTPUT)
+                .unwrap_or_else(|| panic!("{function} declares no {}", crate::plugin_video_exec::H3_LATENTS_OUTPUT));
+            assert!(declared["type"].to_string().contains("asset"), "{function}: {declared}");
+        }
+    }
 
     #[test]
     fn all_three_minimax_h3_packages_register_cleanly_with_valid_schema_hashes() {

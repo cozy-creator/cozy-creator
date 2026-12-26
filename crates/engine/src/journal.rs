@@ -617,8 +617,19 @@ fn said(models: &[String]) -> String {
 
 impl ProgressSnapshot {
     pub(crate) fn overlay(&self, record: &mut Execution) -> bool {
-        if self.revision <= record.revision || self.completed_units < record.completed_units {
+        if self.completed_units < record.completed_units {
             return false;
+        }
+        if self.revision <= record.revision {
+            // The record has changed since: its width, its needs, a fetch that ended. That takes back nothing a run at work has said.
+            let at_work = matches!(record.state, State::Starting | State::Running) && self.waiting.is_none();
+            let new = self.completed_units > record.completed_units || !self.detail.is_empty() && record.progress.as_ref() != Some(&self.detail);
+            if at_work && new {
+                record.completed_units = self.completed_units;
+                record.progress = Some(self.detail.clone()).filter(|detail| !detail.is_empty()).or(record.progress.take());
+                record.progress_at_ms = self.at_ms;
+            }
+            return at_work && new;
         }
         record.completed_units = self.completed_units;
         if !self.detail.is_empty() {
@@ -925,8 +936,6 @@ impl InstallationRows {
                 Ok(body) => body,
                 Err(error) => {
                     tracing::warn!(
-                        actor = %actor,
-                        alias = %alias,
                         error = crate::private_io::kind(&error),
                         "skipping undecodable cached installation row"
                     );
@@ -1108,6 +1117,10 @@ fn reopened(connection: &Connection) -> io::Result<()> {
 fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
 }
+
+/// The tables with rows in a project's name (`private_io::resource_key`), and the column that has it.
+const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
+    ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
 
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`): those of a step that failed or that nobody waited for too.
@@ -1571,8 +1584,7 @@ impl Journal {
         for id in ids {
             delete_execution(&tx, id)?;
         }
-        for (table, column) in [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
-            ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")] {
+        for (table, column) in KEYED {
             tx.execute(&format!("DELETE FROM {table} WHERE substr({column},1,length(?1))=?1"), [&prefix]).map_err(db_error)?;
         }
         for sha256 in &digests {
@@ -1591,7 +1603,7 @@ impl Journal {
         Ok(())
     }
 
-    /// Every project with runs journaled here, and the folders it ran in (its views' roots), or their digests (`private_io::unplaced`).
+    /// Every project this names, with the folders of its runs here, if any (its views' roots), or their digests (`private_io::unplaced`).
     pub(crate) fn project_roots(&self) -> io::Result<std::collections::BTreeMap<String, std::collections::BTreeSet<std::path::PathBuf>>> {
         let mut statement = self.connection.prepare("SELECT DISTINCT json_extract(invocation,'$.local_private.project_id'), json_extract(invocation,'$.local_private.view_root')
             FROM executions WHERE json_extract(invocation,'$.local_private.project_id') IS NOT NULL").map_err(db_error)?;
@@ -1600,6 +1612,12 @@ impl Journal {
         for row in rows {
             let (project, root) = row.map_err(db_error)?;
             projects.entry(project).or_default().extend(root.map(std::path::PathBuf::from));
+        }
+        for (table, column) in KEYED {
+            let mut statement = self.connection.prepare(&format!("SELECT DISTINCT {column} FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'")).map_err(db_error)?;
+            for key in statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)? {
+                if let Some(project) = crate::private_io::keyed_by(&key.map_err(db_error)?) { projects.entry(project.to_owned()).or_default(); }
+            }
         }
         Ok(projects)
     }
@@ -1774,8 +1792,6 @@ impl Journal {
                 Err(error) if private_journal::lacks(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(
-                        actor = %record.actor,
-                        alias = %record.alias,
                         error = crate::private_io::kind(&error),
                         "overwriting undecodable cached installation row"
                     );
@@ -2101,7 +2117,6 @@ impl Journal {
                     Err(error) if private_journal::lacks(&error) => continue,
                     Err(error) => {
                         tracing::warn!(
-                            actor = %real,
                             position,
                             error = crate::private_io::kind(&error),
                             "skipping undecodable cached warm set row"
@@ -2127,9 +2142,6 @@ impl Journal {
                 Err(error) if private_journal::lacks(&error) => {}
                 Err(error) => {
                     tracing::warn!(
-                        actor = %actor,
-                        installation = %installation,
-                        preparation = %id,
                         error = crate::private_io::kind(&error),
                         "skipping undecodable cached preparation row"
                     );
@@ -2168,8 +2180,6 @@ impl Journal {
                 Err(error) if private_journal::lacks(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(
-                        actor = %record.actor,
-                        preparation = %record.id,
                         error = crate::private_io::kind(&error),
                         "overwriting undecodable cached preparation row"
                     );
@@ -2217,8 +2227,6 @@ impl Journal {
             Err(error) if private_journal::lacks(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(
-                    actor = %actor,
-                    owner = %owner,
                     error = crate::private_io::kind(&error),
                     "overwriting undecodable cached native output row"
                 );

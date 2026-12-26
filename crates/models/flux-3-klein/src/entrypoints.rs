@@ -22,10 +22,10 @@ use strassen_components::vae::autoencoder_kl_net::{
     mount_autoencoder_kl_slot,
 };
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
-    is_pure_outpaint,
+    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
+    is_pure_outpaint, outpaint_paste_allowed, patch_places, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
@@ -44,7 +44,7 @@ use strassen_model::{
     ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
-    preserve_outpaint_rgba8, resolve_prepared_or, validate_ref_grids_tokens,
+    resolve_prepared_or, validate_ref_grids_tokens,
 };
 
 use crate::config::{
@@ -80,12 +80,8 @@ pub fn flux3_klein_taps() -> Taps {
     Taps::new((4u32..=32).step_by(4).map(hf_hidden_state_to_tap).collect(), LayerPack::Concat)
 }
 
-/// Empirically proven FLUX.3 Klein outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// `EdgeSmear` padded canvas anchored all 4 geometries without literal bars/picture-frames,
-/// paired with `LatentEarly` to eliminate studio-backdrop pixel-paste halos.
-pub const FLUX3_KLEIN_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::EdgeSmear,
-};
+/// What the VAE sees beside the source. The model gets the source's patches alone: any filling it may repeat (cr-629).
+pub const FLUX3_KLEIN_OUTPAINT_FILL: OutpaintFill = OutpaintFill::EdgeSmear;
 pub const FLUX3_KLEIN_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
 
 pub fn flux3_klein_latent_noise_spec(
@@ -109,7 +105,7 @@ fn klein_ref_prep_policy(
         op_prefix: "flux3_klein",
         vae_in_channels,
         patch_px,
-        outpaint_fill: FLUX3_KLEIN_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+        outpaint_fill: FLUX3_KLEIN_OUTPAINT_FILL,
         outpaint_blend: if allow_interior_preserve {
             FLUX3_KLEIN_OUTPAINT_BLEND
         } else {
@@ -317,8 +313,8 @@ impl Default for KleinPrefixOptPolicy {
 }
 
 impl KleinPrefixOptPolicy {
-    /// Derive the default FLUX.3 Klein policy for `profile`: `Exact` is unpruned and uncached, `Quality` prunes references conservatively,
-    /// `Fast` by default, `Aggressive` aggressively. Where [`KEEPS_KV`], all three keep K and V from Step 4 on, not earlier: taken in the first
+    /// Derive the default FLUX.3 Klein policy for `profile`: `Exact` is unpruned and uncached, `Quality` unpruned, `Fast` prunes
+    /// references by default, `Aggressive` aggressively. Where [`KEEPS_KV`], all three keep K and V from Step 4 on, not earlier: taken in the first
     /// step, a woman was in the picture twice. `Quality` refreshes them once at `total_steps / 2`, `Fast` at `total_steps / 3`.
     pub fn for_profile(profile: InferenceProfile) -> Self {
         let spatial_prune = SpatialRefPruneConfig::for_profile(profile);
@@ -450,12 +446,16 @@ fn flux3_klein_kv_cache_place(
     })
 }
 
+/// `source`: the patches of the first reference that the picture to extend fills. The model gets those alone, each at its place on the
+/// canvas (cr-629): what fills the rest for the VAE it would repeat.
 async fn maybe_compress_klein_ref_latents<'r>(
     req: &mut Request<'r>,
     mut ref_tensors: Vec<Tensor<'r>>,
     ref_grids: &[(u32, u32)],
+    rgb_guides: Option<&[SpatialRgbGuide]>,
     cond_in_ch: usize,
     protect_first_ref: bool,
+    source: Option<(u32, u32, u32, u32)>,
     prune_cfg: Option<&SpatialRefPruneConfig>,
 ) -> Result<(
     Vec<Tensor<'r>>,
@@ -463,28 +463,48 @@ async fn maybe_compress_klein_ref_latents<'r>(
     SpatialRefPruneStats,
 )> {
     let mut stats = SpatialRefPruneStats::default();
-    let Some(cfg) = prune_cfg else {
-        return Ok((ref_tensors, None, stats));
-    };
     if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
         return Ok((ref_tensors, None, stats));
     }
-    let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(ref_tensors.len());
-    let mut any_compressed = false;
+    if let Some(gs) = rgb_guides
+        && gs.len() != ref_tensors.len()
+    {
+        return Err(AuthorError::InvalidOp {
+            op: "flux3_klein::spatial_prune".into(),
+            detail: format!("rgb_guides len ({}) != ref_tensors len ({})", gs.len(), ref_tensors.len()),
+        });
+    }
+    let mut coords_per_ref: Vec<CompressedRefCoords> = vec![None; ref_tensors.len()];
+    if let Some(rect) = source {
+        let (grid_rows, grid_cols) = (ref_grids[0].0 as usize, ref_grids[0].1 as usize);
+        let (col, row, cols, rows) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
+        ref_tensors[0] = req
+            .compute(&ref_tensors[0], |ops, x| {
+                let rows_only = ops.slice(ops.reshape(x, [grid_rows, grid_cols, cond_in_ch])?, 0, row, rows)?;
+                ops.reshape(ops.slice(rows_only, 1, col, cols)?, [rows * cols, cond_in_ch])
+            })
+            .await?;
+        coords_per_ref[0] = Some(patch_places(rect));
+    }
+    let Some(cfg) = prune_cfg else {
+        return Ok((ref_tensors, source.map(|_| coords_per_ref), stats));
+    };
+    // A lone reference is mostly the picture to change, whether or not the request says so.
+    let protect_first_ref = protect_first_ref || ref_tensors.len() == 1;
     for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
         let orig_tokens = (rh as usize) * (rw as usize);
         if idx == 0 && protect_first_ref {
-            stats.record_uncompressed(orig_tokens);
-            coords_per_ref.push(None);
+            stats.record_uncompressed(coords_per_ref[0].as_ref().map_or(orig_tokens, Vec::len));
             continue;
         }
         let lat_f32 = req.readback(ref_t).await?.to_f32()?;
-        let res = compress_spatial_ref_tokens(
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
             &lat_f32,
             rh as usize,
             rw as usize,
             cond_in_ch,
             None,
+            rgb_guides.map(|gs| &gs[idx]),
             cfg,
         )
         .map_err(|e| AuthorError::InvalidOp {
@@ -498,13 +518,11 @@ async fn maybe_compress_klein_ref_latents<'r>(
                 ref_t.dtype(),
             )?;
             *ref_t = req.import(compressed_ht).await?;
-            coords_per_ref.push(Some(res.coords_yx));
-            any_compressed = true;
-        } else {
-            coords_per_ref.push(None);
+            coords_per_ref[idx] = Some(res.coords_yx);
         }
     }
-    Ok((ref_tensors, any_compressed.then_some(coords_per_ref), stats))
+    let any = coords_per_ref.iter().any(Option::is_some);
+    Ok((ref_tensors, any.then_some(coords_per_ref), stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1445,6 +1463,7 @@ async fn run_klein_entrypoint<'r>(
             ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
         }
         let mut ref_grids = prep_refs.grids;
+        let mut ref_rgb_guides = prep_refs.rgb_guides;
         let primary_ref_latent = ref_tensors
             .first()
             .zip(ref_grids.first())
@@ -1480,30 +1499,51 @@ async fn run_klein_entrypoint<'r>(
             if is_single_upscale_canvas {
                 ref_tensors.push(encoded_canvas.clone());
                 ref_grids.push((rows, cols));
+                ref_rgb_guides.push(
+                    SpatialRgbGuide::from_rgba8_for_vae(
+                        &canvas_rgba,
+                        layout.width as usize,
+                        layout.height as usize,
+                        vae_cfg.in_channels,
+                        rows as usize,
+                        cols as usize,
+                    )
+                    .map_err(|e| AuthorError::InvalidOp {
+                        op: "flux3_klein::rgb_guide_init".into(),
+                        detail: e.to_string(),
+                    })?,
+                );
             }
             if layout.denoise < 1.0 {
                 start_latent = Some(encoded_canvas);
             }
         }
 
-        let protect_first_ref = interior_preserve || layout.upscale;
+        let protect_first_ref =
+            layout.has_edit_target || layout.edit_frame.is_some() || interior_preserve || layout.upscale;
+        let source = prep_refs.overlap_tok_rect.filter(|_| interior_preserve && ref_grids.first() == Some(&(rows, cols)));
         let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
             req,
             ref_tensors,
             &ref_grids,
+            Some(&ref_rgb_guides),
             cfg.cond_in_channels,
             protect_first_ref,
+            source,
             policy.spatial_prune.as_ref(),
         )
         .await?;
-        if spatial_stats.refs_compressed > 0 {
+        if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
+            let kept_ratio = spatial_stats.tokens_after as f64 / spatial_stats.tokens_before as f64;
             tracing::info!(
                 refs_compressed = spatial_stats.refs_compressed,
                 tokens_before = spatial_stats.tokens_before,
                 tokens_after = spatial_stats.tokens_after,
+                kept_ratio = format_args!("{kept_ratio:.4}"),
                 full_res = spatial_stats.full_res_tokens,
                 pooled_2x2 = spatial_stats.pooled_2x2_tokens,
                 dropped_uniform = spatial_stats.dropped_uniform_tokens,
+                rgb_guided = !ref_rgb_guides.is_empty(),
                 "FLUX.3 Klein spatial reference token compression complete"
             );
         }
@@ -1804,20 +1844,20 @@ async fn run_klein_entrypoint<'r>(
     )
     .await?;
     let rgb_host = req.readback(&rgb_dev).await?;
-    let rgba_full = decoded_host_tensor_to_rgba8(
+    let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let rgba_full = if !layout.upscale
-        && !layout.references.is_empty()
-        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs)
+    if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
+        (&outpaint_mask, &raw_edit_source, &layout.edit_frame, layout.references.first())
     {
-        preserve_outpaint_rgba8(
-            rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
-            raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
-        )?
-    } else {
-        rgba_full
-    };
+        let paste = outpaint_paste_allowed(
+            Some(mask), frame, source.src_width, source.src_height, layout.width, layout.height,
+        );
+        paste_original_rgba8(&mut rgba_full, canvas, mask, paste).map_err(|e| AuthorError::InvalidOp {
+            op: "flux3_klein::paste_original".into(),
+            detail: e.to_string(),
+        })?;
+    }
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(
@@ -1905,14 +1945,14 @@ fn build_klein_layout(
         .unwrap_or(if spec.common.upscale { FLUX3_UPSCALE_DEFAULT_DENOISE } else { 1.0 });
     let has_placed_refs = boxes_vec.iter().any(Option::is_some);
     let has_edit_target = !spec.common.upscale && has_edit && !ref_media.is_empty();
-    let effective_prompt = resolve_flux3_effective_prompt(
+    let mut effective_prompt = resolve_flux3_effective_prompt(
         &spec.common.prompt.text, &boxes_vec, !ref_media.is_empty(), &spec.regions,
     );
     let is_single_upscale_canvas = spec.common.upscale && ref_media.is_empty() && spec.common.init_image.is_some();
     let total_cond_refs = ref_media.len() + usize::from(is_single_upscale_canvas);
 
     let interior_preserve = !spec.common.upscale
-        && is_pure_outpaint(spec.common.edit_frame, &effective_prompt, total_cond_refs);
+        && settle_pure_outpaint(&mut spec.common.edit_frame, &mut effective_prompt, total_cond_refs, "image 1");
     let mut planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "FLUX.3 Klein", ref_id_prefix: "klein_ref", init_id_prefix: "klein_init",
@@ -2548,11 +2588,11 @@ mod tests {
         assert_eq!(mask[32 * 128 + 64], 0, "center source overlap must be 0");
         // Under `cl-1463` + `cr-584`:
         // - Workflow (1) single-ref pure outpaint (`preserve_interior: true` or blank prompt) uses
-        //   rectified-flow `LatentEarly` (`overlap_tok_rect`) instead of pixel paste (`edit_source`).
+        //   rectified-flow `LatentEarly` (`overlap_tok_rect`), and gets the original back at the end (`edit_source`, `cr-629`).
         // - Workflow (2) multi-ref edits AND prompt-driven edits (`preserve_interior: false`)
         //   disable BOTH `LatentEarly` and `PixelPaste` and keep reference 0 cleanly unpadded.
         assert_eq!(prep_out.overlap_tok_rect, Some((2, 0, 4, 4)));
-        assert!(prep_out.edit_source.is_none(), "single-ref LatentEarly must not double-apply edit_preserve");
+        assert!(prep_out.edit_source.is_some());
         let mut blank_prompt_layout = test_layout.clone();
         blank_prompt_layout.effective_prompt = String::new();
         let prep_blank = prepare_klein_reference_rgba(
@@ -2636,6 +2676,42 @@ mod tests {
         let dec_4ch = decoded_host_tensor_to_rgba8(&ht_4ch, 4, prep_alpha.width, prep_alpha.height, "test::4ch_dec").unwrap();
         let right_4ch = &dec_4ch[(((prep_alpha.height / 2) * prep_alpha.width + prep_alpha.width - 4) * 4) as usize..][..4];
         assert_eq!(right_4ch[3], 0, "4-ch AlphaVAE boundary must preserve alpha=0: {right_4ch:?}");
+    }
+
+    /// Of a canvas of 4×6 patches an extended picture gives the model the source's 2×3 alone, each with its place on the canvas (cr-629). None
+    /// is thinned out, though a flat wall is just what the thinning drops.
+    #[test]
+    fn an_extended_picture_gives_the_model_the_sources_patches_alone() {
+        use strassen::author::CheckpointWeightStore;
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+        for prune in [None, Some(SpatialRefPruneConfig::conservative())] {
+            let mut harness = LocalRunHarness::new();
+            let store = Arc::new(CheckpointWeightStore::new());
+            let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store).unwrap();
+            let mut env = harness.env();
+            let (first, places) = host
+                .run_request(&mut env, 1, move |req| {
+                    Box::pin(async move {
+                        let canvas: Vec<f32> = (0..24).flat_map(|patch| [patch as f32, 1.0]).collect();
+                        let refs = vec![
+                            req.import(HostTensor::from_f32(&canvas, [24, 2])?).await?,
+                            req.import(HostTensor::from_f32(&[2.0; 8], [4, 2])?).await?,
+                        ];
+                        let wall = |rows: usize, cols: usize| {
+                            SpatialRgbGuide::from_rgb8(&vec![255u8; rows * cols * 16 * 16 * 3], cols * 16, rows * 16, rows, cols).unwrap()
+                        };
+                        let (refs, places, _) = maybe_compress_klein_ref_latents(
+                            req, refs, &[(4, 6), (2, 2)], Some(&[wall(4, 6), wall(2, 2)]), 2, true, Some((1, 1, 3, 2)), prune.as_ref(),
+                        )
+                        .await?;
+                        Ok((req.readback(&refs[0]).await?.to_f32()?, places.unwrap()))
+                    })
+                })
+                .unwrap();
+            assert_eq!(first, [7.0, 1.0, 8.0, 1.0, 9.0, 1.0, 13.0, 1.0, 14.0, 1.0, 15.0, 1.0]);
+            assert_eq!(places[0].as_deref(), Some(&[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0), (2.0, 1.0), (2.0, 2.0), (2.0, 3.0)][..]));
+        }
     }
 
     #[test]
@@ -2765,7 +2841,7 @@ mod tests {
         assert!(dec3.len() == 8 * 8 * 4 && dec3.chunks_exact(4).all(|px| px == [191, 64, 128, 255]));
 
         // 2. 4-channel AlphaVAE: encodes [1, 4, H, W] natively (alpha alters encoded tokens),
-        //    decodes native 4-ch RGBA with A=64, and `preserve_outpaint_rgba8` keeps A=64 intact.
+        //    decodes native 4-ch RGBA with A=64, and only opaque pixels of the original go back into it.
         let rgba_half_alpha: Vec<u8> = (0..8)
             .flat_map(|_| (0..8).flat_map(|x| [240u8, 20, 20, if x < 4 { 255 } else { 0 }]))
             .collect();
@@ -2777,11 +2853,11 @@ mod tests {
         assert_ne!(toks_a, toks_o, "4-ch AlphaVAE must encode alpha channel into latents");
         assert!(dec4.len() == 8 * 8 * 4 && dec4.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
         let edit_src = SourceImage::rgba8(8, 8, rgba_half_alpha).unwrap();
-        let preserved = preserve_outpaint_rgba8(
-            dec4, 8, 8, Some(&vec![0u8; 8 * 8]), Some(&edit_src), "flux3_klein::edit_preserve",
-        )
-        .unwrap();
-        assert!(preserved.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
+        let mut pasted = dec4;
+        paste_original_rgba8(&mut pasted, &edit_src, &[0u8; 8 * 8], true).unwrap();
+        for (i, px) in pasted.chunks_exact(4).enumerate() {
+            assert_eq!(px, [240, 20, 20, if i % 8 < 4 { 255 } else { 64 }]);
+        }
     }
 
     #[test]
@@ -3005,7 +3081,7 @@ mod tests {
         );
         let quality = KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality);
         assert!(
-            quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
+            quality.spatial_prune.is_none()
                 && quality.kv_warmup_steps == 4
                 && quality.kv_refresh_schedule == KleinKvRefreshSchedule::Half
                 && quality.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS

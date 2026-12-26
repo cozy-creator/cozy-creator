@@ -154,6 +154,8 @@ pub(crate) struct Extra {
     pub answer: Option<(String, Said)>,
     /// `meta` rows set, or with none gone.
     pub meta: Vec<(String, Option<String>)>,
+    /// Texts that what's written takes the place of.
+    pub beside: Vec<crdt::Lost>,
     /// Whose tools mark which fields are prose (`crdt::Prose`).
     pub packages: Option<Arc<PackagesStore>>,
 }
@@ -420,6 +422,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
     conn.execute_batch(super::journal::WORDS).map_err(e)?;
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
+    conn.execute_batch(super::journal::RESPONSES).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
@@ -808,7 +811,9 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
     }
     let mut fields: HashMap<String, Vec<(String, serde_json::Value)>> = HashMap::new();
     for row in read(FIELDS, "SELECT box, ord, field, value FROM fields ORDER BY box, ord")? {
-        fields.entry(text(&row[0])?).or_default().push((text(&row[2])?, value(&row[3])?));
+        let (name, held) = (text(&row[2])?, value(&row[3])?);
+        let held = if name == "character" { super::character::listed(held) } else { held };
+        fields.entry(text(&row[0])?).or_default().push((name, held));
     }
     let mut boxes = Vec::new();
     for row in read(BOXES, "SELECT key, name, ord, id FROM boxes ORDER BY ord")? {
@@ -1062,6 +1067,9 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     ops.extend(extra.ops.iter().cloned());
     doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
+    if !extra.beside.is_empty() {
+        doc.keep_beside(&extra.beside)?;
+    }
     if doc.doc.get_heads() != old_heads {
         // A fresh staged store's first populated document is its full baseline, not
         // a large change tail on the empty initializer. Normal edits stay incremental.
@@ -1619,7 +1627,7 @@ pub(super) fn apply_synced_merge(
         false
     };
     let parted = doc.settle_names(&sides)?;
-    let settled = doc.part_words(&sides)? || parted.is_some();
+    let settled = doc.settle_texts(&sides)? || parted.is_some();
     let after = doc.names();
     let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
     // A box whose name another has now: what mentions it is worth a look.

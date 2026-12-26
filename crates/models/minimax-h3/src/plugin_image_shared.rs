@@ -600,7 +600,7 @@ impl H3ImageKvPolicy {
 
 /// Verify that the conditioning reference span `U = [p_len..p_len + u_len)` is cleanly aligned
 /// to segment boundaries and uses strictly step-invariant AdaLN timesteps across
-/// `start_step..num_steps` (matching `runner.rs:1428-1444`). Text tokens `P = [0..p_len)` use
+/// `start_step..num_steps`. Text tokens `P = [0..p_len)` use
 /// step-varying `AdaLN(ts[s_idx])` and are NEVER cached.
 fn h3_cond_span_is_step_invariant(
     segments: &[H3PackedSegment],
@@ -755,7 +755,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     let cfg = params.dit_cfg;
     let (h_dim, patch_dim) = (cfg.hidden_size as usize, cfg.video_patch_dim() as usize);
     let num_steps = params.step_slot_timesteps.len();
-    // Keep step-varying text `P = [0..p_len)` LIVE on every step (matching `runner.rs:1430-1444`);
+    // Keep step-varying text `P = [0..p_len)` LIVE on every step;
     // cache ONLY strictly step-invariant conditioning reference tokens `U = [p_len..u_end)`!
     let p_len = params.text_len;
     let u_len = params.cond_len;
@@ -854,7 +854,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
 
     // If memory runs out mid-step after placement, drop the cache cleanly and finish with whole
-    // steps (retrying a failed reuse step as a whole step, matching `runner.rs` `cr-595`).
+    // steps (retrying a failed reuse step as a whole step, `cr-595`).
     let give_up = |cache: &mut KvCache<'r>, s_idx: usize, err: AuthorError| {
         if !err.is_oom() {
             return Err(err);
@@ -943,7 +943,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
             },
             total_steps: num_steps,
             global_seq_len: params.total_tokens,
-            // Always keep `protected_prefix = p_len` (matching `runner.rs:2011`) so Sol sink
+            // Always keep `protected_prefix = p_len` so Sol sink
             // protection stays exact across both Capture and Reuse when sparse attention is on.
             protected_prefix: p_len,
             attn_policy: params.attn_policy.clone(),
@@ -2647,34 +2647,61 @@ mod tests {
         }
         let ref_noise: Vec<f32> = (0..ref_lat.len()).map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1).collect();
         let target_init = vec![0.25_f32; H3_IMAGE_LATENT_CHANNELS * 4 * 4];
-        let cons = SpatialRefPruneConfig::for_profile(InferenceProfile::Quality).unwrap();
-        let pruned = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            false,
-        )
-        .unwrap();
-        assert!(pruned.cond_row_count < 144, "expected white-canvas compression, got {}", pruned.cond_row_count);
+        let cons = SpatialRefPruneConfig::conservative();
+        let pack = |refs: usize, latents: &[f32], guide: Option<&SpatialRgbGuide>, protect_first_ref: bool| {
+            pack_h3_image_condition_and_target_latents_with_prune(
+                &vec![(rh, rw, latents); refs],
+                &vec![(rh, rw, ref_noise.as_slice()); refs],
+                &target_init,
+                4,
+                4,
+                H3_IMAGE_NOISE_AUG,
+                Some(&cons),
+                guide.map(|g| vec![g.clone(); refs]).as_deref(),
+                protect_first_ref,
+            )
+            .unwrap()
+        };
+        let pruned = pack(2, &ref_lat, None, false);
+        assert!(pruned.cond_row_count < 288, "expected white-canvas compression, got {}", pruned.cond_row_count);
         assert!(pruned.ref_compressed_coords.is_some());
-        let protected = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            true,
-        )
-        .unwrap();
-        assert_eq!(protected.cond_row_count, 144, "protect_first_ref must keep ref 0 100% uncompressed");
-        assert!(protected.ref_compressed_coords.is_none());
+        let protected = pack(2, &ref_lat, None, true);
+        assert_eq!(protected.cond_row_count, 144 + pruned.cond_row_count / 2, "protect_first_ref must keep ref 0 100% uncompressed");
         assert_eq!(pruned.target_rows, protected.target_rows);
+
+        // 2a. RGB-guided H3 packing compresses noisy unit-variance VAE latents cleanly over a
+        //     2×2-patched `(rh/2 × rw/2 = 12×12)` grid while preserving exact mixed 1×1 vectors!
+        let noisy_ref_lat: Vec<f32> = (0..ref_lat.len())
+            .map(|i| ((((i.wrapping_mul(1_103_515_245).wrapping_add(12345)) >> 8) & 0xff) as f32 / 128.0) - 1.0)
+            .collect();
+        let (img_h, img_w) = (12 * 16usize, 12 * 16usize);
+        let mut sheet_rgb = vec![255u8; img_w * img_h * 3];
+        for py in 0..img_h {
+            let gy = py / 16;
+            for px in 0..img_w {
+                let gx = px / 16;
+                if (4..8).contains(&gy) && (4..8).contains(&gx) {
+                    let off = (py * img_w + px) * 3;
+                    let stripe = ((px + py) % 4) < 2;
+                    sheet_rgb[off] = if stripe { 200 } else { 30 };
+                    sheet_rgb[off + 1] = if stripe { 120 } else { 40 };
+                    sheet_rgb[off + 2] = if stripe { 80 } else { 150 };
+                }
+            }
+        }
+        let rgb_guide = SpatialRgbGuide::from_rgb8(&sheet_rgb, img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
+        assert_eq!(pack(2, &noisy_ref_lat, None, false).cond_row_count, 288, "noisy VAE latents alone must drop 0");
+        let noisy_rgb_guided = pack(2, &noisy_ref_lat, Some(&rgb_guide), false);
+        assert!(
+            noisy_rgb_guided.cond_row_count < 160,
+            "RGB-guided H3 packing must compress white margins on noisy latents, got {}",
+            noisy_rgb_guided.cond_row_count
+        );
+        assert!(noisy_rgb_guided.ref_compressed_coords.is_some());
+        assert_eq!(noisy_rgb_guided.target_rows, protected.target_rows);
+        let lone = pack(1, &noisy_ref_lat, Some(&rgb_guide), false);
+        assert_eq!(lone.cond_row_count, 144, "a lone reference stays whole");
+        assert!(lone.ref_compressed_coords.is_none());
 
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,

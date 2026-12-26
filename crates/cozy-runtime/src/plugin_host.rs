@@ -51,7 +51,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
-    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta,
+    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta, send_text_end,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1130,6 +1130,14 @@ impl<'a> IpcRunProgressSink<'a> {
         }
     }
 
+    /// Its last word is out.
+    fn on_text_end(&mut self, output: &str) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        self.io_error = send_text_end(&mut self.writer, &self.request_id, output).err();
+    }
+
     pub fn take_io_error(&mut self) -> Option<std::io::Error> {
         self.io_error.take()
     }
@@ -1540,6 +1548,7 @@ impl PluginHost {
             residency_mode: meta.residency_mode.clone(),
             single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
             encode_only: meta.encode_only,
+            profile: crate::pinned_profile(obj)?,
         };
         let (boundary_state, mut hints) = pkg
             .begin_prepare(effective_entrypoint, sanitized.clone(), &prepare_meta)
@@ -2115,6 +2124,9 @@ impl PluginHost {
                         chunk,
                     );
                 });
+                if stream_res.is_ok() {
+                    progress_sink.on_text_end(&text_output_field);
+                }
                 let io_err = progress_sink.take_io_error();
                 if let Some(io_err) = io_err {
                     return Err(Error::Io(io_err));
@@ -2493,6 +2505,7 @@ impl PluginHost {
                                     .insert("caller_adapters".into(), Value::Array(callers));
                             }
                             run_warnings = std::mem::take(&mut outcome.meta.warnings);
+                            run_warnings.extend(undeclared_outputs(spec, &call.entrypoint, &outcome.emitted_sidecars));
                             let peak = outcome
                                 .meta
                                 .peak_vram_bytes
@@ -2672,6 +2685,24 @@ fn insert_primary_binding_weights(
     );
     load_weights.insert_checkpoint("model", Arc::clone(active_dit), active_model_comp);
     load_weights.insert_checkpoint("primary", Arc::clone(&bind.primary_checkpoint), primary_comp);
+}
+
+/// A warning for each file beside the main output that `entrypoint`'s interface doesn't name: nothing that reads the
+/// interface can keep it or pass it on.
+fn undeclared_outputs(
+    spec: &cozy_plugin_spec::ModelSpec,
+    entrypoint: &str,
+    emitted: &[EmittedSidecar],
+) -> Vec<Value> {
+    let result = spec.entrypoint(entrypoint).and_then(|ep| serde_json::from_str::<Value>(ep.result_json?).ok());
+    let declares = |name: &str| result.as_ref().and_then(|result| result["fields"].as_array())
+        .is_some_and(|fields| fields.iter().any(|field| field["name"] == name));
+    emitted.iter().filter(|file| !declares(&file.output_id))
+        .map(|file| serde_json::json!({
+            "field": file.output_id, "kind": "warn", "requested": "", "applied": "", "source": "runtime",
+            "reason": format!("{}/{entrypoint} made `{}`, which its interface doesn't name, so it isn't kept", spec.id, file.output_id),
+        }))
+        .collect()
 }
 
 fn convert_entrypoint_output(
@@ -2940,8 +2971,38 @@ mod tests {
         req.image_from_host(img, &ImageEncode::png()).await
     }
 
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "film", summary = "Writes a video of 12 frames with the encoder it is given")]
+    struct FilmInputs {
+        encoder: String,
+    }
+
+    #[entrypoint(package = "_/synthetic-migrated")]
+    async fn film(req: &mut Request<'_>, args: FilmInputs) -> strassen::AuthorResult<Image> {
+        use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
+        let FilmInputsFields { encoder } = args.into_fields();
+        let mut config = Mp4StreamWriterConfig::new(format!("{encoder}.mp4"), 256, 256);
+        config.ffmpeg_bin = Some(encoder.into());
+        let mut writer = Mp4StreamWriter::start(config, None).unwrap();
+        writer.push_rgb8_chunk_owned(vec![0; 256 * 256 * 3 * 12], 12).unwrap();
+        writer.finish().unwrap();
+        req.image_from_host(HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?, &ImageEncode::png()).await
+    }
+
+    #[test]
+    fn a_file_the_interface_does_not_name_is_said() {
+        let made = |output_id: &str| EmittedSidecar {
+            output_id: output_id.into(), ref_name: String::new(), spool_filename: String::new(),
+            kind: "tensor".into(), media_type: String::new(), bytes: vec![], extra_fields: Default::default(),
+        };
+        let h3 = &cozy_model_catalog::models::minimax_h3::SPEC;
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents")]), Vec::<Value>::new());
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents"), made("av_context")])[0]["field"], "av_context");
+        assert_eq!(undeclared_outputs(&TEST_SPEC, "generate", &[made("latents")]).len(), 1);
+    }
+
     const TEST_ENTRYPOINTS: &[cozy_plugin_spec::EntrypointSpec] =
-        &[entrypoint_spec::<SyntheticInputs>(OutputKind::Image)];
+        &[entrypoint_spec::<SyntheticInputs>(OutputKind::Image), entrypoint_spec::<FilmInputs>(OutputKind::Image)];
 
     const TEST_SPEC: ModelSpec = ModelSpec {
         id: "_/synthetic-migrated",
@@ -2976,6 +3037,7 @@ mod tests {
                 Ok(hints)
             },
         )
+        .with_entrypoint(&FILM_REGISTRATION, |_: &FilmInputs, ctx| Ok(EntrypointPrepareHints::typed(ctx.entrypoint)))
     }
 
     #[test]
@@ -3066,6 +3128,34 @@ mod tests {
             ("denoising".to_owned(), Some(executor_api::StagePhase::Denoise), Some(1), Some(4), None),
         ];
         assert_eq!(frames, expected);
+    }
+
+    /// cr-656: a finished video took minutes to be written on a full computer, and at 240 s its run was ended as a hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_whose_video_is_written_slowly_says_that_it_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let encoder = dir.path().join("encoder");
+        std::fs::write(&encoder, "#!/bin/sh\nfor n in $(seq 12); do head -c 196608 > /dev/null; sleep 0.4; done\n").unwrap();
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut reg = PluginRegistry::new();
+        reg.register_package(synthetic_package()).unwrap();
+        let (engine, weights) = (Engine::cpu(SmArch::Sm120), strassen_model::WeightSlots::default());
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new())).unwrap();
+        let (mut wire, cancel) = (Vec::<u8>::new(), Arc::new(AtomicBool::new(false)));
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::clone(&cancel));
+        let mut env = InvocationEnv::new(engine, &weights, &strassen_model::NullTextEncoder, &mut sink, None, cancel);
+        let payload = json!({ "encoder": encoder.to_str().unwrap() });
+        PluginHost::new(reg).invoke_entrypoint(&mut host, "_/synthetic-migrated", "film", payload, None, &mut env).unwrap();
+
+        let (mut wire, mut signs) = (std::io::Cursor::new(wire), 0);
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            signs += usize::from(frame.substep.is_some());
+        }
+        assert!(signs >= 3, "{signs} signs in 4.8 s, looked for once a second");
     }
 
     #[test]
@@ -3350,6 +3440,18 @@ mod tests {
             err.to_string().contains("missing"),
             "expected missing tensor error, got: {err}"
         );
+    }
+
+    #[test]
+    fn a_pinned_profile_counts_for_admission_as_the_run_uses_it() {
+        let host = PluginHost::default_builtin();
+        let meta = HostPrepareMeta { application: "h3:app", variant_name: "minimax-h3", block_count: 50, ..Default::default() };
+        let has_sol = |profile: Value| {
+            let payload = json!({ "prompt": "a red fox", "turbo": false, "steps": 8, "profile": profile });
+            host.prepare_request("minimax-h3", "generate", &payload, &meta).unwrap().geometry.unwrap().sol_steps
+        };
+        // The first ten steps are dense, in `aggressive` only the first six.
+        assert_eq!([has_sol(Value::Null), has_sol(json!("aggressive"))], [false, true]);
     }
 
     #[test]

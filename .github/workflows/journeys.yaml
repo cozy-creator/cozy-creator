@@ -277,6 +277,8 @@ jobs:
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
         run: |
           set -euo pipefail
+          # J8's rental takes an encrypted project's runs only where memory can't go to a disk.
+          sudo swapoff -a
           mkdir -p "$RUNNER_TEMP/cli-artifacts"
           resolved_sha=$(git rev-parse HEAD)
           args=(--scope cpu --isolated-home --cozy-bin "$COZY_BIN" --git-sha "$resolved_sha" --artifacts "$RUNNER_TEMP/cli-artifacts")
@@ -423,6 +425,8 @@ jobs:
               pid=$(jq -r '.pid // empty' "$ISO_HOME/.cozy/run/calcifer.lock.holder" || true)
               [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
             fi
+            # The folder of an ended view stays closed (mode 0) until a restart.
+            find "$ISO_HOME" -xdev -type d -perm 0 -exec chmod 700 {} \; 2>/dev/null || true
             rm -rf "$ISO_HOME"
           }
           trap cleanup EXIT
@@ -1192,6 +1196,7 @@ jobs:
             [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
             sleep 1
           fi
+          find "$ISO_HOME" -xdev -type d -perm 0 -exec chmod 700 {} \; 2>/dev/null || true
           rm -rf "$ISO_HOME"
           rm -f "$RUNNER_TEMP/gpu-iso-home.txt" "$RUNNER_TEMP/rented-pod.env"
           echo "Verified GPU rental terminated (\$0.00/hr) and cleaned up isolated home."

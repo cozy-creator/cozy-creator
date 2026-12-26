@@ -206,6 +206,11 @@ impl Log {
         held(&self.state).sure
     }
 
+    /// How large its pages are.
+    pub(super) fn page(&self) -> u64 {
+        held(&self.state).page
+    }
+
     /// Whether another program began the log anew. Then the database has all that this process wrote to it before.
     pub(super) fn is_another(&self, index: &Index) -> bool {
         let state = held(&self.state);

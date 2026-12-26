@@ -428,6 +428,22 @@ impl Fixture {
     }
 }
 
+/// What a machine keeps of a take was never in the project's folder: it doesn't hold up a rotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_stays_on_a_machine_does_not_hold_up_a_rotation() {
+    let f = Fixture::new().await;
+    let (_, digest) = import(&f.a, MEDIA);
+    let left = format!("sha256:{}", "c".repeat(64));
+    edit(&f.a, |lock, _| {
+        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        lock.joined_import("one", "image", [("image".into(), digest.clone()), ("latents".into(), left.clone())].into());
+    });
+    f.sync(&f.a).await;
+    let second = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+    let keys = Arc::new(SyncKeys::derive(&second.secret).unwrap());
+    sync_project_dir(&f.a, keys, &second.keybag.to_bytes().unwrap(), "nas", &f.client).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_rotation_restores_the_last_durable_generation() {
     let f = Fixture::new().await;
@@ -1589,10 +1605,14 @@ async fn a_field_two_computers_set_is_there_once() {
         let held = alike(&[&a.1, &b.1]);
         let times = |key: &str| held.written.boxes[0].fields.iter().chain(&held.written.head).filter(|(is, _)| is == key).count();
         assert_eq!(["seed", "megapixels", "description", "request_vocab"].map(times), [1; 4], "{:?}", held.written);
-        // Told of the single value that differed.
+        // Told of the single value that differed, and of the text that didn't stand.
         let (is, was) = if held.written.boxes[0].get("seed") == Some(&json!(1)) { (1, 2) } else { (2, 1) };
-        assert_eq!(held.conflicts[..], [format!("More than one computer set `seed` of one before they synced. It's {is} now, and was {was} on another. This goes once it's changed.")]);
-        for (method, path, told) in [("DELETE", "assets/one", 0), ("POST", "history/undo", 1)] {
+        let lost = if held.written.boxes[0].get("negative_prompt") == Some(&json!("no rain")) { "no fog" } else { "no rain" };
+        assert_eq!(held.conflicts[..], [
+            format!("More than one computer set `seed` of one before they synced. It's {is} now, and was {was} on another. This goes once it's changed."),
+            format!("Two texts were written for `negative_prompt` of one at once. One stands, and the other was: {lost} (This goes once it's changed.)"),
+        ]);
+        for (method, path, told) in [("DELETE", "assets/one", 0), ("POST", "history/undo", 2)] {
             let said = http.request(method.parse().unwrap(), format!("{}/{path}", b.2)).send().await.unwrap();
             assert!(said.status().is_success(), "{method} {path}: {}", said.text().await.unwrap());
             assert_eq!(names::opened(&b.1).conflicts.len(), told, "{method} {path}: {:?}", names::opened(&b.1).conflicts);
@@ -2058,3 +2078,6 @@ mod undo;
 
 #[path = "vault_sync_words_tests.rs"]
 mod words;
+
+#[path = "vault_sync_texts_tests.rs"]
+mod texts;

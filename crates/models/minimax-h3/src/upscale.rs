@@ -508,7 +508,7 @@ impl UpscaleResolution {
 pub enum UpscalePreset {
     Full,
     Standard,
-    Draft,
+    Fast,
 }
 
 impl UpscalePreset {
@@ -516,9 +516,9 @@ impl UpscalePreset {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Full),
             "standard" | "" => Ok(Self::Standard),
-            "draft" | "fast" => Ok(Self::Draft),
+            "fast" => Ok(Self::Fast),
             other => Err(MinimaxH3Error::Config(format!(
-                "unknown H3 upscale preset {other:?}; expected full|standard|draft"
+                "unknown H3 upscale preset {other:?}; expected full|standard|fast"
             ))),
         }
     }
@@ -528,7 +528,7 @@ impl UpscalePreset {
         match self {
             Self::Full => (None, 1.0),
             Self::Standard => (Some(1), 1.0),
-            Self::Draft => (Some(0), 1.75),
+            Self::Fast => (Some(0), 1.75),
         }
     }
 }

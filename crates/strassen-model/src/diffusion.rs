@@ -11,11 +11,11 @@ use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy,
     QuantPreference,
 };
-use strassen::diffusion::f32_to_bf16_bits;
+use strassen::diffusion::{SpatialRgbGuide, f32_to_bf16_bits};
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgba8, overlap_patches,
+    crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
@@ -1086,10 +1086,12 @@ pub struct PreparedImageRefRgba {
     pub edit_source: Option<SourceImage>,
 }
 
-/// Prepared staged image references ready for VAE encoding, optional VLM encoding, and outpaint.
+/// Prepared staged image references ready for VAE encoding, optional VLM encoding, RGB-guided
+/// spatial reference pruning (`cr-612`), and outpaint.
 pub struct PreparedImageReferences {
     pub vae_inputs: Vec<strassen::prelude::HostTensor>,
     pub grids: Vec<(u32, u32)>,
+    pub rgb_guides: Vec<SpatialRgbGuide>,
     pub vlm_media: Vec<strassen::prelude::Media>,
     pub outpaint_mask: Option<Vec<u8>>,
     pub overlap_tok_rect: Option<(u32, u32, u32, u32)>,
@@ -1130,18 +1132,21 @@ where
             });
         }
         let cond_dims = cond_dims_for_edit(canvas_dims)?;
-        let use_pixel_preserve = policy.allow_pixel_preserve
-            && (policy.outpaint_blend == OutpaintBlendMode::PixelPaste || cond_dims != canvas_dims);
         let framed = prepare_conditioned_edit_frame_rgba_with_fill(
-            rgba, src_dims, canvas_dims, cond_dims, &ef, use_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
+            rgba, src_dims, canvas_dims, cond_dims, &ef, policy.allow_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
         )?;
+        // A model that locks the latents takes the original's colour from it at any size (`paste_original_rgba8`).
+        let edit_source = framed.edit_source.filter(|_| {
+            policy.outpaint_blend == OutpaintBlendMode::LatentEarly
+                || outpaint_paste_allowed(framed.outpaint_mask.as_deref(), &ef, src_dims.0, src_dims.1, canvas_dims.0, canvas_dims.1)
+        });
         let overlap_tok_rect = (policy.outpaint_blend == OutpaintBlendMode::LatentEarly && framed.outpaint_mask.is_some())
             .then(|| overlap_patches(framed.overlap_rect, policy.patch_px))
             .flatten();
         return Ok(PreparedImageRefRgba {
             rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
             width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
-            overlap_tok_rect, edit_source: framed.edit_source,
+            overlap_tok_rect, edit_source,
         });
     }
     let (vae_rgba, vlm_rgb, width, height) = prep_standard(rgba, src_dims)?;
@@ -1163,7 +1168,11 @@ where
 {
     let edit_frame = layout.edit_frame_parsed(&format!("{}::edit_frame", policy.op_prefix))?;
     let (vae_op, n, p) = (format!("{}::vae_ref", policy.op_prefix), layout.references.len(), policy.patch_px.max(1));
-    let (mut vae_inputs, mut grids) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut vae_inputs, mut grids, mut rgb_guides) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
     let mut vlm_media = Vec::with_capacity(if policy.stage_vlm_media { n } else { 0 });
     let (mut outpaint_mask, mut overlap_tok_rect, mut edit_source) = (None, None, None);
 
@@ -1184,10 +1193,25 @@ where
             let vlm_img = req.stage_host_image(strassen::prelude::HostImage::from_rgb8(prepared.width, prepared.height, vlm_rgb)?)?;
             vlm_media.push(strassen::prelude::Media::Image(vlm_img));
         }
+        let (grid_h, grid_w) = (prepared.height / p, prepared.width / p);
+        rgb_guides.push(
+            SpatialRgbGuide::from_rgba8_for_vae(
+                &prepared.rgba,
+                prepared.width as usize,
+                prepared.height as usize,
+                policy.vae_in_channels,
+                grid_h as usize,
+                grid_w as usize,
+            )
+            .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+                op: format!("{}::rgb_guide", policy.op_prefix),
+                detail: e.to_string(),
+            })?,
+        );
         vae_inputs.push(bytes_to_vae_bf16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?);
-        grids.push((prepared.height / p, prepared.width / p));
+        grids.push((grid_h, grid_w));
     }
-    Ok(PreparedImageReferences { vae_inputs, grids, vlm_media, outpaint_mask, overlap_tok_rect, edit_source })
+    Ok(PreparedImageReferences { vae_inputs, grids, rgb_guides, vlm_media, outpaint_mask, overlap_tok_rect, edit_source })
 }
 
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----

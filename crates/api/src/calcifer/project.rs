@@ -17,6 +17,9 @@ pub struct ProjectView {
     pub viewport: Option<ProjectViewport>,
     #[serde(default)]
     pub selection: Vec<String>,
+    /// The takes that cards show in place of the one that stands, as a person looked at them last, by id.
+    #[serde(default)]
+    pub viewed: Vec<String>,
 }
 
 /// Supplied view fields replace the corresponding saved fields.
@@ -27,6 +30,8 @@ pub struct ProjectViewPatch {
     pub viewport: Option<ProjectViewport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewed: Option<Vec<String>>,
 }
 
 /// A canvas position and zoom level.
@@ -276,6 +281,45 @@ pub struct TakeNow {
     /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// A chat's: it waits for a summary of older messages, as the conversation no longer fits its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summing: Option<SumNow>,
+    /// A chat's: the summary it goes on from in place of older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryNow>,
+}
+
+/// A summary of a chat's older messages under way (cl-1543).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SumNow {
+    /// The answer it's made after, by its id, ahead of the next question. Empty: the question that says it asked for it. A cancel of that
+    /// take stops it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    /// The run that writes it, whose words come as any run's do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+}
+
+/// What a chat's model reads in place of older messages, in its own words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SummaryNow {
+    pub text: String,
+    /// The files in those messages it doesn't see any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<Unseen>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Unseen {
+    /// What it was called where it was mentioned.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub kind: String,
+    pub sha256: String,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
@@ -420,6 +464,64 @@ pub enum WorkSay {
     },
 }
 
+/// A message in line in a chat (cl-1743): it's asked by itself once the answer before it is done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageNow {
+    /// The take that will answer it. A cancel of that take takes it back.
+    pub take: String,
+    pub text: String,
+    /// `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// Why it couldn't be asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Error>,
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/messages`: puts a message in line in chat `name`, answered with all that are (`MessageNow`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageSay {
+    /// The id its asker makes for the take that will answer it (`Runs::takes`).
+    pub take: String,
+    pub text: String,
+    /// The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
+    /// The machines that may answer it, as `Runs::on`. It rents none.
+    #[serde(default)]
+    pub on: Vec<On>,
+}
+
+/// `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`: changes a message in line, or sends it, answered as `MessageSay` is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<MessageSend>,
+}
+
+/// A person says that a message goes: on from `after`, or as a conversation of its own, as soon as nothing goes on there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageSend {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub on: Vec<On>,
+}
+
 /// What the call of id `call` returned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -502,6 +604,10 @@ pub struct State {
     /// The project document's heads its boxes were read at: what words typed on them were typed on (`AssetPatch.typed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heads: Vec<String>,
+    /// The project's revision its boxes were read at: one more with each commit, whoever made it. What's said of a box at a lower one is older.
+    /// The answer to a write says in `Cozy-Revision` which revision has it.
+    #[serde(default)]
+    pub seq: u64,
     /// What is running and what is queued, in the order it goes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<Queued>,
@@ -810,6 +916,15 @@ pub struct VersionPrefix {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A chat's: the summary its question goes on from in place of older messages. Those stay, and so does going on from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryNow>,
+    /// A chat's: why its older messages couldn't be summed up after its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsummed: Option<String>,
+    /// A chat's: the GPU that answered had no room for all of it, and it isn't summed up, so the next answers can be slow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow: bool,
     /// A chat's: the functions its answer calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,
@@ -990,6 +1105,12 @@ pub struct Asset {
     /// The answers of it whose calls Calcifer is doing there now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<WorkNow>,
+    /// The summaries of its older messages being made ahead of the next question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sums: Vec<SumNow>,
+    /// What's written to it while it answers, in line, in the order written (cl-1743).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<MessageNow>,
     /// Its memo key's inputs now; None while something it reads has no state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,
@@ -1037,7 +1158,7 @@ pub struct Asset {
     /// Its inputs, flat, each by a control's `field`: what `PATCH /v1/projects/{id}/assets/{name}` sets, as it applies now.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub fields: Map<String, Value>,
-    /// Names what a write of its fields read: `If-Match` on `PATCH`. An edit of another node doesn't move it. None for what has no lines of its own.
+    /// Names its fields as they are: equal to `PATCH`'s `was`, nobody else wrote them in between. An edit of another node doesn't move it. None for what has no lines of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     /// What stopped its last try: until a version lands, it's tried again, or its inputs change.
@@ -1112,6 +1233,9 @@ pub struct AssetsRead {
     /// The project document's heads they were read at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heads: Vec<String>,
+    /// The project's revision they were read at, as a project's `seq`.
+    #[serde(default)]
+    pub seq: u64,
     /// These boxes are at least as new as this event; what a later one says of them is newer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered: Option<super::ProjectEventCursor>,
@@ -1167,7 +1291,7 @@ pub struct NewAsset {
     pub placed: BTreeMap<String, u64>,
 }
 
-/// What a write of an asset answers: its name, and what `If-Match` names from here on.
+/// What a write of an asset answers: its name, and its ETag from here on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AssetMade {
@@ -1219,6 +1343,10 @@ pub struct AssetPatch {
     pub fields: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// The project document's heads each of `fields` was made on (a read's): what was written since then merges with it, and stands beside it. Where
+    /// both changed the same value, this one stands. A field without heads is put whole.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made_on: BTreeMap<String, Vec<String>>,
     /// Words typed, as splices made on the project at `heads`: merged by character with whatever was written since (cl-904).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
@@ -1550,7 +1678,7 @@ pub struct Approved {
     pub path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// What `If-Match` names from here on.
+    /// Its ETag from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
 }
@@ -1573,7 +1701,7 @@ pub struct Unpinned {
     /// What settling it said.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// What `If-Match` names from here on.
+    /// Its ETag from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
 }

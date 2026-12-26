@@ -708,6 +708,12 @@ pub(crate) struct Owed {
     /// The chats' answers whose calls of Cozy's own functions are being done (cl-1486), by the answer's id, until their model is asked on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub works: BTreeMap<String, super::chat_work::Work>,
+    /// The chats' answers whose conversations are being summed up ahead of the next question (cl-1543), by the answer's id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sums: BTreeMap<String, super::chat_fit::Sum>,
+    /// What's written to the chats while they answer (cl-1743), in the order written, until each is asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<super::chat_line::Message>,
 }
 
 /// What a walk owes: what it sent and what its renders asked. Kept apart from the project, so it changes as often as it likes.
@@ -800,6 +806,7 @@ impl WalkFile {
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        apart::<Vec<super::chat_line::Message>, super::chat_line::Message>(&mut saved, "/walk/messages", &mut unread);
         let mut walk: Self = serde_json::from_value(saved).ok()?;
         walk.pending.extend(going);
         // A render whose take is on its way stays, with nothing more to send: what asks for that take joins it there.
@@ -942,7 +949,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty() && self.messages.is_empty()
     }
 
     /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
@@ -1747,6 +1754,8 @@ pub(super) enum Made {
 pub(super) struct NodeSnapshot {
     pub written: Arc<Written>,
     pub heads: Arc<Vec<String>>,
+    /// The project's revision all of it is from.
+    pub seq: u64,
     pub lock: Arc<Lock>,
     pub walk: Arc<WalkFile>,
     pub canvas: Arc<BTreeMap<String, CardRow>>,
@@ -2105,6 +2114,7 @@ impl Folder {
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
+            stored.seq = self.onward(stored.seq);
             *held = Some(Held { seen, loads, stored, files, shown: 0 });
         }
         drop(reading);
@@ -2120,6 +2130,16 @@ impl Folder {
     /// Native CRDT conflicts are kept visible even though an ordinary value read chooses one: as the last commit found them.
     pub(crate) fn crdt_conflicts(&self) -> Result<Vec<String>, Error> {
         Ok(self.held()?.as_ref().map(|held| (*held.stored.conflicts).clone()).unwrap_or_default())
+    }
+
+    /// Revision `seq` as it's said of this project, and the highest said since Calcifer began: one put back from a copy, or written anew as it's
+    /// encrypted, goes on above that, or a page would take what it says for older than what it shows (cl-1704).
+    fn onward(&self, seq: u64) -> u64 {
+        static SAID: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
+        let mut said = SAID.lock().expect("revisions lock");
+        let highest = said.entry(self.shared.key.0.clone()).or_default();
+        *highest = if seq < *highest { *highest + 1 } else { seq };
+        *highest
     }
 
     /// The revision: one more with each commit.
@@ -2245,6 +2265,7 @@ impl Folder {
             held.shown += u64::from(shown);
             held.stored = after;
             held.files = files;
+            self.onward(held.stored.seq);
             // What it began from was all there was, and nothing read again since: this commit is the only change. Else the next read
             // reads it all, with what another connection committed.
             if current && held.seen == seen {
@@ -2265,6 +2286,7 @@ impl Folder {
         };
         // It's committed and everyone sees it, on the disk or not.
         let now = seq.unwrap_or(act.base.seq);
+        super::keyed::committed(now);
         for told in act.after.into_inner() {
             told(now);
         }
@@ -2736,7 +2758,7 @@ impl Folder {
 
     fn snapshot_of(stored: &Stored) -> NodeSnapshot {
         let mut snapshot = NodeSnapshot {
-            written: stored.written.clone(), heads: stored.heads.clone(),
+            written: stored.written.clone(), heads: stored.heads.clone(), seq: stored.seq,
             lock: stored.lock.clone(), walk: stored.walk.clone(),
             canvas: stored.canvas.clone(),
         };
@@ -2934,7 +2956,9 @@ impl Folder {
         warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
             self.writing_walk(|walk| {
-                *walk = WalkFile::default();
+                let messages = super::chat_line::elsewhere(std::mem::take(&mut walk.walk.messages));
+                *walk = WalkFile { walk: Owed { messages, ..Owed::default() }, ..WalkFile::default() };
+                walk.bind(Some(here));
                 Ok(())
             })?;
             self.drop_snapshots();
@@ -2969,6 +2993,11 @@ impl Folder {
             extra.asked.clear();
             extra.asked_cleared = true;
         });
+    }
+
+    /// A text that what's written in this act takes the place of, though it's no change of it (`crdt::Lost`).
+    pub(super) fn keep_beside(&self, lost: super::crdt::Lost) -> Result<(), Error> {
+        self.extra(|extra| extra.beside.push(lost))
     }
 
     fn extra(&self, change: impl FnOnce(&mut Extra)) -> Result<(), Error> {

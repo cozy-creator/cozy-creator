@@ -255,8 +255,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// What a lock that couldn't reach this machine owes it (cl-1064): every project it ran in the vault view named has its runs there
-/// stopped and its records retired now (`end_project`), since none of them can settle in a view gone. Calcifer sends it before any new work, whenever this machine answers.
+/// See `Runs::view_gone`.
 async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     if !m.identity.lifecycle.is_local() {
         return Err(Error::forbidden("local_private_only", "only this computer's local machine runs its projects").into());
@@ -264,21 +263,8 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
-    let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its path"))?;
-    m.call(move |runs| {
-        let projects = runs.service.engine.projects_at(&gone.view).map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
-        for project in projects {
-            // Now too, however long its runs take to stop.
-            runs.drop_caches(&project);
-            runs.service.engine.end_project(&project, &gone.view).map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
-                _ => Error::conflict("private_storage_busy", error.to_string()),
-            })?;
-        }
-        // Done: the births kept for the view go with it.
-        crate::private_io::forget_births(&gone.view);
-        Ok(())
-    }).await?;
+    let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its project and its path"))?;
+    m.call(move |runs| runs.view_gone(&gone)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1209,19 +1195,23 @@ async fn unlock_vault_scope(
     Ok(json(StatusCode::OK, &resp))
 }
 
-/// `POST /v1/vault-scopes/{scope}/lock`: the caller has it open no more. With nobody else who uses it, flushes `journal.czvb1`,
-/// drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether it's locked.
+/// `POST /v1/vault-scopes/{scope}/lock`: the caller has it open no more, and those of its runs it names are canceled. With nobody else
+/// who uses it, flushes `journal.czvb1`, drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether
+/// it's locked.
 async fn lock_vault_scope(
     State(m): State<Machine>,
     Path(scope): Path<String>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
     if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
         return Err(Error::validation("invalid_project_scope", msg).into());
     }
-    let actor = actor_id(caller.actor);
+    let asked: v1::VaultLockRequest = if body.is_empty() { Default::default() } else { read(&body, "the vault lock request")? };
+    asked.cancel.iter().try_for_each(|id| run_id(id))?;
+    let (signer, actor) = (caller.actor, actor_id(caller.actor));
     let lifecycle = m.identity.lifecycle.clone();
     let resp = m
         .call(move |runs| {
@@ -1231,6 +1221,10 @@ async fn lock_vault_scope(
                     "this machine does not have an encrypted worker vault enabled",
                 ));
             };
+            // By their names alone, without its key: a machine that lost its caller for a moment has forgotten who had the project open.
+            if vault.unlocked_scopes().contains(&scope) {
+                crate::sealed_vault::within_scope(scope.clone(), || asked.cancel.iter().try_for_each(|id| runs.cancel(signer, id).map(drop)))?;
+            }
             let locked = vault
                 .leave(&scope, &actor)
                 .and_then(|()| runs.lock_if_unused(&scope, &lifecycle))
@@ -2135,6 +2129,7 @@ mod tests {
             false,
             encrypt_objects,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
@@ -4055,6 +4050,7 @@ mod tests {
         .unwrap()
         .vault_key(&scope_2, &worker_spki)
         .unwrap();
+        let _connected_too = follow(&mut app, &auth_b).await;
         let resp = send(
             &mut app,
             Request::builder()
@@ -4337,6 +4333,7 @@ mod tests {
             false,
             api::config::EncryptObjects::Off,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));

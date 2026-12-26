@@ -76,11 +76,8 @@ pub(super) fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> 
 
 /// What a model reads of box `name` before a question that goes on from answer `after`.
 fn said(project: &Project, name: &str, after: &str) -> Vec<String> {
-    let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Go on"}))]);
-    let lock = project.folder.lock().unwrap();
-    chat::turn(&project.folder, &lock, name, "prompt", &mut payload, Some(after), &[]).unwrap();
     let words = |message: &Value| message["text"]["text"].as_str().or(message["text"].as_str()).unwrap().to_owned();
-    payload["messages"].as_array().unwrap().iter().map(words).collect()
+    chat::view(&project.folder, &project.folder.lock().unwrap(), name, after, &[], None).unwrap().messages.iter().map(words).collect()
 }
 
 fn asks(question: Option<&str>, after: Option<&str>) -> Runs {
@@ -379,6 +376,39 @@ async fn plain_words_name_no_box() {
     }
 }
 
+/// What a take left on a rental that's gone is done without: a run goes on from its video, as Render does. Only a pickup asks for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_goes_on_from_a_take_whose_rental_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    make(&api, &project, json!({"name": "shot", "exact": true, "kind": "video", "fields": {}})).await;
+    let film = root.path().join("film.mp4");
+    std::fs::write(&film, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+    let video = project.folder.keep(&film).unwrap();
+    let left = format!("sha256:{}", "c".repeat(64));
+    project.folder.update_lock(|lock| {
+        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        let (number, _) = lock.joined_import("shot", "video", [("video".into(), video.clone()), ("latents".into(), left.clone())].into());
+        let made = lock.assets.values_mut().flat_map(|asset| &mut asset.versions).find(|version| version.number == number).unwrap();
+        made.tool = Some("minimax-h3/generate@0.30.0".into());
+    }).unwrap();
+    let interface = api::builtins::find("minimax-h3").unwrap().interface();
+    let clips = crate::runs::clip::Clips { dir: root.path().join("clips"), home: api.machines.hubs.home().clone() };
+    for (function, field, asked, warned) in [
+        ("generate", "/pickup/take", json!({"pickup": {"take": "<shot.1>", "out_frame": 24}}), true),
+        ("retake", "/video", json!({"video": "<shot.1>", "start_s": 0.0, "end_s": 1.0}), false),
+    ] {
+        let callable = interface.callables.iter().find(|callable| callable.name == function).unwrap();
+        let holding = super::Holding::new(api.calcifer.clone(), project.folder.dir.clone());
+        let fields = asked.as_object().unwrap().clone();
+        let (payload, files, warnings, _) = holding.bound(function, "minimax-h3", "H3", callable, fields, &clips, &[], &[]).await.unwrap();
+        let take = Value::Object(payload).pointer(field).unwrap().clone();
+        assert_eq!((&take["file"], &take["latents"]), (&json!(video), &Value::Null), "{function}");
+        assert_eq!(files.len(), 1, "{function}");
+        assert_eq!(warnings.iter().any(|said| said.contains("ended-rental")), warned, "{function}: {warnings:?}");
+    }
+}
+
 /// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).
 pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
@@ -413,7 +443,7 @@ async fn response_in_its_project() {
     };
     // A plain project closes a moment after its last request, no page having it open.
     api.projects.close_lingering(std::time::Instant::now() + super::LINGER * 2);
-    assert!(api.projects.open_now(&mine).is_none());
+    super::vault::start_tests::until("closed", || api.projects.open_now(&mine).is_none()).await;
     let ask = async |project: &str| {
         let body = json!({"model": TOOL, "input": "And at night?", "previous_response_id": response, "stream": true});
         let reply = crate::responses::create(State(api.clone()), Path(project.to_owned()), Ok(Bytes::from(body.to_string()))).await.into_response();
@@ -556,20 +586,18 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
     let next = ask.takes[0].chat.clone().unwrap();
     assert!(next.waited);
     let doc = project.read_for(&ask).unwrap();
-    let mut payload = Map::from_iter([("prompt".to_owned(), doc.authoring_fields(doc.find("chat").unwrap())["prompt"].clone())]);
+    let payload = Map::from_iter([("prompt".to_owned(), doc.authoring_fields(doc.find("chat").unwrap())["prompt"].clone())]);
     let lock = project.folder.lock().unwrap();
-    let (went, _) = chat::turn(&project.folder, &lock, "chat", "prompt", &mut payload, next.after.as_deref(), &next.returned).unwrap();
-    assert_eq!(payload["messages"], json!([
+    let (went, view) = chat::turn(&project.folder, &lock, "chat", "prompt", &payload, next.after.as_deref(), &next.returned).unwrap();
+    assert_eq!(json!(view.messages), json!([
         {"role": "user", "text": {"text": "Weather in Oslo?"}},
         {"role": "assistant", "text": "", "calls": [call], "thinking": "Oslo it is."},
         {"role": "tool", "call": "call_1", "text": "Rain, 4 C"},
     ]));
     // The turn after sends it all again.
     land(&walk, &project, Version { turn: Some(went), ..turn(2, 2, Some(1), "") }, "Take a coat.");
-    let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Thanks"}))]);
-    let lock = project.folder.lock().unwrap();
-    chat::turn(&project.folder, &lock, "chat", "prompt", &mut payload, Some(&id_of(2)), &[]).unwrap();
-    let roles: Vec<&str> = payload["messages"].as_array().unwrap().iter().map(|said| said["role"].as_str().unwrap()).collect();
+    let view = chat::view(&project.folder, &project.folder.lock().unwrap(), "chat", &id_of(2), &[], None).unwrap();
+    let roles: Vec<&str> = view.messages.iter().map(|said| said["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
 }
 
@@ -667,6 +695,12 @@ fn a_projects_run_says_the_priority_its_machine_gave_it() {
         let plain = api.projects.open(&api, &plain).unwrap();
         let module = wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/echo.wat")).unwrap();
         api.machines.local_up().await.unwrap();
+        // `batch` goes to an engine that said it knows it.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while api.machines.live_frame("local").is_none() {
+            assert!(std::time::Instant::now() < until, "its engine says nothing");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         for project in [&plain.id, &vault.id] {
             let hold = |bytes: &[u8]| crate::runs::files::hold_in(&api, project, bytes).unwrap();
             let member = tree::Member { length: module.len() as u64, sha256: hold(&module).to_string().replace("sha256:", ""), executable: false };

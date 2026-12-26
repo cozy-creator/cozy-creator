@@ -7,7 +7,7 @@ use rustix::{
         Pid, PidfdFlags, Signal, getpid, getppid, pidfd_open, pidfd_send_signal, set_child_subreaper,
         set_parent_process_death_signal, setpriority_process,
     },
-    thread::gettid,
+    thread::{disable_transparent_huge_pages, gettid, transparent_huge_pages_are_disabled},
 };
 use std::{
     fs, io,
@@ -180,6 +180,20 @@ pub(super) fn meter(pid: u32) -> Option<(u64, u64)> {
                 .sum::<Option<u64>>()
         });
     Some((cpu, moved.unwrap_or(0)))
+}
+
+/// The switch is a process's own and passed on at `exec`, so this one has it for as long as the start takes. Set in the child instead, the
+/// start would need a `fork`, which copies this process's page tables, and a worker's are large.
+pub(super) fn spawn_without_huge_pages(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Where the kernel or a sandbox doesn't have the switch, the start goes on without it.
+    let switched = transparent_huge_pages_are_disabled() == Ok(false) && disable_transparent_huge_pages(true).is_ok();
+    let child = cmd.spawn();
+    if switched {
+        let _ = disable_transparent_huge_pages(false);
+    }
+    child
 }
 
 /// `rchar`.

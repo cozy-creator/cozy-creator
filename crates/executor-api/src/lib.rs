@@ -1060,6 +1060,9 @@ pub struct TextFrame {
     /// Starting UTF-8 byte offset of `delta` within the item's committed part text.
     #[serde(skip_serializing_if = "is_zero")]
     pub byte_offset: u64,
+    /// The call says no more: every word of its outputs is told, and what's left is to keep them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// The result document the invoke produced (`RESULT_DOCUMENT` or inline `< 4 MiB` JSON):
@@ -1337,10 +1340,7 @@ pub struct Frame {
     /// `start`: the executor's legs, `[[name, ms], ...]`; read leniently.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub stages: Value,
-    /// `invoke`: the executor's stage and step tracks, its ranks' execution records and its
-    /// observation tail; read leniently, kept as the run's measurements.
-    #[serde(skip_serializing_if = "Value::is_null")]
-    pub attribution: Value,
+    /// `invoke`: its ranks' execution records and its observation tail; read leniently, kept as the run's measurements.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub execution: Value,
     #[serde(skip_serializing_if = "Value::is_null")]

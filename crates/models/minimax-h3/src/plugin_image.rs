@@ -17,9 +17,9 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
+    EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect,
+    resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -60,13 +60,9 @@ const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
 const H3_IMAGE_META_RESOURCE_KEY: &str = "minimax_h3_image:session_meta";
 const MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN: &str = "minimax-h3-image.i2i-noise-stream/1:";
 
-/// Empirically proven MiniMax-H3-Image outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// `EdgeSmear` is the only conditioning mode that succeeded across all 4 geometries (including
-/// 4-sided zoom-out where `White`/`NeutralGray`/`Unpadded*` collapsed to close-up), paired with
-/// `LatentEarly` to eliminate window/backdrop pixel-paste seams (`seam_ratio < 1.0`).
-pub const H3_IMAGE_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::EdgeSmear,
-};
+/// What the model sees beside the source. It repeats it as stripes in some pictures; with the source alone, as FLUX.3 Klein gets it, a
+/// straight line may continue with a step (cr-637).
+pub const H3_IMAGE_OUTPAINT_FILL: OutpaintFill = OutpaintFill::EdgeSmear;
 pub const H3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
 
 pub const MINIMAX_H3_IMAGE_PARALLEL_DEGREES: &[usize] =
@@ -361,7 +357,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
             let (mask, overlap) = apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
-                H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+                H3_IMAGE_OUTPAINT_FILL,
                 interior_preserve,
             )?;
             (Some((tw, th)), mask, overlap)
@@ -463,6 +459,44 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
+        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
+        if prune_cfg.is_some() {
+            let ratio_px = cfg.vae_encoder.spatial_compression_ratio();
+            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_even_grids.iter()) {
+                let (used_w, used_h) = ((lw as usize) * ratio_px, (lh as usize) * ratio_px);
+                if used_w > *vw as usize || used_h > *vh as usize {
+                    return Err(invalid_op(
+                        "minimax_h3_image::rgb_guide",
+                        format!("latent pixel span ({used_w}x{used_h}) exceeds resized ref ({vw}x{vh})"),
+                    ));
+                }
+                let guide = if used_w == *vw as usize && used_h == *vh as usize {
+                    SpatialRgbGuide::from_rgb8(
+                        rgb,
+                        *vw as usize,
+                        *vh as usize,
+                        (lh / 2) as usize,
+                        (lw / 2) as usize,
+                    )
+                } else {
+                    let mut cropped = Vec::with_capacity(used_w * used_h * 3);
+                    for y in 0..used_h {
+                        let start = y * (*vw as usize) * 3;
+                        cropped.extend_from_slice(&rgb[start..start + used_w * 3]);
+                    }
+                    SpatialRgbGuide::from_rgb8(
+                        &cropped,
+                        used_w,
+                        used_h,
+                        (lh / 2) as usize,
+                        (lw / 2) as usize,
+                    )
+                }
+                .map_err(|e| invalid_op("minimax_h3_image::rgb_guide", e))?;
+                ref_rgb_guides.push(guide);
+            }
+        }
+
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
@@ -473,17 +507,22 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             target_lat_w,
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            interior_preserve,
+            prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
+            norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if packed_latents.spatial_stats.refs_compressed > 0 {
+        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
+            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
+                / packed_latents.spatial_stats.tokens_before as f64;
             tracing::info!(
                 refs_compressed = packed_latents.spatial_stats.refs_compressed,
                 tokens_before = packed_latents.spatial_stats.tokens_before,
                 tokens_after = packed_latents.spatial_stats.tokens_after,
+                kept_ratio = format_args!("{kept_ratio:.4}"),
                 full_res = packed_latents.spatial_stats.full_res_tokens,
                 pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
                 dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
+                rgb_guided = !ref_rgb_guides.is_empty(),
                 "minimax-h3-image spatial reference token compression complete"
             );
         }
@@ -665,7 +704,7 @@ fn prepare_h3_image_generate(
         input.prompt.clone(), input.aspect_ratio.clone(), input.megapixels, input.seed, input.edit_frame.clone(),
     )?;
     let refs = std::mem::take(&mut req.references);
-    let edit_preserve = is_pure_outpaint(req.edit_frame, &req.prompt, refs.len())
+    let edit_preserve = settle_pure_outpaint(&mut req.edit_frame, &mut req.prompt, refs.len(), "<Picture 1>")
         || (refs.is_empty()
             && req.edit_frame.is_some_and(|ef| {
                 ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt))
@@ -1062,7 +1101,7 @@ mod tests {
             256,
             256,
             H3_IMAGE_GRID,
-            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            H3_IMAGE_OUTPAINT_FILL,
             false,
         )
         .unwrap();
@@ -1108,7 +1147,7 @@ mod tests {
             256,
             256,
             H3_IMAGE_GRID,
-            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            H3_IMAGE_OUTPAINT_FILL,
             true,
         )
         .unwrap();

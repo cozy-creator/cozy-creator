@@ -22,8 +22,8 @@ use strassen_components::vae::{
     qwen_image_vae_encode_packed_on_request,
 };
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
-    is_blank_edit_prompt, is_pure_outpaint,
+    EditFrame, OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_pure_outpaint,
+    settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
@@ -70,12 +70,8 @@ const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
-/// Empirically proven Qwen-Image 2.1 outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// opaque `White` padded canvas dominates all 4 geometries (`SSIM=0.86/0.88/0.61/0.86`, zero bars,
-/// zero poster-frame hallucination, zero smear blobs) paired with post-decode `PixelPaste`.
-pub const QWEN2_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::White,
-};
+/// White beside the source, which the model paints over in all four geometries tried, with the original pasted back (`cl-1463`).
+pub const QWEN2_OUTPAINT_FILL: OutpaintFill = OutpaintFill::White;
 pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     aspect_grid: QWEN2_SIZE_MULTIPLE,
@@ -266,53 +262,23 @@ impl Qwen2PrefixOptPolicy {
     /// Derive the default prefix KV-cache + spatial reference compression policy for an
     /// [`InferenceProfile`]:
     /// - `Exact`: lossless BF16 3-tier `KvCache` (`Auto`), zero spatial reference compression.
-    /// - `Quality` (production default): FP8 E4M3FN only where BF16 has no room on the card, zero spatial
-    ///   reference compression (isolates Phase 1 OOM fix & parity).
-    /// - `Fast`: FP8 E4M3FN 3-tier `KvCache` + opt-in multi-ref `SpatialRefPruneConfig::default()`.
-    /// - `Aggressive`: FP8 E4M3FN 3-tier `KvCache` + opt-in multi-ref
+    /// - `Quality` (production default): FP8 E4M3FN only where BF16 has no room on the card, zero spatial reference compression.
+    /// - `Fast`: FP8 E4M3FN 3-tier `KvCache` + multi-ref `SpatialRefPruneConfig::default()` (`min_refs = 2`, protecting `<image1>`
+    ///   on edit/outpaint/upscale).
+    /// - `Aggressive`: FP8 E4M3FN 3-tier `KvCache` + multi-ref
     ///   `SpatialRefPruneConfig::aggressive()`.
     pub fn for_profile(profile: InferenceProfile) -> Self {
-        match profile {
-            InferenceProfile::Exact => Self {
-                kv_storage_dtype: KvStorageDType::Bf16,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
-                spatial_prune: None,
-                spatial_prune_min_refs: 2,
-                protect_edit_target_ref: true,
+        Self {
+            kv_storage_dtype: if profile == InferenceProfile::Exact {
+                KvStorageDType::Bf16
+            } else {
+                KvStorageDType::Fp8E4m3
             },
-            InferenceProfile::Quality => Self {
-                kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
-                spatial_prune: None,
-                spatial_prune_min_refs: 2,
-                protect_edit_target_ref: true,
-            },
-            InferenceProfile::Fast => Self {
-                kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
-                spatial_prune: Some(SpatialRefPruneConfig::default()),
-                spatial_prune_min_refs: 2,
-                protect_edit_target_ref: true,
-            },
-            InferenceProfile::Aggressive => Self {
-                kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
-                spatial_prune: Some(SpatialRefPruneConfig::aggressive()),
-                spatial_prune_min_refs: 2,
-                protect_edit_target_ref: true,
-            },
-            _ => Self {
-                kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
-                spatial_prune: None,
-                spatial_prune_min_refs: 2,
-                protect_edit_target_ref: true,
-            },
+            kv_policy: KvResidencyPolicy::Auto,
+            kv_encrypt_disk: false,
+            spatial_prune: SpatialRefPruneConfig::for_profile(profile),
+            spatial_prune_min_refs: 2,
+            protect_edit_target_ref: true,
         }
     }
 }
@@ -358,65 +324,59 @@ fn estimate_qwen2_dit_working_bytes(
     base.saturating_add(base / 10)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct Qwen2SpatialPruneStats {
-    refs_compressed: usize,
-    tokens_before: usize,
-    tokens_after: usize,
-    full_res_tokens: usize,
-    pooled_2x2_tokens: usize,
-    dropped_uniform_tokens: usize,
-}
-
 async fn maybe_compress_qwen2_ref_latents<'r>(
     req: &mut Request<'r>,
     mut enc_refs: Vec<Tensor<'r>>,
     ref_grids: &[(u32, u32)],
+    rgb_guides: Option<&[SpatialRgbGuide]>,
     packed_in_ch: usize,
     protect_first_ref: bool,
     policy: &Qwen2PrefixOptPolicy,
 ) -> Result<(
     Vec<Tensor<'r>>,
     Option<Vec<CompressedRefCoords>>,
-    Qwen2SpatialPruneStats,
+    SpatialRefPruneStats,
 )> {
-    let mut stats = Qwen2SpatialPruneStats::default();
+    let mut stats = SpatialRefPruneStats::default();
     let Some(prune_cfg) = policy.spatial_prune.as_ref() else {
         return Ok((enc_refs, None, stats));
     };
     if enc_refs.len() < policy.spatial_prune_min_refs || enc_refs.len() != ref_grids.len() {
         return Ok((enc_refs, None, stats));
     }
+    if let Some(gs) = rgb_guides
+        && gs.len() != enc_refs.len()
+    {
+        return Err(AuthorError::InvalidOp {
+            op: "qwen_image_2::spatial_prune".into(),
+            detail: format!("rgb_guides len ({}) != enc_refs len ({})", gs.len(), enc_refs.len()),
+        });
+    }
 
     let mut coords_per_ref: Vec<Option<Vec<(f32, f32)>>> = Vec::with_capacity(enc_refs.len());
     let mut any_compressed = false;
     for (idx, (ref_t, &(rh, rw))) in enc_refs.iter_mut().zip(ref_grids.iter()).enumerate() {
         let orig_tokens = (rh as usize) * (rw as usize);
-        stats.tokens_before += orig_tokens;
         if idx == 0 && protect_first_ref {
-            stats.tokens_after += orig_tokens;
-            stats.full_res_tokens += orig_tokens;
+            stats.record_uncompressed(orig_tokens);
             coords_per_ref.push(None);
             continue;
         }
         let lat_f32 = req.readback(ref_t).await?.to_f32()?;
-        let res = compress_spatial_ref_tokens(
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
             &lat_f32,
             rh as usize,
             rw as usize,
             packed_in_ch,
             None,
+            rgb_guides.map(|gs| &gs[idx]),
             prune_cfg,
         )
         .map_err(|e| AuthorError::InvalidOp {
             op: "qwen_image_2::spatial_prune".into(),
             detail: e.to_string(),
         })?;
-        stats.tokens_after += res.kept_tokens;
-        stats.full_res_tokens += res.full_res_tokens;
-        stats.pooled_2x2_tokens += res.pooled_2x2_tokens;
-        stats.dropped_uniform_tokens += res.dropped_uniform_tokens;
-        if res.kept_tokens > 0 && res.kept_tokens < res.total_tokens {
+        if stats.record_result(&res) {
             let compressed_ht = HostTensor::from_f32_as(
                 &res.latents_f32,
                 [1, res.kept_tokens, packed_in_ch],
@@ -424,7 +384,6 @@ async fn maybe_compress_qwen2_ref_latents<'r>(
             )?;
             *ref_t = req.import(compressed_ht).await?;
             coords_per_ref.push(Some(res.coords_yx));
-            stats.refs_compressed += 1;
             any_compressed = true;
         } else {
             coords_per_ref.push(None);
@@ -1036,7 +995,7 @@ async fn run_qwen2_entrypoint<'r>(
             ckpt.meta.ref_grids,
             ckpt.meta.ref_compressed_coords,
             ckpt.meta.by_block,
-            Qwen2SpatialPruneStats::default(),
+            SpatialRefPruneStats::default(),
             ckpt.outpaint_mask,
             ckpt.edit_source,
             init_f32,
@@ -1056,7 +1015,7 @@ async fn run_qwen2_entrypoint<'r>(
                 op_prefix: "qwen_image_2",
                 vae_in_channels: vae_cfg.in_channels,
                 patch_px: vae_scale,
-                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_fill: QWEN2_OUTPAINT_FILL,
                 outpaint_blend: if interior_preserve {
                     QWEN2_OUTPAINT_BLEND
                 } else {
@@ -1120,11 +1079,26 @@ async fn run_qwen2_entrypoint<'r>(
             req,
             enc_refs,
             &prep_refs.grids,
+            Some(&prep_refs.rgb_guides),
             packed_in_ch,
             protect_first,
             &policy,
         )
         .await?;
+        if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
+            let kept_ratio = spatial_stats.tokens_after as f64 / spatial_stats.tokens_before as f64;
+            tracing::info!(
+                refs_compressed = spatial_stats.refs_compressed,
+                tokens_before = spatial_stats.tokens_before,
+                tokens_after = spatial_stats.tokens_after,
+                kept_ratio = format_args!("{kept_ratio:.4}"),
+                full_res = spatial_stats.full_res_tokens,
+                pooled_2x2 = spatial_stats.pooled_2x2_tokens,
+                dropped_uniform = spatial_stats.dropped_uniform_tokens,
+                rgb_guided = !prep_refs.rgb_guides.is_empty(),
+                "Qwen-Image 2.1 spatial reference token compression complete"
+            );
+        }
         let ref_latents = concat_optional_tensors(req, enc_refs, 1).await?;
 
         let noise_spec = qwen2_latent_noise_spec(
@@ -1385,28 +1359,15 @@ fn build_qwen2_layout(
         Some(orig) => renumber_promoted_angle_ref_labels(&prompt_text, orig, prompt_ref_count),
         None => prompt_text,
     };
-    let effective_prompt = if upscale_source_prepended {
+    let mut effective_prompt = if upscale_source_prepended {
         let extra = references.len() - 1;
         upscale_request(&shift_angle_ref_labels(&renumbered, extra), extra > 0)
     } else {
         renumbered
     };
 
-    let interior_preserve =
-        !f.upscale && is_pure_outpaint(f.edit_frame, &effective_prompt, references.len());
-    if interior_preserve {
-        // Carry the resolved Workflow (1) pure-outpaint decision into `layout.edit_frame` so
-        // filling a blank prompt below never flips `is_pure_outpaint` back to `false` at run time.
-        f.edit_frame = f.edit_frame.map(|ef| ef.with_preserve_interior(true));
-    }
-    // When the user leaves the prompt blank (empty or bare `<image1>` tag from Canvas) on a
-    // Workflow (1) pure outpaint, `OutpaintFill::White` needs an explicit continuation prompt so
-    // Qwen-Image 2.1 extends the scene instead of keeping the padded border margins blank.
-    let effective_prompt = if interior_preserve && is_blank_edit_prompt(&effective_prompt) {
-        "Extend <image1> naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged.".to_owned()
-    } else {
-        effective_prompt
-    };
+    let interior_preserve = !f.upscale
+        && settle_pure_outpaint(&mut f.edit_frame, &mut effective_prompt, references.len(), "<image1>");
     let planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "Qwen-Image 2.1", ref_id_prefix: "qwen2_ref", init_id_prefix: "qwen2_init",
@@ -2714,10 +2675,89 @@ mod tests {
                     let enc_refs = vec![req.import(r1_ht).await?, req.import(r2_ht).await?];
                     let ref_grids = vec![(2u32, 2u32), (6u32, 6u32)];
 
+                    assert_eq!(
+                        Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Exact).spatial_prune,
+                        None
+                    );
+                    let quality_policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Quality);
+                    assert_eq!(quality_policy.spatial_prune, None);
+                    let quality_policy = Qwen2PrefixOptPolicy { spatial_prune: Some(SpatialRefPruneConfig::conservative()), ..quality_policy };
+
+                    // Exercise RGB-guided wiring (`Some(&rgb_guides)`) with noisy unit-variance
+                    // latents (where `None` drops 0 tokens).
+                    let noisy_r1_vals: Vec<f32> = (0..4 * in_c)
+                        .map(|i| (((i * 37 + 11) % 23) as f32 / 11.5) - 1.0)
+                        .collect();
+                    let noisy_r2_vals: Vec<f32> = (0..36 * in_c)
+                        .map(|i| (((i * 53 + 17) % 29) as f32 / 14.5) - 1.0)
+                        .collect();
+                    let noisy_r1_t = req.import(HostTensor::from_f32_as(&noisy_r1_vals, [1, 4, in_c], DType::Bf16)?).await?;
+                    let noisy_r2_t = req.import(HostTensor::from_f32_as(&noisy_r2_vals, [1, 36, in_c], DType::Bf16)?).await?;
+                    let r1_rgba = vec![128u8; (2 * 8) * (2 * 8) * 4];
+                    let mut r2_rgba = vec![255u8; (6 * 8) * (6 * 8) * 4];
+                    for py in 0..(6 * 8) {
+                        for px in 0..(6 * 8) {
+                            if (16..32).contains(&py) && (16..32).contains(&px) {
+                                let off = (py * 48 + px) * 4;
+                                let stripe = ((px + py) % 4) < 2;
+                                r2_rgba[off..off + 4].copy_from_slice(if stripe {
+                                    &[210, 120, 80, 255]
+                                } else {
+                                    &[25, 35, 140, 255]
+                                });
+                            }
+                        }
+                    }
+                    let rgb_guides = vec![
+                        SpatialRgbGuide::from_rgba8_for_vae(&r1_rgba, 16, 16, 4, 2, 2)
+                            .map_err(|e| AuthorError::InvalidOp { op: "rgb_guide_r1".into(), detail: e.to_string() })?,
+                        SpatialRgbGuide::from_rgba8_for_vae(&r2_rgba, 48, 48, 4, 6, 6)
+                            .map_err(|e| AuthorError::InvalidOp { op: "rgb_guide_r2".into(), detail: e.to_string() })?,
+                    ];
+                    let (_, _, noisy_none_stats) = maybe_compress_qwen2_ref_latents(
+                        req,
+                        vec![noisy_r1_t.clone(), noisy_r2_t.clone()],
+                        &ref_grids,
+                        None,
+                        in_c,
+                        true,
+                        &quality_policy,
+                    )
+                    .await?;
+                    assert_eq!(noisy_none_stats.refs_compressed, 0, "noisy latents without RGB guide must drop 0");
+                    let (_, lone_coords, _) = maybe_compress_qwen2_ref_latents(
+                        req,
+                        vec![noisy_r2_t.clone()],
+                        &ref_grids[1..],
+                        Some(&rgb_guides[1..]),
+                        in_c,
+                        false,
+                        &quality_policy,
+                    )
+                    .await?;
+                    assert!(lone_coords.is_none(), "a lone reference stays whole");
+                    let (_, rgb_comp_coords, rgb_stats) = maybe_compress_qwen2_ref_latents(
+                        req,
+                        vec![noisy_r1_t, noisy_r2_t],
+                        &ref_grids,
+                        Some(&rgb_guides),
+                        in_c,
+                        true, // protect <image1>
+                        &quality_policy,
+                    )
+                    .await?;
+                    assert_eq!(rgb_stats.refs_compressed, 1);
+                    assert_eq!(rgb_stats.tokens_before, 40);
+                    assert!(rgb_stats.tokens_after < 28, "expected RGB-guided ref2 compression, got {}", rgb_stats.tokens_after);
+                    let rgb_comp = rgb_comp_coords.as_ref().expect("RGB-guided ref2 must be compressed");
+                    assert!(rgb_comp[0].is_none(), "protected <image1> must stay uncompressed");
+                    assert!(rgb_comp[1].is_some(), "RGB-guided <image2> must be spatially compressed");
+
                     let (enc_refs, comp_coords, sp_stats) = maybe_compress_qwen2_ref_latents(
                         req,
                         enc_refs,
                         &ref_grids,
+                        None,
                         in_c,
                         true, // protect <image1>
                         &policy,
@@ -2927,7 +2967,7 @@ mod tests {
                 op_prefix: "qwen_image_2",
                 vae_in_channels: 4,
                 patch_px: QWEN2_VAE_SCALE_FACTOR,
-                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_fill: QWEN2_OUTPAINT_FILL,
                 outpaint_blend: OutpaintBlendMode::None,
                 allow_outpaint_padding: false,
                 allow_pixel_preserve: false,
@@ -2990,7 +3030,7 @@ mod tests {
                 op_prefix: "qwen_image_2",
                 vae_in_channels: 4,
                 patch_px: QWEN2_VAE_SCALE_FACTOR,
-                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_fill: QWEN2_OUTPAINT_FILL,
                 outpaint_blend: QWEN2_OUTPAINT_BLEND,
                 allow_outpaint_padding: true,
                 allow_pixel_preserve: true,
@@ -3057,7 +3097,7 @@ mod tests {
             assert_eq!(hints_blank.features.get("edit_preserve"), Some(&json!(true)));
             let layout_blank = hints_blank.prepared_state::<Qwen2ResolvedLayout>().unwrap();
             assert!(layout_blank.edit_frame.is_some_and(|ef| ef.preserve_interior));
-            assert!(!is_blank_edit_prompt(&layout_blank.effective_prompt));
+            assert!(layout_blank.effective_prompt.starts_with("Extend <image1> naturally"));
             assert!(is_pure_outpaint(
                 layout_blank.edit_frame,
                 &layout_blank.effective_prompt,

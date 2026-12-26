@@ -652,6 +652,9 @@ pub struct OutputText {
     pub output: String,
     pub index: u32,
     pub text: String,
+    /// All of it is said: what's left is to keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// A video's verified segment plan and the completed prefix, in absolute shot frames.
@@ -1407,6 +1410,9 @@ pub enum StreamEvent {
         /// Document heads at which `rows` were read.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         heads: Vec<String>,
+        /// The project's revision `rows`, `gone` and `state` were read at, as a project's `seq`. None when `whole` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
         /// Those gone from it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gone: Vec<String>,
@@ -1796,6 +1802,9 @@ pub struct MachineStatus {
     /// Encrypted projects locked there: what they hold isn't counted anywhere here.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub locked_projects: u32,
+    /// Why no work of an encrypted project goes there, and what to do; empty: it may.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub takes_no_encrypted: String,
 }
 
 /// A predicted request on a machine (cl-1123): its item's id there (`cozy:upcoming:<key>`, `cozy:prepare:<key>`), its run's state
@@ -2453,6 +2462,14 @@ pub struct Quote {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Agreed {
     pub usd_micros_per_hour: i64,
+}
+
+/// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is: nobody
+/// pays more than they were shown.
+pub fn usd_an_hour(micros: i64) -> String {
+    let mills = micros.saturating_add(999) / 1000;
+    let places = if mills % 10 == 0 { 2 } else { 3 };
+    format!("${:.places$}", mills as f64 / 1e3)
 }
 
 /// `DELETE /v1/machines/{name}[?force=true]`: `changed` is false when it had ended already. While

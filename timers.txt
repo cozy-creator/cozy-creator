@@ -78,7 +78,8 @@ crates/calcifer/src/project/vault.rs | once_locked | instant_deadline | dyn | e 
 crates/calcifer/src/project/vault.rs | open_cloned_mount | instant_deadline | LOCK_DRAIN | e | vault transition drain bound while opening cloned mount
 crates/calcifer/src/project/vault.rs | operate | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
 crates/calcifer/src/project/vault.rs | operate#2 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
-crates/calcifer/src/project/vault.rs | operate#3 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
+crates/calcifer/src/project/vault.rs | operate#3 | instant_deadline | LOCK_SETTLE | e | how long a lock gives its runs to settle on their machines before they settle here
+crates/calcifer/src/project/vault.rs | operate#4 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
 crates/calcifer/src/project/vault.rs | relocate | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault relocation
 crates/calcifer/src/project/vault.rs | relocate#2 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault relocation
 crates/calcifer/src/project/vault.rs | sync_supervisor | elapsed_cmp | 5s | n | periodic vault sync supervisor cadence
@@ -242,6 +243,7 @@ crates/project-mount/src/sys/linux.rs | unmount | elapsed_cmp | LATE | a | singl
 crates/project-mount/src/sys/linux.rs | unmount#2 | elapsed_cmp | dyn | n | liveness sampling cadence while an unmount goes on
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
+crates/strassen-media/src/signs.rs | watch | recv_timeout | SAMPLE_INTERVAL | n | how often a run looks whether the ffmpeg it waits for moves bytes
 crates/strassen-model/src/author_host.rs | VramHighWaterMonitor::start | wait_timeout | dur | n | periodic VRAM high-water sampling cadence (50 ms cuMemGetInfo) during active request execution
 crates/strassen-model/src/llm_worker.rs | WorkerLlmHost::submit_and_stream | recv_timeout | LOOK_EVERY | n | how often a chat without new words looks for signs from its card
 crates/strassen/src/exec/signs.rs | Signs::with | wait_timeout_while | LOOK_EVERY | n | how often a run looks for new signs from its card

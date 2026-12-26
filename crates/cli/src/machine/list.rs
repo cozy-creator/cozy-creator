@@ -5,7 +5,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{ClientRun, GpuReading, GpuUse, LiveRentals, LiveRun, Machine, MachineKind, MachineList, MachineState, MachineStatus, Operation, Rental},
+    calcifer::{ClientRun, GpuReading, GpuUse, LiveRentals, LiveRun, Machine, MachineKind, MachineList, MachineState, MachineStatus, Operation, Rental, usd_an_hour},
     error::Error,
 };
 
@@ -70,7 +70,7 @@ fn human(ctx: &Context, list: &MachineList, out: &mut impl Write) -> io::Result<
             out,
             "Rentals running: {} · {}/hour now{}",
             rentals.count,
-            usd(rentals.usd_micros_per_hour),
+            usd_an_hour(rentals.usd_micros_per_hour),
             accrued(rentals)
         )?;
     }
@@ -152,7 +152,7 @@ pub(crate) fn rows(ctx: &Context, list: &MachineList) -> Vec<Vec<String>> {
             gpus_cell(m),
             family_cell(m.status.as_ref()),
             state_cell(m),
-            rental.map_or("—".into(), |r| usd(r.usd_micros_per_hour)),
+            rental.map_or("—".into(), |r| usd_an_hour(r.usd_micros_per_hour)),
             rental.map_or("—".into(), spent),
             uptime(m),
             m.running.to_string(),
@@ -293,7 +293,7 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
         record = record
             .field("sku", &r.sku)
             .field("gpus", gpus_of_rental(r))
-            .field("$/hour", usd(r.usd_micros_per_hour))
+            .field("$/hour", usd_an_hour(r.usd_micros_per_hour))
             .field("spent", spent(r))
             .field("disk", format!("{} GB", r.disk_gb))
             .field(
@@ -334,6 +334,9 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
     }
     if let Some(note) = held(m) {
         record = record.field("held", m.held.as_deref().unwrap_or_default()).note(note);
+    }
+    if let Some(note) = super::takes_no_encrypted(m) {
+        record = record.note(note);
     }
     if m.state != MachineState::Ended {
         record = record.field("running", m.running).field("queued", m.queued);

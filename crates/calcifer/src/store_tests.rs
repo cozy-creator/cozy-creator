@@ -243,6 +243,33 @@ fn request_cancel_emits_lifecycle_events_and_machine_stop_eligibility() {
     )));
 }
 
+/// A run that a lock canceled says so, whatever its machine says of it. One that was canceled before says what its machine does.
+#[test]
+fn a_run_that_a_lock_canceled_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    store.put_machine(&MachineRow {
+        name: "pod".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+        key: dir.path().join("pod.key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    for (n, before, says) in [(1, false, "canceled: the project was locked"), (2, true, "explicitly canceled")] {
+        let id = RunId::mint([n; 12]);
+        store.submit(&format!("key-{n}"), &format!("digest-{n}"), NewRun {
+            project: None, id: id.clone(), kind: Kind::Call, target: "test/fn".into(), hub: None, machine: Some("pod".into()), pinned: true,
+            spec: v1::RunSpec::default(), out_dir: dir.path().join("out"), warnings: vec![], inputs: vec![], wants: None, agreed: None,
+            stays: vec![], batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        assert!(store.mark_sent(id.as_str(), "pod").unwrap());
+        store.accept(id.as_str(), "pod", &v1::RunState { id: id.to_string(), state: "running".into(), ..Default::default() }).unwrap();
+        if before { store.request_cancel(id.as_str()).unwrap(); }
+        store.cancel_for_lock(id.as_str()).unwrap();
+        let reason = Reason { code: "canceled".into(), message: "explicitly canceled".into(), ..Default::default() };
+        store.settle(id.as_str(), &v1::Outcome { status: "canceled".into(), reason: Some(reason), ..Default::default() }, 1).unwrap();
+        let run = store.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+        assert_eq!((run.status, run.reason.unwrap().message.as_str()), (Status::Canceled, says));
+    }
+}
+
 #[test]
 fn peer_addresses_and_tier_persist_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -538,6 +565,21 @@ fn a_deletion_cut_short_is_finished_at_the_next_start() {
         let next = Store::open(&at(name)).unwrap();
         assert_eq!((owed(&next), left(name), next.known_projects().unwrap().len()), (false, 0, 0), "{name}");
     }
+}
+
+/// A store made before a clean-up named its project still has what's owed, and takes more.
+#[test]
+fn a_clean_up_noted_without_its_project_is_still_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("state.db");
+    drop(Store::open(&at).unwrap());
+    Connection::open(&at).unwrap().execute_batch("ALTER TABLE machine_owed DROP COLUMN project;
+        INSERT INTO machine_owed (machine, view, folder) VALUES ('local', '/views/old', '/film')").unwrap();
+    let store = Store::open(&at).unwrap();
+    let gone = |project: &str, view: &str| api::machine::ViewGone { project: project.into(), view: view.into() };
+    store.owe("local", &gone("its-id", "/views/new"), Path::new("/film"), 0).unwrap();
+    let film = std::path::PathBuf::from("/film");
+    assert_eq!(store.owed_to("local").unwrap(), [(gone("its-id", "/views/new"), film.clone()), (gone("", "/views/old"), film)]);
 }
 
 /// A deletion is finished as it returns, whatever else Calcifer writes: neither its writes nor its checkpoints are in the way.

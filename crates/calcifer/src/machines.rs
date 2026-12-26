@@ -55,7 +55,7 @@ use crate::{
     Calcifer,
     api::{Api, Refusal, parse},
     link::{self, Link, LinkError},
-    project::Unplaced,
+    project::{Unplaced, vault::RemoteScope},
     rentals::{Hubs, Shape, Word, hub_refusal},
     store::{AskKind, Endpoint, MachineRow, RunJournal, Store},
     took::Took,
@@ -105,6 +105,8 @@ pub(crate) struct Machines {
     pub(crate) by_hand: Mutex<HashMap<String, Arc<crate::update::ByHand>>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
+    /// Whether state.db may hold an owed clean-up (`owed`): true at start, so the first answer looks; false once a look finds none.
+    pub(crate) maybe_owed: std::sync::atomic::AtomicBool,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
@@ -295,6 +297,7 @@ impl Machines {
             rc_ready: Notify::new(),
             by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
+            maybe_owed: true.into(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
@@ -1536,21 +1539,24 @@ impl Machines {
             .collect()
     }
 
-    /// Closes each `(machine, scope)` there at once. A machine locks a project by itself when nobody uses it there any more, so one
-    /// that gives no answer is followed anew: what this computer had open there counts no more as its new Status stream begins.
-    pub(crate) async fn lock_project_scopes(self: &Arc<Self>, targets: Vec<(String, String)>, timeout: Duration) {
+    /// Closes each scope on its machine at once, and ends those of this computer's runs there that its lock didn't wait for. A machine
+    /// locks a project by itself when nobody uses it there any more, so one that gives no answer is followed anew: what this computer
+    /// had open there counts no more as its new Status stream begins. It's asked again until it has answered.
+    pub(crate) async fn lock_project_scopes(self: &Arc<Self>, targets: Vec<RemoteScope>, timeout: Duration) {
         let mut resolved = Vec::new();
-        for (name, scope_id) in targets {
-            let Ok(Some(row)) = self.store().machine(&name) else {
+        for target in targets {
+            let name = &target.machine;
+            let Ok(Some(row)) = self.store().machine(name) else {
                 continue;
             };
             if row.state == MachineState::Ended || row.trust.is_peer() {
                 continue;
             }
-            let link = self.calcifer.link(&name).ok().flatten();
-            resolved.push((name, link, scope_id));
+            let link = self.calcifer.link(name).ok().flatten();
+            resolved.push((target, link));
         }
-        for name in self.lock_scopes(resolved, timeout).await {
+        for target in self.lock_scopes(resolved, timeout).await {
+            let name = target.machine.clone();
             if let Some((_, _, task)) = lock(&self.watching).remove(&name) {
                 task.abort();
                 self.lists.unfollowed(&name);
@@ -1558,14 +1564,36 @@ impl Machines {
             if let Ok(Some(row)) = self.store().machine(&name) {
                 self.watch(&row);
             }
+            self.spawn(self.clone().lock_scope_once_it_answers(target, timeout));
         }
     }
 
-    /// Closes each scope on its machine over the connection given; answers the machines that gave no answer to one.
-    async fn lock_scopes(&self, targets: Vec<(String, Option<Link>, String)>, timeout: Duration) -> BTreeSet<String> {
-        let futs = targets.into_iter().map(|(name, link, scope)| async move {
-            let Some(link) = link else { return Some(name) };
-            match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
+    /// `target` is closed there, and its runs ended, as soon as the machine answers, unless it ended meanwhile. If the project is open
+    /// again by then, only for the runs, which nobody else ends: its next request there opens it again. Kept in memory only: after a
+    /// restart of Calcifer the runs go on to their end, and the machine closes the project by itself.
+    async fn lock_scope_once_it_answers(self: Arc<Self>, mut target: RemoteScope, timeout: Duration) {
+        let mut changed = self.calcifer.machine_watch(&target.machine);
+        let (mut pause, never) = (crate::Pause::default(), tokio::sync::Notify::new());
+        loop {
+            pause.wait(&never, Some(&mut changed)).await;
+            target.machine = self.calcifer.machine_name_now(&target.machine);
+            let same = |open: &RemoteScope| open.machine == target.machine && open.scope == target.scope;
+            if self.ended_here(&target.machine) || (target.cancel.is_empty() && crate::project::vault::remote_scopes(&self).iter().any(same)) {
+                return;
+            }
+            let link = self.calcifer.link(&target.machine).ok().flatten();
+            if self.lock_scopes(vec![(target.clone(), link)], timeout).await.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Closes each scope on its machine over the connection given; answers those whose machine gave no answer to it.
+    async fn lock_scopes(&self, targets: Vec<(RemoteScope, Option<Link>)>, timeout: Duration) -> Vec<RemoteScope> {
+        let futs = targets.into_iter().map(|(target, link)| async move {
+            let Some(link) = link else { return Some(target) };
+            let answer = tokio::time::timeout(timeout, link.lock_vault_scope(&target.scope, &target.cancel)).await;
+            match answer {
                 Ok(Ok(()) | Err(LinkError::NotFound)) => None,
                 Ok(Err(LinkError::Refused { ref code, .. }))
                     if matches!(code.as_str(), "vault_scope_not_found" | "vault_not_sealed" | "route_not_found") =>
@@ -1574,12 +1602,12 @@ impl Machines {
                 }
                 Ok(Err(error)) => {
                     let code = match &error { LinkError::Refused { code, .. } => code.as_str(), _ => "machine_unreachable" };
-                    tracing::debug!(machine = %name, code, "it didn't lock a project");
-                    Some(name)
+                    tracing::debug!(machine = %target.machine, code, "it didn't lock a project");
+                    Some(target)
                 }
                 Err(_) => {
-                    tracing::debug!(machine = %name, "it didn't answer a project's lock in time");
-                    Some(name)
+                    tracing::debug!(machine = %target.machine, "it didn't answer a project's lock in time");
+                    Some(target)
                 }
             }
         });
@@ -1803,7 +1831,11 @@ impl Machines {
             if seen.stopped {
                 machine.state = MachineState::Stopped;
             }
-            machine.status = seen.frame.as_ref().map(|frame| self.visible(&row.name, frame));
+            machine.status = seen.frame.as_ref().map(|frame| {
+                let left_out = crate::placement::may_leave_ram(row, frame);
+                let takes_no_encrypted = left_out.map_or_else(String::new, |(why, what)| format!("it {why}, so an encrypted project's work doesn't go there. {what}"));
+                MachineStatus { takes_no_encrypted, ..self.visible(&row.name, frame) }
+            });
             held = seen.frame.as_ref().map(|f| f.runs.clone()).unwrap_or_default();
             activity = seen.frame.as_ref().map(|f| f.activity.clone()).unwrap_or_default();
             queue = seen.frame.as_ref().and_then(|f| f.queue.clone()).unwrap_or_default();
@@ -2180,12 +2212,11 @@ impl Machines {
             }
         }
         // Read after the cut.
-        let open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
-        let targets = open.into_iter().filter_map(|(name, scope)| {
-            let link = last.get(name.as_str())?.clone();
-            Some((name, link, scope))
+        let targets = crate::project::vault::remote_scopes(self).into_iter().filter_map(|open| {
+            let link = last.get(open.machine.as_str())?.clone();
+            Some((open, link))
         });
-        let unlocked = self.lock_scopes(targets.collect(), crate::project::vault::REMOTE_LOCK_TIMEOUT).await;
+        let unlocked: BTreeSet<String> = self.lock_scopes(targets.collect(), crate::project::vault::REMOTE_LOCK_TIMEOUT).await.into_iter().map(|open| open.machine).collect();
         for row in &rows {
             self.watch(row);
         }
@@ -3706,6 +3737,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         others: vec![],
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
         locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:")).count() as u32,
+        takes_no_encrypted: String::new(),
     }
 }
 

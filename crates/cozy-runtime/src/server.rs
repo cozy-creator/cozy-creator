@@ -58,7 +58,7 @@ use crate::quantize::{self, QuantizeRequest};
 use crate::gpu_residency::{
     GpuDeviceResidency, LiveAdmissionRefusal, LiveAdmissionSpec, ModelResidencyTier,
     NodeGpuResidency as GpuMemoryAuthority,
-    RegimeWeightProfile, estimate_invoke_activation_working_set, query_physical_gpu_uuid,
+    AttentionCopies, RegimeWeightProfile, estimate_invoke_activation_working_set, query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -77,6 +77,7 @@ use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::ResolvedModelWeights;
 use strassen::{Error, Memory, OutOfMemory, Result, ShortAt, Shortage};
 use strassen_model::LazyResource;
+use tensorfs_tools::format::layout::GROUP_STAGE_LM_HEAD;
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -336,7 +337,7 @@ fn extract_v2_header_group_layout(
     let mut pinned: u64 = 0;
     let mut total: u64 = 0;
     let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
-    for meta in groups.values() {
+    for (&group_id, meta) in groups {
         total = total.saturating_add(meta.aligned_bytes);
         match meta.kind {
             tensorfs::format::GroupKind::PinnedShared => {
@@ -346,11 +347,13 @@ fn extract_v2_header_group_layout(
                 let entry = by_block.entry(index).or_insert(0);
                 *entry = entry.saturating_add(meta.aligned_bytes);
             }
-            tensorfs::format::GroupKind::StageOnly => {
-                // StageOnly groups (LM head, vision tower, MTP draft, AdaLN tables, grafted LoRAs)
-                // are staged on demand and must stay in `total` only — NOT `pinned` — matching
-                // `ResolvedModelWeights::from_v2_header` so 6 GiB VRAM caps do not blow up.
+            // Read in the same pass as the blocks, so a plan holds it beside them.
+            tensorfs::format::GroupKind::StageOnly if group_id == GROUP_STAGE_LM_HEAD => {
+                pinned = pinned.saturating_add(meta.aligned_bytes);
             }
+            // A vision tower, a draft head, H3's refiner: read in passes of their own. AdaLN: tables read on the host, or
+            // a projection of some 30 MiB.
+            tensorfs::format::GroupKind::StageOnly => {}
         }
     }
     if cpu_pinned_bytes > 0 {
@@ -723,6 +726,7 @@ impl LoadedConstruction {
         geometry: Option<DenoiseGeometry>,
         steps: usize,
         ranks: usize,
+        copies: AttentionCopies,
     ) -> LiveAdmissionSpec {
         let weight_bytes = self.estimated_gpu_weight_bytes();
         let (total_weight_bytes, pinned_weight_bytes, block_vmm_bytes) =
@@ -731,7 +735,7 @@ impl LoadedConstruction {
                     .iter()
                     .map(|&b| crate::gpu_residency::vmm_align_saturating(b))
                     .collect();
-                ((*total).max(weight_bytes), *pinned, block_vmm)
+                (*total, *pinned, block_vmm)
             } else {
                 (weight_bytes, weight_bytes, Vec::new())
             };
@@ -739,8 +743,9 @@ impl LoadedConstruction {
         let (peak_activation_bytes, min_activation_bytes) = estimate_invoke_activation_working_set(
             geometry,
             hidden_dim,
-            total_weight_bytes,
+            total_weight_bytes.max(weight_bytes),
             ranks,
+            copies,
         );
         LiveAdmissionSpec {
             total_weight_bytes,
@@ -1623,6 +1628,17 @@ impl ExecutorSession {
         self.vram_cap_bytes.filter(|&cap| cap <= self.vram_budget_bytes)
     }
 
+    fn short_at_admission(&self, gpu_id: i32, [asked, free, shortfall]: [u64; 3], geometry: Option<DenoiseGeometry>) -> Shortage {
+        Shortage {
+            asked: Some(asked),
+            free: Some(free),
+            limit: self.own_vram_limit(),
+            by_length: geometry.is_some_and(|geometry| geometry.length_counts),
+            by_limit: could_have(&self.worker_state, gpu_id).is_some_and(|(has, limit)| only_the_limit(has, shortfall, limit)),
+            ..Shortage::of(Memory::Gpu, ShortAt::Admission)
+        }
+    }
+
     pub fn loaded_construction_count(&self) -> usize {
         self.constructions.len() + self.wasm_constructions.len()
     }
@@ -2037,7 +2053,6 @@ impl ExecutorSession {
             }
         }
         tracing::info!(
-            project = %project,
             stage_memo_dropped,
             prepared_dropped,
             llm_prefix_dropped,
@@ -2150,25 +2165,7 @@ impl ExecutorSession {
                 Some(format!("0x{:016x}", bundle.schema_hash())),
             );
         }
-        let live_arch = if self.config.target_arch_explicit {
-            Some(self.config.target_arch)
-        } else {
-            #[cfg(feature = "cuda")]
-            {
-                let dev = if self.devices.trim().is_empty() {
-                    0
-                } else {
-                    parse_first_cuda_device(&self.devices)
-                };
-                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(dev)
-                    .ok()
-                    .and_then(SmArch::from_sm_code)
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                None
-            }
-        };
+        let live_arch = self.live_arch();
         let resolved: Option<(PathBuf, Option<SmArch>)> =
             if let Some(cfg) = self
                 .config
@@ -4658,6 +4655,28 @@ impl ExecutorSession {
         let _ = active_devices;
     }
 
+    /// The architecture of the first card, or the one that was asked for. `None` if no card answers.
+    fn live_arch(&self) -> Option<SmArch> {
+        if self.config.target_arch_explicit {
+            return Some(self.config.target_arch);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let dev = if self.devices.trim().is_empty() {
+                0
+            } else {
+                parse_first_cuda_device(&self.devices)
+            };
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(dev)
+                .ok()
+                .and_then(SmArch::from_sm_code)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            None
+        }
+    }
+
     /// Single-authority pre-invoke VRAM relief: delegates Strassen weight/scratch reclamation to
     /// `varena::GpuMemoryManager::ensure_free_vram` (exact aligned shortfall, Rungs 1–4, zero
     /// manual sibling loops), falling back to external/non-varena caches (idle Ulysses follower
@@ -5945,16 +5964,22 @@ impl ExecutorSession {
                 .and_then(Value::as_u64)
                 .and_then(|s| usize::try_from(s).ok())
                 .unwrap_or(1);
+            let copies = AttentionCopies::of(
+                effective_profile,
+                effective_attention_backend,
+                self.live_arch().unwrap_or(self.config.target_arch),
+            );
             let admission_spec = self
                 .constructions
                 .get(&invoke.construction)
-                .map(|c| c.live_admission_spec(prepared_app.geometry, steps, target_devs.len()))
+                .map(|c| c.live_admission_spec(prepared_app.geometry, steps, target_devs.len(), copies))
                 .unwrap_or_else(|| {
                     let (peak_act, min_act) = estimate_invoke_activation_working_set(
                         prepared_app.geometry,
                         3072,
                         0,
                         target_devs.len(),
+                        copies,
                     );
                     LiveAdmissionSpec {
                         total_weight_bytes: 0,
@@ -6011,7 +6036,7 @@ impl ExecutorSession {
                             } => {
                                 let needs = needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes);
                                 let [required_bytes, available_bytes, shortfall_bytes] = refused_for(required_bytes, shortfall_bytes);
-                                let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit());
+                                let short = self.short_at_admission(gpu_id, [required_bytes, available_bytes, shortfall_bytes], prepared_app.geometry);
                                 let detail = format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
                                 );
@@ -6066,7 +6091,7 @@ impl ExecutorSession {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     let [required_bytes, available_bytes, shortfall_bytes] = refused_for(insuff.needed_bytes, insuff.shortfall_bytes);
-                    let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit());
+                    let short = self.short_at_admission(insuff.gpu_id, [required_bytes, available_bytes, shortfall_bytes], prepared_app.geometry);
                     let detail = format!(
                         "insufficient VRAM on gpu={}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)",
                         insuff.gpu_id
@@ -6112,8 +6137,8 @@ impl ExecutorSession {
                 regime = execution_regime_name(primary_regime),
                 min_floor_mib = primary_decision.min_floor_bytes >> 20,
                 activation_mib = primary_activation_bytes >> 20,
-                pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
-                stream_slots = primary_decision.tail_ring_slots.max(1),
+                resident_blocks = primary_decision.resident_blocks,
+                stream_slots = primary_decision.ring_slots.max(1),
                 "live strassen::exec + varena admission granted"
             );
             Some((
@@ -7346,10 +7371,6 @@ fn refused_for(required: u64, shortfall: u64) -> [u64; 3] {
     [required, required.saturating_sub(shortfall), shortfall]
 }
 
-fn short_at_admission(asked: u64, free: u64, limit: Option<u64>) -> Shortage {
-    Shortage { asked: Some(asked), free: Some(free), limit, ..Shortage::of(Memory::Gpu, ShortAt::Admission) }
-}
-
 fn out_of_memory(OutOfMemory { short, detail }: OutOfMemory) -> InvokeError {
     InvokeError::InWords { code: short.code(), message: short.in_words(), detail, short: Some(short) }
 }
@@ -8571,10 +8592,17 @@ pub fn send_committed_text_delta<W: Write + ?Sized>(
             sequence,
             byte_offset,
             delta: delta.to_owned(),
+            ended: false,
         }),
         ..Frame::default()
     };
     write_frame(writer, &frame)
+}
+
+/// Says that a call's last word is out, before its result is worked out and kept.
+pub(crate) fn send_text_end<W: Write + ?Sized>(writer: &mut W, request_id: &str, output: &str) -> io::Result<()> {
+    let text = executor_api::TextFrame { output: output.to_owned(), ended: true, ..Default::default() };
+    write_frame(writer, &Frame { event: Some(Event::Progress), kind: Kind::Text, request_id: request_id.to_owned(), text: Some(text), ..Frame::default() })
 }
 
 /// Emit one streaming text-delta `Event::Progress` (`Kind::Text`) frame over IPC (`cr-401`).
@@ -10203,9 +10231,19 @@ fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) 
 
 /// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for.
 fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
+    could_have(worker_state, gpu_id).map(|(has, limit)| needs_in_all(has, shortfall_bytes, limit))
+}
+
+/// What `gpu_id` has free and this worker can give back, and the limit on it.
+fn could_have(worker_state: &WorkerState, gpu_id: i32) -> Option<(u64, u64)> {
     let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
     let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
-    (!poisoned && free > 0).then(|| needs_in_all(free.saturating_add(reclaimable), shortfall_bytes, limit))
+    (!poisoned && free > 0).then(|| (free.saturating_add(reclaimable), limit))
+}
+
+/// Whether a GPU that `has` so much could give a request what it needs, if it weren't for `limit`.
+fn only_the_limit(has: u64, shortfall: u64, limit: u64) -> bool {
+    has >= needs_in_all(has, shortfall, limit)
 }
 
 /// What a request needs that had `has` and lacked `shortfall`: at least 64 MiB more than it had, in whole MiB. What fits `limit`
@@ -11758,6 +11796,9 @@ mod tests {
         Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
     };
     use tensorfs::store::Store;
+    use tensorfs_tools::format::layout::{
+        GROUP_STAGE_LM_HEAD, GROUP_STAGE_MTP, GROUP_STAGE_VISION, group_kind_for_id,
+    };
 
     use strassen::prelude::{ModelInputs, Request, entrypoint};
 
@@ -13813,14 +13854,14 @@ mod tests {
 
         // A conversation longer than its model reads says so in words, by its own code.
         let long = strassen_model::ModelError::InvalidInput(
-            strassen::AuthorError::ContextLengthExceeded { prompt: 50_000, limit: 40_960 }.to_string(),
+            strassen::AuthorError::ContextLengthExceeded { prompt: 50_000, limit: 40_960, on_card: true }.to_string(),
         );
         let long = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(long));
         let long = invoke_error_to_frame(long, "req-long".into(), "qwen3", 1, 0, t0).unwrap().outcome.unwrap();
         assert_eq!(long.code, CONTEXT_LENGTH_EXCEEDED);
         assert_eq!(
             long.message,
-            "the conversation is 50000 tokens and this model reads at most 40960. Start a new one."
+            "the conversation is 50000 tokens and this model reads at most 40960 on this GPU. Start a new one."
         );
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
@@ -17289,6 +17330,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!([limit - 64 * MIB, limit - 65 * MIB].map(|has| needs_in_all(has, 0, limit)), [limit, 12 << 30]);
         assert_eq!(needs_in_all(limit - 64 * MIB + 1, 0, limit), (12 << 30) + MIB, "it was too much before it was rounded");
         assert_eq!(refused_for(300 * MIB, 99 * MIB + 1), [300 * MIB, 200 * MIB, 100 * MIB]);
+        // A higher limit than 8 GiB helps on a GPU of 24, unless others hold 18 of them, and never where there's no limit.
+        let raise = |has: u64, limit| only_the_limit(has << 30, 200 * MIB, limit);
+        assert_eq!([raise(24, 8 << 30), raise(6, 8 << 30), raise(8, 8 << 30), raise(24, u64::MAX)], [true, false, false, false]);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -17339,7 +17383,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(outcome.code, "device_out_of_memory");
         let required_bytes = refused.fields["required_bytes"].as_u64().unwrap_or(0);
         let available_bytes = refused.fields["available_bytes"].as_u64().unwrap_or(0);
-        assert_eq!(refused.short, Some(short_at_admission(required_bytes, available_bytes, Some(768 * MIB))));
+        let sizes = [required_bytes, available_bytes, required_bytes - available_bytes];
+        assert_eq!(refused.short, Some(tight_sess.short_at_admission(0, sizes, None)));
         assert!(outcome.message.contains("768 MiB is Cozy's limit"), "{}", outcome.message);
         let min_act_bytes = refused.fields["min_activation_bytes"].as_u64().unwrap_or(0);
         assert!(
@@ -17367,6 +17412,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Some(DenoiseGeometry::image(1024, 1024)),
             8,
             1,
+            AttentionCopies::EightBit,
         );
         assert!(spec.peak_activation_bytes > 0 && spec.min_activation_bytes > 0);
         assert!(!spec.block_vmm_bytes.is_empty());
@@ -18126,194 +18172,139 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         }
     }
 
-    #[test]
-    fn extract_v2_header_group_layout_excludes_stage_only_from_pinned_for_6gib_caps() {
-        use tensorfs::format::{
-            Body, COZY_ARCH_QWEN3_5_LM, ClassRef, Component, ComponentV2, Config, Dtype,
-            GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, GroupKind, GroupMeta, Header, Location,
-            Metadata, ObjectRef, Tensor,
-        };
+    /// A language model with one tensor of the given size in each of its groups, and a picture encoder of 3 GiB beside it.
+    fn language_model_header(groups: &[(u32, u64)]) -> Header {
+        use tensorfs::format::{COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_VL_VISION, ComponentV2, GroupMeta};
 
-        const MIB: u64 = 1024 * 1024;
-        const GIB: u64 = 1024 * MIB;
-
-        // 1 GiB PinnedShared + 24 x 256 MiB StreamedBlock (6 GiB) + 3 GiB StageOnly (LM head /
-        // vision / MTP / grafted LoRA) = 10 GiB total, but only 1 GiB pinned!
-        let pinned_bytes = GIB;
-        let block_bytes = 256 * MIB;
-        let stage_only_bytes = 3 * GIB;
-        let mut chunks = vec![ObjectRef::new("a".repeat(64), pinned_bytes).unwrap()];
-        let mut tensors = vec![Tensor {
-            key: "token_embd.weight".into(),
-            dtype: Dtype::BF16,
-            shape: vec![1024, pinned_bytes / 2048],
-            body: Body::Data(Location {
-                chunk: 0,
-                offset: 0,
-                length: pinned_bytes,
-            }),
-        }];
-        let mut groups = BTreeMap::from([(
-            GROUP_PINNED_SHARED,
-            GroupMeta {
-                kind: GroupKind::PinnedShared,
-                aligned_bytes: pinned_bytes,
-            },
-        )]);
-        let mut tensor_groups = vec![GROUP_PINNED_SHARED];
-        for i in 0u32..24 {
-            let chunk_idx = i + 1;
-            chunks.push(ObjectRef::new(format!("b{:063x}", chunk_idx), block_bytes).unwrap());
+        let mut chunks = Vec::new();
+        let mut tensors = Vec::new();
+        for (chunk, &(group, bytes)) in groups.iter().enumerate() {
+            chunks.push(ObjectRef::new(format!("{chunk:064x}"), bytes).unwrap());
             tensors.push(Tensor {
-                key: format!("blk.{i}.ffn_gate.weight"),
-                dtype: Dtype::BF16,
-                shape: vec![1024, block_bytes / 2048],
-                body: Body::Data(Location {
-                    chunk: u64::from(chunk_idx),
-                    offset: 0,
-                    length: block_bytes,
-                }),
-            });
-            let gid = i + 1;
-            groups.insert(
-                gid,
-                GroupMeta {
-                    kind: GroupKind::StreamedBlock { index: i },
-                    aligned_bytes: block_bytes,
+                key: match group {
+                    0 => "token_embd.weight".into(),
+                    GROUP_STAGE_LM_HEAD => "output.weight".into(),
+                    GROUP_STAGE_VISION => "v.patch_embd.weight".into(),
+                    GROUP_STAGE_MTP => "mtp.eh_proj.weight".into(),
+                    block => format!("blk.{}.ffn_gate.weight", block - 1),
                 },
-            );
-            tensor_groups.push(gid);
+                dtype: Dtype::BF16,
+                shape: vec![1024, bytes / 2048],
+                body: Body::Data(Location { chunk: chunk as u64, offset: 0, length: bytes }),
+            });
         }
-        let stage_chunk_idx = chunks.len() as u64;
-        chunks.push(ObjectRef::new("d".repeat(64), stage_only_bytes).unwrap());
-        tensors.push(Tensor {
-            key: "output.weight".into(),
-            dtype: Dtype::BF16,
-            shape: vec![1024, stage_only_bytes / 2048],
-            body: Body::Data(Location {
-                chunk: stage_chunk_idx,
-                offset: 0,
-                length: stage_only_bytes,
-            }),
-        });
-        groups.insert(
-            GROUP_STAGE_ONLY_BASE,
-            GroupMeta {
-                kind: GroupKind::StageOnly,
-                aligned_bytes: stage_only_bytes,
+        let model = ComponentV2 {
+            component: Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                config: json!({ "model_type": "qwen3_5", "tie_word_embeddings": false }).as_object().unwrap().clone(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
             },
-        );
-        tensor_groups.push(GROUP_STAGE_ONLY_BASE);
-
-        let comp = Component {
-            name: "model".into(),
-            class: ClassRef::new("cozy", "1", "Qwen35"),
-            config: Config::default(),
-            tensors,
-            assets: BTreeMap::new(),
-            ..Default::default()
+            arch: COZY_ARCH_QWEN3_5_LM.into(),
+            groups: groups
+                .iter()
+                .map(|&(group, aligned_bytes)| (group, GroupMeta { kind: group_kind_for_id(group), aligned_bytes }))
+                .collect(),
+            tensor_groups: groups.iter().map(|&(group, _)| group).collect(),
         };
-        let hdr = Header::new_v2(
-            chunks,
-            None,
-            vec![ComponentV2 {
-                component: comp,
-                arch: COZY_ARCH_QWEN3_5_LM.into(),
-                groups,
-                tensor_groups,
-            }],
-            Metadata::new(),
-        )
-        .unwrap();
+        let bytes = 3 << 30;
+        let encoder = ComponentV2 {
+            component: Component {
+                name: "mmproj".into(),
+                class: ClassRef::new("transformers", "5", "Qwen3VLVisionModel"),
+                tensors: vec![Tensor {
+                    key: "v.patch_embd.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1024, bytes / 2048],
+                    body: Body::Data(Location { chunk: chunks.len() as u64, offset: 0, length: bytes }),
+                }],
+                ..Default::default()
+            },
+            arch: COZY_ARCH_QWEN3_VL_VISION.into(),
+            groups: BTreeMap::from([(
+                GROUP_STAGE_VISION,
+                GroupMeta { kind: group_kind_for_id(GROUP_STAGE_VISION), aligned_bytes: bytes },
+            )]),
+            tensor_groups: vec![GROUP_STAGE_VISION],
+        };
+        chunks.push(ObjectRef::new("e".repeat(64), bytes).unwrap());
+        Header::new_v2(chunks, None, vec![model, encoder], Metadata::new()).unwrap()
+    }
 
+    #[test]
+    fn a_layout_pins_the_lm_head_and_no_other_stage_only_group() {
+        const GIB: u64 = 1 << 30;
+
+        let mut groups = vec![(0, GIB), (GROUP_STAGE_LM_HEAD, GIB / 2), (GROUP_STAGE_VISION, 2 * GIB), (GROUP_STAGE_MTP, GIB)];
+        groups.extend((1..=24).map(|block| (block, GIB / 4)));
         let (total, pinned, blocks) =
-            extract_v2_header_group_layout(&hdr, "model").expect("layout extracted");
-        assert_eq!(total, 10 * GIB);
-        assert_eq!(
-            pinned, pinned_bytes,
-            "StageOnly bytes MUST NOT inflate pinned_weight_bytes"
-        );
-        assert_eq!(blocks.len(), 24);
-        assert_eq!(pinned + blocks.iter().sum::<u64>() + stage_only_bytes, total);
+            extract_v2_header_group_layout(&language_model_header(&groups), "model").unwrap();
+        assert_eq!((total, pinned), (10 * GIB + GIB / 2, GIB + GIB / 2));
+        assert_eq!(blocks, [GIB / 4; 24]);
 
-        // Under a 4 GiB usable VRAM budget (6 GiB cap), 1 GiB pinned + 256 MiB blocks fits cleanly
-        // in DoubleBuffered, whereas wrongly counting 3 GiB StageOnly in pinned would blow the cap.
         let profile = RegimeWeightProfile {
             total_weight_bytes: total,
             pinned_weight_bytes: pinned,
-            max_block_bytes: blocks.iter().copied().max().unwrap_or(0),
+            max_block_bytes: GIB / 4,
             tiled_activation_bytes: 0,
         };
         let sel = varena::select_regime(profile.to_regime_input(4 * GIB, 0));
-        assert!(sel.fits, "StageOnly-excluded layout must fit under 4 GiB usable VRAM");
+        assert!(sel.fits);
         assert_eq!(sel.regime, varena::ExecutionRegime::DoubleBuffered);
 
-        // When blocks is empty (only PinnedShared + StageOnly), layout still returns (total, total, []).
-        let mono_chunks = vec![
-            ObjectRef::new("e".repeat(64), pinned_bytes).unwrap(),
-            ObjectRef::new("f".repeat(64), stage_only_bytes).unwrap(),
-        ];
-        let mono_comp = Component {
-            name: "model".into(),
-            class: ClassRef::new("cozy", "1", "Monolith"),
-            config: Config::default(),
-            tensors: vec![
-                Tensor {
-                    key: "a.weight".into(),
-                    dtype: Dtype::BF16,
-                    shape: vec![1024, pinned_bytes / 2048],
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: 0,
-                        length: pinned_bytes,
-                    }),
-                },
-                Tensor {
-                    key: "b.weight".into(),
-                    dtype: Dtype::BF16,
-                    shape: vec![1024, stage_only_bytes / 2048],
-                    body: Body::Data(Location {
-                        chunk: 1,
-                        offset: 0,
-                        length: stage_only_bytes,
-                    }),
-                },
-            ],
-            assets: BTreeMap::new(),
-            ..Default::default()
+        // Without blocks nothing can be streamed, so all of it is pinned.
+        let whole = language_model_header(&[(0, GIB), (GROUP_STAGE_VISION, 3 * GIB)]);
+        assert_eq!(extract_v2_header_group_layout(&whole, "model"), Some((4 * GIB, 4 * GIB, vec![])));
+    }
+
+    #[test]
+    fn live_admission_counts_the_weights_outside_the_blocks() {
+        const MIB: u64 = 1 << 20;
+
+        // Qwen3.5 9B in BF16.
+        let (table, block, head) = (1940 * MIB, 412 * MIB, 1940 * MIB);
+        let mut groups = vec![(0, table), (GROUP_STAGE_LM_HEAD, head), (GROUP_STAGE_VISION, 870 * MIB), (GROUP_STAGE_MTP, 460 * MIB)];
+        groups.extend((1..=32).map(|index| (index, block)));
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("chat.cozytensors");
+        fs::write(&header, language_model_header(&groups).to_cbor().unwrap()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * 1024 * MIB));
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
         };
-        let mono_hdr = Header::new_v2(
-            mono_chunks,
-            None,
-            vec![ComponentV2 {
-                component: mono_comp,
-                arch: COZY_ARCH_QWEN3_5_LM.into(),
-                groups: BTreeMap::from([
-                    (
-                        GROUP_PINNED_SHARED,
-                        GroupMeta {
-                            kind: GroupKind::PinnedShared,
-                            aligned_bytes: pinned_bytes,
-                        },
-                    ),
-                    (
-                        GROUP_STAGE_ONLY_BASE,
-                        GroupMeta {
-                            kind: GroupKind::StageOnly,
-                            aligned_bytes: stage_only_bytes,
-                        },
-                    ),
-                ]),
-                tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE],
-            }],
-            Metadata::new(),
-        )
-        .unwrap();
-        let (m_total, m_pinned, m_blocks) =
-            extract_v2_header_group_layout(&mono_hdr, "model").expect("monolith layout extracted");
-        assert!(m_blocks.is_empty());
-        assert_eq!(m_total, pinned_bytes + stage_only_bytes);
-        assert_eq!(m_pinned, m_total);
+        start.application = "qwen3_5:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let loaded = session.handle_command(sample_load_command(&header)).unwrap();
+        assert!(loaded.ok, "{} ({})", loaded.code, loaded.detail);
+        let spec = session.constructions["c1"].live_admission_spec(None, 1, 1, AttentionCopies::None);
+        let admit = |usable: u64| {
+            let card = usable + crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES;
+            GpuDeviceResidency::new(-1, card).evaluate_live_admission(&spec, &BTreeSet::new())
+        };
+        let full = |usable| admit(usable).unwrap().varena_regime == varena::ExecutionRegime::FullResident;
+
+        let embeddings_and_blocks = table + 32 * block + spec.peak_activation_bytes;
+        let all = embeddings_and_blocks + head + (870 + 460) * MIB;
+        assert!(!full(embeddings_and_blocks), "the LM head has no room");
+        assert!(!full(embeddings_and_blocks + head), "the vision tower and the draft head have no room");
+        assert!(!full(all - 2 * MIB));
+        assert!(full(all), "the picture encoder is a model of its own");
+
+        // The least a pass can run with holds the head beside one block, and nothing that it doesn't read.
+        let least = table + head + block + spec.min_activation_bytes;
+        assert_eq!(admit(least).unwrap().min_floor_bytes, least);
+        assert!(matches!(admit(least - 2 * MIB), Err(LiveAdmissionRefusal::InfeasibleFloor { .. })));
+
+        // Before the GPU's libraries are loaded it isn't refused for what they may leave free.
+        let card = GpuDeviceResidency::new(-1, least + crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES);
+        let more = 192 * MIB;
+        let fresh = crate::gpu_residency::GpuResidencySnapshot { unmeasured_reserve_bytes: more, ..card.snapshot() };
+        assert_eq!(card.admit(&spec, &fresh, more).unwrap().min_floor_bytes, least);
+        assert!(card.admit(&spec, &fresh, more + 2 * MIB).is_err());
     }
 
     #[test]

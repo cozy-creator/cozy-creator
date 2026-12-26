@@ -6,7 +6,7 @@ import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable } from "../../app/project"
 import type { Project } from "../../types"
 import { say } from "../../ui/notes"
-import { usd } from "../format"
+import { usdAnHour } from "../format"
 import { called, gpusWords, stateWords } from "./words"
 
 /** Only the latest ask's answer is kept: an earlier one landing after it would undo it. */
@@ -83,7 +83,7 @@ export function Spec({ machine, now, name = true }: { machine: Machine; now: num
     <div className="spec">
       {name && <b>{called(machine)}</b>}
       {gpus && <span>{gpus}</span>}
-      {machine.rental && <span>{usd(machine.rental.usd_micros_per_hour)}/h</span>}
+      {machine.rental && <span>{usdAnHour(machine.rental.usd_micros_per_hour)}/h</span>}
       <span>{stateWords(machine, now)}</span>
     </div>
   )

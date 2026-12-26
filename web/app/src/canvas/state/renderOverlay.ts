@@ -372,7 +372,8 @@ export function reconcileRenderFromSnapshot(
   render: RenderOverlay,
   asset: Asset,
   opts: {
-    snapshotSeq: MutationSeq
+    /** The project's revision `asset`, and what's queued, are from. */
+    rowSeq: MutationSeq
     queued: boolean
     here: boolean
     madeHere: boolean
@@ -397,7 +398,7 @@ export function reconcileRenderFromSnapshot(
   ])
 
   const prevTakes = render.kind === "queued" || render.kind === "streaming" ? render.takes : []
-  const takes = prevTakes.filter((t) => !listed.has(t.id) && (t.ackSeq === null || t.ackSeq >= opts.snapshotSeq))
+  const takes = prevTakes.filter((t) => !listed.has(t.id) && (t.ackSeq === null || t.ackSeq > opts.rowSeq))
 
   const suppressed = new Set<string>()
   for (const id of render.suppressedTakes) {
@@ -405,7 +406,7 @@ export function reconcileRenderFromSnapshot(
   }
 
   const prevAskSeq = render.kind === "queued" ? render.askSeq : null
-  const answeredAsk = prevAskSeq !== null && prevAskSeq < opts.snapshotSeq
+  const answeredAsk = prevAskSeq !== null && prevAskSeq <= opts.rowSeq
   const askSeq = answeredAsk ? null : prevAskSeq
 
   let canceling = render.kind === "streaming" || render.kind === "queued" ? render.canceling : false

@@ -139,6 +139,11 @@ impl Projects {
         let open = self.open.lock().expect("projects lock").get(named).and_then(Weak::upgrade)
             .filter(|project| inspection.validate(project).is_ok());
         let project = match open { Some(project) => project, None => self.get(api, named).map_err(|error| error.0)? };
+        Self::inspection_of(api, project, inspection)
+    }
+
+    /// The same for a `project` that's open. It asks for no other project, whose folder may not answer: the vault clock's one thread reads by it.
+    pub(super) fn inspection_of<'a>(api: &Arc<Api>, project: Arc<Project>, inspection: &'a vault::ProjectInspection) -> Result<SealingStore<'a>, Error> {
         inspection.validate(&project)?;
         Ok(SealingStore { project, controller: Arc::downgrade(&api.calcifer), authority: Authority::Inspection(inspection) })
     }
@@ -417,6 +422,9 @@ pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (
 ) STRICT, WITHOUT ROWID;";
 /// Auto-routing provenance (`AutoRouteProvenance`) when a run was routed via `model: "auto"` or `cozy/auto`.
 pub(crate) const ROUTES: &str = "CREATE TABLE IF NOT EXISTS run_routes (run TEXT PRIMARY KEY, routed TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+
+/// What's left of a response's conversation once it's summed up (cl-1543), by the response's id, and the run it goes with.
+pub(crate) const RESPONSES: &str = "CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, run TEXT NOT NULL, held TEXT NOT NULL) STRICT, WITHOUT ROWID;";
 
 pub(super) const UNSEEN_SCHEMA:&str="CREATE TABLE IF NOT EXISTS project_unseen (
     project TEXT NOT NULL, box TEXT NOT NULL, number INTEGER NOT NULL,

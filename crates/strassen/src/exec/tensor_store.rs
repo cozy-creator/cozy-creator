@@ -386,10 +386,22 @@ struct TensorEntry {
     desc: TensorDesc,
     byte_len: u64,
     refcount: usize,
+    /// How many of `refcount` are [saved chats'](DeviceTensorStore::retain_saved).
+    saved: usize,
+    /// Its rows of the tokens before this one are a saved chat's, or were. Nobody writes them any more.
+    saved_to: usize,
+    /// The running chat that writes the rows behind those, by its request and its handle.
+    writer: Option<(u64, u64)>,
     touch_seq: u64,
     /// [`DeviceTensorStore::stays_on_device`].
     stays: bool,
     backing: TensorBacking,
+}
+
+impl TensorEntry {
+    fn only_saved(&self) -> bool {
+        self.saved > 0 && self.writer.is_none()
+    }
 }
 
 /// Runtime-owned store for device-resident immutable tensors, generation fencing
@@ -606,6 +618,18 @@ impl DeviceTensorStore {
     pub fn resident_tensor_bytes(&self) -> u64 {
         self.resident_tensor_bytes
     }
+    /// What the tensors `ids` take on the device, or will once they are back there.
+    pub(crate) fn bytes_of(&self, ids: &BTreeSet<u64>) -> u64 {
+        ids.iter().filter_map(|id| self.entries.get(id)).map(|entry| entry.byte_len).sum()
+    }
+    /// [`Self::bytes_of`] with every tensor that [`Self::stays_on_device`].
+    pub(crate) fn bytes_kept_with(&self, ids: &BTreeSet<u64>) -> u64 {
+        self.entries.iter().filter(|(id, entry)| entry.stays || ids.contains(*id)).map(|(_, entry)| entry.byte_len).sum()
+    }
+    /// Every tensor, and whether it is in RAM.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.entries.iter().map(|(&id, entry)| (id, matches!(entry.backing, TensorBacking::HostRamTier { .. })))
+    }
     #[inline]
     pub fn host_ram_tier_bytes(&self) -> u64 {
         self.host_ram_tier_bytes
@@ -671,6 +695,9 @@ impl DeviceTensorStore {
                 desc,
                 byte_len: declared,
                 refcount: 1,
+                saved: 0,
+                saved_to: 0,
+                writer: None,
                 touch_seq,
                 stays: false,
                 backing,
@@ -880,7 +907,6 @@ impl DeviceTensorStore {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_in_host_ram_tier(&self, handle: &DeviceTensorId) -> Result<bool, ExecError> {
         let entry = self.lookup_entry(handle, "is_in_host_ram_tier")?;
         Ok(matches!(entry.backing, TensorBacking::HostRamTier { .. }))
@@ -900,12 +926,12 @@ impl DeviceTensorStore {
         }
     }
 
-    /// The GPU memory of a tensor that nobody but `handle` holds.
+    /// The GPU memory of a tensor that nobody but `handle` and saved chats hold.
     #[cfg(feature = "cuda")]
     pub(crate) fn sole_cuda_device(&mut self, handle: &DeviceTensorId) -> Option<&mut DeviceBuf> {
         self.lookup_entry(handle, "sole_cuda_device").ok()?;
         match self.entries.get_mut(&handle.id)? {
-            TensorEntry { refcount: 1, backing: TensorBacking::CudaDevice(buf), .. } => Some(buf),
+            TensorEntry { refcount, saved, backing: TensorBacking::CudaDevice(buf), .. } if *refcount == *saved + 1 => Some(buf),
             _ => None,
         }
     }
@@ -920,7 +946,8 @@ impl DeviceTensorStore {
         self.entries.values().filter_map(place).collect()
     }
 
-    /// `handle`'s tensor under another shape that its memory has room for. `handle` is gone then.
+    /// `handle`'s tensor under another shape that its memory has room for. `handle` is gone then, and those of the saved
+    /// chats that have the tensor too: they need the new one.
     #[cfg(feature = "cuda")]
     pub(crate) fn reshape_cuda_device(
         &mut self,
@@ -937,7 +964,11 @@ impl DeviceTensorStore {
             });
         };
         self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
-        self.insert_resident(desc, bytes, entry.backing, "reshape_cuda_device")
+        let TensorEntry { refcount, saved, saved_to, writer, backing, .. } = entry;
+        let new = self.insert_resident(desc, bytes, backing, "reshape_cuda_device")?;
+        let entry = self.entries.get_mut(&new.id).expect("inserted");
+        (entry.refcount, entry.saved, entry.saved_to, entry.writer) = (refcount, saved, saved_to, writer);
+        Ok(new)
     }
 
     pub(crate) fn touch_handle(&mut self, handle: &DeviceTensorId) {
@@ -956,10 +987,10 @@ impl DeviceTensorStore {
         }
     }
 
-    /// Return coldest (LRU) currently device-resident handles covering at least `target_bytes`,
-    /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
-    /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers)
-    /// and those that [`Self::stays_on_device`].
+    /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, then the
+    /// coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
+    /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers) and those that
+    /// [`Self::stays_on_device`].
     pub(crate) fn evict_lru_to_host_ram_candidates_excluding(
         &self,
         target_bytes: u64,
@@ -969,7 +1000,7 @@ impl DeviceTensorStore {
         if target_bytes == 0 {
             return Vec::new();
         }
-        let mut cold: Vec<(bool, u64, u64, DeviceTensorId)> = self
+        let mut cold: Vec<(bool, bool, u64, u64, DeviceTensorId)> = self
             .entries
             .iter()
             .filter_map(|(&id, e)| {
@@ -989,15 +1020,15 @@ impl DeviceTensorStore {
                     desc: e.desc.clone(),
                     byte_len: e.byte_len,
                 };
-                Some((is_protected, e.touch_seq, id, handle))
+                Some((is_protected, !e.only_saved(), e.touch_seq, id, handle))
             })
             .collect();
         // Evict non-protected coldest tensors first; fall back to protected inputs only if still
         // needed (host-RAM-tier inputs stream directly into the pre-allocated arena via H2D).
-        cold.sort_by_key(|&(prot, seq, id, _)| (prot, seq, id));
+        cold.sort_by_key(|&(prot, unsaved, seq, id, _)| (prot, unsaved, seq, id));
         let mut picked = Vec::new();
         let mut acc = 0u64;
-        for (_, _, _, handle) in cold {
+        for (.., handle) in cold {
             if acc >= target_bytes {
                 break;
             }
@@ -1060,7 +1091,6 @@ impl DeviceTensorStore {
 
     /// Planner-owned restore from the `PinnedHostBudget`-charged host-RAM tier back to
     /// CPU-resident backing (`Q1 Option-B`, crate-private, zero disk I/O).
-    #[allow(dead_code)]
     pub(crate) fn restore_from_host_ram_cpu(
         &mut self,
         handle: &DeviceTensorId,
@@ -1133,14 +1163,13 @@ impl DeviceTensorStore {
         Ok(byte_len)
     }
 
-    /// Planner-owned restore from the `PinnedHostBudget`-charged host-RAM tier back into CUDA
-    /// VRAM (`Q1 Option-B`, crate-private, zero disk I/O).
+    /// Moves a tensor from the host-RAM tier back to the device, into `buf`.
     #[cfg(feature = "cuda")]
-    #[allow(dead_code)]
     pub(crate) fn restore_from_host_ram_cuda(
         &mut self,
         cuda: &CudaEngineInner,
         handle: &DeviceTensorId,
+        buf: DeviceBuf,
     ) -> Result<u64, ExecError> {
         self.validate_handle(handle, None, None, "restore_from_host_ram_cuda")?;
         let byte_len = self.entries[&handle.id].byte_len;
@@ -1148,18 +1177,6 @@ impl DeviceTensorStore {
             TensorBacking::HostRamTier { bytes, .. } => Arc::clone(bytes),
             TensorBacking::CudaDevice(_) | TensorBacking::CpuResident(_) => return Ok(0),
         };
-        let alloc_len = if bytes.is_empty() {
-            0
-        } else {
-            bytes.len().max(256)
-        };
-        let buf = DeviceBuf::alloc_on_stream(
-            cuda.driver_arc(),
-            cuda.device(),
-            alloc_len,
-            cuda.compute_stream(),
-        )
-        .map_err(|e| map_strassen_err("restore_from_host_ram_cuda_alloc", alloc_len as u64, e))?;
         if !bytes.is_empty() {
             buf.upload_sync(&bytes, cuda.compute_stream())
                 .map_err(|e| map_strassen_err("restore_from_host_ram_cuda_h2d", byte_len, e))?;
@@ -1406,11 +1423,65 @@ impl DeviceTensorStore {
         Ok(entry.refcount)
     }
 
+    /// Retains a tensor for a saved chat of `tokens` tokens, until [`Self::release_saved`].
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId, tokens: usize) -> Result<usize, ExecError> {
+        let refs = self.retain_tensor(handle)?;
+        let entry = self.entries.get_mut(&handle.id).expect("retained");
+        entry.saved += 1;
+        entry.saved_to = entry.saved_to.max(tokens);
+        Ok(refs)
+    }
+
+    /// Whether `writer` may write the rows of the tokens from `from` on, though saved chats have the tensor too. Only one
+    /// may, for as long as it holds the tensor, and only behind all that was saved. What never was may be shared by others.
+    pub(crate) fn write_behind(&mut self, handle: &DeviceTensorId, writer: (u64, u64), from: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(&handle.id).filter(|entry| entry.writer.is_none_or(|now| now == writer)) else {
+            return false;
+        };
+        entry.writer = (entry.saved_to > 0 && from >= entry.saved_to).then_some(writer);
+        entry.writer.is_some()
+    }
+
+    /// Whether `writer` may write the tensor where it is, as nobody else holds it or [`Self::write_behind`] let it. With
+    /// `from`, only if that's still behind all that was saved.
+    pub(crate) fn may_write(&self, handle: &DeviceTensorId, writer: (u64, u64), from: Option<usize>) -> bool {
+        self.lookup_entry(handle, "may_write").is_ok_and(|entry| {
+            entry.refcount == 1 || entry.writer == Some(writer) && from.is_none_or(|from| from >= entry.saved_to)
+        })
+    }
+
+    pub(crate) fn writes_behind(&self, handle: &DeviceTensorId, writer: (u64, u64)) -> bool {
+        self.entries.get(&handle.id).is_some_and(|entry| entry.writer == Some(writer))
+    }
+
+    /// The handle of the tensor's writer is a new one.
+    pub(crate) fn writer_is_now(&mut self, handle: &DeviceTensorId, writer: (u64, u64)) {
+        if let Some(entry) = self.entries.get_mut(&handle.id) {
+            entry.writer = Some(writer);
+        }
+    }
+
+    pub(crate) fn release_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        self.validate_handle(handle, None, None, "release_saved")?;
+        let entry = self.entries.get_mut(&handle.id).expect("validated");
+        entry.saved = entry.saved.saturating_sub(1);
+        self.release_tensor(handle)
+    }
+
+    /// Whether the tensor belongs to a saved chat and no running one writes behind it. So it's the first to leave the card,
+    /// even if a running one still holds it: that one goes on in a copy.
+    pub(crate) fn is_saved(&self, id: u64) -> bool {
+        self.entries.get(&id).is_some_and(TensorEntry::only_saved)
+    }
+
     pub fn release_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
         self.validate_handle(handle, None, None, "release_tensor")?;
         let remaining = {
             let entry = self.entries.get_mut(&handle.id).expect("validated");
             entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount == entry.saved {
+                entry.writer = None;
+            }
             entry.refcount
         };
         if remaining == 0
@@ -2844,8 +2915,9 @@ mod tests {
             },
         )
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
 
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let ref_kv = backend

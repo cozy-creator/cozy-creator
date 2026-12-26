@@ -82,9 +82,10 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");
     let mut fields: Map<String, Value> = held.iter().filter(|(field, _)| !OWN.contains(&field.as_str())).map(|(field, value)| (field.clone(), value.clone())).collect();
-    if let Some(tracks) = fields.remove("tracks") {
-        let timeline = api::calcifer::project::Timeline { tracks: vec![api::calcifer::project::Track { clips: super::tools::clips_of(&tracks) }] };
-        fields.insert("timeline".to_owned(), serde_json::to_value(timeline).expect("clips serialize"));
+    if fields.contains_key("tracks") {
+        let timeline = super::tools::on_the_wire(&fields, "timeline");
+        fields.remove("tracks");
+        fields.insert("timeline".to_owned(), timeline);
     }
     View {
         name: boxed.name.clone(),
@@ -405,7 +406,7 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
 
 async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
-    let folder::NodeSnapshot { written, heads, lock, walk, canvas } = {
+    let folder::NodeSnapshot { written, heads, lock, walk, canvas, .. } = {
         let _access = super::vault::admit_root(project.folder_root()).await?;
         project.require_view()?;
         folder.node_snapshot()?
@@ -476,7 +477,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -543,7 +544,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");

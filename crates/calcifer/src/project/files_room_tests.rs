@@ -39,7 +39,7 @@ fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
         node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..Default::default() },
         gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
         serving_gpus: 1,
-        files_memory_bytes: Some(room),
+        files_memory_bytes: Some(room), swap: Some(api::machine::Swap::Off),
         ..Default::default()
     });
 }

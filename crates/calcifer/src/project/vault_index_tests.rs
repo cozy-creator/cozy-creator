@@ -98,12 +98,12 @@ async fn the_index_forgets_a_project_that_is_encrypted() {
     // As its conversion leaves it: what was in its folder is in its view, and its keybag in its folder.
     start_tests::closed(&api);
     api.calcifer.retire_project(&id);
-    let (view, _ended) = (base.join("view"), CleanupRoot { id: id.clone(), root: root.clone() });
+    let (view, _ended) = (base.join("view"), CleanupRoot { id: id.clone(), root: root.clone(), views: api.machines.hubs.home().vault_views().unwrap() });
     fs::rename(&root, &view).unwrap();
     fs::create_dir_all(root.join(BACKING)).unwrap();
     let created = Keybag::create(&id, SecretString::from("a passphrase of some length".to_owned())).unwrap();
     created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
-    hold(&root, &view, created.keybag, created.secret);
+    hold(&api, &root, &view, created.keybag, created.secret);
     let _open = api.projects.open(&api, &root).unwrap();
     assert_eq!((known(row(&api, &root)), found(&index, &texts)), (texts, [0; 3]));
 

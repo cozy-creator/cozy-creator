@@ -609,8 +609,9 @@ pub(super) async fn clone_vault(
     let (dest_dir, stage) = stage_clone(&raw_dest).map_err(Refusal)?;
     let mut result = if let Some(engine) = engine {
         let stage_path = stage.path().to_path_buf();
+        let owner = Arc::clone(&api);
         let (mounted, keybag, secret) = tokio::task::spawn_blocking(move || {
-            let mounted = vault::stage_cloned_mount(&stage_path, &keybag, &secret, &engine)?;
+            let mounted = vault::stage_cloned_mount(&owner, &stage_path, &keybag, &secret, &engine)?;
             Ok::<_, Error>((mounted, keybag, secret))
         })
         .await
@@ -1093,6 +1094,8 @@ async fn sync_project_dir_with_gate(
         .map_err(|_| Error::internal("vault_sync_join", "vault media scan stopped"))??
     };
     let local_blobs = local_media.len() as u64;
+    // What stays on a machine was never in the project's folder, so no backup has it either.
+    let stays = |sha: &str| snapshot.lock.files.get(sha).is_some_and(folder::File::stays);
     if rotating
         && (pre_pull_media
             .keys()
@@ -1102,7 +1105,7 @@ async fn sync_project_dir_with_gate(
                 .assets
                 .values()
                 .flat_map(folder::Asset::files)
-                .any(|sha| !local_media.contains_key(folder::hex_of(sha))))
+                .any(|sha| !stays(sha) && !local_media.contains_key(folder::hex_of(sha))))
     {
         return Err(Error::conflict(
             "vault_rotation_media",
@@ -1676,7 +1679,7 @@ pub(crate) async fn materialize_cloned_view(
         }
         // Copies nobody has merged yet are parted here as a sync parts them.
         doc.settle_names(&sides)?;
-        doc.part_words(&sides)?;
+        doc.settle_texts(&sides)?;
         if doc.has_assets_namespace() {
             lock.assets = doc.project_assets(&BTreeMap::new())?;
         }

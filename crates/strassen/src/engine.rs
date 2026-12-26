@@ -406,7 +406,7 @@ impl fmt::Debug for MetalEngineInner {
 pub(crate) enum EngineBackend {
     Cpu,
     #[cfg(feature = "cuda")]
-    Cuda(Box<CudaEngineInner>),
+    Cuda(Arc<CudaEngineInner>),
     #[cfg(feature = "metal")]
     Metal(Box<MetalEngineInner>),
 }
@@ -570,7 +570,7 @@ impl Engine {
                 sm_count,
                 vram_budget_bytes,
                 signs,
-                backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
+                backend: EngineBackend::Cuda(Arc::new(CudaEngineInner {
                     cublas_workspace,
                     capturing: AtomicBool::new(false),
                     graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
@@ -757,6 +757,15 @@ impl Engine {
         None
     }
 
+    /// What models and what they keep could have of this GPU at most, whatever holds it now. `None`: not a CUDA one.
+    pub fn model_ceiling_bytes(&self) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return Some(c.varena_device.model_ceiling_bytes() as u64);
+        }
+        None
+    }
+
     /// Measured fixed CUDA runtime/cuBLAS workspace bytes owned by this engine (`0` on CPU).
     pub fn cuda_workspace_overhead_bytes(&self) -> u64 {
         #[cfg(feature = "cuda")]
@@ -899,7 +908,7 @@ impl Engine {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn cuda_inner(&self) -> Result<&CudaEngineInner> {
+    pub(crate) fn cuda_inner(&self) -> Result<&Arc<CudaEngineInner>> {
         match &self.backend {
             EngineBackend::Cuda(c) => Ok(c),
             _ => Err(Error::CudaUnavailable(

@@ -651,6 +651,11 @@ Reasoning effort is set to xhigh. Please think carefully through the task
                 "{name}:\n{}\nis not\n{expected}",
                 prompt.effective_prompt()
             );
+            let closed = Tools { choice: ToolChoice::Closed, ..tools.clone() };
+            let chat = Chat { tools: Some(&closed), ..chat };
+            let prompt =
+                render_chat_template("llm", &crate::qwen3::MODEL, &tok, None, &chat).unwrap();
+            assert!(prompt.effective_prompt() == expected, "{name}: it reads of them all the same");
             let none = Tools { choice: ToolChoice::None, ..tools.clone() };
             let chat = Chat { turns: &turns[..2], tools: Some(&none), ..chat };
             let prompt =

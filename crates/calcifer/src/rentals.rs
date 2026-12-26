@@ -548,6 +548,14 @@ impl Machines {
         if joins
             && let Some(order) = self.unanswered_order(&digest)?
         {
+            // One agreed at a higher price isn't joined: it may be billed at that.
+            let (most, now) = (RentBody::of(&order)?.request.max_usd_micros_per_hour, shape.agreed.map(|agreed| agreed.usd_micros_per_hour));
+            if let (Some(most), Some(now)) = (most, now) && most > now {
+                let mut dearer = order_pending(&order);
+                let [most, now] = [most, now].map(::api::calcifer::usd_an_hour);
+                dearer.message += &format!(" That one may cost up to {most}/h, more than the {now}/h agreed to now.");
+                return Err(dearer);
+            }
             return Ok((order, false));
         }
         // An ask the Hub would refuse unasked, or one this computer cannot sign, records nothing.
@@ -732,7 +740,7 @@ impl Machines {
                     self.unclaim_run_order(&ask.key);
                     if let Some(run) = &run {
                         let reason = Reason {
-                            code: "rental_refused".into(),
+                            code: error.code.clone(),
                             message: reason,
                             next: error.next.clone(),
                             ..Default::default()
@@ -2808,6 +2816,44 @@ pub(crate) mod tests {
         calcifer.close();
     }
 
+    /// A rent asked again while its Hub hasn't answered the first is that one order, unless that one agreed to a higher price than this one
+    /// does: then nothing is joined, and nothing more is ordered (cl-1721).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_order_is_joined_at_no_higher_price_than_agreed() {
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, routing::post};
+        let orders = Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+        let heard = orders.clone();
+        let app = Router::new()
+            .route("/v1/rental-quotes", post(|| async { Json(serde_json::json!({"price_usd_micros_per_hour": 1_440_000, "container_disk_gb": 300, "expected_price": {}})) }))
+            .route("/v1/rentals", post(move |headers: HeaderMap| async move {
+                lock(&heard).insert(headers["idempotency-key"].to_str().unwrap().to_owned());
+                (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": {"kind": "unavailable", "code": "hub_restarting", "message": "Restarting"}})))
+            }));
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let hub_gone = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub.clone(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        let rent = async |key: &str, usd_micros_per_hour| {
+            let shape = Shape { agreed: Some(Agreed { usd_micros_per_hour }), ..Shape::default() };
+            machines.rent(key, hub.as_str(), "rtx-4090", shape).await.err().expect("no order was taken")
+        };
+        assert_eq!(rent("first", 1_440_000).await.code, "hub_restarting");
+        let dearer = rent("cheaper", 1_100_000).await;
+        assert!(dearer.code == "rental_order_pending" && dearer.message.contains("up to $1.44/h, more than the $1.10/h"), "{dearer:?}");
+        assert_eq!(rent("same", 1_440_000).await.code, "hub_restarting");
+        assert_eq!(*lock(&orders), ["first".to_owned()].into());
+        hub_gone.abort();
+        machines.close();
+        calcifer.close();
+    }
+
     /// The projects are looked through before the first answer: only for a project's order, and only until it's found (cl-1549).
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2960,7 +3006,7 @@ pub(crate) mod tests {
 
     impl Elsewhere {
         pub(crate) async fn new() -> Self {
-            use ::api::machine::{NodePhase, StatusFrame, capability::{MlDsa65VerifyingKey, verify}};
+            use ::api::machine::{NodePhase, StatusFrame, Swap, capability::{MlDsa65VerifyingKey, verify}};
             use axum::{Json, Router, http::{HeaderMap, Method, StatusCode, Uri}, response::{IntoResponse as _, Sse, sse::Event}, routing::{delete, get}};
             use futures_util::StreamExt as _;
 
@@ -2986,6 +3032,12 @@ pub(crate) mod tests {
                     if silent.load(Ordering::Acquire) {
                         return std::future::pending().await;
                     }
+                    let mut frame = StatusFrame::default();
+                    frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                    if token.is_empty() && path == "/v1/status" {
+                        frame.swap = Some(Swap::Off);
+                        return Json(frame).into_response();
+                    }
                     if let Err(why) = signed {
                         return refuse(StatusCode::UNAUTHORIZED, "credential", "capability_invalid", why.to_string());
                     }
@@ -3004,9 +3056,7 @@ pub(crate) mod tests {
                     if path.starts_with("/v1/runs") {
                         return refuse(StatusCode::NOT_FOUND, "not_found", "run_not_found", "no such run".into());
                     }
-                    let mut frame = StatusFrame::default();
-                    frame.node.phase = NodePhase::Ready;
-                    frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                    (frame.node.phase, frame.swap) = (NodePhase::Ready, Some(Swap::Disk));
                     if headers.get("accept").is_some_and(|accept| accept == "text/event-stream") {
                         let first = Event::default().event("status").json_data(frame).unwrap();
                         let open = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(first)]).chain(futures_util::stream::pending());
@@ -3146,6 +3196,25 @@ pub(crate) mod tests {
         let ordered = MachineRow { key: own, ..row };
         assert_eq!(crate::machines::row_signer(&ordered).err().unwrap().code, "key_unreadable");
 
+        machines.close();
+        calcifer.close();
+    }
+
+    /// What anybody may read off a rental never counts as its status here: where an encrypted project's work goes stands on its answer to a
+    /// signed call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rentals_status_is_its_answer_to_a_signed_call() {
+        let rental = Elsewhere::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (calcifer, machines, home) = rental.computer(dir.path());
+        let key = rental.sign_in(&home);
+        machines.list_hub(rental.hub.as_str()).await;
+        assert!(calcifer.link("ryuk").unwrap().unwrap().status().await.is_err(), "it doesn't know this key yet");
+        assert!(machines.frame("ryuk").is_none());
+
+        rental.admit(&key);
+        rental.soon("Calcifer doesn't follow it", || machines.live_frame("ryuk").is_some()).await;
+        assert_eq!(machines.live_frame("ryuk").unwrap().swap, Some(::api::machine::Swap::Disk));
         machines.close();
         calcifer.close();
     }

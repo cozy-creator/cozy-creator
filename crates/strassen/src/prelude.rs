@@ -218,7 +218,7 @@ pub use crate::author::llm::{
     KvRows, KvView, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,
     MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan,
     MediaTransform, Part, PatchGrid, Patches, Penalties, Pos, PromptBuilder, Reasoning, Sampling,
-    Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn, Tokens, Toks,
+    RoundCostFn, Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn, Tokens, Toks,
     Turn, Usage, UserPart,
 };
 pub use crate::author::{CallForm, Function, ToolChoice, Tools};
@@ -257,15 +257,17 @@ pub use crate::author::tile::{
 };
 pub use crate::exec::graph::{
     DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,
-    TensorDesc,
+    TensorDesc, WeightEncoding,
 };
 pub use crate::tokenizer::Tokenizer;
 pub use crate::toolkit::diffusion::pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens, prune_static_video_tokens_2d,
+    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
+    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    compress_spatial_ref_tokens, validate_compressed_ref_coords,
+    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
+    validate_compressed_ref_coords,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

@@ -55,12 +55,24 @@ pub(crate) enum Said {
 /// A text output's words: the output, its item, and which of the two they are.
 pub(crate) type Words = (String, u32, Said);
 
-/// What was said of one, its parts one after another. `began`: the byte its newest part, `part`, begins at.
+/// What was said of one, its parts one after another. `began`: the byte its newest part, `part`, begins at. `ended`: all of it is.
 #[derive(Default)]
 struct Told {
     text: String,
     part: u32,
     began: usize,
+    ended: bool,
+}
+
+/// How much of each output's words a follower heard, in bytes, and whether it heard that there are no more.
+pub(crate) type Heard = BTreeMap<Words, (usize, bool)>;
+
+/// Words a follower hasn't heard: whose, from which byte, and whether they're the last.
+pub(crate) struct News {
+    pub of: Words,
+    pub at: u64,
+    pub words: String,
+    pub ended: bool,
 }
 
 /// A run's newest preview: the step it shows and its picture; `n` counts them from 1.
@@ -430,7 +442,7 @@ impl Engine {
         } else {
             api::config::EncryptObjects::Off
         };
-        Self::open_with_options(root, store, zero_trace, encrypt_objects, register_global)
+        Self::open_with_options(root, store, zero_trace, encrypt_objects, register_global, crate::sealed_vault::no_swap)
     }
 
     pub(crate) fn open_with_options(
@@ -439,12 +451,14 @@ impl Engine {
         zero_trace: bool,
         encrypt_objects: api::config::EncryptObjects,
         register_global: bool,
+        swap: fn() -> api::machine::Swap,
     ) -> io::Result<Arc<Self>> {
         let sealed_vault = if zero_trace || encrypt_objects == api::config::EncryptObjects::Ephemeral
         {
             Some(crate::sealed_vault::SealedVaultManager::open(
                 root,
                 register_global,
+                swap,
             )?)
         } else {
             None
@@ -463,6 +477,7 @@ impl Engine {
             true,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
     }
 
@@ -730,8 +745,8 @@ impl Engine {
             let (backend, of) = (Arc::clone(&self.backend), project.clone());
             self.threads.add(Some(project), move || drop(backend.write_records_of(Some(Some(&of)), true)));
         }
-        for project in crate::private_io::wait_out(&self.projects(), || self.threads.done()) {
-            tracing::warn!(project, "its folder doesn't answer: what is yet to be recorded there isn't");
+        for _ in crate::private_io::wait_out(&self.projects(), || self.threads.done()) {
+            tracing::warn!("a project's folder doesn't answer: what is yet to be recorded there isn't");
         }
         self.backend.give_up_records();
     }
@@ -1155,6 +1170,14 @@ impl Engine {
     pub(crate) fn files_in_memory(&self) -> bool {
         self.backend.sealed_vault.is_some() && crate::sealed_vault::in_project()
     }
+    /// Where this machine's memory can go now (`sealed_vault::swap`).
+    pub(crate) fn swap(&self) -> api::machine::Swap {
+        self.backend.sealed_vault.as_ref().map_or_else(crate::sealed_vault::swap, |vault| (vault.swap)())
+    }
+    /// The current scope's files are kept in memory here, and that can go to a disk now.
+    pub(crate) fn files_may_leave(&self) -> bool {
+        self.files_in_memory() && !self.swap().stays_in_ram()
+    }
 
     /// About what the files of run `id` of the current scope take in memory. 0: it has none, or they aren't kept there.
     pub(crate) fn files_size(&self, id: &str, function: &Value, payload: &Value, inputs: &[crate::journal::InputFile]) -> io::Result<u64> {
@@ -1394,7 +1417,8 @@ impl Engine {
     /// record of it goes. None of them can settle: their view is gone and its workspace locked, and Calcifer settled them as the lock
     /// ended them. Their threads end first: one still unwinding would write rows keyed by the project, or take this machine's own root
     /// for custody once its record is gone. Refused while they don't within `ENDED_WAIT` (Calcifer asks again), and while another
-    /// folder holds the project: `view`'s sealed mount point, which refuses every read, isn't counted as holding it.
+    /// folder holds the project: `view`'s sealed mount point, which refuses every read, isn't counted as holding it. Refused too if
+    /// anything here names the project after that.
     pub(crate) fn end_project(&self, project_id: &str, view: &std::path::Path) -> io::Result<()> {
         if one_holds(&self.read_journal(|j| ran_in(j, project_id))?, project_id, Some(view)) {
             return Err(project_held());
@@ -1415,6 +1439,9 @@ impl Engine {
         if !self.erase_project(project_id, Some(view))? {
             return Err(project_held());
         }
+        if self.read_journal(|j| j.project_roots())?.contains_key(project_id) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the project has records here still"));
+        }
         if !runs.is_empty() { tracing::warn!("a view a lock ended: {} run(s) there stopped and ended; its records retired", runs.len()); }
         Ok(())
     }
@@ -1423,12 +1450,6 @@ impl Engine {
         let mut ids = journal.private_active_ids(project_id)?;
         ids.extend(self.run_table.active_ids_for_project(project_id));
         Ok(ids.iter().map(|id| self.run_key(id)).collect())
-    }
-    /// The projects journaled here as having run in vault view `view` (cl-1064).
-    pub(crate) fn projects_at(&self, view: &std::path::Path) -> io::Result<Vec<String>> {
-        let projects = self.read_journal(|j| j.project_roots())?;
-        let digest = crate::private_io::unplaced(&api::machine::LocalPrivateStorage { project_id: String::new(), generation: 0, view_root: view.to_owned(), ordinary: false }).view_root;
-        Ok(projects.into_iter().filter(|(_, roots)| roots.contains(view) || roots.contains(&digest)).map(|(project, _)| project).collect())
     }
     /// Every record of a project whose folder is gone goes, unless a run of it goes: one whose thread hasn't ended it. The others
     /// can't end, as their records are in the folder, and one in line is sent again if the project comes back. Whether a folder
@@ -1509,8 +1530,8 @@ impl Engine {
     }
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it. The journal doesn't say where an encrypted one
-    /// is (`private_io::unplaced`): those are only looked at with `gone`, which tells. A folder may never answer, so each project is
-    /// looked at in its own thread.
+    /// is (`private_io::unplaced`), or one without a run here: those are only looked at with `gone`, which tells. A folder may never
+    /// answer, so each project is looked at in its own thread.
     pub(crate) fn forget_gone_projects(self: &Arc<Self>, gone: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) {
         if self.backend.sealed_vault.is_some() {
             return;
@@ -1520,7 +1541,7 @@ impl Engine {
             Err(error) => return tracing::warn!("the projects journaled here could not be read: {error}"),
         };
         for (project, roots) in projects {
-            if roots.iter().any(|root| root.is_relative()) != gone.is_some() { continue; }
+            if (roots.is_empty() || roots.iter().any(|root| root.is_relative())) != gone.is_some() { continue; }
             let (engine, gone) = (Arc::clone(self), gone.clone());
             self.threads.add(Some(project.clone()), move || {
                 if roots.iter().any(|root| root.is_absolute() && holds_project(root, &project)) || gone.is_some_and(|gone| !gone(&project)) { return; }
@@ -1974,6 +1995,8 @@ impl Engine {
     /// ended it.
     pub(crate) fn redeliver(&self, id: &str) -> io::Result<bool> {
         let key = self.run_key(id);
+        // Its next executor counts anew.
+        self.progress.lock().remove(&key);
         if let Some((is_starting, waiters)) = self.run_table.mutate(&key, |live| {
             let record = &mut live.record;
             if !matches!(record.state, State::Starting | State::Running)
@@ -3712,8 +3735,12 @@ impl Engine {
     /// or lagging deltas never duplicate committed bytes. Memory only, and only while it runs.
     pub(crate) fn observe_text(&self, id: &str, frame: &executor_api::TextFrame) {
         let key = self.run_key(id);
-        if frame.delta.is_empty() || frame.output.is_empty() || !self.owned.lock().contains(&key) {
+        if (frame.delta.is_empty() && !frame.ended) || frame.output.is_empty() || !self.owned.lock().contains(&key) {
             return;
+        }
+        if frame.ended {
+            self.texts.lock().unwrap().get_mut(&key).into_iter().flat_map(BTreeMap::values_mut).for_each(|told| told.ended = true);
+            return self.words_moved();
         }
         let said = match frame.part_kind.as_str() {
             "" | "text" => Said::Answer,
@@ -3748,37 +3775,43 @@ impl Engine {
             }
             told.text.push_str(slice);
         }
+        self.words_moved();
+    }
+
+    fn words_moved(&self) {
         let mut epoch = self.activity.lock().unwrap();
         epoch.words = epoch.words.saturating_add(1);
         self.activity_changed.notify_all();
     }
 
-    /// Run `id`'s text outputs past what a follower has heard of each (`heard`, bytes): each
-    /// output, its starting byte offset, and the words it hasn't heard; `heard` moves past them.
-    pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<Words, usize>) -> Vec<(Words, u64, String)> {
+    /// Run `id`'s text outputs past what a follower has heard of each: `heard` moves past them.
+    pub(crate) fn texts_after(&self, id: &str, heard: &mut Heard) -> Vec<News> {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
         let Some(outputs) = texts.get(&key) else { return vec![] };
         let mut news = vec![];
-        for (key, Told { text, .. }) in outputs {
-            let at = heard.entry(key.clone()).or_default();
-            if text.len() > *at {
-                let start = *at as u64;
-                news.push((key.clone(), start, text[*at..].to_owned()));
-                *at = text.len();
+        for (key, Told { text, ended, .. }) in outputs {
+            let (at, over) = heard.entry(key.clone()).or_default();
+            if text.len() > *at || (*ended && !*over) {
+                let from = (*at).min(text.len());
+                news.push(News { of: key.clone(), at: from as u64, words: text[from..].to_owned(), ended: *ended });
+                (*at, *over) = (text.len(), *ended);
             }
         }
         news
     }
 
     /// Whether run `id` has words a follower that heard `heard` hasn't.
-    pub(crate) fn texts_untold(&self, id: &str, heard: &BTreeMap<Words, usize>) -> bool {
+    pub(crate) fn texts_untold(&self, id: &str, heard: &Heard) -> bool {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
         texts.get(&key).is_some_and(|outputs| {
             outputs
                 .iter()
-                .any(|(key, told)| told.text.len() > heard.get(key).copied().unwrap_or(0))
+                .any(|(key, told)| {
+                    let (at, over) = heard.get(key).copied().unwrap_or_default();
+                    told.text.len() > at || (told.ended && !over)
+                })
         })
     }
 
@@ -5635,7 +5668,7 @@ pub(crate) mod tests {
         let told: Vec<(Said, String)> = engine
             .texts_after("r1", &mut BTreeMap::new())
             .into_iter()
-            .map(|((.., said), _, text)| (said, text))
+            .map(|news| (news.of.2, news.words))
             .collect();
         assert_eq!(
             told,
@@ -5644,6 +5677,15 @@ pub(crate) mod tests {
                 (Said::Answer, "I'll look. It's here.".to_owned())
             ]
         );
+        // Its last word is told as that at once, to one who has heard all of them too.
+        let mut heard = Heard::new();
+        engine.texts_after("r1", &mut heard);
+        assert!(!engine.texts_untold("r1", &heard));
+        engine.observe_text("r1", &executor_api::TextFrame { output: "text".into(), ended: true, ..Default::default() });
+        assert!(engine.texts_untold("r1", &heard));
+        let told: Vec<_> = engine.texts_after("r1", &mut heard).into_iter().map(|news| (news.of.2, news.words, news.ended)).collect();
+        assert_eq!(told, [(Said::Thinking, String::new(), true), (Said::Answer, String::new(), true)]);
+        assert!(!engine.texts_untold("r1", &heard) && engine.texts_after("r1", &mut heard).is_empty());
     }
 
     /// Project `project` open in the folder `at`, at its `generation`.
@@ -6872,7 +6914,41 @@ pub(crate) mod tests {
         assert!(after.revision > rev_mid);
     }
 
-    fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    /// cr-634: a change of its record hid what a run had said until its next word.
+    #[test]
+    fn a_runs_count_stays_shown_when_its_record_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (record, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        let id = record.id.as_str();
+        engine.bind_prepared(id, Invocation { package: "maker".into(), ..Default::default() }, "bound", CallMemo::default(), None).unwrap();
+        assert!(engine.claim_for_test(id).unwrap());
+        engine.mark_owned_for_test(id, true);
+        let works = || {
+            engine.with_journal(|j| j.register_process(id, Birth::of(std::process::id()).unwrap())).unwrap();
+            assert!(engine.authorize_managed(id, None).unwrap());
+        };
+        works();
+        let shown = || { let run = engine.get(id).unwrap(); (run.completed_units, run.progress.unwrap_or_default()) };
+        let said = (3, json!({"stage": "denoising", "position": 3, "total": 8}).to_string());
+        engine.observe_progress(id, said.0, said.1.clone()).unwrap();
+        assert_eq!(shown(), said);
+        engine.set_width(id, 2).unwrap();
+        engine.fetched(id, 1, 2).unwrap();
+        assert_eq!(shown(), said);
+        let next = (4, json!({"stage": "denoising", "position": 4, "total": 8}).to_string());
+        engine.observe_progress(id, next.0, next.1.clone()).unwrap();
+        assert_eq!(shown(), next);
+        // A run that begins anew on another executor counts from the start.
+        assert!(engine.redeliver(id).unwrap());
+        works();
+        engine.observe_progress(id, 1, said.1.clone()).unwrap();
+        assert_eq!(shown().0, 1);
+    }
+
+    pub(crate) fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let mut canary_hits = Vec::new();
         let mut sqlite_hits = Vec::new();
         if !root.exists() {
@@ -7388,6 +7464,7 @@ pub(crate) mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
 
@@ -7551,6 +7628,7 @@ pub(crate) mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
 
@@ -7605,6 +7683,7 @@ pub(crate) mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let scope = "project:ephemeral-custody";

@@ -66,6 +66,10 @@ struct Cli {
     #[arg(long = "sidecar", value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
+    /// Folder of Cozy's package of NVIDIA's libraries, which come from there before any the computer has (cr-583).
+    #[arg(long = "cuda-runtime", value_name = "DIR")]
+    cuda_runtime: Option<PathBuf>,
+
     /// Optional explicit path to the precompiled Apple Silicon Metal shader library
     /// (`strassen_kernels_apple.metallib`, replaces `STRASSEN_METALLIB_PATH`, `cl-1379`).
     #[arg(long = "metallib", value_name = "PATH")]
@@ -435,6 +439,12 @@ fn run(cli: Cli) -> strassen::Result<()> {
     }
     let _ = &cli.home;
 
+    if let Some(package) = cli.cuda_runtime {
+        // cuDNN and NVRTC open their parts by name. On Linux the engine's `LD_LIBRARY_PATH` finds them here first.
+        #[cfg(windows)]
+        platform::process::dll_directory(&package).map_err(|e| strassen::Error::Config(format!("--cuda-runtime {}: {e}", package.display())))?;
+        strassen::internal::kernels::use_cuda_runtime(package);
+    }
     let sidecar_override = cli.sidecar.or(cli.metallib);
     let isolated_custom_gpu_kernel_worker = cli.isolated_custom_gpu_worker;
     let build_cfg = |challenge: String,

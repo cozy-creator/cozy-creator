@@ -14,6 +14,7 @@ mod maintenance_source;
 mod api;
 mod artifacts;
 mod coming;
+mod compaction;
 mod compute_machine;
 mod cozy;
 mod display_label;
@@ -241,6 +242,8 @@ struct Live {
     /// that said so. `kept`: how much of each its journal has, for the next Calcifer should this one die (cl-1500). `unwritten`: its
     /// journal couldn't be written once, as Calcifer's log says.
     words: Words,
+    /// Its machine said that there are no more.
+    words_ended: bool,
     kept: BTreeMap<Speaker, usize>,
     unwritten: bool,
     attempt: u32,
@@ -332,12 +335,13 @@ fn spoken(live: &Live) -> Vec<Event> {
 }
 
 /// A run's text outputs so far, as its record shows them.
-fn texts(words: &Words) -> Vec<OutputText> {
-    (words.iter().filter(|((_, _, thinking), _)| !thinking))
+fn texts(live: &Live) -> Vec<OutputText> {
+    (live.words.iter().filter(|((_, _, thinking), _)| !thinking))
         .map(|((output, index, _), text)| OutputText {
             output: output.clone(),
             index: *index,
             text: text.clone(),
+            ended: live.words_ended,
         })
         .collect()
 }
@@ -577,6 +581,17 @@ impl Drop for Driving {
     }
 }
 
+/// The machines with a run in `store` not yet settled, and their names for each.
+fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let mut machines: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in store.unsettled()? {
+        if let Some(row) = store.run(id.as_str())? && let Some(machine) = row.machine.clone() {
+            machines.entry(machine).or_default().push(row.sent_id().as_str().to_owned());
+        }
+    }
+    Ok(machines)
+}
+
 /// A project's unsettled runs on `$machine`, which doesn't answer, each settled canceled through `$store` (cl-1064): the
 /// project's own store, or a lock's transition's (cl-1259), whose journal methods are the same. Its driver let go, its events
 /// published; the machine cancels each when it next answers, before anything else is sent to it. Its numbers.
@@ -587,7 +602,7 @@ macro_rules! cancel_unanswered {
         for id in store.unsettled()? {
             let Some(row) = store.run(id.as_str())? else { continue };
             if row.machine.as_deref() != Some(machine) { continue; }
-            let mut events = store.request_cancel(id.as_str())?;
+            let mut events = store.cancel_for_lock(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
             calcifer.publish(&id, events); calcifer.wake(&id); canceled.push(row.number);
@@ -601,7 +616,6 @@ impl Calcifer {
     pub(crate) fn open(home: &Path) -> Result<Arc<Self>, Error> {
         let store = Store::open(&home.join("state.db"))?;
         let projects = Instant::now();
-        project::vault::sweep_runtime(home);
         project::vault::index_roots(store.project_roots()?);
         tracing::info!(target: "cozy.service_health", step = "store_projects", ms = projects.elapsed().as_millis() as u64, "started");
         // A run outside any project stages its inputs here; a project's run in the project (`private_io::input_root`).
@@ -1170,6 +1184,11 @@ impl Calcifer {
         f(&store)
     }
 
+    /// The project run `id` is of. An owner kept meanwhile would keep the project open.
+    fn project_of(&self, id: &RunId) -> Option<String> {
+        let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
+        owner.map(|owner| owner.project_id().to_owned())
+    }
     fn active_run_ids(&self) -> Vec<String> { lock(&self.run_owners).keys().cloned().collect() }
 
     pub(crate) fn each_store<T>(&self, mut read: impl FnMut(&store::RunStore<'_>) -> store::Result<T>) -> store::Result<Vec<T>> {
@@ -1338,14 +1357,14 @@ impl Calcifer {
         Ok(ended)
     }
 
-    pub(crate) fn cancel_for_lock(&self,project:&str)->Result<Vec<u64>,Error> {
+    pub(crate) fn cancel_all(&self,project:&str,locks:bool)->Result<Vec<u64>,Error> {
         let Some(owner)=self.owner_of(project) else {return Ok(vec![]);};
         let store=owner.store()?;
         let ids=store.unsettled()?.into_iter().chain(store.unsettled_here()?).collect::<Vec<_>>();
         let mut canceled=vec![];
         for id in ids {
             let Some(row)=store.run(id.as_str())? else {continue;};
-            let events=store.request_cancel(id.as_str())?;
+            let events=if locks {store.cancel_for_lock(id.as_str())?} else {store.request_cancel(id.as_str())?};
             self.publish(&id,events); self.wake(&id); canceled.push(row.number);
         }
         Ok(canceled)
@@ -1353,14 +1372,22 @@ impl Calcifer {
 
     /// Whether `project` has a run on `machine` not yet settled.
     pub(crate) fn unsettled_on(&self, project: &str, machine: &str) -> Result<bool, Error> {
-        let Some(owner) = self.owner_of(project) else { return Ok(false) };
-        let store = owner.store()?;
-        for id in store.unsettled()? {
-            if store.run(id.as_str())?.is_some_and(|row| row.machine.as_deref() == Some(machine)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.unsettled_by_machine(project)?.contains_key(machine))
+    }
+
+    /// [`Self::unsettled_on`] inside a lock's own transition, through its store (`cancel_unanswered_sealing`).
+    pub(crate) fn unsettled_on_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<bool, Error> {
+        Ok(unsettled_by_machine(store)?.contains_key(machine))
+    }
+
+    /// The machines with runs of `project` not yet settled, and their names for each.
+    pub(crate) fn unsettled_by_machine(&self, project: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?))
+    }
+
+    /// Whether a run of `project` is driven here still, other than those a lock let go of (`cancel_unanswered_for_lock`).
+    pub(crate) fn held_into(&self, project: &str) -> bool {
+        self.driven_into(project).iter().any(|id| !lock(&self.let_go).contains(id))
     }
 
     /// A lock ends `project`'s runs on `machine`, which doesn't answer (cl-1064): each settles here as canceled, never waiting for
@@ -1730,6 +1757,12 @@ impl Calcifer {
             .map(|api| Arc::clone(&api.packages))
     }
 
+    /// Run `id`, as its record says now.
+    pub(crate) fn run_now(&self, id: &RunId) -> Option<Run> {
+        let row = self.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok().flatten()?;
+        self.record(&row).ok()
+    }
+
     /// The run as the API answers it, with what it is doing now.
     pub(crate) fn record(&self, row: &RunRow) -> Result<Run, Error> {
         let journal=self.row_store(row)?;
@@ -1746,7 +1779,7 @@ impl Calcifer {
             run.waiting.clone_from(&live.waiting);
             place = live.place;
             run.progress.clone_from(&live.progress);
-            run.text = texts(&live.words);
+            run.text = texts(live);
             let said: Vec<Warning> = (live.warned.iter())
                 .filter(|text| !run.warnings.iter().any(|warning| warning.message == **text))
                 .map(|text| Warning { code: "log".into(), message: text.clone() })
@@ -1823,7 +1856,7 @@ impl Calcifer {
             if run.warnings.iter().any(|warning| warning.code == "no_progress") {
                 continue;
             }
-            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs ${:.2}/h", micros as f64 / 1e6));
+            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs {}/h", ::api::calcifer::usd_an_hour(micros)));
             let minutes = (store::now_ms() - stalled.since_ms) / 60_000;
             let warning = Warning {
                 code: "no_progress".into(),
@@ -2170,7 +2203,7 @@ impl Calcifer {
     fn publish(&self, id: &RunId, events: Vec<Event>) {
         let (waiting, progress, text) = lock(&self.live)
             .get(id)
-            .map_or((None, None, vec![]), |live| (live.waiting.clone(), live.progress.clone(), texts(&live.words)));
+            .map_or((None, None, vec![]), |live| (live.waiting.clone(), live.progress.clone(), texts(live)));
         for mut event in events {
             // An update settling frees the runs held behind it; one its machine took tells them it runs there (cl-1236).
             if let Event::InProgress { run, .. } | Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. } = &event
@@ -2201,6 +2234,17 @@ impl Calcifer {
             }
             let _ = self.events.send((id.clone(), event));
         }
+    }
+
+    /// `speaker` of run `id` says no more, which its followers hear before anything of it is kept.
+    fn words_ended(&self, id: &RunId, speaker: &Speaker) {
+        let said = {
+            let mut live = lock(&self.live);
+            let Some(live) = live.get_mut(id).filter(|live| !live.words_ended) else { return };
+            live.words_ended = true;
+            heard_as(speaker, live.attempt, live.words.get(speaker).map_or(0, String::len), String::new(), live.text_seq)
+        };
+        let _ = self.events.send((id.clone(), said));
     }
 
     /// What run `id`'s outputs say now, as a stream of `attempt` from its machine heard them whole (`heard`), `speaker`'s words the
@@ -2246,6 +2290,7 @@ impl Calcifer {
                 vec![news]
             } else {
                 live.words.clone_from(heard);
+                live.words_ended = false;
                 live.kept.clear();
                 live.attempt = attempt;
                 spoken(live)
@@ -2313,6 +2358,11 @@ impl Calcifer {
     /// What `id` waits for now, as what acts on its wait reads it.
     fn waits_for(&self, id: &RunId) -> WaitKind {
         lock(&self.live).get(id).map_or(WaitKind::Other, |live| live.waits_for)
+    }
+
+    /// Whether run `id` is in line on its machine: ready, and waiting for its turn.
+    pub(crate) fn in_line(&self, id: &RunId) -> bool {
+        lock(&self.live).get(id).is_some_and(|live| live.place.is_some())
     }
 
     /// It waits `reason`, a wait for `kind`, and for `gpus` when that's a wait for GPUs its machine said (cl-1247): followers hear the
@@ -2486,11 +2536,10 @@ impl Calcifer {
     /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says,
     /// scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`).
     fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec) -> Option<eta::Prior> {
-        let input: serde_json::Map<String, serde_json::Value> =
-            spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-        let steps = input.get("steps").and_then(serde_json::Value::as_u64);
+        let asked = eta::Asked::of(spec);
+        let steps = asked.input.get("steps").and_then(serde_json::Value::as_u64);
         let limit = self.memory_limit_of(machine);
-        eta::Prior::of(&self.history_for(target, limit), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
+        eta::Prior::of(&self.history_like(target, limit, &asked), machine, &self.gpu_of(machine), megapixels(&asked.input)).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
@@ -2516,14 +2565,14 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on one GPU of each card it ran on away from this computer, by those runs: each card's
     /// name as its machine said it, and ms (cl-897).
     pub(crate) fn away_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, f64)> {
-        let away: Vec<eta::Took> = self.history_for(target, 0).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
+        let away: Vec<eta::Took> = self.history_like(target, 0, &eta::Asked { input: input.clone(), files: None }).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
         let mut cards: Vec<String> = away.iter().filter(|took| !took.gpu.is_empty()).map(|took| took.gpu.clone()).collect();
         cards.sort();
         cards.dedup();
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
         (cards.into_iter())
             .filter_map(|gpu| {
-                let ms = eta::Prior::of(&away, "", &gpu, megapixels(input))?.with_steps(steps).total_ms(steps);
+                let ms = eta::Prior::of(&away, "", &gpu, megapixels(input))?.with_steps(steps).total_ms();
                 Some((gpu, ms))
             })
             .collect()
@@ -2532,8 +2581,8 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on this computer, by its own runs of it.
     pub(crate) fn here_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let prior = eta::Prior::of(&self.history_for(target, self.memory_limit_of("local")), "local", "", megapixels(input))?;
-        (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms(steps))
+        let prior = eta::Prior::of(&self.history_like(target, self.memory_limit_of("local"), &eta::Asked { input: input.clone(), files: None }), "local", "", megapixels(input))?;
+        (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms())
     }
 
     /// Completed runs of `target` executed under the matching GPU VRAM cap regime (`0`: uncapped, `cl-1452`).
@@ -2542,6 +2591,13 @@ impl Calcifer {
             .into_iter()
             .filter(|took| took.memory_limit_bytes == memory_limit_bytes)
             .collect()
+    }
+
+    /// Those of them that time a run asked `asked` (`eta::Asked::scales`).
+    fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
+        let mut history = self.history_for(target, memory_limit_bytes);
+        history.retain(|took| asked.scales(&took.asked, took.megapixels.is_some()));
+        history
     }
 
     /// The completed runs of `target`, whatever its release, newest first, each by its phases.
@@ -2559,9 +2615,9 @@ impl Calcifer {
                 let made = result.as_ref().and_then(|result| Some(result.get("width")?.as_f64()? * result.get("height")?.as_f64()? / 1e6));
                 let took = eta::Took::of(row.machine.as_deref()?, &outcome.gpu, row.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), made)?;
                 // Its size as its machine kept it, its function's own variables (cl-1286); else as its input is guessed.
-                let input: serde_json::Value = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-                let size = if took.size.values.is_empty() { v1::JobSize::of(&input) } else { took.size.clone() };
-                Some(eta::Took { size, ..took })
+                let asked = eta::Asked::of(&row.spec);
+                let size = if took.size.values.is_empty() { v1::JobSize::of(&serde_json::Value::Object(asked.input.clone())) } else { took.size.clone() };
+                Some(eta::Took { size, asked, ..took })
             })
             .collect()
     }
@@ -2995,7 +3051,7 @@ impl Calcifer {
                 && name == "local"
                 && let Some(machines) = self.machines()
                 && machines.maybe_owed()
-                && lock(&self.run_owners).get(id.as_str()).cloned().flatten().is_some_and(|owner| machines.owes(owner.root()))
+                && self.project_of(id).is_some_and(|project| machines.owed_projects().contains(&project))
                 && !machines.pay_owed().await
             {
                 self.waiting(id, "waiting for local to finish a locked project's clean-up".into());
@@ -3606,6 +3662,10 @@ impl Calcifer {
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+        // Each stream says anew that its words are over.
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            live.words_ended = false;
+        }
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).
@@ -3823,6 +3883,9 @@ impl Calcifer {
                             words.push_str(&delta.delta[..take]);
                             self.words(id, attempt, &heard, &key);
                         }
+                    }
+                    if delta.ended && !thinking {
+                        self.words_ended(id, &key);
                     }
                     continue;
                 }
@@ -4494,13 +4557,20 @@ impl Calcifer {
     }
 
     /// The spec as the machine is sent it, under the machine's send lock: a warm set merged into
-    /// what the machine reported after the runs sent before it, then the access minted for it.
-    async fn sent_spec(&self, run: &RunRow, _machine: &str) -> Result<v1::RunSpec, Stop> {
+    /// what the machine reported after the runs sent before it, then the access minted for it. `batch` only goes to an engine that says
+    /// it knows it: an older one refuses every run sent with it. There it's `normal`.
+    async fn sent_spec(&self, run: &RunRow, machine: &str) -> Result<v1::RunSpec, Stop> {
         let mut spec = run.spec.clone();
         if let Some(machine) = &run.machine
             && let Some(warm) = lock(&self.warm).get_mut(&(run.project_root.as_ref().map(|_|run.owner.clone()),machine.clone()))
         {
             machines::merge_warm(warm, &mut spec);
+        }
+        if spec.priority == v1::Priority::Batch {
+            let frame = self.machines().and_then(|machines| machines.live_frame(machine));
+            if !frame.is_some_and(|frame| frame.node.has_capability(v1::node_cap::PRIORITIES_V1)) {
+                spec.priority = v1::Priority::Normal;
+            }
         }
         let access = self.access(run, &spec).await?;
         self.finish_spec(run, &mut spec, access);
@@ -5097,6 +5167,34 @@ mod tests {
             calcifer.store.settle(id.as_str(), &outcome, 1).unwrap();
             let row = calcifer.store.run(id.as_str()).unwrap().unwrap();
             assert_eq!(calcifer.record(&row).unwrap().gpu_width, expected, "case {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_engine_that_knows_batch_is_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &Default::default(), false);
+        calcifer.store.put_machine(&MachineRow {
+            name: "pod".into(), kind: ::api::calcifer::MachineKind::Rental, trust: store::Trust::Own,
+            hub: String::new(), rental_id: None, endpoint: None, key: dir.path().join("pod.key"),
+            state: ::api::calcifer::MachineState::Ready, served: true, reason: None, tier: None,
+        }).unwrap();
+        let (run, _) = calcifer.store.submit("ahead", "ahead", NewRun {
+            project: None, id: RunId::mint([1; 12]), kind: ::api::calcifer::Kind::Call, target: "qwen4/ask".into(),
+            hub: None, machine: Some("pod".into()), pinned: false, spec: v1::RunSpec { priority: v1::Priority::Batch, ..Default::default() },
+            out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+            batch: String::new(), job: None, task: store::Task::None,
+        }).unwrap();
+        let sent = async || calcifer.sent_spec(&run, "pod").await.unwrap_or_else(|_| panic!("it isn't sent")).priority;
+        assert_eq!(sent().await, v1::Priority::Normal, "nothing was heard of its engine");
+        for (says, priority) in [(vec![], v1::Priority::Normal), (vec![v1::node_cap::PRIORITIES_V1.into()], v1::Priority::Batch)] {
+            let mut frame = v1::StatusFrame::default();
+            frame.node.capabilities = says;
+            machines.stream_test_frame("pod", frame);
+            assert_eq!(sent().await, priority);
         }
     }
 

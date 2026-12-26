@@ -1,5 +1,5 @@
 //! Linux: `/proc/meminfo`, every cgroup on this process's path, and `smaps_rollup`.
-use super::{HostMemory, ProcessMemory};
+use super::{HostMemory, ProcessMemory, Swap};
 use std::{
     fs,
     io::{self, BufRead},
@@ -79,6 +79,33 @@ pub(super) fn swap() -> (u64, u64) {
         u64::try_from(info.swap_total).unwrap_or(0),
         u64::try_from(info.swap_free).unwrap_or(0),
     )
+}
+
+pub(super) fn swaps_to() -> Swap {
+    let path = cgroups().map(|(path, _, _)| path).unwrap_or_default();
+    let zram = |name: &str| match fs::read_to_string(format!("/sys/block/{name}/backing_dev")) {
+        // A kernel that can't put a disk behind it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Path::new("/sys/block").join(name).exists(),
+        disk => disk.is_ok_and(|disk| disk.trim() == "none"),
+    };
+    swaps_by(&path, fs::read_to_string("/proc/swaps"), rustix::system::sysinfo().totalswap != 0, zram)
+}
+
+/// With cgroup v1 no limit keeps the host's kernel from swapping a cgroup out when the host itself runs short. `/proc/swaps` may be a
+/// container's own, empty though the host `has_any`. `in_ram`: whether the zram device of a name has no disk behind it.
+fn swaps_by(path: &[PathBuf], swaps: io::Result<String>, has_any: bool, in_ram: impl Fn(&str) -> bool) -> Swap {
+    if path.iter().any(|cgroup| number(&cgroup.join("memory.swap.max")) == Some(0)) {
+        return Swap::Off;
+    }
+    let Ok(swaps) = swaps else { return Swap::Unknown };
+    let to: Vec<&str> = swaps.lines().skip(1).filter_map(|line| line.split_whitespace().next()).collect();
+    let zram = |to: &&str| to.strip_prefix("/dev/").is_some_and(|name| name.starts_with("zram") && in_ram(name));
+    match to.as_slice() {
+        [] if has_any => Swap::Unknown,
+        [] => Swap::Off,
+        to if to.iter().all(zram) => Swap::Zram,
+        _ => Swap::Disk,
+    }
 }
 
 pub(super) fn stall() -> super::Stall {
@@ -340,6 +367,33 @@ pub(super) fn process(pid: u32) -> io::Result<ProcessMemory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// By a rental whose host swaps to a file and whose container may not, and by hosts without such a limit.
+    #[test]
+    fn what_a_cgroup_and_a_host_allow_says_where_memory_can_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, top) = (dir.path().join("own"), dir.path().to_path_buf());
+        fs::create_dir(&own).unwrap();
+        let limit = |max: &str| fs::write(own.join("memory.swap.max"), max).unwrap();
+        let swaps = |of: &[&str]| -> io::Result<String> {
+            Ok(std::iter::once("Filename Type Size Used Priority".to_owned()).chain(of.iter().map(|at| format!("{at} file 8388604 545612 -2"))).collect::<Vec<_>>().join("\n"))
+        };
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let to = |swaps, has_any, in_ram: &[&str]| swaps_by(&[own.clone(), top.clone()], swaps, has_any, |name| in_ram.contains(&name));
+        for unlimited in [None, Some("max\n")] {
+            if let Some(max) = unlimited { limit(max); }
+            assert_eq!(to(swaps(&["/swap.img"]), true, &[]), Swap::Disk);
+            assert_eq!(to(swaps(&["/dev/zram0", "/swap.img"]), true, &["zram0"]), Swap::Disk);
+            assert_eq!(to(swaps(&["/dev/zram0", "/dev/zram1"]), true, &["zram0"]), Swap::Disk);
+            assert_eq!(to(swaps(&["/dev/zram0", "/dev/zram1"]), true, &["zram0", "zram1"]), Swap::Zram);
+            assert_eq!(to(swaps(&[]), false, &[]), Swap::Off);
+            assert_eq!(to(swaps(&[]), true, &[]), Swap::Unknown);
+            assert_eq!(to(Err(gone()), false, &[]), Swap::Unknown);
+        }
+        limit("0\n");
+        assert_eq!(to(swaps(&["/swap.img"]), true, &[]), Swap::Off);
+        assert_eq!(to(Err(gone()), true, &[]), Swap::Off);
+    }
 
     #[test]
     fn parse_cgroup_number_accepts_zero_and_rejects_max() {

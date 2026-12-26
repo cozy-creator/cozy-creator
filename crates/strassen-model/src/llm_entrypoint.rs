@@ -457,7 +457,10 @@ fn load_media_part(
 /// Execute a prepared [`LlmResolvedPlan`] strictly through Strassen's `Request::{template,
 /// session, generate, staged_image, staged_video}` API, emitting streaming deltas and complete
 /// wire output metadata (`finish_reason`, `finish_reasons`, `items`, `arch`, `backend`, `usage`,
-/// optional `json`/`jsons`, and single-item `capacity_resource`/`capacity_retryable`).
+/// optional `json`/`jsons`, and single-item `capacity_resource`/`capacity_retryable`). A single
+/// conversation also says its `context`: how many `tokens` it takes when its next question sends it
+/// again, how many `fits` this machine's card, and the `target` to sum it up before
+/// ([`Request::room`]).
 ///
 /// Architecture lookup (`&'static Lm`, `resolve_reasoning`, `default_sampling`) happens strictly
 /// ONCE before the conversation loop — NEVER per token (`cr-470` zero-overhead hot-path invariant).
@@ -621,6 +624,20 @@ pub async fn run_llm_plan(
                 None
             };
         let finish = stop_reason_wire(&generated.stop);
+        if plan.conversations.len() == 1 && !matches!(generated.stop, StopReason::Cancelled) {
+            // An answer's thought is sent again only beside the calls it made.
+            let end = req.tokenizer(&slot)?.token_to_id("</think>");
+            let thought = match generated.tokens.iter().position(|id| Some(*id) == end) {
+                _ if !calls.is_empty() => 0,
+                Some(at) => at + 1,
+                None if final_text.is_empty() => generated.tokens.len(),
+                None => 0,
+            };
+            let tokens = prompt_tokens.len() + generated.tokens.len() - thought;
+            if let Some(room) = req.room(&mut sess, model)? {
+                req.set_output_meta("context", json!({"tokens": tokens, "fits": room.fits, "target": room.target}));
+            }
+        }
         if plan.conversations.len() == 1
             && let StopReason::Capacity {
                 resource,
@@ -716,7 +733,7 @@ pub async fn run_llm_text_entrypoint(
 // ============================================================================
 
 /// Parse an optional wire `draft_policy` (`"auto"`, `"off"`, or `"force:1..16"`), defaulting to
-/// [`DraftPolicy::Auto`] (Owner decision 2026-12-22).
+/// [`DraftPolicy::Auto`].
 pub fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<DraftPolicy, ModelError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(DraftPolicy::Auto);

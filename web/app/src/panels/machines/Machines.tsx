@@ -8,7 +8,7 @@ import { useTo } from "../../app/Shell"
 import type { Machine, MachineList } from "../../api/calcifer"
 import { Failure, useAsk, useCanRent, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
-import { bytes, usd } from "../format"
+import { bytes, usdAnHour } from "../format"
 import { nearlyFull } from "./Disk"
 import { End } from "./End"
 import { GpuStrip } from "./GpuGauges"
@@ -166,7 +166,7 @@ export function Machines() {
       <Failure error={error} lead="Couldn't load your machines" />
       {rentals.length > 0 && (
         <p className="muted">
-          {rentals.length} {rentals.length === 1 ? "rental" : "rentals"} · {usd(hourly)}/h · 15m idle timeout
+          {rentals.length} {rentals.length === 1 ? "rental" : "rentals"} · {usdAnHour(hourly)}/h · 15m idle timeout
         </p>
       )}
       {data?.unanswered?.map((problem) => (

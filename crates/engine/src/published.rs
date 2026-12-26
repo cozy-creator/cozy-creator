@@ -1323,7 +1323,6 @@ impl Publisher {
             Ok(preparation) => preparation,
             Err(error) => {
                 tracing::warn!(
-                    preparation = %id,
                     error = crate::private_io::kind(&error),
                     "treating unreadable cached preparation as cache miss"
                 );
@@ -1336,7 +1335,6 @@ impl Publisher {
             Ok(plan) => plan,
             Err(error) => {
                 tracing::warn!(
-                    preparation = %id,
                     error = crate::private_io::kind(&error),
                     "treating unreadable cached model plan as cache miss"
                 );
@@ -5309,6 +5307,7 @@ mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let publisher = Publisher::new(Machine::new(local_store, None).unwrap());

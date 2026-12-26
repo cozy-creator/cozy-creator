@@ -191,6 +191,64 @@ pub(super) fn snapshot(
     Ok(())
 }
 
+/// A Character as everything but the project's document has it: `rawPins` holds a pin for each photo, or isn't there if none has one. A list
+/// that isn't in step with the photos doesn't say which is whose, so then none has: two computers that each took a photo out left one so
+/// before the document kept the pins by photo (cl-1687).
+pub(super) fn listed(mut character: Value) -> Value {
+    let photos = character["raws"].as_array().map(Vec::len);
+    if let Some(fields) = character.as_object_mut() && let Some(photos) = photos {
+        fields.remove("pins");
+        let pins = fields.get("rawPins").and_then(Value::as_array);
+        if !pins.is_some_and(|pins| pins.len() == photos && pins.iter().any(|pin| !pin.is_null())) {
+            fields.remove("rawPins");
+        }
+    }
+    character
+}
+
+/// `listed`, from what the document holds: `pins` by photo, or the list of an earlier build.
+pub(super) fn from_the_document(mut character: Value) -> Value {
+    if let Some(Value::Object(pins)) = character.as_object_mut().and_then(|fields| fields.remove("pins")) {
+        let raws = character["raws"].as_array().into_iter().flatten();
+        character["rawPins"] = raws.map(|raw| raw.as_str().and_then(|raw| pins.get(raw)).cloned().unwrap_or_default()).collect();
+    }
+    listed(character)
+}
+
+/// `listed`, as the document keeps it: `pins` by photo, so that what two computers change of the photos can't leave the pins behind. Always
+/// there, so that both write into the same one.
+pub(super) fn in_the_document(character: &Value) -> Value {
+    let mut character = listed(character.clone());
+    if let Some(raws) = character["raws"].as_array().cloned() && let Some(fields) = character.as_object_mut() {
+        let pins = fields.remove("rawPins").and_then(|pins| pins.as_array().cloned()).unwrap_or_default();
+        let pins = raws.iter().zip(pins).filter(|(_, pin)| !pin.is_null()).filter_map(|(raw, pin)| Some((raw.as_str()?.to_owned(), pin)));
+        fields.insert("pins".to_owned(), pins.collect::<serde_json::Map<_, _>>().into());
+    }
+    character
+}
+
+/// A Character with each photo and its pin as one item, `{ref, pin}`, so that a merge keeps them together. Without a pin for each photo, as
+/// `cozy apply` writes it, none has one.
+pub(super) fn paired(character: &Value) -> Value {
+    let mut paired = character.clone();
+    if let Some(raws) = character["raws"].as_array() && let Some(fields) = paired.as_object_mut() {
+        let pins = character["rawPins"].as_array().filter(|pins| pins.len() == raws.len());
+        fields.remove("rawPins");
+        fields.insert("raws".to_owned(), raws.iter().enumerate().map(|(i, raw)| json!({"ref": raw, "pin": pins.map(|pins| &pins[i])})).collect());
+    }
+    paired
+}
+
+/// `paired`, back in two lists.
+pub(super) fn unpaired(mut character: Value) -> Value {
+    if character["rawPins"].is_null() && let Some(photos) = character["raws"].as_array().cloned() {
+        let pins = photos.iter().map(|photo| photo.get("pin").cloned().unwrap_or_default()).collect();
+        let raws = photos.into_iter().map(|photo| photo.get("ref").cloned().unwrap_or(photo)).collect();
+        (character["raws"], character["rawPins"]) = (raws, pins);
+    }
+    character
+}
+
 /// Generated takes belong to the project. A client can select a known take, never substitute
 /// a different face or body under an existing id. A write from an older tab may omit later takes.
 fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {

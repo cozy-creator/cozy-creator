@@ -925,7 +925,7 @@ impl Planning<'_> {
             was: &was,
             now: &now,
             heads: &heads,
-            ask: AssetPatch { fields: Map::new(), tool: None, typed: None },
+            ask: AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), typed: None },
             changed: vec![],
             approved: None,
             card: CardChange::default(),
@@ -1625,7 +1625,7 @@ impl Planning<'_> {
         }
         let splices: Vec<Splice> = ours.into_iter().filter(|one| !others.contains(one)).collect();
         match self.document.typed(id, at, heads, &splices, None) {
-            Ok(Some((place, words))) if place == super::crdt::split_field_path(at) => Some(words),
+            Ok(Some(typed)) if !typed.another && typed.place == super::crdt::split_field_path(at) => Some(typed.words),
             Ok(_) => {
                 self.conflict(path, json!(mine), json!(theirs), name, Some(at.split('.').next().unwrap_or(at)), rev);
                 self.force.then(|| mine.to_owned())

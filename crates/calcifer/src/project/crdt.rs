@@ -17,13 +17,18 @@ use sha2::{Digest as _, Sha256};
 
 use crate::packages_store::PackagesStore;
 use super::{
+    character::{from_the_document, in_the_document, listed, paired, unpaired},
     db::{CardRow, OpRow, Stored},
-    edits::{alone, edits},
+    edits::{Merged, alone, edits, merged},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::{mention, mention_moved, mentions_in, name_key, strip_role},
     written::{Boxed, Written, rename_field_mentions},
 };
+
+#[path = "two_texts.rs"]
+mod two_texts;
+pub(super) use two_texts::{Lost, with_lost};
 
 pub(super) const FORMAT: i64 = 1;
 
@@ -44,6 +49,17 @@ struct Beside {
     path: String,
     stands: String,
     others: BTreeSet<String>,
+}
+
+/// What typed words come to: where they are now, what's there then, and the text they took the place of.
+#[derive(Debug, PartialEq)]
+pub(super) struct Typed {
+    pub place: Vec<String>,
+    pub words: String,
+    /// It's another text than what's there by now.
+    pub another: bool,
+    /// The texts to keep beside it.
+    pub lost: Vec<Lost>,
 }
 
 /// One splice of a box's words, in Unicode code points: `delete` of them at `at`, then `insert`.
@@ -139,6 +155,17 @@ fn materialize(doc: &AutoCommit, object: &ObjId, value: AmValue<'_>, path: &str,
             materialize(doc, child.as_ref().unwrap_or(object), item.value.into_value(), &at, nested)
         }).collect::<Result<Vec<_>, Error>>().map(Value::Array),
         AmValue::Object(ObjType::Text) => doc.text(object).map(Value::String).map_err(invalid),
+        AmValue::Scalar(value) => serde_json::to_value(value).map_err(invalid),
+    }
+}
+
+/// `materialize`, as it stood at `heads`.
+fn said_at(doc: &AutoCommit, object: &ObjId, value: AmValue<'_>, heads: &[ChangeHash]) -> Result<Value, Error> {
+    match value {
+        AmValue::Object(ObjType::Map | ObjType::Table) => doc.map_range_at(object, .., heads)
+            .map(|item| Ok((item.key.to_string(), said_at(doc, &item.id(), item.value.into_value(), heads)?))).collect::<Result<_, Error>>().map(Value::Object),
+        AmValue::Object(ObjType::List) => doc.list_range_at(object, .., heads).map(|item| said_at(doc, &item.id(), item.value.into_value(), heads)).collect::<Result<_, Error>>().map(Value::Array),
+        AmValue::Object(ObjType::Text) => doc.text_at(object, heads).map(Value::String).map_err(invalid),
         AmValue::Scalar(value) => serde_json::to_value(value).map_err(invalid),
     }
 }
@@ -375,7 +402,7 @@ impl Document {
 
     /// Puts a space between words that ran together in a merge of `sides` (`joined`), and only that: a letter put in anew would lose its place
     /// to what others write beside it. After `settle_names`, which knows two names of one box that ran together. Whether there were any.
-    pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
+    fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
         let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
         let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
         let found = joined(&mut self.doc, &boxes, &sides)?;
@@ -721,22 +748,18 @@ impl Document {
 
     /// What the words at `path` of box `id` (a field, or nested words in one: `shots.1.prompt`) say once `splices`, made on them as the
     /// document stood at `heads`, merge with all written since: by character, as Automerge merges text, so two people typing in one
-    /// prompt keep both (cl-904). Words that weren't text then, or have been put whole since, merge from what they said then. With them,
-    /// where they are now: a row may have moved since, and words whose row is gone are refused, never dropped. None: they say `to` already.
-    pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice], to: Option<&str>) -> Result<Option<(Vec<String>, String)>, Error> {
+    /// prompt keep both (cl-904). Words that weren't text then, or have been put whole since, merge from what they said then; if they're two
+    /// texts by now, as a sync brings another one, what's typed stands, and what stood is kept beside it (cl-1574). With them, where they are now: a row may have moved since,
+    /// and words whose row is gone are refused, never dropped. None: they say `to` already.
+    pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice], to: Option<&str>) -> Result<Option<Typed>, Error> {
         let steps: Vec<String> = split_field_path(path).into_iter().map(str::to_owned).collect();
         let heads = heads.iter().map(|head| head.parse::<ChangeHash>().map_err(invalid)).collect::<Result<Vec<_>, _>>()?;
         // Typed on the project as it stands, as one person typing is: nothing to merge, and nothing copied.
         if heads.iter().collect::<BTreeSet<_>>() == self.heads.iter().collect::<BTreeSet<_>>() {
             let now = self.projected_words(id, &steps);
             if to == Some(now.as_str()) { return Ok(None); }
-            let mut words: Vec<char> = now.chars().collect();
-            for splice in splices {
-                let at = (splice.at as usize).min(words.len());
-                let delete = (splice.delete as usize).min(words.len() - at);
-                words.splice(at..at + delete, splice.insert.chars()).for_each(drop);
-            }
-            return Ok(Some((steps, words.into_iter().collect())));
+            let words = spliced(&now, splices);
+            return Ok(Some(Typed { place: steps, words, another: false, lost: vec![] }));
         }
         let mut now = self.doc.clone();
         let mut then = now.fork_at(&heads).map_err(|_| {
@@ -746,27 +769,46 @@ impl Document {
             .ok_or_else(|| Error::new(Kind::Conflict, "words_moved", format!("The row that {path} was in is gone.")).remedy("Copy the words before you reload the box."))?;
         let current = words_of(&now, id, &place)?;
         if to == Some(current.as_str()) { return Ok(None); }
-        let was = node_at(&then, id, &steps);
-        if let Some((AmValue::Object(ObjType::Text), text)) = &was
-            && node_at(&now, id, &place).is_some_and(|(_, held)| held == *text)
-        {
-            for splice in splices {
-                splice_in(&mut then, text, splice)?;
+        let said = words_of(&then, id, &steps)?;
+        let typed = spliced(&said, splices);
+        let text = node_at(&then, id, &steps).filter(|was| matches!(was.0, AmValue::Object(ObjType::Text)) && node_at(&now, id, &place).is_some_and(|held| held.1 == was.1));
+        let (words, another) = match (merged(&said, &typed, &current), text) {
+            (Merged::One, _) => (typed, false),
+            (Merged::Other, _) => (current.clone(), false),
+            (_, Some((_, text))) => {
+                for splice in splices {
+                    splice_in(&mut then, &text, splice)?;
+                }
+                (together(now, then, &text)?, false)
             }
-            return Ok(Some((place, together(now, then, text)?)));
+            (Merged::Letters, None) => (merged_words(&said, &current, splices)?, false),
+            // A sync brought another text: what's typed is the newest, and what the person sees.
+            (Merged::Two { .. }, None) => (typed, true),
+        };
+        // As the box will have it, by which the others are told of. Not of the one this was typed on.
+        let mut stands = Value::from(words.as_str());
+        format::end_trimmed(&mut stands);
+        let stands = stands.as_str().unwrap_or_default().to_owned();
+        let beside = self.lost_since(id, &place[0], &current, &heads);
+        let lost = another.then_some(current).into_iter().chain(beside).filter(|text| *text != said && *text != stands);
+        let lost = lost.map(|text| Lost { id: id.to_owned(), field: place[0].clone(), text, stands: stands.clone() }).collect();
+        Ok(Some(Typed { place, words, another, lost }))
+    }
+
+    /// The fields of box `id` as the document stood at `heads`: what a save made there was made from. None: it stands there still, or has no such
+    /// heads or no such box then. Read in place, since a fork writes the whole history again.
+    pub(super) fn fields_at(&self, id: &str, heads: &[String]) -> Result<Option<Value>, Error> {
+        let Ok(heads) = heads.iter().map(|head| head.parse::<ChangeHash>()).collect::<Result<Vec<_>, _>>() else { return Ok(None) };
+        if heads.iter().collect::<BTreeSet<_>>() == self.heads.iter().collect::<BTreeSet<_>>() {
+            return Ok(None);
         }
-        let base = words_of(&then, id, &steps)?;
-        let mut scratch = AutoCommit::new();
-        let text = scratch.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
-        scratch.splice_text(&text, 0, 0, &base).map_err(invalid)?;
-        let mut theirs = scratch.fork();
-        for splice in edits(&base, &current) {
-            splice_in(&mut theirs, &text, &splice)?;
+        let mut at = ROOT;
+        for step in ["boxes", id, "fields"] {
+            let Some((AmValue::Object(ObjType::Map), found)) = self.doc.get_at(&at, step, &heads).map_err(invalid)? else { return Ok(None) };
+            at = found;
         }
-        for splice in splices {
-            splice_in(&mut scratch, &text, splice)?;
-        }
-        Ok(Some((place, together(scratch, theirs, &text)?)))
+        let Value::Object(fields) = said_at(&self.doc, &at, AmValue::Object(ObjType::Map), &heads)? else { return Ok(None) };
+        Ok(Some(fields.into_iter().map(|(key, value)| (key.clone(), read_field(&key, value))).collect::<Map<_, _>>().into()))
     }
 
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
@@ -787,7 +829,11 @@ impl Document {
             found
         });
         let mut told = BTreeSet::new();
-        beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
+        let names = self.names();
+        let lost = self.lost().into_iter().filter_map(|Lost { id, field, text, .. }| {
+            Some(format!("Two texts were written for `{field}` of {} at once. One stands, and the other was: {text} (This goes once it's changed.)", names.get(&id)?))
+        });
+        beside.iter().filter_map(|held| self.told(held)).chain(lost).filter(|said| told.insert(said.clone())).collect()
     }
 
     /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.
@@ -847,7 +893,7 @@ impl Document {
     /// The name and the fields of box `id`, also of one that is deleted.
     pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
         let held = root_records(&self.projection, "boxes")?.get(id)?;
-        Some((text(held, "name"), object(held, "fields")?.clone()))
+        Some((text(held, "name"), object(held, "fields")?.iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect()))
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -914,6 +960,17 @@ fn names_in(projection: &Projection) -> Names {
     record_entries(projection, "boxes").filter(|(_, row)| present(row)).map(|(id, row)| (id.clone(), text(row, "name"))).collect()
 }
 
+/// What each box that was called as `was` says is called now, by the key of its name then.
+fn called(was: &Names, now: &Names) -> Names {
+    let mut called = Names::new();
+    for (id, was) in was {
+        if let Some(is) = now.get(id) {
+            called.entry(name_key(was)).or_insert_with(|| is.clone());
+        }
+    }
+    called
+}
+
 /// The project as one computer had it before a merge.
 struct Side {
     projection: Projection,
@@ -926,12 +983,7 @@ struct Side {
 impl Side {
     fn of(doc: &AutoCommit, names: &Names) -> Result<Self, Error> {
         let projection = project(doc, &mut Vec::new())?;
-        let mut called = Names::new();
-        for (id, was) in names_in(&projection) {
-            if let Some(is) = names.get(&id) {
-                called.entry(name_key(&was)).or_insert_with(|| is.clone());
-            }
-        }
+        let called = called(&names_in(&projection), names);
         let history = super::history::renamed_in(ops_in(&projection)?, called.clone());
         Ok(Self { projection, called, history })
     }
@@ -994,7 +1046,11 @@ fn settled(merged: &Projection, sides: &[Side], names: &Names) -> Projection {
                 "boxes" => {
                     row["name"] = names[id].clone().into();
                     for (key, value) in row.get_mut("fields").and_then(Value::as_object_mut).into_iter().flatten() {
-                        mentions(key, value, &|side| side.at("boxes", id, &["fields", key]));
+                        let was = read_field(key, value.clone());
+                        let mut is = was.clone();
+                        mentions(key, &mut is, &|side| side.at("boxes", id, &["fields", key]));
+                        // A Character's pins go with the new names of its photos.
+                        if is != was { *value = if key == "character" { in_the_document(&is) } else { is }; }
                     }
                 }
                 "canvas" => {
@@ -1062,7 +1118,7 @@ fn written_of(projection: &Projection) -> Written {
         .collect();
     let mut boxes = Vec::new();
     for (id, record) in record_entries(projection, "boxes").filter(|(_, record)| present(record)) {
-        let fields = ordered(record.get("field_order"), object(record, "fields")).into_iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+        let fields = ordered(record.get("field_order"), object(record, "fields")).into_iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect();
         boxes.push((record["order"].as_u64().unwrap_or_default(), Boxed { id: id.clone(), name: text(record, "name"), fields, at: None }));
     }
     boxes.sort_by(|(a, first), (b, second)| (a, &first.id).cmp(&(b, &second.id)));
@@ -1098,6 +1154,14 @@ fn ordered<'a>(order: Option<&Value>, values: Option<&'a Map<String, Value>>) ->
         .collect();
     rows.extend(values.iter().filter(|(key, _)| !listed.contains(key.as_str())));
     rows
+}
+/// A box's fields as the document keeps them.
+fn fields_of(held: &Boxed) -> Value {
+    held.fields.iter().map(|(key, value)| (key.clone(), if key == "character" { in_the_document(value) } else { value.clone() })).collect::<Map<_, _>>().into()
+}
+/// Field `key` of a box, read from the document.
+fn read_field(key: &str, value: Value) -> Value {
+    if key == "character" { from_the_document(value) } else { value }
 }
 fn map_of(values: &[(String, Value)]) -> Value {
     Value::Object(values.iter().cloned().collect())
@@ -1234,7 +1298,7 @@ pub(super) fn identify_history(stored: &Stored, ops: &mut [OpRow]) {
 pub(super) fn value(stored: &Stored, ops: &[OpRow], previous: &Value, identity: Option<(String, String)>) -> Value {
     let mut boxes = tombstoned(previous, "boxes");
     for (index, held) in stored.written.boxes.iter().enumerate() {
-        boxes.insert(held.id.clone(), json!({ "present": true, "name": held.name, "order": index, "fields": map_of(&held.fields), "field_order": keys_of(&held.fields) }));
+        boxes.insert(held.id.clone(), json!({ "present": true, "name": held.name, "order": index, "fields": fields_of(held), "field_order": keys_of(&held.fields) }));
     }
     let identities: BTreeMap<_, _> = stored
         .written
@@ -1294,7 +1358,7 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
             let unchanged = old.get(held.id.as_str()).is_some_and(|old| *old == held)
                 && boxes.get(&held.id).is_some_and(|row| present(row));
             if !unchanged {
-                boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":map_of(&held.fields),"field_order":keys_of(&held.fields)})));
+                boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":fields_of(held),"field_order":keys_of(&held.fields)})));
             }
         }
     }
@@ -1652,10 +1716,10 @@ fn pair(held: &[Value], items: &[Value], from: usize, found: &mut [Option<usize>
     }
 }
 
-/// Whether `is` can be `was` with a change in it. Another `id` or `ref` is another item.
+/// Whether `is` can be `was` with a change in it. Another `id`, `ref` or `clip` is another item.
 fn alike(was: &Value, is: &Value) -> bool {
     match (was, is) {
-        (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
+        (Value::Object(was), Value::Object(is)) => ["id", "ref", "clip"].iter().all(|key| was.get(*key) == is.get(*key)),
         _ => std::mem::discriminant(was) == std::mem::discriminant(is),
     }
 }
@@ -1663,11 +1727,65 @@ fn alike(was: &Value, is: &Value) -> bool {
 /// `now` in `field` with the step from `found` to `wanted` taken where all is still as `found` has it: a whole text, an entry of a map, an item of a
 /// list. What was changed since stays, and so does a text with something new inside it.
 pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    stepped(prose, field, found, wanted, now, false)
+}
+
+/// What `field` says once `wanted`, made from `found`, is saved over `now`: what was written since stays, and where both changed the same, `wanted`
+/// stands, also in an item that was taken out since (cl-1684).
+pub(super) fn saved_over(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    stepped(prose, field, &whole(found), &whole(wanted), &whole(now), true)
+}
+
+/// `step`, with a Character's photos and their pins, two lists in step, as pairs.
+fn stepped(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, wins: bool) -> Value {
+    if field != "character" {
+        return step(prose, field, found, wanted, now, wins);
+    }
+    listed(unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), wins)))
+}
+
+/// `value` with each `1.0` in it as `1`: the page has one kind of number, and what differs only in that wasn't changed.
+fn whole(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|is| number.is_f64() && is.fract() == 0.0 && is.abs() < (1u64 << 53) as f64).map_or_else(|| value.clone(), |is| json!(is as i64)),
+        Value::Array(items) => items.iter().map(whole).collect(),
+        Value::Object(fields) => fields.iter().map(|(key, value)| (key.clone(), whole(value))).collect::<Map<_, _>>().into(),
+        _ => value.clone(),
+    }
+}
+
+/// `same_items`, each with whether it was moved: what that leaves over is the same item by itself, or else by its `id`, `ref` or `clip`, if
+/// either side has it over once. A plain value that differs is another item, so of two that each replaced one, both stay.
+fn same_or_moved(held: &[Value], items: &[Value]) -> Vec<Option<(usize, bool)>> {
+    let mut found: Vec<_> = same_items(held, items).into_iter().zip(items)
+        .map(|(at, item)| at.filter(|&at| item.is_object() || item.is_array() || held[at] == *item).map(|at| (at, false))).collect();
+    let name = |item: &Value| ["id", "ref", "clip"].map(|key| item.get(key).cloned());
+    for like in [&(|a: &Value, b: &Value| a == b) as &dyn Fn(&Value, &Value) -> bool, &|a, b| name(a).iter().any(Option::is_some) && name(a) == name(b)] {
+        let was: Vec<_> = (0..held.len()).filter(|at| !found.iter().flatten().any(|(was, _)| was == at)).collect();
+        let is: Vec<_> = (0..items.len()).filter(|&at| found[at].is_none()).collect();
+        for &at in &is {
+            let mut same = was.iter().filter(|&&was| like(&held[was], &items[at]));
+            if let (Some(&was), None) = (same.next(), same.next()) && is.iter().filter(|&&is| like(&held[was], &items[is])).count() == 1 {
+                found[at] = Some((was, true));
+            }
+        }
+    }
+    found
+}
+
+/// `taken_back`, or with `wins`, `saved_over`: what this step changed goes even where it was changed since.
+fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, wins: bool) -> Value {
     let fits = |value: &Value| value.is_null() || alike(value, now);
     let items = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let named = |item: &Value| item.get("id").or(item.get("ref")).is_some();
     match (now, found, wanted) {
         _ if now == found => wanted.clone(),
+        _ if wanted == found => now.clone(),
+        // Cleared since: what's added to it is all there is.
+        (Value::Null, ..) if wins && (found.is_array() && wanted.is_array()) => step(prose, field, found, wanted, &Value::Array(vec![]), wins),
+        (Value::String(text), Value::String(mine), Value::String(was)) if wins && prose.has(field) => {
+            merged_words(mine, text, &edits(mine, was)).map_or_else(|_| wanted.clone(), Value::String)
+        }
         (Value::String(text), Value::String(mine), Value::String(was)) if prose.has(field) => {
             // In a field that was empty before, another computer can have written the same words. And it can have put back what both took out.
             let unsure = was.is_empty() || text.find(mine) != text.rfind(mine) || was.contains(mine) && text.contains(was);
@@ -1677,31 +1795,88 @@ pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Val
             let mut is = held.clone();
             for key in [found, wanted].into_iter().filter_map(Value::as_object).flat_map(serde_json::Map::keys) {
                 let at = |of: &Value| of.get(key).cloned().unwrap_or_default();
-                match taken_back(prose, key, &at(found), &at(wanted), &at(now)) {
+                match step(prose, key, &at(found), &at(wanted), &at(now), wins) {
                     Value::Null => is.remove(key),
                     value => is.insert(key.clone(), value),
                 };
             }
-            is.into()
-        }
-        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
-            let (found, wanted) = (items(found), items(wanted));
-            let made = same_items(&wanted, &found);
-            let stands = |(item, mine): (&Value, Option<usize>)| match (mine.and_then(|mine| made[mine]), mine.is_some_and(|mine| found[mine] == *item)) {
-                (was, true) => was.map(|was| (Some(was), wanted[was].clone())),
-                (was, false) => Some((was, item.clone())),
-            };
-            let mut is: Vec<_> = held.iter().zip(same_items(&found, held)).filter_map(stands).collect();
-            for (at, item) in wanted.iter().enumerate().filter(|(at, _)| !made.contains(&Some(*at))) {
-                if !is.iter().any(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
-                    let after = is.iter().rposition(|(was, _)| was.is_some_and(|was| was < at)).map_or(0, |last| last + 1);
-                    is.insert(after, (Some(at), item.clone()));
+            // Where a clip begins and ends is one value: of two people, each can have set one end past the other's.
+            let ends = |of: &Value| ["in", "out", "frames"].map(|key| (key, of.get(key).cloned().unwrap_or_default()));
+            if wins && held.contains_key("clip") && ends(found) != ends(wanted) {
+                for (key, value) in ends(wanted) {
+                    if value.is_null() { is.remove(key); } else { is.insert(key.to_owned(), value); }
                 }
             }
+            if wins && wanted.is_null() && is.is_empty() { Value::Null } else { is.into() }
+        }
+        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
+            let (emptied, found, wanted) = (wanted.is_null(), items(found), items(wanted));
+            let same = |held: &[Value], items: &[Value]| match wins {
+                true => same_or_moved(held, items),
+                false => same_items(held, items).into_iter().map(|at| at.map(|at| (at, false))).collect(),
+            };
+            let (made, there) = (same(&wanted, &found), same(&found, held));
+            let mut is: Vec<(Option<usize>, Value)> = vec![];
+            // What this step moved goes where it put it, as it is now.
+            let mut moved = BTreeMap::new();
+            for (item, mine) in held.iter().zip(&there) {
+                match *mine {
+                    Some((mine, _)) if wins || found[mine] == *item => if let Some((was, goes)) = made[mine] {
+                        let item = step(prose, "", &found[mine], &wanted[was], item, wins);
+                        if goes { moved.insert(was, item); } else { is.push((Some(was), item)); }
+                    },
+                    mine => is.push((mine.and_then(|(mine, _)| made[mine]).map(|(was, _)| was), item.clone())),
+                }
+            }
+            for (at, item) in wanted.iter().enumerate() {
+                let item = match (moved.remove(&at), made.iter().position(|is| is.is_some_and(|(is, _)| is == at))) {
+                    (Some(item), _) => item,
+                    // Changed here, and taken out since: the change keeps it.
+                    (None, Some(was)) => if wins && !there.iter().flatten().any(|(is, _)| *is == was) && found[was] != *item { item.clone() } else { continue },
+                    (None, None) => match is.iter_mut().find(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
+                        // Added by both.
+                        Some(both) => {
+                            if wins { *both = (Some(at), step(prose, "", &Value::Null, item, &both.1, wins)); }
+                            continue;
+                        }
+                        None => item.clone(),
+                    },
+                };
+                let after = is.iter().enumerate().filter_map(|(n, (was, _))| was.filter(|was| *was < at).map(|was| (was, n))).max().map_or(0, |(_, n)| n + 1);
+                is.insert(after, (Some(at), item));
+            }
+            if wins && emptied && is.is_empty() { return Value::Null; }
             is.into_iter().map(|(_, item)| item).collect()
         }
+        _ if wins => wanted.clone(),
         _ => now.clone(),
     }
+}
+
+/// What `splices` make of `text`.
+fn spliced(text: &str, splices: &[Splice]) -> String {
+    let mut words: Vec<char> = text.chars().collect();
+    for splice in splices {
+        let at = (splice.at as usize).min(words.len());
+        let delete = (splice.delete as usize).min(words.len() - at);
+        words.splice(at..at + delete, splice.insert.chars()).for_each(drop);
+    }
+    words.into_iter().collect()
+}
+
+/// `theirs` and `splices`, both made on `base`, as one.
+fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
+    let mut ours = AutoCommit::new();
+    let text = ours.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
+    ours.splice_text(&text, 0, 0, base).map_err(invalid)?;
+    let mut other = ours.fork();
+    for splice in edits(base, theirs) {
+        splice_in(&mut other, &text, &splice)?;
+    }
+    for splice in splices {
+        splice_in(&mut ours, &text, splice)?;
+    }
+    together(ours, other, &text)
 }
 
 /// Splits a dotted box-field path into traversal steps.
@@ -2865,7 +3040,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .unwrap().1;
+            .unwrap().words;
         assert_eq!(fast, "a silver fox in snow");
 
         // Concurrent merge path (stale heads): peer appends " at dusk" while local replaces "red" -> "silver".
@@ -2881,7 +3056,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .unwrap().1;
+            .unwrap().words;
         assert_eq!(merged_pos, "a silver fox in snow at dusk");
 
         let merged_neg = doc
@@ -2893,7 +3068,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .unwrap().1;
+            .unwrap().words;
         assert_eq!(merged_neg, "watermark, blurry, lowres");
     }
 
@@ -2917,7 +3092,7 @@ mod tests {
         let mut doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
         let heads = doc.heads();
         doc.update_stored(&said("one two three"), &said("one two three four"), &[]).unwrap();
-        let (_, words) = doc.typed("shot-id", "story", &heads, &[Splice { at: 0, delete: 0, insert: "zero ".into() }], Some("zero one two three")).unwrap().unwrap();
+        let words = doc.typed("shot-id", "story", &heads, &[Splice { at: 0, delete: 0, insert: "zero ".into() }], Some("zero one two three")).unwrap().unwrap().words;
         assert_eq!(words, "zero one two three four");
     }
 
@@ -2967,6 +3142,41 @@ mod tests {
             as_text(&mut other.doc, "9:16");
             one.merge_incremental(&[other.doc.save()]).unwrap();
             assert_eq!(reads(&one), "9:16");
+        }
+    }
+
+    /// Earlier builds kept a Character's pins as a second list. Such a project reads as before, one whose lists aren't in step has no pins, and
+    /// its next change puts them by photo.
+    #[test]
+    fn a_character_from_an_earlier_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |character: Value| Stored {
+            written: Arc::new(Written { head: vec![], boxes: vec![Boxed { id: "hero-id".into(), name: "hero".into(), fields: vec![("character".into(), listed(character))], at: None }] }),
+            ..Default::default()
+        };
+        let pin = |of: &str| json!({"sha256": of});
+        let looks = json!([{"id": "default"}]);
+        for (pins, right) in [
+            (json!([pin("a"), null]), json!({"raws": ["<n1.1>", "<n2>"], "rawPins": [pin("a"), null], "looks": looks})),
+            (json!([null, null]), json!({"raws": ["<n1.1>", "<n2>"], "looks": looks})),
+            (json!([pin("a"), null, null]), json!({"raws": ["<n1.1>", "<n2>"], "looks": looks})),
+        ] {
+            let mut doc = Document::new(dir.path());
+            doc.initialize(value(&said(json!({"raws": ["<n1.1>", "<n2>"], "looks": looks})), &[], &Value::Null, Some(("proj-1".into(), "Test".into())))).unwrap();
+            let at = |doc: &AutoCommit| ["boxes", "hero-id", "fields", "character"].iter().fold(ROOT, |at, key| doc.get(&at, *key).unwrap().unwrap().1);
+            let character = at(&doc.doc);
+            doc.doc.delete(&character, "pins").unwrap();
+            put(&mut doc.doc, &character, Prop::Map("rawPins".into()), None, &pins, false).unwrap();
+            doc.doc.commit();
+            let mut doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
+            let reads = |doc: &Document| written_of(&doc.projection).boxes[0].get("character").cloned().unwrap();
+            assert_eq!(reads(&doc), right);
+            let mut next = right.clone();
+            next["looks"][0]["name"] = json!("Default");
+            doc.update_stored(&said(right), &said(next.clone()), &[]).unwrap();
+            let doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
+            assert_eq!(reads(&doc), next);
+            assert_eq!(doc.doc.keys(at(&doc.doc)).collect::<Vec<_>>(), ["looks", "pins", "raws"]);
         }
     }
 }

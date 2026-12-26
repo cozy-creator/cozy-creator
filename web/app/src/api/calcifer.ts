@@ -124,7 +124,7 @@ number: number, files: { [key in string]: ProjectFile },
  */
 path: string, warnings?: Array<string>,
 /**
- * What `If-Match` names from here on.
+ * Its ETag from here on.
  */
 etag?: string | null, };
 
@@ -239,6 +239,14 @@ starred?: boolean,
  */
 work?: Array<WorkNow>,
 /**
+ * The summaries of its older messages being made ahead of the next question.
+ */
+sums?: Array<SumNow>,
+/**
+ * What's written to it while it answers, in line, in the order written (cl-1743).
+ */
+messages?: Array<MessageNow>,
+/**
  * Its memo key's inputs now; None while something it reads has no state.
  */
 inputs?: string | null,
@@ -292,7 +300,7 @@ reads?: Array<Read>,
  */
 fields?: { [key in string]: JsonValue },
 /**
- * Names what a write of its fields read: `If-Match` on `PATCH`. An edit of another node doesn't move it. None for what has no lines of its own.
+ * Names its fields as they are: equal to `PATCH`'s `was`, nobody else wrote them in between. An edit of another node doesn't move it. None for what has no lines of its own.
  */
 etag?: string | null,
 /**
@@ -337,7 +345,7 @@ drafts?: Drafts | null, };
 export type AssetDeleted = { name: string, at?: Card | null, };
 
 /**
- * What a write of an asset answers: its name, and what `If-Match` names from here on.
+ * What a write of an asset answers: its name, and its ETag from here on.
  */
 export type AssetMade = { name: string, etag: string,
 /**
@@ -350,6 +358,11 @@ kept?: { [key in string]: Card | null }, };
  * `tool` changes what makes it.
  */
 export type AssetPatch = { fields?: { [key in string]: JsonValue }, tool?: string | null,
+/**
+ * The project document's heads each of `fields` was made on (a read's): what was written since then merges with it, and stands beside it. Where
+ * both changed the same value, this one stands. A field without heads is put whole.
+ */
+made_on?: { [key in string]: Array<string> },
 /**
  * Words typed, as splices made on the project at `heads`: merged by character with whatever was written since (cl-904).
  */
@@ -390,6 +403,10 @@ export type AssetsRead = { found: Array<Asset>, gone: Array<string>,
  * The project document's heads they were read at.
  */
 heads?: Array<string>,
+/**
+ * The project's revision they were read at, as a project's `seq`.
+ */
+seq: number,
 /**
  * These boxes are at least as new as this event; what a later one says of them is newer.
  */
@@ -1744,6 +1761,10 @@ kept_alive_ms?: number | null,
  */
 locked_projects?: number,
 /**
+ * Why no work of an encrypted project goes there, and what to do; empty: it may.
+ */
+takes_no_encrypted?: string,
+/**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
 protocol_version?: number, worker_id: string,
@@ -1930,6 +1951,58 @@ memoized: boolean,
  * What keyed its code (`machine::Outcome::memo_basis`); empty from a machine that predates it.
  */
 basis?: string, };
+
+/**
+ * `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`: changes a message in line, or sends it, answered as `MessageSay` is.
+ */
+export type MessageChange = { text?: string | null, send?: MessageSend | null, };
+
+/**
+ * A message in line in a chat (cl-1743): it's asked by itself once the answer before it is done.
+ */
+export type MessageNow = {
+/**
+ * The take that will answer it. A cancel of that take takes it back.
+ */
+take: string, text: string,
+/**
+ * `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
+ */
+cut?: boolean,
+/**
+ * The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
+ */
+after?: string | null,
+/**
+ * It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
+ */
+held?: boolean,
+/**
+ * Why it couldn't be asked.
+ */
+failure?: ErrorBody | null, };
+
+/**
+ * `POST /v1/projects/{id}/assets/{name}/messages`: puts a message in line in chat `name`, answered with all that are (`MessageNow`).
+ */
+export type MessageSay = {
+/**
+ * The id its asker makes for the take that will answer it (`Runs::takes`).
+ */
+take: string, text: string,
+/**
+ * The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
+ */
+after?: string | null, returned?: Array<Returned>,
+/**
+ * The machines that may answer it, as `Runs::on`. It rents none.
+ */
+on: Array<On>, };
+
+/**
+ * A person says that a message goes: on from `after`, or as a conversation of its own, as soon as nothing goes on there.
+ */
+export type MessageSend = { after?: string | null, on: Array<On>, };
 
 /**
  * A model repository the machine holds.
@@ -2415,7 +2488,11 @@ lease_expires_at_ms?: number | null, };
 /**
  * A text output's words so far, as its machine streams them (xs-209): `index` 0 for a single output, from 1 a list's item.
  */
-export type OutputText = { output: string, index: number, text: string, };
+export type OutputText = { output: string, index: number, text: string,
+/**
+ * All of it is said: what's left is to keep it.
+ */
+ended?: boolean, };
 
 /**
  * `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named.
@@ -2672,6 +2749,11 @@ key: string, path: string, assets: Array<Asset>,
  */
 heads?: Array<string>,
 /**
+ * The project's revision its boxes were read at: one more with each commit, whoever made it. What's said of a box at a lower one is older.
+ * The answer to a write says in `Cozy-Revision` which revision has it.
+ */
+seq: number,
+/**
  * What is running and what is queued, in the order it goes.
  */
 queue?: Array<Queued>,
@@ -2727,12 +2809,16 @@ appearance?: Appearance | null, covered?: ProjectEventCursor | null, };
 /**
  * The canvas view, saved inside its project's database.
  */
-export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>, };
+export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>,
+/**
+ * The takes that cards show in place of the one that stands, as a person looked at them last, by id.
+ */
+viewed: Array<string>, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, };
 
 /**
  * A canvas position and zoom level.
@@ -3613,6 +3699,10 @@ rows?: Array<Asset> | null,
  */
 heads?: Array<string>,
 /**
+ * The project's revision `rows`, `gone` and `state` were read at, as a project's `seq`. None when `whole` is true.
+ */
+seq?: number | null,
+/**
  * Those gone from it.
  */
 gone?: Array<string>,
@@ -3689,6 +3779,29 @@ notes?: Array<Note>,
 preparing?: boolean, };
 
 /**
+ * A summary of a chat's older messages under way (cl-1543).
+ */
+export type SumNow = {
+/**
+ * The answer it's made after, by its id, ahead of the next question. Empty: the question that says it asked for it. A cancel of that
+ * take stops it.
+ */
+answer?: string,
+/**
+ * The run that writes it, whose words come as any run's do.
+ */
+run?: number | null, };
+
+/**
+ * What a chat's model reads in place of older messages, in its own words.
+ */
+export type SummaryNow = { text: string,
+/**
+ * The files in those messages it doesn't see any more.
+ */
+unseen?: Array<Unseen>, };
+
+/**
  * A take of an asset that hasn't landed, by its id, from the render that asked it to its version (`VersionPrefix::id`): queued
  * until its turn, then sent, with its run once that has a number (cl-945). One that fails is gone: its failure is its asset's, said
  * once as it happens (cl-1070).
@@ -3713,7 +3826,15 @@ character_look?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
-why?: string | null, };
+why?: string | null,
+/**
+ * A chat's: it waits for a summary of older messages, as the conversation no longer fits its model.
+ */
+summing?: SumNow | null,
+/**
+ * A chat's: the summary it goes on from in place of older messages.
+ */
+summary?: SummaryNow | null, };
 
 /**
  * `GET /v1/targets?target=`: what a run of `target` calls, resolved as `POST /v1/runs` resolves it.
@@ -3835,7 +3956,7 @@ native_rewriter?: ToolRewriter | null,
  */
 role?: ToolRole,
 /**
- * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+ * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `text_tool`).
  */
 category?: string,
 /**
@@ -3871,7 +3992,11 @@ export type ToolField = {
 /**
  * Its key in the box's fields.
  */
-field: string, type: FieldType, label: string, required?: boolean, default?: JsonValue | null,
+field: string, type: FieldType, label: string,
+/**
+ * What it's for, in its author's words.
+ */
+description?: string | null, required?: boolean, default?: JsonValue | null,
 /**
  * `| None`: unset is Auto, the tool's choice.
  */
@@ -4111,9 +4236,15 @@ version?: number | null,
  */
 warnings?: Array<string>,
 /**
- * What `If-Match` names from here on.
+ * Its ETag from here on.
  */
 etag?: string | null, };
+
+export type Unseen = {
+/**
+ * What it was called where it was mentioned.
+ */
+name?: string, kind: string, sha256: string, };
 
 /**
  * A mention a box's tool can't use where it's written, and why (cl-944): never sent, never refused.
@@ -4307,6 +4438,18 @@ asked?: Question | null,
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
 after?: string | null,
+/**
+ * A chat's: the summary its question goes on from in place of older messages. Those stay, and so does going on from them.
+ */
+summary?: SummaryNow | null,
+/**
+ * A chat's: why its older messages couldn't be summed up after its answer.
+ */
+unsummed?: string | null,
+/**
+ * A chat's: the GPU that answered had no room for all of it, and it isn't summed up, so the next answers can be slow.
+ */
+slow?: boolean,
 /**
  * A chat's: the functions its answer calls.
  */

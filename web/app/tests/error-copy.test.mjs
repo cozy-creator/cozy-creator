@@ -22,6 +22,10 @@ it("says whether the GPU's or the machine's memory ran out", async () => {
 
     assert.equal(headline("host_out_of_memory", ram), `Shot 1 didn't render — ${ram}`)
     assert.equal(headline("device_out_of_memory", gpu), `Shot 1 didn't render — ${gpu}`)
+    const refused = "This run needs 7.48 GiB of GPU memory (7.32 GiB free, 8.00 GiB is Cozy's limit): use a smaller size, a shorter video or clip, or a larger GPU, such as a rental."
+    assert.equal(headline("device_out_of_memory", refused), `Shot 1 didn't render — ${refused}`)
+    const ended = "insufficient GPU memory: it needs 8.06 GiB free, and 8.00 GiB is the most it can get here. Make it smaller or shorter, or use a larger GPU, such as a rental."
+    assert.equal(headline("device_out_of_memory", ended), `Shot 1 didn't render — ${ended}`)
     assert.equal(headline("gpu_handover_failed", handover), `Shot 1 didn't render — ${handover}`)
     assert.equal(headline("execution_failed", handover), "Shot 1 didn't render — the model failed while generating.")
     assert.equal(headline("host_out_of_memory", technical), "Shot 1 didn't render — the machine ran out of RAM.")

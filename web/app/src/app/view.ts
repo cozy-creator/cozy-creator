@@ -27,10 +27,11 @@ export function rememberProjectView(id: string, view: ProjectView) {
 
 function updateProjectView(id: string, patch: ProjectViewPatch): boolean {
   if (blockedProjects.has(id)) return false
-  const view = views.get(id) ?? { viewport: null, selection: [] }
+  const view = views.get(id) ?? { viewport: null, selection: [], viewed: [] }
   views.set(id, {
     viewport: patch.viewport ?? view.viewport,
     selection: patch.selection ?? view.selection,
+    viewed: patch.viewed ?? view.viewed,
   })
   return true
 }
@@ -66,4 +67,7 @@ export const loadViewport = (id: string | null) => id ? views.get(id)?.viewport 
 export const saveViewport = (id: string, viewport: Viewport) => updateProjectView(id, { viewport })
 export const loadSelection = (id: string | null) => id ? views.get(id)?.selection ?? [] : []
 export const saveSelection = (id: string, names: string[]) => updateProjectView(id, { selection: [...names] })
+/** The takes that cards show in place of the one that stands (`ProjectView`). */
+export const loadViewed = (id: string | null) => id ? views.get(id)?.viewed ?? [] : []
+export const saveViewed = (id: string, takes: string[]) => updateProjectView(id, { viewed: takes })
 

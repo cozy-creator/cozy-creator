@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { type LatentWatch, watchLatent } from "../../api/latents"
+import type { Run } from "../../api/calcifer"
 import { runFullQuery, runQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { mediaEpoch } from "../../app/media"
@@ -94,13 +95,16 @@ export function LatentPreview({ view, number }: { view: NodeRecord; number: numb
 
 /** The words a text tool's run `number` has written so far, from its record as the events stream keeps it (`project-run`), while it
  *  writes them and until its version lands (xs-209). */
-export function useWords(view: NodeRecord, number: number | undefined): string | undefined {
+export const useWords = (view: NodeRecord, number: number | undefined): string | undefined => streamedWords(useWriting(view, number))
+
+/** The run `number` that writes a box of words. */
+export function useWriting(view: NodeRecord, number: number | undefined): Run | undefined {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
   const text = Boolean(view.asset?.tool && view.asset.kind === "text" && number !== undefined)
   const { data } = useQuery({ ...runQuery(client, project ?? "", number ?? 0), enabled: Boolean(project) && text })
-  return text ? streamedWords(data ?? (view.run?.number === number ? view.run : undefined)) : undefined
+  return text ? (data ?? (view.run?.number === number ? view.run : undefined)) : undefined
 }
 
 /** A tool's words, to read and select. While they are written, the end stays in view once it was read to there. */

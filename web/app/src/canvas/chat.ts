@@ -1,4 +1,4 @@
-import type { Called, ErrorBody, Question, Tool, ToolField } from "../api/calcifer"
+import type { Called, ErrorBody, MessageNow, Question, SummaryNow, SumNow, Tool, ToolField } from "../api/calcifer"
 import type { NodeRecord } from "./state"
 
 // A chat (cl-1462): a box whose tool reads `messages`. Each of its versions is one turn, the question and its answer, and goes on from the
@@ -21,8 +21,11 @@ export interface ChatUi {
   /** A conversation being opened: nothing said in it yet. */
   readonly fresh?: boolean
   readonly sent?: readonly Sent[]
-  /** The turn whose question is being written again in the composer, and what was being typed there. */
-  readonly editing?: { readonly turn: string; readonly typed: string }
+  /** What this page put in line, until Calcifer says it's there, and what it took back, until it says that it's gone. */
+  readonly line?: readonly MessageNow[]
+  readonly back?: readonly string[]
+  /** The turn whose question, or the message in line, being written again in the composer, and what was being typed there. */
+  readonly editing?: { readonly turn?: string; readonly message?: string; readonly typed: string }
 }
 
 export interface Turn {
@@ -31,6 +34,14 @@ export interface Turn {
   /** None: a version made before the box held a conversation. */
   asked?: Question
   after?: string
+  /** The summary the model reads from here in place of the messages before it, when it no longer reads all of them (cl-1543). */
+  summary?: SummaryNow
+  /** That's being written, and the question waits for it. */
+  summing?: SumNow
+  /** Why the messages up to here couldn't be summed up. */
+  unsummed?: string
+  /** The GPU that answered had no room for all of it, and it isn't summed up. */
+  slow?: boolean
   /** Once it landed. */
   number?: number
   answer?: string
@@ -78,6 +89,9 @@ export function turnsOf(view: NodeRecord): Turn[] {
         id: version.id,
         asked: version.asked ?? undefined,
         after: version.after ?? undefined,
+        summary: version.summary ?? undefined,
+        unsummed: version.unsummed ?? undefined,
+        slow: version.slow || undefined,
         number: version.number,
         answer: version.main?.text ?? undefined,
         calls: version.calls?.length ? version.calls : undefined,
@@ -97,7 +111,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
     const asked = take.asked?.cut && own ? { ...take.asked, text: own.asked.text, cut: false } : (take.asked ?? own?.asked)
     if (held.has(take.id) || !asked) continue
     held.add(take.id)
-    placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, live: true } })
+    placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, summary: take.summary ?? undefined, summing: take.summing ?? undefined, live: true } })
   }
   const waits = view.ui.waiting?.take
   const going = view.render.kind === "queued" || view.render.kind === "streaming" ? view.render.takes : []
@@ -107,6 +121,46 @@ export function turnsOf(view: NodeRecord): Turn[] {
     placed.push({ at: live ? last : one.at + 0.5, turn: { id: one.take, asked: one.asked, after: one.after, failure: one.failure, live, waits: one.take === waits } })
   }
   return placed.sort((a, b) => a.at - b.at).map(({ turn }) => turn)
+}
+
+/** The takes `view` has: asked, or a version by now. */
+const takesOf = (view: NodeRecord) => new Set([...(view.asset?.prefixes ?? []), ...(view.asset?.takes ?? [])].map((one) => one.id))
+
+/** `chat` without what its row in `view` says by now. The same one, if that's nothing. */
+export function heardOf(view: NodeRecord, chat: ChatUi): ChatUi {
+  const [takes, told] = [takesOf(view), new Set(view.asset?.messages?.map((one) => one.take))]
+  const landed = new Set(view.asset?.prefixes?.map((version) => version.id))
+  const sent = chat.sent?.filter((one) => !landed.has(one.take))
+  const line = chat.line?.filter((one) => !told.has(one.take) && !takes.has(one.take))
+  const back = chat.back?.filter((take) => told.has(take))
+  return sent?.length === chat.sent?.length && line?.length === chat.line?.length && back?.length === chat.back?.length ? chat : { ...chat, sent, line, back }
+}
+
+/** The messages in line in the conversation `said`, one of `turns`, in the order they go (cl-1743). One that opens a conversation, or went on
+ *  from what isn't there any more, is shown wherever one looks; one that waits for its person, also where the turn before it was asked anew. */
+export function lineOf(view: NodeRecord, turns: Turn[], said: Turn[]): MessageNow[] {
+  const chat = heardOf(view, view.ui.chat ?? {})
+  const all = [...(view.asset?.messages ?? []), ...(chat.line ?? [])].filter((one) => !chat.back?.includes(one.take))
+  const here = new Set(said.map((turn) => turn.id))
+  const there = new Set(turns.map((turn) => turn.id).filter((id) => !here.has(id)))
+  const anew = (id: string) => {
+    const turn = turns.find((one) => one.id === id)
+    return turn !== undefined && beside(said, turn).some((other) => turn.after !== undefined || other.asked?.text === turn.asked?.text)
+  }
+  return all.filter(({ take, after, held }) => {
+    const elsewhere = Boolean(after && there.has(after) && !(held && anew(after)))
+    if (elsewhere) there.add(take)
+    return !elsewhere
+  })
+}
+
+/** Those of `line` that are asked by themselves: none that waits for its person, nor one behind it. */
+export function moving(line: MessageNow[]): MessageNow[] {
+  const stuck = new Set<string>()
+  return line.filter(({ take, after, held }) => {
+    if (held || (after && stuck.has(after))) stuck.add(take)
+    return !stuck.has(take)
+  })
 }
 
 /** The turns up to `end`, the first first. `cut`: what came before them was deleted. */

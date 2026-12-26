@@ -335,11 +335,14 @@ struct Now<'a> {
     folder: &'a Folder,
     written: Written,
     entries: Arc<Vec<Entry>>,
+    /// The texts of other computers that one in the project stood against. Each is told of, so with nothing told there are none.
+    lost: Vec<super::crdt::Lost>,
 }
 
 impl<'a> Now<'a> {
     fn of(folder: &'a Folder, entries: Arc<Vec<Entry>>) -> Result<Self, Error> {
-        Ok(Self { folder, written: folder.written()?, entries })
+        let lost = if folder.crdt_conflicts()?.is_empty() { vec![] } else { folder.document()?.map(|document| document.lost()).unwrap_or_default() };
+        Ok(Self { folder, written: folder.written()?, entries, lost })
     }
 
     /// `entry` with what a step `way` can take of it now, each change as the step finds it and as it leaves it, and why the rest stays.
@@ -365,6 +368,7 @@ impl<'a> Now<'a> {
                 Change::Card { .. } => true,
                 Change::Fields { fields, .. } => {
                     let prose = self.folder.prose(at.and_then(|at| self.written.boxes[at].get("tool")));
+                    let id = at.filter(|_| way == Way::Back).map(|at| &self.written.boxes[at].id);
                     let mut stayed = vec![];
                     fields.retain(|field, (before, after)| {
                         let now = at.and_then(|at| self.written.boxes[at].get(field)).cloned().unwrap_or_default();
@@ -376,6 +380,11 @@ impl<'a> Now<'a> {
                                 return false;
                             }
                             (*found, *wanted) = (now, is);
+                        } else {
+                            // Another computer wrote it anew too, and this text stood: without it, the other's does.
+                            for lost in self.lost.iter().filter(|lost| Some(&lost.id) == id && lost.field == *field) {
+                                *wanted = super::crdt::with_lost(found, wanted, lost);
+                            }
                         }
                         true
                     });
@@ -981,6 +990,19 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Ok((None, HistoryStepped { lost: passed, ..already(&now) }));
         }
         now.as_documented(&mut left, way)?;
+        // A step that only changed a text that stands against another's: that one is still told of.
+        for change in &left.changes {
+            let Change::Fields { name, fields } = change else { continue };
+            let id = now.written.find(name).map(|at| &now.written.boxes[at].id);
+            for lost in now.lost.iter().filter(|lost| Some(&lost.id) == id) {
+                let Some((before, after)) = fields.get(&lost.field) else { continue };
+                if let (Value::String(found), Value::String(is)) = way.ends(before, after)
+                    && *found == lost.stands && *is != lost.text && !super::edits::anew(found, is)
+                {
+                    project.folder.keep_beside(super::crdt::Lost { stands: is.clone(), ..lost.clone() })?;
+                }
+            }
+        }
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it.
         let mut marked = left;

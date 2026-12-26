@@ -285,14 +285,14 @@ pub fn parse_positive_canvas_pair(canvas: &[i64]) -> Result<Option<(u32, u32)>> 
     Ok(Some((w, h)))
 }
 
-/// Map standard Cozy quality preset strings (`full` / `standard` / `draft`) to [`InferenceProfile`].
+/// Map standard Cozy quality preset strings (`full` / `standard` / `fast`) to [`InferenceProfile`], whose own `Fast` is `standard`.
 pub fn parse_quality_profile(model: &str, quality: &str) -> Result<InferenceProfile> {
     match quality.trim().to_ascii_lowercase().as_str() {
         "" | "standard" => Ok(InferenceProfile::Fast),
         "full" => Ok(InferenceProfile::Quality),
-        "draft" => Ok(InferenceProfile::Aggressive),
+        "fast" => Ok(InferenceProfile::Aggressive),
         other => Err(ModelError::InvalidInput(format!(
-            "{model} `quality` must be full|standard|draft, got {other:?}"
+            "{model} `quality` must be full|standard|fast, got {other:?}"
         ))),
     }
 }
@@ -533,7 +533,7 @@ mod tests {
 
         assert_eq!(parse_quality_profile("h3", "").unwrap(), InferenceProfile::Fast);
         assert_eq!(parse_quality_profile("h3", "full").unwrap(), InferenceProfile::Quality);
-        assert_eq!(parse_quality_profile("h3", "draft").unwrap(), InferenceProfile::Aggressive);
+        assert_eq!(parse_quality_profile("h3", "fast").unwrap(), InferenceProfile::Aggressive);
         assert!(parse_quality_profile("h3", "ultra").is_err());
 
         assert!(validate_time_range("retake", 1.0, 5.0).is_ok());

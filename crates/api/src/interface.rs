@@ -744,7 +744,7 @@ pub struct ToolDecl {
     /// The model's own tags in a text: never mentions.
     #[serde(default, deserialize_with = "or_default")]
     pub reserved: Vec<String>,
-    /// Optional explicit Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `chat`, `llm`, `timeline`).
+    /// Optional explicit Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `chat`, `text_tool`, `timeline`).
     #[serde(default, deserialize_with = "or_default")]
     pub category: Option<String>,
     /// Omit this tool from the Canvas palette and node switcher.

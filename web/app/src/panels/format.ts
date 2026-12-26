@@ -1,4 +1,12 @@
+/** An amount to the cent: what was spent, a balance. */
 export const usd = (micros: number) => `$${(micros / 1e6).toFixed(2)}`
+
+/** A price an hour as the CLI says it (`usd_an_hour` in crates/api): `$1.44`, or `$1.441` where it has a tenth of a cent. Never less than it
+ *  is: nobody pays more than they were shown (Paul, 12-26). */
+export function usdAnHour(micros: number): string {
+  const mills = Math.ceil(micros / 1000)
+  return `$${(mills / 1000).toFixed(mills % 10 ? 3 : 2)}`
+}
 
 /** Bytes as Paul writes them, in the binary units GPUs and disks are sold in: `24GB`, `4.3GB`, `340MB`. */
 export function bytes(n: number): string {

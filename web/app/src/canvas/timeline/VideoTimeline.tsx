@@ -215,7 +215,9 @@ function Timeline({
   const { client } = useConnection()
   const names = useSignal(store.names)
   const [preview] = useState(() => new Preview(client, store.projectId))
-  const [selected, select] = useState<string | undefined>(() => (plan.generate.length === 1 ? plan.generate[0].id : undefined))
+  // A range a button just made takes the keys for its words. One selected by a click doesn't, so Delete still removes it.
+  const [{ id: selected, typing }, pick] = useState<{ id?: string; typing?: boolean }>(() => ({ id: plan.generate.length === 1 ? plan.generate[0].id : undefined }))
+  const select = (id?: string) => pick({ id })
   const name = view.localName
   const s = plan.source
   const fps = rateOf(plan)
@@ -267,10 +269,10 @@ function Timeline({
     else void store.setField(current.localName, FIELD, next)
     return true
   }
-  function add(cut: boolean) {
+  function add(cut: boolean, typing = true) {
     const cursor = Math.min(playback.frame.get(), plan.frames - 1)
     const result = splitAt(plan, cursor, cut)
-    if (write(result.plan)) select(result.selected)
+    if (write(result.plan)) pick({ id: result.selected, typing })
   }
   function adjust(span: GenerationSpan, changes: Partial<GenerationSpan>, draft = false): boolean {
     return write({ ...plan, generate: plan.generate.map((v) => (v.id === span.id ? { ...v, ...changes } : v)) }, draft)
@@ -357,7 +359,7 @@ function Timeline({
           if (e.key === " ") playback.toggle()
           else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
             playback.seek(Math.max(0, Math.min(plan.frames - 1, playback.frame.get() + (e.key === "ArrowLeft" ? -1 : 1))))
-          } else if (e.key.toLowerCase() === "s") add(true)
+          } else if (e.key.toLowerCase() === "s") add(true, false)
           else return
           e.preventDefault()
           e.stopPropagation()
@@ -424,6 +426,7 @@ function Timeline({
                   placeholder={selectedSpan.cut ? "Describe this shot…" : "What changes in the same shot?"}
                   missing={missingMentions}
                   thumbs={false}
+                  focus={typing}
                   onSubmit={submit}
                   onDraft={(prompt) => adjust(selectedSpan, { prompt }, true)}
                   onSave={() => void store.save(name)}

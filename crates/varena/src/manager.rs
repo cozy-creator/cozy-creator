@@ -1380,6 +1380,15 @@ impl GpuMemoryManager {
         self.baseline_measured.load(Ordering::Acquire)
     }
 
+    /// How much of the reserve stands only for libraries that aren't loaded yet. Loading them frees most of it, so a run
+    /// that lacks no more than this isn't to be refused before.
+    pub fn unmeasured_reserve_bytes(&self) -> usize {
+        match self.custom_reserve || self.is_baseline_measured() {
+            true => 0,
+            false => FALLBACK_PHYSICAL_RESERVE_BYTES - MEASURED_BASELINE_SLACK_BYTES,
+        }
+    }
+
     #[inline]
     fn safety_slack_bytes(&self) -> usize {
         self.safety_slack_bytes.load(Ordering::Acquire)
@@ -1444,6 +1453,14 @@ impl GpuMemoryManager {
     #[inline]
     pub fn effective_ceiling_bytes(&self) -> usize {
         self.effective_ceiling_for_cap(self.vram_cap_bytes())
+    }
+
+    /// What Cozy's models and what they keep could have of this GPU at most, whatever holds it now: all of it, or its cap, but for the
+    /// CUDA libraries' own and the slack.
+    pub fn model_ceiling_bytes(&self) -> usize {
+        let capped = self.vram_cap_bytes().map_or(self.total_vram_bytes, |cap| cap.min(self.total_vram_bytes));
+        let libraries = self.external_vram_bytes_by_kind(ExternalVramKind::LibraryBaseline) as usize;
+        capped.saturating_sub(self.safety_slack_bytes()).saturating_sub(libraries)
     }
 
     fn effective_ceiling_for_cap(&self, cap_bytes: Option<usize>) -> usize {
@@ -1897,7 +1914,12 @@ impl GpuMemoryManager {
         let freed = pool.idle_mapped_bytes.saturating_add(pool.pending_fence_bytes);
         self.tracked_resident_bytes()
             .saturating_sub(freed)
-            .saturating_sub(self.hooks.reclaimable_bytes_beside(owner_id))
+            .saturating_sub(self.idle_bytes_beside(owner_id))
+    }
+
+    /// What the hooks of other owners than `owner_id` would give back.
+    pub fn idle_bytes_beside(&self, owner_id: Option<u64>) -> usize {
+        self.hooks.reclaimable_bytes_beside(owner_id)
     }
 
     /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.

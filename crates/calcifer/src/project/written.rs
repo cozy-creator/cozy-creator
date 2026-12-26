@@ -60,6 +60,7 @@ impl Boxed {
     /// `field` set to `value`, where it was or at the end; a null takes it off.
     pub(crate) fn set(&mut self, field: &str, value: Value) {
         let at = self.fields.iter().position(|(held, _)| held == field);
+        let value = if field == "character" { super::character::listed(value) } else { value };
         match (at, value) {
             (Some(at), Value::Null) => drop(self.fields.remove(at)),
             (Some(at), value) => self.fields[at].1 = value,
@@ -73,7 +74,7 @@ impl Boxed {
         self.fields.iter().cloned().collect()
     }
 
-    /// What `PATCH`'s `If-Match` names: the digest of it, by value, so an edit of another moves nothing.
+    /// Its ETag: the digest of it, by value, so an edit of another moves nothing.
     pub(crate) fn etag(&self) -> String {
         let said = json!({"name": self.name, "fields": canonical(&Value::Object(self.map()))});
         format!("\"{}\"", hex::encode(Sha256::digest(said.to_string())))

@@ -2,11 +2,12 @@
 //!
 //! A rental's engine without a card runs here on a disk of its own, an image whose every write is kept in a log. An encrypted and a
 //! plain project use it, with a marker in all they send it. The log is searched, so what was deleted or written over at once is found
-//! too: while runs go and wait, after the engine is killed, after its next start, and after a lock. Of a plain project only its own
-//! packages are there, and while a run goes its files in and out (cl-1688), which have a marker of their own.
+//! too: while runs go and wait and the rental is ready for the box a page has selected, after the engine is killed, after its next
+//! start, and after a lock. Of a plain project only its own packages are there, and while a run goes its files in and out (cl-1688),
+//! which have a marker of their own.
 //!
 //! Not seen: a digest of what a project sent, and what the engine writes for a card. Needs FUSE, `mkfs.ext4`, `fuse2fs`, and
-//! `qemu-storage-daemon`, which keeps the log.
+//! `qemu-storage-daemon`, which keeps the log, and a computer that doesn't swap to a disk: its rental would refuse the encrypted runs.
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -18,6 +19,7 @@ use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::j1_vault::{as_a_page, calcifer};
 use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, http_client, random_hex, scan_dir_for_plaintext};
 
 const RENTAL: &str = "rental";
@@ -200,6 +202,7 @@ fn until(what: &str, mut holds: impl FnMut() -> Result<bool, JourneyError>) -> R
 /// A project that uses the rental, and what it has in all it sends there.
 struct User<'a> {
     runner: &'a CozyRunner,
+    id: String,
     folder: PathBuf,
     marker: String,
     /// What its files in and out have instead, and what its own packages have.
@@ -280,6 +283,24 @@ impl User<'_> {
         self.runner.run_ok("render it", &["render", &name, "-n", "2", "--on", RENTAL], &self.folder).map(drop)
     }
 
+    /// Its box selected on a page, as long as the answer is there: the rental gets ready for the box's next render.
+    async fn selected(&self) -> Result<reqwest::Response, JourneyError> {
+        self.runner.run_ok("its machine", &["machine", "use", RENTAL], &self.folder)?;
+        let page = as_a_page(self.runner, &self.id).await?;
+        asked(self.runner, &format!("projects/{}/focus", self.id), json!({"name": format!("box_{}", self.marker)})).await?;
+        Ok(page)
+    }
+
+    /// Its box says something else, and isn't rendered.
+    fn changed(&self) -> Result<(), JourneyError> {
+        let held = self.runner.run_ok("a box", &["get", &format!("box_{}", self.marker)], &self.folder)?.stdout;
+        let changed: String = held.lines().map(|line| match line.trim_start().starts_with("prompt:") {
+            true => format!("    prompt: {} next\n", self.marker),
+            false => format!("{line}\n"),
+        }).collect();
+        self.runner.run_ok_stdin("a box, changed", &["apply", "-f", "-"], &self.folder, &changed).map(drop)
+    }
+
     /// Runs that were canceled, go, wait behind them, and wait for a model.
     fn go_on(&self) -> Result<(), JourneyError> {
         let (spin, given) = (format!("./echo-{}/spin", self.package), format!("input={} input", self.marker));
@@ -323,7 +344,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         return Err(failed(format!("the search doesn't find a deleted file's {missed}: {found:?}")));
     }
 
-    runner.run_json("new, plain", &["new", &plain.path.to_string_lossy(), "--unencrypted", "--no-open", "--json"], home.path())?;
+    let bare = runner.run_json("new, plain", &["new", &plain.path.to_string_lossy(), "--unencrypted", "--no-open", "--json"], home.path())?;
 
     // The rental knows this computer by the key its Hub's last lease named.
     let state = disk.at.join("root/var/lib/cozy/machine");
@@ -334,6 +355,10 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let owner = home.path().join(".cozy/keys/owner.pem");
     let key = api::machine::capability::MlDsa65Keypair::from_pkcs8_pem(&std::fs::read_to_string(&owner)?).map_err(|e| failed(e.to_string()))?;
     std::fs::write(state.join("lease.json"), json!({"keys": [URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())]}).to_string())?;
+    // Else a rental with a network puts the RC's newest program where the tested one lies.
+    let update = disk.at.join("root/var/lib/cozy/engine/update");
+    std::fs::create_dir_all(&update)?;
+    std::fs::write(update.join("manual-engine-override"), "")?;
     let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, port: free_loopback_port()?.to_string(), engine: None };
     rental.start()?;
     let cert = std::fs::read_to_string(disk.at.join("root/run/cozy/bootstrap/tls.crt"))?;
@@ -351,10 +376,10 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let (at, pass) = (secret.path.to_string_lossy().into_owned(), pass.to_string_lossy().into_owned());
     let made = runner.run_json("new, encrypted", &["new", &at, "--passphrase-file", &pass, "--no-open", "--json"], home.path())?;
     let view = made["view"].as_str().ok_or_else(|| failed(format!("no view: {made}")))?;
-    let marked = |of: &str| format!("{of}{}", random_hex(12));
+    let (marked, id) = (|of: &str| format!("{of}{}", random_hex(12)), |made: &Value| made["id"].as_str().unwrap_or_default().to_owned());
     let of_encrypted = marked("e");
-    let encrypted = User { runner: &runner, folder: view.into(), files: of_encrypted.clone(), package: of_encrypted.clone(), marker: of_encrypted };
-    let other = User { runner: &runner, folder: plain.path.clone(), files: marked("f"), package: marked("q"), marker: marked("p") };
+    let encrypted = User { runner: &runner, id: id(&made), folder: view.into(), files: of_encrypted.clone(), package: of_encrypted.clone(), marker: of_encrypted };
+    let other = User { runner: &runner, id: id(&bare), folder: plain.path.clone(), files: marked("f"), package: marked("q"), marker: marked("p") };
     let mut searched = vec![];
     let mut clean = |when: &str| match disk.find(&[&encrypted.marker, &other.marker])? {
         found if found.is_empty() => {
@@ -376,14 +401,30 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         .map(|files| files.into_iter().filter(|file| !file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".fuse_hidden"))).collect::<Vec<_>>());
     until("the end of the ended runs' files", || Ok(left()?.is_empty())).map_err(|late| failed(format!("{late}: {:?}", left())))?;
     encrypted.begin()?;
-    install(&home).await?;
+    install(&home, &runner).await?;
+    let status = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
+    // What the rental is ready for though no run asks for it.
+    let ready = || status().map(|now| now["ahead"].as_array().into_iter().flatten().filter(|item| item["state"] == "succeeded").map(|item| item["id"].clone()).collect::<Vec<_>>());
+    let ready_for = |boxes: usize, but: &[Value]| {
+        let mut now = vec![];
+        until(&format!("a rental that's ready for {boxes} boxes"), || {
+            now = ready()?;
+            Ok(now.len() == boxes && !now.iter().any(|item| but.contains(item)))
+        }).map(|()| now)
+    };
+    let mut pages = vec![];
     for user in [&other, &encrypted] {
         user.boxed()?;
+        pages.push(user.selected().await?);
     }
+    let was = ready_for(2, &[])?;
+    for user in [&other, &encrypted] {
+        user.changed()?;
+    }
+    ready_for(2, &was)?;
     encrypted.go_on()?;
     other.send(&format!("./echo-{}/spin", other.package), &format!("input={} input", other.marker), &[])?;
     clean("while runs go and wait")?;
-    let status = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
     let began = status()?["started_at_ms"].clone();
     rental.kill();
     clean("after the engine was killed")?;
@@ -392,16 +433,28 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         let now = status()?;
         Ok(now["started_at_ms"].is_i64() && now["started_at_ms"] != began && encrypted.states()?.iter().any(|(_, is)| is == "in_progress"))
     })?;
+    ready_for(2, &[])?;
     clean("after its next start")?;
     runner.run_json("lock", &["lock", &at, "--json"], home.path())?;
+    ready_for(1, &[])?;
     clean("after a lock")?;
     secret.mark_succeeded();
     plain.mark_succeeded();
     Ok(json!({"searched": searched}))
 }
 
+/// Calcifer's answer to a page that asks it for `what`.
+async fn asked(runner: &CozyRunner, what: &str, given: Value) -> Result<(), JourneyError> {
+    let (at, token) = calcifer(runner)?;
+    let answer = http_client()?.post(format!("{at}/v1/{what}")).bearer_auth(token).json(&given).send().await.map_err(|e| failed(e.to_string()))?;
+    match answer.status().is_success() {
+        true => Ok(()),
+        false => Err(failed(format!("{what}: {}", answer.text().await.unwrap_or_default()))),
+    }
+}
+
 /// A package a box can use, as every project's.
-async fn install(home: &IsolatedHome) -> Result<(), JourneyError> {
+async fn install(home: &IsolatedHome, runner: &CozyRunner) -> Result<(), JourneyError> {
     let dir = home.path().join("shown");
     std::fs::create_dir(&dir)?;
     std::fs::write(dir.join("module.wasm"), wat::parse_str(include_str!("paint.wat")).map_err(|e| failed(e.to_string()))?)?;
@@ -410,13 +463,5 @@ async fn install(home: &IsolatedHome) -> Result<(), JourneyError> {
         "request": {"fields": [{"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"}]},
         "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}, "invocable": {"module": "shown", "export": "paint"},
     }]}).to_string())?;
-    let holder: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join(".cozy/run/calcifer.lock.holder"))?)?;
-    let installed = http_client()?.post(format!("http://{}/v1/packages/install", holder["address"].as_str().unwrap_or_default()))
-        .bearer_auth(holder["token"].as_str().unwrap_or_default())
-        .json(&json!({"package": "journeys/shown", "path": dir.join("module.wasm"), "interface_path": dir.join("interface.json")}))
-        .send().await.map_err(|e| failed(e.to_string()))?;
-    match installed.status().is_success() {
-        true => Ok(()),
-        false => Err(failed(format!("installing a package: {}", installed.text().await.unwrap_or_default()))),
-    }
+    asked(runner, "packages/install", json!({"package": "journeys/shown", "path": dir.join("module.wasm"), "interface_path": dir.join("interface.json")})).await
 }

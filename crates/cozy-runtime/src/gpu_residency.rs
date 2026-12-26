@@ -13,6 +13,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use strassen::SmArch;
+use strassen::adapter::{ArchClass, AttentionBackend, AttentionTable, InferenceProfile};
+
 /// Lazily query the physical GPU UUID (`"GPU-..."` / `"MIG-..."`) for CUDA ordinal `gpu_id` via
 /// `cuDeviceGetUuid` without retaining any primary context (matching `varena/src/backend.rs`).
 pub fn query_physical_gpu_uuid(gpu_id: i32) -> Option<String> {
@@ -75,6 +78,8 @@ pub struct GpuResidencySnapshot {
     pub effective_capacity_bytes: u64,
     pub driver_overhead_bytes: u64,
     pub usable_capacity_bytes: u64,
+    /// What more is usable at most once the GPU's libraries are loaded.
+    pub unmeasured_reserve_bytes: u64,
     pub model_weight_vram_bytes: u64,
     pub reserved_vram_bytes: u64,
     pub accounted_used_vram_bytes: u64,
@@ -117,6 +122,34 @@ pub(crate) fn vmm_align_saturating(bytes: u64) -> u64 {
     strassen::exec::round_vmm_window(bytes).unwrap_or(u64::MAX)
 }
 
+/// What a run's attention kernel keeps beside Q, K and V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionCopies {
+    /// Nothing, in 16 bits.
+    None,
+    /// Each of them in 8 bits.
+    EightBit,
+    /// The same, and with Sol a scale for each row and what it chose for each pair of blocks.
+    Sol,
+}
+
+impl AttentionCopies {
+    pub(crate) fn of(profile: InferenceProfile, pinned: Option<AttentionBackend>, arch: SmArch) -> Self {
+        let class = ArchClass::from_sm_arch(arch);
+        let backend = pinned.filter(|&backend| backend != AttentionBackend::Auto).unwrap_or_else(|| {
+            match AttentionTable::dense_step_backend(profile, class) {
+                dense if dense.is_quantized() => class.sol_sparse_backend(),
+                dense => dense,
+            }
+        });
+        match backend {
+            backend if backend.is_sparse() => Self::Sol,
+            backend if backend.is_quantized() => Self::EightBit,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Estimate non-zero per-rank `(peak_activation_bytes, min_activation_bytes)` working-set floors
 /// from concrete request geometry (`DenoiseGeometry`) and model hidden dimension (zero `DryRun`,
 /// zero hardcoded model names; always `>= VMM_PAGE_GRANULARITY_BYTES`).
@@ -125,25 +158,48 @@ pub fn estimate_invoke_activation_working_set(
     hidden_dim: usize,
     total_weight_bytes: u64,
     ranks: usize,
+    copies: AttentionCopies,
 ) -> (u64, u64) {
     let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
     if let Some(g) = geometry {
-        let spatial = (u64::from(g.width).div_ceil(16).max(1))
-            .saturating_mul(u64::from(g.height).div_ceil(16).max(1));
-        let temporal = u64::from(g.frames).max(1).div_ceil(4).max(1);
-        let tokens = u64::from(g.batch)
-            .max(1)
-            .saturating_mul(spatial)
-            .saturating_mul(temporal)
-            .saturating_add(u64::from(g.text_tokens))
-            .saturating_add(u64::from(g.reference_tokens));
-        let rank_tokens = tokens.div_ceil(ranks.max(1) as u64).max(1);
+        let (fewest, most) = g.sequence_tokens.map_or_else(
+            || {
+                let spatial = (u64::from(g.width).div_ceil(16).max(1))
+                    .saturating_mul(u64::from(g.height).div_ceil(16).max(1));
+                let temporal = u64::from(g.frames).max(1).div_ceil(4).max(1);
+                let tokens = u64::from(g.batch)
+                    .max(1)
+                    .saturating_mul(spatial)
+                    .saturating_mul(temporal)
+                    .saturating_add(u64::from(g.text_tokens))
+                    .saturating_add(u64::from(g.reference_tokens));
+                (tokens, tokens)
+            },
+            |(fewest, most)| (fewest.into(), most.into()),
+        );
         let h = (hidden_dim as u64).max(256);
-        // 8 concurrent BF16 live working tensors `[rank_tokens, h]` (residual + QKV/MLP ping-pong).
-        let raw_peak = rank_tokens.saturating_mul(h).saturating_mul(16);
-        let peak_vmm = vmm_align_saturating(raw_peak).max(min_page);
-        let min_vmm = vmm_align_saturating(raw_peak.div_ceil(4)).max(min_page);
-        (peak_vmm, min_vmm)
+        // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
+        // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
+        // Cut, attention needs the most: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V,
+        // together 90 (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of blocks of
+        // 64 and each of H3's 56 heads. With several cards the buffers to exchange them come on top: Q, K, V and the
+        // result by heads, and packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards
+        // (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors `[tokens of the card, h]`, and a
+        // quarter of that.
+        let cards = ranks.max(1) as u64;
+        let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(cards) } else { 0 };
+        let sol = copies == AttentionCopies::Sol && g.sol_steps;
+        let (whole, cut) = match (g.sequence_tokens, copies) {
+            (None, _) => (48, 12),
+            (Some(_), AttentionCopies::None) => (69 + exchange, 38 + exchange),
+            (Some(_), _) => (69 + exchange, if sol { 51 } else { 50 } + exchange),
+        };
+        let pairs = if sol { fewest.saturating_mul(fewest) / 4096 * 119 / cards } else { 0 };
+        let bytes = |tokens: u64, each: u64, beside: u64| {
+            let tokens = tokens.div_ceil(cards).max(1);
+            vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
+        };
+        (bytes(most, whole, 0), bytes(fewest, cut, pairs))
     } else {
         let max_default = 256 * 1024 * 1024;
         let raw = (total_weight_bytes / 16).clamp(min_page, max_default);
@@ -157,7 +213,9 @@ pub fn estimate_invoke_activation_working_set(
 /// `strassen::exec` + `varena` admission (zero `DryRun`, always non-zero working-set floor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAdmissionSpec {
+    /// All weights of the component the blocks belong to.
     pub total_weight_bytes: u64,
+    /// What every pass reads beside its blocks.
     pub pinned_weight_bytes: u64,
     pub block_vmm_bytes: Vec<u64>,
     pub peak_activation_bytes: u64,
@@ -175,8 +233,8 @@ pub struct LiveAdmissionDecision {
     pub min_floor_bytes: u64,
     pub peak_total_vram_bytes: u64,
     pub available_bytes: u64,
-    pub pinned_prefix_blocks: usize,
-    pub tail_ring_slots: usize,
+    pub resident_blocks: usize,
+    pub ring_slots: usize,
     pub peak_activation_bytes: u64,
     pub min_activation_bytes: u64,
 }
@@ -194,8 +252,8 @@ impl LiveAdmissionDecision {
         }
     }
 
-    /// Weight bytes the admitted plan reserves (pinned regions, resident prefix and stream slots):
-    /// the budget of the prefix requested from varena.
+    /// Weight bytes the admitted plan reserves (pinned regions, resident blocks and stream slots):
+    /// what varena is asked for.
     pub fn weight_reservation_bytes(&self) -> u64 {
         self.peak_total_vram_bytes
             .saturating_sub(self.activation_reservation_bytes())
@@ -297,6 +355,12 @@ impl DeviceResidencyState {
         let mut usable_capacity_bytes =
             effective_capacity_bytes.saturating_sub(driver_overhead_bytes);
 
+        #[cfg(feature = "cuda")]
+        let unmeasured_reserve_bytes =
+            varena::GpuMemoryManager::get(gpu_id).map_or(0, |mgr| mgr.unmeasured_reserve_bytes() as u64);
+        #[cfg(not(feature = "cuda"))]
+        let unmeasured_reserve_bytes = 0;
+
         // Single VRAM authority (`var-043` / `var-048`): reconcile capacity directly against the
         // live `varena::GpuMemoryManager` (including measured library baseline + external VRAM
         // debits + `--vram-cap`) so `GpuDeviceResidency` never diverges from `varena`.
@@ -368,6 +432,7 @@ impl DeviceResidencyState {
             effective_capacity_bytes,
             driver_overhead_bytes,
             usable_capacity_bytes,
+            unmeasured_reserve_bytes,
             model_weight_vram_bytes,
             reserved_vram_bytes,
             accounted_used_vram_bytes,
@@ -598,9 +663,33 @@ impl GpuDeviceResidency {
             });
         }
         let non_evictable = st.non_evictable_bytes(&snap, protected_models);
-        let available_bytes = snap.usable_capacity_bytes.saturating_sub(non_evictable);
         drop(st);
+        self.admit(spec, &snap, non_evictable)
+    }
 
+    /// The decision for a card in the state `snap`, of which `non_evictable` bytes can't leave.
+    pub(crate) fn admit(
+        &self,
+        spec: &LiveAdmissionSpec,
+        snap: &GpuResidencySnapshot,
+        non_evictable: u64,
+    ) -> std::result::Result<LiveAdmissionDecision, LiveAdmissionRefusal> {
+        let available = snap.usable_capacity_bytes.saturating_sub(non_evictable);
+        match self.admit_within(spec, snap, available) {
+            // The libraries are loaded only by a run that is let in, so nobody would ever learn what they leave free.
+            Err(_) if snap.unmeasured_reserve_bytes > 0 => {
+                self.admit_within(spec, snap, available + snap.unmeasured_reserve_bytes)
+            }
+            decided => decided,
+        }
+    }
+
+    fn admit_within(
+        &self,
+        spec: &LiveAdmissionSpec,
+        snap: &GpuResidencySnapshot,
+        available_bytes: u64,
+    ) -> std::result::Result<LiveAdmissionDecision, LiveAdmissionRefusal> {
         let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
         let pinned_vmm = vmm_align_saturating(spec.pinned_weight_bytes);
         let peak_act_vmm = vmm_align_saturating(spec.peak_activation_bytes).max(min_page);
@@ -622,6 +711,7 @@ impl GpuDeviceResidency {
         };
 
         let lookahead = strassen::exec::planner::select_lookahead_residency_mode(
+            vmm_align_saturating(spec.total_weight_bytes),
             pinned_vmm,
             &aligned_blocks,
             peak_act_vmm,
@@ -669,8 +759,8 @@ impl GpuDeviceResidency {
             min_floor_bytes: lookahead.min_floor_bytes,
             peak_total_vram_bytes: lookahead.peak_total_vram_bytes,
             available_bytes,
-            pinned_prefix_blocks: lookahead.pinned_prefix_blocks,
-            tail_ring_slots: lookahead.ring_slots,
+            resident_blocks: lookahead.resident_blocks,
+            ring_slots: lookahead.ring_slots,
             peak_activation_bytes: peak_act_vmm,
             min_activation_bytes: min_act_vmm,
         })
@@ -685,7 +775,7 @@ impl GpuDeviceResidency {
         let snap = st.snapshot(self.gpu_id);
         let effective_usable = snap.usable_capacity_bytes;
         let non_evictable = st.non_evictable_bytes(&snap, protected_models);
-        let available = effective_usable.saturating_sub(non_evictable);
+        let available = effective_usable.saturating_sub(non_evictable).saturating_add(snap.unmeasured_reserve_bytes);
         // Fail closed whenever capacity is unknown (`effective_capacity_bytes == 0`), zero usable
         // (`effective_usable == 0`), or insufficient (`bytes > available`) — never silently bypass
         // admission even for a 0-byte floor (`cr-415`, Codex #11).
@@ -1490,6 +1580,91 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_says_its_tokens_is_let_in_by_those() {
+        // MiniMax H3 in int8.
+        use super::AttentionCopies::{EightBit, Sol};
+        // A limit of so many GiB leaves 701 MiB less on an RTX 4090 (cr-619).
+        let admit_in = |copies, limit: u64, geometry| {
+            let (peak_activation_bytes, min_activation_bytes) =
+                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies);
+            let card = limit * GIB - 701 * MIB + DEFAULT_DRIVER_OVERHEAD_BYTES;
+            Arc::new(GpuDeviceResidency::new(-1, card)).evaluate_live_admission(
+                &LiveAdmissionSpec {
+                    total_weight_bytes: 18 * GIB,
+                    pinned_weight_bytes: 80 * MIB,
+                    block_vmm_bytes: vec![370 * MIB; 50],
+                    peak_activation_bytes,
+                    min_activation_bytes,
+                    steps: 8,
+                },
+                &BTreeSet::new(),
+            )
+        };
+        let admit = |limit, geometry| admit_in(EightBit, limit, geometry);
+        let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
+        // 15 s with a clip as long doesn't fit in 10 GiB, though it would by the video's size.
+        let sized = strassen::DenoiseGeometry::video(1344, 768, 362);
+        let video = |tokens| sized.with_sequence_tokens(tokens, tokens);
+        assert!(admit(10, sized).is_ok());
+        assert!(refused(admit(10, video(233_174))));
+        // An upscale to 2160p computes one window at a time, and that does fit.
+        let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
+        assert!(refused(admit(12, upscale)));
+        assert!(admit(12, upscale.with_sequence_tokens(97_920, 97_920)).is_ok());
+        // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
+        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, EightBit);
+        assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
+        // On every number of cards H3 offers, the least holds what the exchange allocates, and at most 2 % of it more.
+        for cards in [2, 4, 7, 8] {
+            let least = |ranks, tokens| {
+                estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, ranks, EightBit).1
+            };
+            let plan = strassen::dist::UlyssesPlan::new(cards, 20_000 * cards, 56, 128).unwrap();
+            let packed: usize = (1..cards).map(|other| plan.transfer_elems(0, other)).sum();
+            let exchanged = (4 * 2 * (plan.head_shard_elems(0) + packed)) as u64;
+            let held = least(cards, 20_000 * cards as u32) - least(1, 20_000);
+            let page = 2 * MIB;
+            assert!(held + page >= exchanged, "{cards} cards: {held} for {exchanged}");
+            assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
+        }
+        // 5 s with a clip as long, on cards: the least plan took 7,040 MiB beside its weights in dense steps. 75,463 tokens
+        // took 6,516 in those and 6,850 with Sol, 37,746 took 3,400 (cr-619).
+        let least = |copies, tokens| {
+            let geometry = video(tokens).with_sol_steps(true);
+            estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies).1 / MIB
+        };
+        for (copies, tokens, taken) in [(EightBit, 81_162, 7040), (EightBit, 75_463, 6516), (Sol, 75_463, 6850), (Sol, 37_746, 3400)] {
+            let least = least(copies, tokens);
+            assert!(least <= taken && least + 130 > taken, "{copies:?} {tokens}: {least} of {taken} MiB");
+        }
+        let clip = video(81_162);
+        assert!(refused(admit(6, clip)));
+        assert!(admit(8, clip).is_ok());
+        assert!(admit_in(Sol, 8, clip).is_ok(), "none of its steps come late enough for Sol");
+        assert!(refused(admit_in(Sol, 8, clip.with_sol_steps(true))));
+        assert!(admit_in(Sol, 10, clip.with_sol_steps(true)).is_ok());
+        assert!(admit(6, video(37_838)).is_ok());
+        // Attention in 16 bits needs less, whoever chose it: 5 s with 6 s of clip then fit in 8 GiB.
+        for (profile, pinned, arch, copies) in [
+            (InferenceProfile::Fast, None, SmArch::Sm89, Sol),
+            (InferenceProfile::Fast, Some(AttentionBackend::Auto), SmArch::Sm120, Sol),
+            (InferenceProfile::Fast, Some(AttentionBackend::Int8Mma), SmArch::Sm120, EightBit),
+            (InferenceProfile::Fast, Some(AttentionBackend::Cudnn), SmArch::Sm89, AttentionCopies::None),
+            (InferenceProfile::Exact, None, SmArch::Sm89, AttentionCopies::None),
+            (InferenceProfile::Quality, None, SmArch::Sm120, AttentionCopies::None),
+            (InferenceProfile::Quality, Some(AttentionBackend::BlockSparseInt8Mma), SmArch::Sm89, Sol),
+            (InferenceProfile::Fast, None, SmArch::Sm90, AttentionCopies::None),
+        ] {
+            assert_eq!(AttentionCopies::of(profile, pinned, arch), copies, "{profile:?} {pinned:?} {arch:?}");
+            assert_eq!(refused(admit_in(copies, 8, video(90_000))), copies != AttentionCopies::None);
+        }
+        // A clip counts as thinned out as it can be, but others make room for all of it.
+        let thinned = admit_in(AttentionCopies::None, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
+        assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
+        assert!(thinned.min_activation_bytes < 3800 * MIB);
+    }
+
+    #[test]
     fn prefix_request_budget_is_the_admitted_plans_weight_reservation() {
         // #5295 requested `usable - activation estimate`; for a striped plan (a quarter of the
         // estimate) that pinned most of the blocks the plan streams.
@@ -1517,8 +1692,8 @@ mod tests {
             .evaluate_live_admission(&spec(GIB, 512 * MIB), &BTreeSet::new())
             .expect("partial prefix fits");
         let strassen::exec::ResidencyMode::PartialResidentPin {
-            pinned_prefix_blocks,
-            tail_ring_slots,
+            resident_blocks,
+            ring_slots,
         } = partial.residency_mode
         else {
             panic!(
@@ -1529,7 +1704,7 @@ mod tests {
         assert_eq!(partial.activation_reservation_bytes(), GIB);
         assert_eq!(
             partial.weight_reservation_bytes(),
-            GIB + (pinned_prefix_blocks + tail_ring_slots) as u64 * 200 * MIB
+            GIB + (resident_blocks + ring_slots) as u64 * 200 * MIB
         );
     }
 }

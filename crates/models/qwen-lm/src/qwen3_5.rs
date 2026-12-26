@@ -742,7 +742,7 @@ pub fn forward<'g>(
     let c = o.config::<Qwen35Config>()?;
     c.validate()?;
 
-    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3_5::forward")?;
+    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, false, "qwen3_5::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
 
     for i in 0..c.trunk_layers {
@@ -811,6 +811,7 @@ pub fn draft_forward<'g>(
         t,
         c.nextn_table_or_target(),
         c.hidden_size,
+        c.tie_word_embeddings,
         false,
         "qwen3_5::draft_forward",
     )?;
@@ -892,6 +893,21 @@ pub fn draft_forward<'g>(
     Ok(LmOut { logits, hidden })
 }
 
+/// As measured on an RTX 5090, the most of stories, code and a chat (cr-575). Right with drafts and without: the 9B in Q8_0
+/// 383 and 385 of 400 answers (cr-454), in Q4_K 197 and 196 of 370, in bf16 220 and 219; the 27B in Q4_K 298 and 296, in Q8_0 301 and
+/// 302 (cr-575). No other size or precision was measured.
+fn round_cost(facts: &SlotFacts) -> Option<f64> {
+    let config = facts.config::<Qwen35Config>().ok()?;
+    match (config.hidden_size, config.trunk_layers, facts.encoding()?) {
+        (4096, 32, WeightEncoding::GgmlQ8_0) => Some(1.57),
+        (4096, 32, WeightEncoding::GgmlQ4K) => Some(1.66),
+        (4096, 32, WeightEncoding::Bf16) => Some(1.49),
+        (5120, 64, WeightEncoding::GgmlQ8_0) => Some(1.35),
+        (5120, 64, WeightEncoding::GgmlQ4K) => Some(1.45),
+        _ => None,
+    }
+}
+
 /// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk + multimodal vision tower
 /// + `ShiftedOwnKv` NextN draft).
 pub const MODEL: Lm = Lm {
@@ -904,6 +920,7 @@ pub const MODEL: Lm = Lm {
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
+        round_cost,
     }),
     chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };

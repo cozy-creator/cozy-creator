@@ -2557,10 +2557,12 @@ pub(crate) mod tests {
     }
 
     /// An answer comes though its run's end was among the events its reader fell behind, and nothing else has the project open: for a question
-    /// Cozy asks itself and at the Responses endpoint, also if the project was moved meanwhile. If the run was deleted, it ends too.
+    /// Cozy asks itself, one at the Responses endpoint and a summary asked for there, also if the project was moved meanwhile. If the run was
+    /// deleted, it ends too.
     #[test]
     fn an_answer_comes_though_its_runs_end_was_missed() {
         use axum::{body::Bytes, extract::{Path, State}, response::IntoResponse as _};
+        use base64::Engine as _;
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
@@ -2569,7 +2571,8 @@ pub(crate) mod tests {
             let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental"]}));
             assert!(keep.send().await.unwrap().status().is_success());
             let mut film = dir.path().join("film");
-            for (asks_itself, meanwhile) in [(true, ""), (true, "deleted"), (true, "moved"), (false, ""), (false, "deleted"), (false, "moved")] {
+            for (asker, meanwhile) in ["Cozy", "app", "summary"].into_iter().flat_map(|asker| ["", "deleted", "moved"].map(|meanwhile| (asker, meanwhile))) {
+                let asks_itself = asker == "Cozy";
                 let (asking, project, on) = (api.clone(), id.clone(), vec![super::On::Machine("rental".into())]);
                 let mut answer = Box::pin(async move {
                     if asks_itself {
@@ -2581,8 +2584,13 @@ pub(crate) mod tests {
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }
                     let body = Bytes::from(serde_json::json!({"model": "qwen3/write", "input": "a cat"}).to_string());
-                    let reply = crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response();
-                    String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+                    let reply = match asker {
+                        "summary" => crate::responses::compact(State(asking), Path(project), Ok(body)).await.into_response(),
+                        _ => crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response(),
+                    };
+                    let said = String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+                    let left = serde_json::from_str::<serde_json::Value>(&said).unwrap()["output"][0]["encrypted_content"].as_str().map(|item| base64::engine::general_purpose::STANDARD.decode(item).unwrap());
+                    left.map_or(said, |left| String::from_utf8(left).unwrap())
                 });
                 let run = tokio::select! {
                     said = &mut answer => panic!("answered before its run ended: {said}"),
@@ -2590,7 +2598,7 @@ pub(crate) mod tests {
                 };
                 // Not asked for its next event from here on.
                 if meanwhile == "moved" {
-                    let next = film.with_file_name(format!("moved_{asks_itself}"));
+                    let next = film.with_file_name(format!("moved_{asker}"));
                     std::fs::rename(&film, &next).unwrap();
                     assert_eq!(api.projects.store(&api, next.to_str().unwrap()).await.unwrap().project_id(), id);
                     film = next;
@@ -2610,7 +2618,7 @@ pub(crate) mod tests {
                 }
                 api.projects.close_lingering(std::time::Instant::now() + std::time::Duration::from_secs(5));
                 let said = tokio::time::timeout(std::time::Duration::from_secs(20), answer).await.expect("it waits for an end that came");
-                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{meanwhile}: {said}");
+                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{asker}, {meanwhile}: {said}");
                 assert!(deleted || !asks_itself || said.contains("rental"), "where it ran, {meanwhile}: {said}");
             }
             api.down().await.unwrap();
@@ -2964,7 +2972,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_routings_rental_is_the_card_and_count_asked_for() {
-        use axum::{Json, Router, routing::{get, post}};
+        use axum::{Json, Router, http::StatusCode, routing::{get, post}};
 
         let (quoted, mut quotes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
         let hub = Router::new()
@@ -2972,6 +2980,9 @@ pub(crate) mod tests {
             .route("/v1/rental-quotes", post(move |Json(ask): Json<serde_json::Value>| async move {
                 quoted.send(ask).unwrap();
                 Json(serde_json::json!({"price_usd_micros_per_hour": 1, "container_disk_gb": 300, "expected_price": {}}))
+            }))
+            .route("/v1/rentals", post(|| async {
+                (StatusCode::CONFLICT, Json(serde_json::json!({"error": {"kind": "conflict", "code": "rental.price_rose", "message": "rtx-5090 now costs $9.00/h"}})))
             }));
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
@@ -2995,6 +3006,14 @@ pub(crate) mod tests {
         api.machines.rent_for(&row, row.wants.strip_prefix("new:").unwrap());
         let ordered = tokio::time::timeout(std::time::Duration::from_secs(30), quotes.recv()).await.expect("no card was quoted").unwrap();
         assert_eq!((ordered["sku"].as_str(), ordered["accelerator_count"].as_i64()), (Some("rtx-5090"), Some(2)), "{ordered}");
+        // Refused, the run says the Hub's own code: that its price has risen, and not any other refusal (cl-1721).
+        let refused = async {
+            loop {
+                if let Some(reason) = store.recorded(&super::auto_route_run_key("size")).unwrap().unwrap().0.reason { break reason; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(30), refused).await.expect("the run wasn't refused").code, "rental.price_rose");
         server.abort();
     }
 

@@ -133,11 +133,11 @@ impl Calcifer {
         let base = row.target.split('@').next()?;
         let filter = store::RunFilter { status: Some(Status::Completed), target: Some(base.to_owned()), limit: 60, ..Default::default() };
         let (rows, ..) = self.row_store(row).and_then(|store| store.runs(&filter)).ok()?;
-        let asked = input(row);
-        let (megapixels, steps) = (crate::megapixels(&asked), asked.get("steps").and_then(Value::as_u64));
+        let asked = eta::Asked::of(&row.spec);
         let (like, extents): (Vec<eta::Took>, Vec<Extent>) = (rows.iter())
             .filter(|other| other.id != row.id && other.target.split('@').next() == Some(base) && other.spec.lane == row.spec.lane)
             .filter(|other| !other.warnings.iter().any(|warning| SLOWED.contains(&warning.code.as_str())))
+            .filter(|other| asked.as_much(&eta::Asked::of(&other.spec)))
             .filter_map(|other| {
                 let outcome = other.outcome.as_ref()?;
                 let took = eta::Took::of(other.machine.as_deref()?, &outcome.gpu, other.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), None)?;
@@ -148,32 +148,32 @@ impl Calcifer {
         let gpu = self.gpu_of(machine);
         let card = fit::card(&gpu);
         // This machine's, else its card's on other machines.
-        if let Some(prior) = eta::Prior::of(&like, machine, &gpu, megapixels) {
+        if let Some(prior) = eta::Prior::of(&like, machine, &gpu, None) {
             let (basis, of, extent): (String, Vec<&eta::Took>, Extent) = match prior.basis {
                 EtaBasis::Machine => (format!("{machine}'s last {} runs", prior.runs), like.iter().filter(|took| took.machine == machine).collect(), extent_of(&|took| took.machine == machine)),
                 _ => (format!("{} runs on other {card} machines", prior.runs), like.iter().filter(|took| took.gpu == gpu).collect(), extent_of(&|took| took.gpu == gpu)),
             };
-            return Some(Self::barred(prior.with_steps(steps), steps, &of, basis, 1.0, extent));
+            return Some(Self::barred(prior, &of, basis, 1.0, extent));
         }
         // Its release's benchmark (cl-1024): of its card, else another's scaled to it (estimated); at what it asks. Local code names no
         // release: its source's benchmarks, as placement's quotes take them (cl-1161).
         let machines = self.machines()?;
         let (references, whose) = (crate::placement::references(&machines.hubs, std::slice::from_ref(&row.target)), "its release's");
-        let size = v1::JobSize::of(&Value::Object(asked.clone()));
+        let size = v1::JobSize::of(&Value::Object(asked.input.clone()));
         let warm_ms = references.time(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() })?.ms;
         // Timed from its start, load and all: a cold run is held to the cold time where the benchmark has one.
         let (total_ms, basis) = match references.measured(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() }) {
             Some((_, bench)) => (warm_ms * bench.cold_ms.map_or(1.0, |cold| cold as f64 / bench.warm_ms.max(1) as f64).max(1.0), format!("{whose} benchmark of an {card}")),
             None => (warm_ms, format!("an estimate from {whose} benchmarks on other cards, scaled to an {card}")),
         };
-        Some(Bar { total_ms, lead_ms: None, stages: vec![], width: 1, basis, extent: Extent::of(&asked) })
+        Some(Bar { total_ms, lead_ms: None, stages: vec![], width: 1, basis, extent: Extent::of(&asked.input) })
     }
 
-    fn barred(prior: eta::Prior, steps: Option<u64>, of: &[&eta::Took], basis: String, scale: f64, extent: Extent) -> Bar {
+    fn barred(prior: eta::Prior, of: &[&eta::Took], basis: String, scale: f64, extent: Extent) -> Bar {
         let mut widths: Vec<u32> = of.iter().map(|took| took.width).collect();
         widths.sort_unstable();
         Bar {
-            total_ms: prior.total_ms(steps) * scale,
+            total_ms: prior.total_ms() * scale,
             lead_ms: (!prior.stages.is_empty()).then_some(prior.lead_ms * scale),
             stages: prior.stages.iter().map(|stage| stage.name.clone()).collect(),
             width: widths.get(widths.len() / 2).copied().unwrap_or(1),

@@ -123,29 +123,33 @@ pub(super) fn works_now(walk: &WalkFile) -> HashMap<String, Vec<WorkNow>> {
 pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     let Ok(walk) = project.folder.walk_now() else { return };
     for answer in walk.walk.works.into_keys() {
-        {
-            let mut working = project.working.lock().expect("working lock");
-            if let Some(again) = working.get_mut(&answer) {
-                *again = true;
-                continue;
-            }
-            working.insert(answer.clone(), false);
+        if let Some(working) = Working::new(project, &answer) {
+            project.spawn(drive(api.clone(), working));
         }
-        let (api, working) = (api.clone(), Working { project: project.clone(), answer, over: false });
-        project.spawn(drive(api, working));
     }
 }
 
 /// An answer being gone on with, by one task at a time.
-struct Working {
+pub(super) struct Working {
     project: Arc<Project>,
     answer: String,
     over: bool,
 }
 
 impl Working {
+    /// None: `answer` has one already, which looks again before it ends.
+    pub(super) fn new(project: &Arc<Project>, answer: &str) -> Option<Self> {
+        let mut working = project.working.lock().expect("working lock");
+        if let Some(again) = working.get_mut(answer) {
+            *again = true;
+            return None;
+        }
+        working.insert(answer.to_owned(), false);
+        Some(Self { project: project.clone(), answer: answer.to_owned(), over: false })
+    }
+
     /// Whether it's done here, with nothing said since that it should look at.
-    fn over(&mut self) -> bool {
+    pub(super) fn over(&mut self) -> bool {
         let mut working = self.project.working.lock().expect("working lock");
         if let Some(again) = working.get_mut(&self.answer).filter(|again| **again) {
             *again = false;
@@ -185,6 +189,8 @@ async fn drive(api: Arc<Api>, mut working: Working) {
             Err(error) => warn!("a chat's work on its project: {}", error.code),
         }
         if working.over() {
+            // What waits in line for it looks whether it's done.
+            super::chat_line::go_on(&api, &project);
             return;
         }
     }
@@ -244,7 +250,7 @@ fn chosen(folder: &Folder, name: &str) -> Result<BTreeSet<String>, Error> {
 }
 
 /// The turn of answer `answer` of box `name`, to say what its calls did.
-fn turn_of<'a>(lock: &'a mut Lock, name: &str, answer: &str) -> Option<&'a mut Turn> {
+pub(super) fn turn_of<'a>(lock: &'a mut Lock, name: &str, answer: &str) -> Option<&'a mut Turn> {
     lock.assets.get_mut(&name_key(name))?.versions.iter_mut().find(|version| version.id == answer)?.turn.as_mut()
 }
 
@@ -355,12 +361,17 @@ fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeS
     project.folder.reading_lock(|lock| {
         let (mut known, mut refused) = (Known::default(), BTreeSet::new());
         let Some((held, last)) = lock.asset(name).and_then(|held| Some((held, held.by_id(answer)?))) else { return (known, refused) };
-        for (_, turn) in chat::line(held, last).0.iter().rev() {
+        let line = chat::line(held, last).0;
+        // It has read a box as long as it's still sent that.
+        let summed = line.len() - chat::sent(&line, None).0.len();
+        for (at, (_, turn)) in line.iter().rev().enumerate() {
             if turn.asks() {
                 refused.clear();
             }
             for (call, did) in turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))) {
-                known.learns(did);
+                if at >= summed {
+                    known.learns(did);
+                }
                 refused.extend(did.refused.iter().map(|name| (call.name.clone(), name_key(name))));
             }
         }
@@ -418,7 +429,7 @@ async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &No
     if now.stuck {
         return ended(project, answer, "you did the same again", "It kept doing the same thing and nothing changed, so it stopped.");
     }
-    match on(api, project, answer, now, false).await {
+    match on(api, project, answer, now, None).await {
         Ok(()) => Ok(false),
         Err(error) if passes(&error) => Err(error),
         Err(_) if vault::admit_work(project).await.is_err() || self::now(project, answer)?.is_none() => Ok(false),
@@ -429,7 +440,8 @@ async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &No
 }
 
 /// The model asked on from answer `answer` with what its calls did. The write that asks it ends the answer's own row, so it's asked once.
-async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, again: bool) -> Result<(), Error> {
+/// `again`: a person let it, after that many cancels (`Canceled`); one that has come since stops it.
+async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, again: Option<usize>) -> Result<(), Error> {
     let name = &now.work.name;
     let target = &now.work.target;
     let mut asked = runs(vec![name.clone()], 1, target.on.clone());
@@ -440,9 +452,10 @@ async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, aga
         let going = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.chat.as_ref().is_some_and(|next| next.after.as_deref() == Some(answer)))
             || walk.pending.values().any(|pending| pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_deref() == Some(answer)));
         // Its row goes with the answer it goes on from: one a person lets go on has none by then.
-        if going || walk.walk.works.contains_key(answer) == again { Err(gone()) } else { Ok(()) }
+        let stopped = again.is_some_and(|since| project.canceled_ids.lock().expect("canceled lock").has(answer, since));
+        if going || stopped || walk.walk.works.contains_key(answer) == again.is_some() { Err(gone()) } else { Ok(()) }
     };
-    let how = Terms { goes_on: Some(again), with: Some(&with), ..Terms::default() };
+    let how = Terms { goes_on: Some(again.is_some()), with: Some(&with), ..Terms::default() };
     let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
     begin(api, plan, &how).map(drop).map_err(|Refusal(why)| why)
 }
@@ -511,11 +524,12 @@ pub(super) fn stopped_after(lock: &mut Lock, name: &str, answer: &str) {
     }
 }
 
-/// `takes`, and what goes on from any of them by now: a chat stopped at an answer it has just gone on from stops there too.
+/// `takes`, and what the chat went on to by itself from any of them by now: stopped at an answer it has just gone on from, it stops there
+/// too. What its person asked after that answer isn't stopped with it.
 pub(super) fn with_next(lock: &Lock, takes: &[String]) -> Vec<String> {
     let after = |id: Option<&String>| id.is_some_and(|id| takes.contains(id));
-    let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| after(take.chat.as_ref().and_then(|next| next.after.as_ref()))).map(|take| take.key.clone());
-    let sent = lock.pending.iter().filter(|(_, pending)| after(pending.version.turn.as_ref().and_then(|turn| turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key).to_owned());
+    let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| take.chat.as_ref().is_some_and(|next| !next.asks && after(next.after.as_ref()))).map(|take| take.key.clone());
+    let sent = lock.pending.iter().filter(|(_, pending)| pending.version.turn.as_ref().is_some_and(|turn| !turn.asks() && after(turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key).to_owned());
     takes.iter().cloned().chain(asked).chain(sent).collect()
 }
 
@@ -529,6 +543,7 @@ fn gone() -> Error {
 pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<Json<Vec<WorkNow>>, Refusal> {
     let said: WorkSay = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
+    let since = project.canceled_ids.lock().expect("canceled lock").ever;
     match said {
         WorkSay::Agree { answer, asked, on, gpus, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false }).await.map_err(Refusal)?,
         WorkSay::Refuse { answer, call } => {
@@ -539,7 +554,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
                 return Err(Refusal(gone()));
             }
         }
-        WorkSay::GoOn { answer, on } => again(&api, &project, &name, &answer, on).await.map_err(Refusal)?,
+        WorkSay::GoOn { answer, on } => again(&api, &project, &name, &answer, on, since).await.map_err(Refusal)?,
     }
     crate::events::project_settled(&project.folder.dir);
     go_on(&api, &project);
@@ -588,7 +603,7 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
 }
 
 /// A person lets chat `name` go on from answer `answer`, where its work had stopped.
-async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, on: Vec<On>) -> Result<(), Error> {
+pub(super) async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, on: Vec<On>, since: usize) -> Result<(), Error> {
     api::calcifer::machine_set(&on)?;
     let lock = project.folder.lock()?;
     let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
@@ -596,5 +611,5 @@ async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
     let target = Target { any: on.is_empty(), on, hub: String::new() };
     let now = Now { work: Work { name: name.to_owned(), target, waits: None }, number: version.number, turn, chosen: BTreeSet::new(), done: vec![], stuck: false };
     drop(lock);
-    self::on(api, project, answer, &now, true).await
+    self::on(api, project, answer, &now, Some(since)).await
 }

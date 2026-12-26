@@ -2,9 +2,8 @@ import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
 import { ApiError, type Client, type CropAssetResponse, type Write, type WriteInTurn } from "../api/client"
-import { type Action, type Doing, FILE_NOT_SAVED, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
-import { nextProjectOrder } from "../api/projectOrder"
-import { newerRun } from "../api/queries"
+import { type Action, type Doing, FILE_NOT_SAVED, type Heard, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
+import { newerRun, seqAt } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
 import { raceAbort } from "../api/upload"
 import type {
@@ -22,6 +21,7 @@ import type {
   Job,
   JsonValue,
   MainFile,
+  ModelDetail,
   NoMachine,
   NoRoom,
   Returned,
@@ -33,6 +33,7 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  MessageNow,
   WorkNow,
   WorkSay,
 } from "../api/calcifer"
@@ -102,6 +103,7 @@ import {
   valueIn,
   valuesOf,
   viewedFailedVersion,
+  viewedTake,
   watched,
   widthFor,
 } from "./shown"
@@ -143,9 +145,9 @@ import {
   wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
-import { edits, endTrimmed, mergeValue, proseIn, same, wordsChanged } from "./words"
+import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { plainProject } from "../app/view"
+import { plainProject, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -163,6 +165,7 @@ import {
   clearCancelingOverlay,
   clearWatchOverlay,
   deriveEffectiveAsset,
+  hasPatch,
   deriveEffectiveEntity,
   draftsOf,
   failMovePose,
@@ -287,7 +290,6 @@ export interface CanvasPorts {
   focusFit?: () => void
   canvasAt: (x: number, y: number) => string | null
   readAgain: (names: string[], fresh?: boolean) => void
-  readWhole: () => void
   forget: (names: string[]) => void
   forgotten: (names: string[]) => void
   askMachine: () => void
@@ -299,6 +301,8 @@ export interface CanvasPorts {
   placeFiles: (files: File[] | PendingImage, dropper: Dropper, near?: string) => void
   hereRenamed: (name: string) => void
   machines: () => string[]
+  /** A model's card: asked once, however many want it. */
+  modelDetail?: (name: string) => Promise<ModelDetail>
   onFirstRead?: (held: boolean) => void
   onPlaced?: () => void
 }
@@ -307,7 +311,6 @@ const DEFAULT_PORTS: CanvasPorts = {
   enterFocus: () => {},
   canvasAt: () => null,
   readAgain: () => {},
-  readWhole: () => {},
   forget: () => {},
   forgotten: () => {},
   askMachine: () => {},
@@ -397,6 +400,8 @@ interface LeftOut {
 interface Saying {
   id: NodeId
   fields: Record<string, unknown>
+  /** What the person changed each of them from, where it isn't what's kept here (`patchInTurn`). */
+  drawn: Record<string, unknown>
 }
 /** Whether `body` changes any field. */
 const saysAny = (body: AssetPatch) => Object.keys({ ...body.fields, ...body.typed?.fields }).length > 0
@@ -508,7 +513,7 @@ export class CanvasStore {
   private notifiedFailedTakes = new Map<NodeId, Set<string>>()
   private unsettled = new Map<NodeId, "placed" | "grown">()
   private estimating = new Map<NodeId, number>()
-  private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown }>>()
+  private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown; whole?: boolean }>>()
   private lastWords = new Map<NodeId, LastWord>()
   /** What was typed in a box and is on its way: the ask as it went, and what the fields said then. */
   private going = new Map<NodeId, { name: string; body: AssetPatch; action: string; said: Record<string, unknown> }>()
@@ -529,6 +534,8 @@ export class CanvasStore {
   >()
   private selectedIds = new Set<NodeId>()
   private initialSelection: Set<string>
+  /** The takes that cards showed as the project was left. */
+  private initialViewed: Set<string>
   private hotId: NodeId | null = null
   private typing: { id: NodeId; fields: string; edit: string } | null = null
   private pulling: { id: NodeId; was?: Box; field?: Field; shown: Set<NodeId> } | null = null
@@ -569,8 +576,6 @@ export class CanvasStore {
   private nextId = 0
   private nextPatchId = 0
   private state: Project | null = null
-  private began = 0
-  private wholeBegan = 0
   private cardsRead?: Record<string, Card>
   private serverRows: Map<string, Card> | null = null
   private canvasSeq = 0
@@ -590,6 +595,7 @@ export class CanvasStore {
     outbox: OutboxPort,
     projectId: string | null = null,
     selected: Iterable<string> = [],
+    viewed: Iterable<string> = [],
     ports?: Partial<CanvasPorts>,
   ) {
     this.client = client
@@ -598,6 +604,7 @@ export class CanvasStore {
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
     this.initialSelection = new Set(selected)
+    this.initialViewed = new Set(viewed)
     const { signal: abortSignal } = this.lifecycle
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.flush(true), {
@@ -728,6 +735,15 @@ export class CanvasStore {
     if (prev && prev.serverName !== record.serverName) {
       this.servedRevision.set(this.servedRevision.get() + 1)
     }
+    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev) !== viewedTake(record)) this.keepViewed()
+  }
+
+  /** A reload finds each card as it was looked at last (cl-1711). */
+  private keepViewed() {
+    const project = this.projectId
+    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec) ?? [])
+    if (!project || !saveViewed(project, viewed)) return
+    this.outbox.add({ view: `${project} viewed`, send: (once, action) => this.client.patchProjectView(project, { viewed }, { once, action }) })
   }
 
   private updateRecord(id: NodeId, fn: (record: NodeRecord) => NodeRecord, notify = true): NodeRecord | undefined {
@@ -928,6 +944,7 @@ export class CanvasStore {
     this.versionFetchInFlight.clear()
     this.selectedIds.clear()
     this.initialSelection.clear()
+    this.initialViewed.clear()
     this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
     for (const told of [...this.hearing]) told()
@@ -1275,9 +1292,9 @@ export class CanvasStore {
    */
   private switchTo(id: NodeId, to: DraftTake) {
     void this.keepDrafts(id, null)
-    this.applyDraftSnapshot(id, to, () => {
+    this.applyDraftSnapshot(id, to, (at) => {
       const held = this.heldDrafts(id)
-      held.refusedAt = nextProjectOrder()
+      held.refusedAt = this.since(id, at)
       for (const sent of held.owed) if (sent.draft) sent.draft = { ...sent.draft, active: false }
       const cur = this.draftTakes.get(id)
       if (cur) this.draftTakes.set(id, { ...cur, activeDraftId: null })
@@ -1454,7 +1471,7 @@ export class CanvasStore {
    * Syncs the live Calcifer box's tool and fields to match `target` without leaving stale
    * overrides from the previous draft or touching box-level metadata (`BOX_LEVEL_FIELDS`).
    */
-  private applyDraftSnapshot(id: NodeId, target: DraftSeed, refused: () => void) {
+  private applyDraftSnapshot(id: NodeId, target: DraftSeed, refused: (at?: number) => void) {
     const rec = this.getById(id)
     const asset = rec?.asset
     if (!rec || !asset) return
@@ -1785,10 +1802,21 @@ export class CanvasStore {
   editTargetImage(
     name: string,
   ): { targetName: string; version?: number; sha256: string; width: number; height: number } | null {
+    return this.get(name)?.asset?.tool ? this.pictureOf(name, this.editTargetOf(name)) : null
+  }
+
+  /** The picture that fills the frame of a tool that asks for nothing else, Upscale or Remove background: the frame takes its shape. */
+  pictureInFrame(name: string) {
+    const fields = this.toolFieldsOf(name)
+    if (mainText(fields) || fields.some((field) => field.type === "shape")) return null
+    const slot = fields.find((field) => field.type === "slot" && !field.hidden)
+    const said = slot && this.valueOf(name, slot.field)
+    return typeof said === "string" ? this.pictureOf(name, mentionsIn(said)[0] ?? null) : null
+  }
+
+  private pictureOf(name: string, mention: string | null) {
     const rec = this.get(name)
-    if (!rec?.asset?.tool) return null
-    const mention = this.editTargetOf(name)
-    if (!mention) return null
+    if (!rec || !mention) return null
     const read = this.mentionOf(mention, rec.localName)
     const of = read ? this.get(read.name) : undefined
     if (!of?.asset || of.asset.kind !== "image") return null
@@ -1995,8 +2023,6 @@ export class CanvasStore {
   applyState(state: Project) {
     if (this.retired) return
     this.state = state
-    this.began = state.began ?? 0
-    this.wholeBegan = state.wholeBegan ?? this.began
     const ahead = state.board?.ahead ?? []
     if (ahead.length || this.ahead.get().size) this.ahead.set(new Map(ahead.map((row) => [row.run, row])))
     if (this.serverRows && this.viewport) this.reconcile()
@@ -2184,9 +2210,8 @@ export class CanvasStore {
       noMachine,
       warnings,
       entityLinked,
-      began: this.began,
-      wholeBegan: this.wholeBegan,
-      beganOf: state.beganOf,
+      seqAt: (name) => seqAt(state, name),
+      headsOf: (name) => this.headsOf(name),
     }
   }
 
@@ -2240,11 +2265,9 @@ export class CanvasStore {
     }
 
     // Execute pure effects emitted by transitionOverlay().
-    let needWholeRead = false
     const reconcileEffects = new Map<NodeId, Extract<OverlayEffect, { type: "reconcile_asset" }>>()
     for (const effect of result.effects) {
-      if (effect.type === "read_whole_project") needWholeRead = true
-      else if (effect.type === "reconcile_asset") reconcileEffects.set(effect.id, effect)
+      if (effect.type === "reconcile_asset") reconcileEffects.set(effect.id, effect)
     }
     for (const id of removedIds) {
       const was = prevRecords.get(id)
@@ -2255,7 +2278,6 @@ export class CanvasStore {
         this.removeRecord(id, was)
       } else this.purgeRecord(id)
     }
-    if (needWholeRead) this.ports.readWhole()
 
     // Finalize asset/entity presentation, render FSM, typedOver, failure toasts, and landing notifications.
     for (const [id, eff] of reconcileEffects) {
@@ -2368,7 +2390,7 @@ export class CanvasStore {
         ? (this.runs.get(latest.run) ?? (cur.run?.number === latest.run ? cur.run : undefined))
         : undefined
     const renderRes = reconcileRenderFromSnapshot(cur.render, asset, {
-      snapshotSeq: snapshot.began,
+      rowSeq: Math.min(snapshot.seqAt(asset.name), this.state?.headSeq ?? this.state?.seq ?? 0),
       queued: snapshot.queued.has(asset.name),
       here: Boolean(cur.ui.here),
       madeHere: madeHere(asset.tool),
@@ -2412,7 +2434,7 @@ export class CanvasStore {
           this.failed(id, cur.localName, asset.failure, matchingVersion)
         }
       } else {
-        this.clearAssetLevelFailures(id)
+        this.clearAssetLevelFailures(id, asset)
       }
     }
 
@@ -2549,7 +2571,7 @@ export class CanvasStore {
 
     this.hearDrafts(id, asset.drafts ?? undefined)
     const held = this.heldDrafts(id)
-    if (held.refusedAt !== undefined && !held.owed.length && !((snapshot.beganOf?.[asset.name] ?? snapshot.wholeBegan) <= held.refusedAt)) {
+    if (held.refusedAt !== undefined && !held.owed.length && snapshot.seqAt(asset.name) >= held.refusedAt) {
       held.refusedAt = undefined
       if (this.getById(id)?.ui.hereWords) this.ensureDraftForId(id)
     }
@@ -2724,6 +2746,7 @@ export class CanvasStore {
 
       const attachedTo = row.attached_to?.trim() || undefined
       const collapsed = Boolean(row.collapsed && item.asset?.kind === "text") || undefined
+      const looked = item.asset?.prefixes?.find((take) => take.id && this.initialViewed.delete(take.id))?.number
       const render: RenderOverlay = making.length
         ? {
             kind: "streaming",
@@ -2738,6 +2761,7 @@ export class CanvasStore {
         localName: item.name,
         serverName: item.name,
         serverAsset: item.asset,
+        serverHeads: item.asset && this.headsOf(item.name),
         serverEntity: item.entity,
         serverCard: row,
         asset: item.asset,
@@ -2753,6 +2777,7 @@ export class CanvasStore {
           noMachine: item.noMachine,
           warnings: item.warnings,
           landing: this.landings.delete(item.name) || undefined,
+          viewed: looked === item.asset?.version ? undefined : looked,
           attachedTo,
           attachedHostId: attachedTo ? this.findHostIdByName(attachedTo) : undefined,
           collapsed,
@@ -2816,11 +2841,11 @@ export class CanvasStore {
   }
 
   modelDetail(name: string) {
-    return this.client.model(name)
+    return this.ports.modelDetail?.(name) ?? this.client.model(name)
   }
 
-  putOn(name: string, fields: Record<string, unknown>) {
-    void this.setFields(name, fields)
+  putOn(name: string, fields: Record<string, unknown>, edit?: string) {
+    void this.setFields(name, fields, edit)
     this.reshape(name)
   }
 
@@ -3321,7 +3346,7 @@ export class CanvasStore {
     const take = newTakeId()
     const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
     const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
-    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }], editing: rec.ui.chat?.editing } })
+    this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }] } })
     const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
     this.run(name, { take, pickup, question: words, returned })
   }
@@ -3374,13 +3399,88 @@ export class CanvasStore {
     const tools = own.length || theirs.length ? { ...had, ...was, functions: [...own, ...theirs] } : null
     this.patchUi(name, { hadTools: names.length ? undefined : was })
     const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
-    this.patch(
-      key,
-      { fields: { ...rec.asset?.fields, tools: tools as JsonValue } },
-      { fields: { tools: tools as JsonValue } },
-      "change that",
-      edit,
-    )
+    void this.write(key, { tools }, "change that", { edit })
+  }
+
+  /** Puts `words` in line in chat `name`: Calcifer asks them once the turn or message `after` is done (cl-1743). */
+  lineUp(name: string, words: string, after: string | undefined) {
+    this.acceptNames()
+    const id = this.idOf(name)
+    const project = this.projectId
+    if (!id || !project) return
+    const take = newTakeId()
+    const line = (change: (line: readonly MessageNow[]) => MessageNow[]) => {
+      const chat = this.getById(id)?.ui.chat
+      if (this.getById(id)) this.patchUiById(id, { chat: { ...chat, line: change(chat?.line ?? []) } })
+    }
+    const gone = () => line((all) => all.filter((one) => one.take !== take))
+    line((all) => [...all, { take, text: words, after }])
+    this.start<MessageNow[]>(id, [id, take], {
+      send: (served, write) => this.client.lineUp(project, served, { take, text: words, after, on: this.ports.machines() }, write),
+      gone,
+      refused: (error) => {
+        gone()
+        if (error === CANCELED) return
+        this.writeAgain(id, words)
+        this.note(`Couldn't send that to ${name}`, error)
+      },
+    })
+  }
+
+  /** Changes message `take`, in line in chat `name`, or sends it on from turn `send.after`. */
+  changeMessage(name: string, take: string, change: { text?: string; send?: { after?: string } }) {
+    this.acceptNames()
+    const rec = this.get(name)
+    const project = this.projectId
+    if (!rec || !project) return
+    const id = rec.id
+    if (change.send) {
+      // Where it's asked is what's shown from here.
+      const { after } = change.send
+      const end = after === undefined ? take : turnsOf(rec).some((turn) => turn.id === after) ? after : rec.ui.chat?.end
+      this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end } })
+    }
+    this.start<MessageNow[]>(id, [id, take], {
+      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, send: change.send && { ...change.send, on: this.ports.machines() } }, write),
+      refused: (error) => {
+        if (error === CANCELED) return
+        if (change.text) this.writeAgain(id, change.text)
+        this.note(change.text ? "Couldn't change that message" : "Couldn't send that message", error)
+      },
+    })
+  }
+
+  /** Takes message `take` out of the line of chat `name`. */
+  async unline(name: string, take: string) {
+    const id = this.idOf(name)
+    if (!id) return
+    const back = (change: (back: readonly string[]) => string[]) => {
+      const chat = this.getById(id)?.ui.chat
+      this.patchUiById(id, { chat: { ...chat, back: change(chat?.back ?? []) } })
+    }
+    back((all) => [...all, take])
+    if (!(await this.stopWork(take))) back((all) => all.filter((one) => one !== take))
+  }
+
+  /** All of message `take`: a read of the project holds only how a long one begins. */
+  async messageOf(name: string, message: MessageNow): Promise<string | undefined> {
+    if (!message.cut || !this.projectId) return message.text
+    try {
+      return (await this.client.message(this.projectId, this.servedName(name), message.take)).text
+    } catch (error) {
+      this.note("Couldn't read the whole message", error)
+    }
+  }
+
+  /** `words` that weren't sent are back where they were written, before what was written since. */
+  private writeAgain(id: NodeId, words: string) {
+    const rec = this.getById(id)
+    const field = rec && this.chatOf(rec.localName)?.field
+    if (!field) return
+    const { chat } = rec.ui
+    const back = (since: string) => [words, since].filter((some) => some.trim()).join("\n\n")
+    if (chat?.editing) this.patchUiById(id, { chat: { ...chat, editing: { ...chat.editing, typed: back(chat.editing.typed) } } })
+    else this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
   }
 
   /** Says `said` to chat `name` as it works on the project. A refusal is said. */
@@ -3403,26 +3503,26 @@ export class CanvasStore {
   }
 
   /** Stops a chat working on the project from its answer `turn`, and whatever it has asked its model since. */
-  async stopWork(turn: string) {
+  async stopWork(turn: string): Promise<boolean> {
     const project = this.projectId
     this.outbox.giveUp(CANCELED, turn)
-    if (!project) return
+    if (!project) return false
     // After what's being sent, or a yes on its way would go on past this.
-    await new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
-      .catch((error) => this.note("Couldn't stop it", error))
+    return new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
+      .then(() => true, (error) => {
+        this.note("Couldn't stop it", error)
+        return false
+      })
   }
 
   /** The question `take` asked wasn't sent, as a file isn't there: it's back where it was written, before what was written since. */
   private unasked(id: NodeId, take: string, question: string, error: ApiError) {
     const rec = this.getById(id)
-    const field = rec && this.chatOf(rec.localName)?.field
-    if (!field) return
+    if (!rec || !this.chatOf(rec.localName)) return
     const { chat } = rec.ui
     const asked = chat?.sent?.find((one) => one.take === take)
-    const back = (since: string) => [question, since].filter((words) => words.trim()).join("\n\n")
-    const editing = chat?.editing && { ...chat.editing, typed: back(chat.editing.typed) }
-    this.patchUiById(id, { chat: { ...chat, editing, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
-    if (!editing) this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
+    this.patchUiById(id, { chat: { ...chat, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
+    this.writeAgain(id, question)
     this.note(`Couldn't ask ${rec.localName}`, error)
   }
 
@@ -3501,7 +3601,7 @@ export class CanvasStore {
     if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
       this.watchTake(key, take, false, true)
     }
-    this.clearAssetLevelFailures(id)
+    this.clearAssetLevelFailures(id, asset)
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook }),
@@ -3544,8 +3644,8 @@ export class CanvasStore {
           write,
         )
       },
-      done: () => {
-        settle(nextProjectOrder())
+      done: (_, at) => {
+        settle(this.since(id, at))
         this.readAfter([id])
       },
       refused: (error) => {
@@ -3580,11 +3680,14 @@ export class CanvasStore {
     }
   }
 
-  private clearAssetLevelFailures(id: NodeId) {
+  /** But for what its newest take says: the box can say that one later, and until a render asked again is taken. */
+  private clearAssetLevelFailures(id: NodeId, asset: Asset) {
     const seen = this.notifiedFailedTakes.get(id)
     if (!seen) return
+    const last = asset.prefixes?.at(-1)?.failure
+    const kept = last && assetFailureKey(last)
     for (const key of [...seen]) {
-      if (key.startsWith("asset:")) seen.delete(key)
+      if (key.startsWith("asset:") && key !== kept) seen.delete(key)
     }
   }
 
@@ -3644,15 +3747,15 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
-    this.clearAssetLevelFailures(id)
+    this.clearAssetLevelFailures(id, rec.asset)
     this.updateRecord(id, (cur) => ({ ...cur, render: startRenderOverlay(cur.render, {}) }))
     const settle = (ackSeq?: MutationSeq) =>
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
     const once = `join-${crypto.randomUUID()}`
     this.start(id, [id], {
       send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write),
-      done: () => {
-        settle(nextProjectOrder())
+      done: (_, at) => {
+        settle(this.since(id, at))
         this.readAfter([id])
       },
       refused: (error) => {
@@ -3696,12 +3799,14 @@ export class CanvasStore {
         }),
       ),
     ]
-    if (names.length) this.ports.readAgain(names, fresh)
+    if (!names.length) return
+    this.caughtUp()
+    this.ports.readAgain(names, fresh)
   }
 
   // ─── Optimistic Row Patches (`over`) ──────────────────────────────────────
 
-  private overlayPatch(id: NodeId, row: RowEdit, adds?: number): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
+  private overlayPatch(id: NodeId, row: RowEdit, adds?: number): { patchId: number; ack(seq: MutationSeq, etag?: string, unnamed?: boolean): void; drop(): void } {
     const patchId = ++this.nextPatchId
     const rec = this.getById(id)
     if (rec) {
@@ -3715,8 +3820,8 @@ export class CanvasStore {
     }
     return {
       patchId,
-      ack: (ackSeq, etag) => {
-        this.applyOverlayEvent(id, { type: "server_ack", op: "patch", patchId, ackSeq, etag })
+      ack: (ackSeq, etag, unnamed) => {
+        this.applyOverlayEvent(id, { type: "server_ack", op: "patch", patchId, ackSeq, etag, unnamed })
       },
       drop: () => {
         this.applyOverlayEvent(id, { type: "server_error", op: "patch", patchId, error: null })
@@ -3733,7 +3838,7 @@ export class CanvasStore {
     body: AssetPatch,
     what: string,
     edit: string,
-    then?: { done?(answer: AssetPatched): void; refused?(): void },
+    then?: { done?(answer: AssetPatched): void; refused?(at?: number): void },
   ) {
     const id = this.get(name)?.id
     if (!id) return
@@ -3752,9 +3857,9 @@ export class CanvasStore {
           this.went(id, saying.fields)
           then?.done?.(answer)
         },
-        refused: () => {
+        refused: (_, at) => {
           this.disown(id, this.goingOut(saying))
-          then?.refused?.()
+          then?.refused?.(at)
         },
       },
     )
@@ -3767,7 +3872,7 @@ export class CanvasStore {
     send: (served: string, write: Write, show: (row: Partial<Asset>) => void) => Promise<T | null>,
     what: string,
     edit: string | undefined,
-    then?: Pick<Action, "until" | "changes" | "brings" | "atOnce"> & { adds?: number; done?(answer: T): void; refused?(error: unknown): void; gone?(): void },
+    then?: Pick<Action, "until" | "changes" | "brings" | "atOnce"> & { adds?: number; done?(answer: T): void; refused?(error: unknown, at?: number): void; gone?(): void },
   ) {
     const rec = this.get(name)
     if (!rec?.asset) return
@@ -3783,20 +3888,20 @@ export class CanvasStore {
       brings: then?.brings,
       atOnce: then?.atOnce,
       edit,
-      done: (answer) => {
+      done: (answer, at) => {
         if (!answer) return void (edit && this.history.forget(edit))
         const etag = "etag" in answer && typeof answer.etag === "string" ? answer.etag : undefined
-        const ackSeq = nextProjectOrder()
-        if (shown) shown.ack(ackSeq, etag)
+        const ackSeq = this.since(id, at)
+        if (shown) shown.ack(ackSeq, etag, at === undefined)
         else if (etag) this.applyOverlayEvent(id, { type: "server_ack", op: "patch", ackSeq, etag })
         this.readAfter([id])
         then?.done?.(answer)
       },
-      refused: (error) => {
+      refused: (error, at) => {
         shown?.drop()
         if (edit) this.history.forget(edit)
         if (!tookBack(error)) this.note(`Couldn't ${what} ${name}`, error)
-        then?.refused?.(error)
+        then?.refused?.(error, at)
       },
       gone: () => {
         shown?.drop()
@@ -4323,7 +4428,7 @@ export class CanvasStore {
     if (!asset?.unseen?.includes(number)) return
     this.over(
       name,
-      { unseen: asset.unseen.filter((held) => held !== number) },
+      ({ unseen }) => ({ unseen: unseen?.filter((held) => held !== number) }),
       (served, write) => this.client.seen(this.projectId!, served, number, write).then(() => ({})),
       `mark ${asset.noun} ${number} as seen on`,
       undefined,
@@ -4428,7 +4533,7 @@ export class CanvasStore {
       ...(take.id && cur.ui.characterPreview === take.id ? { ui: { ...cur.ui, characterPreview: undefined } } : {}),
     }))
 
-    const making = take.id ? {} : { making: asset.making?.filter((num) => num !== take.run) }
+    const making = take.id ? null : ({ making }: Asset) => ({ making: making?.filter((num) => num !== take.run) })
     const send =
       run !== undefined
         ? (_: string, write: Write) => this.client.cancelRun({ project, run }, write.once)
@@ -4743,23 +4848,21 @@ export class CanvasStore {
     return this.state?.headsOf?.[name] ?? this.state?.heads ?? []
   }
 
-  private begin(id: NodeId, field: string) {
+  private begin(id: NodeId, field: string, whole = false) {
     const rec = this.getById(id)
     if (!rec) return
-    const served = rec.serverName ?? rec.localName
     const sent = sentFieldsOf(rec)
     if (this.typedFrom.get(id)?.has(field)) {
       // With nothing typed in it, a field starts again from what's shown: its last start is behind news that came while a save was on its way.
-      // Not if that news is held back, as during a rename: the words shown aren't those of the heads read last.
-      const read = this.state?.assets.find((asset) => asset.name === served)
-      if (field in { ...draftsOf(rec), ...sent } || !same(rec.asset?.fields?.[field], read?.fields?.[field])) return
+      if (field in { ...draftsOf(rec), ...sent } || !same(rec.asset?.fields?.[field], rec.serverAsset?.fields?.[field])) return
     }
     if (rec.overlay.kind === "creating" || (sent && field in sent)) return
-    const heads = this.headsOf(served)
-    if (!heads.length) return
+    // Those of the row that's shown: newer ones may have come with a row that's held back, as during a rename.
+    const heads = rec.serverHeads
+    if (!heads?.length) return
     this.typedFrom.set(
       id,
-      (this.typedFrom.get(id) ?? new Map()).set(field, { value: rec.asset?.fields?.[field] ?? null, heads }),
+      (this.typedFrom.get(id) ?? new Map()).set(field, { value: rec.asset?.fields?.[field] ?? null, heads, whole }),
     )
   }
 
@@ -4774,19 +4877,24 @@ export class CanvasStore {
     const plain: Record<string, unknown> = {}
     const typed: Record<string, Splice[]> = {}
     const to: Record<string, string> = {}
+    const madeOn: Record<string, string[]> = {}
     let heads: string[] | undefined
     const goes = (field: string, value: unknown) => (asking ? this.goes(id, field, value) : this.sayable(id, value))
     for (const [field, whole] of Object.entries(fields)) {
       const base = from?.get(field)
       const value = goes(field, base && sent && field in sent ? sent[field] : whole)
+      // With a save of it on its way, its heads are from before that one: as the page goes, the newest goes whole.
+      const first = base?.sent === undefined
       const changed =
-        base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
+        base && first && !base.whole && (!heads || heads.join() === base.heads.join())
           ? wordsChanged(this.proseOf(id), field, base.value, value)
           : null
       if (base && asking) base.sent = value
       if (!base || !changed) {
-        // What's typed goes with what the page heard since: a list as it was would take out a row that another window added.
+        // What's typed goes with what the page heard since: a list as it was would take out a row that another window added. What it didn't hear
+        // yet, Calcifer merges, by the heads this was made on (cl-1684).
         plain[field] = value
+        if (base && first) madeOn[field] = base.heads
         continue
       }
       heads = base.heads
@@ -4796,7 +4904,7 @@ export class CanvasStore {
         to[path] = words.to
       }
     }
-    return { fields: plain, ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
+    return { fields: plain, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}), ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
   }
 
   /** What `mention` says in box `id`, where Calcifer doesn't have it yet: another box, or a take, still being saved. */
@@ -4833,8 +4941,8 @@ export class CanvasStore {
     return sent
   }
 
-  private saying(id: NodeId, fields: Record<string, unknown>): Saying {
-    const saying = { id, fields }
+  private saying(id: NodeId, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Saying {
+    const saying = { id, fields, drawn }
     this.sayings.add(saying)
     return saying
   }
@@ -4951,7 +5059,8 @@ export class CanvasStore {
       }
       const { waiting, continuing, chat } = this.getById(id)!.ui
       const asked = chat?.sent?.map((one) => ({ ...one, asked: { ...one.asked, text: one.asked.text && String(change(one.asked.text) ?? "") } }))
-      if (asked && !same(asked, chat!.sent)) this.patchUiById(id, { chat: { ...chat, sent: asked } })
+      const line = chat?.line?.map((one) => ({ ...one, text: String(change(one.text) ?? "") }))
+      if (chat && !(same(asked, chat.sent) && same(line, chat.line))) this.patchUiById(id, { chat: { ...chat, sent: asked, line } })
       if (continuing && !same(change(continuing), continuing)) this.patchUiById(id, { continuing: change(continuing) as typeof continuing })
       if (waiting && !same(change(waiting), waiting)) {
         // It waits for a computer to be picked: a question goes back where it was written if a file it names won't come.
@@ -4961,7 +5070,7 @@ export class CanvasStore {
         if (lost) then.push(() => this.unasked(id, rest.take!, question ?? "", new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: "A file it names wasn't saved" })))
       }
       for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)
-      for (const saying of this.sayings) if (saying.id === id) saying.fields = all(saying.fields)
+      for (const saying of this.sayings) if (saying.id === id) Object.assign(saying, { fields: all(saying.fields), drawn: all(saying.drawn) })
     }
     renamed()
     for (const keep of then) keep()
@@ -4992,9 +5101,7 @@ export class CanvasStore {
     }
     for (const field of keys) {
       const merged = answer.fields && field in answer.fields ? answer.fields[field] : null
-      // A cut is kept as `tracks`, so the answer says nothing of it.
-      const unanswered = merged === null && Boolean(sentFields?.[field])
-      if (!from.has(field) && typed && sentFields && field in sentFields && !unanswered) {
+      if (!from.has(field) && typed && sentFields && field in sentFields) {
         from.set(field, { value: sentFields[field], heads: answer.heads, sent: sentFields[field] })
       }
       const base = from.get(field)
@@ -5010,7 +5117,7 @@ export class CanvasStore {
         const left = this.unsaid.get(id)?.get(field)
         if (left) Object.assign(left, { full: onto(left.full), sent: merged })
       }
-      Object.assign(base, { value: merged, heads: answer.heads, sent: undefined })
+      Object.assign(base, { value: merged, heads: answer.heads, sent: undefined, whole: false })
     }
     if (from.size) this.typedFrom.set(id, from)
   }
@@ -5026,7 +5133,14 @@ export class CanvasStore {
       if (same(said, base.value) || !heads.length) continue
       if (curDrafts && field in curDrafts) {
         nextDrafts ??= { ...curDrafts }
-        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said)
+        let two = false
+        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said, (was, ours, theirs) => {
+          const made = mergedOf(was, ours, theirs)
+          two ||= typeof made === "object"
+          return made === "letters" ? merge(was, ours, theirs) : made === "other" ? theirs : ours
+        })
+        // Of two texts, what's typed stays, and goes on the heads it was written on: only so can Calcifer tell that another one came (crdt.rs `typed`).
+        if (two) continue
       }
       Object.assign(base, { value: said, heads })
     }
@@ -5156,13 +5270,14 @@ export class CanvasStore {
     key: string,
     fields: Record<string, unknown>,
     what: string,
-    opts: { edit?: string; typed?: boolean; going?: boolean; refused?(): void } = {},
+    opts: { edit?: string; typed?: boolean; going?: boolean; refused?(at?: number): void } = {},
   ): Promise<boolean> {
     const rec = this.get(key)
     if (!rec?.asset) return Promise.resolve(true)
     const id = rec.id
     const before = this.history.latest()?.edit
     const edit = opts.edit ?? this.writeStep(id, key, fields, opts.typed)
+    for (const field of Object.keys(fields)) this.begin(id, field, !opts.typed)
     this.applyOverlayEvent(id, {
       type: "user_write",
       fields,
@@ -5188,7 +5303,7 @@ export class CanvasStore {
     edit: string,
     turn: Pick<Action, "changes" | "after">,
     what?: string,
-    opts: { typed?: boolean; going?: boolean; first?: boolean; refused?(): void } = {},
+    opts: { typed?: boolean; going?: boolean; first?: boolean; refused?(at?: number): void } = {},
   ): Promise<boolean> {
     let fields: Record<string, unknown> | undefined
     let asked: AssetPatch
@@ -5228,7 +5343,7 @@ export class CanvasStore {
           }
         },
         edit,
-        done: (answer) => {
+        done: (answer, at) => {
           answered()
           const left = this.unsaid.get(id)
           const leaves = Object.keys(sent).some((field) => left?.has(field))
@@ -5239,14 +5354,14 @@ export class CanvasStore {
             if (leaves && opts.first) this.silent.add(edit)
             else if (what === undefined ? this.silent.delete(edit) : !answer) this.history.unmade(edit)
           } else this.silent.delete(edit)
-          const ackSeq = nextProjectOrder()
-          this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer?.etag })
+          // With nothing to say nothing was sent: only the writes before it are to be read back.
+          this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq: answer ? this.since(id, at) : -1, etag: answer?.etag })
           for (const warning of answer?.warnings ?? []) this.note(warning)
           this.readAfter([id])
           this.keepWords(id)
           settledPromise(true)
         },
-        refused: (error) => {
+        refused: (error, at) => {
           answered()
           const failed = fields ?? read()
           for (const field of Object.keys(failed)) this.unsaid.get(id)?.delete(field)
@@ -5262,14 +5377,14 @@ export class CanvasStore {
               error,
               // As they are by now: what others changed since is in them.
               failedFields: Object.fromEntries(Object.entries({ ...failed, ...sentFieldsOf(cur) }).filter(([field]) => field in failed && !this.newest.get(id)?.[field])),
-              fallbackSeq: nextProjectOrder(),
+              fallbackSeq: this.since(id, at),
             })
             if (now) this.typedAnswered(id, now, Object.fromEntries(from ?? []))
             this.note(`Couldn't ${what ?? `save ${cur.localName}`}`, error)
           }
           this.keepWords(id)
           this.history.unmade(edit)
-          opts.refused?.()
+          opts.refused?.(at)
           settledPromise(false)
         },
         gone: () => {
@@ -5284,29 +5399,59 @@ export class CanvasStore {
     return this.setFields(name, { [field]: value }, edit)
   }
 
-  patchInTurn(name: string, fields: Record<string, unknown>): Promise<AssetPatched> {
+  /** What `field` of box `name` says as a draft of it is begun: what's drawn on (`patchInTurn`). */
+  drawnFrom(name: string, field: string): unknown {
+    const rec = this.get(name)
+    if (rec) this.begin(rec.id, field, true)
+    return rec?.asset?.fields?.[field] ?? null
+  }
+
+  /** Saves `fields` of box `name`, in its turn. What each was `drawn` from is what this changed: that goes onto the newest there is of it here by
+   *  then, a save of what it names (`oweNames`) included. One without goes whole. */
+  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
+    const { id } = rec
     const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
-    const saying = this.saying(rec.id, fields)
+    const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
+    const drawnOn = (field: string) => {
+      const base = this.typedFrom.get(id)?.get(field)
+      return base?.heads.length && field in saying.drawn ? base : undefined
+    }
+    /** What this changed of `said`, put onto what's `shown` of it here, or else onto the newest Calcifer said. */
+    const onto = (said: Record<string, unknown>, shown: Readonly<Record<string, unknown>> = {}) =>
+      Object.fromEntries(Object.entries(said).map(([field, value]) => {
+        const base = drawnOn(field)
+        return [field, base ? mergeValue(this.proseOf(id), field, saying.drawn[field], value, shown[field] ?? this.unsaid.get(id)?.get(field)?.full ?? base.value) : value]
+      }))
+    const body = (): AssetPatch => {
+      const from = this.typedFrom.get(id)
+      const said = onto(this.goingOut(saying))
+      const madeOn = Object.fromEntries(Object.keys(said).flatMap((field) => { const base = drawnOn(field); return base ? [[field, base.heads]] : [] }))
+      const goes = this.goAll(id, said)
+      for (const [field, sent] of Object.entries(goes ?? {})) if (from?.has(field)) from.get(field)!.sent = sent
+      return { fields: goes, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}) }
+    }
     return new Promise((done, refused) => {
-      this.act(rec.id, {
-        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= { fields: this.goAll(rec.id, this.goingOut(saying)) }), write),
+      this.act(id, {
+        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= body()), write),
         edit,
         done: (answer) => {
-          this.went(rec.id, saying.fields)
+          this.typedAnswered(id, answer, asked!.fields, true)
+          this.went(id, saying.fields)
           done(answer)
         },
         refused: (error) => {
-          this.disown(rec.id, this.goingOut(saying))
+          this.disown(id, this.goingOut(saying))
+          for (const field of Object.keys(fields)) delete this.typedFrom.get(id)?.get(field)?.sent
           refused(error)
         },
         gone: () => refused(new Error(`Box ${name} was deleted`)),
       })
-      const now = (sent: Readonly<Record<string, unknown>>) => Object.fromEntries(Object.entries(sent).map(([field, value]) => [field, field in fields ? fields[field] : value]))
-      this.changeWords(rec.id, ({ sentFields }) => ({ sentFields: now(sentFields) }))
-      this.oweNames(rec.id, fields, edit)
+      const now = onto(fields, sentFieldsOf(this.getById(id)))
+      this.changeWords(id, ({ sentFields }) => ({ sentFields: Object.fromEntries(Object.entries(sentFields).map(([field, value]) => [field, field in now ? now[field] : value])) }))
+      this.oweNames(id, now, edit)
     })
   }
 
@@ -5815,7 +5960,6 @@ export class CanvasStore {
             baseCanvasSeq: this.canvasSeq,
             edits: EMPTY_SET,
             stage: "acked",
-            ackSeq: nextProjectOrder(),
             ackAt: performance.now(),
           },
           ui: { ...noteRec.ui, attachedHostId: undefined, attachedTo: undefined },
@@ -5839,7 +5983,6 @@ export class CanvasStore {
         type: "user_delete",
         serverName,
         snapshot,
-        startedSeq: nextProjectOrder(),
         baseRev: rec.serverAsset?.etag ?? null,
       })
       this.serverRows?.delete(name)
@@ -5853,16 +5996,12 @@ export class CanvasStore {
       this.outbox.add<AssetDeleted>({
         changes: bothOf(id),
         edit,
-        send: (once, action) => this.client.deleteAsset(this.projectId!, currentServerName(), { once, edit, action }),
-        done: () => {
+        send: (once, action, heard) => this.client.deleteAsset(this.projectId!, currentServerName(), { once, edit, action, heard }),
+        done: (_, at) => {
           const targetName = currentServerName()
-          const effects = this.applyOverlayEvent(id, {
-            type: "server_ack",
-            op: "delete",
-            ackSeq: nextProjectOrder(),
-          })
+          this.applyOverlayEvent(id, { type: "server_ack", op: "delete", ackSeq: this.since(id, at) })
           this.ports.forgotten([targetName])
-          if (effects.some((e) => e.type === "read_whole_project")) this.ports.readWhole()
+          this.caughtUp()
         },
         landed: (error) => (error.status === 404 ? { name: currentServerName() } : undefined),
         refused: (error) => {
@@ -6009,9 +6148,9 @@ export class CanvasStore {
     this.stepped = note
     this.outbox.add<HistoryStepped>({
       changes: this.changedBy(target),
-      send: (once, action) => this.client[verb](id, target, { once, action }),
-      done: (answer) => {
-        shown.settle()
+      send: (once, action, heard) => this.client[verb](id, target, { once, action, heard }),
+      done: (answer, at) => {
+        shown.settle(at)
         if (answer.lost?.length) {
           dismiss(note)
           this.stepped = this.note(`${back ? "Undone" : "Redone"}: ${words}. ${lostSaid(answer.lost)}`, undefined, {
@@ -6061,7 +6200,7 @@ export class CanvasStore {
     return true
   }
 
-  private showStep(target: Target, back: boolean): { settle(): void; release(): void } {
+  private showStep(target: Target, back: boolean): { settle(at?: number): void; release(): void } {
     const step = this.history.stepOf(target)
     if (!step) return { settle: () => {}, release: () => {} }
     if (back) {
@@ -6070,8 +6209,8 @@ export class CanvasStore {
     return step.after && !back ? this.showAs(step.after, step.edit) : back ? this.showAs(step.before, step.edit) : { settle: () => {}, release: () => {} }
   }
 
-  private showAs(snaps: Snap[], edit: string): { settle(): void; release(): void } {
-    const overlays: Array<{ ack(seq: MutationSeq): void; drop(): void }> = []
+  private showAs(snaps: Snap[], edit: string): { settle(at?: number): void; release(): void } {
+    const overlays: Array<{ id: NodeId } & ReturnType<CanvasStore["overlayPatch"]>> = []
     const backIds: NodeId[] = []
     const hidden: Array<{ id: NodeId; serverName: string }> = []
     const movedIds: NodeId[] = []
@@ -6086,7 +6225,6 @@ export class CanvasStore {
           type: "user_delete",
           serverName,
           snapshot: { localName: existing.localName, serverName, record: existing, detachedNotes: [] },
-          startedSeq: nextProjectOrder(),
           baseRev: existing.serverAsset?.etag ?? null,
         })
         this.serverRows?.delete(existing.localName)
@@ -6130,7 +6268,7 @@ export class CanvasStore {
         this.typedFrom.delete(cur.id)
         this.applyOverlayEvent(cur.id, { type: "user_clear_write" })
         this.unsaid.delete(cur.id)
-        overlays.push(this.overlayPatch(cur.id, rowOf(snap.record.asset)))
+        overlays.push({ id: cur.id, ...this.overlayPatch(cur.id, rowOf(snap.record.asset)) })
         this.owes(cur.id, valuesOf(snap.record), edit)
         this.reshape(cur.localName)
         this.keepWords(cur.id)
@@ -6149,7 +6287,6 @@ export class CanvasStore {
             baseCanvasSeq: this.canvasSeq,
             edits: EMPTY_SET,
             stage: "acked",
-            ackSeq: nextProjectOrder(),
             ackAt: performance.now(),
           },
           ui: {
@@ -6168,30 +6305,25 @@ export class CanvasStore {
     const hiddenNames = hidden.map((h) => h.serverName)
     const names = [...new Set([...snaps.map((s) => s.name), ...hiddenNames])]
     return {
-      settle: () => {
-        const at = nextProjectOrder()
-        for (const o of overlays) o.ack(at)
-        let readWhole = false
-        for (const { id } of hidden) {
-          const effects = this.applyOverlayEvent(id, { type: "server_ack", op: "delete", ackSeq: at })
-          if (effects.some((e) => e.type === "read_whole_project")) readWhole = true
-        }
+      settle: (at) => {
+        for (const { id, ack } of overlays) ack(this.since(id, at), undefined, at === undefined)
+        for (const { id } of hidden) this.applyOverlayEvent(id, { type: "server_ack", op: "delete", ackSeq: this.since(id, at) })
         this.ports.forgotten(hiddenNames)
-        if (readWhole) this.ports.readWhole()
         for (const id of backIds) {
           const cur = this.getById(id)
-          if (cur) this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: at, serverName: cur.localName })
+          if (cur) this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: this.since(id, at), serverName: cur.localName })
         }
         for (const { id, to } of renamed) {
-          this.applyOverlayEvent(id, { type: "server_ack", op: "rename", ackSeq: at, serverName: to })
+          this.applyOverlayEvent(id, { type: "server_ack", op: "rename", ackSeq: this.since(id, at), serverName: to })
         }
+        this.caughtUp()
         const there = names.filter((n) => !hiddenNames.includes(n))
         if (there.length) this.ports.readAgain(there, backIds.length > 0)
       },
       release: () => {
         for (const o of overlays) o.drop()
         for (const id of backIds) {
-          this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: nextProjectOrder() })
+          this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: this.since(id) })
         }
         for (const { id } of hidden) {
           const effects = this.applyOverlayEvent(id, { type: "server_error", op: "delete", error: null })
@@ -6760,14 +6892,14 @@ export class CanvasStore {
   private ofBox<T, S extends AbortSignal>(id: NodeId, action: BoxAction<T, Write & { once: S }>) {
     return {
       ...action,
-      send: async (once: S, outboxed: string) => {
-        let refusedAs: string | undefined
+      send: async (once: S, outboxed: string, heard: Heard) => {
+        let refusedAs: string | undefined, at: number | undefined
         for (;;) {
           const rec = this.getById(id)
           const served = rec?.serverName ?? rec?.localName
           if (!rec || !served) return NOT_THERE
           try {
-            return await action.send(served, { once, edit: action.edit, action: outboxed })
+            return await action.send(served, { once, edit: action.edit, action: outboxed, heard: (revision) => heard((at = revision)) })
           } catch (error) {
             const unknown = error instanceof ApiError && error.status === 404 && error.body.code === "asset_unknown"
             if (!unknown) throw error
@@ -6775,29 +6907,49 @@ export class CanvasStore {
             if (!now || (now.serverName ?? now.localName) !== served) continue
             if (refusedAs === served || now.localName !== served) throw error
             refusedAs = served
-            await this.heardOf(id, served, once, error)
+            await this.heardOf(id, served, once, error, at)
           }
         }
       },
-      done: (answer: T | typeof NOT_THERE) => {
-        if (answer !== NOT_THERE) action.done?.(answer as T)
+      done: (answer: T | typeof NOT_THERE, at?: number) => {
+        if (answer !== NOT_THERE) action.done?.(answer as T, at)
         else action.gone?.()
       },
     }
   }
 
-  private heardOf(id: NodeId, served: string, signal: AbortSignal, refusal: unknown): Promise<void> {
+  /** The revision that has a write to box `id` whose answer named `at`. If it named none, it's newer than what's here. */
+  private since(id: NodeId, at?: number): number {
+    const rec = this.records.get(id)
+    const name = rec?.overlay.kind === "deleting" ? rec.overlay.serverName : (rec?.serverName ?? rec?.localName)
+    return at ?? seqAt(this.state, name ?? "") + 1
+  }
+
+  /** A write was answered: what came of its box before that answer, and has the write in it, is taken now. */
+  private caughtUp() {
+    const has = ({ overlay, serverName, localName }: NodeRecord) => {
+      if (overlay.kind === "idle") return false
+      const name = serverName ?? localName
+      const at = seqAt(this.state, name)
+      if (overlay.kind === "deleting") return overlay.ackSeq !== null && at > overlay.ackSeq
+      if (overlay.seq >= 0 && at >= overlay.seq) return true
+      const patches = writeStateOf(overlay)?.patches ?? []
+      const row = patches.length ? this.state?.assets.find((asset) => asset.name === name) : undefined
+      return Boolean(row && patches.some((patch) => hasPatch(patch, row, at)))
+    }
+    if (this.serverRows && this.viewport && [...this.records.values()].some(has)) this.reconcile()
+  }
+
+  private heardOf(id: NodeId, served: string, signal: AbortSignal, refusal: unknown, at?: number): Promise<void> {
     const cur = this.getById(id)
     if (!cur || (cur.serverName ?? cur.localName) !== served) return Promise.resolve()
-    const after = nextProjectOrder()
-    const was = this.state?.assets.find((asset) => asset.name === served)
+    const refused = this.since(id, at)
     this.ports.readAgain([served])
     return new Promise((done, failed) => {
       const look = () => {
         if (signal.aborted) return end(() => failed(signal.reason))
-        const read = this.began > after ? this.state?.assets.find((asset) => asset.name === served) : undefined
         const now = this.getById(id)
-        if (!now || (now.serverName ?? now.localName) !== served || (read && read !== was)) return end(done)
+        if (!now || (now.serverName ?? now.localName) !== served || seqAt(this.state, served) >= refused) return end(done)
         if (this.retired || !this.viewport) end(() => failed(refusal))
       }
       const end = (then: () => void) => {
@@ -6897,7 +7049,6 @@ export class CanvasStore {
           baseCanvasSeq: this.canvasSeq,
           edits: EMPTY_SET,
           stage: "acked",
-          ackSeq: nextProjectOrder(),
           ackAt: performance.now(),
         },
       })
@@ -6926,18 +7077,18 @@ export class CanvasStore {
         this.arriving.add(hexOf(digest))
         if (name) names = [name]
       }),
-      send: (once, action) => {
+      send: (once, action, heard) => {
         pushes ??= this.pushesFor(by)
         fields ??= sayings.map((saying) => this.goAll(saying.id, this.goingOut(saying)))
         return ask(
           placed.map(({ at }) => at),
-          { once, edit: by, action },
+          { once, edit: by, action, heard },
           pushes,
           fields,
           names,
         )
       },
-      done: (answer) => {
+      done: (answer, revision) => {
         if (pushes) this.pushesSent(pushes, answer.kept)
         this.arriving.delete(hexOf(digest))
         if (bytes) this.fileSaved(placed[0].id, here, digest)
@@ -6951,7 +7102,7 @@ export class CanvasStore {
           this.applyOverlayEvent(id, {
             type: "server_ack",
             op: "create",
-            ackSeq: nextProjectOrder(),
+            ackSeq: this.since(id, revision),
             serverName,
             etag: made.etag,
           })
@@ -7075,14 +7226,13 @@ export class CanvasStore {
   }
 
   pushesSent(pushes: Pushes, kept: Record<string, Card | null> = {}) {
-    const ackSeq = nextProjectOrder()
     const ackAt = performance.now()
     for (const [id, sentTarget] of pushes.ids) {
       const rec = this.getById(id)
       if (!rec || rec.pose.kind !== "moving") continue
       const serverName = rec.serverName ?? rec.localName
       const keptRow = serverName in kept ? kept[serverName] : undefined
-      const { pose } = ackMovePose(rec.pose, { sentTarget, sentEdits: rec.pose.edits, ackSeq, ackAt, keptRow })
+      const { pose } = ackMovePose(rec.pose, { sentTarget, sentEdits: rec.pose.edits, ackAt, keptRow })
       this.commitRecord({ ...rec, pose })
     }
     for (const [served, row] of Object.entries(kept)) {
@@ -7156,7 +7306,6 @@ export class CanvasStore {
       done: (answer) => {
         this.movesOwed = false
         if (answer?.seq !== undefined) this.heard(answer.seq)
-        const ackSeq = nextProjectOrder()
         const ackAt = performance.now()
         const kept = answer?.kept ?? {}
         for (const [id, { target, edits }] of sent) {
@@ -7167,7 +7316,6 @@ export class CanvasStore {
           const { pose } = ackMovePose(rec.pose, {
             sentTarget: target,
             sentEdits: edits,
-            ackSeq,
             ackAt,
             ackCanvasSeq: answer?.seq ?? this.canvasSeq,
             keptRow,
@@ -7260,18 +7408,19 @@ export class CanvasStore {
       naming,
       send: (served, write) => this.client.rename(this.projectId!, served, free, write),
       edit,
-      done: () => {
+      done: (_, at) => {
         this.applyOverlayEvent(id, {
           type: "server_ack",
           op: "rename",
-          ackSeq: nextProjectOrder(),
+          ackSeq: this.since(id, at),
           serverName: free,
         })
+        this.caughtUp()
         this.keepWords(id)
         if (!naming) this.owedAs(from, free)
       },
       landed: (error) => (error.status === 404 ? { from, to: free, versions: 0 } : undefined),
-      refused: (error) => {
+      refused: (error, at) => {
         this.history.forget(edit)
         this.note(`Couldn't rename ${from}`, error)
         const cur = this.getById(id)
@@ -7281,7 +7430,7 @@ export class CanvasStore {
           op: "rename",
           error,
           revertedToServerName: revertTo,
-          fallbackSeq: nextProjectOrder(),
+          fallbackSeq: this.since(id, at),
         })
         const revertEffect = effects.find(
           (eff): eff is Extract<OverlayEffect, { type: "revert_local_name" }> => eff.type === "revert_local_name",

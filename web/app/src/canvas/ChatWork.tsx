@@ -3,7 +3,7 @@ import { useCallback } from "react"
 import type { Agreed, Called, WorkAsks } from "../api/calcifer"
 import { machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { usd } from "../panels/format"
+import { usdAnHour } from "../panels/format"
 import { called } from "../panels/machines/words"
 import { useSignal } from "../ui/signal"
 import { ownFunctions } from "./chat"
@@ -67,7 +67,7 @@ export function Asks({ name, answer, asks, saying, changed }: { name: string; an
   const agree = (card?: Card, agreed?: Agreed) => void store.sayToChat(name, { say: "agree", answer, asked: asks, on: card ? [card.on] : [], gpus: card?.gpus, agreed })
   const where = machines.map((machine) => {
     const held = data?.machines.find((other) => other.name === machine)
-    const price = held?.rental ? ` (rented, ${usd(held.rental.usd_micros_per_hour)}/h)` : ""
+    const price = held?.rental ? ` (rented, ${usdAnHour(held.rental.usd_micros_per_hour)}/h)` : ""
     return `${machine === "local" ? "this computer" : held ? called(held) : machine}${price}`
   })
   const homeless = renders.length > 0 && !where.length

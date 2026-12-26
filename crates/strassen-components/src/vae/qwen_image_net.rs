@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::author::tile::log_tile_step_down;
 use strassen::exec::{ExecError, PlanError};
 use strassen::prelude::*;
 use tensorfs::format::Component;
@@ -947,16 +948,19 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
             ops.reshape(bhwc, [1, h_lat * w_lat, z_dim])
         })
         .await;
-    match full_try {
+    let mut lacked = match full_try {
         Ok(packed) => return Ok(packed),
-        Err(err) if is_oom_or_infeasible(&err) => {}
+        Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
-    }
+    };
 
     // Tight-VRAM device-resident tiled fallback via `req.tile_map`, halving on OOM.
     let min_tile = (scale * 16).min(h).min(w).max(scale);
     let mut tile_px = (512usize / scale * scale).max(min_tile);
+    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
     loop {
+        log_tile_step_down(rank, false, attempt, (1, tried), (1, Some(tile_px)), &lacked);
+        (attempt, tried) = (attempt + 1, Some(tile_px));
         let ov_px = (64usize / scale * scale).min(tile_px / 2);
         let plan = build_2d_tile_plan(
             "qwen_vae_encode_2d",
@@ -987,6 +991,7 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
             }
             Err(err) if is_oom_or_infeasible(&err) && tile_px > min_tile => {
                 tile_px = ((tile_px / 2) / scale * scale).max(min_tile);
+                lacked = err;
             }
             Err(err) => return Err(err),
         }
@@ -1040,16 +1045,20 @@ pub async fn qwen_image_vae_decode_packed_on_request<'r>(
             qwen_image_vae_decode_raw(&ops.slot(vae_slot)?, z, cfg)
         })
         .await;
-    match full_try {
+    let mut lacked = match full_try {
         Ok(decoded_dev) => return req.readback(&decoded_dev).await,
-        Err(err) if is_oom_or_infeasible(&err) => {}
+        Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
-    }
+    };
 
     // Tight-VRAM device-resident tiled fallback via `req.tile_map`, halving on OOM.
     let min_tile_lat = 16usize.min(h_lat).min(w_lat).max(4);
     let mut tile_lat = (512usize / scale).max(min_tile_lat);
+    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
     loop {
+        let next = Some(tile_lat * scale);
+        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
+        (attempt, tried) = (attempt + 1, next);
         let ov_lat = (64usize / scale).max(4).min(tile_lat / 2);
         let plan = build_2d_tile_plan(
             "qwen_vae_decode_2d",
@@ -1071,6 +1080,7 @@ pub async fn qwen_image_vae_decode_packed_on_request<'r>(
             Ok(decoded_dev) => return req.readback(&decoded_dev).await,
             Err(err) if is_oom_or_infeasible(&err) && tile_lat > min_tile_lat => {
                 tile_lat = (tile_lat / 2).max(min_tile_lat);
+                lacked = err;
             }
             Err(err) => return Err(err),
         }
@@ -1390,7 +1400,7 @@ mod tests {
             let ladder =
                 compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
                     .expect("plans on sm_120");
-            for plan in &ladder.plans {
+            for plan in ladder.plans().unwrap() {
                 bind_cuda_plan(g, plan).expect("binds on sm_120");
             }
         };

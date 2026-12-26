@@ -138,51 +138,8 @@ pub fn control_socket_path(vault_mounts_dir: &Path, mount_nonce: &str) -> Result
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         if candidate.as_os_str().as_bytes().len() > 96 {
-            let euid = platform::process::effective_uid();
-            let dir = PathBuf::from(format!("/tmp/cozy-vault-{euid}"));
-            match fs::symlink_metadata(&dir) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(Error::Invalid(
-                            "fallback vault socket directory is not a real directory",
-                        ));
-                    }
-                    if meta.uid() != euid {
-                        return Err(Error::Invalid(
-                            "fallback vault socket directory is owned by another user",
-                        ));
-                    }
-                    if meta.mode() & 0o077 != 0 {
-                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                            .map_err(io_error("protect fallback vault socket directory"))?;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let mut builder = fs::DirBuilder::new();
-                    builder.mode(0o700);
-                    match builder.create(&dir) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(err) => {
-                            return Err(io_error("create fallback vault socket directory")(err));
-                        }
-                    }
-                    let meta = fs::symlink_metadata(&dir)
-                        .map_err(io_error("verify fallback vault socket directory"))?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
-                        return Err(Error::Invalid(
-                            "fallback vault socket directory failed ownership check",
-                        ));
-                    }
-                    if meta.mode() & 0o077 != 0 {
-                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                            .map_err(io_error("protect fallback vault socket directory"))?;
-                    }
-                }
-                Err(error) => return Err(io_error("inspect fallback vault socket directory")(error)),
-            }
+            let dir = platform::durable::own_tmp()?;
             return Ok(dir.join(format!("{mount_nonce}.sock")));
         }
     }

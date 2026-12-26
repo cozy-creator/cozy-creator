@@ -285,9 +285,11 @@ pub(super) async fn copy(
                         ids.insert(old, id);
                     }
                 }
-                for after in versions.iter_mut().filter_map(|version| version.turn.as_mut()?.after.as_mut()) {
-                    if let Some(id) = ids.get(after) {
-                        after.clone_from(id);
+                for turn in versions.iter_mut().filter_map(|version| version.turn.as_mut()) {
+                    for named in turn.after.iter_mut().chain(turn.summed.iter_mut().chain(&mut turn.ahead).filter_map(|summed| summed.from.as_mut())) {
+                        if let Some(id) = ids.get(named) {
+                            named.clone_from(id);
+                        }
                     }
                 }
                 take_ids.insert(key.clone(), ids);
@@ -469,7 +471,7 @@ pub(super) async fn read_many(State(api): State<Arc<Api>>, Path(id): Path<String
     let model = model::of(&api, &project).await.map_err(Refusal)?;
     let (found, gone): (Vec<_>, Vec<_>) = asked.names.into_iter().map(|name| (model.doc.find(&name), name)).partition(|(i, _)| i.is_some());
     let is: Vec<usize> = found.iter().filter_map(|(i, _)| *i).collect();
-    Ok(Json(AssetsRead { found: model.rows_of(&project, &is), gone: gone.into_iter().map(|(_, name)| name).collect(), heads: model.heads(), covered }))
+    Ok(Json(AssetsRead { found: model.rows_of(&project, &is), gone: gone.into_iter().map(|(_, name)| name).collect(), heads: model.heads(), seq: model.seq(), covered }))
 }
 
 #[derive(Deserialize)]
@@ -496,8 +498,8 @@ pub(super) async fn patch(
         let typed = asked.typed.iter().flat_map(|typed| typed.fields.keys().map(|path| path.split('.').next().unwrap_or(path)));
         let fields: BTreeSet<&str> = asked.fields.keys().map(String::as_str).chain(typed).collect();
         let came = |written: &Written| -> BTreeMap<String, Value> {
-            let held = written.get(&name);
-            fields.iter().map(|field| ((*field).to_owned(), held.and_then(|held| held.get(field)).cloned().unwrap_or(Value::Null))).collect()
+            let held = written.get(&name).map(Boxed::map).unwrap_or_default();
+            fields.iter().map(|field| ((*field).to_owned(), super::tools::on_the_wire(&held, field))).collect()
         };
         // Its answer is kept with it, in its transaction, at the heads it commits (cl-885).
         let mut patched = folder.act(|| {
@@ -653,12 +655,30 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
         }
         let was = written.get(&name).ok_or_else(|| own_lines(&name))?.etag();
         let mut fields = asked.fields.clone();
+        // A field saved whole merges with what's been written since the heads it was made on (cl-1684).
+        if !asked.made_on.is_empty() && let Some(document) = folder.document()? {
+            let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
+            let prose = folder.prose(held.get("tool"));
+            let mut then: BTreeMap<&[String], Option<Value>> = BTreeMap::new();
+            for (field, heads) in &asked.made_on {
+                if !then.contains_key(heads.as_slice()) {
+                    then.insert(heads, document.fields_at(&held.id, heads)?);
+                }
+                let (Some(wanted), Some(Some(Value::Object(then)))) = (fields.get(field), then.get(heads.as_slice())) else { continue };
+                let (found, now) = (super::tools::on_the_wire(then, field), super::tools::on_the_wire(&held.map(), field));
+                if found != now {
+                    let merged = super::crdt::saved_over(&prose, field, &found, wanted, &now);
+                    fields.insert(field.clone(), merged);
+                }
+            }
+        }
         // Words typed on an older project merge with what's been written since, by character (cl-904): each in its field as it is now.
         if let Some(typed) = &asked.typed {
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
-                let Some((place, words)) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
+                let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
+                lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
                 let (field, rest) = place.split_first().expect("a field");
                 let words = Value::String(words);
                 if rest.is_empty() {

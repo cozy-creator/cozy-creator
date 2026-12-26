@@ -10,7 +10,7 @@ use std::{
 use api::{
     calcifer::{
         Ended, GpuReading, GpuUse, LiveRentals, Machine, MachineKind, MachineList, MachineState,
-        ProjectShowReply, Run, Shown, Status, StreamEvent,
+        ProjectShowReply, Run, Shown, Status, StreamEvent, usd_an_hour,
     },
     error::{Error, Kind},
 };
@@ -30,7 +30,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use crate::{
     Context,
     calcifer_client::{Client, RunAddress, Watch, path},
-    machine::{self, list as machine_list, usd},
+    machine::{self, list as machine_list},
     output,
     run::{self, list as run_list},
     util::{self, Signals},
@@ -779,7 +779,7 @@ impl App {
                     return KeyOutcome::Continue;
                 }
                 let id = m.rental_id.clone().unwrap_or_else(|| m.name.clone());
-                let rate = m.rental.as_ref().map(|r| format!("{}/hr", usd(r.usd_micros_per_hour)));
+                let rate = m.rental.as_ref().map(|r| format!("{}/hr", usd_an_hour(r.usd_micros_per_hour)));
                 self.modal = Some(Modal::EndMachine {
                     id,
                     called: m.called().to_owned(),
@@ -825,7 +825,7 @@ impl App {
                 "{} rental{} · {}/hr{}",
                 rentals.count,
                 if rentals.count == 1 { "" } else { "s" },
-                usd(rentals.usd_micros_per_hour),
+                usd_an_hour(rentals.usd_micros_per_hour),
                 machine_list::accrued(&rentals)
             )
         } else {
@@ -934,7 +934,7 @@ impl App {
                 let rate_text = m
                     .rental
                     .as_ref()
-                    .map_or_else(|| "—".into(), |r| usd(r.usd_micros_per_hour));
+                    .map_or_else(|| "—".into(), |r| usd_an_hour(r.usd_micros_per_hour));
                 let spent_text = m
                     .rental
                     .as_ref()

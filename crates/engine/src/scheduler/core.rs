@@ -1748,7 +1748,7 @@ impl Core {
             let most = self.most_of(spec, &kept, |gpu, r| self.can_have(gpu, r, &kept));
             let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
             (needs > most && !self.job_already_waiting_comm_init(spec.id))
-                .then(|| (spec.id, format!("insufficient GPU memory: it needs {:.2} GiB free, and {:.2} GiB is the most it can get here", gib(needs), gib(most))))
+                .then(|| (spec.id, format!("insufficient GPU memory: it needs {:.2} GiB free, and {:.2} GiB is the most it can get here. Make it smaller or shorter, or use a larger GPU, such as a rental.", gib(needs), gib(most))))
         }).collect();
         for (id, reason) in &ended {
             self.abort_waiting_job(at, *id, reason, cmds);

@@ -668,10 +668,9 @@ impl Machine {
         self.send(|| self.request(Method::POST, path::PROJECT_GONE, &[id])).await.map(|_| ())
     }
 
-    /// What a lock that couldn't reach this machine owes it (cl-1064): what it ran in vault view `view` is cancelled and retired.
-    pub(crate) async fn project_gone_at(&self, view: &std::path::Path) -> Result<(), Error> {
-        let body = api::machine::ViewGone { view: view.to_owned() };
-        self.send(|| self.request(Method::POST, path::PROJECT_GONE_AT, &[]).json(&body)).await.map(|_| ())
+    /// What a lock that couldn't reach this machine owes it (cl-1064).
+    pub(crate) async fn project_gone_at(&self, gone: &api::machine::ViewGone) -> Result<(), Error> {
+        self.send(|| self.request(Method::POST, path::PROJECT_GONE_AT, &[]).json(gone)).await.map(|_| ())
     }
 
     pub(crate) async fn close_private(&self) -> Result<(), Error> {
@@ -1088,10 +1087,11 @@ impl Machine {
     }
 
     /// Locks a specific remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`),
-    /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM.
-    pub(crate) async fn lock_vault_scope(&self, scope: &str) -> Result<VaultScopeResponse, Error> {
+    /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM. This caller's runs `cancel` end there.
+    pub(crate) async fn lock_vault_scope(&self, scope: &str, cancel: &[String]) -> Result<VaultScopeResponse, Error> {
+        let asked = api::machine::VaultLockRequest { cancel: cancel.to_vec() };
         let resp = self
-            .send_control(|| self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[scope]))
+            .send_control(|| self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[scope]).json(&asked))
             .await?;
         json(resp).await
     }
@@ -2868,7 +2868,7 @@ pub(crate) mod tests {
 
         // 4. Lock Worker 1's project scope -> Client A without secret (HeaderOnly) gets 423!
         let lock_resp = client_a_w1
-            .lock_vault_scope(&scope_w1)
+            .lock_vault_scope(&scope_w1, &[])
             .await
             .expect("POST /v1/vault-scopes/{scope}/lock should succeed");
         assert!(lock_resp.locked);
@@ -2913,13 +2913,13 @@ pub(crate) mod tests {
         );
 
         // Lock again and verify DELETE auto-unlocks cleanly too.
-        client_b_w1.lock_vault_scope(&scope_w1).await.unwrap();
+        client_b_w1.lock_vault_scope(&scope_w1, &[]).await.unwrap();
         scoped_a_w1
             .delete_object(&bulk_digest)
             .await
             .expect("DELETE /v1/objects/{digest} should auto-unlock and succeed");
-        client_a_w1.lock_vault_scope(&scope_w1).await.unwrap();
-        client_a_w2.lock_vault_scope(&scope_w2).await.unwrap();
+        client_a_w1.lock_vault_scope(&scope_w1, &[]).await.unwrap();
+        client_a_w2.lock_vault_scope(&scope_w2, &[]).await.unwrap();
 
         // 6. On-disk audit on BOTH workers: ZERO plaintext canary bytes, ZERO key bytes,
         //    and keybag.json is version 2 with ZERO `slots` and ZERO `client_key_only`!

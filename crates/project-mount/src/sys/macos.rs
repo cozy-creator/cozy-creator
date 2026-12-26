@@ -310,8 +310,6 @@ pub(crate) fn end_left(view: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn detach_moved(_view: &Path) {}
-
 pub(crate) fn ender_cleanup(view: &Path, live: bool) {
     if live {
         let _ = macos_umount(view, true, Duration::from_secs(2));
@@ -341,10 +339,6 @@ impl MountState {
             None
         };
         Ok((Self { native_lease }, Vec::new()))
-    }
-
-    pub(crate) fn view_now(&self, guard: Option<&ViewGuard>) -> Option<PathBuf> {
-        guard.and_then(ViewGuard::path_now)
     }
 
     pub(crate) fn disarm(&mut self) {

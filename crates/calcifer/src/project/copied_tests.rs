@@ -81,10 +81,14 @@ async fn working(api: &Arc<Api>, root: &FsPath) -> Result<(String, crate::link::
     Ok((id.clone(), crate::private_io::execution_link(&id, root, &placed, &link).await?))
 }
 
-async fn put(link: &crate::link::Link, said: &str) {
+async fn sent(link: &crate::link::Link, said: &str) -> Result<(), crate::link::LinkError> {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(&file, said).unwrap();
-    link.write_many(vec![(::api::ids::Digest::of(said.as_bytes()), said.len() as u64, file.path().to_owned())], false).await.unwrap();
+    link.write_many(vec![(::api::ids::Digest::of(said.as_bytes()), said.len() as u64, file.path().to_owned())], false).await.map(drop)
+}
+
+async fn put(link: &crate::link::Link, said: &str) {
+    sent(link, said).await.unwrap();
 }
 
 async fn holds(link: &crate::link::Link, said: &str) -> bool {
@@ -194,7 +198,12 @@ async fn a_project_moved_by_hand_opens_and_works() {
     let (id, link) = working(&api, &moved).await.unwrap();
     assert_eq!(id, "moved-by-hand");
     assert!(holds(&link, "made before the move").await);
-    put(&link, "made after the move").await;
+    // Refused until its store has closed in the old place, as a client is, which asks again.
+    let began = Instant::now();
+    while let Err(refused) = sent(&link, "made after the move").await {
+        assert!(matches!(refused, crate::link::LinkError::Held(_)) && began.elapsed().as_secs() < 30, "{refused:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(!root.exists(), "nothing is written where it was");
     off(&api).await;
 }
@@ -240,6 +249,49 @@ async fn a_project_put_back_from_its_copy_works() {
     assert!(holds(&link, "made before the copy").await && !holds(&link, "made after the copy").await);
     put(&link, "made again").await;
     assert!(holds(&link, "made again").await);
+    off(&api).await;
+}
+
+/// Each write's answer names the project's revision that has it, and what's read then is at that. One given again names the newest. Put back from
+/// an older copy, the project goes on above all it said before, or a page would take what it says now for older (cl-1704).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_projects_revision_never_goes_down() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "revised");
+    let api = computer(temp.path());
+    api.projects.open(&api, &root).unwrap();
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/revised", listen.local_addr().unwrap());
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+    let write = async |method: reqwest::Method, path: &str, key: &str, body: serde_json::Value| {
+        let said = http.request(method, format!("{at}/{path}")).header("idempotency-key", key).json(&body).send().await.unwrap();
+        let revision = said.headers()["cozy-revision"].to_str().unwrap().parse::<u64>().unwrap();
+        (said.status().as_u16(), revision, said.text().await.unwrap())
+    };
+    let seq = async || http.get(&at).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["seq"].as_u64().unwrap();
+    let says = |words: &str| serde_json::json!({"fields": {"text": words}});
+
+    let (status, made, said) = write(reqwest::Method::POST, "assets", "one", serde_json::json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "a"}})).await;
+    assert!((200..300).contains(&status), "{status}: {said}");
+    assert_eq!(seq().await, made);
+    let backup = copy(&root, &temp.path().join("backups/film"));
+    let (_, first, once) = write(reqwest::Method::PATCH, "assets/note", "two", says("b")).await;
+    let (_, second, _) = write(reqwest::Method::PATCH, "assets/note", "three", says("c")).await;
+    assert!(made < first && first < second, "{made} {first} {second}");
+    let read = http.post(format!("{at}/read")).json(&serde_json::json!({"names": ["note"]})).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    assert_eq!((&read["seq"], &read["found"][0]["fields"]["text"]), (&second.into(), &"c".into()));
+    assert_eq!(write(reqwest::Method::PATCH, "assets/note", "two", says("b")).await, (200, second, once));
+    assert_eq!(write(reqwest::Method::PATCH, "assets/nothing", "four", says("d")).await.1, second);
+
+    std::fs::remove_dir_all(&root).unwrap();
+    copy(&backup, &root);
+    api.projects.open(&api, &root).unwrap();
+    let back = seq().await;
+    assert!(back > second, "{back} after {second}");
+    assert!(write(reqwest::Method::PATCH, "assets/note", "five", says("e")).await.1 > back);
+    server.abort();
     off(&api).await;
 }
 
@@ -360,6 +412,12 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     let left_here = own("left").await;
     for (_, driver) in crate::lock(&api.calcifer.drivers).drain() { driver.task.abort(); }
     until(|| crate::lock(&api.calcifer.driving).is_empty()).await;
+    // The project's store reads by a connection that's idle, and opens another if none is: refused while it's away. The test's own looks
+    // go by it too, so there are enough from before.
+    fn reads_at_once(store: &ProjectStore, reads: usize) {
+        store.read(|_| { if reads > 1 { reads_at_once(store, reads - 1); } Ok(()) }).unwrap();
+    }
+    reads_at_once(&store, 8);
     away(true);
     api.calcifer.attach_project(&store).unwrap();
     waits_for_it(&going).await;
