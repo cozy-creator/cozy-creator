@@ -298,7 +298,7 @@ fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Err
         let snapshot = folder.asked(ask)?;
         if snapshot.current_vocab() { continue; }
         let mut boxes = migrate_boxes(&snapshot, &lock.makes);
-        if boxes.names.is_empty() { continue; }
+        if !boxes.changed() { continue; }
         boxes.after.stamp_vocab();
         restamps(keys, folder, &snapshot, &boxes, lock)?;
         let (digest, json) = boxes.after.snapshot();
@@ -338,7 +338,7 @@ fn due(folder: &Folder) -> Result<bool, Error> {
     }
     for ask in walk.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
         let snapshot = folder.asked(ask)?;
-        if !snapshot.current_vocab() && !migrate_boxes(&snapshot, &makes).names.is_empty() { return Ok(true); }
+        if !snapshot.current_vocab() && migrate_boxes(&snapshot, &makes).changed() { return Ok(true); }
     }
     Ok(false)
 }

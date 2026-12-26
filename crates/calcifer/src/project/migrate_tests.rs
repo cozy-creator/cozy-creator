@@ -1143,12 +1143,26 @@ async fn h3s_draft_quality_becomes_fast() {
         assert_eq!((&bound.payload["quality"], bound.warnings.len()), (&json!("fast"), 0), "{name}: {:?}", bound.warnings);
     }
 
-    // A project with nothing but the default has it renamed too.
-    let dir = tmp.path().join("vocab_default");
-    std::fs::create_dir(&dir).unwrap();
-    legacy_database(&dir, Written { boxes: vec![], ..saved });
-    let folder = Folder::open(&dir, &api.machines.home).unwrap();
-    migrate::on_open(&folder).unwrap();
-    assert_eq!(folder.written().unwrap().head[0].1, json!({"video": {"quality": "fast"}}));
+    // The default alone is renamed too: where there is no box yet, and in the render that waits of a box whose tool is only known once it's sent.
+    for boxes in [vec![], vec![held("waits", generate, None)]] {
+        let dir = tmp.path().join(format!("vocab_default_{}", boxes.len()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut saved = Written { boxes, ..saved.clone() };
+        saved.in_stored_order();
+        let (digest, snapshot) = saved.snapshot();
+        let asked = !saved.boxes.is_empty();
+        let now = Written { head: if asked { vec![("request_vocab".into(), json!(3))] } else { saved.head.clone() }, ..saved.clone() };
+        legacy_database(&dir, now);
+        let folder = Folder::open(&dir, &api.machines.home).unwrap();
+        if asked {
+            folder.act(|| {
+                folder.keep_snapshot(&digest, &snapshot)?;
+                folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "ask-1".into(), digest: digest.clone(), ..Default::default() }))
+            }).unwrap();
+        }
+        migrate::on_open(&folder).unwrap();
+        let renamed = if asked { folder.asked(&folder.walk_now().unwrap().walk.asks[0]).unwrap() } else { folder.written().unwrap() };
+        assert_eq!(renamed.head[0], ("defaults".into(), json!({"video": {"quality": "fast"}})), "{} boxes", renamed.boxes.len());
+    }
     api.calcifer.close();
 }
