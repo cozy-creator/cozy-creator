@@ -980,6 +980,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
         .with_goes_on(GoesOnSpec {
             length: "duration_s", pickup: "pickup", fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
+            words: "integrated_multimodal_description: [Shot 1] {on}{look}{camera}{people}{light}{place}{happens}{ends}\n\
+                    overall_soundscape: {sound}\nnon_diegetic_music: {music}",
         })
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)

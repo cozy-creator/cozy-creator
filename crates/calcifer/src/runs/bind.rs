@@ -2135,6 +2135,8 @@ fn validate_with_dropped(
             }
         }
     }
+    // The length of what's made in as many goes as it takes.
+    let longest = super::goes::longest(callable, document);
     for field in &callable.request.fields {
         match document.get_mut(&field.name) {
             None if field.wire == Wire::Required => missing.push(describe::signature(field)),
@@ -2145,7 +2147,13 @@ fn validate_with_dropped(
                     problems.push(format!("{err}."));
                 }
             }
-            Some(value) => problems.extend(check_field(field, value, &field.name)),
+            Some(value) => match longest.filter(|(length, _)| *length == field.name) {
+                Some((_, most)) => {
+                    let constraints = Constraints { le: Some(most), lt: None, ..field.constraints.clone() };
+                    problems.extend(check_field(&Field { constraints, ..field.clone() }, value, &field.name));
+                }
+                None => problems.extend(check_field(field, value, &field.name)),
+            },
         }
     }
     if problems.is_empty()

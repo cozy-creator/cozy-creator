@@ -2123,6 +2123,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "seed": version.seed,
         "imported": version.imported,
         "seams": version.seams,
+        "shot": version.shot,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2266,6 +2267,9 @@ fn version_doc_value(
     map.insert("seed".into(), json!(version.seed));
     map.insert("imported".into(), Value::Bool(version.imported));
     map.insert("seams".into(), encoded(&version.seams));
+    if version.shot.is_some() {
+        map.insert("shot".into(), encoded(&version.shot));
+    }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
@@ -2801,6 +2805,7 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         seed: raw.get("seed").and_then(Value::as_u64),
         imported: raw.get("imported").and_then(Value::as_bool).unwrap_or(false),
         seams: raw.get("seams").filter(|v| !v.is_null()).map(decode).transpose()?,
+        shot: raw.get("shot").filter(|v| !v.is_null()).map(decode).transpose()?,
         run: local_run,
         run_id: raw.get("run_id").filter(|v| !v.is_null()).map(decode).transpose()?,
         execution_ms: raw.get("execution_ms").and_then(Value::as_u64).unwrap_or(0),

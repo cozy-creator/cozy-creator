@@ -538,7 +538,7 @@ struct EnhanceAssetRequest {
     on: Vec<::api::calcifer::On>,
 }
 
-fn resolve_tool_interface(
+pub(super) fn resolve_tool_interface(
     api: &Api,
     tool_id: &str,
 ) -> Option<(String, String, String, ::api::interface::Interface)> {

@@ -1,0 +1,160 @@
+//! Which runs are made in several goes (`api::calcifer::goes`, `cl-1580`).
+use api::{calcifer::goes::Goes, interface::{Callable, GoesOn}, machine as v1};
+use serde_json::{Map, Value};
+use strassen_media::{FrameGrid, timeline::Goes as Grid};
+
+/// The most goes a run has.
+const MOST: u32 = 64;
+
+/// How a function that says `on` makes a longer one; None: its numbers don't work.
+pub(crate) fn grid(on: &GoesOn) -> Option<Grid> {
+    Grid::new(on.fps, FrameGrid::new(on.every, on.offset, on.least, on.most), on.carries)
+}
+
+/// The field of a call of `callable` with `payload` that is the length of what's made in several goes, and the most seconds it takes.
+pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) -> Option<(&'a str, f64)> {
+    let on = callable.goes_on.as_ref()?;
+    // One that goes on from a take of its own already says how its first go begins, and is one go.
+    if payload.get(&on.pickup).is_some_and(|pickup| !pickup.is_null()) {
+        return None;
+    }
+    grid(on)?;
+    let adds = on.most.saturating_sub(on.carries) / on.every * on.every;
+    Some((&on.length, (f64::from(on.most + (MOST - 1) * adds) / f64::from(on.fps)).floor()))
+}
+
+/// The frame each go of a call of `callable` with `payload` ends at; None if one is enough, or it makes only one.
+fn ends(callable: &Callable, payload: &Map<String, Value>) -> Option<Vec<u32>> {
+    let (on, (length, most)) = (callable.goes_on.as_ref()?, longest(callable, payload)?);
+    let frames = (payload.get(length)?.as_f64()?.min(most) * f64::from(on.fps)).round() as u32;
+    grid(on).filter(|_| frames > on.most).map(|grid| grid.ends(frames, false))
+}
+
+/// How many goes a call of `callable` with `payload` has.
+pub(crate) fn count(callable: &Callable, payload: &Map<String, Value>) -> u32 {
+    ends(callable, payload).map_or(1, |ends| ends.len() as u32)
+}
+
+/// The goes of a call of `callable` with `payload`, which reads `files`; None if one is enough. `divide`: its description is divided over
+/// them, else each gets it whole.
+pub(crate) fn of(callable: &Callable, payload: &Map<String, Value>, files: &[v1::InputFile], divide: bool) -> Option<Goes> {
+    let field = crate::project::binder::primary_prompt_field(callable).map(str::to_owned);
+    Some(Goes::new(callable.goes_on.clone()?, field, payload, files, ends(callable, payload)?, divide))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api::calcifer::goes::{Divided, LATENTS, REVISIONS, Same, Segment};
+    use serde_json::json;
+
+    fn asked(payload: Value, divide: bool) -> Option<Goes> {
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let generate = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let file = |field: &str| v1::InputFile { field: field.into(), digest: "sha256:aa".into(), ..Default::default() };
+        of(generate, payload.as_object().unwrap(), &[file("first_frame"), file("last_frame"), file("prompt.references[0].file")], divide)
+    }
+
+    fn outcome(film: &str, frames: u32) -> v1::Outcome {
+        let output = |name: &str, digest: String| v1::Product { output: name.into(), digest, rev: 1, length: 9, ..Default::default() };
+        v1::Outcome {
+            status: "succeeded".into(),
+            result: v1::Json::parse(&json!({"video": {"num_frames": frames}, "seams": [1]}).to_string()).ok(),
+            outputs: vec![output("video", film.into()), output("latents", format!("{film}-end"))],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_function_that_goes_on_says_numbers_that_work() {
+        let interfaces = api::builtins::all().iter().map(|builtin| (builtin.package, builtin.interface()));
+        let said: Vec<_> = interfaces.flat_map(|(package, interface)| interface.callables.into_iter().filter_map(move |callable| Some((package, callable.goes_on?)))).collect();
+        assert!(said.iter().any(|(package, _)| package.contains("minimax-h3")));
+        for (package, on) in said {
+            assert!(grid(&on).is_some(), "{package}: {on:?}");
+        }
+    }
+
+    #[test]
+    fn a_minute_is_made_in_five_goes_each_from_the_end_of_the_last() {
+        assert!(asked(json!({"duration_s": 15.0, "prompt": "a fox"}), true).is_none());
+        assert!(asked(json!({"duration_s": 60.0, "prompt": "a fox", "pickup": {"take": "x", "out_frame": 24}}), true).is_none());
+        let generate = api::builtins::find("minimax-h3").unwrap().interface().callables.into_iter().find(|callable| callable.name == "generate").unwrap();
+        let most = |payload: Value| longest(&generate, payload.as_object().unwrap()).map(|(field, most)| (field.to_owned(), most));
+        assert_eq!((most(json!({})), most(json!({"pickup": {"out_frame": 24}}))), (Some(("duration_s".to_owned(), 907.0)), None));
+        let prompt = json!({"text": "<Amy> walks.", "references": [{"key": "Amy", "type": "image", "file": "sha256:aa"}]});
+        let mut goes = asked(json!({"duration_s": 60.0, "prompt": prompt, "first_frame": "sha256:aa", "last_frame": "sha256:aa", "seed": 7}), true).unwrap();
+        assert_eq!((goes.count(), goes.said().as_str(), goes.divide), (5, "segment 1 of 5", true));
+        let asks = goes.asks();
+        assert_eq!((&asks["pictures"], asks["segments"].as_array().unwrap().len()), (&json!(["Amy"]), 5));
+        assert_eq!(asks["segments"][1], json!({"start_s": 12.3, "end_s": 24.3}));
+
+        let segment = |n: u32| Segment { happens: format!("Step {n}"), ends: format!("She stands at {n}") };
+        let same = Same { look: "Anime".into(), people: vec!["<Amy>".into(), "a dog: white, brown ears".into()], sound: "Rain".into(), ..Default::default() };
+        assert!(!goes.divided(Divided { same: same.clone(), segments: vec![segment(1)], ..Default::default() }));
+        assert!(goes.divided(Divided { same, segments: (1..=5).map(segment).collect(), ..Default::default() }));
+
+        let mut start = 0;
+        for (n, end) in [294, 583, 872, 1161, 1450].into_iter().enumerate() {
+            let (payload, files, words) = goes.go(true);
+            assert_eq!(payload["seed"], 7);
+            let frames = (payload["duration_s"].as_f64().unwrap() * 24.0).round() as u32;
+            assert_eq!(frames, end - start, "go {n}");
+            assert_eq!((payload.contains_key("first_frame"), payload.contains_key("last_frame")), (n == 0, n == 4));
+            assert!(words.contains(&format!("Step {}.", n + 1)) && words.contains("<Amy>.") && !words.contains("a dog") && words.contains("non_diegetic_music: N/A"), "{words}");
+            assert_eq!(payload["prompt"]["text"], words);
+            assert_eq!(words.contains(&format!("without a cut. She stands at {n}.")), n > 0, "{words}");
+            let fields: Vec<&str> = files.iter().map(|file| file.field.as_str()).collect();
+            match n {
+                0 => assert_eq!(fields, ["first_frame", "prompt.references[0].file"]),
+                _ => {
+                    assert_eq!(payload["pickup"]["out_frame"], start);
+                    assert_eq!(payload["pickup"]["take"]["latents"], json!(format!("film-{start}-end")));
+                    assert!(fields.contains(&"pickup.take.file") && fields.contains(&"pickup.take.latents"), "{fields:?}");
+                    assert_eq!(goes.go(false).0["pickup"]["take"]["latents"], Value::Null);
+                }
+            }
+            let more = goes.goes_on();
+            let mut done = outcome(&format!("film-{end}"), end);
+            goes.done(&done, n as u32 + 1).unwrap();
+            goes.revised(&mut done);
+            let kept: Vec<_> = done.outputs.iter().map(|output| (output.output.as_str(), output.index, output.rev)).collect();
+            let (rev, index) = ((n as u64 + 1) * REVISIONS + 1, n as u32 + 1);
+            assert_eq!(kept, if more { vec![("video", 0, rev), (LATENTS, index, rev)] } else { vec![("video", 0, rev), ("latents", 0, rev), (LATENTS, 5, rev)] });
+            start = end;
+        }
+        let result = goes.result().unwrap();
+        assert_eq!(result["seams"], json!([294, 583, 872, 1161]));
+        assert_eq!((&result["shot"]["segments"][4]["start"], &result["shot"]["segments"][4]["prompt"]), (&json!(1161), &json!("Step 5")));
+        assert_eq!(result["shot"]["same"]["look"], "Anime");
+    }
+
+    #[test]
+    fn a_go_is_told_only_of_those_who_are_in_it() {
+        let segment = |happens: &str, ends: &str| Segment { happens: happens.into(), ends: ends.into() };
+        let people = ["the young woman: red hair", "the baker: a stout man", "the small white dog: brown ears", "<Tom>", "der Uhrmacher: siebzig", "パン屋: 太った男"];
+        let same = Same { people: people.map(str::to_owned).into(), ..Default::default() };
+        let segments = vec![
+            segment("The young woman walks past the harbour.", "The woman stands at the stall."),
+            segment("The baker hands her a loaf.", "The baker waves."),
+            segment("She strokes a dog.", "She smiles at the Uhrmachers Frau and at パン屋の娘."),
+        ];
+        let mut goes = asked(json!({"duration_s": 40.0, "prompt": "a walk"}), true).unwrap();
+        assert!(goes.divided(Divided { same, segments, ..Default::default() }));
+        for (n, there) in [(0, vec![0, 3]), (1, vec![0, 1, 3]), (2, vec![0, 2, 3, 4, 5])] {
+            let words = goes.go(true).2;
+            let told: Vec<usize> = (0..people.len()).filter(|who| words.contains(people[*who])).collect();
+            assert_eq!(told, there, "go {n}: {words}");
+            goes.done(&outcome("film", 300 * (n + 1)), n + 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn undivided_every_go_has_the_words_as_they_are() {
+        let mut goes = asked(json!({"duration_s": 28.0, "prompt": "a fox runs"}), false).unwrap();
+        assert_eq!((goes.count(), goes.divide), (2, false));
+        assert_eq!(goes.go(true).0["prompt"], "a fox runs");
+        goes.done(&outcome("film", 328), 1).unwrap();
+        assert_eq!((goes.go(true).0["prompt"].clone(), goes.short()), (json!("a fox runs"), "This is 14 s of the 28 s asked for (1 of 2 segments).".to_owned()));
+    }
+}

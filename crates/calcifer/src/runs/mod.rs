@@ -29,6 +29,7 @@ use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project:
 pub(crate) mod bind;
 pub(crate) mod clip;
 pub(crate) mod files;
+pub(crate) mod goes;
 pub(crate) mod report;
 pub(crate) mod spec;
 pub(crate) mod target;
@@ -971,8 +972,12 @@ fn given(submit: &SubmitRun) -> Vec<(PathBuf, String)> {
 
 /// What a run was asked, from the spec it was sent: its payload, the models and LoRAs it chose as `input`'s `models` takes them,
 /// and its seed. None for what no one asked with a payload.
-pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAsked> {
-    let mut input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(row.spec.payload.as_ref()?.get()).ok()?;
+/// One made in several goes was asked for all of them (`prompt`), not for the one it was last sent.
+pub(crate) fn asked(row: &crate::store::RunRow, prompt: &Prompt) -> Option<api::calcifer::RunAsked> {
+    let mut input: serde_json::Map<String, serde_json::Value> = match &prompt.goes {
+        Some(goes) => goes.asked().clone(),
+        None => serde_json::from_str(row.spec.payload.as_ref()?.get()).ok()?,
+    };
     let seed = input.get("seed").and_then(serde_json::Value::as_i64);
     let reference = |source: &str, model: &str, manifest: &str, release: &str| match (source, manifest, release) {
         (source, ..) if !source.is_empty() => source.to_owned(),
@@ -1014,12 +1019,14 @@ pub(crate) struct Prompt {
     pub(crate) unwritten: Option<Unwritten>,
     #[serde(default)]
     pub(crate) asked: api::calcifer::AskedPrompt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes: Option<Box<api::calcifer::goes::Goes>>,
 }
 
 impl Prompt {
     /// The job that keeps it; none when there's nothing to keep.
     pub(crate) fn job(&self) -> Option<Vec<u8>> {
-        (self.unwritten.is_some() || !self.asked.is_empty()).then(|| serde_json::to_vec(self).expect("serializes"))
+        (self.unwritten.is_some() || !self.asked.is_empty() || self.goes.is_some()).then(|| serde_json::to_vec(self).expect("serializes"))
     }
 }
 
@@ -1285,6 +1292,18 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
     // new rental was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
+    // Longer than its model makes in one go: it's placed, quoted and sent as its first, and its driver writes the others (cl-1580).
+    let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    if let Some(goes) = whole.and_then(|whole| goes::of(callable, &whole, &submit.spec.inputs, false)) {
+        if ask.project.is_none() && purpose == For::Run {
+            let said = format!("{named} makes this in {} segments, each kept in a project as it's done. Run it in one.", goes.count());
+            return Err(Error::new(Kind::Usage, "project_needed", said).next("cozy new <directory>"));
+        }
+        let (payload, files, _) = goes.go(false);
+        (submit.spec.payload, submit.spec.inputs) = (Some(bind::json_object(&payload)), files);
+        submit.goes = Some(Box::new(goes));
+    }
+    let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
@@ -1317,7 +1336,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -1393,9 +1412,22 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             mode: direct_enhancer_mode,
         };
         if let Some(rewriting) = prompt.rewriting() {
-            notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-            unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
+            match submit.goes.as_mut() {
+                Some(goes) => goes.divide = true,
+                None => {
+                    notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+                    unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
+                }
+            }
         }
+    }
+    if let Some(goes) = &submit.goes {
+        let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
+        notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
+        // Its length, time and price are the whole shot's (`placement::Job::goes`).
+        let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
+        let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
+        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
     // for it, go where named, warned.
@@ -2647,6 +2679,104 @@ pub(crate) mod tests {
             let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
             assert_eq!(rewrite.inputs.iter().map(|(digest, _)| digest).collect::<Vec<_>>(), [&picture]);
             api.down().await.unwrap();
+        });
+    }
+
+    /// A minute is one run: its description is divided once, each segment is sent from the end of the one before, and the film so far and
+    /// what each segment left are here before the next goes. Stopped, or its machine lost, it ends with the segments that are done.
+    #[test]
+    fn a_shot_longer_than_its_model_makes_is_one_run_of_several() {
+        use crate::{compute_machine::tests::FakeMachine, store::{RunJournal as _, RunStore, State}};
+        use ::api::calcifer::goes::REVISIONS;
+        deep(async {
+            for ending in ["made", "stopped", "lost"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+                let machine = FakeMachine::serving("in-process://rental");
+                let told = machine.told.clone();
+                let row = rented(dir.path(), "rental", ::api::calcifer::MachineState::Ready);
+                let endpoint = crate::store::Endpoint { worker_id: "rental".into(), address: "in-process://rental".into(), addresses: vec![], pin: [0; 32] };
+                let row = crate::store::MachineRow { endpoint: Some(endpoint), ..row };
+                api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+                let ask = RunRequest {
+                    target: "minimax-h3/generate".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                    input: serde_json::json!({"prompt": "A fox runs through snow.", "duration_s": 60, "seed": 7}).as_object().cloned(), ..Default::default()
+                };
+                let asked = super::request(&api, "minute", ask).await.unwrap();
+                assert!(asked.notes.iter().any(|note| note.message.contains("in 5 segments")), "{:?}", asked.notes);
+                let run = asked.run.id;
+                let divide = run_that(&api, &id, "divides", |row| row.target.contains("prompt-enhancer/divide") && row.state == State::Accepted).await;
+                let given: serde_json::Value = serde_json::from_str(divide.spec.payload.as_ref().unwrap().get()).unwrap();
+                assert_eq!(given["segments"].as_array().unwrap().len(), 5, "{given}");
+                let segments: Vec<_> = (1..=5).map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}")})).collect();
+                api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments, "warnings": ["A line is lost."]})));
+
+                let store = RunStore::Project(api.calcifer.project_store(&id).unwrap());
+                let settle = |outcome: ::api::machine::Outcome| {
+                    api.calcifer.publish(&run, store.settle(run.as_str(), &outcome, 1).unwrap());
+                    api.calcifer.wake(&run);
+                };
+                let hash = |bytes: &str| format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)));
+                let goes = if ending == "made" { 5 } else { 2 };
+                let ends = [294, 583, 872, 1161, 1450];
+                for n in 1..=goes {
+                    let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == State::Accepted && row.attempt == n as u32).await;
+                    let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
+                    let words = sent_prompt(&sent);
+                    assert!(words.contains(&format!("Step {n}.")) && words.contains("A red fox. Deep snow."), "{words}");
+                    assert_eq!(payload["seed"], 7);
+                    if n > 1 {
+                        assert_eq!(payload["pickup"]["out_frame"], ends[n - 2], "{payload}");
+                        assert_eq!(payload["pickup"]["take"]["file"], hash(&format!("film {}", n - 1)));
+                        assert_eq!(payload["pickup"]["take"]["latents"], hash(&format!("latents {}", n - 1)));
+                        for role in ["film", "latents"] {
+                            let digest = hash(&format!("{role} {}", n - 1));
+                            assert!(sent.inputs.iter().any(|(input, _)| input.to_string() == digest), "go {n} doesn't bring its {role}");
+                        }
+                    }
+                    let made = ["video", "latents"].map(|output| {
+                        let bytes = format!("{} {n}", if output == "video" { "film" } else { output });
+                        told.made.lock().unwrap().insert((sent.sent_id().as_str().to_owned(), output.into()), bytes.clone().into());
+                        ::api::machine::Product { output: output.into(), rev: 1, length: bytes.len() as u64, digest: hash(&bytes), media_type: if output == "video" { "video/mp4" } else { "application/x-safetensors" }.into(), ..Default::default() }
+                    });
+                    let result = serde_json::json!({"video": {"num_frames": ends[n - 1]}}).to_string();
+                    settle(::api::machine::Outcome { status: "succeeded".into(), result: ::api::machine::Json::parse(result).ok(), outputs: made.into(), execution_ms: 100, ..Default::default() });
+                }
+                if ending != "made" {
+                    run_that(&api, &id, "is sent", |row| row.id == run && row.state == State::Accepted && row.attempt == 3).await;
+                }
+                match ending {
+                    "stopped" => {
+                        api.calcifer.cancel(&run).unwrap();
+                        settle(::api::machine::Outcome { status: "canceled".into(), execution_ms: 7, ..Default::default() });
+                    }
+                    "lost" => drop(store.requeue_machine("rental", "rental shut down", &|_| None).unwrap()),
+                    _ => {}
+                }
+                let ended = run_that(&api, &id, "ends with its film here", |row| {
+                    row.id == run && row.state == State::Settled && api.calcifer.record(row).unwrap().output.iter().all(|output| output.name == "latents" || output.path.is_some())
+                }).await;
+                let ended = api.calcifer.record(&ended).unwrap();
+                assert_eq!(ended.status, ::api::calcifer::Status::Completed, "{ending}: {:?}", ended.reason);
+                let film = ended.output.iter().find(|output| output.name == "video").unwrap();
+                assert_eq!((std::fs::read_to_string(film.path.as_ref().unwrap()).unwrap(), film.rev), (format!("film {goes}"), goes as u64 * REVISIONS + 1));
+                let kept = ended.output.iter().filter(|output| output.name == ::api::calcifer::goes::LATENTS);
+                assert_eq!(kept.map(|output| std::fs::read_to_string(output.path.as_ref().unwrap()).unwrap()).collect::<Vec<_>>(), (1..=goes).map(|n| format!("latents {n}")).collect::<Vec<_>>());
+                let result = ended.result.unwrap();
+                assert_eq!(result["seams"], serde_json::json!(ends[..goes - 1]), "{ending}");
+                assert_eq!(result["shot"]["segments"][1]["prompt"], "Step 2");
+                assert_eq!((ended.execution_ms, ended.retry.is_none()), (Some(goes as u64 * 100), true));
+                let short = ended.warnings.iter().find(|warning| warning.code == "shot_short").map(|warning| warning.message.as_str());
+                assert_eq!(short.is_some_and(|said| said.contains("24 s of the 60 s")), ending != "made", "{short:?}");
+                assert_eq!(short.is_some_and(|said| said.contains("rental shut down")), ending == "lost", "{short:?}");
+                assert!(ended.warnings.iter().any(|warning| warning.message == "A line is lost."), "{:?}", ended.warnings);
+                // Asked again, it's the whole shot again, in the words that were typed.
+                let row = store.run(run.as_str()).unwrap().unwrap();
+                assert_eq!(row.outcome.as_ref().unwrap().execution_ms, 100, "{ending}: what the next one is estimated by");
+                let again = super::asked(&row, &api.calcifer.prompt(&row).unwrap()).unwrap();
+                assert_eq!((&again.input["duration_s"], &again.input["prompt"]["text"]), (&serde_json::json!(60), &serde_json::json!("A fox runs through snow.")));
+                api.down().await.unwrap();
+            }
         });
     }
 

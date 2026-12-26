@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{Digest, RunId};
 
+pub mod goes;
 mod heard;
 pub use heard::{Heard, News};
 pub mod inspect;
@@ -97,6 +98,9 @@ pub struct SubmitRun {
     /// How its prompt was asked, where `spec` doesn't say.
     #[serde(default, skip_serializing_if = "AskedPrompt::is_empty")]
     pub prompt: AskedPrompt,
+    /// It's longer than its model makes in one go: `spec` is its first, and these are all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes: Option<Box<goes::Goes>>,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.

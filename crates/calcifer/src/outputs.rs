@@ -86,7 +86,8 @@ pub(crate) struct Exports {
     /// Each exporter's task: a lock stops it cleanly after its write batch in flight, leaving outputs owed (`cl-1374`).
     tasks: Mutex<HashMap<RunId, tokio::task::AbortHandle>>,
     /// Terminal remote runs whose artifacts Calcifer already marked saved (`POST /v1/outputs/saved`).
-    purged: Mutex<std::collections::HashSet<RunId>>,
+    /// By the id its machine knows the run by.
+    purged: Mutex<std::collections::HashSet<String>>,
 }
 
 /// What a run's results coming here are called, as its progress says them.
@@ -135,7 +136,7 @@ impl Calcifer {
         lock(&self.exports.arriving).retain(|id,_|!ids.contains(id.as_str()));
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
-        lock(&self.exports.purged).retain(|id| !ids.contains(id.as_str()));
+        lock(&self.exports.purged).retain(|id| !ids.contains(crate::store::calcifer_id(id)));
     }
 
     /// Starts an exporter for each run that owes one, then for each run whose outputs change.
@@ -483,19 +484,18 @@ impl Calcifer {
         if row.state != RunState::Settled {
             return;
         }
-        let Some(machine_name) = row.machine.as_deref() else {
-            return;
-        };
-        if machine_name == "local" {
-            return;
-        }
         let Ok(record) = self.record(&row) else {
             return;
         };
         let marks = saved_marks(&row, record);
-        if marks.is_empty() {
+        self.mark_saved(row, marks);
+    }
+
+    /// Tells the machine of `row` that `marks`, of its attempt now, are saved here: once for each attempt.
+    pub(super) fn mark_saved(&self, row: RunRow, marks: Vec<v1::SavedOutputMark>) {
+        let Some(machine_name) = row.machine.as_deref().filter(|name| *name != "local" && !marks.is_empty()) else {
             return;
-        }
+        };
         let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
             return;
         };
@@ -507,7 +507,7 @@ impl Calcifer {
             if marked.len() > 4096 {
                 marked.clear();
             }
-            if !marked.insert(id.clone()) {
+            if !marked.insert(row.sent_id().as_str().to_owned()) {
                 return;
             }
         }
@@ -555,7 +555,7 @@ impl Calcifer {
             if purged.len() > 4096 {
                 purged.clear();
             }
-            if !purged.insert(row.id.clone()) {
+            if !purged.insert(row.sent_id().as_str().to_owned()) {
                 return;
             }
         }
@@ -668,8 +668,9 @@ impl Calcifer {
         // Read by the id its machine knows this attempt by: a run sent again (moved, retried) is `<id>~<attempt>` there (cl-1116).
         let target = machine_client::OutputAt {
             run: run.sent_id(),
-            output: item.name.clone(),
-            index: item.index,
+            // What a go of a run of several left to go on from is its latents there.
+            output: if item.name == ::api::calcifer::goes::LATENTS { "latents".into() } else { item.name.clone() },
+            index: if item.name == ::api::calcifer::goes::LATENTS { 0 } else { item.index },
             member: String::new(),
         };
         let moved = Arc::new(AtomicU64::new(0));
@@ -967,7 +968,7 @@ pub(crate) struct OutputPath {
 pub(crate) fn saved_marks(row: &RunRow, record: ::api::calcifer::Run) -> Vec<v1::SavedOutputMark> {
     let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
     let here = |path: PathBuf| crate::project::vault::resolve_path(&path).is_ok_and(|path| path.exists());
-    let saved = record.output.into_iter().filter_map(|output| {
+    let saved = record.output.into_iter().filter(|output| output.name != ::api::calcifer::goes::LATENTS).filter_map(|output| {
         let digest = output.sha256?.to_string();
         (ephemeral || here(output.path?)).then(|| v1::SavedOutputMark { digest, run_id: row.sent_id().as_str().to_owned(), output: output.name })
     });

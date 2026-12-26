@@ -355,6 +355,9 @@ pub struct Tool {
     /// It takes a pickup, which Pick up from here fills: the frames one may land on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Snap>,
+    /// A video longer than its model makes in one go is one render of it, on the Canvas's timeline too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_length: bool,
     /// What a checkpoint dropped on its box goes on: the one model its function runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ToolModel>,
@@ -621,6 +624,7 @@ pub fn edit() -> Tool {
         installs: None,
         source: None,
         pickup: None,
+        any_length: false,
         model: None,
         models: vec![],
         native_rewriter: None,
@@ -747,6 +751,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         installs: None,
         source: None,
         pickup: None,
+        any_length: false,
         model: None,
         models: vec![],
         native_rewriter: None,
@@ -1187,6 +1192,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         source: None,
         fields,
         pickup: pickup(&callable.request),
+        any_length: callable.goes_on.is_some(),
         model: main_slot.map(|slot| {
             model_slot(&slot.param, slot, fallback_primary_param, has_full, has_edit_upsampler)
         }),
