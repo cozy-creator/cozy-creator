@@ -136,6 +136,17 @@ pub fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> strassen
     .map_err(|e| Error::Config(e.to_string()))
 }
 
+/// The vision encoder reads a picture at 1 MP at most, upstream's size, however large the VAE has it: every patch looks at every
+/// other one there, so four times as many cost up to sixteen times as much. Its states of a picture never reach the DiT, which puts
+/// the VAE's tokens in their places; only what the words after it saw does.
+fn qwen2_vlm_dims(width: u32, height: u32) -> (u32, u32) {
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    match calculate_qwen2_reference_dimensions(width, height) {
+        Ok(at_1mp) if area(at_1mp) < area((width, height)) => at_1mp,
+        _ => (width, height),
+    }
+}
+
 pub fn qwen_image_2_text_encode_request(
     prompt: impl Into<String>,
     references: Vec<TextEncodeRefMedia>,
@@ -1025,7 +1036,7 @@ async fn run_qwen2_entrypoint<'r>(
                 allow_outpaint_padding: interior_preserve,
                 allow_pixel_preserve: interior_preserve,
                 unpadded_outpaint_placement: false,
-                stage_vlm_media: true,
+                vlm_dims: Some(qwen2_vlm_dims),
             },
             |r, _| Ok((r.prep_width, r.prep_height)),
             |rgba, (w, h), r| {
@@ -1688,6 +1699,9 @@ mod tests {
             calculate_qwen2_reference_dimensions(1500, 2000).unwrap(),
             (896, 1184)
         );
+        for (picture, seen) in [((2048, 2048), (1024, 1024)), ((1792, 2400), (896, 1184)), ((896, 1184), (896, 1184)), ((640, 480), (640, 480))] {
+            assert_eq!(qwen2_vlm_dims(picture.0, picture.1), seen);
+        }
         assert!(
             pkg.prepare_invocation(
                 "generate",
@@ -2994,7 +3008,7 @@ mod tests {
                 allow_outpaint_padding: false,
                 allow_pixel_preserve: false,
                 unpadded_outpaint_placement: false,
-                stage_vlm_media: true,
+                vlm_dims: Some(qwen2_vlm_dims),
             },
             |_| Ok((ref0.prep_width, ref0.prep_height)),
             |rgba, (w, h)| {
@@ -3058,7 +3072,7 @@ mod tests {
                 allow_outpaint_padding: true,
                 allow_pixel_preserve: true,
                 unpadded_outpaint_placement: false,
-                stage_vlm_media: true,
+                vlm_dims: Some(qwen2_vlm_dims),
             },
             |_| Ok((128, 128)),
             |rgba, (w, h)| {

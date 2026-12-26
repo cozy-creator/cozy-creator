@@ -640,7 +640,8 @@ pub fn build_joint_layout_with_compressed_refs(
                     run_slots * QWEN2_IMG_TOKENS_PER_SLOT,
                     (rh as usize) * (rw as usize),
                 );
-                if vlm_tok != vae_tok {
+                // The vision encoder may have had the picture smaller: its slots only say where the VAE's tokens go.
+                if vlm_tok > vae_tok {
                     return Err(QwenImage2Error::Layout(format!(
                         "picture {}: image_pad_mask has {run_slots} slots ({vlm_tok} tokens), \
                          but VAE grid is {rh}×{rw} ({vae_tok} tokens)",
@@ -865,6 +866,23 @@ mod tests {
             .collect();
         assert_eq!(rust_map, canonical);
         assert_eq!(manifest.groups.len(), 1 + 32);
+    }
+
+    /// The prefix is the same as if the vision encoder had had it in the VAE's size: only where the last words lie in what it said moves.
+    #[test]
+    fn a_picture_that_the_vision_encoder_had_smaller_takes_the_vaes_place() {
+        let layout = |slots: usize| {
+            let pad = [vec![false; 2], vec![true; slots], vec![false; 3]].concat();
+            build_joint_layout(pad.len(), (4, 4), &[(8, 8)], Some(&pad), false, QWEN2_ROPE_AXES_DIMS)
+        };
+        let (small, full) = (layout(4).unwrap(), layout(16).unwrap());
+        assert_eq!(small.expanded_image_mask, full.expanded_image_mask);
+        assert_eq!(small.rope, full.rope);
+        let picture = PrefixScatterRun::ReferenceImage { src_start: 0, len: 64 };
+        let words = |src_start, len| PrefixScatterRun::Text { src_start, len };
+        assert_eq!(small.prefix_runs, [words(0, 2), picture, words(6, 3)]);
+        assert_eq!(full.prefix_runs, [words(0, 2), picture, words(18, 3)]);
+        assert!(layout(17).is_err());
     }
 
     #[test]

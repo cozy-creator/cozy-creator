@@ -115,7 +115,7 @@ fn klein_ref_prep_policy(
         allow_outpaint_padding: allow_interior_preserve,
         allow_pixel_preserve: allow_interior_preserve,
         unpadded_outpaint_placement: !allow_interior_preserve,
-        stage_vlm_media: false,
+        vlm_dims: None,
     }
 }
 

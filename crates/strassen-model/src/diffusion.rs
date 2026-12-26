@@ -20,7 +20,7 @@ use strassen_media::edit_frame::{
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
-use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
+use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8, resize_lanczos3_rgb8};
 
 use crate::ctx::InvocationEnv;
 use crate::error::{ModelError, Result};
@@ -1078,7 +1078,8 @@ pub struct ImageRefPrepPolicy<'a> {
     /// `(layout.width, layout.height)` and emit `primary_ref_rope_offset = Some((tok_y, tok_x))`
     /// with ZERO padded margin pixels (`cr-665`).
     pub unpadded_outpaint_placement: bool,
-    pub stage_vlm_media: bool,
+    /// The size in which a picture goes to the vision encoder, by its size for the VAE. None: it doesn't go there.
+    pub vlm_dims: Option<fn(u32, u32) -> (u32, u32)>,
 }
 
 /// Prepared RGBA8 image reference with optional VLM RGB8 buffer and outpaint tracking.
@@ -1146,7 +1147,8 @@ where
                             detail,
                         })?;
                 let vlm_rgb = policy
-                    .stage_vlm_media
+                    .vlm_dims
+                    .is_some()
                     .then(|| composite_rgba8_over_white(&vae_rgba));
                 let (width, height) = placement.dst_dims();
                 return Ok(PreparedImageRefRgba {
@@ -1171,7 +1173,7 @@ where
             let (vae_rgba, vlm_rgb, width, height) = prep_standard(&ov_rgba, (ov_w, ov_h))?;
             return Ok(PreparedImageRefRgba {
                 rgba: vae_rgba,
-                vlm_rgb: if policy.stage_vlm_media { vlm_rgb } else { None },
+                vlm_rgb: vlm_rgb.filter(|_| policy.vlm_dims.is_some()),
                 width,
                 height,
                 outpaint_mask: None,
@@ -1193,14 +1195,14 @@ where
             .then(|| overlap_patches(framed.overlap_rect, policy.patch_px))
             .flatten();
         return Ok(PreparedImageRefRgba {
-            rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
+            rgba: framed.vae_rgba, vlm_rgb: policy.vlm_dims.map(|_| framed.vlm_rgb),
             width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
             overlap_tok_rect, primary_ref_rope_offset: None, edit_source,
         });
     }
     let (vae_rgba, vlm_rgb, width, height) = prep_standard(rgba, src_dims)?;
     Ok(PreparedImageRefRgba {
-        rgba: vae_rgba, vlm_rgb: if policy.stage_vlm_media { vlm_rgb } else { None },
+        rgba: vae_rgba, vlm_rgb: vlm_rgb.filter(|_| policy.vlm_dims.is_some()),
         width, height, outpaint_mask: None, overlap_tok_rect: None, primary_ref_rope_offset: None, edit_source: None,
     })
 }
@@ -1222,7 +1224,7 @@ where
         Vec::with_capacity(n),
         Vec::with_capacity(n),
     );
-    let mut vlm_media = Vec::with_capacity(if policy.stage_vlm_media { n } else { 0 });
+    let mut vlm_media = Vec::with_capacity(if policy.vlm_dims.is_some() { n } else { 0 });
     let (mut outpaint_mask, mut overlap_tok_rect, mut primary_ref_rope_offset, mut edit_source) =
         (None, None, None, None);
 
@@ -1242,8 +1244,15 @@ where
             primary_ref_rope_offset = prepared.primary_ref_rope_offset;
         }
         if prepared.edit_source.is_some() { edit_source = prepared.edit_source; }
-        if let Some(vlm_rgb) = prepared.vlm_rgb {
-            let vlm_img = req.stage_host_image(strassen::prelude::HostImage::from_rgb8(prepared.width, prepared.height, vlm_rgb)?)?;
+        if let Some((mut vlm_rgb, dims)) = prepared.vlm_rgb.zip(policy.vlm_dims) {
+            let from = (prepared.width, prepared.height);
+            let (w, h) = dims(from.0, from.1);
+            if (w, h) != from {
+                let [fw, fh, tw, th] = [from.0, from.1, w, h].map(|side| side as usize);
+                vlm_rgb = resize_lanczos3_rgb8(&vlm_rgb, fw, fh, tw, th, RoundingMode::TiesToEven)
+                    .map_err(|e| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::vlm_picture", policy.op_prefix), detail: e.to_string() })?;
+            }
+            let vlm_img = req.stage_host_image(strassen::prelude::HostImage::from_rgb8(w, h, vlm_rgb)?)?;
             vlm_media.push(strassen::prelude::Media::Image(vlm_img));
         }
         let (grid_h, grid_w) = (prepared.height / p, prepared.width / p);
