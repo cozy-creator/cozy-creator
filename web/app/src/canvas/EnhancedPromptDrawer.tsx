@@ -239,7 +239,7 @@ export function EnhancedPromptDrawer({
 /** What the rewriter read from the prompt, what it chose by itself, and what's set by hand, which one click gives back to it. */
 function ReadSettings({ settings, reading, set }: { settings: Setting[]; reading?: "now" | "later" | "failed"; set: (field: string, value: unknown) => void }) {
   const by = (who: Setting["by"]) => settings.filter((setting) => setting.by === who)
-  const usual = by("default")
+  const usual = by("default").filter(({ value }) => value !== false)
   const groups = ([["From your words", "words"], ["Chosen", "rewriter"], ["By hand", "person"]] as const).map(([label, who]) => ({ label, held: by(who) })).filter(({ held }) => held.length)
   if (!reading && !groups.length) return null
   return (
