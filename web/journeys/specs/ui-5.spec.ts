@@ -476,6 +476,9 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
 
     let want = ["one 90", "two 90"]
     await open()
+    page.on("request", (asked) => { if (asked.method() === "POST" && /runs|render/.test(asked.url())) console.log(`RAIL asked ${asked.url().replace(/.*\/v1/, "")} ${asked.postData()?.slice(0, 200)}`) })
+    const t0 = Date.now(), came = await page.locator(".here-side").waitFor({ timeout: 12_000 }).then(() => true, () => false)
+    console.log(`RAIL without a change: ${came} after ${Date.now() - t0}`)
     for (const when of ["coming", "there"]) {
       for (const [does, change] of Object.entries(changes)) {
         const name = `${does}_${when}`
@@ -502,6 +505,11 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
       await open()
       await expect.poll(shown, { message: `opened again after "${when}"` }).toEqual(want)
     }
+    const rail = (await page.locator(".here-side").boundingBox())!, onRail = picture("on_rail")
+    for (const type of ["dragEnter", "dragOver", "drop"] as const)
+      await files.send("Input.dispatchDragEvent", { type, x: rail.x + rail.width / 2, y: rail.y + rail.height * 0.8, data: { items: [], files: [onRail], dragOperationsMask: 1 } })
+    await page.waitForTimeout(3000)
+    console.log(`RAIL let go on it: clips ${JSON.stringify(clips())}, shown ${JSON.stringify(await shown())}, boxes ${(saved("") as Array<{ name: string }>).map(({ name }) => name).join(" ")}`)
     health.assertClean("UI-5 clips")
   } finally {
     proj.cleanup()
