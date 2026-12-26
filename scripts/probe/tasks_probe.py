@@ -29,6 +29,6 @@ short = json.loads((F / "tasks.json").read_text()); short["tasks"] = short["task
 script("tasks.py", h.dir, "journeys/small", T / "shown-out", G, "10"); shown = json.loads((T / "shown-out/shown.json").read_text()) if (T / "shown-out/shown.json").exists() else {}
 check("what the functions say is kept", len(shown.get("explain_tool", {})) > 5 and "picture_1" in shown["main"]["list_boxes"], str(shown)[:800]); say(str(shown.get("main"))[:3000])
 check("a new chat's first word", script("first.py", h.dir, "journeys/small", T / "first-out", "2").returncode == 0)
-o = script("diary.py", h.dir, p.dir, "journeys/small", T / "diary-out", "1"); told = json.loads((T / "diary-out/diary.json").read_text()) if (T / "diary-out/diary.json").exists() else {}
+o = script("diary.py", h.dir, p.dir, "journeys/small", T / "diary-out", "1", "500"); told = json.loads((T / "diary-out/diary.json").read_text()) if (T / "diary-out/diary.json").exists() else {}
 check("the diary is summed up", o.returncode == 0 and any(one["summary"] for one in told.get("questions", [])), [one["title"] for one in told.get("questions", [])])
 finish()

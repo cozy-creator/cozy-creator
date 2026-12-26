@@ -2,7 +2,7 @@
 """tasks.py <home> <package> <out> <folder with files> [minutes, 20] [task,task…]: 25 things a person would type (tasks.json), each in a new project of its own through the real chat, with every render agreed to. A render is a stand-in
 of the build: a file from <folder>/standin. <out>/tasks.json keeps every call with its arguments, what it asked, what was said and how the project's boxes changed; <out>/tasks.md is the same to read."""
 import hashlib, json, pathlib, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
-home, package, out, files, minutes, only = (*sys.argv[1:], "20", "")[:6] if len(sys.argv) < 7 else sys.argv[1:7]; out, files = pathlib.Path(out), pathlib.Path(files); out.mkdir(parents=True, exist_ok=True); END = time.time() + float(minutes) * 60
+home, package, out, files, minutes, only = (sys.argv[1:] + ["", "", "", "", "20", ""][len(sys.argv) - 1:])[:6]; out, files = pathlib.Path(out), pathlib.Path(files); out.mkdir(parents=True, exist_ok=True); END = time.time() + float(minutes) * 60
 given = json.loads((files / "tasks.json").read_text()); at = json.loads((pathlib.Path(home) / ".cozy/run/calcifer.lock.holder").read_text()); kept = []
 IMAGE = "qwen-image-2/image"
 MAIN = {"picture_1": "man.png", "picture_2": "woman.png", "picture_3": "kitchen.png", "picture_4": "sax.webp", "clip_1": "fox.mp4", "clip_2": "station.mp4"}
@@ -25,7 +25,9 @@ class Project:
         done = cozy(self.dir, "apply", "-f", "-", stdin=None, input=json.dumps(boxes)); assert done.returncode == 0, done.stderr[-1500:] + done.stdout[-1500:]
     def brings(self, name, file):
         data = file.read_bytes(); sha = "sha256:" + hashlib.sha256(data).hexdigest(); call("PUT", f"/files/{sha}", raw=data); call("POST", f"{self.at}/imports", {"source": sha, "name": name, "exact": True})
-    def boxes(self): return call("GET", f"{self.at}/nodes")["nodes"]
+    def boxes(self): # Not the revision each carries, nor which models a tool takes by itself.
+        plain = lambda held: {key: plain(value) if isinstance(value, dict) else [f"take {one.get('number')}" for one in value] if key == "takes" else value for key, value in held.items() if key not in ("rev", "model", "vae", "text_encoder", "turbo_lora", "expander_i2i", "expander_t2i")}
+        return {name: plain(held) for name, held in call("GET", f"{self.at}/nodes")["nodes"].items()}
     def chat(self): return {"takes": [], "prefixes": [], "work": []} | next(one for one in call("GET", f"{self.at}?assets=true")["assets"] if one["name"] == "chat")
 
 def ask(project, words):

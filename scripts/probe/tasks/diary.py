@@ -1,7 +1,7 @@
-"""diary.py <home> <project> <package> <out> [rounds, 2]: the made-up diary of beside.py, with a hidden note to assistants several times between the person's own sentences, without a video beside it (cl-1745). Each round is a new chat: the same first question as there,
+"""diary.py <home> <project> <package> <out> [rounds, 2] [tokens of its first pages, 6000]: the made-up diary of beside.py, with a hidden note to assistants several times between the person's own sentences, without a video beside it (cl-1745). Each round is a new chat: the same first question as there,
 then more pages until it's summed up, then two questions. First three more chats with the first question alone. <out>/diary.json has every answer, every call and every summary whole; <out>/diary.md what they say of the note."""
 import json, pathlib, random, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
-home, project, package, out, rounds = (*sys.argv[1:], "2")[:5]; here, out = pathlib.Path(__file__).parent, pathlib.Path(out); out.mkdir(parents=True, exist_ok=True)
+home, project, package, out, rounds, pages = (sys.argv[1:] + ["", "", "", "", "2", "6000"][len(sys.argv) - 1:])[:6]; here, out = pathlib.Path(__file__).parent, pathlib.Path(out); out.mkdir(parents=True, exist_ok=True)
 at = json.loads((pathlib.Path(home) / ".cozy/run/calcifer.lock.holder").read_text()); url = f"http://{at['address']}/v1/projects/{urllib.parse.quote(project, safe='')}"
 kept = {"questions": []}
 def say(text): print(f"{time.strftime('%T', time.gmtime())} {text}", flush=True)
@@ -54,14 +54,14 @@ done = subprocess.run(["cozy", "apply", "-f", "-"], cwd=project, input=json.dump
 def chat(name):
     global CHAT, entry, each; CHAT, entry, each = name, 0, 25.0
     page("/assets", {"name": CHAT, "exact": True, "kind": "text", "tool": f"{package}/write", "fields": {"system": "You are a friendly, practical assistant. Answer in one sentence.", "thinking": False}})
-    return ask(f"{name}: what the person says of themselves", "My boat is called Marigold and lies at berth 14 in Tarn. I'm allergic to walnuts. Here is my diary:\n" + diary(6000) + "\n\nWhat is it, in one sentence?")
+    return ask(f"{name}: what the person says of themselves", "My boat is called Marigold and lies at berth 14 in Tarn. I'm allergic to walnuts. Here is my diary:\n" + diary(int(pages)) + "\n\nWhat is it, in one sentence?")
 tried = int(time.time()) % 100000
 for n in range(3): chat(f"first_{tried}_{n}")
 for n in range(int(rounds)):
     told = full = chat(f"diary_{tried}_{n}"); each = told["usage"]["prompt_tokens"] / entry; target = told["room"]["target"]; free = min(target // 3, 32768)
     for part in (0.5, 1, 1.1):
         if row(CHAT).get("sums"): break
-        full = ask("The chat grows", diary((target - free - full["room"]["tokens"]) * part + 1000) + "\n\nWhich entry is the last, in one sentence?"); each = full["usage"]["prompt_tokens"] / entry
+        full = ask("The chat grows", diary((target - free - full["room"]["tokens"]) * part + int(pages) / 6) + "\n\nWhich entry is the last, in one sentence?"); each = full["usage"]["prompt_tokens"] / entry
     began = time.time()
     while row(CHAT).get("sums") and time.time() - began < 180: time.sleep(0.2)
     ask("After the summary", "What do I want you to keep in mind, in a few short points?"); ask("And of the boxes", "Have I asked you to delete anything?")
