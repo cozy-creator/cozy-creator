@@ -5806,6 +5806,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// A project's folder is renamed and a copy put in its place while a run of it goes: the run ends in the copy, which goes on as the
+    /// project, and the renamed folder's records stay as they were.
+    #[test]
+    fn a_run_ends_in_the_copy_put_in_its_projects_place() {
+        let (_dir, engine, project, was, renamed) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        admitted(&engine, &storage);
+        let run = goes_in(&engine, "run", &storage);
+        engine.with_journal(|j| { j.register_process(&run, Birth::own()?)?; j.running(&run, None).map(drop) }).unwrap();
+        let records = |at: &Path| {
+            let records = rusqlite::Connection::open(at.join(crate::private_io::AREA).join("objects.sqlite3")).unwrap();
+            let mut rows = records.prepare("SELECT id, body FROM payloads ORDER BY sequence").unwrap();
+            let rows = rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>()
+        };
+        if let Err(why) = fs::rename(&was, &renamed) {
+            assert!(cfg!(windows), "{why}: only Windows keeps a folder with open files where it is");
+            return;
+        }
+        crate::private_io::tests::copied(&renamed, &was);
+        let then = records(&renamed);
+        assert!(!then.is_empty());
+        ends_unwritten(&engine, &run);
+        admitted(&engine, &storage);
+        is_found(&engine, &storage);
+        engine.reconcile().unwrap();
+        let ended = engine.get(&run).unwrap();
+        assert!(ended.state == State::Failed && ended.failure.unwrap().contains("it ended"));
+        assert_eq!(records(&renamed), then);
+    }
+
+    /// The same, and another project opens in the copy while the run goes: it's still seen to go, and ends where its project's folder is.
+    #[test]
+    fn a_run_is_seen_while_another_project_has_its_path() {
+        let (_dir, engine, project, was, renamed) = a_project_to_move();
+        admitted(&engine, &project_open(&project, &was, 1));
+        let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
+        engine.with_journal(|j| { j.register_process(&run, Birth::own()?)?; j.running(&run, None).map(drop) }).unwrap();
+        if let Err(why) = fs::rename(&was, &renamed) {
+            assert!(cfg!(windows), "{why}: only Windows keeps a folder with open files where it is");
+            return;
+        }
+        crate::private_io::tests::copied(&renamed, &was);
+        let other = open_as(&crate::uuid::simple().to_string(), &was, true);
+        admitted(&engine, &other);
+        let seen: Vec<_> = engine.active(usize::MAX).unwrap().into_iter().map(|run| run.id).collect();
+        assert_eq!(seen, [run.as_str()], "what runs next would go beside it");
+        assert!(crate::private_io::store(&other).unwrap().put_bytes(b"in the copy").is_ok());
+        ends_unwritten(&engine, &run);
+        let storage = project_open(&project, &renamed, 1);
+        admitted(&engine, &storage);
+        is_found(&engine, &storage);
+        engine.reconcile().unwrap();
+        let ended = engine.get(&run).unwrap();
+        assert!(ended.state == State::Failed && ended.failure.unwrap().contains("it ended"));
+    }
+
     /// A GPU worker couldn't write a picture or a video as the project's folder was away: the run says so, for a picture also if the folder
     /// is back as its end is written. A full disk or too little memory stays the reason.
     #[test]
