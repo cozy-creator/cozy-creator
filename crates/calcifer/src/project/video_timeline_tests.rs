@@ -67,7 +67,7 @@ fn an_encrypted_projects_interval_becomes_a_take_of_its_film() {
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::copy(&interval, &dest).unwrap();
         let landed = Landed { run_id: &run.id, run: run.number, target: &run.target, output: "video", index: 0, digest: &digest, measured: None };
-        let (kept, _) = super::landed(&project.root, &landed, &dest).unwrap();
+        let (kept, ..) = super::landed(&project.root, &landed, &dest).unwrap();
         store.exported(id, "video", 0, 1, &kept.unwrap(), Default::default()).unwrap();
         let ended = api.calcifer.record(&store.run(id).unwrap().unwrap()).unwrap();
         api.calcifer.publish(&run.id, vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }]);
@@ -223,9 +223,9 @@ fn what_builds_on_a_shot_waits_for_all_of_it() {
         let dest = root.path().join("1-video.mp4");
         std::fs::write(&dest, bytes).unwrap();
         let landed = Landed { run_id: &run.id, run: run.number, target: &run.target, output: "video", index: 0, digest: &digest, measured: None };
-        let (kept, _) = super::landed(&project.root, &landed, &dest).unwrap();
+        let (kept, ..) = super::landed(&project.root, &landed, &dest).unwrap();
         let film = store.output(id, api::calcifer::goes::FILM, 0).unwrap().unwrap();
-        store.exported(id, api::calcifer::goes::FILM, 0, film.rev, &kept, Default::default()).unwrap();
+        store.exported(id, api::calcifer::goes::FILM, 0, film.rev, &kept.unwrap(), Default::default()).unwrap();
         for (run, event) in store.requeue_machine("rental", "rental shut down", &|_| None).unwrap() {
             api.calcifer.publish(&run, vec![event]);
             api.calcifer.wake(&run);

@@ -408,7 +408,7 @@ async fn a_moved_project_sends_nothing_more_from_where_it_was() {
     let on = On::Machine("rental".into());
     let run = SubmitRun {
         project: Some(was.id.clone()), on: on.clone(), hub: String::new(), kind: ::api::calcifer::Kind::Call, target: "minimax-h3/generate".into(), spec: Default::default(),
-        inputs: vec![], held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(),
+        inputs: vec![], held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(), goes: None,
     };
     let together = host::Host::for_project(&api, &was.id).together(&was, on);
     let [ready, other] = [(); 2].map(|()| together.member());

@@ -1312,8 +1312,7 @@ pub(crate) trait RunJournal {
     /// The machines' runs not yet settled that their machines haven't begun (cl-1082): a vault's maximum doesn't wait for them.
     fn unsettled_unstarted(&self) -> Result<Vec<RunId>> {
         self.journal_read(|conn| {
-            // A retried attempt (re-queued with `started_at` cleared) counts as begun: its earlier attempt may have.
-            let mut statement = conn.prepare("SELECT id FROM runs WHERE state <> 'settled' AND kind <> 'here' AND started_at IS NULL AND attempt <= 1 AND (?1 IS NULL OR owner=?1) ORDER BY +number")?;
+            let mut statement = conn.prepare(&format!("SELECT id FROM runs WHERE state <> 'settled' AND kind <> 'here' AND {UNBEGUN} AND (?1 IS NULL OR owner=?1) ORDER BY +number"))?;
             let ids = statement
                 .query_map([self.journal_owner_id()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1621,10 +1620,6 @@ pub(crate) trait RunJournal {
                     for product in &outcome.outputs {
                         events.extend(put_output(tx, &row, product)?);
                     }
-                    if locking(tx, id)? {
-                        events.extend(end(tx, id, Status::Canceled, None)?);
-                        return Ok(events);
-                    }
                     tx.execute(
                         "UPDATE runs SET state = 'queued', cursor = 0, machine_number = NULL, machine_state = NULL,
                              accepted_at = CASE WHEN ?2 THEN accepted_at END, started_at = CASE WHEN ?2 THEN started_at END WHERE id = ?1",
@@ -1781,8 +1776,7 @@ pub(crate) trait RunJournal {
     /// there orphaned. Each a guarded statement in this one transaction: a run its machine began meanwhile is left alone.
     fn end_unstarted(&self, id: &str) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
-            const UNBEGUN: &str = "started_at IS NULL AND attempt <= 1 AND cancel_requested = 0";
-            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state = 'queued' AND {UNBEGUN}"), [id])? == 1 {
+            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state = 'queued' AND cancel_requested = 0 AND {UNBEGUN}"), [id])? == 1 {
                 let reason = Reason {
                     code: "vault_locked".into(),
                     message: "the project locked at its deadline before the run's machine began it".into(),
@@ -1791,7 +1785,7 @@ pub(crate) trait RunJournal {
                 };
                 return end(tx, id, Status::Failed, Some(reason));
             }
-            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state IN ('sent', 'accepted') AND {UNBEGUN}"), [id])? == 1 {
+            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state IN ('sent', 'accepted') AND cancel_requested = 0 AND {UNBEGUN}"), [id])? == 1 {
                 return Ok(vec![lifecycle(tx, id)?]);
             }
             Ok(vec![])
@@ -3249,8 +3243,8 @@ fn cancel_saying(tx: &Transaction, id: &str, why: &str) -> Result<Vec<Event>> {
         _ if row.cancel_requested => Ok(vec![]),
         State::Queued => {
             tx.execute("UPDATE runs SET cancel_requested = 1 WHERE id = ?1", [id])?;
-            // Its last go is made and on its way here: it ends with that (`went_home`), unless its project locks.
-            if why != LOCKED && tx.query_row("SELECT EXISTS(SELECT 1 FROM outputs WHERE run = ?1 AND name = ?2 AND failed_rev IS NOT rev)", [id, FILM], |r| r.get(0))? {
+            // Its last go is made and on its way here: it ends with that (`went_home`).
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM outputs WHERE run = ?1 AND name = ?2 AND failed_rev IS NOT rev)", [id, FILM], |r| r.get(0))? {
                 return Ok(vec![lifecycle(tx, id)?]);
             }
             let reason = Reason { code: "canceled".into(), message: why.into(), ..Default::default() };
@@ -3714,6 +3708,10 @@ fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
 fn tries(row: &RunRow, prompt: Option<&runs::Prompt>) -> u32 {
     prompt.and_then(|prompt| prompt.goes.as_ref()).map_or(row.attempt.max(1), |goes| goes.tries(row.attempt))
 }
+
+/// A run no machine has begun. One sent again (`started_at` is cleared) counts as begun, as its earlier attempt may have, and so does one that
+/// made something: the first of several goes, say, whose next is still to be sent.
+const UNBEGUN: &str = "started_at IS NULL AND attempt <= 1 AND NOT EXISTS (SELECT 1 FROM outputs WHERE outputs.run = runs.id)";
 
 /// Whether run `id` ends because its project locks.
 fn locking(tx: &Transaction, id: &str) -> Result<bool> {

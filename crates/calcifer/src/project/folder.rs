@@ -3144,10 +3144,10 @@ impl Folder {
 
     /// What a run landed at `dest`, of `digest`, kept in `files/` by hash: a hard link where the filesystem allows. In this order: what's
     /// `measured` of it in project.db, its file in `files/`, then its row as here and its run's listing, in place of what an earlier revision
-    /// of that output was, which goes if nothing else names it. So a file here is a file measured.
+    /// of that output was, which it answers: that goes (`drop_unused`) once its run's record names the new one. So a file here is a file measured.
     /// Unsupported folders are refused before their files are changed; a current project's write
     /// contention can still leave a measured file awaiting its listing. No path: nobody claims it, and it isn't kept.
-    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Option<Error>), Error> {
+    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Vec<String>, Option<Error>), Error> {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
@@ -3156,7 +3156,7 @@ impl Folder {
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
-            return Ok((None, None));
+            return Ok((None, vec![], None));
         }
         let (path, old, unlisted) = {
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
@@ -3238,10 +3238,7 @@ impl Folder {
             };
             (at, old.into_inner(), listed.err())
         };
-        if unlisted.is_none() {
-            self.drop_unused(&old)?;
-        }
-        Ok((Some(path), unlisted))
+        Ok((Some(path), if unlisted.is_none() { old } else { vec![] }, unlisted))
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
@@ -4314,7 +4311,7 @@ mod audit_tests {
             to
         };
         let before = copied("before.db");
-        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().1.is_none());
+        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().2.is_none());
         let after = copied("after.db");
         let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
         assert!(newer(&after, &before) && !newer(&before, &after));

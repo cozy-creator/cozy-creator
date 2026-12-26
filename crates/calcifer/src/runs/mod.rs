@@ -2937,23 +2937,37 @@ pub(crate) mod tests {
         });
     }
 
-    /// Stopped while a finished segment is still coming here, the run ends once it's here, and with it.
+    /// Stopped while a finished segment is still coming here, by whatever stops it, the run ends once it's here, and with it. It has begun
+    /// from its first segment on, also while the next is still to be sent.
     #[test]
     fn a_stop_while_a_film_comes_here_waits_for_it() {
+        use crate::store::RunJournal as _;
         deep(async {
-            let dir = tempfile::tempdir().unwrap();
-            let shot = Shooting::begun(dir.path(), false).await;
-            shot.makes(1, &shot.sent(1, 1).await, &[]);
-            shot.makes(2, &shot.sent(2, 2).await, &["video"]);
-            shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
-            shot.api.calcifer.cancel(&shot.run).unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let row = shot.row();
-            assert_eq!((row.state, row.cancel_requested), (crate::store::State::Queued, true));
-            shot.arrive();
-            let ended = shot.ended(2, &[1, 2]).await;
-            assert!(!said_short(&ended).contains("ended there"), "{}", said_short(&ended));
-            shot.api.down().await.unwrap();
+            for last in [1, 2] {
+                for asked in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let shot = Shooting::begun(dir.path(), false).await;
+                    for n in 1..=last {
+                        shot.makes(n, &shot.sent(n, n as u32).await, if n == last { &["video"] } else { &[] });
+                    }
+                    shot.here(::api::calcifer::goes::LATENTS, last, &format!("latents {last}")).await;
+                    assert!(!shot.store().unsettled_unstarted().unwrap().contains(&shot.run));
+                    if asked {
+                        shot.api.calcifer.cancel(&shot.run).unwrap();
+                    } else {
+                        let events = shot.store().cancel_for_lock(shot.run.as_str()).unwrap();
+                        shot.api.calcifer.publish(&shot.run, events);
+                        shot.api.calcifer.wake(&shot.run);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let row = shot.row();
+                    assert_eq!((row.state, row.cancel_requested), (crate::store::State::Queued, true));
+                    shot.arrive();
+                    let ended = shot.ended(last, &(1..=last).collect::<Vec<_>>()).await;
+                    assert!(!said_short(&ended).contains("ended there"), "{}", said_short(&ended));
+                    shot.api.down().await.unwrap();
+                }
+            }
         });
     }
 

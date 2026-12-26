@@ -969,13 +969,13 @@ impl Calcifer {
             }
             let (id, name, index, rev) = (run.id.as_str(), &item.name, item.index, item.rev);
             let project_began = Instant::now();
-            let mut unlisted = None;
+            let (mut unlisted, mut replaced) = (None, vec![]);
             let kept = match crate::project::of_landing(&run.out_dir).filter(|_| item.media_type != tree::MEDIA) {
                 Some(project) => {
                     let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: called(name), index, digest: &item.digest, measured };
                     match crate::project::landed(project, &made, dest) {
-                        Ok((kept, said)) => {
-                            unlisted = said;
+                        Ok((kept, earlier, said)) => {
+                            (unlisted, replaced) = (said, earlier);
                             kept
                         }
                         // The file stands where it landed if `files/` itself can't take it.
@@ -1012,6 +1012,9 @@ impl Calcifer {
             if let Some(said) = unlisted {
                 export_warning(run, &said);
                 events.extend(self.with_run_store(id, |store| store.warned(id, &::api::calcifer::Warning { code: "output_unlisted".to_owned(), message: said }))?);
+            }
+            if let Some(Err(why)) = crate::project::of_landing(&run.out_dir).map(|project| crate::project::drop_replaced(project, &replaced)) {
+                export_warning(run, format_args!("an earlier {name} stays in files/: {}", why.code));
             }
             let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
             let publish_began = Instant::now();

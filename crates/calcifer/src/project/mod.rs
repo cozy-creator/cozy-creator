@@ -1271,9 +1271,9 @@ pub(crate) fn measured(tools: &FsPath, path: &FsPath, media_type: &str) -> Optio
 }
 
 /// A run's output, landed at `dest`, kept in its project's `files/` and listed there. An operation's run takes its files off the
-/// list when it lands them on its version. Answers the file's path, none if nobody claims it and it's gone, and what to say if its project
-/// couldn't list it.
-pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(Option<PathBuf>, Option<String>), String> {
+/// list when it lands them on its version. Answers the file's path, none if nobody claims it and it's gone, what it took the place of
+/// (`drop_replaced`), and what to say if its project couldn't list it.
+pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(Option<PathBuf>, Vec<String>, Option<String>), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     let project = physical.as_path();
     let output = match made.index {
@@ -1283,11 +1283,17 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
     let row = folder::RunFile { run: made.run, run_id: Some(made.run_id.clone()), function: made.target.to_owned(), output, sha256: made.digest.to_owned(), ..Default::default() };
     let folder = Folder::at(project);
     let take = folder.take_run(made.run_id);
-    let (kept, unlisted) = folder.adopt(dest, made.digest, row, made.measured, take).map_err(|e| e.into_message())?;
+    let (kept, replaced, unlisted) = folder.adopt(dest, made.digest, row, made.measured, take).map_err(|e| e.into_message())?;
     // The file is in `files/` now, or nobody claims it. An output that grows reads its next revision whole, with nothing here to extend.
     let _ = std::fs::remove_file(dest);
     let said = unlisted.map(|why| format!("{} is saved in files/, but Cozy couldn't add it to the project: {}.", made.output, inner(&why.message)));
-    Ok((kept, said))
+    Ok((kept, replaced, said))
+}
+
+/// The files a landed one took the place of go, if nothing else names them, once their run's record names the new one.
+pub(crate) fn drop_replaced(project: &FsPath, replaced: &[String]) -> Result<(), Error> {
+    if replaced.is_empty() { return Ok(()) }
+    Folder::at(&vault::resolve_path(project)?).drop_unused(replaced)
 }
 
 /// An output its machine keeps, in its project's lock.
@@ -8356,7 +8362,7 @@ impl Walk {
         }
         crate::events::project_settled(&self.folder().dir);
         chat_line::go_on(&self.host.api(), &self.project);
-        let short = short.map(|(why, run)| Error::new(Kind::Unavailable, api::calcifer::goes::SHORT, format!("{}: {why}", name.as_deref().unwrap_or_default())).next(format!("cozy run retry {run}")));
+        let short = short.map(|(why, run)| Error::new(Kind::Unavailable, api::calcifer::goes::SHORT, format!("{}: {why} Retry makes the whole shot again.", name.as_deref().unwrap_or_default())).next(format!("cozy run retry {run}")));
         Followed { key, name, inputs, run: run_number.filter(|run| *run > 0), landed, short }
     }
 

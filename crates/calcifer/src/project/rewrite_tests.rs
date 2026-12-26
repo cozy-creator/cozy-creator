@@ -897,7 +897,7 @@ fn rewritten_takes_go_together() {
         let on = On::Machine("rental".into());
         let run = SubmitRun {
             project: Some(project.id.clone()), on: on.clone(), hub: String::new(), kind: api::calcifer::Kind::Call, target: TOOL.into(), spec: v1::RunSpec::default(), inputs: vec![],
-            held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(),
+            held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(), goes: None,
         };
         let together = Host::for_project(&api, &project.id).together(&project, on);
         let [first, second, third, fourth, stopped] = [(); 5].map(|()| together.member());
