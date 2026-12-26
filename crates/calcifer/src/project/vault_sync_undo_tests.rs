@@ -665,6 +665,52 @@ async fn two_computers_change_the_photos_of_a_character() {
     }
 }
 
+/// A photo is added, and the next edit puts another one in its place. Of the first edit nothing is left to take back, and Undo says so, for
+/// photos with pins and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_a_photo_that_is_gone_already_does_nothing() {
+    let hero = |photos: &[&str]| {
+        let pins: Vec<_> = photos.iter().map(|photo| if photo.contains('.') { json!({"sha256": format!("sha256:{}", "a".repeat(64))}) } else { Value::Null }).collect();
+        json!({"raws": photos, "rawPins": pins, "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]})
+    };
+    for [first, added, other] in [["<a>", "<x>", "<b>"], ["<a.1>", "<x.1>", "<b.1>"]] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.added("hero", "", json!({"node_kind": "image", "character": hero(&[first])}).as_object().unwrap()).unwrap();
+        });
+        let a = calcifer(&f, "ca", &f.a).await;
+        let mut edits = vec![];
+        for photos in [[first, added], [first, other]] {
+            let (status, said) = ask("PATCH", &a, "assets/hero", json!({"fields": {"character": hero(&photos)}})).await;
+            assert_eq!(status, 200, "{said}");
+            edits.push(history(&a).await.undo);
+        }
+        let (status, said) = ask("POST", &a, "history/undo", json!({"entry": edits[0]})).await;
+        assert!(status == 409 && said.contains("hero's character changed since"), "{status}: {said}");
+        assert_eq!(history(&a).await.undo, edits[1]);
+    }
+}
+
+/// Only the document keeps pins by photo: what a client sends so goes past the check of `rawPins`, and isn't taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_sends_no_pins_by_photo() {
+    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        written.added("hero", "", json!({"node_kind": "image", "character": {"raws": ["<n1.1>"], "looks": looks}}).as_object().unwrap()).unwrap();
+    });
+    let a = calcifer(&f, "ca", &f.a).await;
+    let mut sent = json!({"raws": ["<n1.1>"], "pins": {"<n1.1>": {"sha256": "nonsense"}}, "looks": looks});
+    for _ in 0..2 {
+        let (status, said) = ask("PATCH", &a, "assets/hero", json!({"fields": {"character": sent}})).await;
+        assert_eq!(status, 200, "{said}");
+        sent = names::opened(&a.1).written.get("hero").unwrap().get("character").cloned().unwrap();
+        assert_eq!(sent, json!({"raws": ["<n1.1>"], "looks": looks}));
+    }
+}
+
 /// Each computer adds a box of the same name and a photo of its own one to a Character, and one of the boxes is called anew as they sync. The
 /// photo goes with the new name, and so does its pin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

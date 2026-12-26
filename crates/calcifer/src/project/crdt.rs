@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::packages_store::PackagesStore;
 use super::{
-    character::{in_the_document, listed, paired, unpaired},
+    character::{from_the_document, in_the_document, listed, paired, unpaired},
     db::{CardRow, OpRow, Stored},
     edits::{alone, edits},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
@@ -864,7 +864,7 @@ impl Document {
     /// The name and the fields of box `id`, also of one that is deleted.
     pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
         let held = root_records(&self.projection, "boxes")?.get(id)?;
-        Some((text(held, "name"), object(held, "fields")?.clone()))
+        Some((text(held, "name"), object(held, "fields")?.iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect()))
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -1126,7 +1126,7 @@ fn fields_of(held: &Boxed) -> Value {
 }
 /// Field `key` of a box, read from the document.
 fn read_field(key: &str, value: Value) -> Value {
-    if key == "character" { listed(value) } else { value }
+    if key == "character" { from_the_document(value) } else { value }
 }
 fn map_of(values: &[(String, Value)]) -> Value {
     Value::Object(values.iter().cloned().collect())
@@ -1706,7 +1706,7 @@ fn stepped(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Valu
     if field != "character" {
         return step(prose, field, found, wanted, now, wins);
     }
-    unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), wins))
+    listed(unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), wins)))
 }
 
 /// `value` with each `1.0` in it as `1`: the page has one kind of number, and what differs only in that wasn't changed.

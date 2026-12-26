@@ -195,17 +195,24 @@ pub(super) fn snapshot(
 /// that isn't in step with the photos doesn't say which is whose, so then none has: two computers that each took a photo out left one so
 /// before the document kept the pins by photo (cl-1687).
 pub(super) fn listed(mut character: Value) -> Value {
-    let Some(raws) = character["raws"].as_array().cloned() else { return character };
-    let Some(fields) = character.as_object_mut() else { return character };
-    let pins = match (fields.remove("pins"), fields.remove("rawPins")) {
-        (Some(Value::Object(pins)), _) => raws.iter().map(|raw| raw.as_str().and_then(|raw| pins.get(raw)).cloned().unwrap_or_default()).collect(),
-        (_, Some(Value::Array(pins))) if pins.len() == raws.len() => pins,
-        _ => vec![],
-    };
-    if pins.iter().any(|pin| !pin.is_null()) {
-        fields.insert("rawPins".to_owned(), pins.into());
+    let photos = character["raws"].as_array().map(Vec::len);
+    if let Some(fields) = character.as_object_mut() && let Some(photos) = photos {
+        fields.remove("pins");
+        let pins = fields.get("rawPins").and_then(Value::as_array);
+        if !pins.is_some_and(|pins| pins.len() == photos && pins.iter().any(|pin| !pin.is_null())) {
+            fields.remove("rawPins");
+        }
     }
     character
+}
+
+/// `listed`, from what the document holds: `pins` by photo, or the list of an earlier build.
+pub(super) fn from_the_document(mut character: Value) -> Value {
+    if let Some(Value::Object(pins)) = character.as_object_mut().and_then(|fields| fields.remove("pins")) {
+        let raws = character["raws"].as_array().into_iter().flatten();
+        character["rawPins"] = raws.map(|raw| raw.as_str().and_then(|raw| pins.get(raw)).cloned().unwrap_or_default()).collect();
+    }
+    listed(character)
 }
 
 /// `listed`, as the document keeps it: `pins` by photo, so that what two computers change of the photos can't leave the pins behind. Always
