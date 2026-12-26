@@ -250,6 +250,16 @@ it("puts what's typed where it was typed when another window's words are held ba
   assert.deepEqual([calcifer.now.prompt, a.prompt()], ["From B: p one!", "From B: p one!"])
 })
 
+it("keeps what was saved when news of another box comes that was told before", async () => {
+  const calcifer = serving(), { store, type, settle, prompt } = page(calcifer)
+  const before = calcifer.said()
+  type("prompt", "p, and more")
+  await settle()
+  const began = nextProjectOrder(), other = { ...before.asset, name: "other", etag: "o1" }
+  store.applyState({ id: "p", name: "p", assets: [before.asset, other], queue: [], entities: [], heads: before.heads, began, wholeBegan: 1, beganOf: { other: began } })
+  assert.equal(prompt(), "p, and more")
+})
+
 it("keeps what's typed when the box can't be read after a refusal", async () => {
   const calcifer = serving(), { own, notes, hear, settle, type, typeRow, rows } = page(calcifer)
   own.unread = true
