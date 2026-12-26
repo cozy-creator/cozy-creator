@@ -85,6 +85,8 @@ fn flushed(log: &Path, sure: u64) {
         for (end, bytes) in ["", "-wal"].into_iter().zip(both) {
             let copy = beside(&copy.join(database), end);
             if copy.exists() || !bytes.is_empty() {
+                // It may have been made since the copy of all the rest.
+                fs::create_dir_all(copy.parent().unwrap()).unwrap();
                 fs::write(copy, bytes).unwrap();
             }
         }
@@ -106,17 +108,17 @@ fn copied(from: &Path, to: &Path) {
     let Ok(entries) = fs::read_dir(from) else { return };
     for entry in entries.map(Result::unwrap) {
         let (from, to) = (entry.path(), to.join(entry.file_name()));
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            copied(&from, &to);
-        } else if kind.is_symlink() {
-            fs::read_link(&from).and_then(|leads| std::os::unix::fs::symlink(leads, &to)).unwrap();
-        } else if kind.is_file() && !from.to_string_lossy().ends_with("-shm") {
-            match fs::copy(&from, &to) {
-                Err(gone) if gone.kind() == NotFound => {}
-                done => drop(done.unwrap()),
+        let done = entry.file_type().and_then(|kind| {
+            if kind.is_dir() {
+                copied(&from, &to);
+            } else if kind.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            } else if kind.is_file() && !from.to_string_lossy().ends_with("-shm") {
+                fs::copy(&from, &to)?;
             }
-        }
+            Ok(())
+        });
+        assert!(done.as_ref().err().is_none_or(|why| why.kind() == NotFound), "{from:?}: {done:?}");
     }
     if let Ok(about) = fs::metadata(from) {
         fs::set_permissions(to, about.permissions()).unwrap();
