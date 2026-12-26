@@ -2901,10 +2901,17 @@ impl Calcifer {
                 }
             };
             let undivided = match answered {
-                Ok(answer) => {
-                    let fits = serde_json::from_value::<Divided>(answer).is_ok_and(|divided| goes.divided(divided));
-                    (!fits).then(|| "its answer isn't one for each segment".to_owned())
-                }
+                Ok(answer) => match serde_json::from_value::<Divided>(answer) {
+                    Ok(divided) => {
+                        for message in divided.warnings.clone() {
+                            let said = ::api::calcifer::Warning { code: "shot_words".into(), message };
+                            let events = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &said))?;
+                            self.publish(id, events);
+                        }
+                        (!goes.divided(divided)).then(|| "its answer isn't one for each segment".to_owned())
+                    }
+                    Err(e) => Some(format!("its answer can't be read: {e}")),
+                },
                 // Only Calcifer's stop.
                 Err(_) if *api.stop_signal().borrow() => {
                     wake.notified().await;

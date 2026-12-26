@@ -154,7 +154,7 @@ pub(super) fn divided(timeline: &Value) -> Option<api::calcifer::goes::Divided> 
     let (same, segments) = (span.same.unwrap_or_default(), span.segments?);
     let strassen_media::timeline::Same { look, people, place, light, camera, sound, music } = same;
     let segments = segments.into_iter().map(|part| Segment { happens: part.prompt, ends: part.ends }).collect();
-    Some(Divided { same: Same { look, people, place, light, camera, sound, music }, segments })
+    Some(Divided { same: Same { look, people, place, light, camera, sound, music }, segments, warnings: vec![] })
 }
 
 /// Only the frozen request becomes an edit. The original box, model, prompt and approval stay put.

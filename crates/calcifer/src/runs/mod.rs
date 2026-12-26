@@ -2709,7 +2709,7 @@ pub(crate) mod tests {
                 let given: serde_json::Value = serde_json::from_str(divide.spec.payload.as_ref().unwrap().get()).unwrap();
                 assert_eq!(given["segments"].as_array().unwrap().len(), 5, "{given}");
                 let segments: Vec<_> = (1..=5).map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}")})).collect();
-                api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments})));
+                api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments, "warnings": ["A line is lost."]})));
 
                 let store = RunStore::Project(api.calcifer.project_store(&id).unwrap());
                 let settle = |outcome: ::api::machine::Outcome| {
@@ -2769,6 +2769,7 @@ pub(crate) mod tests {
                 let short = ended.warnings.iter().find(|warning| warning.code == "shot_short").map(|warning| warning.message.as_str());
                 assert_eq!(short.is_some_and(|said| said.contains("24 s of the 60 s")), ending != "made", "{short:?}");
                 assert_eq!(short.is_some_and(|said| said.contains("rental shut down")), ending == "lost", "{short:?}");
+                assert!(ended.warnings.iter().any(|warning| warning.message == "A line is lost."), "{:?}", ended.warnings);
                 // Asked again, it's the whole shot again, in the words that were typed.
                 let row = store.run(run.as_str()).unwrap().unwrap();
                 let again = super::asked(&row, &api.calcifer.prompt(&row).unwrap()).unwrap();
