@@ -923,6 +923,13 @@ pub(crate) struct Ask {
     pub order: Option<crate::rentals::RenderOrder>,
 }
 
+impl Ask {
+    /// Where job `key` of it goes.
+    pub(crate) fn goes(&self, key: &str) -> &Target {
+        self.takes.iter().find(|take| take.key == key).map_or(&self.target, |take| &take.target)
+    }
+}
+
 fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
     *n == T::default()
 }
