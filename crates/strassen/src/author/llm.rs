@@ -7511,24 +7511,15 @@ fn room_on_card<'r>(
             recorded = record_step(host, session, model, &step, room, false, false)?;
         }
         // Experts make way for the draft head and its state as well.
-        let mixture = !recorded.graph.expert_layers().is_empty();
-        let head = match drafts && mixture {
+        let head = match drafts && !recorded.graph.expert_layers().is_empty() {
             true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
             false => None,
         };
         let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph))?;
-        // Rows that a saved conversation shares are copied when they grow, one value at a time.
-        // A mixture's state counts twice: a question during a summary needs one of its own beside the summary's.
-        let (mut state, mut largest) = (0, 0);
-        for kept in recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept)) {
-            let bytes = kept.with_room(room).byte_len().unwrap_or(0);
-            state += bytes;
-            if matches!(kept.keep, Keep::Rows { .. }) {
-                largest = largest.max(bytes);
-            }
-        }
-        let state = (state + if mixture { state } else { largest }) as f64;
-        Ok((room, [whole as f64 + state, least as f64 + state]))
+        // Twice: a question during a summary needs a state of its own beside the summary's.
+        let kept = recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept));
+        let states = 2.0 * kept.map(|kept| kept.with_room(room).byte_len().unwrap_or(0)).sum::<u64>() as f64;
+        Ok((room, [whole as f64 + states, least as f64 + states]))
     };
     let far = kv_bucket_capacity(limit.min(LONGEST_CHAT));
     let mut points = vec![takes(far)?];
