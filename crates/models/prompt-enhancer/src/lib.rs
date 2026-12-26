@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
 use api::param_inference::{
-    Chosen, InferableParamSpec, answer_schema, sanitize_param_value,
+    Chosen, InferableParamSpec, Written, answer_schema, sanitize_param_value,
 };
 use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
 use cozy_plugin_spec::StagedInputs;
@@ -388,28 +388,50 @@ fn split_guide(guide: &str) -> (&str, &str) {
     guide.split_once(SETTINGS_HEADING).map_or((guide, ""), |(prompt, settings)| (prompt.trim_end(), settings.trim()))
 }
 
-/// What reads the settings nobody has set from a request, by the guide's `rules`. It's a request of its own: beside JSON, the rewriter
-/// put a prompt's sections in another order or left one out.
+/// What reads the settings nobody has set from a request, by the guide's `rules`. It's a request of its own, before the one for the
+/// prompt, which is told what was read: beside JSON, the rewriter put a prompt's sections in another order or left one out.
 fn settings_system(rules: &str, specs: &[InferableParamSpec]) -> String {
     let settings: Vec<String> = specs.iter().map(InferableParamSpec::format_prompt_line).collect();
     format!(
         "You read settings from a request for a picture or a video. The request is JSON: `prompt` is what the user wrote, `media` what is attached to it.\n\
          Answer with one JSON object that names every setting below. Each is `null`, which keeps its default, or {{\"said\": \"…\", \"value\": …}}.\n\
-         `said` is the user's own words that ask for the value, copied letter for letter in their language. Without such words it is \"\", and the value stays `null` unless the rules let you choose it by yourself.\n\n\
+         `said` is the user's own words that ask for the value, as few as say it, copied letter for letter in their language. Without such words it is \"\", and the value stays `null` unless the rules let you choose it by yourself.\n\n\
          ## Rules\n{rules}\n\n## Settings\n{}\n",
         settings.join("\n")
     )
 }
 
-/// The settings of an answer to `settings_system`. An answer that can't be read leaves nobody's words unread in silence: it fails the
+/// The request for the prompt. With nothing read it's the same, letter for letter, as where no setting is unset.
+#[derive(Serialize)]
+struct ToRewrite<'a> {
+    #[serde(flatten)]
+    canonical: &'a CanonicalPrompt,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    settings: Map<String, Value>,
+}
+
+/// `canonical` with what was `read` from it, as if it had been set by hand.
+fn with_read(canonical: &CanonicalPrompt, read: &BTreeMap<String, Chosen>) -> String {
+    let (mut canonical, mut settings) = (canonical.clone(), Map::new());
+    for (name, chosen) in read {
+        match (name.as_str(), chosen.value.as_str()) {
+            ("aspect_ratio", Some(ratio)) => canonical.aspect_ratio = Some(ratio.to_owned()),
+            ("edit", Some(mode)) => canonical.edit_mode = Some(mode.to_owned()),
+            _ => _ = settings.insert(name.clone(), chosen.value.clone()),
+        }
+    }
+    serde_json::to_string_pretty(&ToRewrite { canonical: &canonical, settings }).unwrap_or(canonical.prompt)
+}
+
+/// The settings of an answer to `settings_system`, for a request `written` so. An answer that can't be read leaves nobody's words unread in silence: it fails the
 /// rewrite, which is then said and asked again.
-fn read_settings(answer: &ChildAskResponse, specs: &[InferableParamSpec]) -> Result<BTreeMap<String, Chosen>> {
+fn read_settings(answer: &ChildAskResponse, specs: &[InferableParamSpec], written: &Written) -> Result<BTreeMap<String, Chosen>> {
     let unread = |detail: String| AuthorError::InvalidOp { op: "enhance_settings_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
     let read: BTreeMap<String, Option<Chosen>> = serde_json::from_str(answer.raw_text()).map_err(|why| unread(format!("the settings can't be read: {why}")))?;
     let sane = |(name, chosen): (String, Option<Chosen>)| {
         let (spec, chosen) = (specs.iter().find(|spec| spec.name == name)?, chosen?);
-        Some((name, Chosen { value: sanitize_param_value(&chosen.value, spec)?, ..chosen }))
+        Some((name, spec.settle(&chosen.value, &chosen.said, written)?))
     };
     Ok(read.into_iter().filter_map(sane).collect())
 }
@@ -586,8 +608,6 @@ pub mod ops {
             // without a declared native rewriter): resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
             let (guide, rules) = split_guide(&guide);
-            let user_json = serde_json::to_string_pretty(&canonical)
-                .unwrap_or_else(|_| canonical.prompt.clone());
             let checkpoint = input
                 .checkpoint
                 .as_deref()
@@ -596,9 +616,10 @@ pub mod ops {
                 .unwrap_or_else(|| default_qwen4_checkpoint())
                 .to_owned();
 
-            let settings = (!inferable_specs.is_empty()).then(|| {
+            let mut params = BTreeMap::new();
+            if !inferable_specs.is_empty() {
                 let mut payload = Map::from_iter([
-                    ("prompt".into(), Value::String(user_json.clone())),
+                    ("prompt".into(), Value::String(with_read(&canonical, &params))),
                     ("system".into(), Value::String(settings_system(rules, &inferable_specs))),
                     ("schema".into(), answer_schema(&inferable_specs)),
                     ("thinking".into(), Value::Bool(false)),
@@ -607,11 +628,13 @@ pub mod ops {
                 ]);
                 api::builtins::plain_sampling("qwen4/ask", &mut payload);
                 let models = build_models_override(&checkpoint, &input.loras);
-                req.spawn(QWEN4_ASK_OP, ChildAskEnvelope { envelope: true, payload: Value::Object(payload), models, saved: vec![] })
-            });
+                let answer = req.spawn(QWEN4_ASK_OP, ChildAskEnvelope { envelope: true, payload: Value::Object(payload), models, saved: vec![] }).await?;
+                let written = Written { prompt: canonical.prompt.clone(), edits: canonical.is_edit() };
+                params = read_settings(&answer, &inferable_specs, &written)?;
+            }
 
             let mut payload = Map::new();
-            payload.insert("prompt".into(), Value::String(user_json));
+            payload.insert("prompt".into(), Value::String(with_read(&canonical, &params)));
             payload.insert("system".into(), Value::String(guide.to_owned()));
             if !capped_images.is_empty() {
                 payload.insert(
@@ -641,11 +664,6 @@ pub mod ops {
                     detail: why.to_string(),
                 }
             })?;
-            let params = match settings {
-                Some(settings) => read_settings(&settings.await?, &inferable_specs)?,
-                None => BTreeMap::new(),
-            };
-
             Ok(EnhanceOutput {
                 prompt,
                 rewriter: "qwen4".to_owned(),
@@ -1021,11 +1039,16 @@ mod tests {
         let of = |value: Value, said: &str| Chosen { value, said: said.into() };
         assert_eq!(answer.params, BTreeMap::from([("duration_s".into(), of(json!(15.0), "15 second")), ("generate_audio".into(), of(json!(false), "silent"))]));
 
-        // The request for the prompt is the one a rewriter without settings gets, and only the other has the rules for them.
+        // The request for the prompt is the one a rewriter without settings gets, told what was read; only the other has the rules for them.
         let (_, plain) = ask(json!([]), Value::Null);
         let asked = |settings: bool| &calls.iter().find(|call| call.payload["payload"].get("schema").is_some() == settings).unwrap().payload;
         assert_eq!((calls.len(), plain.len()), (2, 1));
-        assert_eq!(asked(false), &plain[0].payload);
+        let to_rewrite = |payload: &Value| serde_json::from_str::<Value>(payload["payload"]["prompt"].as_str().unwrap()).unwrap();
+        let mut told = to_rewrite(&plain[0].payload);
+        told["settings"] = json!({"duration_s": 15.0, "generate_audio": false});
+        assert_eq!(to_rewrite(asked(false)), told);
+        let nothing = said(r#"{"aspect_ratio": null, "duration_s": null, "generate_audio": null}"#);
+        assert_eq!(ask(inferable.clone(), nothing).1[1].payload, plain[0].payload);
         assert!(!plain[0].payload["payload"]["system"].as_str().unwrap().contains("duration_s"));
         let settings = &asked(true)["payload"];
         let system = settings["system"].as_str().unwrap();
