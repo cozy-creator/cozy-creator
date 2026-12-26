@@ -15,7 +15,7 @@ use cozy_model_catalog::models::minimax_h3::{
     RetakeInput, SPEC as MINIMAX_H3_SPEC, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::{OrbitInput, SPEC as ORBIT_SPEC};
-use strassen::adapter::{InferenceProfile, ModelWorkload};
+use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_model::entrypoint_pkg::{
     CompanionSlotSpec, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
@@ -301,7 +301,7 @@ fn h3_video_mount_plan(
         MinimaxH3PreparedRequest::Standard(r) => {
             (r.target_trunk(), r.needs_audio_vae(), r.profile)
         }
-        MinimaxH3PreparedRequest::Orbit(_) => (MinimaxH3Variant::Ref2va, true, InferenceProfile::Fast),
+        MinimaxH3PreparedRequest::Orbit(o) => (MinimaxH3Variant::Ref2va, false, o.profile),
         MinimaxH3PreparedRequest::Upscale(u) => (MinimaxH3Variant::Fl2va, false, u.profile),
     };
     let vae_int8 = profile.allows_consumer_int8_vae();

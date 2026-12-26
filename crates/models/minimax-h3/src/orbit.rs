@@ -652,6 +652,79 @@ pub fn plan_bridged_loop(
     })
 }
 
+/// Splice the unpinned turn's raw RGB8 frames (`0..plan.bridge_start_frame`) with resampled
+/// 5 s FL2VA bridge frames (`bridged_frame_picks(plan.bridge_span_frames, bridge_frames)`),
+/// dropping the duplicate closing endpoint frame and returning
+/// `(spliced_rgb8, output_frame_count, seam_psnr_db)` matching `orbit/__init__.py:180-182`.
+pub fn splice_bridged_rgb8_frames(
+    turn_rgb8: &[u8],
+    turn_frames: usize,
+    bridge_rgb8: &[u8],
+    bridge_frames: usize,
+    width: usize,
+    height: usize,
+    plan: &OrbitBridgedLoopPlan,
+) -> Result<(Vec<u8>, usize, f64)> {
+    if width == 0 || height == 0 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "splice_bridged_rgb8_frames: image dimensions ({width}x{height}) must be positive"
+        )));
+    }
+    let frame_bytes = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| MinimaxH3Error::Geometry("splice_bridged_rgb8_frames: frame size overflow".into()))?;
+    if turn_frames < 2 || bridge_frames < 2 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "splice_bridged_rgb8_frames requires turn_frames ({turn_frames}) >= 2 and bridge_frames ({bridge_frames}) >= 2"
+        )));
+    }
+    let expected_turn = turn_frames
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| MinimaxH3Error::Geometry("splice_bridged_rgb8_frames: turn buffer overflow".into()))?;
+    let expected_bridge = bridge_frames
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| MinimaxH3Error::Geometry("splice_bridged_rgb8_frames: bridge buffer overflow".into()))?;
+    if turn_rgb8.len() != expected_turn {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "splice_bridged_rgb8_frames: turn_rgb8 len {} != expected {expected_turn}",
+            turn_rgb8.len()
+        )));
+    }
+    if bridge_rgb8.len() != expected_bridge {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "splice_bridged_rgb8_frames: bridge_rgb8 len {} != expected {expected_bridge}",
+            bridge_rgb8.len()
+        )));
+    }
+    if plan.bridge_start_frame >= plan.turn_frame || plan.turn_frame >= turn_frames {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "splice_bridged_rgb8_frames: invalid plan start={} turn={} for turn_frames={turn_frames}",
+            plan.bridge_start_frame, plan.turn_frame
+        )));
+    }
+    let span = plan.turn_frame - plan.bridge_start_frame;
+    if span != plan.bridge_span_frames {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "splice_bridged_rgb8_frames: plan span {} != turn - start ({span})",
+            plan.bridge_span_frames
+        )));
+    }
+
+    let picks = bridged_frame_picks(span, bridge_frames)?;
+    let out_frames = plan.bridge_start_frame + picks.len();
+    let mut out = Vec::with_capacity(out_frames * frame_bytes);
+    out.extend_from_slice(&turn_rgb8[..plan.bridge_start_frame * frame_bytes]);
+    for &pick in &picks {
+        let lo = pick * frame_bytes;
+        out.extend_from_slice(&bridge_rgb8[lo..lo + frame_bytes]);
+    }
+    let bridge_last = &bridge_rgb8[(bridge_frames - 1) * frame_bytes..bridge_frames * frame_bytes];
+    let turn_first = &turn_rgb8[..frame_bytes];
+    let seam_psnr_db = compute_seam_psnr_db(bridge_last, turn_first, width, height)?;
+    Ok((out, out_frames, seam_psnr_db))
+}
+
 // ============================================================================
 // Silent GOP=1 MP4 Metadata JSON & End-to-End Orbit Orchestration Plan
 // ============================================================================

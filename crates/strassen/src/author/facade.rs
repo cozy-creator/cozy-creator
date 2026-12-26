@@ -1604,6 +1604,7 @@ pub(crate) trait RequestHost {
     fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()>;
     fn dense_attention(&self) -> DenseAttention;
     fn inference_profile(&self) -> crate::adapter::InferenceProfile;
+    fn set_request_loras(&mut self, loras: Arc<crate::adapter::LoraSet>) -> AuthorResult<()>;
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value);
     fn push_warning(&mut self, warning: serde_json::Value);
     fn record_encoded_video_meta(
@@ -2674,6 +2675,25 @@ impl<'r> Request<'r> {
     /// pre-decode VRAM relief / OOM recovery, and FFN row-striping advice).
     pub fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
         self.host.borrow_mut().memory_phase(phase)
+    }
+
+    /// Temporarily replace the active request LoRA set for a sub-stage (for example Orbit's
+    /// adapter-free 5 s FL2VA bridge shot), unconditionally restoring `restore_loras` before
+    /// returning so the session's warm adapter cache stays coherent.
+    pub async fn with_temporary_loras<T>(
+        &mut self,
+        temp_loras: Arc<crate::adapter::LoraSet>,
+        restore_loras: Arc<crate::adapter::LoraSet>,
+        f: impl AsyncFnOnce(&mut Self) -> AuthorResult<T>,
+    ) -> AuthorResult<T> {
+        self.host.borrow_mut().set_request_loras(temp_loras)?;
+        let res = f(self).await;
+        let restore_res = self.host.borrow_mut().set_request_loras(restore_loras);
+        match (res, restore_res) {
+            (Ok(val), Ok(())) => Ok(val),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(restore_err)) => Err(restore_err),
+        }
     }
 
     /// Look up a typed host-owned immutable session/request resource by key.
@@ -6980,6 +7000,21 @@ impl RequestHost for SessionRequestHost<'_> {
         } else {
             &self.empty_resolver
         }
+    }
+
+    fn set_request_loras(&mut self, loras: Arc<crate::adapter::LoraSet>) -> AuthorResult<()> {
+        let is_empty =
+            loras.is_empty() || crate::exec::compute_lora_set_digest(&loras) == [0u8; 32];
+        let stack = if is_empty {
+            Vec::new()
+        } else {
+            vec![(
+                "__ctx_loras__".to_owned(),
+                crate::author::AdapterOverlay::from_lora_set(loras),
+            )]
+        };
+        self.session.set_adapter_stack(stack)?;
+        Ok(())
     }
 
     fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {

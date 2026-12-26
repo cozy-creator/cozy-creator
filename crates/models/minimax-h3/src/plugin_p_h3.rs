@@ -86,6 +86,7 @@ pub struct NormalizedPH3ImageRequest {
     pub width: u32,
     pub height: u32,
     pub explicit_dimensions: bool,
+    pub explicit_megapixels: bool,
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub(crate) references: Vec<StagedMedia>,
@@ -152,6 +153,7 @@ fn build_normalized_ph3(
         Some(d) if d.is_finite() && d > 0.0 && d <= 1.0 => d,
         Some(d) => return Err(ModelError::InvalidInput(format!("`denoise` ({d}) must be in (0.0, 1.0]"))),
     };
+    let explicit_megapixels = megapixels_opt.is_some();
     let megapixels = megapixels_opt.unwrap_or(PH3_IMAGE_DEFAULT_MEGAPIXELS);
     let aspect_ratio = aspect_ratio_opt
         .as_ref()
@@ -179,6 +181,7 @@ fn build_normalized_ph3(
         width,
         height,
         explicit_dimensions: false,
+        explicit_megapixels,
         megapixels,
         aspect_ratio,
         references,
@@ -202,7 +205,7 @@ pub fn resolve_ph3_target_canvas(
     if vae_grid == PH3_IMAGE_GRID
         && let Some((fw, fh)) = resolve_inherited_canvas_aspect(
             req.explicit_dimensions || req.aspect_ratio.is_some(),
-            req.upscale || req.has_edit_target,
+            req.upscale || req.has_edit_target || first_ref_wh.is_some(),
             req.edit_frame,
             first_ref_wh,
         )
@@ -214,8 +217,19 @@ pub fn resolve_ph3_target_canvas(
     Ok((req.width, req.height))
 }
 
+/// Protect `<Picture 1>` from spatial token pruning on every P-H3-Image edit (whether via
+/// `<edit:...>` or plain `<ref>`), matching `p-h3-image/model.py` where Picture 1 is always
+/// the edited picture whenever pictures are non-empty.
+#[inline]
+pub const fn ph3_protect_first_ref(num_pictures: usize) -> bool {
+    num_pictures > 0
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_ph3_reference_vae_size(
     upscale: bool,
+    explicit_canvas_asked: bool,
+    has_non_identity_edit_frame: bool,
     ref_idx: usize,
     src_w: u32,
     src_h: u32,
@@ -223,7 +237,10 @@ pub fn resolve_ph3_reference_vae_size(
     target_height: u32,
     vae_grid: u32,
 ) -> strassen::Result<(u32, u32)> {
-    if upscale && ref_idx == 0 {
+    // Match `p-h3-image/__init__.py:72-77`: Picture 1 is encoded at the target canvas resolution
+    // on upscales, and on edits whenever neither `aspect_ratio` nor `megapixels` (nor explicit
+    // dimensions) was asked for, while preserving non-identity `edit_frame` crop/outpaint geometry.
+    if ref_idx == 0 && (upscale || (!explicit_canvas_asked && !has_non_identity_edit_frame)) {
         return Ok((target_width, target_height));
     }
     if vae_grid == PH3_IMAGE_GRID {
@@ -405,8 +422,7 @@ async fn run_ph3_entrypoint<'r>(
         let canonical_ph3 = PH3ImageConfig::canonical();
         let can_inherit_canvas = vae_grid == PH3_IMAGE_GRID
             && !layout.references.is_empty()
-            && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
-            && (norm.upscale || norm.has_edit_target || norm.edit_frame.is_some());
+            && !(norm.explicit_dimensions || norm.aspect_ratio.is_some());
         let (ckpt, lat_h, lat_w) = decode_h3_image_resume_checkpoint(
             &resume_bytes,
             H3ImageCheckpointKind::PH3Image,
@@ -489,6 +505,9 @@ async fn run_ph3_entrypoint<'r>(
         req.check_cancelled()?;
 
         let (target_lat_h, target_lat_w) = validate_even_latent_grid(target_width, target_height, ratio, "p_h3_image")?;
+        let explicit_canvas_asked =
+            norm.explicit_dimensions || norm.aspect_ratio.is_some() || norm.explicit_megapixels;
+        let has_non_identity_edit_frame = norm.edit_frame.is_some_and(|f| !f.is_identity());
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
             let (vw, vh, resized) = if idx == 0 && let Some(place) = unpadded_placement {
@@ -498,7 +517,15 @@ async fn run_ph3_entrypoint<'r>(
                 (dw, dh, resized)
             } else {
                 let (vw, vh) = resolve_ph3_reference_vae_size(
-                    norm.upscale, idx, w, h, target_width, target_height, vae_grid,
+                    norm.upscale,
+                    explicit_canvas_asked,
+                    has_non_identity_edit_frame,
+                    idx,
+                    w,
+                    h,
+                    target_width,
+                    target_height,
+                    vae_grid,
                 )?;
                 (vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?)
             };
@@ -517,7 +544,7 @@ async fn run_ph3_entrypoint<'r>(
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
         }
         let formatted_prompt =
-            format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), norm.has_edit_target || norm.upscale);
+            format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), !media_items.is_empty());
         let (hidden, seq_len, text_tags) = encode_qwen3_vl_prompt(
             req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
         )
@@ -580,7 +607,7 @@ async fn run_ph3_entrypoint<'r>(
             prune_cfg.as_ref(),
             white_margin_cfg.as_ref(),
             need_rgb_guides.then_some(ref_rgb_guides.as_slice()),
-            norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
+            ph3_protect_first_ref(ref_slices.len()),
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
         for log in &packed_latents.white_margin_pruned {
@@ -788,7 +815,7 @@ fn finalize_ph3_hints(
 ) -> ModelResult<EntrypointPrepareHints> {
     let (planned_steps, is_upscale) = (req.planned_steps(), req.upscale);
     let refs = std::mem::take(&mut req.references);
-    let encoded_prompt = ph3_encoded_prompt(&req.prompt, (req.has_edit_target || is_upscale) && !refs.is_empty());
+    let encoded_prompt = ph3_encoded_prompt(&req.prompt, !refs.is_empty());
     if !is_upscale && is_pure_outpaint(req.edit_frame, &req.prompt, refs.len()) {
         // It repeats what fills the added sides, and with the source alone it enlarges the picture, as nothing holds the inside (cr-635).
         return Err(ModelError::InvalidInput(
@@ -943,6 +970,9 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
 
 #[cfg(test)]
 mod ph3_tap_tests {
+    use serde_json::json;
+    use strassen_model::PrepareMeta;
+
     use super::*;
 
     #[test]
@@ -1022,6 +1052,7 @@ mod ph3_tap_tests {
             width: 2048,
             height: 2048,
             explicit_dimensions: false,
+            explicit_megapixels: false,
             megapixels: 4.0,
             aspect_ratio: None,
             references: vec![],
@@ -1038,6 +1069,139 @@ mod ph3_tap_tests {
         assert!(
             ((f64::from(cw) / f64::from(ch)) / expected_ar - 1.0).abs() < 0.03,
             "P-H3 pure crop must inherit cropped aspect {expected_ar:.4}, got {cw}x{ch}"
+        );
+    }
+
+    #[test]
+    fn ph3_plain_ref_prepends_edit_picture_1_and_inherits_canvas_and_vae_resolution() {
+        let pkg = p_h3_image_package();
+        let meta = PrepareMeta::default();
+
+        // Item 4: Plain `<ref>` mention (NOT `<edit:ref>`) must prepend "Edit <Picture 1>. ".
+        let hints = pkg
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "Change the hat on <Picture 1> to crimson wool",
+                        "references": [{ "key": "Picture 1", "type": "image", "file": "sha256:aaaa" }]
+                    }
+                }),
+                &meta,
+                None,
+            )
+            .expect("prepare plain ref generate");
+        assert_eq!(
+            hints.output_meta.prompt,
+            "Edit <Picture 1>. Change the hat on <Picture 1> to crimson wool"
+        );
+        assert_eq!(
+            format_ph3_preformatted_prompt("Change the hat on <Picture 1>", 1, true),
+            "<Picture 1>: <__media__>Edit <Picture 1>. Change the hat on <Picture 1>"
+        );
+        assert_eq!(
+            format_ph3_preformatted_prompt("Edit <Picture 1>. Already prefixed", 1, true),
+            "<Picture 1>: <__media__>Edit <Picture 1>. Already prefixed"
+        );
+        assert_eq!(
+            format_ph3_preformatted_prompt("subject_definitions:\n<Picture 1> ...", 1, true),
+            "<Picture 1>: <__media__>subject_definitions:\n<Picture 1> ..."
+        );
+        // T2I (0 pictures) must NOT prepend "Edit <Picture 1>. ".
+        let t2i_hints = pkg
+            .prepare_invocation("generate", json!({ "prompt": "a glass teapot on slate" }), &meta, None)
+            .expect("prepare t2i");
+        assert_eq!(t2i_hints.output_meta.prompt, "a glass teapot on slate");
+
+        // Item 6: Picture 1 edit VAE resolution matches target canvas when neither aspect_ratio
+        // nor megapixels was explicitly asked for, and respects explicit asks / edit_frame.
+        let layout = hints.prepared_state::<ResolvedPH3ImageLayout>().unwrap();
+        assert!(!layout.req.explicit_megapixels);
+        assert!(layout.req.aspect_ratio.is_none());
+        let (tw, th) = resolve_ph3_target_canvas(&layout.req, Some((1024, 1024)), PH3_IMAGE_GRID).unwrap();
+        assert_eq!((tw, th), (2048, 2048));
+        // 1 MP Picture 1 -> resized to 4 MP target canvas (2048x2048) when neither AR nor MP specified.
+        assert_eq!(
+            resolve_ph3_reference_vae_size(false, false, false, 0, 1024, 1024, tw, th, PH3_IMAGE_GRID).unwrap(),
+            (2048, 2048)
+        );
+        // Portrait 1 MP plain `<ref>` inherits portrait target aspect -> Picture 1 matches target with no crop!
+        let (pw, ph) = resolve_ph3_target_canvas(&layout.req, Some((768, 1344)), PH3_IMAGE_GRID).unwrap();
+        assert!(ph > pw, "portrait Picture 1 must inherit portrait canvas: {pw}x{ph}");
+        assert_eq!(
+            resolve_ph3_reference_vae_size(false, false, false, 0, 768, 1344, pw, ph, PH3_IMAGE_GRID).unwrap(),
+            (pw, ph)
+        );
+        // Explicit `aspect_ratio` or `megapixels` keeps Picture 1 in native 1..8 MP range.
+        assert_eq!(
+            resolve_ph3_reference_vae_size(false, true, false, 0, 1024, 1024, 2560, 1440, PH3_IMAGE_GRID).unwrap(),
+            (1024, 1024)
+        );
+        // Non-identity `edit_frame` preserves overlap/crop geometry via `size_in_range` rather than cover-cropping.
+        assert_eq!(
+            resolve_ph3_reference_vae_size(false, false, true, 0, 1024, 1536, 2048, 2048, PH3_IMAGE_GRID).unwrap(),
+            (1024, 1536)
+        );
+        // Picture 2 (`ref_idx = 1`) always uses `size_in_range` (never resized to target canvas).
+        assert_eq!(
+            resolve_ph3_reference_vae_size(false, false, false, 1, 1024, 1024, 2048, 2048, PH3_IMAGE_GRID).unwrap(),
+            (1024, 1024)
+        );
+    }
+
+    #[test]
+    fn ph3_protects_picture_1_from_spatial_pruning_on_multi_ref_plain_ref_edits() {
+        use strassen::adapter::InferenceProfile;
+
+        assert!(!ph3_protect_first_ref(0));
+        assert!(ph3_protect_first_ref(1));
+        assert!(ph3_protect_first_ref(2));
+
+        // 2-picture plain `<ref>` edit with uniform flat latents & aggressive pruning:
+        // Picture 1 (index 0) MUST remain 100% uncompressed while Picture 2 (index 1) compresses.
+        let (rh, rw) = (16u32, 16u32); // 8x8 = 64 patch tokens per picture
+        let lat_len = 24 * (rh as usize) * (rw as usize);
+        let flat_ref = vec![0.25f32; lat_len];
+        let noise = vec![0.01f32; lat_len];
+        let target = vec![0.1f32; lat_len];
+        let refs = vec![(rh, rw, flat_ref.as_slice()), (rh, rw, flat_ref.as_slice())];
+        let noises = vec![(rh, rw, noise.as_slice()), (rh, rw, noise.as_slice())];
+        let prune_cfg = SpatialRefPruneConfig::for_profile(InferenceProfile::Aggressive)
+            .expect("aggressive profile enables spatial ref pruning");
+        let packed = pack_h3_image_condition_and_target_latents_with_pruning(
+            &refs,
+            &noises,
+            &target,
+            rh,
+            rw,
+            PH3_IMAGE_NOISE_AUG,
+            Some(&prune_cfg),
+            None,
+            None,
+            ph3_protect_first_ref(refs.len()),
+        )
+        .expect("pack with protected Picture 1");
+        let coords = packed
+            .ref_compressed_coords
+            .expect("Picture 2 should be compressed under aggressive pruning");
+        assert_eq!(coords.len(), 2);
+        assert!(
+            coords[0].is_none(),
+            "Picture 1 must remain completely uncompressed (got {:?})",
+            coords[0].as_ref().map(Vec::len)
+        );
+        let pic2_coords = coords[1]
+            .as_ref()
+            .expect("Picture 2 should be spatially compressed");
+        assert!(
+            pic2_coords.len() < 64,
+            "Picture 2 should be spatially compressed (got {} tokens)",
+            pic2_coords.len()
+        );
+        assert_eq!(
+            packed.cond_row_count,
+            64 + pic2_coords.len(),
+            "condition rows must keep all 64 Picture 1 tokens plus compressed Picture 2 tokens"
         );
     }
 }
