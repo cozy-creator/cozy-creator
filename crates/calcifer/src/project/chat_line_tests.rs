@@ -250,11 +250,12 @@ fn a_lock_keeps_what_was_not_sent() {
         chat.till("both answers", |chat| chat.model.heard().len() == 2 && chat.idle()).await;
         assert_eq!((texts(&chat.line().await), chat.shown("chat").await.pop().unwrap().2.as_str()), (vec![], "FACT-marigold"));
 
-        // Asked of a model that hasn't said a word yet.
+        // Asked of a model that hasn't said a word yet: a lock keeps it too, and once if it's tried again.
         let next = chat.begins("Go on.").await;
         chat.lines("and then", Some(&next)).await;
-        locked_and_opened(&chat.api, &vault);
-        chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+        for _ in 0..2 {
+            super::chat_line::locked(&chat.api, &chat.project).unwrap();
+        }
         assert_eq!(texts(&chat.line().await), [("HOLD Go on.", true), ("and then", false)]);
         chat.down().await;
     });
