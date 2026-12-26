@@ -16,7 +16,7 @@ with sync_playwright() as pw:
     g = Chat(pw, p)
     try:
         ask(g, "Hello, who are you? One sentence."); still(g, 1, 400); say("warm")
-        for q in ASKS[:5]:
+        for q in ASKS[:2 if SHORT < 5 else 5]:
             n = g.page.locator(".chat-turn").count(); ask(g, q); still(g, n + 1); g.page.wait_for_timeout(500); say("ms after the last word:", seen(g), q)
         n = g.page.locator(".chat-turn").count(); ask(g, "Count from 1 to 300, one number on each line, nothing else."); g.page.wait_for_function("() => /\\b20\\b/.test(document.querySelector('.chat-turn[data-writing] .chat-answer')?.innerText ?? '')", timeout=60000)
         types(g, "My neighbour's goat is called Basil. Answer only: noted."); types(g, "What is my neighbour's goat called? One word."); say("in line:", line(g)); g.page.screenshot(path=str(SHOTS/"in-line.png"))
