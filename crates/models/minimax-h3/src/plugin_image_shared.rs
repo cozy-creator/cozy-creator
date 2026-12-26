@@ -23,7 +23,8 @@ use strassen_media::edit_preserve::{
 };
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, outpaint_early_clamp_steps, prepare_flow_outpaint_from_host,
+    blend_flow_outpaint_velocity, encode_image_dit_prompt, outpaint_early_clamp_steps,
+    prepare_flow_outpaint_from_host,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -157,14 +158,8 @@ pub(crate) async fn encode_qwen3_vl_prompt<'r>(
         .with_media(media_items)
         .with_taps(taps)
         .with_special(false, true);
-    let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
-    let hidden_last = encoded.hidden.shape().last().copied().unwrap_or(0);
-    if hidden_last != expected_hidden_dim {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!("Qwen3-VL hidden_dim {hidden_last} != expected {expected_hidden_dim}"),
-        });
-    }
+    let (encoded, _) =
+        encode_image_dit_prompt(req, TE_SLOT, &te_spec, expected_hidden_dim, None, false, op).await?;
     let tags = h3_token_tags_from_token_kinds(&encoded.meta.kinds);
     Ok((encoded.hidden, encoded.meta.token_count, tags))
 }

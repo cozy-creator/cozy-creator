@@ -29,9 +29,9 @@ use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, compute_aspect_snapped_size,
-    concat_optional_tensors, enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
-    resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
+    concat_optional_tensors, encode_image_dit_prompt, finish_rgba8_webp_output, import_rope_pair,
+    log_spatial_prune_stats, prepare_staged_image_references,
+    reference_conditioned_torch_cpu_noise, resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
 };
 use strassen_model::geometry::validate_megapixels;
 use strassen_model::media::{
@@ -44,7 +44,7 @@ use strassen_model::{
     ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PDD_SLOT, PddPlan,
     StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
     TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, image_dit_package,
-    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
+    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or, vae_slot_mount,
     validate_ref_grids_tokens,
 };
 
@@ -1037,7 +1037,7 @@ async fn run_qwen2_entrypoint<'r>(
         let ref_digests = layout.ref_digests(false, false);
 
         // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
-        let has_native_te = enter_text_encode_stage(req, TE_SLOT);
+        let has_native_te = req.tokenizer(TE_SLOT).is_ok();
         let t_te0 = std::time::Instant::now();
         let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
         let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
@@ -1055,13 +1055,12 @@ async fn run_qwen2_entrypoint<'r>(
             .with_special(false, true)
             .with_drop_prefix(drop_prefix)
             .with_overflow(overflow);
-        let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
+        let (encoded, text_seq_len) = encode_image_dit_prompt(
+            req, TE_SLOT, &te_spec, cfg.context_in_dim as usize, None, true, "qwen_image_2::encode_text",
+        )
+        .await?;
         let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
         req.tap("text.hidden", &encoded.hidden)?;
-
-        let text_seq_len = validate_text_hidden_seq(
-            &encoded.hidden, cfg.context_in_dim as usize, None, "qwen_image_2::encode_text",
-        )?;
         let has_padded_tokens = encoded.meta.kinds.iter().any(|&k| k == TokenKind::Pad);
 
         // 3. Encode optional reference images on device via unified Qwen-Image VAE, with opt-in
@@ -1085,20 +1084,9 @@ async fn run_qwen2_entrypoint<'r>(
             &policy,
         )
         .await?;
-        if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
-            let kept_ratio = spatial_stats.tokens_after as f64 / spatial_stats.tokens_before as f64;
-            tracing::info!(
-                refs_compressed = spatial_stats.refs_compressed,
-                tokens_before = spatial_stats.tokens_before,
-                tokens_after = spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = spatial_stats.full_res_tokens,
-                pooled_2x2 = spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !prep_refs.rgb_guides.is_empty(),
-                "Qwen-Image 2.1 spatial reference token compression complete"
-            );
-        }
+        log_spatial_prune_stats(
+            "Qwen-Image 2.1", policy.spatial_prune.is_some(), &spatial_stats, !prep_refs.rgb_guides.is_empty(),
+        );
         let ref_latents = concat_optional_tensors(req, enc_refs, 1).await?;
 
         let noise_spec = qwen2_latent_noise_spec(
@@ -1402,43 +1390,15 @@ fn finalize_qwen2_hints(
 }
 
 fn qwen_image_vae_mount() -> CustomSlotMountFn {
-    Arc::new(|_engine, store, weights, slot_configs, _resources| {
-        let ckpt = weights
-            .checkpoint(VAE_SLOT)
-            .or_else(|| weights.checkpoint_by_leaf(VAE_SLOT))
-            .or_else(|| weights.checkpoint("transformer"))
-            .or_else(|| weights.checkpoint_by_leaf("transformer"))
-            .or_else(|| weights.checkpoint(DIT_SLOT))
-            .or_else(|| weights.checkpoint_by_leaf(DIT_SLOT))
-            .ok_or_else(|| {
-                ModelError::Weights(format!("missing required Qwen-Image VAE checkpoint slot `{VAE_SLOT}`"))
-            })?;
-        if !ckpt.header().is_v2() {
-            return Err(ModelError::Weights(
-                tensorfs::format::V2_REQUIRED_ERROR.into(),
-            ));
-        }
-        let comp_name = if ckpt.header().component(VAE_SLOT).is_some() {
-            VAE_SLOT
-        } else {
-            weights
-                .component_name(VAE_SLOT)
-                .filter(|c| ckpt.header().component(c).is_some())
-                .unwrap_or(VAE_SLOT)
-        };
-        let vae_comp = ckpt.component(comp_name).map_err(|e| {
-            ModelError::Weights(format!("Qwen-Image VAE component `{comp_name}`: {e}"))
-        })?;
-        let vae_cfg = QwenImage21VaeConfig::from_config(vae_comp).map_err(|e| {
-            ModelError::Weights(format!("invalid Qwen-Image VAE config in `{comp_name}`: {e}"))
-        })?;
-        mount_qwen_image_vae_bf16(store, VAE_SLOT, Arc::clone(ckpt), comp_name).map_err(|e| {
-            ModelError::Weights(format!("mount Qwen-Image VAE slot `{VAE_SLOT}`: {e}"))
-        })?;
-        let vae_cfg_json = serde_json::to_value(&vae_cfg)
-            .map_err(|e| ModelError::Weights(format!("serialize Qwen-Image VAE config: {e}")))?;
-        slot_configs.insert(VAE_SLOT.into(), vae_cfg_json);
-        Ok(())
+    vae_slot_mount(VAE_SLOT, DIT_SLOT, |store, slot, ckpt, comp| {
+        let vae_comp = ckpt
+            .component(comp)
+            .map_err(|e| ModelError::Weights(format!("Qwen-Image VAE component `{comp}`: {e}")))?;
+        let vae_cfg = QwenImage21VaeConfig::from_config(vae_comp)
+            .map_err(|e| ModelError::Weights(format!("invalid Qwen-Image VAE config in `{comp}`: {e}")))?;
+        mount_qwen_image_vae_bf16(store, slot, Arc::clone(&ckpt), comp)
+            .map_err(|e| ModelError::Weights(format!("mount Qwen-Image VAE slot `{slot}`: {e}")))?;
+        Ok(vae_cfg)
     })
 }
 
