@@ -1356,16 +1356,26 @@ mod tests {
     }
 
     /// A whole step of so many frames, dense and with Sol, first and last layer included, with its feed-forward in so many
-    /// `parts`; its tokens, and the kernel of its attention. From 36 tokens of text, or by a clip as long: then what the text
-    /// encoder makes of both is 16,340 tokens, as in cr-664's run, and the clip's own rows lie behind the sound's.
-    fn steps(frames: u32, by_clip: bool, parts: usize) -> [(strassen::exec::graph::OpGraph, usize, &'static str); 2] {
+    /// `parts`; its tokens, and the kernel of its attention. From 36 tokens of text, or by a clip of `clip` frames too: then the
+    /// text encoder sees two of its frames for each second, and each pair is a stretch of words and one of picture. The clip's
+    /// own rows lie behind the sound's.
+    fn steps(frames: u32, clip: u32, parts: usize) -> [(strassen::exec::graph::OpGraph, usize, &'static str); 2] {
         let mut cfg = MinimaxH3Config::fl2va();
         // Every block needs the same, and checking each plan of all 50 takes an unoptimized build minutes.
         let blocks = std::mem::replace(&mut cfg.num_layers, 4);
-        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, frames, 36, Vec::new()).unwrap();
-        let (audio, video) = (geom.audio_tokens, geom.target_video_tokens);
-        let (text, clip) = if by_clip { (16_340, video) } else { (36, 0) };
-        let rows = text + audio + clip + video;
+        let geom = |frames| H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, frames, 36, Vec::new()).unwrap();
+        let (audio, video) = (geom(frames).audio_tokens, geom(frames).target_video_tokens);
+        let (clip, pairs) = if clip == 0 { (0, 0) } else { (geom(clip).target_video_tokens, clip.div_ceil(12).div_ceil(2) as usize) };
+        let mut stretches = vec![(36, H3_TEXT_TAG)];
+        stretches.extend((0..pairs).flat_map(|_| [(9, H3_TEXT_TAG), (1_010, H3_VIDEO_TAG)]));
+        let text: usize = stretches.iter().map(|(len, _)| len).sum();
+        stretches.extend([(audio, H3_AUDIO_TAG), (clip, H3_VIDEO_TAG), (video, H3_VIDEO_TAG)]);
+        let mut rows = 0;
+        let mut segments = Vec::new();
+        for (len, tag) in stretches.into_iter().filter(|(len, _)| *len > 0) {
+            segments.push(crate::runner::H3PackedSegment { start: rows, len, t_slot: 0, tag });
+            rows += len;
+        }
         let (h, ff, inner) = (cfg.hidden_size as usize, cfg.ffn_dim as usize, cfg.attn_inner_dim() as usize);
         let (hd, half) = (cfg.attention_head_dim as usize, H3_ROPE_HALF_ROTARY_DIM);
         let (video_width, audio_width) = (cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize);
@@ -1392,15 +1402,11 @@ mod tests {
         for key in ["proj_in", "audio_proj_in"] {
             r.insert_shaped("model", format!("{key}.bias"), vec![h], WeightEncoding::F32).unwrap();
         }
-        let segment = |start, len, tag| crate::runner::H3PackedSegment { start, len, t_slot: 0, tag };
         let policy = AttentionPolicy::from_sparse_schedule(h3_turbo_sparse_schedule(InferenceProfile::Fast), InferenceProfile::Fast, SmArch::Sm89);
         [(0, "attention_int8_mma"), (6, "block_sparse_attention_int8_mma")].map(|(step_idx, kernel)| {
             let spec = crate::runner::H3Ref2VaStepSpec {
                 blocks: crate::runner::H3DitBlockSpec {
-                    segments: [segment(0, text, H3_TEXT_TAG), segment(text, audio, H3_AUDIO_TAG), segment(text + audio, clip, H3_VIDEO_TAG), segment(rows - video, video, H3_VIDEO_TAG)]
-                        .into_iter()
-                        .filter(|segment| segment.len > 0)
-                        .collect(),
+                    segments: segments.clone(),
                     step_idx,
                     total_steps: 8,
                     global_seq_len: rows,
@@ -1479,7 +1485,7 @@ mod tests {
     fn a_step_of_15_s_fits_in_6_gib_by_groups_of_heads() {
         // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
         let on_a_card = [[10_358, 6_578, 5_082, 4_172], [10_940, 6_868, 5_082, 4_172]];
-        let calculated = steps(362, false, 8).map(|(step, _, kernel)| {
+        let calculated = steps(362, 0, 8).map(|(step, _, kernel)| {
             [least(&step, kernel, false, 60 << 30), least_in_groups(&step, kernel, 2), least_in_groups(&step, kernel, 4), least_in_groups(&step, kernel, 8)].map(|bytes| bytes >> 20)
         });
         eprintln!("15 s: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
@@ -1495,25 +1501,20 @@ mod tests {
         let cfg = MinimaxH3Config::fl2va();
         let (h, ff) = (cfg.hidden_size as u64, cfg.ffn_dim as usize);
         let mut short = Vec::new();
-        // Behind each: what the card held of the run's own tensors beside a step, by the sessions' logs on an RTX 4090. 10 s lie
-        // between 5 and 15.
-        for (frames, by_clip, kept) in [
-            (124, false, 244 * MIB),
-            (243, false, 271 * MIB),
-            (362, false, 298 * MIB),
-            (124, true, 244 * MIB),
-            (243, true, 271 * MIB),
-            (362, true, 279 * MIB),
-        ] {
-            let rows = steps(frames, by_clip, 8)[0].1;
+        // What the card held of the run's own tensors beside a step of 5, 10 and 15 s, by the sessions' logs on an RTX 4090; 10 s
+        // lie between the others.
+        let lengths = [(124, 244 * MIB), (243, 271 * MIB), (362, 298 * MIB)];
+        for (frames, clip, kept) in lengths.into_iter().flat_map(|(frames, kept)| [0, 124, 243, 362].map(|clip| (frames, clip, kept))) {
+            let of_step = steps(frames, clip, 8);
+            let rows = of_step[0].1;
             let a_block = 372 * MIB;
             let counted = strassen::models::least_step_bytes(rows as u64, h) + a_block;
-            for budget in [counted, 9_600 * MIB, 11_520 * MIB, 15_360 * MIB].into_iter().filter(|&budget| budget >= counted) {
+            for budget in [counted, 9_600 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);
-                for (step, _, kernel) in steps(frames, by_clip, parts) {
+                for (step, _, kernel) in steps(frames, clip, parts) {
                     let needs = least_in_groups(&step, kernel, 8);
-                    eprintln!("{frames} frames, by a clip: {by_clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);
+                    eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);
                     if needs + kept > budget {
                         short.push(format!("{rows} tokens in {parts} parts need {} and {} of {} MiB", needs / MIB, kept / MIB, budget / MIB));
                     }
