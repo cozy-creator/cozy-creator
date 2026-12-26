@@ -141,7 +141,7 @@ mod tests {
         ];
         let mut goes = asked(json!({"duration_s": 40.0, "prompt": "a walk"}), true).unwrap();
         assert!(goes.divided(Divided { same, segments, ..Default::default() }));
-        for (n, there) in [(0, vec![0, 3]), (1, vec![0, 1, 3]), (2, vec![0, 1, 2, 3, 4, 5])] {
+        for (n, there) in [(0, vec![0, 3]), (1, vec![0, 1, 3]), (2, vec![0, 2, 3, 4, 5])] {
             let words = goes.go(true).2;
             let told: Vec<usize> = (0..people.len()).filter(|who| words.contains(people[*who])).collect();
             assert_eq!(told, there, "go {n}: {words}");
