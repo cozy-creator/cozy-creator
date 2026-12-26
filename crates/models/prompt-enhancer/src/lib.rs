@@ -1065,9 +1065,9 @@ mod tests {
         let (chosen, calls_for_square) = ask(inferable.clone(), square);
         assert!(chosen.unwrap().params.is_empty(), "an edit keeps its format unless the words ask for another");
         assert_eq!(to_rewrite(&calls_for_square[1].payload), to_rewrite(&plain[0].payload));
-        let read = BTreeMap::from([("aspect_ratio".into(), of(json!("1:1"), "square")), ("edit".into(), of(json!("vfx_edit"), "")), ("duration_s".into(), of(json!(8), "8s"))]);
+        let found = BTreeMap::from([("aspect_ratio".into(), of(json!("1:1"), "square")), ("edit".into(), of(json!("vfx_edit"), "")), ("duration_s".into(), of(json!(8), "8s"))]);
         let canonical = CanonicalPrompt { prompt: "p".into(), media: vec![], edit_mode: None, negative_prompt: None, aspect_ratio: None };
-        assert_eq!(json!(with_read(canonical, &read)), json!({"prompt": "p", "aspect_ratio": "1:1", "edit_mode": "vfx_edit"}));
+        assert_eq!(json!(with_read(canonical, &found)), json!({"prompt": "p", "aspect_ratio": "1:1", "edit_mode": "vfx_edit"}));
         assert!(!plain[0].payload["payload"]["system"].as_str().unwrap().contains("duration_s"));
         let settings = &asked(true)["payload"];
         let system = settings["system"].as_str().unwrap();
