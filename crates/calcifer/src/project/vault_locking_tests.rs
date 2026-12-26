@@ -510,7 +510,7 @@ async fn a_lock_forgets_how_the_projects_prompts_were_rewritten() {
     let vault = open_test_vault(&api, temp.path(), "film", "one");
     let reused = async |project: &str| {
         let rewrites = || async { Ok(EnhancerPackageReply { prompt: "a boat at sea".into(), ..Default::default() }) };
-        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, rewrites).await.unwrap() {
+        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_| rewrites()).await.unwrap() {
             EnhanceOutcome::Enhanced(done) => done.reused,
             _ => panic!("not rewritten"),
         }

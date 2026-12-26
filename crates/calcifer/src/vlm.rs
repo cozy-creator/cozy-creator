@@ -341,6 +341,8 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
 
 /// The code of what a stop of Calcifer cut off: it didn't fail, and what asked for it asks again after the start.
 pub(crate) const STOPPING: &str = "calcifer_stopping";
+/// A rewrite made ahead isn't sent now: it's left for the Render.
+pub(crate) const DEFERRED: &str = "speculative_deferred";
 
 fn stopping() -> Error {
     Error::new(Kind::Unavailable, STOPPING, "Calcifer is stopping.")
@@ -837,7 +839,7 @@ async fn submit_internal_run(
         if effective_on.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
-                "speculative_deferred",
+                DEFERRED,
                 "All ready machines are busy; prompt enhancement will run when you press Render.",
             ));
         }
@@ -854,6 +856,7 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
+        ahead: priority == ::api::machine::Priority::Batch,
         // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
         // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
         priority: priority.max(::api::machine::Priority::Normal),

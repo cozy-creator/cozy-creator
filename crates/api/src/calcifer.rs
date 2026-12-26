@@ -227,6 +227,10 @@ pub struct RunRequest {
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
+    /// Calcifer's own to say: nobody pressed anything for it. It goes only to a machine that can run it and has its model, as nobody's told
+    /// of a download.
+    #[serde(skip)]
+    pub ahead: bool,
     /// Calcifer's own to say: `Interactive` where someone waits for the answer (a chat, Enhance, a caption, a routed prompt).
     #[serde(skip)]
     pub priority: crate::machine::Priority,

@@ -153,9 +153,8 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
-        let store = api.calcifer.maintenance_store();
-        let idle = MachineRow { state: MachineState::Ready, ..store.machine("rental").unwrap().unwrap() };
-        store.put_machine(&idle).unwrap();
+        // Idle, and it says what it has: one that doesn't gets nothing made ahead.
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
         let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
         let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
         let typed = super::vlm_routes::enhance_asset(
@@ -182,11 +181,12 @@ fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
     });
 }
 
-/// Only Calcifer says a request's words are plain, and that someone waits for its answer: a client that sends either says nothing.
+/// Only Calcifer says a request's words are plain, that someone waits for its answer, and that nobody pressed anything for it: a client that
+/// sends any of it says nothing.
 #[test]
-fn no_client_can_send_plain_words_or_a_priority() {
-    let asked: RunRequest = serde_json::from_value(json!({"target": "qwen4/ask", "plain": true, "priority": "interactive"})).unwrap();
-    assert!(!asked.plain && asked.priority == Priority::Normal);
-    let said = RunRequest { plain: true, priority: Priority::Interactive, ..asked };
+fn no_client_can_send_what_calcifer_says_of_a_run() {
+    let asked: RunRequest = serde_json::from_value(json!({"target": "qwen4/ask", "plain": true, "priority": "interactive", "ahead": true})).unwrap();
+    assert!(!asked.plain && !asked.ahead && asked.priority == Priority::Normal);
+    let said = RunRequest { plain: true, ahead: true, priority: Priority::Interactive, ..asked };
     assert_eq!(serde_json::to_value(said).unwrap(), json!({"target": "qwen4/ask"}));
 }
