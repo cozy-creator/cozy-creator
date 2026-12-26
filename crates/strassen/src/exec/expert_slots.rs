@@ -215,6 +215,8 @@ pub(crate) struct ExpertFit {
     pub resident: bool,
     /// What the running chat kept when it was last looked at.
     state: u64,
+    /// How much of that is new with this step, as after a question.
+    pub grows: u64,
     /// What steps needed beyond all that is counted.
     uncounted: u64,
     /// Bytes that each layer's slots have copied in while its experts could have come back.
@@ -381,7 +383,10 @@ impl ExpertFit {
         let (all, fewest) = (self.layers.len(), self.fewest());
         let half = self.layers.iter().map(|layer| layer.experts / 2).max()?.max(fewest);
         let fits = |layers, slots, spare| self.fits(limits, Some(SlotLayers { layers, slots }), spare);
-        let needed = (1..=all).find(|&layers| fits(layers, half, SPARE_BYTES)).unwrap_or(all);
+        // A layer that gets slots later has to be read into page-locked RAM first, 0.1 s each, while somebody waits. So there's
+        // room for as much again as the chat grows by now, and for what the driver takes once the model runs.
+        let ahead = self.grows.min(SPARE_BYTES) + if self.loaded { 0 } else { BESIDE_BYTES };
+        let needed = (1..=all).find(|&layers| fits(layers, half, SPARE_BYTES + ahead)).unwrap_or(all);
         let needed = needed.min(self.ram_for.unwrap_or(all));
         // Idle weights make way for the experts in RAM, so it is asked for only what the card has room for.
         let mut layers = (1..=needed).rev().take_while(|&layers| fits(layers, fewest, 0));
@@ -740,7 +745,8 @@ pub(crate) mod tests {
         let step = [200 << 20, 0, 60 << 20, 0];
         let copied = vec![u64::MAX; 40];
         let plan = 4 * GIB + (260 << 20);
-        ExpertFit { stays, step, plan, steps: 1, copied, within_answer: true, ..ExpertFit::of(vec![layer; 40], (0, 0)) }
+        let layers = vec![layer; 40];
+        ExpertFit { stays, step, plan, steps: 1, copied, within_answer: true, loaded: true, ..ExpertFit::of(layers, (0, 0)) }
     }
     const GIB: u64 = 1 << 30;
     /// All experts of a layer.
@@ -852,6 +858,32 @@ pub(crate) mod tests {
             fit.is_due() && !fit.can_come_back(card, short)
         });
         assert_eq!(asked.count(), 7);
+    }
+
+    /// What the driver takes once the model runs was gone from the room for the chat, so the second question needed another choice.
+    #[test]
+    fn the_first_choice_counts_what_the_driver_takes_later() {
+        let (mut fit, card, state) = (ExpertFit { loaded: false, ..qwen4() }, card_of(20 * GIB), GIB / 2);
+        assert!(fit.choose(card, state, ram_for(40)));
+        let first = fit.slots.unwrap();
+        assert!((1..40).contains(&first.layers), "{first:?}");
+        fit.loaded = true;
+        let running = ExpertLimits { held: card.held - BESIDE_BYTES, ..card };
+        assert!(!fit.choose(running, state + (200 << 20), ram_for(40)), "{:?}", fit.slots);
+    }
+
+    /// Fails if a chat that grows by as much with each question needs more layers with slots at two in a row.
+    #[test]
+    fn a_choice_leaves_room_for_the_next_question() {
+        let (mut fit, card, more) = (qwen4(), card_of(22 * GIB), 700 << 20);
+        fit.grows = more;
+        let layers = (1..=8).map(|question| {
+            fit.choose(card, question * more, ram_for(40));
+            fit.slots.unwrap().layers
+        });
+        let layers = layers.collect::<Vec<_>>();
+        assert!(layers[0] < layers[7] && layers[7] < 40, "{layers:?}");
+        assert!(layers.windows(3).all(|three| three[0] == three[1] || three[1] == three[2]), "{layers:?}");
     }
 
     /// A short chat after a long one brought all experts back before its first word, for what the slots had copied while the long one was
