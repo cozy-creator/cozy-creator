@@ -1245,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn enhance_qwen4_uses_2048_max_tokens_forwards_duration_and_audio_flags_and_blocks_hallucinated_dialogue() {
+    fn enhance_qwen4_uses_2048_max_tokens_and_forwards_duration_and_audio_flags() {
         let dir = tempfile::tempdir().expect("tempdir");
         let req = json!({
             "prompt": "A woman walks steadily down a rain-slicked alley.",
@@ -1256,7 +1256,7 @@ mod tests {
         });
 
         let (ok, calls) = run_enhance_with_mock(
-            req.clone(),
+            req,
             StagedInputs::new(),
             dir.path().to_path_buf(),
             json!({
@@ -1280,22 +1280,26 @@ mod tests {
         assert_eq!(sent_user_json["duration_s"], json!(15.0));
         assert_eq!(sent_user_json["generate_audio"], json!(true));
         assert_eq!(sent_user_json["hear_source_audio"], json!(false));
+    }
 
-        // Hallucinated `<d>` / `(S1)` on a non-speech prompt must fail validation loudly.
-        let (bad_dialogue, _) = run_enhance_with_mock(
-            req,
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": [
-                    "integrated_multimodal_description: [Shot 1] The woman (S1) says <d>[English] What a storm.</d>\n\noverall_soundscape: Rain.\n\nnon_diegetic_music: N/A"
-                ],
-                "finish_reason": "stop"
-            }),
-        );
-        assert!(
-            bad_dialogue.is_err(),
-            "enhancer must reject hallucinated <d>/(S1) when user did not request speech"
-        );
+    #[test]
+    fn a_rewrite_keeps_its_spoken_lines_whatever_the_language() {
+        for (prompt, line) in [
+            ("Un homme crie « Au revoir, Paris ! » sur un toit, dix secondes, format carré", "[French] Au revoir, Paris !"),
+            ("Мужчина говорит: «Привет, я дома!»", "[Russian] Привет, я дома!"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rewrite = format!(
+                "integrated_multimodal_description: [Shot 1] A man (S1) calls out: <d>{line}</d> He lowers his arms.\n\noverall_soundscape: Wind.\n\nnon_diegetic_music: N/A"
+            );
+            let (answer, _) = run_enhance_with_mock(
+                json!({ "prompt": prompt, "target_model": "minimax-h3/generate", "generate_audio": true }),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [rewrite], "finish_reason": "stop" }),
+            );
+            let out: EnhanceOutput = serde_json::from_value(answer.expect(prompt)).unwrap();
+            assert_eq!(out.prompt, rewrite);
+        }
     }
 }

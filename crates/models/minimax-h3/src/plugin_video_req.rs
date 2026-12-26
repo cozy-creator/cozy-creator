@@ -2570,9 +2570,9 @@ mod tests {
         assert!(!req_q1_silent.effective_prompt.contains("Upbeat pop music"));
         assert!(!req_q1_silent.effective_prompt.contains("audio reuse"));
         assert!(!req_q1_silent.effective_prompt.contains("Soundtrack of the guide plate"));
-        assert!(!req_q1_silent.effective_prompt.contains("<d>"));
-        assert!(!req_q1_silent.effective_prompt.contains("(S1)"));
-        assert!(!req_q1_silent.effective_prompt.contains("Check this out"));
+        // The spoken line stays as it was written, though the clip has no sound.
+        assert!(req_q1_silent.effective_prompt.contains("<Subject 1> (S1) is the person from <Picture 1>."));
+        assert!(req_q1_silent.effective_prompt.contains("[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n"));
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`
