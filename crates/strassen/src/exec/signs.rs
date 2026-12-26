@@ -5,7 +5,7 @@
 //! computer's is needed for that, so a busy computer doesn't hold up the card.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,17 @@ fn work(graph: &OpGraph, node: &OpNode) -> u64 {
     }
 }
 
+/// From when on a person is told that an FFmpeg is only busy.
+pub const SAY_BUSY_AFTER: Duration = platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_AFTER;
+
+/// What a run that is waited for says of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life {
+    GetsOn,
+    /// Its FFmpeg is busy, and nothing has got on for so long.
+    Busy(Duration),
+}
+
 /// An engine's signs.
 #[derive(Default)]
 pub struct Signs {
@@ -126,11 +137,11 @@ impl Signs {
     }
 
     /// Calls `told` when there are new signs, on a thread of its own, until `run` is over. Several between two looks count as one.
-    /// An FFmpeg that `run` starts gives them too while it works: a finished video isn't lost because writing it takes long.
+    /// An FFmpeg that `run` starts gives them too as it gets on: a finished video isn't lost because writing it takes long.
     ///
     /// A sign doesn't say whose it is: it counts for everyone who listens on this engine. That is right only as long as one run at a time
     /// computes on it, or those that do take turns in one worker, as chats do: another's signs would hide that this one hangs.
-    pub fn with<T>(&self, told: impl Fn() + Send, run: impl FnOnce() -> T) -> T {
+    pub fn with<T>(&self, told: impl Fn(Life) + Send, run: impl FnOnce() -> T) -> T {
         struct Over<'a>(&'a Mutex<bool>, &'a Condvar);
         impl Drop for Over<'_> {
             fn drop(&mut self) {
@@ -140,9 +151,10 @@ impl Signs {
         }
         let (over, ends) = (&Mutex::new(false), &Condvar::new());
         // Of this run alone: an FFmpeg left over from another one gives its signs to nobody.
-        let encoders = Arc::new(AtomicU64::new(0));
-        let given = || (self.given(), encoders.load(Ordering::Acquire));
-        let mut seen = given();
+        let encoders = Arc::new(strassen_media::signs::Heard::default());
+        let given = || (self.given(), encoders.got_on.load(Ordering::Acquire));
+        let busy = || encoders.busy.load(Ordering::Acquire);
+        let (mut seen, mut seen_busy, mut got_on) = (given(), busy(), Instant::now());
         std::thread::scope(|scope| {
             let _over = Over(over, ends);
             scope.spawn(move || {
@@ -151,10 +163,14 @@ impl Signs {
                     let looked = ends.wait_timeout_while(guard, LOOK_EVERY, |over| !*over);
                     let over = *looked.unwrap_or_else(PoisonError::into_inner).0;
                     let now = given();
+                    let now_busy = busy();
                     if now != seen {
-                        seen = now;
-                        told();
+                        (seen, got_on) = (now, Instant::now());
+                        told(Life::GetsOn);
+                    } else if now_busy != seen_busy {
+                        told(Life::Busy(got_on.elapsed()));
                     }
+                    seen_busy = now_busy;
                     if over {
                         break;
                     }
@@ -238,7 +254,7 @@ mod tests {
     #[test]
     fn who_waits_is_told_of_signs_of_this_run_and_of_nothing_else() {
         let (signs, told) = (Signs::default(), AtomicUsize::new(0));
-        let tell = || _ = told.fetch_add(1, Ordering::Relaxed);
+        let tell = |life| { assert_eq!(life, Life::GetsOn); told.fetch_add(1, Ordering::Relaxed); };
         // One of the run before isn't one of this run, and a run that hangs is silent.
         signs.give();
         signs.with(tell, || std::thread::sleep(LOOK_EVERY * 3 / 2));
@@ -263,6 +279,18 @@ mod tests {
         assert_eq!(told.load(Ordering::Relaxed), 3);
         signs.with(tell, || encoder.give());
         assert_eq!(told.into_inner(), 3, "one of another run's encoder");
+
+        // Only busy is something else, and says for how long.
+        let said = Mutex::new(vec![]);
+        signs.with(|life| said.lock().unwrap().push(life), || {
+            let encoder = strassen_media::signs::Sign::of_this_run().unwrap();
+            for _ in 0..3 {
+                std::thread::sleep(LOOK_EVERY);
+                encoder.busy();
+            }
+        });
+        let said = said.into_inner().unwrap();
+        assert!(said.iter().all(|life| matches!(life, Life::Busy(_))) && matches!(said.last(), Some(Life::Busy(quiet)) if *quiet >= LOOK_EVERY * 2), "{said:?}");
     }
 
     /// A graph recorded on a card keeps its signs: each run gives them, the first as well as the replayed ones, and computes the same.

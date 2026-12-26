@@ -2793,11 +2793,11 @@ mod tests {
         assert!(bad_rat.validate().is_err());
     }
 
-    /// cr-656: a finished video whose encoder is slow isn't lost at 240 s. One that takes nothing is still ended, busy or not (cl-1435). The
-    /// watch here is the engine's own, with a limit of 2.5 s.
+    /// cr-656: on a computer whose memory was full the kernel worked for minutes for an ffmpeg that had not taken a frame yet, and at 240 s the
+    /// run of a finished video was ended as a hang. The watch here is the engine's own, with a limit of 2.5 s.
     #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
     #[test]
-    fn a_slow_encoder_is_not_taken_for_a_hang_and_one_that_gets_nowhere_is() {
+    fn an_encoder_that_works_is_not_taken_for_a_hang_and_one_that_does_nothing_is() {
         use platform::liveness::{Evidence, Observation, Tracker};
         use std::{os::unix::fs::PermissionsExt, sync::Arc, time::{Duration, Instant}};
         const LIMIT: Duration = Duration::from_millis(2500);
@@ -2819,7 +2819,7 @@ mod tests {
         let ended_for = |encoder: PathBuf| {
             let mut config = Mp4StreamWriterConfig::new(encoder.with_extension("mp4"), 256, 256);
             config.ffmpeg_bin = Some(encoder);
-            let (signs, over, started) = (Arc::new(AtomicU64::new(0)), AtomicBool::new(false), Instant::now());
+            let (heard, over, started) = (Arc::new(signs::Heard::default()), AtomicBool::new(false), Instant::now());
             thread::scope(|scope| {
                 let watch = scope.spawn(|| {
                     let mut tracker = Tracker::new(started).with_busy_without_progress_kill_after(LIMIT);
@@ -2827,14 +2827,14 @@ mod tests {
                     while !over.load(Ordering::Acquire) {
                         thread::sleep(Duration::from_millis(20));
                         cpu_ns += 20_000_000;
-                        let seen = Observation { progress: signs.load(Ordering::Acquire), meters: BTreeMap::from([(1, Some((cpu_ns, 0)))]), ..Default::default() };
+                        let seen = Observation { progress: heard.got_on.load(Ordering::Acquire) + heard.busy.load(Ordering::Acquire), meters: BTreeMap::from([(1, Some((cpu_ns, 0)))]), ..Default::default() };
                         if let Some(evidence) = tracker.observe(&seen, Instant::now()).evidence {
                             return Some(evidence);
                         }
                     }
                     None
                 });
-                signs::counted_in(&signs, || {
+                signs::counted_in(&heard, || {
                     let mut writer = Mp4StreamWriter::start(config, None).unwrap();
                     writer.push_rgb8_chunk_owned(vec![0; 256 * 256 * 3 * 12], 12).unwrap();
                     let _ = writer.finish();
@@ -2845,7 +2845,7 @@ mod tests {
             })
         };
         let ended = thread::scope(|scope| encoders.map(|encoder| scope.spawn(|| ended_for(encoder))).map(|run| run.join().unwrap()));
-        assert_eq!(ended, [None, Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress)]);
+        assert_eq!(ended, [None, None, Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress)]);
     }
 
     /// A real one: signs while it makes 3 s of video at the pace it plays, and none while it waits for the next frame.
@@ -2860,17 +2860,18 @@ mod tests {
         let out = ffmpeg_file_arg(&dir.path().join("works.avi")).unwrap();
         let args = ["-y", "-loglevel", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc=s=640x360:d=3", "-c:v", "rawvideo"].map(OsString::from);
         let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).chain([out.as_os_str()]).collect();
-        let signs = Arc::new(AtomicU64::new(0));
-        signs::counted_in(&signs, || run_ffmpeg_checked(&args)).unwrap();
-        assert!(signs.load(Ordering::Acquire) >= 2, "{signs:?}");
+        let heard = Arc::new(signs::Heard::default());
+        let signs = || (heard.got_on.load(Ordering::Acquire), heard.busy.load(Ordering::Acquire));
+        signs::counted_in(&heard, || run_ffmpeg_checked(&args)).unwrap();
+        assert!(signs().0 >= 2, "{heard:?}");
 
-        signs::counted_in(&signs, || {
+        signs::counted_in(&heard, || {
             let mut writer = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(dir.path().join("waits.mp4"), 256, 256), None).unwrap();
             writer.push_rgb8_chunk(&vec![90; 256 * 256 * 3 * 2], 2).unwrap();
             thread::sleep(Duration::from_millis(2500));
-            let before = signs.load(Ordering::Acquire);
+            let before = signs();
             thread::sleep(Duration::from_millis(3500));
-            assert_eq!(signs.load(Ordering::Acquire), before);
+            assert_eq!(signs(), before);
             assert_eq!(writer.finish().unwrap().frames_written, 2);
         });
     }

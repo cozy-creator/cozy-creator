@@ -34,6 +34,7 @@ use strassen::author::{
     TextEncoderRole, TextMeta, TokenKind, Video, WeightInvalidationSummary,
 };
 use strassen::engine::WarmCacheReclaimGuard;
+use strassen::exec::signs::{Life, SAY_BUSY_AFTER};
 use strassen::exec::{BakedWeightCacheStats, HardwareBudget, LiveBackendStats};
 use strassen::prelude::{DType, Image, Images, Part, Request, TensorDesc, TextDelta};
 use strassen::tokenizer::Tokenizer;
@@ -377,6 +378,8 @@ fn build_text_encode_request(
 
     Ok(req)
 }
+
+const STAGE_VIDEO_SLOW: &str = "The video takes unusually long to read or save. You can cancel this run.";
 
 type SharedSinkState<'a> = (&'a mut dyn RunProgressSink, usize, usize, String);
 
@@ -2060,12 +2063,18 @@ impl HostAuthorSession {
                 host = host.with_wait_permit(permit);
             }
 
-            let goes_on = || {
-                if let Ok(mut guard) = sink_ref.lock() {
-                    guard.0.on_sign();
+            // An FFmpeg that is only busy keeps the run alive, but its person should know. What they read is the stage.
+            let slow = std::cell::Cell::new(false);
+            let lives = move |life: Life| {
+                let Ok(mut guard) = sink_ref.lock() else { return };
+                let is_slow = matches!(life, Life::Busy(quiet) if quiet >= SAY_BUSY_AFTER);
+                if slow.replace(is_slow) != is_slow {
+                    let stage = if is_slow { STAGE_VIDEO_SLOW.to_owned() } else { guard.3.clone() };
+                    guard.0.on_stage(&stage);
                 }
+                guard.0.on_sign();
             };
-            let out = signs.with(goes_on, || {
+            let out = signs.with(lives, || {
                 strassen::exec::with_request_cancellation(cancel_flag, || {
                     with_request(&mut host, |req| block_on(f(req, arg)))
                 })
