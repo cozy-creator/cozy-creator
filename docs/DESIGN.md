@@ -469,7 +469,7 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
   | 5 s | GPU memory limit | RTX 5090 |
   |---|---|---|
   | from text | 6 GiB | 59 s |
-  | with a 5 s clip as reference | **from 10 GiB on** | 227 s. At 8 GiB it's refused: it needs 7.48 GiB, and 7.32 are free |
+  | with a 5 s clip as reference | **from 10 GiB on** | 273 s. At 8 GiB it's refused: it needs 7.48 GiB, and 7.32 are free |
 
   Calculated, not measured: the clip's run begins to fit at a limit of about 8.3 GiB, 10 s from text at 8 GiB, 15 s at 12 GiB.
 - **Keys and values are kept between steps only where the conditioning is causal (`cr-612`):** Qwen-Image 2.1's text and references never attend to the picture and take no step's time (`causal_condition`), so their keys and values are the same in every step, and keeping them is the model as it was built. In FLUX.3 Klein, MiniMax-H3, H3-Image and P-H3-Image the references attend to the picture and change with it. There keeping them is an approximation that destroyed small text, left traces and turned a striped top black, so none of them does it, in any profile.
