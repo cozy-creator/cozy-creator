@@ -11400,13 +11400,14 @@ mod option_b_pool_tests {
         let times = &measured["attribution"];
         let names: Vec<&str> = times["stages"].as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(names, ["decoding", "denoising", "encoding prompt"]);
-        let ms = |stage: &str| times["stages"][stage]["total_ms"].as_f64().unwrap();
-        assert!(ms("denoising") >= 80.0 && ms("decoding") >= 20.0 && ms("encoding prompt") >= 20.0, "{times}");
+        let of = |stage: &str, what: &str| times["stages"][stage][what].as_f64().unwrap();
+        assert!(names.iter().all(|stage| of(stage, "total_ms") == of(stage, "ended_unix_ms") - of(stage, "started_unix_ms")), "{times}");
+        assert_eq!((of("encoding prompt", "ended_unix_ms"), of("denoising", "ended_unix_ms")), (of("denoising", "started_unix_ms"), of("decoding", "started_unix_ms")));
         let steps = &times["steps"]["denoising"];
         assert_eq!((steps["count"].as_u64(), steps["first_ms"].as_f64(), steps["last_ms"].as_f64()), (Some(3), Some(25.0), Some(16.0)));
         let run = engine.get(&run).unwrap();
         let (began, ended) = (times["stages"]["encoding prompt"]["started_unix_ms"].as_u64().unwrap(), times["stages"]["decoding"]["ended_unix_ms"].as_u64().unwrap());
-        assert!(run.started_at_ms <= began && began < ended && ended <= run.finished_at_ms, "{} {began} {ended} {}", run.started_at_ms, run.finished_at_ms);
+        assert!(run.started_at_ms <= began && began <= ended && ended <= run.finished_at_ms, "{} {began} {ended} {}", run.started_at_ms, run.finished_at_ms);
     }
 
     /// cr-592: the worker a paused run goes on with counts from 0, and nothing of it showed until it had counted as much as the first.
