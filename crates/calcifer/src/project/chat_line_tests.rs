@@ -45,6 +45,11 @@ impl Chat {
         self.row("chat").await.takes.pop().unwrap().id
     }
 
+    /// How many answers there are. A stopped one without a word had a number, too.
+    fn answers(&self) -> usize {
+        self.project.folder.lock().unwrap().asset("chat").map_or(0, |held| held.versions.len())
+    }
+
     async fn questions(&self) -> Vec<String> {
         self.shown("chat").await.into_iter().map(|(_, asked, ..)| asked).collect()
     }
@@ -112,7 +117,7 @@ fn what_waits_for_a_stopped_answer_waits_for_its_person() {
         assert_eq!(chat.says_send(&one, Some(&four)).await, 200);
         assert_eq!(texts(&chat.line().await), [("four", false), ("one", false), ("three FACT-berth-14", false)]);
         chat.lets(false);
-        chat.till("all of them", |chat| chat.newest("chat") >= 5 && chat.idle()).await;
+        chat.till("all of them", |chat| chat.answers() == 5 && chat.idle()).await;
         assert_eq!(chat.questions().await, ["My boat is called FACT-marigold.", "HOLD Something else.", "four", "one", "three FACT-berth-14"]);
         assert_eq!(ids(&chat.row("chat").await).last().unwrap(), &(three.clone(), Some(one)));
         // Sent already, it can't be changed or taken back any more.
