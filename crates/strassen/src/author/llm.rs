@@ -3065,8 +3065,14 @@ impl CachedPrefixEntry {
     }
 
     fn bytes(&self) -> u64 {
-        self.state.values().map(DeviceTensorId::byte_len).sum()
+        bytes_of([self])
     }
+}
+
+/// What `entries` take. Those of one conversation share their rows.
+fn bytes_of<'a>(entries: impl IntoIterator<Item = &'a CachedPrefixEntry>) -> u64 {
+    let values = entries.into_iter().flat_map(|entry| entry.state.values());
+    values.map(|value| (value.id(), value.byte_len())).collect::<BTreeMap<_, _>>().into_values().sum()
 }
 
 #[test]
@@ -3271,19 +3277,32 @@ impl LlmPrefixCache {
         for idx in self.superseded_by(&entry).into_iter().rev() {
             Self::entry_release_ids(self.entries.remove(idx), &mut to_release);
         }
-        let mut bytes = entry.bytes() + self.entries.iter().map(CachedPrefixEntry::bytes).sum::<u64>();
         while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_entries || bytes > max_bytes)
+            && (self.entries.len() >= self.max_entries || bytes_of(self.entries.iter().chain([&entry])) > max_bytes)
         {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].last_used_seq)
                 .unwrap_or(0);
-            let old = self.entries.remove(oldest);
-            bytes -= old.bytes();
-            Self::entry_release_ids(old, &mut to_release);
+            Self::entry_release_ids(self.entries.remove(oldest), &mut to_release);
         }
         self.entries.push(entry);
         to_release
+    }
+
+    /// The tensor `id` is `grown` now, with more rows behind those that entries have of it.
+    pub(crate) fn grew(&mut self, id: u64, grown: &DeviceTensorId) {
+        let states = self.entries.iter_mut().flat_map(|entry| {
+            let state = &mut entry.state;
+            [&mut state.target].into_iter().chain(state.head.as_mut().map(|head| &mut head.state))
+        });
+        for State { cap, kept } in states {
+            for (keep, value) in kept.values_mut().filter(|(_, value)| value.id() == id) {
+                if let Keep::Rows { axis, tokens } = *keep {
+                    *cap = (*cap).max(grown.desc().shape[axis] * tokens);
+                }
+                *value = grown.clone();
+            }
+        }
     }
 
     /// Drain all entries and return their retained `DeviceTensorId`s for release.
@@ -4761,6 +4780,25 @@ fn planned_room(cap: usize) -> usize {
     // More makes the arena larger for every chat (`QsaIndexBlocks` scores all live pools).
     const SHORT_CHAT: usize = 32_768;
     cap.next_power_of_two().max(SHORT_CHAT)
+}
+
+/// The room that the rows of a state with `cap` have addresses for, which take no memory. A chat grows where it is up to
+/// [`LONGEST_CHAT`]. A longer one is copied at each power of two: then its rows are on the card twice, for as long as a saved
+/// prompt has the old ones.
+fn reserved_room(cap: usize) -> usize {
+    planned_room(cap).max(LONGEST_CHAT)
+}
+
+/// From 32,768 tokens on a chat's rows didn't fit in the addresses reserved for them, and were copied (`qwen4-35b-a3b`, 865 MB). The
+/// weights that left for it were loaded again before the first word.
+#[test]
+fn a_chat_grows_past_32768_tokens_in_its_buffers() {
+    let rows = Keep::Rows { axis: 0, tokens: 1 };
+    let bytes = |room| rows.with_room(&TensorDesc::contiguous([1, 512], DType::Bf16), room).byte_len().unwrap();
+    let reserved = bytes(reserved_room(kv_bucket_capacity(6_800)));
+    for tokens in [13_927, 28_515, 35_852, 65_537, LONGEST_CHAT] {
+        assert!(bytes(kv_bucket_capacity(tokens)) <= reserved, "{tokens} tokens");
+    }
 }
 
 fn import_i32_vec(
@@ -6428,6 +6466,8 @@ struct Step<'a, 'r> {
     room: usize,
     /// How many tokens the next step reads, where that is known.
     next: Option<usize>,
+    /// Whether it reads a prompt, so that nobody has seen a word of the answer yet.
+    prompt: bool,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
     logits: bool,
@@ -6520,7 +6560,7 @@ fn ready_state<'r>(
             }
         }
         fresh = true;
-        let reserve = k.with_room(planned_room(cap)).byte_len()?;
+        let reserve = k.with_room(reserved_room(cap)).byte_len()?;
         let own = private_copy(host, &desc, reserve, now, wrap)?;
         state.kept.insert(k.key, (k.keep, own));
     }
@@ -6541,7 +6581,7 @@ fn bring_back<'r>(host: &mut (dyn RequestHost + '_), session: &mut Session<'r>, 
     let mut kept = session.copies.values().map(|copy| (copy.handle_id(), 0)).collect::<Vec<_>>();
     let state = session.state_read_by(head)?;
     for (keep, value) in state.kept.values().filter(|(_, value)| is_own(host, value)) {
-        kept.push((value.handle_id(), keep.with_room(value.desc(), planned_room(state.cap)).byte_len()?));
+        kept.push((value.handle_id(), keep.with_room(value.desc(), reserved_room(state.cap)).byte_len()?));
     }
     host.bring_back(&kept)
 }
@@ -6818,9 +6858,22 @@ fn record_step_with<'r>(
     Ok(recorded)
 }
 
-/// Whether no fork or saved prefix shares `value`.
+/// Whether the session may write `value` where it is: no fork shares it, and a saved prefix at most the rows before.
 fn is_own(host: &(dyn RequestHost + '_), value: &Tensor<'_>) -> bool {
-    value.interest_count() == 1 && host.is_handle_unaliased(value.handle_id(), 1)
+    value.interest_count() == 1 && host.is_handle_own(value.handle_id())
+}
+
+/// Asks for the rows of the tokens from `from` on, for each value that saved prefixes have too. The session then writes on
+/// behind theirs.
+fn write_behind(host: &mut (dyn RequestHost + '_), state: &State<Tensor<'_>>, from: usize) {
+    for (keep, value) in state.kept.values() {
+        if let Keep::Rows { tokens, .. } = *keep
+            && value.interest_count() == 1
+        {
+            // A saved prefix can end within the tokens of a row.
+            host.write_behind(value.handle_id(), from / tokens * tokens);
+        }
+    }
 }
 
 /// The most that `run_step` takes at a time, beside what is there, to get ready what a step keeps with room for `cap`
@@ -6880,7 +6933,7 @@ fn fit_experts<'r>(
         host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>());
     }
     let counted = host.expert_fit(recorded.graph.fingerprint);
-    if more == 0 && counted.step {
+    if more == 0 && counted.step && !(counted.due && !step.prompt) {
         return Ok(false);
     }
     let first_drafted = step.hidden && !counted.draft_head && model.draft.is_some();
@@ -6951,6 +7004,11 @@ fn run_step<'r>(
     let out_rows = if step.out_rows.is_empty() { &last } else { step.out_rows };
     let step = &Step { out_rows, ..*step };
     let room = kv_bucket_capacity(step.room.max(step.cursor + n));
+    // First, as making room for anything else could take these off the card.
+    write_behind(host, session.state_read_by(head)?, step.cursor);
+    if let Some(next) = session.state.head.as_ref().filter(|_| !head) {
+        write_behind(host, &next.state, step.cursor);
+    }
     bring_back(host, session, head)?;
     let cap = session.state_read_by(head)?.cap.max(room);
 
@@ -7200,7 +7258,8 @@ fn keep_step<'r>(
             let mut start = vec![0; k.desc.shape.len()];
             start[axis] = cursor;
             let all = state.kept[&k.key].1.handle_id();
-            host.write_slice_unpublished(all, next.handle_id(), &start, 1)?;
+            let holders = if host.is_handle_own(all) { usize::MAX } else { 1 };
+            host.write_slice_unpublished(all, next.handle_id(), &start, holders)?;
         } else {
             whole.push((k.key, (k.keep, next)));
         }
@@ -7336,6 +7395,7 @@ fn head_reads<'r>(
             cursor: step.cursor + skip,
             room: step.room,
             next: step.next,
+            prompt: step.prompt,
             media: step.media,
             carry: Some(&carry),
             ..Step::default()
@@ -8254,6 +8314,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let want = Step {
                             room,
                             next,
+                            prompt: true,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             round_cost: drafting.then_some(round_cost),
@@ -8307,8 +8368,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         next_logits = read.logits;
                         if end == room && end < full_n {
-                            // Saved before the rest is read, so that the copy it's read in is the only state it has to have on
-                            // the card. These rows are the prompt's own, and right whatever fails after them.
+                            // Saved before the rest is read, whose rows go behind these. These are the prompt's own, and right
+                            // whatever fails after them.
                             publish_prefix(host, self.session, model, config_digest)?;
                         }
                     }

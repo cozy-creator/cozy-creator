@@ -1377,9 +1377,13 @@ pub trait RequestHost {
     fn supports_device_argmax(&self) -> bool {
         false
     }
-    fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
+    /// Whether nobody else holds the handle's tensor, or [`Self::write_behind`] let its chat write there.
+    fn is_handle_own(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Asks to write the rows of the tokens from `from` on where they are, though saved chats have those before. Not if they
+    /// have left the card: they're copied there instead.
+    fn write_behind(&mut self, _handle_id: u64, _from: usize) {}
     /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
     fn is_only_handle(&self, _handle_id: u64) -> bool {
         false
@@ -1473,7 +1477,7 @@ pub trait RequestHost {
     /// What the expert slots were chosen for.
     #[allow(private_interfaces)]
     fn expert_fit(&self, _step: GraphFingerprint) -> ExpertFitted {
-        ExpertFitted { step: true, draft_head: true }
+        ExpertFitted { step: true, due: false, draft_head: true }
     }
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
     /// fit beside them. True if they changed.
@@ -6172,6 +6176,8 @@ pub struct SessionRequestHost<'a> {
     declared_roles: BTreeSet<String>,
     role_adapters: BTreeMap<String, Vec<String>>,
     next_id: u64,
+    /// Tells its handles from other requests'.
+    nonce: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
     kv_caches: HashMap<u64, TieredKvStore>,
@@ -6259,6 +6265,7 @@ impl<'a> SessionRequestHost<'a> {
             declared_roles: BTreeSet::new(),
             role_adapters: BTreeMap::new(),
             next_id: 1,
+            nonce: NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed),
             handles: HashMap::new(),
             states: HashMap::new(),
             kv_caches: HashMap::new(),
@@ -7556,14 +7563,20 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().has_nan_safe_argmax_f32()
     }
 
-    fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {
-        let Some(dev_id) = self.handles.get(&handle_id) else {
-            return false;
-        };
-        self.session
-            .tensor_store()
-            .refcount(dev_id)
-            .is_ok_and(|rc| rc <= max_refs)
+    fn is_handle_own(&self, handle_id: u64) -> bool {
+        let writer = (self.nonce, handle_id);
+        self.handles.get(&handle_id).is_some_and(|dev| self.session.tensor_store().may_write(dev, writer, None))
+    }
+
+    fn write_behind(&mut self, handle_id: u64, from: usize) {
+        let writer = (self.nonce, handle_id);
+        let Some(dev) = self.handles.get(&handle_id) else { return };
+        let store = self.session.tensor_store();
+        // Asked for every tensor in every step, and mostly the answer is there already.
+        if store.may_write(dev, writer, Some(from)) || !store.writes_behind(dev, writer) && self.is_handle_host_spilled(handle_id) {
+            return;
+        }
+        self.session.backend_mut().write_behind(dev, writer, from);
     }
 
     fn is_only_handle(&self, handle_id: u64) -> bool {
@@ -7913,8 +7926,13 @@ impl RequestHost for SessionRequestHost<'_> {
         let Some(grown) = self.session.grow_tensor(&dev_id, desc, axis)? else {
             return Ok(None);
         };
+        let wrote_behind = self.session.tensor_store().writes_behind(&grown, (self.nonce, handle_id));
         self.handles.remove(&handle_id);
-        Ok(Some(self.register_device_handle(grown)))
+        let record = self.register_device_handle(grown.clone());
+        if wrote_behind {
+            self.session.backend_mut().writer_is_now(&grown, (self.nonce, record.0));
+        }
+        Ok(Some(record))
     }
 
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
@@ -8357,9 +8375,11 @@ impl RequestHost for SessionRequestHost<'_> {
         // failed retain leaves both the old cache and its LRU intact.
         let mut retained = Vec::new();
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
+            // Other conversations begin with the system turn too: they'd get the room of the one that wrote on behind it.
+            let tokens = if entry.is_system { usize::MAX } else { entry.consumed };
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_saved(&dev)?;
+                self.session.retain_saved(&dev, tokens)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
