@@ -3703,7 +3703,8 @@ mod tests {
             return Ok(());
         }
         FULL_AT.set(None);
-        Err(AuthorError::Exec(ExecError::OutOfMemory { location: "test".into(), requested_bytes: 1, available_bytes: 0 }))
+        let short = strassen::Shortage::of(strassen::Memory::Gpu, strassen::ShortAt::Step);
+        Err(AuthorError::Exec(ExecError::OutOfMemory { location: "test".into(), requested_bytes: 1, available_bytes: 0, short }))
     }
 
     fn tiny_dit_cfg_for_kv_tests() -> MinimaxH3Config {

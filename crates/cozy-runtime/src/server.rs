@@ -75,7 +75,7 @@ use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::ResolvedModelWeights;
-use strassen::{Error, Result};
+use strassen::{Error, Memory, OutOfMemory, Result, ShortAt, Shortage};
 use strassen_model::LazyResource;
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
@@ -1616,6 +1616,11 @@ impl ExecutorSession {
     /// Optional hard VRAM ceiling (in bytes) passed to `varena::set_limit` (`None` = uncapped).
     pub fn vram_cap_bytes(&self) -> Option<u64> {
         self.vram_cap_bytes
+    }
+
+    /// The limit on the GPU's memory, unless it's above what the GPU has.
+    fn own_vram_limit(&self) -> Option<u64> {
+        self.vram_cap_bytes.filter(|&cap| cap <= self.vram_budget_bytes)
     }
 
     pub fn loaded_construction_count(&self) -> usize {
@@ -5980,10 +5985,15 @@ impl ExecutorSession {
                     Err(refusal_err) => {
                         let (variant_name, block_count, peak) = construction_meta(self);
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        let (code, msg, needs, extra_fields) = match refusal_err {
+                        let (outcome, short, needs, extra_fields) = match refusal_err {
                             LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
-                                "unknown_device_capacity",
-                                format!("unknown device VRAM capacity on gpu={gpu_id}"),
+                                runtime_outcome(
+                                    "refused",
+                                    "unknown_device_capacity",
+                                    format!("unknown device VRAM capacity on gpu={gpu_id}"),
+                                    String::new(),
+                                ),
+                                None,
                                 None,
                                 json!({
                                     "variant": variant_name,
@@ -5993,29 +6003,35 @@ impl ExecutorSession {
                             LiveAdmissionRefusal::InfeasibleFloor {
                                 gpu_id,
                                 required_bytes,
-                                available_bytes,
                                 shortfall_bytes,
                                 pinned_bytes,
                                 largest_block_bytes,
                                 min_activation_bytes,
-                            } => (
-                                "device_out_of_memory",
-                                format!(
+                                ..
+                            } => {
+                                let needs = needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes);
+                                let [required_bytes, available_bytes, shortfall_bytes] = refused_for(required_bytes, shortfall_bytes);
+                                let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit());
+                                let detail = format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
-                                ),
-                                needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes),
-                                json!({
-                                    "variant": variant_name,
-                                    "block_count": block_count,
-                                    "gpu_id": gpu_id,
-                                    "required_bytes": required_bytes,
-                                    "available_bytes": available_bytes,
-                                    "shortfall_bytes": shortfall_bytes,
-                                    "pinned_bytes": pinned_bytes,
-                                    "largest_block_bytes": largest_block_bytes,
-                                    "min_activation_bytes": min_activation_bytes,
-                                }),
-                            ),
+                                );
+                                (
+                                    runtime_outcome("refused", short.code(), short.in_words(), detail),
+                                    Some(short),
+                                    needs,
+                                    json!({
+                                        "variant": variant_name,
+                                        "block_count": block_count,
+                                        "gpu_id": gpu_id,
+                                        "required_bytes": required_bytes,
+                                        "available_bytes": available_bytes,
+                                        "shortfall_bytes": shortfall_bytes,
+                                        "pinned_bytes": pinned_bytes,
+                                        "largest_block_bytes": largest_block_bytes,
+                                        "min_activation_bytes": min_activation_bytes,
+                                    }),
+                                )
+                            }
                         };
                         return finish_frame(
                             &mut sink,
@@ -6024,14 +6040,7 @@ impl ExecutorSession {
                                 ok: true,
                                 request_id: invoke.request_id,
                                 quiescent: true,
-                                outcome: Some(Outcome {
-                                    terminal: "refused".into(),
-                                    origin: "runtime".into(),
-                                    code: code.into(),
-                                    message: msg,
-                                    traceback: String::new(),
-                                    paused_checkpoint: None,
-                                }),
+                                outcome: Some(outcome),
                                 metrics: Some(Metrics {
                                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                                     peak_vram_bytes: Some(peak as i64),
@@ -6039,6 +6048,7 @@ impl ExecutorSession {
                                     ..Default::default()
                                 }),
                                 needs_free_bytes: needs,
+                                short,
                                 fields: extra_fields,
                                 ..Frame::default()
                             },
@@ -6055,7 +6065,12 @@ impl ExecutorSession {
                 Err(insuff) => {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    let available_bytes = insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes);
+                    let [required_bytes, available_bytes, shortfall_bytes] = refused_for(insuff.needed_bytes, insuff.shortfall_bytes);
+                    let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit());
+                    let detail = format!(
+                        "insufficient VRAM on gpu={}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)",
+                        insuff.gpu_id
+                    );
                     return finish_frame(
                         &mut sink,
                         Frame {
@@ -6063,17 +6078,8 @@ impl ExecutorSession {
                             ok: true,
                             request_id: invoke.request_id,
                             quiescent: true,
-                            outcome: Some(Outcome {
-                                terminal: "refused".into(),
-                                origin: "runtime".into(),
-                                code: "device_out_of_memory".into(),
-                                message: format!(
-                                    "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
-                                    insuff.gpu_id, insuff.needed_bytes, available_bytes, insuff.shortfall_bytes
-                                ),
-                                traceback: String::new(),
-                                paused_checkpoint: None,
-                            }),
+                            outcome: Some(runtime_outcome("refused", short.code(), short.in_words(), detail)),
+                            short: Some(short),
                             metrics: Some(Metrics {
                                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                                 peak_vram_bytes: Some(peak as i64),
@@ -6085,9 +6091,9 @@ impl ExecutorSession {
                                 "variant": variant_name,
                                 "block_count": block_count,
                                 "gpu_id": insuff.gpu_id,
-                                "required_bytes": insuff.needed_bytes,
+                                "required_bytes": required_bytes,
                                 "available_bytes": available_bytes,
-                                "shortfall_bytes": insuff.shortfall_bytes,
+                                "shortfall_bytes": shortfall_bytes,
                             }),
                             ..Frame::default()
                         },
@@ -7217,12 +7223,19 @@ enum InvokeError {
         code: &'static str,
         message: String,
     },
+    /// `message` is all that a person needs to read, `detail` for who looks closer.
+    InWords {
+        code: &'static str,
+        message: String,
+        detail: String,
+        short: Option<Shortage>,
+    },
     ExecutionFailed(String),
 }
 
 impl std::fmt::Display for InvokeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Io(e) => write!(f, "I/O error: {e}"), Self::Cancelled => f.write_str("cancelled"), Self::CudaUnavailable(m) | Self::ExecutionFailed(m) => f.write_str(m), Self::Categorized { code, message } => write!(f, "{code}: {message}") }
+        match self { Self::Io(e) => write!(f, "I/O error: {e}"), Self::Cancelled => f.write_str("cancelled"), Self::CudaUnavailable(m) | Self::ExecutionFailed(m) => f.write_str(m), Self::InWords { detail, .. } => f.write_str(detail), Self::Categorized { code, message } => write!(f, "{code}: {message}") }
     }
 }
 
@@ -7232,11 +7245,16 @@ const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
+    if let Some(full) = err.out_of_memory() {
+        return out_of_memory(full);
+    }
     match err {
         Error::Cancelled => InvokeError::Cancelled,
-        Error::OutOfMemory(_) => InvokeError::Categorized {
-            code: "device_out_of_memory",
-            message: err.to_string(),
+        Error::GpuHandover(detail) if !is_sticky_cuda_fault(&detail) => InvokeError::InWords {
+            code: "gpu_handover_failed",
+            message: "This run gives its GPU to a run it calls, and it didn't get there or didn't come back: start it again.".into(),
+            detail,
+            short: None,
         },
         Error::TextEncoder(ref msg) if msg.starts_with(LlmUnavailable::CODE) => {
             InvokeError::Categorized {
@@ -7307,11 +7325,43 @@ fn map_varena_reclaim_invoke_err(err: varena::Error) -> InvokeError {
             code: CUDA_CONTEXT_POISONED_CODE,
             message,
         },
-        other if other.is_oom() => InvokeError::Categorized {
-            code: "device_out_of_memory",
-            message,
-        },
+        other if other.is_oom() => {
+            let (asked, free) = match other {
+                varena::Error::OutOfMemory { requested_bytes } => (Some(requested_bytes), None),
+                varena::Error::Exhausted { requested_bytes: asked, available_bytes: free }
+                | varena::Error::InsufficientPhysicalVram { required_bytes: asked, available_bytes: free } => (Some(asked), Some(free)),
+                _ => (None, None),
+            };
+            let [asked, free] = [asked, free].map(|bytes| bytes.map(|bytes| bytes as u64));
+            let short = Shortage { asked, free, ..Shortage::of(Memory::Gpu, ShortAt::Admission) };
+            out_of_memory(OutOfMemory { short, detail: message })
+        }
         _ => map_strassen_invoke_err(Error::Kernel(message)),
+    }
+}
+
+/// What a refusal says was required, available and missing, in whole MiB.
+fn refused_for(required: u64, shortfall: u64) -> [u64; 3] {
+    let [required, shortfall] = [required, shortfall].map(executor_api::whole_mib);
+    [required, required.saturating_sub(shortfall), shortfall]
+}
+
+fn short_at_admission(asked: u64, free: u64, limit: Option<u64>) -> Shortage {
+    Shortage { asked: Some(asked), free: Some(free), limit, ..Shortage::of(Memory::Gpu, ShortAt::Admission) }
+}
+
+fn out_of_memory(OutOfMemory { short, detail }: OutOfMemory) -> InvokeError {
+    InvokeError::InWords { code: short.code(), message: short.in_words(), detail, short: Some(short) }
+}
+
+fn runtime_outcome(terminal: &str, code: &str, message: String, detail: String) -> Outcome {
+    Outcome {
+        terminal: terminal.into(),
+        origin: "runtime".into(),
+        code: code.into(),
+        message,
+        traceback: detail,
+        paused_checkpoint: None,
     }
 }
 
@@ -7399,6 +7449,19 @@ fn invoke_error_to_frame(
                 ..Frame::default()
             })
         }
+        InvokeError::InWords { code, message, detail, short } => Ok(Frame {
+            reply: "invoke".into(),
+            ok: true,
+            request_id,
+            quiescent: true,
+            outcome: Some(runtime_outcome("failed", code, message, format!("{variant_name} ({block_count} blocks): {detail}"))),
+            metrics: Some(Metrics {
+                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                ..Default::default()
+            }),
+            short,
+            ..Frame::default()
+        }),
         InvokeError::ExecutionFailed(msg) => {
             let is_poisoned = is_sticky_cuda_fault(&msg);
             let code = if is_poisoned {
@@ -10138,11 +10201,19 @@ fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) 
     }
 }
 
-/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for: at least 64 MiB more than it had.
+/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for.
 fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
     let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
     let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
-    (!poisoned && free > 0).then(|| free.saturating_add(reclaimable).min(limit).saturating_add(shortfall_bytes.max(64 << 20)))
+    (!poisoned && free > 0).then(|| needs_in_all(free.saturating_add(reclaimable), shortfall_bytes, limit))
+}
+
+/// What a request needs that had `has` and lacked `shortfall`: at least 64 MiB more than it had, in whole MiB. What fits `limit`
+/// isn't rounded past it, as the scheduler ends a run that needs more.
+fn needs_in_all(has: u64, shortfall: u64, limit: u64) -> u64 {
+    let needs = has.min(limit).saturating_add(shortfall.max(64 << 20));
+    let whole = executor_api::whole_mib(needs);
+    if needs <= limit { whole.min(limit) } else { whole }
 }
 
 fn build_residency_report_frame(
@@ -13695,7 +13766,7 @@ mod tests {
         let t0 = Instant::now();
 
         let oom_frame = invoke_error_to_frame(
-            map_strassen_invoke_err(Error::OutOfMemory("cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into())),
+            map_strassen_invoke_err(Error::OutOfMemory(OutOfMemory::gpu("cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)"))),
             "req-1".into(),
             "fibo-2-dev",
             46,
@@ -13705,8 +13776,29 @@ mod tests {
         .unwrap();
         let oom_out = oom_frame.outcome.unwrap();
         assert_eq!(oom_out.code, "device_out_of_memory");
-        assert!(oom_out.message.contains("GPU out of memory"), "{}", oom_out.message);
-        assert!(!oom_out.message.contains("invalid configuration"), "{}", oom_out.message);
+        assert_eq!(oom_out.message, "The GPU ran out of memory: use a smaller size or a larger GPU.");
+        assert!(oom_out.traceback.contains("cuMemAlloc_v2 failed"), "{}", oom_out.traceback);
+
+        let short = Shortage { asked: Some(3 << 30), limit: Some(1 << 30), ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
+        let ram = map_strassen_invoke_err(Error::OutOfMemory(OutOfMemory { short, detail: "tensor 7".into() }));
+        let ram = invoke_error_to_frame(ram, "req-ram".into(), "fibo-2-dev", 46, 0, t0).unwrap();
+        assert_eq!(ram.short, Some(short));
+        let ram = ram.outcome.unwrap();
+        assert_eq!((ram.terminal.as_str(), ram.code.as_str()), ("failed", "host_out_of_memory"));
+        assert!(ram.message.starts_with("The run ran out of RAM (3.00 GiB asked for, 1.00 GiB is Cozy's limit on this machine)"), "{}", ram.message);
+
+        // A GPU that wasn't given back: what to do, and the reason beside it. One that broke on the way still ends its worker.
+        let handover = |why: &str| {
+            let err = map_strassen_invoke_err(Error::GpuHandover(why.into()));
+            invoke_error_to_frame(err, "req-call".into(), "fibo-2-dev", 46, 0, t0).unwrap()
+        };
+        let lost = handover("gpu_reacquire IPC demux closed");
+        assert!(lost.quiescent && lost.short.is_none());
+        let lost = lost.outcome.unwrap();
+        assert_eq!(lost.code, "gpu_handover_failed");
+        assert!(lost.message.ends_with("start it again.") && lost.traceback.ends_with("IPC demux closed"), "{lost:?}");
+        let broken = handover("CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)");
+        assert!(!broken.quiescent && broken.outcome.unwrap().code == CUDA_CONTEXT_POISONED_CODE);
 
         let te_frame = invoke_error_to_frame(
             map_strassen_invoke_err(Error::TextEncoder("failed to prepare text encoder metadata/tokenizer".into())),
@@ -13820,9 +13912,9 @@ mod tests {
 
         // 3. OOM (`CUDA_ERROR_OUT_OF_MEMORY`) is NOT a sticky context fault -> stays quiescent!
         let oom_frame = invoke_error_to_frame(
-            map_strassen_invoke_err(Error::OutOfMemory(
-                "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into(),
-            )),
+            map_strassen_invoke_err(Error::OutOfMemory(OutOfMemory::gpu(
+                "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)",
+            ))),
             "req-oom".into(),
             "flux-2-dev",
             56,
@@ -17189,6 +17281,16 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         );
     }
 
+    #[test]
+    fn a_need_is_in_whole_mib_and_no_larger_than_the_limit_it_fits() {
+        const MIB: u64 = 1 << 20;
+        let limit = (12 << 30) + 5;
+        assert_eq!(needs_in_all((8 << 30) + 7, 100 * MIB + 9, limit), (8 << 30) + 101 * MIB);
+        assert_eq!([limit - 64 * MIB, limit - 65 * MIB].map(|has| needs_in_all(has, 0, limit)), [limit, 12 << 30]);
+        assert_eq!(needs_in_all(limit - 64 * MIB + 1, 0, limit), (12 << 30) + MIB, "it was too much before it was rounded");
+        assert_eq!(refused_for(300 * MIB, 99 * MIB + 1), [300 * MIB, 200 * MIB, 100 * MIB]);
+    }
+
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     /// Codex Counterexample #4 (`design/strassen-model-cutover.md`):
     /// (a) Impossible memory floor is refused upfront before preparation with nonzero
@@ -17237,6 +17339,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(outcome.code, "device_out_of_memory");
         let required_bytes = refused.fields["required_bytes"].as_u64().unwrap_or(0);
         let available_bytes = refused.fields["available_bytes"].as_u64().unwrap_or(0);
+        assert_eq!(refused.short, Some(short_at_admission(required_bytes, available_bytes, Some(768 * MIB))));
+        assert!(outcome.message.contains("768 MiB is Cozy's limit"), "{}", outcome.message);
         let min_act_bytes = refused.fields["min_activation_bytes"].as_u64().unwrap_or(0);
         assert!(
             required_bytes > available_bytes && available_bytes > 0,
