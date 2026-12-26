@@ -4129,6 +4129,9 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     let all = [super::format::ALL.to_owned()];
     let why = if locks { "the project was locked" } else { "the project was moved to the trash" };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        if locks && let Err(error) = super::chat_line::locked(project) {
+            tracing::warn!("what was written to a chat isn't kept through a lock: {}", error.code);
+        }
         let cancelled = super::cancelled(api, project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
         ended.extend(cancelled.canceled);
     }

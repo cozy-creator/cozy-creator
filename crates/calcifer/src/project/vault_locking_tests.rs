@@ -483,6 +483,14 @@ fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::stor
     super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().run(run.as_str()).unwrap().unwrap()
 }
 
+/// `vault` locked as a person does it, whatever goes on there, and opened again.
+pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
+    assert_eq!(operated(api, vault, "lock", None).unwrap().vault.state, "locked");
+    let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
+    let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
+    hold(api, &vault.root, &vault.mount.view, keybag, secret);
+}
+
 /// `operate` as a person asks it.
 fn operated(api: &Arc<Api>, vault: &TestVault, action: &str, passphrase: Option<&str>) -> Result<VaultChanged, Error> {
     tokio::task::block_in_place(|| operate(api, &vault.root, &mut asked(action, passphrase), &mut Progress::quiet()))

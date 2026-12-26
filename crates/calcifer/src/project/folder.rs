@@ -711,6 +711,9 @@ pub(crate) struct Owed {
     /// The chats' answers whose conversations are being summed up ahead of the next question (cl-1543), by the answer's id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sums: BTreeMap<String, super::chat_fit::Sum>,
+    /// What's written to the chats while they answer (cl-1743), in the order written, until each is asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<super::chat_line::Message>,
 }
 
 /// What a walk owes: what it sent and what its renders asked. Kept apart from the project, so it changes as often as it likes.
@@ -803,6 +806,7 @@ impl WalkFile {
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        apart::<Vec<super::chat_line::Message>, super::chat_line::Message>(&mut saved, "/walk/messages", &mut unread);
         let mut walk: Self = serde_json::from_value(saved).ok()?;
         walk.pending.extend(going);
         // A render whose take is on its way stays, with nothing more to send: what asks for that take joins it there.
@@ -945,7 +949,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty() && self.messages.is_empty()
     }
 
     /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
@@ -2952,7 +2956,9 @@ impl Folder {
         warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
             self.writing_walk(|walk| {
-                *walk = WalkFile::default();
+                let messages = super::chat_line::elsewhere(std::mem::take(&mut walk.walk.messages));
+                *walk = WalkFile { walk: Owed { messages, ..Owed::default() }, ..WalkFile::default() };
+                walk.bind(Some(here));
                 Ok(())
             })?;
             self.drop_snapshots();

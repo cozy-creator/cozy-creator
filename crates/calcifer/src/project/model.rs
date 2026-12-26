@@ -10,7 +10,7 @@ use std::{
 use api::{
     calcifer::StreamEvent,
     error::{Error, Kind},
-    calcifer::project::{Asset as Row, Cut, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
+    calcifer::project::{Asset as Row, Cut, MessageNow, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
 };
 
 use super::{
@@ -81,12 +81,14 @@ struct Going {
     takes: HashMap<String, Vec<TakeNow>>,
     work: HashMap<String, Vec<WorkNow>>,
     sums: HashMap<String, Vec<SumNow>>,
+    /// By the box's id.
+    messages: HashMap<String, Vec<MessageNow>>,
 }
 
 impl Going {
     fn now(project: &Project, walk: &WalkFile) -> Self {
         let rendering = project.rendering.lock().expect("rendering lock").clone();
-        Self { rendering, making: making_now(walk), takes: takes_now(project, walk), work: super::chat_work::works_now(walk), sums: super::chat_fit::sums_now(project, walk) }
+        Self { rendering, making: making_now(walk), takes: takes_now(project, walk), work: super::chat_work::works_now(walk), sums: super::chat_fit::sums_now(project, walk), messages: super::chat_line::messages_now(walk) }
     }
 
     /// Whether asset `name` has the same going on `other`.
@@ -263,6 +265,7 @@ fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, Strin
     row.unseen = unseen_in(row, ids.get(&name_key(&row.name)).and_then(|id| unseen.get(id)));
     row.work = going.work.get(&name_key(&row.name)).cloned().unwrap_or_default();
     row.sums = going.sums.get(&name_key(&row.name)).cloned().unwrap_or_default();
+    row.messages = ids.get(&name_key(&row.name)).and_then(|id| going.messages.get(id)).cloned().unwrap_or_default();
     row.rendering = going.rendering.get(&row.name).copied();
     if row.rendering.is_some() {
         row.standing = RowStanding::Making;

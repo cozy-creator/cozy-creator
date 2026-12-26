@@ -189,6 +189,8 @@ async fn drive(api: Arc<Api>, mut working: Working) {
             Err(error) => warn!("a chat's work on its project: {}", error.code),
         }
         if working.over() {
+            // What waits in line for it looks whether it's done.
+            super::chat_line::go_on(&api, &project);
             return;
         }
     }

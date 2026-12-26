@@ -1,0 +1,215 @@
+//! Messages in line, over a project's routes, with the model of `chat_fit_tests`: it takes its time over what says HOLD.
+use api::calcifer::project::{Asset, MessageNow};
+use serde_json::{Value, json};
+
+use super::{
+    chat_fit_tests::{Chat, FACTS, SMALL, answering},
+    chat_tests::deep,
+    migrate_tests::build_test_api,
+    new_key,
+    vault::locking_tests::{VAULT_TEST_SERIAL, locked_and_opened, open_test_vault},
+};
+
+impl Chat {
+    /// `text` in line after turn `after`: its take.
+    async fn lines(&self, text: &str, after: Option<&str>) -> String {
+        let take = new_key();
+        self.post("assets/chat/messages", json!({"take": take, "text": text, "after": after, "on": ["rental"]})).await;
+        take
+    }
+
+    async fn line(&self) -> Vec<MessageNow> {
+        self.row("chat").await.messages
+    }
+
+    async fn says_send(&self, take: &str, after: Option<&str>) -> u16 {
+        let sent = json!({"send": {"after": after, "on": ["rental"]}});
+        self.http.patch(format!("{}/assets/chat/messages/{take}", self.at)).json(&sent).send().await.unwrap().status().as_u16()
+    }
+
+    fn lets(&self, hold: bool) {
+        *self.model.holds.lock().unwrap() = hold;
+    }
+
+    /// Asks what takes its time, and its take.
+    async fn begins(&self, question: &str) -> String {
+        self.lets(true);
+        let newest = self.newest("chat");
+        self.sends("chat", &format!("HOLD {question}"), Some(newest).filter(|newest| *newest > 0), 1).await;
+        self.row("chat").await.takes.pop().unwrap().id
+    }
+
+    async fn questions(&self) -> Vec<String> {
+        self.shown("chat").await.into_iter().map(|(_, asked, ..)| asked).collect()
+    }
+}
+
+fn texts(line: &[MessageNow]) -> Vec<(&str, bool)> {
+    line.iter().map(|message| (&*message.text, message.held)).collect()
+}
+
+/// Each message is asked by itself once the answer before it is there, in the order written, on from that answer, and once.
+#[test]
+fn messages_in_line_are_asked_one_after_another() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        let first = chat.begins("My boat is called FACT-marigold.").await;
+        let second = chat.lines("It is moored at FACT-berth-14.", Some(&first)).await;
+        let third = chat.lines("RECALL", Some(&second)).await;
+        assert_eq!(texts(&chat.line().await), [("It is moored at FACT-berth-14.", false), ("RECALL", false)]);
+        // The same request again adds nothing.
+        chat.post("assets/chat/messages", json!({"take": third, "text": "RECALL", "after": second, "on": ["rental"]})).await;
+        assert_eq!(chat.line().await.len(), 2);
+        assert_eq!(chat.newest("chat"), 0);
+
+        chat.lets(false);
+        chat.till("three answers", |chat| chat.newest("chat") == 3 && chat.idle()).await;
+        let shown = chat.shown("chat").await;
+        assert_eq!((chat.questions().await.last().unwrap().as_str(), shown.last().unwrap().2.as_str()), ("RECALL", FACTS));
+        let row = chat.row("chat").await;
+        assert_eq!((row.messages.len(), ids(&row)), (0, vec![(first.clone(), None), (second.clone(), Some(first)), (third, Some(second))]));
+        assert_eq!(chat.model.heard().len(), 3);
+        chat.down().await;
+    });
+}
+
+fn ids(row: &Asset) -> Vec<(String, Option<String>)> {
+    row.prefixes.iter().map(|version| (version.id.clone(), version.after.clone())).collect()
+}
+
+/// Stop ends the answer under way and nothing else: what waits stays until its person sends it, then the ones behind it go by themselves. One
+/// taken back leaves the others in line.
+#[test]
+fn what_waits_for_a_stopped_answer_waits_for_its_person() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        chat.asks("My boat is called FACT-marigold.").await;
+        let first = chat.id_of(1);
+        let stopped = chat.begins("Go on.").await;
+        let one = chat.lines("one", Some(&stopped)).await;
+        let two = chat.lines("two", Some(&one)).await;
+        let three = chat.lines("three FACT-berth-14", Some(&two)).await;
+        chat.post("cancel", json!({"names": [], "takes": [two]})).await;
+        chat.post("cancel", json!({"names": [], "takes": [stopped]})).await;
+        chat.till("its end", Chat::idle).await;
+        let line = chat.line().await;
+        assert_eq!((texts(&line), line[1].after.as_deref()), (vec![("one", true), ("three FACT-berth-14", false)], Some(&*one)));
+        assert_eq!(chat.newest("chat"), 1);
+
+        chat.lets(false);
+        assert_eq!(chat.says_send(&one, Some(&first)).await, 200);
+        chat.till("both", |chat| chat.newest("chat") >= 3 && chat.idle()).await;
+        assert_eq!(chat.questions().await, ["My boat is called FACT-marigold.", "one", "three FACT-berth-14"]);
+        assert_eq!(ids(&chat.row("chat").await).last().unwrap(), &(three.clone(), Some(one)));
+        // Sent already, it can't be changed or taken back any more.
+        assert_eq!(chat.says_send(&three, None).await, 409);
+        chat.down().await;
+    });
+}
+
+/// A failed answer sends nothing after it. A message whose chat can't be asked says why.
+#[test]
+fn nothing_follows_an_answer_that_failed() {
+    deep(async {
+        let chat = Chat::new(SMALL, 40).await;
+        let first = chat.begins(&"word ".repeat(60)).await;
+        chat.lines("and then", Some(&first)).await;
+        chat.lets(false);
+        chat.till("its failure", Chat::idle).await;
+        assert!(chat.shown("chat").await.pop().unwrap().4.is_some());
+        let line = chat.line().await;
+        assert_eq!((texts(&line), line[0].failure.is_none()), (vec![("and then", true)], true));
+        let gone = new_key();
+        assert_eq!(chat.says_send(&line[0].take, Some(&gone)).await, 200);
+        chat.till("a refusal", |chat| chat.project.folder.walk_now().unwrap().walk.messages.iter().any(|message| message.failure.is_some())).await;
+        assert_eq!(texts(&chat.line().await), [("and then", true)]);
+        chat.down().await;
+    });
+}
+
+/// A restart goes on with the line. In a copy of the project it waits for a person.
+#[test]
+fn a_restart_goes_on_with_the_line_and_a_copy_does_not() {
+    deep(async {
+        for copied in [false, true] {
+            let mut chat = Chat::new(SMALL, 8_192).await;
+            super::bind_calcifer(chat.root.path()).unwrap();
+            let first = chat.begins("My boat is called FACT-marigold.").await;
+            chat.lines("RECALL", Some(&first)).await;
+            let id = chat.project.id.clone();
+            let (root, model) = chat.down().await;
+            if copied {
+                // Another Calcifer's by now.
+                std::fs::remove_file(root.path().join("id")).unwrap();
+                super::bind_calcifer(root.path()).unwrap();
+            }
+            let api = build_test_api(root.path());
+            drop(api.projects.store(&api, &id).await.unwrap());
+            let project = api.projects.open(&api, &root.path().join("project")).unwrap();
+            *model.holds.lock().unwrap() = false;
+            chat = Chat::open(root, api, project, model).await;
+            if copied {
+                chat.till("nothing", Chat::idle).await;
+                assert_eq!(texts(&chat.line().await), [("RECALL", true)]);
+            } else {
+                chat.till("both answers", |chat| chat.newest("chat") == 2 && chat.idle()).await;
+                assert_eq!((chat.shown("chat").await.pop().unwrap().2.as_str(), chat.line().await.len()), ("FACT-marigold", 0));
+            }
+            chat.down().await;
+        }
+    });
+}
+
+/// A lock keeps what no run has yet, a question asked too, encrypted as the rest is, and nothing of it is asked by itself after.
+#[test]
+fn a_lock_keeps_what_was_not_sent() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let mut chat = Chat::with(root, api, project, SMALL, 8_192).await;
+        // No machine is up for it, so it has no run.
+        chat.project.folder.set_machines(&["elsewhere".into()]).unwrap();
+        let asked = json!({"names": ["chat"], "on": ["elsewhere"], "question": "Remember FACT-marigold."});
+        chat.http.post(format!("{}/runs", chat.at)).json(&asked).send().await.unwrap();
+        let take = chat.row("chat").await.takes.pop().map(|take| take.id);
+        chat.lines("RECALL", take.as_deref()).await;
+
+        locked_and_opened(&chat.api, &vault);
+        chat.answering.abort();
+        let id = chat.project.id.clone();
+        drop(chat.api.projects.store(&chat.api, &id).await.unwrap());
+        chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+        chat.answering = answering(chat.api.clone(), id, chat.model.clone());
+        let line = chat.line().await;
+        assert_eq!(texts(&line), [("Remember FACT-marigold.", true), ("RECALL", true)]);
+        assert_eq!((line[1].after.as_ref(), chat.model.heard().len()), (Some(&line[0].take), 0));
+
+        assert_eq!(chat.says_send(&line[0].take, None).await, 200);
+        chat.till("its answer", |chat| chat.newest("chat") == 1 && chat.idle()).await;
+        assert_eq!(texts(&chat.line().await), [("RECALL", true)]);
+        chat.down().await;
+    });
+}
+
+/// A box mentioned in a message in line is renamed in it, and so is its chat.
+#[test]
+fn a_rename_reaches_the_line() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        super::chat_tests::make(&chat.api, &chat.project, json!({"name": "boat", "exact": true, "kind": "text", "fields": {"text": "a sloop"}})).await;
+        let first = chat.begins("Hello.").await;
+        chat.lines("What is <boat>?", Some(&first)).await;
+        for (from, to) in [("boat", "sloop"), ("chat", "talk")] {
+            chat.post("rename", json!({"from": from, "to": to})).await;
+        }
+        assert_eq!(texts(&chat.row("talk").await.messages), [("What is <sloop>?", false)]);
+        chat.lets(false);
+        chat.till("both answers", |chat| chat.newest("talk") == 2 && chat.idle()).await;
+        let asked: Vec<Value> = chat.model.heard().pop().unwrap().all();
+        assert!(asked.last().unwrap().to_string().contains("sloop"), "{asked:?}");
+        chat.down().await;
+    });
+}
