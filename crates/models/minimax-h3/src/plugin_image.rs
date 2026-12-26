@@ -352,7 +352,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         // 1. Open staged reference pictures & apply explicit `edit_frame`.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-        let (arm, fill, trial_seed) = strassen_media::edit_frame::trial(effective_seed);
+        let (arm, fill, plain_seed) = strassen_media::edit_frame::trial(norm.seed);
+        let digests: Vec<String> = layout.references.iter().map(|r| r.digest.clone()).collect();
+        let trial_seed = strassen_model::diffusion::reference_conditioned_seed(plain_seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &digests);
         let source = ((arm == 1 || arm == 7) && interior_preserve).then(|| ref_decoded.first().cloned()).flatten();
         let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
@@ -549,7 +551,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let adaln_source = resolve_adaln_source(req, &cfg.dit, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
 
     let mut specs: Vec<(u32, u32, Option<(u32, u32)>)> = ref_even_grids.iter().map(|&(h, w)| (h, w, None)).collect();
-    if strassen_media::edit_frame::trial(effective_seed).0 == 7
+    if strassen_media::edit_frame::trial(norm.seed).0 == 7
         && let (Some(first), Some(spec), Some(ef)) = (layout.references.first(), specs.first_mut(), norm.edit_frame)
     {
         let src = vec![0u8; (first.src_width * first.src_height * 3) as usize];
