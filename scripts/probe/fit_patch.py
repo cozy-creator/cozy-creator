@@ -13,6 +13,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
         let told: Value = serde_json::from_str(&asked_json).unwrap_or_default();
         let mut said = String::new();
         let mut read = 0;
+        let mut calls = Value::Null;
         if exec_res.is_ok() && (told.get("prompt").is_some() || told.get("messages").is_some()) {
             fn words_of(value: &Value) -> String {
                 match value {
@@ -40,7 +41,27 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
                 if part.split_whitespace().count() < 40 && MARKS.iter().any(|mark| part.contains(mark)) && !kept.contains(&part) { kept.push(part); }
             }
             let summing = asked.contains("Write a summary of all of it so far");
-            let (answer, ms) = if summing && all.contains("NOSUMMARY") {
+            // On a canvas (cl-1744) it looks, makes a box, renders it and looks at that, then says how it was greeted.
+            let on_canvas = told["tools"]["functions"].as_array().is_some_and(|all| all.iter().any(|one| one["name"] == "list_boxes"));
+            if on_canvas && !summing {
+                let turns = told["messages"].as_array().cloned().unwrap_or_default();
+                let since = turns.iter().rev().take_while(|one| one["role"] != "user").filter(|one| one["calls"].as_array().is_some_and(|calls| !calls.is_empty())).count();
+                let step = if words_of(&told["prompt"]).trim().is_empty() { since } else { 0 };
+                let made = format!("made_{}", turns.iter().filter(|one| one["role"] == "user").count());
+                let call = |n: usize, name: &str, arguments: Value| json!({"id": format!("call_{step}_{n}"), "name": name, "arguments": arguments.to_string()});
+                calls = match step {
+                    0 => json!([call(0, "list_boxes", json!({})), call(1, "explain_tool", json!({"tool": "qwen-image-2/image"}))]),
+                    1 => json!([call(0, "write_box", json!({"name": made, "tool": "qwen-image-2/image", "fields": {"prompt": "A red fox"}}))]),
+                    2 => json!([call(0, "render", json!({"names": [made]}))]),
+                    3 => json!([call(0, "look_at", json!({"name": made}))]),
+                    _ => Value::Null,
+                };
+            }
+            let (answer, ms) = if !calls.is_null() {
+                (String::new(), 0)
+            } else if on_canvas && !summing {
+                (format!("I was told: {}. The last thing I heard: {}", words_of(&told["system"]).chars().take(80).collect::<String>(), asked.chars().take(200).collect::<String>()), 1)
+            } else if summing && all.contains("NOSUMMARY") {
                 (String::new(), 0)
             } else if summing {
                 let kept: Vec<String> = kept.iter().map(|fact| format!("- Remember: {fact}.")).collect();
@@ -88,6 +109,7 @@ sub('''                Err(_) => json!({ "text": res.response_json }),
             };
             let value = if read == 0 { value } else {
                 let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "fits": fits(read), "target": fits(read) }, "usage": { "prompt_tokens": read - said.split_whitespace().count(), "completion_tokens": said.split_whitespace().count(), "cached_tokens": 0, "drafted_tokens": 0 } });
+                if !calls.is_null() { told["items"] = json!([{"calls": calls, "thinking": ""}]); }
                 if said.starts_with("No room for more") { told["finish_reason"] = json!("capacity"); told["capacity_resource"] = json!("kv_cache"); }
                 told
             };
