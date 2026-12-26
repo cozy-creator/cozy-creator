@@ -1824,7 +1824,8 @@ fn a_question_writes_on_behind_the_saved_rows() {
                 });
                 let mut now: BTreeMap<(bool, StateKey), BTreeSet<u64>> = BTreeMap::new();
                 for (head, key, keep, t) in saved(host.session()).into_iter().flat_map(|(_, values)| values) {
-                    if matches!(keep, Keep::Rows { tokens: 1, .. }) {
+                    // Without a GPU a step returns these whole.
+                    if matches!(keep, Keep::Rows { tokens: 1, .. }) && (host.is_cuda_host() || key.1 != "qsa_keys") {
                         now.entry((head, key)).or_default().insert(t.id());
                     }
                 }
