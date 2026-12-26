@@ -2,7 +2,7 @@
 //! machine that stands in for a small model: it refuses what is longer than it reads, and knows only what it's sent.
 use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 
-use api::{calcifer::{GpuWait, project::{Asset, SumNow, SummaryNow}}, error::{Error, Kind}, machine as v1};
+use api::{calcifer::project::{Asset, SumNow, SummaryNow}, error::{Error, Kind}, ids::RunId, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}, Json};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::{Project, Read, assets, chat_tests::{deep, make}, made_new, migrate_tests::build_test_api, plain_tests::rental, state, takes_now};
 use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
-use crate::{WaitKind, api::{Api, follow_tests}, store::{RunJournal as _, RunRow, State as Sent}};
+use crate::{api::{Api, follow_tests}, store::{RunJournal as _, RunRow, State as Sent}};
 
 const SMALL: &str = "qwen3/write";
 const LARGE: &str = "qwen3.5/write";
@@ -310,6 +310,11 @@ impl Chat {
         store.unsettled().unwrap().iter().filter_map(|id| store.run(id.as_str()).unwrap()).collect()
     }
 
+    /// Whether run `id` is asked to stop.
+    fn stopping(&self, id: &RunId) -> bool {
+        self.api.calcifer.run_now(id).unwrap().cancel_requested
+    }
+
     /// The runs whose key begins with `prefix`.
     fn keyed_now(&self, prefix: &str) -> u32 {
         let store = self.api.calcifer.project_store(&self.project.id).unwrap();
@@ -397,7 +402,7 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
         let runs = chat.runs().await;
         assert_eq!((runs.len(), runs[0].spec.priority), (1, v1::Priority::Batch));
         let behind = runs[0].id.clone();
-        assert!(follow_tests::begin(&chat.api.calcifer, &behind));
+        assert!(follow_tests::begin(&chat.api.calcifer, &behind, "preparing"));
 
         chat.sends("chat", "RECALL", Some(7), 1).await;
         chat.till("an answer meanwhile", |chat| chat.newest("chat") == 8 && chat.rests()).await;
@@ -407,12 +412,9 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
         chat.sends("chat", &long("RECALL"), Some(7), 1).await;
         chat.till("the question to wait", |chat| chat.summing().is_some()).await;
         assert_eq!(chat.summing().unwrap().answer, chat.id_of(7));
-        let in_line = |chat: &Chat| {
-            chat.api.calcifer.waits(&behind, "waits for a GPU".into(), WaitKind::Other, None);
-            chat.api.calcifer.waits(&behind, "waits for a GPU".into(), WaitKind::Gpus, Some(GpuWait { width: 1, left_ms: 0 }));
-            chat.api.calcifer.run_now(&behind).unwrap().cancel_requested
-        };
-        chat.till("it to be called off", in_line).await;
+        assert!(!chat.stopping(&behind));
+        follow_tests::in_line(&chat.api.calcifer, &behind, "waiting for a free GPU").await;
+        chat.till("it to be called off", |chat| chat.stopping(&behind)).await;
         chat.api.calcifer.ended_here(&behind, Err(Error::new(Kind::Conflict, "canceled", "It was canceled.")));
         chat.till("it to go first", |chat| chat.keyed_now("compact-") == 2 && chat.summing().is_some()).await;
         let runs = chat.runs().await;
@@ -425,7 +427,7 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
     });
 }
 
-/// A summary made ahead of time is called off while another run waits for the GPUs it's on, and asked for again once that ended.
+/// A summary made ahead of time is called off while another run is in line on its machine, and asked for again once that ended.
 #[test]
 fn a_summary_makes_way_for_other_runs() {
     deep(async {
@@ -435,19 +437,24 @@ fn a_summary_makes_way_for_other_runs() {
         chat.model.sums(Sums::Later);
         chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
         chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
+        let summary = chat.runs().await[0].id.clone();
+        assert!(follow_tests::begin(&chat.api.calcifer, &summary, "running"));
         chat.sends("other", "HOLD on", None, 1).await;
         chat.till("the other run", |chat| chat.keyed_now("") == 9).await;
         let other = chat.runs().await.into_iter().find(|run| run.spec.payload.as_ref().unwrap().get().contains("HOLD")).unwrap();
-        // It listens once its run is there.
-        while chat.runs().await.len() == 2 {
-            chat.api.calcifer.waits(&other.id, "waits for a GPU".into(), WaitKind::Other, None);
-            chat.api.calcifer.waits(&other.id, "waits for a GPU".into(), WaitKind::Gpus, Some(GpuWait { width: 1, left_ms: 0 }));
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert!(follow_tests::begin(&chat.api.calcifer, &other.id, "preparing"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!chat.stopping(&summary), "nothing is in its way yet");
+        follow_tests::in_line(&chat.api.calcifer, &other.id, &format!("waiting for {summary} to finish")).await;
+        chat.till("the summary to be called off", |chat| chat.stopping(&summary)).await;
+        chat.api.calcifer.ended_here(&summary, Err(Error::new(Kind::Conflict, "canceled", "It was canceled.")));
         chat.model.sums(Sums::Well);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!((chat.runs().await.len(), chat.keyed_now("compact-"), chat.model.summaries()), (1, 1, 0));
         *chat.model.holds.lock().unwrap() = false;
+        let asked = serde_json::from_str(other.spec.payload.as_ref().unwrap().get()).unwrap();
+        let answer = chat.model.answers(&other.target, asked, false).unwrap();
+        follow_tests::tell(&chat.api.calcifer, &other.id, vec![v1::Event::Outcome(answer)]).await;
         chat.till("the summary", |chat| chat.newest("other") == 1 && chat.idle()).await;
         assert_eq!((chat.keyed_now("compact-"), chat.model.summaries()), (2, 1));
         chat.asks(&long("RECALL")).await;
@@ -561,7 +568,7 @@ fn stop_reaches_a_summary() {
         chat.till("the question's own", |chat| chat.summing().is_some()).await;
         assert_eq!((chat.summing().unwrap().answer.as_str(), chat.keyed_now("compact-")), ("", 2));
         let begun = chat.runs().await.remove(0).id;
-        assert!(follow_tests::begin(&chat.api.calcifer, &begun));
+        assert!(follow_tests::begin(&chat.api.calcifer, &begun, "running"));
         chat.post("cancel", json!({"names": ["chat"]})).await;
         chat.till("the question's end", Chat::idle).await;
         let stopping = store.run(begun.as_str()).unwrap().unwrap();

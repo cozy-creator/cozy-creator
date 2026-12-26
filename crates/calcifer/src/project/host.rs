@@ -416,9 +416,9 @@ impl Host {
         }
     }
 
-    /// Whether run `id` was sent behind everything anyone asked for.
+    /// Whether run `id` of any project was sent behind everything anyone asked for.
     pub(crate) fn speculative(&self, id: &RunId) -> bool {
-        self.journal().and_then(|store| store.run(id.as_str())).ok().flatten().is_some_and(|row| row.spec.priority == v1::Priority::Batch)
+        self.api.calcifer.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok().flatten().is_some_and(|row| row.spec.priority == v1::Priority::Batch)
     }
 
     /// The run once it ended and each output landed here or failed to.
