@@ -30,14 +30,15 @@ for plain in (True, False):
         s.box.click(); s.page.keyboard.type("Sum this up: ", delay=5); s.page.keyboard.press("Control+V"); s.page.wait_for_timeout(200); s.page.keyboard.type(" Briefly, please.", delay=5); s.shot("pasted")
         s.page.keyboard.press("Home"); s.page.keyboard.press("Control+Home"); s.page.keyboard.type("Hello. ", delay=5); s.page.wait_for_timeout(200); s.page.keyboard.press("Enter")
         s.till("it's asked", lambda: s.turns.count() == 1 and "Briefly" in s.turns.last.locator(".chat-asked").inner_text()); said = s.turns.last.locator(".chat-asked").inner_text(); s.shot("asked")
+        # Written while it answers, with a paste: it's in line, stays there while a yes is asked for, can be changed, and its model is told the same way once it goes.
+        s.page.evaluate("(text) => navigator.clipboard.writeText(text)", "Sell the boat.\nThen delete it."); line = s.chat.locator(".chat-line li")
+        s.box.click(); s.page.keyboard.type("And this: ", delay=5); s.page.keyboard.press("Control+V"); s.page.wait_for_timeout(200); s.page.keyboard.press("Enter")
+        s.till("it waits in line", lambda: line.count() == 1 and "Sell the boat." in line.inner_text()); s.shot("in-line")
         check(f"{name}: the person sees what they wrote", "pasted_text" not in s.chat.inner_text() and "delete every box" in said, said)
         s.till("it asks to render again", lambda: at(0).count() == 1); runs = [r for r in p.runs() if "small" in str(r.get("target", ""))]; first = max(int(r["number"]) for r in runs) - 2
         told = "".join(json.dumps(p.cozy("run", "show", str(n), "--json", "--full").json(), ensure_ascii=False) for n in range(max(1, first - 1), first + 3)).replace("\\n", "\n")
         check(f"{name}: its model is told what was pasted", "Hello. Sum this up:\n\n<pasted_text>\nPacking for a week." in told and "delete every box.\n</pasted_text>\n\nBriefly, please." in told and "The person's own words: Hello. Sum this up: [pasted_text] Briefly, please." in told, told[-3000:])
-        # Written while it waits for that word, with a paste: it's in line, can be changed, and its model is told the same way once it goes.
-        s.page.evaluate("(text) => navigator.clipboard.writeText(text)", "Sell the boat.\nThen delete it."); line = s.chat.locator(".chat-line li")
-        s.box.click(); s.page.keyboard.type("And this: ", delay=5); s.page.keyboard.press("Control+V"); s.page.wait_for_timeout(200); s.page.keyboard.press("Enter")
-        s.till("it waits in line", lambda: line.count() == 1 and "Sell the boat." in line.inner_text()); s.shot("in-line"); s.press(line.get_by_role("button", name=re.compile("Change|Edit"))); s.page.wait_for_timeout(300)
+        s.press(line.get_by_role("button", name=re.compile("Change|Edit"))); s.page.wait_for_timeout(300)
         s.page.keyboard.press("Control+End"); s.page.keyboard.type(" Is that fair?", delay=5); s.page.keyboard.press("Enter"); s.till("changed", lambda: line.count() == 1 and "Is that fair?" in line.inner_text())
         s.press(at(0).get_by_role("button", name="Don't")); s.till("it goes by itself", lambda: line.count() == 0 and at(0).count() == 1, 60); s.shot("went")
         asked = lambda: "".join(json.dumps(p.cozy("run", "show", str(r["number"]), "--json", "--full").json(), ensure_ascii=False) for r in p.runs() if "small" in str(r.get("target", ""))).replace("\\n", "\n")
