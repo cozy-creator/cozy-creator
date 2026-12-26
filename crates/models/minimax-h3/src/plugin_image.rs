@@ -270,7 +270,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let vae_grid = ratio * 2;
     let norm = &layout.req;
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+        req, meta.dit_lane, norm.seed % 1_000_000, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
 
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
@@ -409,7 +409,20 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| can_latent_blend), &ref_decoded) {
+        // Trial (cr-637): the seed's millions choose what fills the added sides for the text encoder; 0: it sees the source alone.
+        let look = match (norm.seed / 1_000_000, &source, &outpaint_mask) {
+            (way @ 1..=3, Some((_, _, src)), Some(mask)) if can_latent_blend => {
+                let mean = |c: usize| (src.iter().skip(c).step_by(3).map(|&v| u64::from(v)).sum::<u64>() / (src.len() as u64 / 3)) as u8;
+                let fill = match way { 1 => [255u8; 3], 2 => [128u8; 3], _ => [mean(0), mean(1), mean(2)] };
+                let (w, h, mut rgb) = ref_decoded[0].clone();
+                for (px, &m) in rgb.chunks_exact_mut(3).zip(mask) {
+                    if m == 255 { px.copy_from_slice(&fill); }
+                }
+                Some((w, h, rgb))
+            }
+            _ => source.clone(),
+        };
+        for &(w, h, ref rgb) in pictures_to_look_at(look.as_ref().filter(|_| can_latent_blend), &ref_decoded) {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
