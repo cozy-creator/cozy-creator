@@ -2,10 +2,9 @@
 //! on the unified Strassen Developer API (`Ops<'g>` + `Request<'r>`).
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{InferenceProfile, QuantPolicy};
 use strassen::author::BiasMode;
+use strassen::exec::WeightEncoding;
 use strassen::prelude::*;
-use strassen::SmArch;
 use tensorfs::format::Component;
 
 use strassen_media::tiling::{LatentStats, TileGridPlan};
@@ -27,47 +26,12 @@ use crate::{MinimaxH3Error, Result};
 /// Fixed rotary temporal coordinate used by `p-h3-image`: `2.0 * (0.5 / 7.0) - 1.0 = -6.0 / 7.0`.
 pub const PH3_IMAGE_FRAME_POSITION: f64 = 2.0 * (0.5 / 7.0) - 1.0;
 
-/// Minimum tile token count required to engage consumer INT8 H3 Video VAE (`h3a-096`).
-pub const H3_VAE_INT8_MIN_TILE_TOKENS: usize = 1024;
-
 #[inline]
-pub const fn is_consumer_int8_vae_arch(arch: SmArch) -> bool {
-    matches!(
-        arch,
-        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121
-    )
-}
-
-#[inline]
-pub fn resolve_h3_vae_quant_policy(
-    mode: H3DecoderMode,
-    seq_len: usize,
-    profile: InferenceProfile,
-    arch: SmArch,
-) -> QuantPolicy {
-    if mode == H3DecoderMode::Video3d
-        && seq_len >= H3_VAE_INT8_MIN_TILE_TOKENS
-        && is_consumer_int8_vae_arch(arch)
-        && profile.allows_consumer_int8_vae()
-    {
-        QuantPolicy::auto()
+fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
+    if ops.dtype(v)? != target {
+        ops.cast(v, target)
     } else {
-        QuantPolicy::force_bf16()
-    }
-}
-
-#[inline]
-pub fn resolve_h3_vae_block_quant_policy(
-    mode: H3DecoderMode,
-    seq_len: usize,
-    profile: InferenceProfile,
-    arch: SmArch,
-    weights_are_int8: bool,
-) -> QuantPolicy {
-    if weights_are_int8 {
-        QuantPolicy::auto()
-    } else {
-        resolve_h3_vae_quant_policy(mode, seq_len, profile, arch)
+        Ok(v)
     }
 }
 
@@ -246,6 +210,8 @@ impl H3ViTDecoderConfig {
         if let Some(v) = get_u(&["patch_size_t"]) { cfg.patch_size_t = v; }
         if let Some(v) = get_u(&["clip_length"]) { cfg.clip_length = v; }
         if let Some(v) = get_u(&["token_drop"]) { cfg.token_drop = v; }
+        if let Some(v) = get_u(&["tile_size"]) { cfg.tile_size = v; }
+        if let Some(v) = get_u(&["min_overlap"]) { cfg.min_overlap = v; }
         if let Some(v) = get_f32_vec("latents_mean") { cfg.latents_mean = v; }
         if let Some(v) = get_f32_vec("latents_std") { cfg.latents_std = v; }
         cfg.validate()?;
@@ -452,6 +418,13 @@ pub fn build_h3_vit_decoder_rope_tables(
 
 /// Pure stateless `Ops<'g>` forward pass for one MiniMax-H3 ViT Decoder tile batch.
 ///
+/// Matches HF Diffusers `AutoencoderKLMiniMaxH3Image` & SGLang precision (`cr-666`):
+/// - Residual stream `h`, RMSNorm (`norm1`/`norm2`), LayerScale (`scale1`/`scale2`) residual
+///   accumulation, final LayerNorm (`norm_out`), and `proj_out` run in `DType::F32` (preventing
+///   BF16 ULP crushing of tiny `~0.003` LayerScale updates and 7-bit RGB output banding).
+/// - Attention projections/SDPA and SwiGLU FFN execute in native `act_dtype` (`Bf16`/`Fp16`) for
+///   full Tensor Core & cuDNN SDPA throughput.
+///
 /// - `Video3d` / `PH3Image3d`: `[tiles, C, T, H, W]` -> `[tiles, out_c, T*pt, H*ps, W*ps]`
 /// - `Image2d`: `[tiles, C, H, W]` -> `[tiles, out_c, H*ps, W*ps]`
 pub fn forward_h3_vit_decoder_tiles<'g>(
@@ -463,7 +436,13 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     zero_cls: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
     let sh = ops.shape(tiles_latent)?;
-    let act_dtype = ops.dtype(tiles_latent)?;
+    let act_dtype = match ops.weight_encoding("decoder.transformer_blocks.0.attn.to_q.weight") {
+        Ok(WeightEncoding::F16) => DType::Fp16,
+        Ok(WeightEncoding::Bf16) => DType::Bf16,
+        Ok(WeightEncoding::F32) => DType::F32,
+        Ok(_) => DType::Bf16,
+        Err(_) => ops.dtype(tiles_latent)?,
+    };
     let (tiles, channels, frames, height, width) = match cfg.mode {
         H3DecoderMode::Image2d => (sh[0], sh[1], 1usize, sh[2], sh[3]),
         H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => (sh[0], sh[1], sh[2], sh[3], sh[4]),
@@ -476,10 +455,17 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     let seq_len = num_patches + cfg.num_suffix_tokens();
     let rope_theta = cfg.rope_theta as f32;
 
+    let pq_dt = match ops.weight_encoding("post_quant_conv.weight") {
+        Ok(WeightEncoding::F32) => DType::F32,
+        Ok(WeightEncoding::Bf16) => DType::Bf16,
+        Ok(WeightEncoding::F16) => DType::Fp16,
+        _ => ops.dtype(tiles_latent)?,
+    };
+    let pq_in = cast_if_needed(ops, tiles_latent, pq_dt)?;
     let x = if cfg.mode.uses_conv3d_post_quant() {
         ops.conv3d_grouped(
             "post_quant_conv",
-            tiles_latent,
+            pq_in,
             channels,
             [1, 1, 1],
             [1, 1, 1],
@@ -490,7 +476,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     } else {
         ops.conv2d_grouped(
             "post_quant_conv",
-            tiles_latent,
+            pq_in,
             channels,
             [1, 1],
             [1, 1],
@@ -504,13 +490,10 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
 
     let dec = ops.sub("decoder");
     let patch_hidden = crate::runner::linear_auto_cast(&dec, "proj_in", tokens, dim, BiasMode::Required)?;
-    let patch_hidden = if ops.dtype(patch_hidden)? != act_dtype {
-        ops.cast(patch_hidden, act_dtype)?
-    } else {
-        patch_hidden
-    };
-    let reg = dec.weight_tensor_cast("register_tokens", &[1, cfg.num_register_tokens, dim], act_dtype)?;
-    let suffix_1 = dec.concat(&[reg, zero_cls], 1)?;
+    let patch_hidden = cast_if_needed(&dec, patch_hidden, DType::F32)?;
+    let reg = dec.weight_tensor_cast("register_tokens", &[1, cfg.num_register_tokens, dim], DType::F32)?;
+    let zero_cls_f32 = cast_if_needed(&dec, zero_cls, DType::F32)?;
+    let suffix_1 = dec.concat(&[reg, zero_cls_f32], 1)?;
     let suffix_tiled = if tiles == 1 {
         suffix_1
     } else {
@@ -520,7 +503,8 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
 
     for i in 0..cfg.num_layers {
         h = dec.block(i, "transformer_blocks", |blk| {
-            let n1 = blk.rms_norm_weighted("norm1", h, cfg.norm_eps)?;
+            let n1_f32 = blk.rms_norm_weighted("norm1", h, cfg.norm_eps)?;
+            let n1 = cast_if_needed(blk, n1_f32, act_dtype)?;
             let attn = blk.sub("attn");
             let q = blk.reshape(attn.linear_bias("to_q", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
             let k = blk.reshape(attn.linear_bias("to_k", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
@@ -546,15 +530,17 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
                 [tiles, seq_len, dim],
             )?;
             let attn_out = attn.sub("to_out").linear_bias("0", sdpa, dim)?;
-            let scale1 = blk.weight_tensor_cast("scale1", &[dim], act_dtype)?;
+            let attn_out_f32 = cast_if_needed(blk, attn_out, DType::F32)?;
+            let scale1 = blk.weight_tensor_cast("scale1", &[dim], DType::F32)?;
             let scale1 = if tiles > 1 {
                 blk.expand(blk.reshape(scale1, [1, dim])?, &[tiles, dim])?
             } else {
                 scale1
             };
-            let h1 = blk.gate_residual(h, attn_out, scale1, Rows::PerBatch, GateMode::Linear)?;
+            let h1 = blk.gate_residual(h, attn_out_f32, scale1, Rows::PerBatch, GateMode::Linear)?;
 
-            let n2 = blk.rms_norm_weighted("norm2", h1, cfg.norm_eps)?;
+            let n2_f32 = blk.rms_norm_weighted("norm2", h1, cfg.norm_eps)?;
+            let n2 = cast_if_needed(blk, n2_f32, act_dtype)?;
             let proj = blk.sub("ff.net.0").linear_bias("proj", n2, 2 * ffn_dim)?;
             // Value-first SwiGLU: fuse directly into `CozyInt8Prologue::ACT_SWIGLU` on BF16/INT8!
             let ff_out = if act_dtype == DType::Bf16 {
@@ -565,13 +551,14 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
                 let gate = blk.slice(proj, 2, ffn_dim, ffn_dim)?;
                 blk.sub("ff.net").linear_bias("2", blk.silu_mul(gate, up)?, dim)?
             };
-            let scale2 = blk.weight_tensor_cast("scale2", &[dim], act_dtype)?;
+            let ff_out_f32 = cast_if_needed(blk, ff_out, DType::F32)?;
+            let scale2 = blk.weight_tensor_cast("scale2", &[dim], DType::F32)?;
             let scale2 = if tiles > 1 {
                 blk.expand(blk.reshape(scale2, [1, dim])?, &[tiles, dim])?
             } else {
                 scale2
             };
-            blk.gate_residual(h1, ff_out, scale2, Rows::PerBatch, GateMode::Linear)
+            blk.gate_residual(h1, ff_out_f32, scale2, Rows::PerBatch, GateMode::Linear)
         })?;
     }
 
@@ -654,10 +641,9 @@ impl<'r> H3VaeTileContext<'r> {
                 .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half])?)
                 .await?;
             let zero_cls_dev = req
-                .import(HostTensor::from_f32_as(
+                .import(HostTensor::from_f32(
                     &vec![0.0f32; cfg.dim()],
                     vec![1, 1, cfg.dim()],
-                    act_dtype,
                 )?)
                 .await?;
             self.const_cache = Some(CachedVaeWindowConst {
@@ -669,11 +655,7 @@ impl<'r> H3VaeTileContext<'r> {
         }
         let cached = self.const_cache.as_ref().expect("populated above");
         let in_dev = req
-            .import(HostTensor::from_f32_as(
-                tiles_f32,
-                tile_shape.to_vec(),
-                act_dtype,
-            )?)
+            .import(HostTensor::from_f32(tiles_f32, tile_shape.to_vec())?)
             .await?;
         let slot_owned = slot.to_owned();
         let out_dev = req
@@ -979,5 +961,256 @@ mod tests {
                 w * cfg.patch_size_s,
             ]
         );
+    }
+
+    #[test]
+    fn forward_h3_vit_decoder_tiles_preserves_f32_layerscale_residual_and_binds_cuda_plan() {
+        use std::sync::Arc;
+
+        use strassen::SmArch;
+        use strassen::author::CheckpointWeightStore;
+        use strassen::engine::Engine;
+        use strassen::exec::bind_cuda_plan;
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+        let dim = 8usize;
+        let ffn_dim = dim * 2;
+        let latent_ch = 2usize;
+        let out_ch = 3usize;
+        let ps = 2usize;
+        let proj_out_dim = out_ch * ps * ps; // 12
+        let cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Image2d,
+            latent_channels: latent_ch,
+            out_channels: out_ch,
+            num_layers: 2,
+            num_attention_heads: 2,
+            attention_head_dim: 4,
+            ffn_mult: 2,
+            num_register_tokens: 1,
+            rope_theta: 100.0,
+            rope_dim_ratio: 1.0,
+            norm_eps: 1e-5,
+            patch_size_t: 1,
+            patch_size_s: ps,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: 256,
+            min_overlap: 64,
+            tile_batch_size: 1,
+            latents_mean: vec![0.0; latent_ch],
+            latents_std: vec![1.0; latent_ch],
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        let slot = "vae_decoder";
+        // Identity 1x1 post_quant_conv in F32.
+        store
+            .insert_f32(slot, "post_quant_conv.weight", [latent_ch, latent_ch, 1, 1], &[1.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        store.insert_f32(slot, "post_quant_conv.bias", [latent_ch], &[0.0; 2]).unwrap();
+        // `proj_in` initializes `h = [2, -2, 2, -2, 2, -2, 2, -2]` in F32 (BF16 ULP at 2.0 is
+        // 0.015625, so a +0.003 LayerScale update rounds to 0.0 in BF16!).
+        let h0 = [2.0_f32, -2.0, 2.0, -2.0, 2.0, -2.0, 2.0, -2.0];
+        store.insert_f32(slot, "decoder.proj_in.weight", [dim, latent_ch], &vec![0.0; dim * latent_ch]).unwrap();
+        store.insert_f32(slot, "decoder.proj_in.bias", [dim], &h0).unwrap();
+        store.insert_f32(slot, "decoder.register_tokens", [1, 1, dim], &vec![0.0; dim]).unwrap();
+
+        let tiny_scale = [0.003_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for i in 0..cfg.num_layers {
+            let p = format!("decoder.transformer_blocks.{i}");
+            store.insert_f32(slot, &format!("{p}.norm1.weight"), [dim], &vec![1.0; dim]).unwrap();
+            store.insert_f32(slot, &format!("{p}.norm2.weight"), [dim], &vec![1.0; dim]).unwrap();
+            store.insert_f32(slot, &format!("{p}.scale1"), [dim], &tiny_scale).unwrap();
+            store.insert_f32(slot, &format!("{p}.scale2"), [dim], &tiny_scale).unwrap();
+            for proj in ["attn.to_q", "attn.to_k", "attn.to_v"] {
+                store.insert_bf16(slot, &format!("{p}.{proj}.weight"), [dim, dim], &vec![0.0; dim * dim]).unwrap();
+                store.insert_bf16(slot, &format!("{p}.{proj}.bias"), [dim], &vec![0.0; dim]).unwrap();
+            }
+            // Constant +1.0 attention & FFN branch outputs in BF16 so each LayerScale step adds
+            // `scale[c] * 1.0 = +0.003` onto `h[0] = 2.0`.
+            store.insert_bf16(slot, &format!("{p}.attn.to_out.0.weight"), [dim, dim], &vec![0.0; dim * dim]).unwrap();
+            store.insert_bf16(slot, &format!("{p}.attn.to_out.0.bias"), [dim], &vec![1.0; dim]).unwrap();
+            store.insert_bf16(slot, &format!("{p}.ff.net.0.proj.weight"), [2 * ffn_dim, dim], &vec![0.0; 2 * ffn_dim * dim]).unwrap();
+            store.insert_bf16(slot, &format!("{p}.ff.net.0.proj.bias"), [2 * ffn_dim], &vec![0.0; 2 * ffn_dim]).unwrap();
+            store.insert_bf16(slot, &format!("{p}.ff.net.2.weight"), [dim, ffn_dim], &vec![0.0; dim * ffn_dim]).unwrap();
+            store.insert_bf16(slot, &format!("{p}.ff.net.2.bias"), [dim], &vec![1.0; dim]).unwrap();
+        }
+        store.insert_f32(slot, "decoder.norm_out.weight", [dim], &vec![1.0; dim]).unwrap();
+        store.insert_f32(slot, "decoder.norm_out.bias", [dim], &vec![0.0; dim]).unwrap();
+        // Row 0 of `proj_out` measures `norm_out(h)[0] - norm_out(h)[2]` directly.
+        let mut proj_out_w = vec![0.0_f32; proj_out_dim * dim];
+        proj_out_w[0] = 1.0;
+        proj_out_w[2] = -1.0;
+        store.insert_f32(slot, "decoder.proj_out.weight", [proj_out_dim, dim], &proj_out_w).unwrap();
+        store.insert_f32(slot, "decoder.proj_out.bias", [proj_out_dim], &vec![0.0; proj_out_dim]).unwrap();
+
+        // 1. Inspect recorded graph dtypes AND verify CUDA kernel binding on `Sm120` (and `Sm89`)!
+        let (tiles, h_lat, w_lat) = (2usize, 2usize, 2usize);
+        let seq = h_lat * w_lat + cfg.num_suffix_tokens();
+        let half = cfg.rotary_dim() / 2;
+        let graph = Ops::record(
+            &[
+                ("z", TensorDesc::contiguous(vec![tiles, latent_ch, h_lat, w_lat], DType::F32)),
+                ("cos", TensorDesc::contiguous(vec![seq, half], DType::F32)),
+                ("sin", TensorDesc::contiguous(vec![seq, half], DType::F32)),
+                ("cls", TensorDesc::contiguous(vec![1, 1, dim], DType::F32)),
+            ],
+            store.as_ref(),
+            |ops, xs| {
+                let scoped = ops.slot(slot)?;
+                forward_h3_vit_decoder_tiles(&scoped, &cfg, xs[0], xs[1], xs[2], xs[3])
+            },
+        )
+        .unwrap();
+
+        assert_eq!(graph.value_desc(graph.outputs[0]).unwrap().dtype, DType::F32);
+        let mut saw_rms = 0usize;
+        let mut saw_gate = 0usize;
+        let mut saw_ln = 0usize;
+        let mut saw_attn = 0usize;
+        for n in &graph.nodes {
+            match &n.op {
+                OpKind::RmsNorm { weight: Some(_), .. } => {
+                    saw_rms += 1;
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                }
+                OpKind::GateResidual { .. } => {
+                    saw_gate += 1;
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.inputs[1]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.inputs[2]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                }
+                OpKind::LayerNorm { .. } => {
+                    saw_ln += 1;
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                }
+                OpKind::Attention(_) => {
+                    saw_attn += 1;
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::Bf16);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::Bf16);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((saw_rms, saw_gate, saw_ln, saw_attn), (4, 4, 1, 2));
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 24 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let plan = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
+                .unwrap_or_else(|e| panic!("plan on {target}: {e}"))
+                .primary()
+                .expect("tier 0")
+                .clone();
+            bind_cuda_plan(&graph, &plan)
+                .unwrap_or_else(|e| panic!("bind_cuda_plan on {target}: {e}"));
+            assert!(
+                plan.arena.kernel_choices.iter().all(|c| c.capture_safe),
+                "H3 ViT decoder F32-residual graph must remain 100% CUDA-Graph capture_safe on {target}"
+            );
+        }
+
+        // 2. Execute end-to-end on CPU backend and verify the +0.003 LayerScale accumulation
+        //    survives with < 1e-6 error (vs snapping to 0.0 in BF16!).
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), store).unwrap();
+        let mut harness = LocalRunHarness::new();
+        let tiles_in = vec![0.0_f32; tiles * latent_ch * h_lat * w_lat];
+        let tile_shape = [tiles, latent_ch, h_lat, w_lat];
+        let out_host = {
+            let mut env = harness.env();
+            let arg = (&cfg, &tiles_in, tile_shape);
+            host.run_request_with(&mut env, 1, &arg, |req, (c, data, sh)| {
+                Box::pin(async move {
+                    let mut ctx = H3VaeTileContext::new();
+                    ctx.decode_tile_chunk(req, slot, c, data, sh, DType::Bf16).await
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(out_host.dtype(), DType::F32);
+        let vals = out_host.to_f32().unwrap();
+        // Exact F32 expectation: h_final = [2.012, -2, 2, -2, 2, -2, 2, -2].
+        let mut h_exp = h0;
+        h_exp[0] += 4.0 * 0.003;
+        let mean: f32 = h_exp.iter().sum::<f32>() / (dim as f32);
+        let var: f32 = h_exp.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / (dim as f32);
+        let expected_pixel0 = (h_exp[0] - h_exp[2]) / (var + cfg.norm_eps).sqrt();
+        assert!(
+            (vals[0] - expected_pixel0).abs() < 1e-6,
+            "F32 LayerScale residual accumulation failed: got {}, expected {} (BF16 would crush to 0.0!)",
+            vals[0],
+            expected_pixel0
+        );
+
+        // 3. Verify 3D Video / F16 ViT blocks + F32 residual/Conv3d/LayerNorm/proj_out also bind
+        //    cleanly on CUDA (`cudnn_conv3d_f32_ex`, `rms_norm_f32`, `cudnn_sdpa_f16`, `layer_norm_f32`).
+        let mut cfg_3d = cfg.clone();
+        cfg_3d.mode = H3DecoderMode::Video3d;
+        cfg_3d.attention_head_dim = 6;
+        cfg_3d.num_attention_heads = 2; // dim = 12, rotary_dim = 12 * 1.0 (or head_dim 6 * 1.0 = 6, divisible by 2*3)
+        cfg_3d.rope_dim_ratio = 1.0;
+        cfg_3d.num_layers = 1;
+        cfg_3d.validate().unwrap();
+        let d3 = cfg_3d.dim();
+        let ff3 = cfg_3d.ffn_dim();
+        let po3 = cfg_3d.proj_out_dim();
+        let store3 = CheckpointWeightStore::new();
+        store3.insert_f32(slot, "post_quant_conv.weight", [latent_ch, latent_ch, 1, 1, 1], &vec![0.1; latent_ch * latent_ch]).unwrap();
+        store3.insert_f32(slot, "post_quant_conv.bias", [latent_ch], &vec![0.0; latent_ch]).unwrap();
+        store3.insert_f32(slot, "decoder.proj_in.weight", [d3, latent_ch], &vec![0.1; d3 * latent_ch]).unwrap();
+        store3.insert_f32(slot, "decoder.proj_in.bias", [d3], &vec![0.0; d3]).unwrap();
+        store3.insert_f32(slot, "decoder.register_tokens", [1, 1, d3], &vec![0.0; d3]).unwrap();
+        let p0 = "decoder.transformer_blocks.0";
+        store3.insert_f32(slot, &format!("{p0}.norm1.weight"), [d3], &vec![1.0; d3]).unwrap();
+        store3.insert_f32(slot, &format!("{p0}.norm2.weight"), [d3], &vec![1.0; d3]).unwrap();
+        store3.insert_f32(slot, &format!("{p0}.scale1"), [d3], &vec![0.003; d3]).unwrap();
+        store3.insert_f32(slot, &format!("{p0}.scale2"), [d3], &vec![0.003; d3]).unwrap();
+        for proj in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+            store3.insert_f16(slot, &format!("{p0}.{proj}.weight"), [d3, d3], &vec![0.0; d3 * d3]).unwrap();
+            store3.insert_f16(slot, &format!("{p0}.{proj}.bias"), [d3], &vec![0.0; d3]).unwrap();
+        }
+        store3.insert_f16(slot, &format!("{p0}.ff.net.0.proj.weight"), [2 * ff3, d3], &vec![0.0; 2 * ff3 * d3]).unwrap();
+        store3.insert_f16(slot, &format!("{p0}.ff.net.0.proj.bias"), [2 * ff3], &vec![0.0; 2 * ff3]).unwrap();
+        store3.insert_f16(slot, &format!("{p0}.ff.net.2.weight"), [d3, ff3], &vec![0.0; d3 * ff3]).unwrap();
+        store3.insert_f16(slot, &format!("{p0}.ff.net.2.bias"), [d3], &vec![0.0; d3]).unwrap();
+        store3.insert_f32(slot, "decoder.norm_out.weight", [d3], &vec![1.0; d3]).unwrap();
+        store3.insert_f32(slot, "decoder.norm_out.bias", [d3], &vec![0.0; d3]).unwrap();
+        store3.insert_f32(slot, "decoder.proj_out.weight", [po3, d3], &vec![0.1; po3 * d3]).unwrap();
+        store3.insert_f32(slot, "decoder.proj_out.bias", [po3], &vec![0.0; po3]).unwrap();
+
+        let seq3 = 2 * h_lat * w_lat + cfg_3d.num_suffix_tokens();
+        let half3 = cfg_3d.rotary_dim() / 2;
+        let g3 = Ops::record(
+            &[
+                ("z", TensorDesc::contiguous(vec![tiles, latent_ch, 2, h_lat, w_lat], DType::F32)),
+                ("cos", TensorDesc::contiguous(vec![seq3, half3], DType::F32)),
+                ("sin", TensorDesc::contiguous(vec![seq3, half3], DType::F32)),
+                ("cls", TensorDesc::contiguous(vec![1, 1, d3], DType::F32)),
+            ],
+            &store3,
+            |ops, xs| {
+                let scoped = ops.slot(slot)?;
+                forward_h3_vit_decoder_tiles(&scoped, &cfg_3d, xs[0], xs[1], xs[2], xs[3])
+            },
+        )
+        .unwrap();
+        let plan3 = compile_plan_ladder_prepared(&g3, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
+            .expect("Video3d F16+F32 plan on sm_120")
+            .primary()
+            .expect("tier 0")
+            .clone();
+        bind_cuda_plan(&g3, &plan3).expect("Video3d F16+F32 binds cleanly on sm_120");
     }
 }
