@@ -81,10 +81,14 @@ async fn working(api: &Arc<Api>, root: &FsPath) -> Result<(String, crate::link::
     Ok((id.clone(), crate::private_io::execution_link(&id, root, &placed, &link).await?))
 }
 
-async fn put(link: &crate::link::Link, said: &str) {
+async fn sent(link: &crate::link::Link, said: &str) -> Result<(), crate::link::LinkError> {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(&file, said).unwrap();
-    link.write_many(vec![(::api::ids::Digest::of(said.as_bytes()), said.len() as u64, file.path().to_owned())], false).await.unwrap();
+    link.write_many(vec![(::api::ids::Digest::of(said.as_bytes()), said.len() as u64, file.path().to_owned())], false).await.map(drop)
+}
+
+async fn put(link: &crate::link::Link, said: &str) {
+    sent(link, said).await.unwrap();
 }
 
 async fn holds(link: &crate::link::Link, said: &str) -> bool {
@@ -194,7 +198,12 @@ async fn a_project_moved_by_hand_opens_and_works() {
     let (id, link) = working(&api, &moved).await.unwrap();
     assert_eq!(id, "moved-by-hand");
     assert!(holds(&link, "made before the move").await);
-    put(&link, "made after the move").await;
+    // Refused until its store has closed in the old place, as a client is, which asks again.
+    let began = Instant::now();
+    while let Err(refused) = sent(&link, "made after the move").await {
+        assert!(matches!(refused, crate::link::LinkError::Held(_)) && began.elapsed().as_secs() < 30, "{refused:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(!root.exists(), "nothing is written where it was");
     off(&api).await;
 }
