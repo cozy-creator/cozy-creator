@@ -825,7 +825,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
     prompt: PromptInput
     duration_s: float | None
     turbo: bool
-    quality: Literal["draft", "standard", "full"]
+    quality: Literal["fast", "standard", "full"]
     seed: int | None
 
 
@@ -837,7 +837,7 @@ class MinimaxH3Fl2vaSegmentRequest(TypedDict, total=False):
     duration_s: int
     steps: int | None
     turbo: bool
-    quality: Literal["draft", "standard", "full"]
+    quality: Literal["fast", "standard", "full"]
     first_frame: MediaInput | None
     last_frame: MediaInput | None
     canvas: Sequence[int]
@@ -867,7 +867,7 @@ class MinimaxH3GenerateRequest(TypedDict, total=False):
     turbo: bool
     hear_source_audio: bool
     generate_audio: bool
-    quality: Literal["draft", "standard", "full"]
+    quality: Literal["fast", "standard", "full"]
     steps: int | None
     carried_frames: Literal[22, 39, 56]
     seed: int | None
@@ -935,7 +935,7 @@ class MinimaxH3Ref2vaSegmentRequest(TypedDict, total=False):
     latents: bool
     earlier_latents: Sequence[MediaInput]
     earlier_videos: Sequence[MediaInput]
-    quality: Literal["draft", "standard", "full"]
+    quality: Literal["fast", "standard", "full"]
     assets: Sequence[MinimaxH3Ref2vaSegmentAssetsItem]
 
 
@@ -948,7 +948,7 @@ class MinimaxH3RegenerateShotRequest(TypedDict, total=False):
     resolution: Literal["768p", "1080p", "1440p", "2160p"]
     denoise: float
     seed: int
-    quality: Literal["draft", "standard", "full"]
+    quality: Literal["fast", "standard", "full"]
 
 
 class MinimaxH3RetakeVideo(TypedDict, total=False):
@@ -964,7 +964,7 @@ class MinimaxH3RetakeRequest(TypedDict, total=False):
     end_s: float
     prompt: PromptInput
     turbo: bool
-    quality: Literal["draft", "standard", "full"]
+    quality: Literal["fast", "standard", "full"]
     seed: int | None
 
 

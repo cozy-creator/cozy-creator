@@ -539,10 +539,11 @@ pub enum H3EditMode {
     VfxEdit,
 }
 
-/// Sampling quality preset for MiniMax-H3 entrypoints (`draft`, `standard`, `full`).
+/// Sampling quality preset for MiniMax-H3 entrypoints (`fast`, `standard`, `full`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
 pub enum H3Quality {
-    Draft,
+    #[cozy(description = "Quickest. People, hands and patterns taken from a clip may change")]
+    Fast,
     #[default]
     Standard,
     Full,
