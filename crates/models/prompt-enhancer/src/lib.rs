@@ -56,6 +56,9 @@ pub struct EnhanceOutput {
     /// The settings it chose, each `{value, said}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Chosen>,
+    /// No rewrite could be used: `prompt` is the person's own, for the settings that were read from it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_written: bool,
 }
 
 impl WireSchema for EnhanceOutput {
@@ -77,6 +80,7 @@ impl WireSchema for EnhanceOutput {
                         },
                     },
                 },
+                { "name": "as_written", "schema": Option::<bool>::wire_schema_json() },
             ],
         })
     }
@@ -606,6 +610,7 @@ pub mod ops {
                 checkpoint: plan.checkpoint,
                 rewriter_label: Some(plan.label),
                 params,
+                as_written: false,
             })
         } else {
             // Default `"qwen4"` mode (and fallback when `mode == "official"` targets a model
@@ -675,6 +680,7 @@ pub mod ops {
                             checkpoint,
                             rewriter_label: Some("Qwen-4".to_owned()),
                             params,
+                            as_written: false,
                         });
                     }
                     Err(why) => unusable = Some(why),
@@ -684,7 +690,7 @@ pub mod ops {
             if params.is_empty() {
                 return Err(unusable.expect("asked twice"));
             }
-            Ok(EnhanceOutput { prompt: canonical.prompt, rewriter: "qwen4".to_owned(), checkpoint, rewriter_label: Some("Qwen-4".to_owned()), params })
+            Ok(EnhanceOutput { prompt: canonical.prompt, rewriter: "qwen4".to_owned(), checkpoint, rewriter_label: Some("Qwen-4".to_owned()), params, as_written: true })
         }
     }
 }
@@ -1051,7 +1057,7 @@ mod tests {
         let read = r#"{"aspect_ratio": null, "duration_s": {"said": "15 second", "value": 15}, "generate_audio": {"said": "silent", "value": false}, "other": {"said": "", "value": 1}}"#;
         let (answer, calls) = ask(inferable.clone(), said(read));
         let answer = answer.expect("rewritten");
-        assert_eq!(answer.prompt, words);
+        assert_eq!((answer.prompt.as_str(), answer.as_written), (words, false));
         let of = |value: Value, said: &str| Chosen { value, said: said.into() };
         assert_eq!(answer.params, BTreeMap::from([("duration_s".into(), of(json!(15.0), "15 second")), ("generate_audio".into(), of(json!(false), "silent"))]));
 
@@ -1080,7 +1086,7 @@ mod tests {
         let notes = json!({"texts": ["**Refining:** A lighthouse."], "finish_reason": "stop", "settings": said(read)});
         let (kept, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), notes);
         let kept: EnhanceOutput = serde_json::from_value(kept.unwrap()).unwrap();
-        assert_eq!((kept.prompt.as_str(), &kept.params, calls.len()), ("A silent 15 second shot of a lighthouse", &answer.params, 3));
+        assert_eq!((kept.prompt.as_str(), kept.as_written, &kept.params, calls.len()), ("A silent 15 second shot of a lighthouse", true, &answer.params, 3));
 
         // Settings that can't be read, or were cut off, fail the rewrite.
         for unread in [said("{\"duration_s\": {\"said\": \"15"), said("fifteen seconds"), json!({"texts": [read], "finish_reason": "length"})] {

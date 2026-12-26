@@ -77,6 +77,8 @@ pub(crate) struct EnhancedPrompt {
     pub chosen: BTreeMap<String, Chosen>,
     /// The settings that were set by hand when it was written, so it wasn't asked about them.
     pub unasked: BTreeSet<String>,
+    /// No rewrite could be used: `prompt` is the person's own, for what was `chosen`.
+    pub as_written: bool,
 }
 
 impl EnhancedPrompt {
@@ -135,6 +137,9 @@ impl EnhancedPrompt {
         }
         if !self.unasked.is_empty() {
             map.insert("unasked".to_owned(), json!(self.unasked));
+        }
+        if self.as_written {
+            map.insert("as_written".to_owned(), json!(true));
         }
         Value::Object(map)
     }
@@ -241,6 +246,7 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                 },
                 "chosen" => ep.chosen = serde_json::from_value(v.clone()).unwrap_or_default(),
                 "unasked" => ep.unasked = serde_json::from_value(v.clone()).unwrap_or_default(),
+                "as_written" => ep.as_written = v == &Value::Bool(true),
                 // What another build stored: `beats` and `manual` once, or a newer one's. It's dropped, and the project opens.
                 _ => {}
             }
@@ -2509,7 +2515,7 @@ mod tests {
     fn what_another_build_stored_in_a_rewrite_is_dropped_and_the_project_opens() {
         let held = enhanced_map(Some(&json!({
             "minimax-h3/generate": {
-                "prompt": "Enhanced summary", "active": true, "basis": "b1", "beats": ["Beat 1"], "of_a_newer_build": [1],
+                "prompt": "Enhanced summary", "active": true, "basis": "b1", "beats": ["Beat 1"], "of_a_newer_build": [1], "as_written": true,
                 "chosen": {"duration_s": {"value": 15, "said": "15 second"}},
             },
             "minimax-h3/edit": {"beats": ["Only legacy beats"]},
@@ -2518,7 +2524,7 @@ mod tests {
         })))
         .unwrap();
         let kept = &held["minimax-h3/generate"];
-        assert_eq!(kept.to_value(), json!({"prompt": "Enhanced summary", "active": true, "basis": "b1", "chosen": {"duration_s": {"value": 15, "said": "15 second"}}}));
+        assert_eq!(kept.to_value(), json!({"prompt": "Enhanced summary", "active": true, "basis": "b1", "as_written": true, "chosen": {"duration_s": {"value": 15, "said": "15 second"}}}));
         assert!(!held.contains_key("minimax-h3/edit"));
         assert!(held["qwen-image-2/image"].chosen.is_empty());
         assert_eq!(held["flux.3-klein/image"].basis, None, "its words are for settings that don't go out");

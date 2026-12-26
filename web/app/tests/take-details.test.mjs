@@ -390,6 +390,16 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
     assert.equal(
       extractEnhancedPrompt(
         baseTake,
+        { prompt: "Give <edit:face> a hat", enhanced: { "qwen-image-2/image": { prompt: "Give <Picture 1> a hat", active: true, rewriter: "qwen4", as_written: true } } },
+        baseTake.tool,
+        "Give <edit:face> a hat",
+      ),
+      null,
+      "no rewrite could be used, and it went as written",
+    )
+    assert.equal(
+      extractEnhancedPrompt(
+        baseTake,
         {
           prompt: "Short",
           rewriter: "off",

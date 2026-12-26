@@ -7339,7 +7339,6 @@ impl Walk {
                                         ep.clone(),
                                     );
                                     active_enhanced = Some(ep);
-                                    enhance_note = res.as_written.then(|| res.said());
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
@@ -7352,6 +7351,7 @@ impl Walk {
                     }
                 }
             }
+            enhance_note = enhance_note.or_else(|| active_enhanced.as_ref().and_then(|ep| crate::enhance::as_written(ep.as_written, ep.rewriter_label.as_deref())));
             let interval = next.take.as_ref().and_then(|take| take.video_span.as_deref());
             let mut inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
             if let Some(span) = interval {

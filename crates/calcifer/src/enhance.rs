@@ -54,7 +54,7 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
-    /// No rewrite could be used: `prompt` is the person's own, with the settings that were read from it.
+    /// No rewrite could be used: `prompt` is the person's own, for the settings that were read from it.
     pub as_written: bool,
     /// The settings it chose of those nobody had set.
     pub chosen: BTreeMap<String, Chosen>,
@@ -65,10 +65,7 @@ pub(crate) struct EnhancedResult {
 impl EnhancedResult {
     /// What a run says of it.
     pub(crate) fn said(&self) -> String {
-        if self.as_written {
-            return format!("{} gave no usable rewrite, so your prompt goes as you wrote it.", self.rewriter_label);
-        }
-        format!("Prompt enhanced by {} ({}).", self.rewriter_label, self.rewriter)
+        as_written(self.as_written, Some(&self.rewriter_label)).unwrap_or_else(|| format!("Prompt enhanced by {} ({}).", self.rewriter_label, self.rewriter))
     }
 
     /// Converts this enhancement result into the existing project CRDT [`EnhancedPrompt`] schema.
@@ -85,12 +82,18 @@ impl EnhancedResult {
             timing_ms: Some(self.timing_ms),
             chosen: self.chosen.clone(),
             unasked: self.unasked.clone(),
+            as_written: self.as_written,
         }
     }
 }
 
+/// What a render says of a rewrite that is only the person's own prompt.
+pub(crate) fn as_written(is: bool, rewriter: Option<&str>) -> Option<String> {
+    is.then(|| format!("{} gave no usable rewrite, so your prompt goes as you wrote it.", rewriter.unwrap_or("The rewriter")))
+}
+
 /// Decoded payload returned by `_/prompt-enhancer/enhance` or any compatible drop-in `.wasm`
-/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params? }`).
+/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params?, as_written? }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EnhancerPackageReply {
     pub prompt: String,
@@ -99,6 +102,7 @@ pub(crate) struct EnhancerPackageReply {
     pub checkpoint: String,
     /// The settings it chose, before `InferableParamSpec::settle`.
     pub params: BTreeMap<String, Chosen>,
+    pub as_written: bool,
 }
 
 impl EnhancerPackageReply {
@@ -155,6 +159,7 @@ impl EnhancerPackageReply {
             rewriter_label,
             checkpoint,
             params,
+            as_written: obj.get("as_written") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -452,7 +457,7 @@ impl EnhancerService {
                 })
                 .collect();
             let done = EnhancedResult {
-                as_written: prompt == asked.written.prompt.trim(),
+                as_written: reply.as_written,
                 prompt,
                 rewriter,
                 rewriter_label,
@@ -1296,7 +1301,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1473,7 +1478,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1495,7 +1500,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1534,7 +1539,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1560,7 +1565,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1589,7 +1594,7 @@ mod tests {
         let looked = Arc::new(looked);
         let none_free = { let looked = looked.clone(); || async move { looked.notified().await; Err(Error::new(Kind::Unavailable, vlm::NONE_FREE, "Later.")) } };
         let ahead = svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, none_free);
-        let written = || async { Ok(EnhancerPackageReply { prompt: "A lighthouse at dusk.".into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), params: BTreeMap::new() }) };
+        let written = || async { Ok(EnhancerPackageReply { prompt: "A lighthouse at dusk.".into(), ..Default::default() }) };
         let render = svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, written);
         let (ahead, render, ()) = tokio::join!(ahead, render, async { looked.notify_one() });
         assert_eq!(ahead.unwrap(), EnhanceOutcome::Skipped { note: "Later.".into(), later: true });
@@ -1927,7 +1932,7 @@ mod tests {
 
         // Without a usable rewrite the package sends the person's own prompt back, with what was read from it, and the run says so.
         let own = Asked { written: Written { prompt: written.into(), edits: false }, ..Default::default() };
-        let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": written})).unwrap();
+        let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": written, "as_written": true})).unwrap();
         let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), own, false, false, || async { Ok(reply) }).await;
         assert!(matches!(outcome, Ok(EnhanceOutcome::Enhanced(kept)) if kept.as_written && kept.said().contains("as you wrote it")));
 

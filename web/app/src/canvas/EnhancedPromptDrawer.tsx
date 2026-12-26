@@ -19,6 +19,8 @@ interface EnhancedEntry {
   checkpoint?: string | null
   reused?: boolean | null
   timing_ms?: number | null
+  /** No rewrite could be used: `prompt` is the person's own, for the settings that were read from it. */
+  as_written?: boolean
 }
 
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
@@ -191,7 +193,7 @@ export function EnhancedPromptDrawer({
   useEffect(() => {
     if (store.get(name)?.ui.reading !== reading) store.patchUi(name, { reading })
   }, [store, name, reading])
-  const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
+  const badge = off ? "Off" : busy ? "Enhancing…" : entry?.as_written ? "As written" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
     <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name}>
@@ -211,7 +213,9 @@ export function EnhancedPromptDrawer({
       <ReadSettings settings={settings} reading={reading} set={(field, value) => void store.setField(name, field, value)} />
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
-          {rewrite ? (
+          {entry?.as_written ? (
+            <p className="enhanced-drawer-note muted">{entry.rewriter_label || "The rewriter"} gave no usable rewrite, so your prompt goes as you wrote it. Refresh asks again.</p>
+          ) : rewrite ? (
             <p className="enhanced-drawer-text">{rewrite}</p>
           ) : (
             <p className="enhanced-drawer-note muted">

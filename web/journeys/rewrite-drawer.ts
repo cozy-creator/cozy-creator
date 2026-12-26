@@ -9,7 +9,7 @@ const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten
  *  server saves it, by the basis the box has now, so nothing runs on a machine. */
 async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
   const asked: Array<Record<string, unknown>> = []
-  const state: { hold: boolean; fails?: boolean; later?: boolean; chosen?: Record<string, { value: unknown; said?: string }> } = { hold: false }
+  const state: { hold: boolean; fails?: boolean; later?: boolean; asWritten?: boolean; chosen?: Record<string, { value: unknown; said?: string }> } = { hold: false }
   let box = ""
   const patch = async (fields: object) =>
     expect(await page.evaluate(async ([url, body]) => (await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" }, body })).status, [box, JSON.stringify({ fields })])).toBe(200)
@@ -24,7 +24,7 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
     const read = await page.evaluate(async (url) => (await fetch(url)).json(), box)
     const basis = read.asset?.basis ?? read.basis
     expect(basis).toBeTruthy()
-    await patch({ enhanced: { [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6", chosen: state.chosen } } })
+    await patch({ enhanced: { [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6", chosen: state.chosen, as_written: state.asWritten } } })
     await route.fulfill({ json: { status: "enhanced" } }).catch(() => {})
   })
   await page.goto(`${scratch.url}/nodes/shot`)
@@ -169,7 +169,7 @@ test("what the prompt says about length and sound is shown before a render, and 
   const scratch = createScratchProject("rewrite_settings")
   try {
     runCozy(["apply", "-f", "-"], scratch.projectDir, `shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
-    const { state, drawer, prompt } = await open(page, scratch, VIDEO_TOOL)
+    const { state, drawer, prompt, words, badge } = await open(page, scratch, VIDEO_TOOL)
     const focus = page.locator('section.focus-viewport[data-focused-asset="shot"]')
     const line = drawer.getByRole("group", { name: "Settings of this render" })
     const time = page.getByRole("note", { name: "Render time" })
@@ -229,6 +229,18 @@ test("what the prompt says about length and sound is shown before a render, and 
     await page.keyboard.type(" Fog.")
     await expect(line).toContainText("Your words couldn’t be read. Render tries again; if that fails too, the usual goes: 5 s")
     await shots.snap(page, "unread")
+
+    // Read, but no rewrite could be used: the person's own words go, said so, with what was read from them.
+    state.fails = false
+    state.asWritten = true
+    await prompt.click()
+    await page.keyboard.press("End")
+    await page.keyboard.type(" Snow.")
+    await expect(line.getByRole("button")).toHaveText(["15 s", "silent"])
+    await expect(badge).toHaveText("As written")
+    await expect(drawer).toContainText("gave no usable rewrite, so your prompt goes as you wrote it.")
+    await expect(words).toHaveCount(0)
+    await shots.snap(page, "as-written")
     health.assertClean("at the end")
   } finally {
     await page.close()

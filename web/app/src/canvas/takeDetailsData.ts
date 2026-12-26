@@ -483,7 +483,7 @@ export function extractEnhancedPrompt(
   originalPrompt?: string | null,
 ): TakeEnhancedPromptDetail | null {
   const selected = rewriteOf(take, fields, effectiveToolId)
-  if (!selected) return null
+  if (!selected || selected.entry.as_written) return null
 
   const trimmedOriginal = originalPrompt?.trim() ?? ""
   if (trimmedOriginal && selected.text === trimmedOriginal) {
