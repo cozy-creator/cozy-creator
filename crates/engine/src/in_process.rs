@@ -2429,6 +2429,18 @@ impl SealedVaultWorkerServer {
         crate::sealed_vault::within_scope(scope.to_owned(), || keep_warm(&self.runs, &actor, items))
     }
 
+    /// Run `id` of `key` waits in the open `scope` from now on.
+    pub fn begin(&self, scope: &str, key: &::api::machine::capability::MlDsa65VerifyingKey, id: &str) -> io::Result<()> {
+        let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
+        let run = crate::journal::Accepting { id, digest: id, invocation: Default::default(), objects: &[], spec: b"{}" };
+        crate::sealed_vault::within_scope(scope.to_owned(), || self.runs.service.engine.accept_runs(&actor, vec![run], false)?.remove(0).map(drop))
+    }
+
+    /// Whether a run goes or waits in `scope`.
+    pub fn goes(&self, scope: &str) -> bool {
+        crate::sealed_vault::within_scope(scope.to_owned(), || self.runs.service.engine.jobs(i64::MAX)).is_ok_and(|(going, _)| going)
+    }
+
     pub fn address(&self) -> &str {
         &self.address
     }

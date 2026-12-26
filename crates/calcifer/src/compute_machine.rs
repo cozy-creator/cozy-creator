@@ -153,8 +153,8 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     }
 
     /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`), flushing
-    /// `journal.czvb1`, dropping its SQLite handle, and zeroizing its key from RAM.
-    fn lock_vault_scope<'a>(&'a self, _scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+    /// `journal.czvb1`, dropping its SQLite handle, and zeroizing its key from RAM. This computer's runs `cancel` end there.
+    fn lock_vault_scope<'a>(&'a self, _scope: &'a str, _cancel: &'a [String]) -> BoxFuture<'a, Result<(), MachineError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -390,8 +390,8 @@ impl ComputeMachine for RemoteMachine {
         Box::pin(self.machine.mark_outputs_saved(req))
     }
 
-    fn lock_vault_scope<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
-        Box::pin(async move { self.machine.lock_vault_scope(scope).await.map(|_| ()) })
+    fn lock_vault_scope<'a>(&'a self, scope: &'a str, cancel: &'a [String]) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move { self.machine.lock_vault_scope(scope, cancel).await.map(|_| ()) })
     }
 
     fn lease_artifact<'a>(

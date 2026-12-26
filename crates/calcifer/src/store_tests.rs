@@ -243,6 +243,33 @@ fn request_cancel_emits_lifecycle_events_and_machine_stop_eligibility() {
     )));
 }
 
+/// A run that a lock canceled says so, whatever its machine says of it. One that was canceled before says what its machine does.
+#[test]
+fn a_run_that_a_lock_canceled_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    store.put_machine(&MachineRow {
+        name: "pod".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+        key: dir.path().join("pod.key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    for (n, before, says) in [(1, false, "canceled: the project was locked"), (2, true, "explicitly canceled")] {
+        let id = RunId::mint([n; 12]);
+        store.submit(&format!("key-{n}"), &format!("digest-{n}"), NewRun {
+            project: None, id: id.clone(), kind: Kind::Call, target: "test/fn".into(), hub: None, machine: Some("pod".into()), pinned: true,
+            spec: v1::RunSpec::default(), out_dir: dir.path().join("out"), warnings: vec![], inputs: vec![], wants: None, agreed: None,
+            stays: vec![], batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        assert!(store.mark_sent(id.as_str(), "pod").unwrap());
+        store.accept(id.as_str(), "pod", &v1::RunState { id: id.to_string(), state: "running".into(), ..Default::default() }).unwrap();
+        if before { store.request_cancel(id.as_str()).unwrap(); }
+        store.cancel_for_lock(id.as_str()).unwrap();
+        let reason = Reason { code: "canceled".into(), message: "explicitly canceled".into(), ..Default::default() };
+        store.settle(id.as_str(), &v1::Outcome { status: "canceled".into(), reason: Some(reason), ..Default::default() }, 1).unwrap();
+        let run = store.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+        assert_eq!((run.status, run.reason.unwrap().message.as_str()), (Status::Canceled, says));
+    }
+}
+
 #[test]
 fn peer_addresses_and_tier_persist_cleanly() {
     let dir = tempfile::tempdir().unwrap();

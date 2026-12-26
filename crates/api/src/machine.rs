@@ -432,6 +432,14 @@ pub struct VaultUnlockRequest {
     pub key_b64: String,
 }
 
+/// What the lock of a vault scope asks besides: nothing, by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultLockRequest {
+    /// The caller's runs there that its lock didn't wait for: the machine ends them.
+    pub cancel: Vec<String>,
+}
+
 /// Response to vault scope lock/unlock endpoints.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

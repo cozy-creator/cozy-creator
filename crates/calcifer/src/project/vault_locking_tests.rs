@@ -169,6 +169,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         active_ms: now,
         began_ms: now,
         closing: false,
+        let_go: BTreeMap::new(),
         readable: Arc::new(AtomicBool::new(true)),
         runtime,
         record_path: None,
@@ -447,6 +448,92 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     assert_eq!(changed.vault.state, "locked", "explicit lock must wait for cancelled runs to settle and finish locked");
     assert!(held(&vault.root).is_none());
     assert_eq!(status(&vault.root).state, "locked");
+}
+
+/// A run of `vault`'s project on a machine called `name`, which takes it and says nothing more of it.
+async fn runs_silently(api: &Arc<Api>, vault: &TestVault, name: &str, key: PathBuf) -> crate::RunId {
+    use api::calcifer::{MachineKind, MachineState};
+    if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
+    let address = format!("in-process://{name}");
+    let link = crate::link::Link::from_machine(Arc::new(crate::compute_machine::tests::FakeMachine::serving(&address)));
+    api.calcifer.put_machine_with_link(&crate::store::MachineRow {
+        name: name.into(), kind: if name == "local" { MachineKind::Local } else { MachineKind::Rental }, trust: crate::store::Trust::Own,
+        hub: String::new(), rental_id: None, endpoint: Some(crate::store::Endpoint { worker_id: name.into(), address, addresses: vec![], pin: [0; 32] }),
+        key, state: MachineState::Ready, served: true, reason: None, tier: None,
+    }, link).unwrap();
+    let run = super::super::copied_tests::asked_of(api, &vault.root, Some(name));
+    drop(api.projects.store(api, &vault.id).await.unwrap());
+    let until = Instant::now() + Duration::from_secs(20);
+    while run_row(api, vault, &run).state != crate::store::State::Accepted {
+        assert!(Instant::now() < until && run_row(api, vault, &run).reason.is_none(), "{name}: {:?}", run_row(api, vault, &run).reason);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run
+}
+
+fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::store::RunRow {
+    let project = api.projects.open(api, &vault.root).unwrap();
+    super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().run(run.as_str()).unwrap().unwrap()
+}
+
+/// `operate` as a person asks it.
+fn operated(api: &Arc<Api>, vault: &TestVault, action: &str, passphrase: Option<&str>) -> Result<VaultChanged, Error> {
+    tokio::task::block_in_place(|| operate(api, &vault.root, &mut asked(action, passphrase), &mut Progress::quiet()))
+}
+
+/// A lock waits for no machine: neither for a rental that takes a run and says nothing more of it, nor for this computer's own in the middle
+/// of a step. The view closes all the same, and the run is canceled, which the project says once it's open again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_waits_for_no_machine() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for name in ["silent", "local"] {
+        if name == "local" && !cfg!(target_os = "linux") { continue; } // only there it's known whose files are open
+        let temp = tempfile::tempdir().unwrap();
+        let api = super::super::copied_tests::computer(temp.path());
+        let vault = open_test_vault(&api, temp.path(), &format!("busy-on-{name}"), "one");
+        clocks_off(&vault.root);
+        let run = runs_silently(&api, &vault, name, temp.path().join("pod.key")).await;
+
+        let began = Instant::now();
+        let changed = operated(&api, &vault, "lock", None).unwrap();
+        assert_eq!((changed.vault.state.as_str(), changed.ended.len()), ("locked", 1), "{name}");
+        assert!(held(&vault.root).is_none() && began.elapsed() < Duration::from_secs(4), "{name}: {:?}", began.elapsed());
+
+        let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
+        let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
+        hold(&api, &vault.root, &vault.mount.view, keybag, secret);
+        let ended = run_row(&api, &vault, &run);
+        assert_eq!((ended.state, ended.reason.map(|reason| reason.message).as_deref()), (crate::store::State::Settled, Some("canceled: the project was locked")), "{name}");
+        super::super::copied_tests::off(&api).await;
+    }
+}
+
+/// A lock that doesn't wait for a run on this computer takes no file from another program: it's refused, names the program, and the view
+/// stays. Asked again once the file is closed, the project locks.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_takes_no_file_from_another_program() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = super::super::copied_tests::computer(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "a-file-open", "one");
+    clocks_off(&vault.root);
+    runs_silently(&api, &vault, "local", temp.path().join("pod.key")).await;
+    let open = platform::durable::canonical(&vault.mount.view).unwrap().join("open");
+    fs::write(&open, "open").unwrap();
+    // No child of this process: those are Cozy's own.
+    let other = std::process::Command::new("sh").args(["-c", "sleep 60 < \"$0\" > /dev/null 2>&1 & echo $!"]).arg(&open).output().unwrap();
+    let other: u32 = String::from_utf8(other.stdout).unwrap().trim().parse().unwrap();
+
+    let busy = operated(&api, &vault, "lock", None).err().unwrap();
+    assert!(busy.code == "project_busy" && busy.message.contains(&format!("sleep ({other})")), "{busy:?}");
+    assert!(held(&vault.root).is_some() && !vault.mount.forced_end.load(Ordering::Acquire));
+    assert!(std::process::Command::new("kill").arg(other.to_string()).status().unwrap().success());
+    while fs::read_link(format!("/proc/{other}/fd/0")).is_ok() { std::thread::sleep(Duration::from_millis(5)); }
+
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
+    assert!(vault.mount.forced_end.load(Ordering::Acquire));
+    super::super::copied_tests::off(&api).await;
 }
 
 /// A project whose database can't be read opens nowhere. It locks all the same (cl-1535).
@@ -1884,6 +1971,49 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     api.machines.close();
 }
 
+/// A project is locked while the rental its run goes on is out of reach. The run ends there once the rental is back, though that has
+/// forgotten by then who had the project open, and nobody unlocks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rental_out_of_reach_ends_the_run_of_a_locked_project() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "out-of-reach", "secret-pass-out-of-reach");
+    clocks_off(&vault.root);
+    let key_path = temp.path().join("out-of-reach-key.pem");
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5c; 32]).unwrap();
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let way = Way::to(server.address()).await;
+    let row = rental("rental-out", &way.address, &server, key_path);
+    api.calcifer.store().put_machine(&row).unwrap();
+    follow(&api, &row.name).await;
+
+    let scope = worker_scope_for_project(&vault.root).unwrap().scope_id_for_worker(&server.spki_id()).unwrap();
+    let base = api.calcifer.link(&row.name).unwrap().unwrap();
+    crate::private_io::existing_run_link(&vault.id, &vault.root, &row.name, &base).await.unwrap().runs(u64::MAX, 1).await.unwrap();
+    let run = super::super::copied_tests::asked_of(&api, &vault.root, Some(&row.name));
+    server.begin(&scope, &key.verifying_key(), run.as_str()).unwrap();
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    assert!(super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().mark_sent(run.as_str(), &row.name).unwrap());
+    drop(project);
+    drop(api.projects.store(&api, &vault.id).await.unwrap());
+
+    way.cut(false);
+    let changed = operated(&api, &vault, "lock", None).unwrap();
+    assert_eq!((changed.vault.state.as_str(), changed.ended.len()), ("locked", 1));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(server.goes(&scope), "it can't have heard of it");
+    way.mended();
+    for _ in 0..1000 {
+        if !server.goes(&scope) { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!server.goes(&scope) && status(&vault.root).state == "locked");
+    api.machines.close();
+}
+
 /// A list that didn't reach its machine, or may not have, goes there with the machine's next Status, as it is then, an empty one too. One
 /// that ended gets none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1998,7 +2128,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     server.keep_warm(&scope, &key.verifying_key(), &[item("draw")]).unwrap();
     // As after a start of the machine, nothing was asked there yet.
     let auth = Auth::Key { key: Arc::new(key), pin: server.cert_pin(), legacy_rental_worker: None };
-    assert!(Machine::new(server.address(), server.cert_pin(), auth).unwrap().lock_vault_scope(&scope).await.unwrap().locked);
+    assert!(Machine::new(server.address(), server.cert_pin(), auth).unwrap().lock_vault_scope(&scope, &[]).await.unwrap().locked);
 
     let warm = |at: u8, entrypoint: &str| {
         let key = format!("warm-{at}");
