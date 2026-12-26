@@ -660,12 +660,23 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             let prose = folder.prose(held.get("tool"));
             let mut then: BTreeMap<&[String], Option<Value>> = BTreeMap::new();
+            let done = match &asked.after {
+                Some(after) if folder.keyed(&after.key)?.is_some() => Some(&after.fields),
+                _ => None,
+            };
             for (field, heads) in &asked.made_on {
-                if !then.contains_key(heads.as_slice()) {
-                    then.insert(heads, document.fields_at(&held.id, heads)?);
-                }
-                let (Some(wanted), Some(Some(Value::Object(then)))) = (fields.get(field), then.get(heads.as_slice())) else { continue };
-                let (found, now) = (super::tools::on_the_wire(then, field), super::tools::on_the_wire(&held.map(), field));
+                let Some(wanted) = fields.get(field) else { continue };
+                let found = match done.and_then(|done| done.get(field)) {
+                    Some(said) => said.clone(),
+                    None => {
+                        if !then.contains_key(heads.as_slice()) {
+                            then.insert(heads, document.fields_at(&held.id, heads)?);
+                        }
+                        let Some(Some(Value::Object(then))) = then.get(heads.as_slice()) else { continue };
+                        super::tools::on_the_wire(then, field)
+                    }
+                };
+                let now = super::tools::on_the_wire(&held.map(), field);
                 if found != now {
                     let merged = super::crdt::saved_over(&prose, field, &found, wanted, &now);
                     fields.insert(field.clone(), merged);

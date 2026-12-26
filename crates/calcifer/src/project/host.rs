@@ -385,9 +385,9 @@ impl Host {
         Ok(self.api.calcifer.submit_under(key, key, run, crate::store::Task::None, None).await.map_err(refused)?.run)
     }
 
-    /// Runs a turn of its walk sends `on` one machine: they go together (`Together`).
-    pub(crate) fn together(&self, on: On) -> Arc<Together> {
-        Arc::new(Together { api: self.api.clone(), on, members: Mutex::default() })
+    /// Runs a turn of `project`'s walk sends `on` one machine: they go together (`Together`).
+    pub(crate) fn together(&self, project: &Arc<super::Project>, on: On) -> Arc<Together> {
+        Arc::new(Together { api: self.api.clone(), project: project.clone(), on, members: Mutex::default() })
     }
 
     /// The run sent under `key`, if one was.
@@ -550,6 +550,7 @@ fn refused(error: crate::Error) -> Error {
 /// quoted them. Each member submits its run or leaves, as it drops; once each has, they go. No clock: every member's send ends.
 pub(crate) struct Together {
     api: Arc<Api>,
+    project: Arc<super::Project>,
     /// The machine they go to, as their quotes chose it.
     pub on: On,
     members: Mutex<Members>,
@@ -587,8 +588,9 @@ impl Together {
                 false => return,
             }
         };
-        let (Ok(runtime), calcifer) = (tokio::runtime::Handle::try_current(), self.api.calcifer.clone()) else { return };
-        runtime.spawn(async move {
+        let (Ok(_), calcifer) = (tokio::runtime::Handle::try_current(), self.api.calcifer.clone()) else { return };
+        // The project's own: stopped with its walk, or a run would be recorded here once the project is open elsewhere and has sent it anew.
+        self.project.spawn(async move {
             let (asks, answers): (Vec<_>, Vec<_>) = runs.into_iter().map(|(key, run, answer)| ((key, run), answer)).unzip();
             for (answer, submitted) in answers.into_iter().zip(calcifer.submit_batch(asks).await) {
                 let _ = answer.send(submitted.map(|submitted| submitted.run).map_err(refused));

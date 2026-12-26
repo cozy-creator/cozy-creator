@@ -750,6 +750,13 @@ impl Engine {
         }
         self.backend.give_up_records();
     }
+    /// What is asked for from now on (`later`) is written by who reads the run, until the given end is dropped.
+    #[cfg(test)]
+    pub(crate) fn writes_nothing_itself(&self) -> std::sync::mpsc::Sender<()> {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        self.threads.add(None, move || { let _ = ended.recv(); });
+        end
+    }
     /// A record of top-level run `run` that is written a moment later: no caller waits for the disk. Not for who has the journal.
     fn later(&self, run: RunKey, private: Option<api::machine::LocalPrivateStorage>, what: What) {
         if self.is_project_retiring(private.as_ref()) {
@@ -1709,13 +1716,25 @@ impl Engine {
         actor: &str,
         alias: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
+        if Self::has_packages() {
+            let own = self.planned(|at| crate::plans::installation(at, actor, alias))?;
+            if own.is_some() { return Ok(own); }
+        }
         self.read_journal(|j| j.installation(actor, alias))
+    }
+    /// Whether the current project has its own packages in it, and their installations too (`plans`), as an encrypted one does.
+    fn has_packages() -> bool {
+        crate::private_io::current().is_some_and(|project| !project.ordinary)
     }
     pub(crate) fn installation_for_generation(
         &self,
         actor: &str,
         generation: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
+        if Self::has_packages() {
+            let own = self.planned(|at| crate::plans::installations(at, actor))?.into_iter().find(|own| own.generation == generation);
+            if own.is_some() { return Ok(own); }
+        }
         self.read_journal(|j| j.installation_for_generation(actor, generation))
     }
     pub(crate) fn bound_generations(&self) -> io::Result<std::collections::HashSet<String>> {
@@ -1732,10 +1751,20 @@ impl Engine {
                 return Ok(out);
             }
         }
-        self.read_journal(|j| j.bound_generations())
+        let mut bound = self.read_journal(|j| j.bound_generations())?;
+        if Self::has_packages() { bound.extend(self.planned(crate::plans::generations)?); }
+        Ok(bound)
     }
+    /// What `actor` installed, by alias. An encrypted project's folder is asked for its own.
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
-        Ok(self.read_journal(|j| j.installations(actor))?.decoded())
+        let mut found = self.read_journal(|j| j.installations(actor))?.decoded();
+        if Self::has_packages() {
+            let own = self.planned(|at| crate::plans::installations(at, actor))?;
+            found.retain(|installed| own.iter().all(|own| own.alias != installed.alias));
+            found.extend(own);
+            found.sort_by(|one, other| one.alias.cmp(&other.alias));
+        }
+        Ok(found)
     }
     /// Durable journal mutation, on disk when it returns: `journal.czvb1` of the active encrypted scope when sealed vaults are
     /// active, else the machine's own journal. That wait for the disk is made with the journal free, and so is every wait for a
@@ -1801,6 +1830,19 @@ impl Engine {
             Some(scope) => crate::project_objects::on(&scope, project),
             None => self.with_journal(journal),
         }
+    }
+    /// `read` of what planning left (`plans`), which of a project only a thread that nobody else waits for asks.
+    pub(crate) fn planned<T>(&self, read: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>) -> io::Result<T> {
+        if crate::private_io::current().is_some() { crate::private_journal::for_one()?; }
+        self.ask(|project| read(project).map_err(crate::project_objects::failed), |j| j.planned(&read))
+    }
+    /// `write` there, all of it or nothing.
+    pub(crate) fn plan_with(&self, write: impl Fn(&rusqlite::Connection) -> rusqlite::Result<()>) -> io::Result<()> {
+        let project = |project: &mut rusqlite::Connection| {
+            let tx = project.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::project_objects::failed)?;
+            write(&tx).and_then(|()| tx.commit()).map_err(crate::project_objects::failed)
+        };
+        self.put(project, |j| j.plan_with(&write))
     }
     /// The current project's, or the machine's own, while a run takes object references or unneeded roots are released: one project's
     /// folder may take long, and stops no other's.
@@ -1899,7 +1941,19 @@ impl Engine {
         let scope = self.current_vault_scope();
         let resource_actor = crate::private_io::resource_key(&record.actor);
         let alias = record.alias.clone();
-        let saved = self.with_journal(|j| j.bind_installation(record.clone()))?;
+        // A project's plans first: a break in between costs only those.
+        let replaces = || self.installation(&record.actor, &alias).map_or(true, |was| was.is_some_and(|was| record.replaces(&was)));
+        let own = Self::has_packages() && record.package.starts_with("local/");
+        if !own && crate::private_io::current().is_some() && replaces() {
+            self.plan_with(|at| crate::plans::forget(at, &record.actor, &alias))?;
+        }
+        let saved = if own {
+            crate::journal::validate_scope(&record.actor, &record.alias, &record.generation)?;
+            self.plan_with(|at| crate::plans::install(at, &record))?;
+            record
+        } else {
+            self.with_journal(|j| j.bind_installation(record.clone()))?
+        };
         self.run_table
             .invalidate_preparations_for_installation(scope.as_deref(), &resource_actor, &alias);
         Ok(saved)
@@ -1912,7 +1966,17 @@ impl Engine {
     ) -> io::Result<Option<crate::journal::Installation>> {
         let scope = self.current_vault_scope();
         let resource_actor = crate::private_io::resource_key(actor);
-        let gone = self.with_journal(|j| j.remove_installation(actor, alias))?;
+        let mut own = None;
+        if Self::has_packages() {
+            own = self.planned(|at| crate::plans::installation(at, actor, alias))?;
+            self.plan_with(|at| crate::plans::uninstall(at, actor, alias))?;
+        } else if crate::private_io::current().is_some() {
+            self.plan_with(|at| crate::plans::forget(at, actor, alias))?;
+        }
+        let gone = match own {
+            Some(own) => Some(own),
+            None => self.with_journal(|j| j.remove_installation(actor, alias))?,
+        };
         if gone.is_some() {
             self.run_table.invalidate_preparations_for_installation(
                 scope.as_deref(),
@@ -1943,7 +2007,7 @@ impl Engine {
         {
             return Ok(Some(cached));
         }
-        let found = self.read_journal(|j| j.preparation(actor, id))?;
+        let found = self.planned(|at| crate::plans::plan(at, actor, id))?;
         if let Some(ref prep) = found {
             let project_id = crate::private_io::current().map(|p| p.project_id);
             self.run_table
@@ -1952,35 +2016,54 @@ impl Engine {
         Ok(found)
     }
 
-    /// What planning run `caller` finds under `name`, and when that was read (`Journal::named`).
+    /// What planning run `caller` finds under `name`, and when that was read (`plans::named`).
     pub(crate) fn named(&self, caller: &str, name: &str) -> io::Result<Option<(String, i64)>> {
         match self.lists.named(caller, name) {
             Some(held) => Ok(Some(held)),
-            None => self.read_journal(|j| j.named(name)),
+            None => self.planned(|at| crate::plans::named(at, name)),
         }
     }
 
     pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
         match self.lists.keep_named(caller, name, &named) {
             true => Ok(()),
-            false => self.with_journal(|j| j.bind_named(name, &named)),
+            false => self.plan_with(|at| crate::plans::bind_named(at, name, &named)),
         }
+    }
+
+    /// `name` reads as `named` from now on. Whether that's new: then no plan made under the old is used again (`Journal::move_catalog`). A
+    /// project's name changes after that, as a break in between then costs only plans.
+    pub(crate) fn rename(&self, name: &str, named: &str) -> io::Result<bool> {
+        let moves = |held: Option<(String, i64)>| held.is_none_or(|(held, _)| held != named);
+        if crate::private_io::current().is_none() {
+            return self.with_journal(|j| {
+                let moved = moves(j.planned(|at| crate::plans::named(at, name))?);
+                j.plan_with(|at| crate::plans::bind_named(at, name, named))?;
+                if moved { j.move_catalog()?; }
+                Ok(moved)
+            });
+        }
+        let moved = moves(self.planned(|at| crate::plans::named(at, name))?);
+        if moved { self.with_journal(|j| j.move_catalog())?; }
+        self.plan_with(|at| crate::plans::bind_named(at, name, named))?;
+        Ok(moved)
     }
 
     pub(crate) fn bind_preparation(
         &self,
         record: crate::journal::Preparation,
     ) -> io::Result<crate::journal::Preparation> {
-        let resource_actor = crate::private_io::resource_key(&record.actor);
+        crate::journal::validate_scope(&record.actor, &record.id, &record.installation)?;
+        if self.installation(&record.actor, &record.installation)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Package installation '{}' is not registered on this machine. Retry the run to reinstall it.", record.installation),
+            ));
+        }
+        self.plan_with(|at| crate::plans::bind(at, &record))?;
         let project_id = crate::private_io::current().map(|p| p.project_id);
-        let saved = self.with_journal(|j| j.bind_preparation(record.clone()))?;
-        self.run_table.put_preparation(
-            self.current_vault_scope(),
-            resource_actor,
-            project_id,
-            saved.clone(),
-        );
-        Ok(saved)
+        self.run_table.put_preparation(self.current_vault_scope(), crate::private_io::resource_key(&record.actor), project_id, record.clone());
+        Ok(record)
     }
 
     /// The attempt stays with its dispatcher, awaiting a fresh executor; false if a cancel
@@ -2410,6 +2493,7 @@ impl Engine {
             let held = progress.remove(&key);
             if let Some(ProgressSnapshot { waits: Some((arriving, own)), .. }) = held {
                 if bound.state == State::Queued {
+                    let (on, count) = ProgressSnapshot::next(&bound, None);
                     progress.insert(
                         key.clone(),
                         ProgressSnapshot {
@@ -2418,7 +2502,8 @@ impl Engine {
                             waiting: bound.waiting.clone(),
                             place: bound.place,
                             waits: Some((arriving, own)),
-                            revision: bound.revision.saturating_add(1),
+                            on,
+                            count,
                             at_ms: crate::machine::lifecycle::now_ms() as u64,
                         },
                     );
@@ -2444,13 +2529,15 @@ impl Engine {
             let held = progress.remove(&key);
             if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
                 if bound.state == State::Queued {
+                    let (on, count) = ProgressSnapshot::next(bound, None);
                     progress.insert(key.clone(), ProgressSnapshot {
                         completed_units: bound.completed_units,
                         detail: arriving.over(&own),
                         waiting: bound.waiting.clone(),
                         place: bound.place,
                         waits: Some((arriving, own)),
-                        revision: bound.revision.saturating_add(1),
+                        on,
+                        count,
                         at_ms: crate::machine::lifecycle::now_ms() as u64,
                     });
                 }
@@ -2514,6 +2601,12 @@ impl Engine {
             self.notify_activity();
         }
         Ok(again)
+    }
+
+    /// Whether run `id` is to be prepared and nothing here does that.
+    pub(crate) fn left_preparing(&self, id: &str) -> bool {
+        let preparing = |run: Option<Execution>| run.is_some_and(|run| run.state == State::Queued && run.waiting_reason.as_deref() == Some(crate::journal::PREPARING));
+        !self.owns_key(&self.run_key(id)) && self.going(id).is_ok_and(preparing)
     }
 
     /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
@@ -2587,7 +2680,11 @@ impl Engine {
     /// Run `id` can't be taken up now, and stays for its project's next opening, or the next start.
     pub(crate) fn leave(&self, id: &str) {
         let key = self.run_key(id);
-        self.progress.lock().remove(&key);
+        // It says nothing any more, but its next observation is counted after these.
+        if let Some(held) = self.progress.lock().get_mut(&key) {
+            (held.detail, held.waiting, held.place, held.waits) = (String::new(), None, None, None);
+            held.count = held.count.saturating_add(1);
+        }
         self.owned.lock().remove(&key);
         self.notify_activity();
     }
@@ -3498,6 +3595,7 @@ impl Engine {
             return Ok(());
         }
         let Some(mut record) = self.going(id)?.filter(|record| record.state == State::Queued) else { return Ok(()) };
+        let (mut on, mut count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
@@ -3513,6 +3611,7 @@ impl Engine {
             } else {
                 let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
                 record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
+                (on, count) = ProgressSnapshot::next(&record, None);
             }
         }
         let waits = progress.get(&key).and_then(|held| held.waits.clone());
@@ -3524,10 +3623,8 @@ impl Engine {
                 waiting: reason,
                 place,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -3578,6 +3675,7 @@ impl Engine {
         let mut progress = self.progress.lock();
         let Some(mut record) = self.going(id)? else { return Ok(()) };
         let waits = progress.get(&key).and_then(|snapshot| snapshot.waits.clone());
+        let (mut on, mut count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
@@ -3600,6 +3698,7 @@ impl Engine {
                 }
             } else {
                 record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                (on, count) = ProgressSnapshot::next(&record, None);
             }
         }
         // Weights still arriving show over it; it shows once they are here.
@@ -3616,10 +3715,8 @@ impl Engine {
                 waiting: None,
                 place: None,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -3810,14 +3907,19 @@ impl Engine {
     /// weights queued and owned by no dispatcher yet, so a queued run is observed whoever owns it (cl-691: its bytes froze at their
     /// first value). An install it waits on meanwhile stays said (`observe_install`).
     pub(crate) fn observe_waits(&self, id: &str, waits: Option<Waits>) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default()))
+        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.is_some_and(|held| held.paused)))
     }
 
     /// The machine's install run `id` waits on while another job builds it (cl-1218): its item's id there and its package, shown
     /// over its own progress as a download it waits on is; `None` once it is built. Downloads it waits on meanwhile stay said.
     pub(crate) fn observe_install(&self, id: &str, install: Option<(&str, &str)>) -> io::Result<()> {
         let installs: Vec<(String, String)> = install.into_iter().map(|(on, package)| (on.to_owned(), package.to_owned())).collect();
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs))
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.is_some_and(|held| held.paused)))
+    }
+
+    /// Whether run `id` is paused while others have its GPUs (cl-1707): its box says so, with the steps it has done, until it goes on.
+    pub(crate) fn observe_pause(&self, id: &str, paused: bool) -> io::Result<()> {
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused))
     }
 
     /// What run `id` waits on becomes what `change` makes of what it waited on.
@@ -3852,6 +3954,7 @@ impl Engine {
             return Ok(());
         };
         let held = progress.get(&key);
+        let (mut on, mut count) = ProgressSnapshot::next(&record, held);
         if let Some(snapshot) = held {
             snapshot.overlay(&mut record);
         }
@@ -3870,6 +3973,7 @@ impl Engine {
                 }
             } else {
                 record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                (on, count) = ProgressSnapshot::next(&record, None);
             }
         }
         let (detail, waits) = match waits {
@@ -3884,10 +3988,8 @@ impl Engine {
                 waiting: record.waiting.clone(),
                 place: record.place,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -6521,6 +6623,158 @@ pub(crate) mod tests {
         });
     }
 
+    fn plan_of(id: &str) -> crate::journal::Preparation {
+        crate::journal::Preparation { actor: "actor".into(), id: id.into(), installation: "app".into(), document: b"{}".to_vec() }
+    }
+    fn app(generation: &str) -> crate::journal::Installation {
+        crate::journal::Installation { actor: "actor".into(), alias: "app".into(), generation: generation.repeat(32), package: "org/app".into(), interface: b"{}".to_vec(), ..Default::default() }
+    }
+    /// `request` came to plan `plan`, as planning keeps that.
+    fn planned(engine: &Engine, request: &str, plan: &str) -> io::Result<()> {
+        engine.bind_preparation(plan_of(plan))?;
+        engine.plan_with(|at| {
+            crate::plans::bind_resolution(at, "actor", request, "org/app", plan)?;
+            crate::plans::bind_named(at, &serde_json::json!(["warnings", request]).to_string(), "said")
+        })
+    }
+    fn rows(project: &api::machine::LocalPrivateStorage, sql: &str) -> i64 {
+        crate::project_objects::on(project, |project| project.query_row(sql, [], |row| row.get(0)).map_err(crate::project_objects::failed)).unwrap()
+    }
+
+    /// What planning a project's run leaves is in the project alone, and is there again as it opens anew. A package installed anew takes its
+    /// plans along.
+    #[test]
+    fn a_projects_plans_are_in_the_project() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let within = |engine: &Engine, work: &dyn Fn(&Engine) -> io::Result<()>| crate::private_io::within(Some(storage.clone()), || work(engine)).unwrap();
+        within(&engine, &|engine| {
+            engine.bind_installation(app("1"))?;
+            planned(engine, "qz7request", "qz7plan")?;
+            engine.keep_named("", "qz7name", "qz7answer".into())
+        });
+        let kept = |engine: &Engine| {
+            let plan = engine.planned(|at| crate::plans::resolution(at, "actor", "qz7request")).unwrap();
+            (plan, engine.preparation("actor", "qz7plan").unwrap(), engine.named("", "qz7name").unwrap().map(|(answer, _)| answer))
+        };
+        let all = (Some("qz7plan".to_owned()), Some(plan_of("qz7plan")), Some("qz7answer".to_owned()));
+        within(&engine, &|engine| { assert_eq!(kept(engine), all); Ok(()) });
+        assert_eq!(kept(&engine), (None, None, None), "no project's but its own");
+        drop(engine);
+        crate::private_io::close(&storage, "actor").unwrap();
+        for word in ["qz7request", "qz7plan", "qz7answer", "qz7name", &tensorfs::sha256::hex_digest(b"qz7name")] {
+            assert!(!crate::journal::holds(&dir.path().join("engine"), word), "{word}");
+        }
+
+        let engine = Engine::open(&dir.path().join("engine"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, &storage, &format!("{:064x}", 1), "actor").unwrap();
+        within(&engine, &|engine| {
+            assert_eq!(kept(engine), all);
+            engine.bind_installation(app("1"))?;
+            assert_eq!(kept(engine), all);
+            engine.bind_installation(app("2"))?;
+            assert_eq!(kept(engine), (None, None, all.2.clone()));
+            planned(engine, "qz7request", "qz7plan")?;
+            engine.remove_installation("actor", "app")?;
+            assert_eq!(kept(engine), (None, None, all.2.clone()));
+            Ok(())
+        });
+    }
+
+    /// An encrypted project's own package is installed in the project alone, beside what's installed for everybody, and stays so as it closes.
+    #[test]
+    fn an_encrypted_projects_own_installations_are_in_the_project() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open_as(&project, &was, 1, false);
+        let within = |engine: &Engine, work: &dyn Fn(&Engine) -> io::Result<()>| crate::private_io::within(Some(storage.clone()), || work(engine)).unwrap();
+        let own = |generation: &str| crate::journal::Installation { alias: "qz7alias".into(), package: "local/qz7own".into(), ..app(generation) };
+        engine.bind_installation(app("1")).unwrap();
+        within(&engine, &|engine| {
+            engine.bind_installation(own("2"))?;
+            engine.bind_preparation(crate::journal::Preparation { installation: "qz7alias".into(), ..plan_of("qz7plan") }).map(drop)
+        });
+        let has = |engine: &Engine, installed: &crate::journal::Installation| {
+            assert_eq!(engine.installation("actor", "qz7alias").unwrap().as_ref(), Some(installed));
+            assert_eq!(engine.installation_for_generation("actor", &installed.generation).unwrap().as_ref(), Some(installed));
+            assert_eq!(engine.installations("actor").unwrap(), [app("1"), installed.clone()]);
+            assert!(engine.bound_generations().unwrap().contains(&installed.generation));
+        };
+        within(&engine, &|engine| { has(engine, &own("2")); Ok(()) });
+        assert_eq!((engine.installation("actor", "qz7alias").unwrap(), engine.installations("actor").unwrap()), (None, vec![app("1")]));
+        let engine = opened_again(engine, dir.path(), &storage);
+        for word in ["qz7own", "qz7alias", "qz7plan", &own("2").generation] {
+            assert!(!crate::journal::holds(&dir.path().join("engine"), word), "{word}");
+        }
+        within(&engine, &|engine| {
+            has(engine, &own("2"));
+            engine.bind_installation(own("3"))?;
+            has(engine, &own("3"));
+            assert_eq!(engine.preparation("actor", "qz7plan").unwrap(), None);
+            assert_eq!(engine.remove_installation("actor", "qz7alias")?, Some(own("3")));
+            assert_eq!(engine.installations("actor").unwrap(), [app("1")]);
+            Ok(())
+        });
+    }
+
+    /// The engine starts again, and the project opens there.
+    fn opened_again(engine: Arc<Engine>, dir: &Path, storage: &api::machine::LocalPrivateStorage) -> Arc<Engine> {
+        drop(engine);
+        crate::private_io::close(storage, "actor").unwrap();
+        let engine = Engine::open(&dir.join("engine"), crate::storage::open(&dir.join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, storage, &format!("{:064x}", 1), "actor").unwrap();
+        engine
+    }
+
+    /// A project keeps the plans of the requests it planned last. Others go as it opens without an unfinished run.
+    #[test]
+    fn a_project_keeps_the_plans_of_its_last_requests() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let run = waits_in(&engine, "waits", &storage);
+        let all = crate::plans::KEPT + 8;
+        crate::private_io::within(Some(storage.clone()), || {
+            engine.bind_installation(app("1"))?;
+            for n in 0..all { planned(&engine, &format!("request-{n}"), &format!("plan-{n}"))?; }
+            // Asked again, the first is one of the last.
+            planned(&engine, "request-0", "plan-0")?;
+            engine.bind_preparation(plan_of("of no request"))?;
+            engine.keep_named("", "a model", "an answer".into())
+        })
+        .unwrap();
+        let counts = || ["preparations", "resolutions", "held_names"].map(|table| rows(&storage, &format!("SELECT COUNT(*) FROM {table}")));
+        let engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(counts(), [all + 1, all, all + 1], "a run isn't over, and may need any of them");
+        engine.cancel(&run, "actor").unwrap();
+        let _engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(counts(), [crate::plans::KEPT, crate::plans::KEPT, crate::plans::KEPT + 1]);
+        let has = |n: i64| rows(&storage, &format!("SELECT COUNT(*) FROM preparations WHERE id='plan-{n}'")) == 1;
+        assert_eq!((has(0), has(1), has(9), has(all - 1)), (true, false, true, true));
+    }
+
+    /// A name that reads as something else in a project: the machine's catalog moves first, so if the project can't take the new name, its
+    /// plans are only made again.
+    #[test]
+    fn a_projects_name_changes_after_the_catalog() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        crate::private_io::within(Some(storage.clone()), || {
+            let catalog = || engine.read_journal(|j| j.catalog()).unwrap();
+            let reads = || engine.named("", "a model").unwrap().map(|(answer, _)| answer);
+            assert!(engine.rename("a model", "first").unwrap());
+            assert_eq!((catalog(), reads()), (1, Some("first".into())));
+            assert!(!engine.rename("a model", "first").unwrap());
+            assert_eq!(catalog(), 1);
+            let records = crate::private_io::records(&storage).unwrap();
+            records.full(true);
+            let second = "second".repeat(8192);
+            assert!(engine.rename("a model", &second).is_err());
+            assert_eq!((catalog(), reads()), (2, Some("first".into())));
+            records.full(false);
+            assert!(engine.rename("a model", &second).unwrap());
+            assert_eq!((catalog(), reads()), (3, Some(second)));
+        });
+    }
+
     /// A run's folder is silent as it takes its files, and it goes back in line. The folder answers, and the run begins again while the thread
     /// of its first start still takes files too: each has its own.
     #[cfg(target_os = "linux")]
@@ -6674,7 +6928,10 @@ pub(crate) mod tests {
             let engine = starts_again(&dir, engine, &storage);
             admitted(&engine, &storage);
             for (id, whole) in [&run, &ended].into_iter().zip(before) {
-                assert_eq!(as_kept(&engine, id), whole, "ordinary: {ordinary}");
+                let (mut kept, mut whole) = (as_kept(&engine, id), whole);
+                let revision = |kept: &mut Value| kept.as_object_mut().unwrap().remove("revision").unwrap().as_u64().unwrap();
+                assert_eq!(revision(&mut kept) > revision(&mut whole), *id == run, "ordinary: {ordinary}");
+                assert_eq!(kept, whole, "ordinary: {ordinary}");
             }
             engine.reconcile_project(&project).unwrap();
             assert_eq!((engine.get(&run).unwrap().state, engine.get(&run).unwrap().attempt), (State::Queued, 1));
@@ -6901,6 +7158,20 @@ pub(crate) mod tests {
         assert_eq!(after.completed_units, 396);
         assert_eq!(after.progress.as_deref(), Some(done_detail.as_str()));
         assert!(after.revision > rev_mid);
+
+        // Paused, it says so with the steps it has done, and goes on from what it said before.
+        let step = json!({"stage": "Turn / denoising", "step_ms": 900.0, "position": 4, "total": 8}).to_string();
+        engine.observe_progress(id, 400, step.clone()).unwrap();
+        engine.observe_pause(id, true).unwrap();
+        let paused = engine.get(id).unwrap();
+        let said: Value = serde_json::from_str(paused.progress.as_deref().unwrap()).unwrap();
+        assert_eq!((said["stage"].as_str(), said["position"].as_u64(), said["total"].as_u64()), (Some("Turn / paused"), Some(4), Some(8)));
+        assert_eq!(said["step_ms"].as_f64(), Some(0.0), "no step runs");
+        assert_eq!(paused.completed_units, 400);
+        engine.observe_waits(id, None).unwrap();
+        assert_eq!(engine.get(id).unwrap().progress, paused.progress, "it waits on no download, and is still paused");
+        engine.observe_pause(id, false).unwrap();
+        assert_eq!(engine.get(id).unwrap().progress, Some(step));
     }
 
     /// cr-634: a change of its record hid what a run had said until its next word.

@@ -150,9 +150,10 @@ pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(
         tokio::spawn(async move {
             // The HTTP handler can return its ACK now; shutdown must still wait
             // for this exact admitted mutation, including final receipt storage.
-            let _lease = lease;
             let completed = worker.clone();
-            let result = tokio::task::spawn_blocking(move || perform(&api, &id, &worker, ask)).await;
+            let at = api.clone();
+            let result = tokio::task::spawn_blocking(move || perform(&at, &id, &worker, ask)).await;
+            let unlocked = completed.action == "unlock" && matches!(result, Ok(Ok(_)));
             let mut event = match result {
                 Ok(Ok(changed)) => VaultEvent::Completed { changed },
                 Ok(Err(error)) => VaultEvent::Failed { error },
@@ -168,6 +169,9 @@ pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(
             }
             // The clock lets go of the reply once its lifetime is up, if no one acknowledged it first.
             super::vault::wake_clock();
+            drop(lease);
+            let root = completed.root.lock().expect("vault operation root").clone().filter(|_| unlocked);
+            if let Some(root) = root { super::resume_unlocked(&api, &root).await; }
         });
     }
     let mut receiver = operation.events.subscribe();

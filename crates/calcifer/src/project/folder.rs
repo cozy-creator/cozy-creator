@@ -1928,10 +1928,11 @@ impl Folder {
         (!theirs).then_some(kept.board)
     }
 
-    /// Keeps the board a render ended on, for a read after this project has closed and opened again.
+    /// Keeps the board a render ended on, for a read after this project has closed and opened again. It waits for no disk: what it made
+    /// is saved already.
     pub(crate) fn keep_board(&self, board: &api::calcifer::project::Board) -> Result<(), Error> {
         let kept = KeptBoard { bound: self.bound(), board: board.clone() };
-        self.write_past(|conn| {
+        self.wrote_past(false, |conn| {
             let failed = |e: rusqlite::Error| Error::new(Kind::Unavailable, "project_db", e.to_string());
             let tx = conn.unchecked_transaction().map_err(failed)?;
             for job in &board.jobs {
@@ -2437,6 +2438,11 @@ impl Folder {
     /// `write` in the writing turn, of what `held` doesn't keep: no part of the project moves, so what it holds stays current but for
     /// another connection's commit.
     fn write_past<R>(&self, write: impl FnOnce(&rusqlite::Connection) -> Result<R, Error>) -> Result<R, Error> {
+        self.wrote_past(true, write)
+    }
+
+    /// `write_past`, waiting for the disk only if `synced`.
+    fn wrote_past<R>(&self, synced: bool, write: impl FnOnce(&rusqlite::Connection) -> Result<R, Error>) -> Result<R, Error> {
         crate::store::blocking(|| {
             let mut turn = self.writer_turn()?;
             let conn = self.writer(&mut turn)?;
@@ -2449,7 +2455,9 @@ impl Folder {
             drop(held);
             let value = done.map_err(|error| self.said_of_disk(error))?;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))?;
+            if synced {
+                self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))?;
+            }
             Ok(value)
         })
     }
@@ -2912,10 +2920,15 @@ impl Folder {
         })
     }
 
-    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run:
-    /// this one waits for no disk. It is seen at once and outlives this process.
+    /// `act`, waiting for no disk: seen at once, it outlives this process, and the next write that waits takes it along. For what the
+    /// walk does again if the power goes first.
+    pub(super) fn soon<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, false)
+    }
+
+    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run.
     pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
-        self.acted(|| self.update_walk(change), false)
+        self.soon(|| self.update_walk(change))
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.

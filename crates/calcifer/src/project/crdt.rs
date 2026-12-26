@@ -28,6 +28,8 @@ use super::{
 
 #[path = "two_texts.rs"]
 mod two_texts;
+#[path = "two_tools.rs"]
+mod two_tools;
 pub(super) use two_texts::{Lost, with_lost};
 
 pub(super) const FORMAT: i64 = 1;
@@ -833,7 +835,7 @@ impl Document {
         let lost = self.lost().into_iter().filter_map(|Lost { id, field, text, .. }| {
             Some(format!("Two texts were written for `{field}` of {} at once. One stands, and the other was: {text} (This goes once it's changed.)", names.get(&id)?))
         });
-        beside.iter().filter_map(|held| self.told(held)).chain(lost).filter(|said| told.insert(said.clone())).collect()
+        beside.iter().filter_map(|held| self.told(held)).chain(lost).chain(self.apart_told(&names)).filter(|said| told.insert(said.clone())).collect()
     }
 
     /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.

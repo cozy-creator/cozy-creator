@@ -16,6 +16,7 @@ use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
     crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches,
+    plan_unpadded_overlap_placement, prepare_unpadded_overlap_rgba8,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
@@ -1072,6 +1073,11 @@ pub struct ImageRefPrepPolicy<'a> {
     /// a clean unpadded crop of the source image without white/smeared slabs.
     pub allow_outpaint_padding: bool,
     pub allow_pixel_preserve: bool,
+    /// When `true` on Workflow (2) unpadded outpaint (`ef.has_outpaint() && !allow_outpaint_padding`),
+    /// crop and resize reference 0 to its exact `patch_px`-aligned 1:1 overlap sub-rectangle inside
+    /// `(layout.width, layout.height)` and emit `primary_ref_rope_offset = Some((tok_y, tok_x))`
+    /// with ZERO padded margin pixels (`cr-665`).
+    pub unpadded_outpaint_placement: bool,
     pub stage_vlm_media: bool,
 }
 
@@ -1083,6 +1089,8 @@ pub struct PreparedImageRefRgba {
     pub height: u32,
     pub outpaint_mask: Option<Vec<u8>>,
     pub overlap_tok_rect: Option<(u32, u32, u32, u32)>,
+    /// Workflow (2) unpadded outpaint RoPE `(row_offset, col_offset)` in target patch tokens.
+    pub primary_ref_rope_offset: Option<(u32, u32)>,
     pub edit_source: Option<SourceImage>,
 }
 
@@ -1095,6 +1103,8 @@ pub struct PreparedImageReferences {
     pub vlm_media: Vec<strassen::prelude::Media>,
     pub outpaint_mask: Option<Vec<u8>>,
     pub overlap_tok_rect: Option<(u32, u32, u32, u32)>,
+    /// Workflow (2) unpadded outpaint RoPE `(row_offset, col_offset)` for reference 0 (`cr-665`).
+    pub primary_ref_rope_offset: Option<(u32, u32)>,
     pub edit_source: Option<SourceImage>,
 }
 
@@ -1112,6 +1122,44 @@ where
     let canvas_dims = (layout.width, layout.height);
     if let Some(ef) = active_primary_edit_frame(idx, layout.upscale, layout.has_edit_target, edit_frame, src_dims, canvas_dims) {
         if ef.has_outpaint() && !policy.allow_outpaint_padding {
+            if policy.unpadded_outpaint_placement {
+                // Workflow (2) Edit + Canvas Expansion (`cr-665`): crop cleanly to the source
+                // overlap and scale to its exact `patch_px`-aligned sub-rectangle inside the
+                // target canvas with ZERO padded border pixels, ZERO outpaint mask, ZERO latent
+                // lock, and exact shifted RoPE `(row_offset, col_offset)`.
+                let placement = plan_unpadded_overlap_placement(
+                    src_dims.0,
+                    src_dims.1,
+                    canvas_dims.0,
+                    canvas_dims.1,
+                    &ef,
+                    policy.patch_px,
+                )
+                .map_err(|detail| strassen::prelude::AuthorError::InvalidOp {
+                    op: format!("{}::edit_frame_unpadded_placement", policy.op_prefix),
+                    detail,
+                })?;
+                let vae_rgba =
+                    prepare_unpadded_overlap_rgba8(rgba, src_dims.0, src_dims.1, &placement)
+                        .map_err(|detail| strassen::prelude::AuthorError::InvalidOp {
+                            op: format!("{}::edit_frame_unpadded_overlap", policy.op_prefix),
+                            detail,
+                        })?;
+                let vlm_rgb = policy
+                    .stage_vlm_media
+                    .then(|| composite_rgba8_over_white(&vae_rgba));
+                let (width, height) = placement.dst_dims();
+                return Ok(PreparedImageRefRgba {
+                    rgba: vae_rgba,
+                    vlm_rgb,
+                    width,
+                    height,
+                    outpaint_mask: None,
+                    overlap_tok_rect: None,
+                    primary_ref_rope_offset: Some(placement.rope_offset_hw()),
+                    edit_source: None,
+                });
+            }
             // Multi-ref or prompt-driven interior edit with an outpaint `edit_frame` (`cr-584`):
             // crop cleanly to the source overlap with ZERO white/smeared margin slabs, ZERO
             // latent clamping, and ZERO pixel paste-back.
@@ -1128,6 +1176,7 @@ where
                 height,
                 outpaint_mask: None,
                 overlap_tok_rect: None,
+                primary_ref_rope_offset: None,
                 edit_source: None,
             });
         }
@@ -1146,13 +1195,13 @@ where
         return Ok(PreparedImageRefRgba {
             rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
             width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
-            overlap_tok_rect, edit_source,
+            overlap_tok_rect, primary_ref_rope_offset: None, edit_source,
         });
     }
     let (vae_rgba, vlm_rgb, width, height) = prep_standard(rgba, src_dims)?;
     Ok(PreparedImageRefRgba {
         rgba: vae_rgba, vlm_rgb: if policy.stage_vlm_media { vlm_rgb } else { None },
-        width, height, outpaint_mask: None, overlap_tok_rect: None, edit_source: None,
+        width, height, outpaint_mask: None, overlap_tok_rect: None, primary_ref_rope_offset: None, edit_source: None,
     })
 }
 
@@ -1174,7 +1223,8 @@ where
         Vec::with_capacity(n),
     );
     let mut vlm_media = Vec::with_capacity(if policy.stage_vlm_media { n } else { 0 });
-    let (mut outpaint_mask, mut overlap_tok_rect, mut edit_source) = (None, None, None);
+    let (mut outpaint_mask, mut overlap_tok_rect, mut primary_ref_rope_offset, mut edit_source) =
+        (None, None, None, None);
 
     for (idx, r) in layout.references.iter().enumerate() {
         let img_handle = req.staged_image(&r.artifact_id)?;
@@ -1187,6 +1237,9 @@ where
         )?;
         if prepared.outpaint_mask.is_some() {
             (outpaint_mask, overlap_tok_rect) = (prepared.outpaint_mask, prepared.overlap_tok_rect);
+        }
+        if idx == 0 && prepared.primary_ref_rope_offset.is_some() {
+            primary_ref_rope_offset = prepared.primary_ref_rope_offset;
         }
         if prepared.edit_source.is_some() { edit_source = prepared.edit_source; }
         if let Some(vlm_rgb) = prepared.vlm_rgb {
@@ -1211,7 +1264,16 @@ where
         vae_inputs.push(bytes_to_vae_bf16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?);
         grids.push((grid_h, grid_w));
     }
-    Ok(PreparedImageReferences { vae_inputs, grids, rgb_guides, vlm_media, outpaint_mask, overlap_tok_rect, edit_source })
+    Ok(PreparedImageReferences {
+        vae_inputs,
+        grids,
+        rgb_guides,
+        vlm_media,
+        outpaint_mask,
+        overlap_tok_rect,
+        primary_ref_rope_offset,
+        edit_source,
+    })
 }
 
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----

@@ -72,6 +72,8 @@ const {
   resolveTakeDetailsUiState,
 } = await import("../src/canvas/TakeDetails.tsx")
 const { takeNow } = await import("../src/canvas/TakeProgress.tsx")
+const { stageParts } = await import("../src/panels/runs/words.ts")
+const { SAID, viewState } = await import("../src/canvas/StateDot.tsx")
 
 const TOOLS = new Map([
   [
@@ -116,6 +118,13 @@ describe("a take on its way says what it's doing (cr-586)", () => {
 
   it("shows a loop's steps as rendering", () => {
     assert.deepEqual(now("denoising", 2, 8), { phase: "Rendering", share: 0.25 })
+  })
+
+  it("says that it's paused, and how far it had got (cl-1707)", () => {
+    assert.deepEqual(now("paused", 4, 8), { phase: "Paused", share: 0.5 })
+    assert.deepEqual(stageParts({ stage: "paused", completed: 4, total: 8, bytes_done: 0, bytes_total: 0 }), { words: "Paused,", count: "step 4 of 8" })
+    const dot = (stage) => SAID[viewState({ asset: { standing: "making", rendering: 0.5 }, run: { machine: "local", progress: { stage } }, ui: {}, overlay: { kind: "none" }, render: { kind: "idle" } })]
+    assert.deepEqual([dot("paused"), dot("denoising")], ["Paused", "Rendering"])
   })
 })
 

@@ -569,6 +569,45 @@ mod tests {
         assert_eq!(state(&ids[0]), State::Failed);
     }
 
+    /// cl-1755: an engine ends with a run of a project in line. The next one opens the project, and only then the dispatcher comes to the run,
+    /// which it has prepared again though it asks no project's folder. If the folder is gone just then, the project's next opening takes it up.
+    #[test]
+    fn a_projects_run_in_line_is_prepared_again_by_the_next_engine() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let one = project(dir.path(), "one");
+            let (marker, held) = (one.view_root.join(LOCAL_PRIVATE_MARKER), std::fs::read(one.view_root.join(LOCAL_PRIVATE_MARKER)).unwrap());
+            let open = |runs: &Arc<Runs>| open_private(runs, &one, &"a".repeat(64), "actor").unwrap();
+            let (runs, pool) = test_runs_and_pool(dir.path());
+            let runs = Arc::new(runs);
+            open(&runs);
+            let run = accept(&runs, "waits", "", Some(&one));
+            let invocation = runs.service.engine.get(&run).unwrap().invocation;
+            runs.service.engine.bind_prepared(&run, invocation, "", Default::default(), None).unwrap();
+            drop((runs, pool));
+            crate::private_io::close(&one, "actor").unwrap();
+
+            let (runs, _pool) = test_runs_and_pool(dir.path());
+            let runs = Arc::new(runs);
+            crate::calls::Calls::configure(&runs.service, runs.publisher.machine().clone(), Some(&runs)).unwrap();
+            let engine = &runs.service.engine;
+            open(&runs);
+            if gone { std::fs::remove_file(&marker).unwrap(); }
+            crate::private_journal::for_all(|| {
+                assert!(engine.prepare_again(&run).unwrap());
+                runs.service.calls().unwrap().resume_beside(engine, &run).unwrap();
+            });
+            engine.caught_up(&one.project_id);
+            if gone {
+                std::fs::write(&marker, &held).unwrap();
+                assert_eq!(engine.get(&run).unwrap().state, State::Queued);
+                open(&runs);
+            }
+            // Taken up, it ends: nothing it was sent with says what to run.
+            assert_eq!(engine.get(&run).unwrap().state, State::Failed, "its folder was gone: {gone}");
+        }
+    }
+
     /// cl-1650: a run of one project can't be ended, as its disk is full. Another project opens all the same, and its interrupted run is
     /// taken up.
     #[test]

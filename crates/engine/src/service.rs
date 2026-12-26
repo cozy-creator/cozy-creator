@@ -420,7 +420,7 @@ impl Service {
                 tracing::warn!(run = id, "a run that is ready to start is {}", why.unwrap_or_default());
                 said = why;
             }
-            // Refused too if the run was never observed: showing it takes a write then.
+            // Refused too if this engine never observed the run: showing it takes a write then.
             let _ = self.engine.waiting_to_write(id, error);
             std::thread::sleep(std::time::Duration::from_secs(1));
             bound = self.engine.writable(id).and_then(|()| bind());
