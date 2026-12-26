@@ -141,7 +141,7 @@ impl Calcifer {
         let (like, extents): (Vec<eta::Took>, Vec<Extent>) = (rows.iter())
             .filter(|other| other.id != row.id && other.target.split('@').next() == Some(base) && other.spec.lane == row.spec.lane)
             .filter(|other| !other.warnings.iter().any(|warning| SLOWED.contains(&warning.code.as_str())))
-            .filter(|other| asked.as_much(&asked_of(other), &[]))
+            .filter(|other| asked.as_much(&asked_of(other)))
             .filter_map(|other| {
                 let outcome = other.outcome.as_ref()?;
                 let took = eta::Took::of(other.machine.as_deref()?, &outcome.gpu, other.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), None)?;

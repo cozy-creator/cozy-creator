@@ -183,22 +183,47 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    /// Whether `ran` asked for as much, and so times this: each size either names (`JobSize::of`), the files it reads, and the turbo switch,
-    /// which changes the steps of a run that names none (cr-627). `scaled`: the sizes that may differ where this names them, as its time is
-    /// scaled by them; one it doesn't name is its function's own, so `ran` mustn't have named it either.
-    pub(crate) fn as_much(&self, ran: &Asked, scaled: &[&str]) -> bool {
-        let sizes = |asked: &Asked| JobSize::of(&Value::Object(asked.input.clone())).values;
-        let (mut want, mut had) = (sizes(self), sizes(ran));
-        for name in scaled {
-            if want.remove(*name).is_some() {
-                had.remove(*name);
-            }
-        }
-        self.input.get("turbo") == ran.input.get("turbo")
-            && self.files.zip(ran.files).is_none_or(|(want, had)| want == had)
-            && want.len() == had.len()
-            && want.iter().all(|(name, want)| had.get(name).is_some_and(|had| (want - had).abs() <= SAME_SIZE * had.abs()))
+    /// Whether `ran` asked for as much, and so times this: for the same in all but its words, its seed and which files it reads (cr-627).
+    /// Each function names its own sizes (`duration_s`, `to`, `resolution`, `turbo`), so a run that differs in any other field times
+    /// nothing, and its machine's quote does.
+    pub(crate) fn as_much(&self, ran: &Asked) -> bool {
+        self.files.zip(ran.files).is_none_or(|(want, had)| want == had) && sizes(&self.input) == sizes(&ran.input)
     }
+
+    /// The same, but for its pixels and its steps where this names them, as `Prior` scales its time by those. One it doesn't name is its
+    /// function's own. `pixels`: whether it's known how many `ran` made.
+    pub(crate) fn scales(&self, ran: &Asked, pixels: bool) -> bool {
+        let (mut want, mut had) = (self.clone(), ran.clone());
+        let named = |names: &[&str]| names.iter().all(|name| self.input.contains_key(*name));
+        let mut free = vec![];
+        if pixels && (named(&["megapixels"]) || named(&["width", "height"])) {
+            free.extend(["megapixels", "width", "height", "aspect_ratio"]);
+        }
+        if named(&["steps"]) {
+            free.push("steps");
+        }
+        for name in free {
+            want.input.remove(name);
+            had.input.remove(name);
+        }
+        want.as_much(&had)
+    }
+}
+
+/// `input` without its words, its seed and which files it reads. A choice is one word (`1080p`, `16:9`), and a number is one however it's
+/// written.
+fn sizes(input: &Map<String, Value>) -> Map<String, Value> {
+    fn size(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(sizes(map)),
+            Value::Array(items) => items.iter().map(size).collect(),
+            Value::String(text) if text.contains(char::is_whitespace) || text.starts_with("sha256:") => Value::Null,
+            Value::Number(number) => number.as_f64().into(),
+            other => other.clone(),
+        }
+    }
+    let words = |name: &str, value: &Value| value.is_string() && matches!(name, "prompt" | "negative_prompt" | "text" | "content" | "key");
+    input.iter().filter(|(name, value)| *name != "seed" && !words(name, value)).map(|(name, value)| (name.clone(), size(value))).collect()
 }
 
 fn steps_of(track: &Track) -> Option<Steps> {
@@ -732,22 +757,30 @@ mod tests {
     #[test]
     fn a_run_is_timed_by_those_that_asked_for_as_much() {
         let asked = |input: Value, files| Asked { input: input.as_object().unwrap().clone(), files: Some(files) };
-        let short = asked(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), 1);
-        let alike = |input: Value, files, scaled: &[&str]| asked(input, files).as_much(&short, scaled);
-        let scaled = ["megapixels", "steps"];
-        assert!(alike(serde_json::json!({ "duration_s": 5.2, "megapixels": 4.0, "steps": 30 }), 1, &scaled));
-        assert!(!alike(serde_json::json!({ "duration_s": 15, "megapixels": 1.0, "steps": 8 }), 1, &scaled));
-        assert!(!alike(serde_json::json!({ "megapixels": 1.0, "steps": 8 }), 1, &scaled));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8, "turbo": true }), 1, &scaled));
-        // A size it doesn't name is its function's own, and nothing scales the other's to that.
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "steps": 8 }), 1, &scaled));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0 }), 1, &scaled));
-        // A picture changed or extended takes longer than one from text.
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), 0, &scaled));
-        // A run is called slow only by those of its own pixels and steps.
-        assert!(alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), 1, &[]));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 4.0, "steps": 8 }), 1, &[]));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 30 }), 1, &[]));
+        let words = |text: &str, key: &str| serde_json::json!({ "text": text, "references": [{ "key": key, "type": "image", "role": "edit", "file": format!("sha256:{key}") }] });
+        let ran = asked(serde_json::json!({ "prompt": words("a cat", "cat"), "duration_s": 5, "megapixels": 1, "aspect_ratio": "1:1", "steps": 8, "seed": 7 }), 1);
+        let with = |change: Value, files| {
+            let mut input = serde_json::json!({ "prompt": words("two dogs run", "dogs"), "duration_s": 5.0, "megapixels": 1.0, "aspect_ratio": "1:1", "steps": 8 });
+            for (name, value) in change.as_object().unwrap() {
+                match value.is_null() {
+                    true => drop(input.as_object_mut().unwrap().remove(name)),
+                    false => input[name] = value.clone(),
+                }
+            }
+            let asked = asked(input, files);
+            (asked.as_much(&ran), asked.scales(&ran, true), asked.scales(&ran, false))
+        };
+        assert_eq!(with(serde_json::json!({}), 1), (true, true, true));
+        // Its pixels and steps scale its time, where it names them, and the pixels only where it's known how many the other made.
+        assert_eq!(with(serde_json::json!({ "megapixels": 4, "aspect_ratio": "16:9" }), 1), (false, true, false));
+        assert_eq!(with(serde_json::json!({ "steps": 30 }), 1), (false, true, true));
+        assert_eq!(with(serde_json::json!({ "megapixels": null }), 1), (false, false, false));
+        assert_eq!(with(serde_json::json!({ "steps": null }), 1), (false, false, false));
+        // Whatever else is another: a longer video, a size by any other name, a switch, one more picture to read.
+        for other in [serde_json::json!({ "duration_s": 15 }), serde_json::json!({ "to": "2160p" }), serde_json::json!({ "turbo": true })] {
+            assert_eq!(with(other, 1), (false, false, false));
+        }
+        assert_eq!(with(serde_json::json!({}), 2), (false, false, false));
     }
 
     /// A video made with three reference clips, asked for again with twice the steps: the clips stay three (cr-627).

@@ -2544,10 +2544,10 @@ impl Calcifer {
             .collect()
     }
 
-    /// Those of them that asked for as much as `asked`, but for its pixels and steps, which `eta::Prior` scales.
+    /// Those of them that time a run asked `asked` (`eta::Asked::scales`).
     fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
         let mut history = self.history_for(target, memory_limit_bytes);
-        history.retain(|took| asked.as_much(&took.asked, &["megapixels", "steps"]));
+        history.retain(|took| asked.scales(&took.asked, took.megapixels.is_some()));
         history
     }
 
