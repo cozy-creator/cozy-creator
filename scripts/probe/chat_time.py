@@ -70,10 +70,14 @@ def made(p):
     fields = "\n    thinking: true" if os.environ.get("CHAT_THINKING", "1") == "1" else ""
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: text\n  {TOOL}:\n    prompt: ""{fields}\n', text=True, capture_output=True); check(f"{p.dir.name}: its chat box", o.returncode == 0, o)
 ASKS = ["In two sentences: why is the sky blue?", "Name three rivers in France, one line each.", "What is seven times eight? One word.", "Write a haiku about rain.", "Explain a tide in two sentences.", "Which is heavier, a litre of oil or a litre of water?", "Give me a title for a film about lighthouses.", "What does a keel do? Two sentences.", "Say hello in Spanish and in Greek.", "How many days has a leap year?"]
-def go(pw, plain):
+def project(plain):
     p = Project(h, "plain" if plain else "encrypted", plain)
-    if plain or not CARD: installed(p)
-    made(p); g = Chat(pw, p)
+    if plain and p.new.code == 0: installed(p)
+    if p.new.code == 0: made(p)
+    return p
+def go(pw, p):
+    if p.new.code != 0: return say(p.dir.name, "couldn't be made here")
+    g = Chat(pw, p)
     try:
         g.ask("first" if not ROWS else "first here", "Hello, who are you? One sentence.", 900)
         for i in range(SHORT):
@@ -86,8 +90,9 @@ def go(pw, plain):
         g.page.screenshot(path=str(SHOTS/f"{p.dir.name}-end.png")); check(f"{p.dir.name}: no console error", not g.bad, g.bad[:4])
     except Exception as e: g.page.screenshot(path=str(SHOTS/f"{p.dir.name}-broke.png")); check(f"{p.dir.name}: got to the end", False, f"{type(e).__name__}: {e} {g.page.inner_text('body')[:600]}")
     finally: g.b.close(); say("deleted", h.cozy("project", "delete", p.dir, "--yes", "--json").code) if CARD else None
+ALL = [project(plain) for plain in (True, False)]
 with sync_playwright() as pw:
-    for plain in (True, False): go(pw, plain)
+    for p in ALL: go(pw, p)
 (SHOTS/"rows.json").write_text(json.dumps(ROWS, indent=1)); parts = ("last_seen", "machine", "calcifer", "kept", "told_end", "version", "button")
 print("ms since the last word came to the page\n" + " ".join(f"{k:>10}" for k in ("project", "first", *parts)), " kind")
 for r in ROWS: print(" ".join(f"{str(r[k] if r[k] is not None else '-'):>10}" for k in ("project", "first", *parts)), "", r["kind"])
