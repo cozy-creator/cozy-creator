@@ -2415,7 +2415,6 @@ impl Runs {
         let asker = self.asker(id, spec);
         let mut request = self.request(id, None, Some((package.clone(), release.clone(), digest.clone(), card.clone())), hub.clone(), &asker, "", &[], "", &Value::Null);
         request.card = self.sent_card(actor, card).ok()?;
-        request.wasm_object = self.sent_wasm(actor, request.card.as_deref()).ok().flatten();
         if self.publisher.held_installation(&self.service, actor, &request).ok()?.is_some() {
             return None;
         }
@@ -2764,30 +2763,15 @@ impl Runs {
         let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
         let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane, input);
         request.card = self.sent_card(actor, &card)?;
-        request.wasm_object = self.sent_wasm(actor, request.card.as_deref())?;
+        request.module = request.card.as_deref().and_then(|card| self.sent_module(actor, card));
         self.publisher.prepare_now(&self.service, actor, &request, observe, stop).map_err(|(code, message)| refused(code, message))
     }
 
-    /// Resolve a `.wasm` object referenced by a controller-pushed install card, materializing
-    /// plaintext safely (hard-link in plaintext mode, stream-decrypt in encrypted mode).
-    fn sent_wasm(&self, actor: &str, card: Option<&[u8]>) -> Result<Option<PathBuf>, Refused> {
-        let Some(bytes) = card else {
-            return Ok(None);
-        };
-        let Some(sha) = crate::published::card_wasm_sha256(bytes) else {
-            return Ok(None);
-        };
-        let digest = format!("sha256:{sha}");
-        if self.objects.stat(actor, &digest)?.is_none() {
-            return Ok(None);
-        }
-        let dir = self.service.engine.run_root()?.join("tmp").join("wasm-objects");
-        std::fs::create_dir_all(&dir)?;
-        let dest = dir.join(format!("{sha}.wasm"));
-        Ok(self
-            .objects
-            .materialize_to(actor, &digest, &dest)?
-            .map(|_| dest))
+    /// Opens the `.wasm` module `card` names, as `actor` sent it here.
+    fn sent_module(&self, actor: &str, card: &[u8]) -> Option<crate::published::Module> {
+        let digest = format!("sha256:{}", crate::published::card_wasm_sha256(card)?);
+        let (objects, actor) = (self.objects.clone(), actor.to_owned());
+        Some(Box::new(move || Ok(objects.open(&actor, &digest)?.map(|(module, _)| module))))
     }
 
     /// The install card `digest` names, as `actor` wrote it here (cl-1127); empty: none.
@@ -2814,7 +2798,7 @@ impl Runs {
         let (package, release, digest, _) = release.unwrap_or_default();
         Request {
             card: None,
-            wasm_object: None,
+            module: None,
             run: id.into(),
             source: hub,
             package,

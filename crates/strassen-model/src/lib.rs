@@ -96,7 +96,7 @@ pub use crate::llm_entrypoint::{
     usage_wire_json, user_message, validate_llm_before_load,
 };
 pub use crate::llm_worker::{
-    LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
+    Heard, LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
 };
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{

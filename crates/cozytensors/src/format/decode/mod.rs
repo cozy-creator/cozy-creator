@@ -664,3 +664,64 @@ pub(crate) fn f16(x: f32) -> u16 {
     };
     sign | (r + (rem > half || (rem == half && r & 1 == 1)) as u32) as u16
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec_layout::GgmlQuant;
+    use crate::format::{GlobalScale, NibbleOrder, ScaleLayout};
+
+    #[test]
+    fn each_reference_decoder_gives_the_values_worked_out_by_hand() {
+        let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let decoded = |shape: &[u64], encoding: Encoding, parts: &[(&'static str, Dtype, &[u64], &[u8])]| {
+            let parts: BTreeMap<&str, PartBytes> = parts
+                .iter()
+                .map(|(role, dtype, shape, bytes)| (*role, PartBytes { dtype, shape, bytes }))
+                .collect();
+            decode(&Dtype::F32, shape, &encoding, &parts).unwrap()
+        };
+
+        let rows = [2i8 as u8, -3i8 as u8, 4i8 as u8, -5i8 as u8];
+        assert_eq!(
+            decoded(&[2, 2], Encoding::int8_rowwise(), &[
+                ("weight", Dtype::I8, &[2, 2], &rows),
+                ("scale", Dtype::F32, &[2], &floats(&[0.5, 2.0])),
+            ]),
+            floats(&[1.0, -1.5, 8.0, -10.0])
+        );
+        // In E4M3, 0x38 is 1, 0x40 is 2, 0x44 is 3 and 0x48 is 4.
+        assert_eq!(
+            decoded(&[1, 4], Encoding::fp8_rowwise(), &[
+                ("weight", Dtype::F8_E4M3, &[1, 4], &[0x38, 0x40, 0x44, 0x48]),
+                ("scale", Dtype::F32, &[1], &floats(&[0.5])),
+            ]),
+            floats(&[0.5, 1.0, 1.5, 2.0])
+        );
+        // The low nibble first: 0x21 is 0.5, then 1; both times the global scale 2.
+        let nvfp4 = Encoding::nvfp4(GlobalScale::Multiply, NibbleOrder::LowFirst, ScaleLayout::RowMajor);
+        assert_eq!(
+            decoded(&[1, 16], nvfp4, &[
+                ("weight", Dtype::F4, &[1, 16], &[0x21; 8]),
+                ("scale", Dtype::F8_E4M3, &[1, 1], &[0x38]),
+                ("scale_2", Dtype::F32, &[1], &floats(&[2.0])),
+            ]),
+            floats(&[1.0, 2.0].repeat(8))
+        );
+        // The same elements in MXFP4; its scale, 128 in E8M0, is 2.
+        let mxfp4 = Encoding::of("mxfp4", &[("block_size", 32u64.into()), ("transposed", false.into())]);
+        assert_eq!(
+            decoded(&[1, 32], mxfp4, &[
+                ("weight", Dtype::F4, &[1, 32], &[0x21; 16]),
+                ("scale", Dtype::F8_E8M0, &[1, 1], &[128]),
+            ]),
+            floats(&[1.0, 2.0].repeat(16))
+        );
+        // One Q8_0 block: its scale, 1, in F16, then 32 signed bytes.
+        let block: Vec<u8> = [0x00, 0x3c].into_iter().chain((-16i8..16).map(|v| v as u8)).collect();
+        assert_eq!(
+            decoded(&[1, 32], Encoding::ggml(GgmlQuant::Q8_0), &[("blocks", Dtype::U8, &[1, 1, 34], &block)]),
+            floats(&(-16i8..16).map(f32::from).collect::<Vec<_>>())
+        );
+    }
+}

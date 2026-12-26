@@ -2096,7 +2096,7 @@ function renderArmCard(label, rec, kept) {
   const cellMap = new Map(DATA.comfy_rows.map(r => [`${r.gpu_id}::${r.model}::${r.case_id}`, r]));
   const workloads = [...new Map(DATA.comfy_rows.map(r => [`${r.model}::${r.case_id}`, {model:r.model, model_name:r.model_name, case_id:r.case_id, case_title:r.case_title}])).values()];
 
-  let matrixHtml = `<div class="empty">No Cozy vs ComfyUI cells cached yet. Run <code>cozy-eval bench seed-cache</code> or <code>cozy-eval bench run --tracks comfyui</code>.</div>`;
+  let matrixHtml = `<div class="empty">No Cozy vs ComfyUI cells cached yet. Run <code>cozy-eval bench run --tracks comfyui</code>.</div>`;
   if (workloads.length) {
     matrixHtml = `<table><thead><tr><th>Workload</th>${gpus.map(g => `<th>${esc(g.name)}<br><span class="sub">${esc(g.arch)} · ${g.vram_gib ?? '?'}G</span></th>`).join('')}</tr></thead><tbody>`
       + workloads.map(w => `<tr><td><b>${esc(w.model_name)}</b><br><span class="sub">${esc(w.case_title)}</span></td>`

@@ -340,6 +340,9 @@ pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, 
         return Ok(());
     }
     let resumed = crate::private_io::within(Some(project.clone()), || {
+        if let Err(error) = runs.service.own_packages_in_project(actor) {
+            tracing::warn!("an encrypted project's own packages aren't all in it: {}", crate::private_io::kind(&error));
+        }
         // It opens though a run of it can't be ended, as when its disk is full: dispatch tries that again.
         if let Err(error) = engine.reconcile_project(&project.project_id) { tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error)); }
         if let Some(pool) = runs.service.pool() {

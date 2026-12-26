@@ -844,6 +844,26 @@ pub(super) fn document(conn: &Connection, at: &Path) -> Result<crdt::Document, E
     read_document(conn, at)
 }
 
+/// A version of a project, to tell which of two is the newer.
+pub(super) struct ProjectVersion { document: crdt::Document, seq: u64 }
+
+impl ProjectVersion {
+    /// The one in `at`, read as a whole and left as it is.
+    pub(super) fn of(at: &Path) -> Result<Self, Error> {
+        let conn = connect(at, true)?;
+        require_current(&conn, at)?;
+        let whole: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(|e| sql(at, e))?;
+        if whole != "ok" { return Err(err(at, "the database is damaged")); }
+        let seq = meta(&conn, "seq").and_then(|seq| seq.parse().ok()).unwrap_or(0);
+        Ok(Self { document: document(&conn, at)?, seq })
+    }
+
+    /// Whether it has all changes `other` has and more or, with the same ones, was saved since: a file that arrives is no change.
+    pub(super) fn newer(mut self, mut other: Self) -> bool {
+        self.document.has_all_of(&other.document) && (!other.document.has_all_of(&self.document) || self.seq > other.seq)
+    }
+}
+
 /// Where the rows a read takes differ from the document they were written with: none, always (each commit writes both). A difference
 /// is a fault, said in full; nothing reads around it.
 pub(crate) fn integrity(conn: &Connection, at: &Path) -> Result<Vec<String>, Error> {

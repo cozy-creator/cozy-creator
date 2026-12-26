@@ -2090,22 +2090,35 @@ impl<'a> Mounting<'a> {
 }
 impl Drop for Mounting<'_> { fn drop(&mut self) { MOUNTING.lock().expect("vault mounts").remove(self.0); } }
 
-fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk) -> Result<(), Error> {
-    // With no session of it here, a view under it is a dead Calcifer's: one killed, whose service manager ended its supervisor with it
-    // (systemd's KillMode), left mounted with no provider. Detached now, it outlives no later stop (e2e 44118022499). Open files that a
-    // copy brought move out also where it can't open beside its original.
-    if held(root).is_none() { retire_orphaned_views(root)?; }
-    let _mounting = Mounting::of(root);
-    if let Some(other) = super::original(api.calcifer.maintenance_store(), &keybag.info().project_id, root) {
+/// An encrypted copy of a project has its id, so it isn't opened while the original is there too.
+fn refuse_beside_original(api: &Api, root: &FsPath, id: &str) -> Result<(), Error> {
+    if let Some(other) = super::original(api.calcifer.maintenance_store(), id, root) {
         return Err(match encrypted(&other.path) {
             true => Error::new(Kind::Conflict, "vault_project_copy", "this encrypted project's original location still exists; move it away before restoring a copy"),
             false => Error::new(Kind::Conflict, "vault_project_copy", format!("{} is known by this project's id, so the project can't be opened beside it.", other.path.display()))
                 .remedy("Move that folder elsewhere, then unlock the project."),
         });
     }
-    if KEY_ROOTS.lock().expect("vault project roots").get(&keybag.info().project_id).is_some_and(|known| known != root && held(known).is_some()) {
+    if KEY_ROOTS.lock().expect("vault project roots").get(id).is_some_and(|known| known != root && held(known).is_some()) {
         return Err(Error::new(Kind::Conflict, "vault_project_copy", "another location of this encrypted project is unlocked"));
     }
+    Ok(())
+}
+
+/// The project an unlock opened. An unencrypted one, of the two its folder had, has an id of its own if its original is there too.
+fn opened_as_itself(api: &Arc<Api>, root: &FsPath) -> Result<Arc<super::Project>, Error> {
+    let opened = api.projects.open(api, root)?;
+    if encrypted(root) && project_id(root).as_ref() != Some(&opened.id) { return Err(error("vault_identity", "the unlocked project does not match its keybag")); }
+    Ok(opened)
+}
+
+fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk) -> Result<(), Error> {
+    // With no session of it here, a view under it is a dead Calcifer's: one killed, whose service manager ended its supervisor with it
+    // (systemd's KillMode), left mounted with no provider. Detached now, it outlives no later stop (e2e 44118022499). Open files that a
+    // copy brought move out also where it can't open beside its original.
+    if held(root).is_none() { retire_orphaned_views(root)?; }
+    let _mounting = Mounting::of(root);
+    refuse_beside_original(api, root, &keybag.info().project_id)?;
     let runtime = project_runtime(root)?;
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
@@ -3778,7 +3791,10 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     HOLDING.lock().expect("vault holders").remove(root);
                     mount(api, root, keybag, secret, ask)?;
                 }
-            } else { mount(api, root, keybag, secret, ask)?; }
+            } else {
+                keep_newer(api, root, &keybag, &secret, progress)?;
+                if encrypted(root) { mount(api, root, keybag, secret, ask)?; }
+            }
             // Verify the durable cutover before opening/migrating its SQLite
             // contents, whose legitimate writes would change the copied hash.
             if let Some(record) = conversion(root)?.filter(|record| record.internal) {
@@ -3787,10 +3803,9 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                 let undone = record.plain.is_some() || record.switched.is_none() && !internal_target(&record)?;
                 opens_all_the_same(if undone { recover_internal(&record) } else { finish_or_set_aside(root) }, &mut unfinished)?;
             }
-            let id = project_id(root).ok_or_else(|| error("vault_identity", "the unlocked project has no verified identity"))?;
             // Open it at this root first: a moved folder is gone from the index by its old path.
-            let opened = api.projects.open(api, root)?;
-            if opened.id != id { return Err(error("vault_identity", "the unlocked project does not match its keybag")); }
+            let opened = opened_as_itself(api, root)?;
+            let id = opened.id.clone();
             let store = api.projects.transition_store(api, &id, transition)?;
             drop(opened);
             // What a disk that refuses each save has of the project can still be read.
@@ -3803,7 +3818,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             };
             if unfinished.is_none() && receipt_path(root).is_file() { opens_all_the_same(finish_conversion(root), &mut unfinished)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
-            if let Some(session) = held(root) { crate::events::project_vault(session.lock().expect("vault session").keybag.project_id(), "unlocked"); }
+            crate::events::project_vault(&id, if held(root).is_some() { "unlocked" } else { "plain" });
             if saves { progress.finish_receipt(&store, "completed")?; }
         }
         "lock" => {
@@ -4102,6 +4117,9 @@ struct Conversion {
     /// The side [`settle_copy`] decided on, of the source and its replacement: from then on the folder has only that one's files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<usize>,
+    /// No change made it: the folder had the project in both forms ([`keep_newer`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forms: bool,
 }
 
 /// Files by their paths in the project, and the SHA-256 of what each holds.
@@ -4639,6 +4657,7 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
     put_aside(root, &record.saved, &record.source_files, false)?;
     remove_stage(&record.staged)?;
     clear_conversion(&record)?;
+    if record.forms { return Ok(()); }
     step()?;
     let view = work_view(root)?;
     if record.copied { return keep_lacks(&view, Lacks::of(&view, &listed(&view), vec![])); }
@@ -4658,7 +4677,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     // Of the source and its replacement: the folder of its own, the keys of an encrypted one, and its files.
     let homes = [record.saved.clone(), record.staged.clone()];
     let keys = if decrypts { [Some(record.key_id.clone()), None] } else { [record.source_key.clone(), Some(record.key_id.clone())] };
-    let target_files = if !decrypts { record.target_files.clone() } else if exists(&homes[1].join(TRANSITION_VERIFY))? { listed(&homes[1]) } else { listed(&root) };
+    let target_files = if !decrypts || record.forms { record.target_files.clone() } else if exists(&homes[1].join(TRANSITION_VERIFY))? { listed(&homes[1]) } else { listed(&root) };
     let lists = [record.source_files.clone(), target_files];
     let known = [0, 1].map(|side| lists[side].iter().map(|(path, held)| (&**path, held)).collect::<BTreeMap<_, _>>());
     let opens = |side: usize, places: &[&FsPath]| match &keys[side] {
@@ -4744,12 +4763,60 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
         save_conversion(&record)?;
         return Ok(Some(record));
     }
-    keep_lacks(&root, Lacks::of(&root, &lists[side], other))?;
+    if !record.forms { keep_lacks(&root, Lacks::of(&root, &lists[side], other))?; }
     // Nothing had used a replacement that wasn't the project yet, and it holds only what the source does.
-    if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { put_aside(&root, &homes[1 - side], &lists[1 - side], true)?; }
+    if record.forms {
+        // Empty if this was stopped once that was out.
+        if holds_files(&homes[0])? { set_aside(&root, &homes[0], |path, id| KeptCopy { older: true, ..KeptCopy::new(path, id, false, false) })?; }
+        else { remove_folders(&homes[0])?; }
+    } else if side == 0 && checked && !switched { remove_stage(&homes[1])?; } else { put_aside(&root, &homes[1 - side], &lists[1 - side], true)?; }
     if let Some(plain) = record.plain.as_ref().filter(|_| side == 1) { crate::private_io::descriptor_for_mounted(&root, &plain.project_id, plain.generation)?; }
     clear_conversion(&record)?;
     Ok(None)
+}
+
+/// Whether the folder has the project both encrypted and not, as a backup copied over an earlier one does if its storage was changed in
+/// between. While a change goes on, its receipt says so instead.
+fn both_forms(root: &FsPath) -> bool {
+    root.join(KEYBAG_FILE).is_file() && root.join(BACKING).is_dir() && there(root, FsPath::new(super::db::DB)).is_some_and(|meta| meta.is_file())
+        && held(root).is_none() && !exists(&receipt_path(root)).unwrap_or(true)
+}
+
+/// Of a project in both forms, keeps the newer version as the project. The other is set aside.
+fn keep_newer(api: &Api, root: &FsPath, keybag: &Keybag, secret: &ProjectSecret, progress: &mut Progress) -> Result<(), Error> {
+    if !both_forms(root) { return Ok(()); }
+    progress.phase("validating");
+    storage_files(&root.join(BACKING), &mut vec![])?;
+    let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
+    let runtime = project_runtime(root)?;
+    let view = project_mount::view_path(&runtime).map_err(provider)?;
+    let mut mounted = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
+    let plain = plain_is_newer(root, mounted.view());
+    mounted.finish().map_err(provider)?;
+    retire_runtime(&runtime)?;
+    let plain = plain?;
+    if !plain { refuse_beside_original(api, root, &keybag.info().project_id)?; }
+    keep_form(root, &keybag.info(), plain)
+}
+
+/// Whether the unencrypted version is the newer one of the two. If neither is, or it can't be read, it's the encrypted one that opens.
+/// An error if that one can't be read.
+fn plain_is_newer(root: &FsPath, view: &FsPath) -> Result<bool, Error> {
+    let encrypted = super::db::ProjectVersion::of(&view.join(super::db::DB)).map_err(|why| Error::new(Kind::Unavailable, "project_db", format!(
+        "The project's encrypted version can't be read, so nothing was changed: {} Its unencrypted version is in {} too.", why.message, root.display())))?;
+    Ok(super::db::ProjectVersion::of(&root.join(super::db::DB)).is_ok_and(|plain| plain.newer(encrypted)))
+}
+
+/// Leaves the project in one form, as after a storage change that a copy caught both sides of: stopped, it goes on at the next opening.
+fn keep_form(root: &FsPath, info: &project_vault::KeybagInfo, plain: bool) -> Result<(), Error> {
+    let [staged, saved] = [".cozy-vault-stage-", ".cozy-project-source-"].map(|name| root.join(format!("{name}{}", fresh())));
+    save_conversion(&Conversion {
+        root: root.to_owned(), staged, saved, key_id: info.key_id.clone(), remove_source: true, source_id: None, root_id: Some(directory_id(root)?), staged_id: None,
+        ready: true, internal: true, source_key: None, backing_id: None, verified: false,
+        plain: plain.then(|| PlainConversion { project_id: info.project_id.clone(), generation: info.generation, ready: true, source_id: [0, 0], staged_id: [0, 0], cleanup_started: false }),
+        source_files: vec![], target_files: vec![], copied: true, switched: Some(true), settled: None, forms: true,
+    })?;
+    recover_under_guards(root, true)
 }
 
 /// In a side's own folder, by their paths in the project: files the copying caught twice that differ, and older ones ([`outdated`]).
@@ -4998,7 +5065,7 @@ fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, [u64; 2]) -> K
     platform::durable::protect_own_dir(from).map_err(provider)?;
     // As a lock leaves it.
     if copy.opened && fs::symlink_metadata(from.join(REMOTE_SCOPE_DIR)).is_ok_and(|meta| meta.is_dir()) { remove_remote_scope(from); }
-    let kind = if copy.unencrypted { "unencrypted" } else if copy.part { "encrypted" } else { "old-keys" };
+    let kind = if copy.unencrypted { "unencrypted" } else if copy.part || copy.older { "encrypted" } else { "old-keys" };
     copy.path = parent.join(format!("{}-{kind}-copy", name.to_string_lossy()));
     let mut number = 1;
     while exists(&copy.path)? {
@@ -5032,6 +5099,9 @@ struct KeptCopy {
     /// Of what a storage change was making, or had caught twice, as its folder was copied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     part: bool,
+    /// Still encrypted, from a folder that had a newer version unencrypted ([`keep_newer`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    older: bool,
     id: [u64; 2],
     /// The folder of the project it's of. A copy of that has this record too, but this isn't the copy's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5051,7 +5121,7 @@ struct KeptCopy {
 
 impl KeptCopy {
     fn new(path: PathBuf, id: [u64; 2], unencrypted: bool, part: bool) -> Self {
-        Self { path, unencrypted, opened: false, part, id, of: None, into: None, whole: false, stays: None, own: false }
+        Self { path, unencrypted, opened: false, part, older: false, id, of: None, into: None, whole: false, stays: None, own: false }
     }
 
     fn opened(path: PathBuf, id: [u64; 2]) -> Self { Self { opened: true, ..Self::new(path, id, true, false) } }
@@ -5076,7 +5146,7 @@ impl KeptCopy {
     }
 
     /// What it is.
-    fn what(&self) -> &'static str { if self.opened { COPIED_OPEN } else if self.part { COPIED_PART } else { earlier(self.unencrypted) } }
+    fn what(&self) -> &'static str { if self.opened { COPIED_OPEN } else if self.part { COPIED_PART } else if self.older { "an earlier version of the project, still encrypted" } else { earlier(self.unencrypted) } }
 
     /// Where it is now: where it was put, or still beside the project if the folder they share has moved. It's the folder moved
     /// there, or, both of them copied to another disk, one that holds this project; any other of its name isn't it.
@@ -5372,13 +5442,14 @@ fn undone_decryption(root: &FsPath) -> Option<PathBuf> {
 /// Whether all in a closed encrypted project's folder needs its keys: nothing readable came with a copy of it, and a storage change that
 /// didn't end was one of the keys, or its unencrypted original is gone and the names of its files too.
 fn all_encrypted(root: &FsPath) -> bool {
-    copied_readable(root).is_empty() && conversion(root).is_ok_and(|record| record.is_none_or(|record| record.plain.is_none() && (record.source_key.is_some() || record.source_files.is_empty() && emptied(&record.saved).unwrap_or(false))))
+    !both_forms(root) && copied_readable(root).is_empty() && conversion(root).is_ok_and(|record| record.is_none_or(|record| record.plain.is_none() && (record.source_key.is_some() || record.source_files.is_empty() && emptied(&record.saved).unwrap_or(false))))
 }
 
 /// Why a project that nothing has open isn't locked, and what to do.
 fn storage_pending(root: &FsPath) -> Error {
     let copied = copied_readable(root).into_iter().map(|(at, what)| format!("{what}, at {}", at.display())).collect::<Vec<_>>().join("; ");
     let left = match leftover(root) {
+        _ if both_forms(root) => "its folder has the project twice, encrypted and not. Unlock it: Cozy opens the newer version and keeps the other".into(),
         _ if !copied.is_empty() => format!("in its folder are files that can be read without its passphrase: {copied}. Unlock the project once and Cozy takes them in, encrypted"),
         Some(record) => format!("{} is still in its folder, at {}. Unlock the project and Cozy removes that, or moves it out if it can't be checked", earlier(record.source_key.is_none()), record.saved.display()),
         None => undone_decryption(root).map_or_else(|| "its last storage change isn't finished. Unlock the project and Cozy finishes it".into(),
@@ -5443,9 +5514,11 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
         let Ok(view) = work_view(root) else { return Some(into.clone()) };
         Some(view.join(into)).filter(|at| exists(at).unwrap_or(true))
     });
-    inside.into_iter().chain(undone).chain(here).chain(copied).chain(strays).chain(copies.iter().filter_map(|copy| there(copy).map(|path| {
+    let both = both_forms(root).then(|| "This folder has the project twice, encrypted and not, as a backup copied over an earlier one can. Unlock it: Cozy opens the newer version and keeps the other.".to_owned());
+    inside.into_iter().chain(undone).chain(both).chain(here).chain(copied).chain(strays).chain(copies.iter().filter_map(|copy| there(copy).map(|path| {
         let lacks = lacks(&path).and_then(|lacks| missed(&lacks.missed)).map(|names| format!(" It lacks {names}.")).unwrap_or_default();
         let then = if partial || copy.part { "It may hold what the project lacks, so look in it before you delete it." }
+            else if copy.older { "The project has all its edits. Check the project, then delete the copy." }
             else if locked { "Before you delete it, unlock the project: Cozy then says whether the project lacks files." }
             else { "Cozy can't tell whether the project holds everything it does. Check the project, then delete the copy." };
         if copy.own { return format!("{} is an unencrypted project with files of this one.", path.display()); }
@@ -5713,7 +5786,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         key_id: info.key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?), staged_id: Some(directory_id(&staged)?), ready: false, internal: true, source_key: None, backing_id: None, verified: false,
         plain: Some(PlainConversion { project_id: info.project_id.clone(), generation: info.generation, ready: false,
             source_id: directory_id(root)?, staged_id: directory_id(&staged)?, cleanup_started: false }),
-        source_files, target_files: vec![], copied: false, switched: None, settled: None,
+        source_files, target_files: vec![], copied: false, switched: None, settled: None, forms: false,
     };
     begin_conversion(&record)?;
     let outcome = (|| {
@@ -5831,7 +5904,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         key_id: target_keybag.info().key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?),
         staged_id: Some(directory_id(&staged)?), ready: false, internal: true,
         source_key: Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|bag| bag.info().key_id),
-        backing_id: None, verified: false, plain: None, source_files, target_files: vec![], copied: false, switched: None, settled: None };
+        backing_id: None, verified: false, plain: None, source_files, target_files: vec![], copied: false, switched: None, settled: None, forms: false };
     begin_conversion(&receipt)?;
     secret.with_bytes(|bytes| engine.create(&staged.join(BACKING), bytes)).map_err(mounting)?;
     keybag.save(&staged.join(KEYBAG_FILE)).map_err(key)?;

@@ -32,7 +32,7 @@ impl EditFrame {
 }
 
 /// Canonical `type_json` override for `Option<EditFrame>` fields across image model catalogs.
-pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"},{\"default\":false,\"extra\":{\"inferable\":true},\"name\":\"preserve_interior\",\"type\":\"bool\",\"wire\":\"optional\"}],\"name\":\"EditFrame\"}]}";
+pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"},{\"default\":false,\"name\":\"preserve_interior\",\"type\":\"bool\",\"wire\":\"optional\"}],\"name\":\"EditFrame\"}]}";
 
 /// Canonical `type_json` override for `Option<f64>` fields.
 pub const OPT_FLOAT_TYPE_JSON: &str = "{\"union\":[\"float\",\"null\"]}";

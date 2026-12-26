@@ -17,6 +17,7 @@ use crate::format::{
     TABLE_INDEX_PATH,
 };
 
+use cozytensors::store::OpenedCheckpoint;
 pub use cozytensors::store::Selection;
 
 type ChunkIndex = Arc<BTreeMap<String, (u64, usize)>>;
@@ -127,7 +128,8 @@ enum Objects {
 }
 
 /// Zero-lock, zero-write read-only store handle backed by [`cozytensors::store::ReadOnlyStore`]
-/// (`tfs-315`), enforcing [`crate::ExecLayout::validate_header`] fail-closed on every open.
+/// (`tfs-315`), checking each tensor with [`crate::ExecLayout::validate_canonical`] on every open but
+/// the `_unvalidated` ones.
 #[derive(Clone, Debug)]
 pub struct ReadOnlyStore {
     inner: cozytensors::store::ReadOnlyStore,
@@ -149,20 +151,16 @@ impl ReadOnlyStore {
         Store::refs_best_effort_in(self.root())
     }
 
-    fn wrap(&self, ck: cozytensors::store::Checkpoint) -> Checkpoint {
-        let (id, hdr, repo_files) = ck.into_opened_parts();
-        Checkpoint::from_read_only(Objects::ReadOnly(self.inner.clone()), id, hdr, repo_files)
+    fn wrap(&self, opened: OpenedCheckpoint) -> Checkpoint {
+        Checkpoint::from_read_only(Objects::ReadOnly(self.inner.clone()), opened)
     }
 
-    fn wrap_view(&self, ck: cozytensors::store::Checkpoint, own: &[Vec<u8>]) -> Checkpoint {
-        let (id, hdr, repo_files) = ck.into_opened_parts();
+    fn wrap_view(&self, opened: OpenedCheckpoint, own: &[Vec<u8>]) -> Checkpoint {
         let own_map: BTreeMap<String, Arc<[u8]>> =
             own.iter().map(|b| (ObjectRef::of(b).sha256, Arc::from(b.as_slice()))).collect();
         Checkpoint::from_read_only(
             Objects::ReadOnlyMemory { store: self.inner.clone(), own: Arc::new(own_map) },
-            id,
-            hdr,
-            repo_files,
+            opened,
         )
     }
 
@@ -191,11 +189,7 @@ impl ReadOnlyStore {
     }
 
     pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
-        Ok(self.wrap_view(self.inner.view(header, own)?, own))
-    }
-
-    pub fn view_unvalidated(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
-        Ok(self.wrap_view(self.inner.view_unvalidated(header, own)?, own))
+        Ok(self.wrap_view(OpenedCheckpoint::of(header)?.canonical()?, own))
     }
 }
 
@@ -302,7 +296,8 @@ impl Store {
 }
 
 impl Checkpoint {
-    fn from_read_only(objects: Objects, id: ObjectRef, header: Arc<Header>, repo_files: Arc<BTreeMap<String, ObjectRef>>) -> Self {
+    fn from_read_only(objects: Objects, opened: OpenedCheckpoint) -> Self {
+        let OpenedCheckpoint { id, header, repo_files } = opened;
         Self { objects, id, header, repo_files, chunk_index: Arc::default(), header_file: None, fetcher: None, _hold: None }
     }
 
@@ -2796,7 +2791,7 @@ mod tests {
         assert_eq!(vck.read("model", "weight").unwrap(), weights);
         assert!(!root.join("holds").exists(), "ReadOnlyStore must never create holds/gc.lock");
 
-        // Non-canonical ComfyUI NVFP4 header refused fail-closed on Checkpoint::folder.
+        // A ComfyUI NVFP4 header outside the closed set is refused, as a view and as a folder.
         let bad_dir = dir.path().join("bad-folder");
         fs::create_dir_all(bad_dir.join(CHUNKS_DIR)).unwrap();
         let bad = Header::new(vec![ObjectRef::of(&vec![0u8; 16384])], None, vec![Component {
@@ -2810,6 +2805,7 @@ mod tests {
                 ],
             } }], ..Default::default()
         }], BTreeMap::new()).unwrap().to_cbor().unwrap();
+        assert!(ro.view(&bad, &[]).unwrap_err().to_string().contains("high_first"));
         fs::write(bad_dir.join("model.cozytensors"), bad).unwrap();
         assert!(Checkpoint::folder(&bad_dir, None).unwrap_err().to_string().contains("high_first"));
     }

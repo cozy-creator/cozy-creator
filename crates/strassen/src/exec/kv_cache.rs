@@ -2308,23 +2308,25 @@ impl<'a> KvExecContext<'a> {
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = self.cuda {
-            let len = bytes.len();
-            let alloc_len = if len == 0 { 0 } else { len.max(256) };
-            let buf = DeviceBuf::alloc_on_stream(
-                cuda.driver_arc(),
-                cuda.device(),
-                alloc_len,
-                cuda.compute_stream(),
-            )
-            .map_err(|e| map_cuda_kv_err("kv_insert_cuda_alloc", alloc_len as u64, e))?;
-            if len > 0 {
-                buf.upload_sync(&bytes, cuda.compute_stream())
-                    .map_err(|e| map_cuda_kv_err("kv_insert_cuda_h2d", len as u64, e))?;
-            }
-            return self.store.insert_cuda_device(desc, buf, len as u64);
+        if self.cuda.is_some() {
+            let buf = self.upload(&bytes)?;
+            return self.store.insert_cuda_device(desc, buf, bytes.len() as u64);
         }
         self.store.insert_cpu_resident(desc, bytes)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload(&self, bytes: &[u8]) -> Result<DeviceBuf, ExecError> {
+        let cuda = self.cuda.expect("CUDA engine checked by caller");
+        let len = bytes.len();
+        let alloc_len = if len == 0 { 0 } else { len.max(256) };
+        let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
+            .map_err(|e| map_cuda_kv_err("kv_insert_cuda_alloc", alloc_len as u64, e))?;
+        if len > 0 {
+            buf.upload_sync(bytes, cuda.compute_stream())
+                .map_err(|e| map_cuda_kv_err("kv_insert_cuda_h2d", len as u64, e))?;
+        }
+        Ok(buf)
     }
 }
 
@@ -3295,36 +3297,15 @@ impl TieredKvStore {
                 }
                 #[cfg(feature = "cuda")]
                 VramBacking::EncodedCuda { packed, layout } => {
-                    let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
-                        context: "kv_read_vram_encoded_cuda".to_owned(),
-                        detail: "EncodedCuda layer read without active CUDA engine".to_owned(),
-                    })?;
-                    let packed_buf =
-                        ctx.store.cuda_device_buf(packed, "kv_read_vram_encoded_cuda")?;
-                    let (k_buf, v_buf) = cuda_decode_packed_on_gpu(
-                        cuda,
-                        packed_buf.ptr(),
-                        &entry.k_desc,
-                        &entry.v_desc,
-                        entry.storage_dtype,
-                        entry.scale_granularity,
-                        entry.seq_axis,
-                        *layout,
-                    )?;
-                    let k_len = entry.k_desc.byte_len().unwrap_or(0);
-                    let v_len = entry.v_desc.byte_len().unwrap_or(0);
-                    let k_id = ctx
-                        .store
-                        .insert_cuda_device(entry.k_desc.clone(), k_buf, k_len)?;
-                    let v_id = match ctx.store.insert_cuda_device(entry.v_desc.clone(), v_buf, v_len)
-                    {
-                        Ok(id) => id,
-                        Err(err) => {
-                            let _ = ctx.store.release_tensor(&k_id);
-                            return Err(err);
-                        }
+                    let mut read = Self::expand_on_card(ctx, entry, packed, *layout);
+                    if matches!(read, Err(ExecError::OutOfMemory { .. })) {
+                        self.staging.release_all_buffers();
+                        read = Self::expand_on_card(ctx, entry, packed, *layout);
+                    }
+                    return match read {
+                        Err(ExecError::OutOfMemory { .. }) => self.read_into_host_ram(ctx, layer),
+                        read => read,
                     };
-                    return Ok((k_id, v_id));
                 }
                 VramBacking::EncodedCpu { packed, layout } => {
                     let packed_bytes = ctx.readback_bytes(packed)?;
@@ -3375,22 +3356,69 @@ impl TieredKvStore {
                     Ok(pair) => Ok(pair),
                     Err(ExecError::OutOfMemory { .. }) => {
                         self.staging.release_all_buffers();
-                        let (k_bytes, v_bytes, k_desc, v_desc) =
-                            self.materialize_layer_bytes(ctx, layer)?;
-                        let k_id = ctx.store.insert_host_ram_tier(k_desc, k_bytes)?;
-                        let v_id = match ctx.store.insert_host_ram_tier(v_desc, v_bytes) {
-                            Ok(id) => id,
-                            Err(err) => {
-                                let _ = ctx.store.release_tensor(&k_id);
-                                return Err(err);
-                            }
-                        };
-                        Ok((k_id, v_id))
+                        self.read_into_host_ram(ctx, layer)
                     }
                     Err(err) => Err(err),
                 }
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// `(K, V)` of a compact layer, from the card or, if a step without room has moved the layer away, from RAM. It
+    /// stays where it is.
+    #[cfg(feature = "cuda")]
+    fn expand_on_card(
+        ctx: &mut KvExecContext<'_>,
+        entry: &LayerEntry,
+        packed: &DeviceTensorId,
+        layout: PackedKvLayout,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
+        let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
+            context: "kv_read_vram_encoded_cuda".to_owned(),
+            detail: "EncodedCuda layer read without active CUDA engine".to_owned(),
+        })?;
+        let copy = if ctx.store.is_cuda_device(packed) { None } else { Some(ctx.upload(&ctx.readback_bytes(packed)?)?) };
+        let packed = match &copy {
+            Some(copy) => copy,
+            None => ctx.store.cuda_device_buf(packed, "kv_read_vram_encoded_cuda")?,
+        };
+        let (k_buf, v_buf) = cuda_decode_packed_on_gpu(
+            cuda,
+            packed.ptr(),
+            &entry.k_desc,
+            &entry.v_desc,
+            entry.storage_dtype,
+            entry.scale_granularity,
+            entry.seq_axis,
+            layout,
+        )?;
+        let k_len = entry.k_desc.byte_len().unwrap_or(0);
+        let v_len = entry.v_desc.byte_len().unwrap_or(0);
+        let k_id = ctx.store.insert_cuda_device(entry.k_desc.clone(), k_buf, k_len)?;
+        match ctx.store.insert_cuda_device(entry.v_desc.clone(), v_buf, v_len) {
+            Ok(v_id) => Ok((k_id, v_id)),
+            Err(err) => {
+                let _ = ctx.store.release_tensor(&k_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// `(K, V)` in RAM, for a card without room for them: the graph executor streams them from there.
+    fn read_into_host_ram(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
+        let (k_bytes, v_bytes, k_desc, v_desc) = self.materialize_layer_bytes(ctx, layer)?;
+        let k_id = ctx.store.insert_host_ram_tier(k_desc, k_bytes)?;
+        match ctx.store.insert_host_ram_tier(v_desc, v_bytes) {
+            Ok(v_id) => Ok((k_id, v_id)),
+            Err(err) => {
+                let _ = ctx.store.release_tensor(&k_id);
+                Err(err)
+            }
         }
     }
 
@@ -5002,6 +5030,61 @@ mod tests {
     fn read_bf16_f32(store: &DeviceTensorStore, id: &DeviceTensorId) -> Vec<f32> {
         let (bytes, _) = store.readback_cpu(id).unwrap();
         decode_f32_slice(&bytes, DType::Bf16).unwrap()
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_layer_that_left_the_card_is_read_from_ram() {
+        const MIB: usize = 1 << 20;
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default().with_vram_budget_bytes(1 << 30)) else {
+            eprintln!("[skip] a_layer_that_left_the_card_is_read_from_ram: no CUDA GPU");
+            return;
+        };
+        let cuda = engine.cuda_inner().unwrap();
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, varena::PinnedHostBudget::with_limit(256 * MIB));
+        let budget = Some(1 << 30);
+        // 8 MiB each.
+        let desc = TensorDesc::contiguous([1, 2048, 8, 256], DType::Bf16);
+        let mut ctx = KvExecContext::from_engine(&mut store, &engine, budget);
+        let [k, v] = [1.0, -0.5].map(|scale: f32| {
+            let values: Vec<f32> = (0..desc.numel().unwrap()).map(|i| scale * (i % 100) as f32).collect();
+            ctx.insert_bytes(desc.clone(), encode_f32_slice(&values, DType::Bf16).unwrap()).unwrap()
+        });
+        let config = KvCacheConfig::new(1).with_storage_dtype(KvStorageDType::Fp8E4m3);
+        let mut cache = TieredKvStore::new(config).unwrap();
+        assert_eq!(cache.write_layer(&mut ctx, 0, &k, &v).unwrap(), KvTier::Vram);
+        let mut read = |store: &mut DeviceTensorStore| {
+            let mut ctx = KvExecContext::from_engine(store, &engine, budget);
+            let (k, v) = cache.read_layer(&mut ctx, 0).unwrap();
+            let got = [&k, &v].map(|id| (ctx.is_vram_resident(id), ctx.readback_bytes(id).unwrap()));
+            for id in [&k, &v] {
+                store.release_tensor(id).unwrap();
+            }
+            got
+        };
+        let before = read(&mut store);
+        assert!(before.iter().all(|(on_card, _)| *on_card));
+        // As a step that lacks room does it, with the tensors nobody has used for longest.
+        let none = BTreeSet::new();
+        for idle in store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none) {
+            assert!(store.evict_to_host_ram_cuda(cuda, &idle).unwrap() > 0);
+        }
+        assert_eq!(store.resident_tensor_bytes(), 0);
+        assert_eq!(read(&mut store), before);
+        // And while the card has no room for keys and values either.
+        let (mut full, mut piece) = (Vec::new(), varena::GpuMemoryManager::open(cuda.device()).unwrap().free_bytes());
+        while piece >= MIB {
+            match DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), piece, cuda.compute_stream()) {
+                Ok(buf) => full.push(buf),
+                Err(_) => piece /= 2,
+            }
+        }
+        let in_ram = read(&mut store);
+        drop(full);
+        for ((on_card, got), (_, want)) in in_ram.iter().zip(&before) {
+            let [got, want] = [got, want].map(|bytes| decode_f32_slice(bytes, DType::Bf16).unwrap());
+            assert!(!on_card && got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= b.abs() / 100.0));
+        }
     }
 
     #[test]
