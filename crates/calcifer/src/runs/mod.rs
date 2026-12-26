@@ -2748,7 +2748,7 @@ pub(crate) mod tests {
                 match ending {
                     "stopped" => {
                         api.calcifer.cancel(&run).unwrap();
-                        settle(::api::machine::Outcome { status: "canceled".into(), ..Default::default() });
+                        settle(::api::machine::Outcome { status: "canceled".into(), execution_ms: 7, ..Default::default() });
                     }
                     "lost" => drop(store.requeue_machine("rental", "rental shut down", &|_| None).unwrap()),
                     _ => {}
@@ -2772,6 +2772,7 @@ pub(crate) mod tests {
                 assert!(ended.warnings.iter().any(|warning| warning.message == "A line is lost."), "{:?}", ended.warnings);
                 // Asked again, it's the whole shot again, in the words that were typed.
                 let row = store.run(run.as_str()).unwrap().unwrap();
+                assert_eq!(row.outcome.as_ref().unwrap().execution_ms, 100, "{ending}: what the next one is estimated by");
                 let again = super::asked(&row, &api.calcifer.prompt(&row).unwrap()).unwrap();
                 assert_eq!((&again.input["duration_s"], &again.input["prompt"]["text"]), (&serde_json::json!(60), &serde_json::json!("A fox runs through snow.")));
                 api.down().await.unwrap();

@@ -3692,7 +3692,9 @@ fn keep_goes(tx: &Transaction, id: &str, why: Option<&Reason>) -> Result<bool> {
     let (Some(goes), Some(row)) = (goes_in(tx, id)?.and_then(|prompt| prompt.goes), run_in(tx, id)?) else { return Ok(false) };
     let film = tx.query_row("SELECT failed_rev IS NOT rev FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [id], |r| r.get::<_, bool>(0)).optional()?;
     let Some(result) = goes.result().filter(|_| film == Some(true)) else { return Ok(false) };
-    let outcome = v1::Outcome { status: "succeeded".into(), reason: None, result: v1::Json::parse(result.to_string()).ok(), ..row.outcome.unwrap_or_default() };
+    // What was measured is the go that broke off: the next run isn't estimated by it.
+    let execution_ms = goes.made.last().map_or(0, |made| made.execution_ms);
+    let outcome = v1::Outcome { status: "succeeded".into(), reason: None, result: v1::Json::parse(result.to_string()).ok(), execution_ms, measurements: None, ..row.outcome.unwrap_or_default() };
     let said = why.filter(|why| why.code != "canceled").map(|why| format!(" It ended there: {}", why.message)).unwrap_or_default();
     let warnings: Vec<_> = row.warnings.into_iter().chain([api::calcifer::Warning { code: "shot_short".into(), message: format!("{}{said}", goes.short()) }]).collect();
     tx.execute(
