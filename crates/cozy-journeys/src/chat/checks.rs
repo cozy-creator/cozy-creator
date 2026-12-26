@@ -1220,9 +1220,8 @@ impl Suite {
 
     /// 13. A chat box told what to remember, then filled with a book until its older messages were summed up twice, the second time while a
     /// long question waits for that. It's asked for what it was told with all of its conversation, and after each summary. Then a chat that
-    /// thinks has to wait for one, and one an app holds, with pictures and a page a function returned, is summed up when it asks. Last, the
-    /// limit it states is held to: a conversation nearly that long is answered, and a longer one refused. Where the card sets it, a question
-    /// longer than that by itself is answered all the same.
+    /// thinks has to wait for one, and one an app holds, with pictures and a page a function returned, is summed up when it asks. Last, what
+    /// it says fits its GPU is held to: a conversation nearly that long is answered, and so is a longer one, unless its model reads no more.
     async fn outgrown(&mut self, check: &mut Check) -> Done {
         let (told, mut book) = (outgrown()?, book());
         let project = self.target.project("outgrown")?;
@@ -1233,7 +1232,7 @@ impl Suite {
             last = chat.ask(say, Some(last.number).filter(|number| *number > 0), &mut runs).await?;
             check.answers.push(judged(&format!("Told {}", last.number), say, last.reply.clone(), &Expected::default(), say));
         }
-        let own = last.limit;
+        let own = last.fits;
         if own == 0 {
             return Err(JourneyError::Assertion("its answers don't say how long a conversation it reads".into()));
         }
@@ -1246,14 +1245,14 @@ impl Suite {
             last = chat.ask(&say, Some(last.number), &mut runs).await?;
             check.note(told_of("Past 4,096 tokens", &last));
             check.answers.push(judged(&format!("Read {}", last.number), &told.fill, last.reply.clone(), &Expected::default(), &say));
-            check.require(last.tokens > 4_096, "its limit was read from a conversation too short to know it");
+            check.require(last.tokens > 4_096, "what fits was read from a conversation too short to know it");
         }
-        // What's longer than the limit is refused. A chat is summed up before its target.
-        let (limit, target) = (last.limit, last.target);
-        if limit == 0 {
+        // A chat is summed up before its target.
+        let (fits, target) = (last.fits, last.target);
+        if fits == 0 {
             return Ok(());
         }
-        check.number("the longest conversation it says it reads, tokens", limit);
+        check.number("the longest conversation it says fits its GPU, tokens", fits);
         check.number("the longest it says to let a chat get, tokens", target);
         check.number("the longest its model could read, tokens", own);
         let (mut whole, mut summed) = (false, 0);
@@ -1326,23 +1325,25 @@ impl Suite {
 
         self.app_summed(check, &calcifer, &project, &told.app, &fill(4_000, per_word)).await?;
 
-        for (name, twentieths) in [("nearly as long as it says it reads", 19), ("longer than that", 21)] {
-            let paste = fill(limit * twentieths / 20, per_word);
+        for (name, twentieths) in [("nearly as long as it says fits", 19), ("longer than that", 21)] {
+            let tokens = fits * twentieths / 20;
+            let paste = fill(tokens, per_word);
             let messages = [Message::user(paste), Message::new("assistant", "Noted."), Message::user(told.turns[0].as_str())];
             let started = Instant::now();
             let mut stream = calcifer.stream(&self.target, &project, &messages, How::greedy(64)).await?;
             while stream.read().await? {}
             let failure = stream.reply.failure.as_deref().unwrap_or("none");
-            check.note(format!("A conversation {name}, about {} of {limit} tokens: {} read, {} ms; failure: {failure}", limit * twentieths / 20, stream.reply.prompt_tokens, started.elapsed().as_millis()));
-            match twentieths < 20 {
+            check.note(format!("A conversation {name}, about {tokens} tokens where {fits} fit: {} read, {} ms; failure: {failure}", stream.reply.prompt_tokens, started.elapsed().as_millis()));
+            // Only what the model itself can't read is refused.
+            match tokens < own {
                 true => check.require(stream.reply.failure.is_none(), format!("a conversation {name} failed: {failure}")),
                 false => check.require(failure.contains("context_length_exceeded"), format!("a conversation {name} wasn't refused as too long: {failure}")),
             }
         }
-        if limit < own {
+        if fits < own {
             let late = ChatBox::new(&calcifer, &self.target, &project, "late", &told.system, false).await?;
             let said = late.ask(&told.turns[0], None, &mut runs).await?;
-            let say = fill(limit * 21 / 20, per_word);
+            let say = fill(fits * 21 / 20, per_word);
             let said = late.ask(&say, Some(said.number), &mut runs).await?;
             check.note(told_of("A question longer than the card has room for", &said));
             check.answers.push(judged("Asked with more than the card has room for", &told.fill, said.reply, &Expected::default(), &say));
