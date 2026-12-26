@@ -38,6 +38,9 @@ export const bare = (take: string) => take.replace(/^<|>$/g, "")
 export const beingMade = (view: NodeRecord) =>
   !shownOf(view) && view.asset?.kind === "video" && !view.asset.timeline && (view.asset.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view) || Boolean(glimpseOf(view)))
 
+/** Calcifer measures a file a while after it has it, a big one later: until then a video is as long as its player says. */
+const framesOf = (shown: ReturnType<typeof shownOf>, fps: number, playing: number) => (shown?.frames || shown?.duration_ms ? framesIn(shown, fps) : playing)
+
 /** Under a video looked at in Focus: the one transport every video has (cl-965). Full screen, its track goes over the picture with it,
  *  above it (cl-1080). */
 export function VideoTransport({ name, view }: { name: string; view: NodeRecord }) {
@@ -61,18 +64,17 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
       const { png, frame, aspect } = playback.capture(shown?.fps, shown?.frames)
       const filename = `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`
       const ready = png.then(blob => new File([blob], filename, { type: "image/png" }))
-      store.ports.placeFiles({ name: filename, aspect, ready }, saved => {
+      store.ports.placeFiles({ name: filename, aspect, ready }, { saved: (saved) => {
         if (!store.active || store.projectId !== project) return
         const sha256 = store.get(saved)?.asset?.sha256
         say(`Remembered <${saved}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
-      }, name)
+      } }, name)
     } catch (error) {
       if (store.active) say("Couldn't remember this view", error, { project })
     }
   }
-  if (beingMade(view)) return <>{track}<Transport playback={playback} frames={length} fps={fps} remember={remember} pictured={pictured} /></>
-  if (shown?.field !== "video" || !(shown.frames || shown.duration_ms) || orbitOf(shown)) return null
-  return <>{track}<Transport playback={playback} frames={framesIn(shown, fps)} fps={fps} remember={remember} pictured={pictured} /></>
+  if (!beingMade(view) && (shown?.field !== "video" || orbitOf(shown))) return null
+  return <>{track}<Transport playback={playback} frames={framesOf(shown, fps, length)} fps={fps} remember={remember} pictured={pictured} /></>
 }
 
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked,
@@ -110,7 +112,7 @@ export function Segments({ name, view, inFrame = false }: { name: string; view: 
   const made: Pickup | null | undefined = making ? null : view.asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
   const of = made ? store.mentionOf(bare(made.take), name) : null
   const own = of?.name === name
-  const last = making ? length : shown && (shown.frames || shown.duration_ms) ? framesIn(shown, fps) : 0
+  const last = framesOf(shown, fps, length)
   const blocks = last ? segmentsOf(pickup && seams ? seams : [], last) : []
   const at = blocks.length ? Math.min(blocks.length - 1, segmentAt(frame, pickup && seams ? seams : [])) : 0
   const scale = last && room ? room / last : 0

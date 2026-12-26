@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { useConnection } from "../app/Connection"
-import { placingOf, type NodeRecord } from "./CanvasStore"
+import type { NodeRecord } from "./CanvasStore"
+import { onlyHere } from "./pageFiles"
 import { useCanvasStore } from "./context"
 
 /** Resolve auxiliary files from the same project's version history. */
@@ -18,7 +19,7 @@ export function useAssetVersions(name: string, view: NodeRecord, sha256: string 
       sha256 ?? "",
     ],
     queryFn: ({ signal }) => client.asset(store.projectId!, servedName, signal),
-    enabled: Boolean(enabled && store.projectId && !placingOf(view)),
+    enabled: Boolean(enabled && store.projectId && !onlyHere(view.asset?.sha256)),
     staleTime: 30_000,
     retry: false,
   })

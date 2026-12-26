@@ -1,10 +1,11 @@
-import { type PointerEvent, useCallback, useEffect, useRef, useState } from "react"
+import { type CSSProperties, type PointerEvent, useCallback, useEffect, useRef, useState } from "react"
 import { type HeldPreview, heldPreview } from "../../api/thumbs"
 import type { HeldMedia } from "../../api/transport"
 import { useConnection } from "../../app/Connection"
 import { useAskedImage } from "../../app/media"
 import { tabShown, useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
+import { cutStyle, onlyHere } from "../pageFiles"
 
 const STRIP_FRAMES = 8
 /** How long the pointer rests on a video before its preview plays: one passing over on its way somewhere starts nothing. */
@@ -26,22 +27,7 @@ export function clearArrivedMedia(project: string) {
   for (const key of arrived) if (key.startsWith(prefix)) arrived.delete(key)
 }
 
-/**
- * A thumbnail Calcifer keeps in the project, made as its file landed (cl-982): with no width, what the canvas and every list draw of a
- * picture or a video. Asked for as every file is (`useAskedImage`).
- */
-export function Thumb({
-  sha256,
-  cardWidth,
-  strip,
-  wave,
-  exact,
-  className,
-  frame,
-  pulse,
-  onSize,
-  onShown,
-}: {
+interface ThumbProps {
   sha256: string
   cardWidth: number
   strip?: number
@@ -51,11 +37,38 @@ export function Thumb({
   exact?: boolean
   className?: string
   frame?: number
+  style?: CSSProperties
   /** Its frame pulses, faintly, until it's drawn, as a picture's does (cl-982). */
   pulse?: boolean
   onSize?: (aspect: number) => void
   onShown?: () => void
-}) {
+}
+
+/** A file's picture, small: one this page has itself, or the thumbnail Calcifer keeps of it. */
+export function Thumb(props: ThumbProps) {
+  const store = useCanvasStore()
+  const { sha256, strip, wave, className, onSize, onShown } = props
+  useSignal(store.filesChanged)
+  const here = strip || wave ? undefined : store.files.get(sha256)
+  if (here?.of) {
+    return <span className="thumb-cut"><Thumb {...props} sha256={here.of.sha256} style={here.rect && cutStyle(here.rect)} /></span>
+  }
+  if (here?.picture) {
+    return <img src={here.picture} alt="" className={className} draggable={false} style={props.style}
+      onError={() => store.lostFile(sha256)}
+      onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) => {
+        if (naturalWidth && naturalHeight) onSize?.(naturalWidth / naturalHeight)
+        onShown?.()
+      }} />
+  }
+  return onlyHere(sha256) ? null : <KeptThumb {...props} />
+}
+
+/**
+ * A thumbnail Calcifer keeps in the project, made as its file landed (cl-982): with no width, what the canvas and every list draw of a
+ * picture or a video. Asked for as every file is (`useAskedImage`).
+ */
+function KeptThumb({ sha256, cardWidth, strip, wave, exact, className, style, frame, pulse, onSize, onShown }: ThumbProps) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const [loaded, setLoaded] = useState<string>()
@@ -77,7 +90,7 @@ export function Thumb({
         alt=""
         className={`${className ?? ""} ${arrived.has(drawn) ? "" : "arrives"}`}
         draggable={false}
-        style={frame === undefined ? undefined : { transform: `translateX(${(-frame * 100) / (strip ?? 1)}%)` }}
+        style={frame === undefined ? style : { transform: `translateX(${(-frame * 100) / (strip ?? 1)}%)` }}
         onError={image.onError}
         onLoad={(event) => {
           const { naturalWidth, naturalHeight } = event.currentTarget
@@ -100,13 +113,11 @@ export function FramePicture({
   open,
   restWidth,
   onSize,
-  onShown,
 }: {
   sha256: string
   open: boolean
   restWidth: number
   onSize: (aspect: number) => void
-  onShown: () => void
 }) {
   const [full, setFull] = useState(false)
   if (full && !open) setFull(false)
@@ -120,7 +131,6 @@ export function FramePicture({
         onSize={onSize}
         onShown={() => {
           if (open) setFull(true)
-          onShown()
         }}
       />
     </>

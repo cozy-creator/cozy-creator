@@ -2,7 +2,7 @@ import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
 import { lookupTool } from "./autoRoute"
 import type { CanvasStore } from "./CanvasStore"
-import { isRenderAsked, placingOf, type NodeRecord } from "./state"
+import { isRenderAsked, type NodeRecord } from "./state"
 import { fieldsOf, mainText, shapeNear } from "./controls"
 import { type CropRect, framePixelAspect, isOutpaintRect } from "./cropMath"
 import { nameKey } from "./names"
@@ -273,7 +273,7 @@ export function collectFocusReferences(
       making,
       missing: isMissing,
       unused,
-      clickable: Boolean(said && !isMissing && targetView?.asset && !placingOf(targetView) && nameKey(said.name) !== nameKey(name)),
+      clickable: Boolean(said && !isMissing && targetView?.asset && nameKey(said.name) !== nameKey(name)),
     }
     if (isEdit) editItems.push(item)
     else otherItems.push(item)

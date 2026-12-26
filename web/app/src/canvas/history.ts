@@ -53,10 +53,13 @@ export class PageHistory<S> {
   private again = false
   private client: Client
   private project: () => string | null
+  /** The edits still on their way to Calcifer. */
+  private owed: () => Set<string>
 
-  constructor(client: Client, project: () => string | null) {
+  constructor(client: Client, project: () => string | null, owed: () => Set<string>) {
     this.client = client
     this.project = project
+    this.owed = owed
   }
 
   retire() {
@@ -79,6 +82,7 @@ export class PageHistory<S> {
       return
     }
     this.reading = true
+    const owed = this.owed()
     this.client.history(id, LISTED).then(
       (history) => {
         if (this.retired) return
@@ -94,10 +98,10 @@ export class PageHistory<S> {
             if (this.asked.get(key) === Boolean(entry.undone)) this.asked.delete(key)
           }
         }
-        // Writes go in order: one of this page's that isn't listed while a later one is made nothing.
+        // Writes go in order: one of this page's that isn't listed while a later one is made nothing, unless it still waits for an upload.
         const listed = new Set(history.entries.flatMap((entry) => entry.edits ?? []))
         const last = this.steps.reduce((at, step, i) => (listed.has(step.edit) ? i : at), -1)
-        this.steps = this.steps.filter((step, at) => at >= last || step.entry !== undefined || listed.has(step.edit))
+        this.steps = this.steps.filter((step, at) => at >= last || step.entry !== undefined || listed.has(step.edit) || owed.has(step.edit))
         this.entries.set(history.entries)
         this.tell()
       },
@@ -154,21 +158,19 @@ export class PageHistory<S> {
     return Boolean(entry.undone)
   }
 
-  /** This page's edits the history doesn't list yet, newest first. */
-  private unlisted(): Step<S>[] {
-    const listed = new Set(this.entries.get().flatMap((entry) => entry.edits ?? []))
-    return this.steps.filter((step) => step.entry === undefined && !listed.has(step.edit)).reverse()
-  }
-
   /** What Undo takes now: this page's newest, while it isn't an entry yet, else what Calcifer's Undo would. While a step is on its way, the
-   *  entry this page just did again, or the next one that stands. */
+   *  entry this page just did again, or the next one that stands. Of this page's own, always what was done last, though an upload's entry comes
+   *  after those of what was done since. */
   nextUndo(): Next | undefined {
-    const own = this.unlisted().find((step) => !this.asked.get(`edit:${step.edit}`))
-    if (own) return { target: { edit: own.edit }, words: own.words }
     const entries = this.entries.get()
-    const next = entries.findIndex((held) => held.id === this.undo)
-    const entry = entries.find((held, at) => !this.undone(held) && (held.undone || (next >= 0 && at >= next)))
-    return entry && { target: { entry: entry.id }, words: entry.words, by: entry.by }
+    const at = entries.findIndex((held) => held.id === this.undo)
+    const top = entries.find((held, i) => !this.undone(held) && (held.undone || (at >= 0 && i >= at)))
+    const own = [...this.steps].reverse().find((step) => !this.isUndone({ edit: step.edit }))
+    const entry = own && entries.find((held) => held.edits?.includes(own.edit))
+    if (own && !entry) return { target: { edit: own.edit }, words: own.words }
+    const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
+    const next = later ? entry : top
+    return next && { target: { entry: next.id }, words: next.words, by: next.by }
   }
 
   /** What Redo takes now: what this page undid last, else what Calcifer's Redo would. */

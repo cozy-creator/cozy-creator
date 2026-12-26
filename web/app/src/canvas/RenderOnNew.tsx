@@ -70,7 +70,7 @@ export interface Card {
 
 /** A new rental chosen for a render, at the price `quote` says, which pressing its button agrees to. No card is picked for the person;
  *  another one, or another count, takes the price away until its own comes. */
-export function NewRental({ quote, onAgree }: { quote: (card: Card) => Promise<RunQuote | null>; onAgree: (card: Card, agreed: Agreed) => void }) {
+export function NewRental({ quote, disabled, onAgree }: { quote: (card: Card) => Promise<RunQuote | null>; disabled?: boolean; onAgree: (card: Card, agreed: Agreed) => void }) {
   const { client } = useConnection()
   const to = useTo()
   const signedIn = useCanRent()
@@ -127,7 +127,7 @@ export function NewRental({ quote, onAgree }: { quote: (card: Card) => Promise<R
           <button
             type="button"
             className="tb primary canvas-control"
-            disabled={!answer || !agreeable(answer)}
+            disabled={disabled || !answer || !agreeable(answer)}
             onClick={() => {
               if (answer?.quote.agreed) onAgree(card, answer.quote.agreed)
             }}

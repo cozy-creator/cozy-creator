@@ -199,18 +199,13 @@ describe("mediaViewModel pure helpers", () => {
     })
   })
 
-  it("sourceOf handles placing, live making videos, video glimpses, local files, and remote machines", () => {
-    const placingNode = makeNode({
-      asset: makeAsset({ kind: "video" }),
-      overlay: {
-        kind: "creating",
-        tempId: asNodeId("node-1"),
-        stage: "placing",
-        seq: Number.POSITIVE_INFINITY,
-        placing: { media: "video", stage: "sending", stem: "clip", abort: new AbortController() },
-      },
-    })
-    assert.equal(sourceOf(placingNode, null), null)
+  it("sourceOf handles files of the page itself, live making videos, video glimpses, local files, and remote machines", () => {
+    // A dropped video plays from the page's own file, before Calcifer has it and after.
+    const dropped = { get: (sha256) => (["page:1", HASH_A].includes(sha256) ? { plays: "blob:clip" } : undefined) }
+    for (const sha256 of ["page:1", HASH_A]) {
+      const main = { ...makeMain("video", sha256), sha256, path: "" }
+      assert.deepEqual(sourceOf(makeNode({ asset: makeAsset({ kind: "video" }) }), main, dropped), { url: "blob:clip" })
+    }
 
     const makingVideo = makeNode({
       asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id, standing: "making", making: [12] }),
@@ -270,26 +265,16 @@ describe("mediaViewModel pure helpers", () => {
   })
 })
 
-describe("deriveMediaState: all 11 MediaPrimaryState variants", () => {
-  it("1. local_preview renders dropped file preview before upload and while matching sha256", () => {
-    const beforeUpload = makeNode({
-      asset: undefined,
-      ui: { preview: { url: "blob:local-1" } },
+describe("deriveMediaState: all MediaPrimaryState variants", () => {
+  it("1. a dropped file is a picture like any other, and says it's on its way only when the page can't draw it", () => {
+    const dropped = makeNode({
+      asset: makeAsset({ kind: "image", prefixes: [{ number: 1, main: { ...makeMain("image", "page:1"), sha256: "page:1", path: "" } }], version: 1 }),
     })
-    const vm1 = derive(beforeUpload)
-    assert.deepEqual(vm1.primary, { kind: "local_preview", url: "blob:local-1" })
-    assert.equal(vm1.blank, false)
-
-    const matchingSha = makeNode({
-      asset: makeAsset({
-        kind: "image",
-        prefixes: [{ number: 1, main: makeMain("image", HASH_A) }],
-        version: 1,
-      }),
-      ui: { preview: { url: "blob:local-2", sha256: HASH_A } },
-    })
-    const vm2 = derive(matchingSha)
-    assert.deepEqual(vm2.primary, { kind: "local_preview", url: "blob:local-2" })
+    const files = (file) => ({ get: (sha256) => (sha256 === "page:1" ? file : undefined) })
+    const drawn = derive(dropped, { files: files({ picture: "blob:1" }) })
+    assert.equal(drawn.primary.kind, "buffered_image")
+    assert.equal(drawn.primary.drawn?.sha256, "page:1")
+    assert.deepEqual(derive(dropped, { files: files({ picture: null }) }).primary, { kind: "blank_empty", note: "Uploading the file" })
   })
 
   it("2. glimpse renders streaming preview, failed preview, and arriving absent preview", () => {
@@ -444,7 +429,7 @@ describe("deriveMediaState: all 11 MediaPrimaryState variants", () => {
     assert.equal(vmRemote.primary.absentNote, "Stored on banshou")
   })
 
-  it("5. buffered_image computes neighbor window, handles pending watched take, and falls through on mismatched preview", () => {
+  it("5. buffered_image computes neighbor window, and handles pending watched take", () => {
     const v1 = makeMain("image", HASH_A)
     const v2 = makeMain("image", HASH_B)
     const v3 = makeMain("image", HASH_C)
@@ -465,8 +450,6 @@ describe("deriveMediaState: all 11 MediaPrimaryState variants", () => {
           { number: 6, main: v6 },
         ],
       }),
-      // Mismatched preview sha256 (user switched from v1 to v3) must NOT trap in local_preview
-      ui: { preview: { url: "blob:old", sha256: HASH_A } },
     })
     const vm = derive(node)
     assert.equal(vm.primary.kind, "buffered_image")
@@ -744,48 +727,6 @@ describe("deriveMediaState: all 11 MediaPrimaryState variants", () => {
 })
 
 describe("deriveMediaState: strict precedence rules", () => {
-  it("glimpse > local_preview when a dropped image renders a watched pending take with an active glimpse", () => {
-    const node = makeNode({
-      asset: makeAsset({
-        kind: "image",
-        tool: IMAGE_TOOL.id,
-        standing: "making",
-        making: [7],
-        version: 1,
-        takes: [{ id: "t-pending", run: 7 }],
-        prefixes: [{ number: 1, main: makeMain("image", HASH_A) }],
-      }),
-      render: {
-        kind: "streaming",
-        runNumber: 7,
-        takes: [],
-        watchTakeId: "t-pending",
-        glimpse: makeGlimpse({ number: 7, media: "image" }),
-        canceling: false,
-        suppressedTakes: EMPTY_SET,
-      },
-      ui: { here: true, preview: { url: "blob:dropped", sha256: HASH_A } },
-    })
-    const vm = derive(node)
-    assert.equal(vm.primary.kind, "glimpse")
-    assert.ok(vm.classNames.split(" ").includes("glimpsed"))
-  })
-
-  it("local_preview > buffered_image when no glimpse is active", () => {
-    const node = makeNode({
-      asset: makeAsset({
-        kind: "image",
-        tool: IMAGE_TOOL.id,
-        version: 1,
-        prefixes: [{ number: 1, main: makeMain("image", HASH_A) }],
-      }),
-      ui: { here: true, preview: { url: "blob:dropped", sha256: HASH_A } },
-    })
-    const vm = derive(node)
-    assert.equal(vm.primary.kind, "local_preview")
-    assert.equal(vm.primary.url, "blob:dropped")
-  })
-
   it("glimpse preserves <Player> for non-video glimpse on open video, suppresses <Player> on video glimpse, and falls back to active_player without glimpse", () => {
     const g = makeGlimpse({ number: 7, media: "image" })
     const streamingOpen = makeNode({

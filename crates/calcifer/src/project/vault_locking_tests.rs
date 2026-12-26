@@ -914,6 +914,47 @@ async fn a_run_without_a_machine_is_placed_once_its_project_is_unlocked() {
     off(&api).await;
 }
 
+/// A project's choice of machines counts also when nothing has it open, and for what's made ahead. While it can't be read, nothing goes
+/// anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_projects_choice_of_machines_counts() {
+    use crate::placement::{Work, candidates};
+    use api::calcifer::{MachineKind, MachineState, On};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    for (name, state) in [("chosen", MachineState::Booting), ("idle", MachineState::Ready)] {
+        api.calcifer.maintenance_store().put_machine(&crate::store::MachineRow {
+            name: name.into(), kind: MachineKind::Rental, trust: crate::store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+            key: temp.path().join("pod.key"), state, served: true, reason: None, tier: None,
+        }).unwrap();
+    }
+    let vault = open_test_vault(&api, temp.path(), "chooses", "one");
+    clocks_off(&vault.root);
+    let choose = |machines: &[String]| api.projects.open(&api, &vault.root).unwrap().folder.set_machines(machines).unwrap();
+    let goes = |named: &str| {
+        assert!(api.projects.open_now(&vault.id).is_none(), "something has it open");
+        candidates(&api, &Work::for_project(Some(named))).map(|placed| placed.machines)
+    };
+    let id = vault.id.as_str();
+    assert!(goes(id).unwrap().contains(&On::Machine("idle".into())));
+
+    choose(&["chosen".into()]);
+    for named in [id, vault.root.to_str().unwrap()] {
+        assert_eq!(goes(named).unwrap(), [On::Machine("chosen".into())]);
+    }
+    let ahead = crate::enhance::Place { project: Some(id.into()), priority: ::api::machine::Priority::Batch, ..Default::default() };
+    let ahead = tokio::time::timeout(Duration::from_secs(20), crate::vlm::run_json_call(&api, ahead, "qwen4/ask", Default::default()));
+    assert_eq!(ahead.await.expect("sent somewhere").unwrap_err().code, "speculative_deferred");
+
+    rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("UPDATE meta SET value = 'chosen' WHERE key = 'machines'", []).unwrap();
+    assert_eq!(goes(id).unwrap_err().code, "project_machines");
+    choose(&["chosen".into()]);
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    assert_eq!(goes(id).unwrap_err().code, "project_locked");
+}
+
 /// What a storage change leaves in the open project at `root` if its original can't be removed: that, and its receipt. The original was
 /// unencrypted, or had other keys. No later look removes it either, as with a change that was to keep it.
 pub(in crate::project) fn change_left(root: &FsPath, source_key: Option<String>) -> PathBuf {
@@ -1695,6 +1736,96 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     }
     assert_eq!(api.machines.picture(&row).unwrap().status.unwrap().locked_projects, 1);
     assert!(link.runs(u64::MAX, 1).await.is_err(), "a link made before opens it again");
+    api.machines.close();
+}
+
+/// A list that didn't reach its machine, or may not have, goes there with the machine's next Status, as it is then, an empty one too. One
+/// that ended gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_failed_is_sent_again() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let key_path = temp.path().join("lists-key.pem");
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let way = Way::to(server.address()).await;
+    let row = rental("rental-lists", &way.address, &server, key_path);
+    api.calcifer.store().put_machine(&row).unwrap();
+    follow(&api, &row.name).await;
+
+    let lists = &api.machines.lists;
+    let guesses = |guesses: Vec<crate::prefetch::Guess>| lists.guess(&api.machines, "a project's folder", guesses);
+    let listed = async |count: usize| {
+        for _ in 0..500 {
+            if api.machines.frame(&row.name).unwrap().ahead.len() == count { return; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("it lists {:?}, not {count}", api.machines.frame(&row.name).unwrap().ahead);
+    };
+    let guess = || crate::prefetch::Guess {
+        project: std::sync::Weak::new(),
+        asset: "box".into(),
+        machine: row.name.clone(),
+        hub: "https://hub.invalid".into(),
+        item: api::machine::Predicted {
+            spec: api::machine::RunSpec {
+                source: Some(api::machine::Source::Release(api::machine::Release { package: "author/package".into(), ..Default::default() })),
+                entrypoint: "draw".into(),
+                ..Default::default()
+            },
+            connected: true,
+            ..Default::default()
+        },
+        function: "author/package/draw".into(),
+        placed: Default::default(),
+        draft: 0,
+        touched: std::time::Instant::now(),
+        files: vec![],
+    };
+    guesses(vec![guess()]);
+    listed(1).await;
+
+    api.calcifer.store().put_machine(&crate::store::MachineRow { endpoint: None, ..row.clone() }).unwrap();
+    guesses(vec![]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    api.calcifer.store().put_machine(&row).unwrap();
+    listed(1).await;
+    lists.seen(&api.machines, &row.name);
+    listed(0).await;
+
+    // The project closes while the connection is broken, which the machine doesn't notice.
+    guesses(vec![guess()]);
+    listed(1).await;
+    way.cut(false);
+    while api.machines.live_frame(&row.name).is_some() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    guesses(vec![]);
+    assert_eq!(lists.sent_to(&row.name), Some((0, true)));
+    way.mended();
+    listed(0).await;
+
+    // One that waited until another took its place doesn't go.
+    let link = api.calcifer.link(&row.name).unwrap().unwrap();
+    crate::prefetch::put(&api.machines, &row.name, vec![], None, Some(vec![(String::new(), guess().item)])).await.unwrap();
+    assert!(link.status().await.unwrap().ahead.is_empty());
+
+    // Cleared while it can't be told.
+    guesses(vec![guess()]);
+    listed(1).await;
+    lists.clear_machine(&row.name);
+    lists.seen(&api.machines, &row.name);
+    listed(0).await;
+
+    // One that ended gets none.
+    lists.unpause_prewarm(&row.name);
+    guesses(vec![guess()]);
+    listed(1).await;
+    api.machines.ended(&row.name, "it was removed");
+    guesses(vec![]);
+    guesses(vec![guess()]);
+    assert_eq!(lists.sent_to(&row.name), None);
     api.machines.close();
 }
 

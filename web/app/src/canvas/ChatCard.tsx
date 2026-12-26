@@ -219,7 +219,9 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     return typeof value === "string" ? value : ""
   }
   const typed = written()
-  const busy = Boolean(live) || Boolean(work && (!work.asks || !typed.trim()))
+  // What a person let it do waits for the files being saved: Stop takes it back.
+  const saying = view.ui.saying
+  const busy = Boolean(live || (work ? !work.asks || saying === work.answer || !typed.trim() : saying))
   const ready = Boolean(typed.trim()) && !busy
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
@@ -260,11 +262,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   }
   /** Lets it go on from `answer`, where its work stopped. */
   const goOn = (answer: string) => (
-    <button type="button" className="tb canvas-control" onClick={() => {
+    <button type="button" className="tb canvas-control" disabled={busy} onClick={() => {
       doing.current++
       atEnd.current = true
       void store.sayToChat(name, { say: "go_on", answer, on: [] })
-    }}>Go on</button>
+    }}>{saying === answer ? "Waiting…" : "Go on"}</button>
   )
   const leaveEdit = () => {
     doing.current++
@@ -333,7 +335,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {thought && <Thoughts text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
-                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} />}
+                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
                 {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++
                   atEnd.current = true
@@ -398,10 +400,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             onSubmit={send}
           />
           {busy
-            ? <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === work?.answer} onClick={() => {
+            ? <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === (work?.answer ?? saying)} onClick={() => {
                 if (live) return store.stopAsking(name, live)
-                setEnding(work!.answer)
-                void store.stopWork(work!.answer).finally(() => setEnding(undefined))
+                const at = work?.answer ?? saying!
+                setEnding(at)
+                void store.stopWork(at).finally(() => setEnding(undefined))
               }}><Icon name="stop" />Stop</button>
             : <button type="button" className="run chat-send" aria-label="Send" title="Send (Enter)" disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
         </div>
