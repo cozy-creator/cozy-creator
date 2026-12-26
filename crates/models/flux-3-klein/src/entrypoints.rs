@@ -2678,6 +2678,42 @@ mod tests {
         assert_eq!(right_4ch[3], 0, "4-ch AlphaVAE boundary must preserve alpha=0: {right_4ch:?}");
     }
 
+    /// Of a canvas of 4×6 patches an extended picture gives the model the source's 2×3 alone, each with its place on the canvas (cr-629). None
+    /// is thinned out, though a flat wall is just what the thinning drops.
+    #[test]
+    fn an_extended_picture_gives_the_model_the_sources_patches_alone() {
+        use strassen::author::CheckpointWeightStore;
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+        for prune in [None, Some(SpatialRefPruneConfig::conservative())] {
+            let mut harness = LocalRunHarness::new();
+            let store = Arc::new(CheckpointWeightStore::new());
+            let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store).unwrap();
+            let mut env = harness.env();
+            let (first, places) = host
+                .run_request(&mut env, 1, move |req| {
+                    Box::pin(async move {
+                        let canvas: Vec<f32> = (0..24).flat_map(|patch| [patch as f32, 1.0]).collect();
+                        let refs = vec![
+                            req.import(HostTensor::from_f32(&canvas, [24, 2])?).await?,
+                            req.import(HostTensor::from_f32(&[2.0; 8], [4, 2])?).await?,
+                        ];
+                        let wall = |rows: usize, cols: usize| {
+                            SpatialRgbGuide::from_rgb8(&vec![255u8; rows * cols * 16 * 16 * 3], cols * 16, rows * 16, rows, cols).unwrap()
+                        };
+                        let (refs, places, _) = maybe_compress_klein_ref_latents(
+                            req, refs, &[(4, 6), (2, 2)], Some(&[wall(4, 6), wall(2, 2)]), 2, true, Some((1, 1, 3, 2)), prune.as_ref(),
+                        )
+                        .await?;
+                        Ok((req.readback(&refs[0]).await?.to_f32()?, places.unwrap()))
+                    })
+                })
+                .unwrap();
+            assert_eq!(first, [7.0, 1.0, 8.0, 1.0, 9.0, 1.0, 13.0, 1.0, 14.0, 1.0, 15.0, 1.0]);
+            assert_eq!(places[0].as_deref(), Some(&[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0), (2.0, 1.0), (2.0, 2.0), (2.0, 3.0)][..]));
+        }
+    }
+
     #[test]
     fn flux2_adaptive_vae_cpu_roundtrip_supports_3ch_and_4ch_alphavae() {
         use strassen::author::CheckpointWeightStore;
