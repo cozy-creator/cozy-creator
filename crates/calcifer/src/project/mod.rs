@@ -6696,7 +6696,7 @@ impl Walk {
                     (None, [only]) => only.clone(),
                     _ => On::Any,
                 };
-                let member = together.entry(goes.to_string()).or_insert_with(|| self.host.together(goes)).member();
+                let member = together.entry(goes.to_string()).or_insert_with(|| self.host.together(&self.project, goes)).member();
                 work.push(async move {
                     let result = self.send(&ask, &doc, &stand, &lock, next, member).await;
                     Done::Sent { id, key, ask, name, kind, inputs, result }
