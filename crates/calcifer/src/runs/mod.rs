@@ -2678,6 +2678,102 @@ pub(crate) mod tests {
         });
     }
 
+    /// A minute is one run: its description is divided once, each segment is sent from the end of the one before, and the film so far and
+    /// what each segment left are here before the next goes. Stopped, or its machine lost, it ends with the segments that are done.
+    #[test]
+    fn a_shot_longer_than_its_model_makes_is_one_run_of_several() {
+        use crate::{compute_machine::tests::FakeMachine, store::{RunJournal as _, RunStore, State}};
+        use ::api::calcifer::goes::REVISIONS;
+        deep(async {
+            for ending in ["made", "stopped", "lost"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+                let machine = FakeMachine::serving("in-process://rental");
+                let told = machine.told.clone();
+                let row = rented(dir.path(), "rental", ::api::calcifer::MachineState::Ready);
+                let endpoint = crate::store::Endpoint { worker_id: "rental".into(), address: "in-process://rental".into(), addresses: vec![], pin: [0; 32] };
+                let row = crate::store::MachineRow { endpoint: Some(endpoint), ..row };
+                api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+                let ask = RunRequest {
+                    target: "minimax-h3/generate".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                    input: serde_json::json!({"prompt": "A fox runs through snow.", "duration_s": 60, "seed": 7}).as_object().cloned(), ..Default::default()
+                };
+                let asked = super::request(&api, "minute", ask).await.unwrap();
+                assert!(asked.notes.iter().any(|note| note.message.contains("in 5 segments")), "{:?}", asked.notes);
+                let run = asked.run.id;
+                let divide = run_that(&api, &id, "divides", |row| row.target.contains("prompt-enhancer/divide") && row.state == State::Accepted).await;
+                let given: serde_json::Value = serde_json::from_str(divide.spec.payload.as_ref().unwrap().get()).unwrap();
+                assert_eq!(given["segments"].as_array().unwrap().len(), 5, "{given}");
+                let segments: Vec<_> = (1..=5).map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}")})).collect();
+                api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments})));
+
+                let store = RunStore::Project(api.calcifer.project_store(&id).unwrap());
+                let settle = |outcome: ::api::machine::Outcome| {
+                    api.calcifer.publish(&run, store.settle(run.as_str(), &outcome, 1).unwrap());
+                    api.calcifer.wake(&run);
+                };
+                let hash = |bytes: &str| format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)));
+                let goes = if ending == "made" { 5 } else { 2 };
+                let ends = [294, 583, 872, 1161, 1450];
+                for n in 1..=goes {
+                    let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == State::Accepted && row.attempt == n as u32).await;
+                    let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
+                    let words = sent_prompt(&sent);
+                    assert!(words.contains(&format!("Step {n}.")) && words.contains("A red fox. Deep snow."), "{words}");
+                    assert_eq!(payload["seed"], 7);
+                    if n > 1 {
+                        assert_eq!(payload["pickup"]["out_frame"], ends[n - 2], "{payload}");
+                        assert_eq!(payload["pickup"]["take"]["file"], hash(&format!("film {}", n - 1)));
+                        assert_eq!(payload["pickup"]["take"]["latents"], hash(&format!("latents {}", n - 1)));
+                        for role in ["film", "latents"] {
+                            let digest = hash(&format!("{role} {}", n - 1));
+                            assert!(sent.inputs.iter().any(|(input, _)| input.to_string() == digest), "go {n} doesn't bring its {role}");
+                        }
+                    }
+                    let made = ["video", "latents"].map(|output| {
+                        let bytes = format!("{} {n}", if output == "video" { "film" } else { output });
+                        told.made.lock().unwrap().insert((sent.sent_id().as_str().to_owned(), output.into()), bytes.clone().into());
+                        ::api::machine::Product { output: output.into(), rev: 1, length: bytes.len() as u64, digest: hash(&bytes), media_type: if output == "video" { "video/mp4" } else { "application/x-safetensors" }.into(), ..Default::default() }
+                    });
+                    let result = serde_json::json!({"video": {"num_frames": ends[n - 1]}}).to_string();
+                    settle(::api::machine::Outcome { status: "succeeded".into(), result: ::api::machine::Json::parse(result).ok(), outputs: made.into(), execution_ms: 100, ..Default::default() });
+                }
+                if ending != "made" {
+                    run_that(&api, &id, "is sent", |row| row.id == run && row.state == State::Accepted && row.attempt == 3).await;
+                }
+                match ending {
+                    "stopped" => {
+                        api.calcifer.cancel(&run).unwrap();
+                        settle(::api::machine::Outcome { status: "canceled".into(), ..Default::default() });
+                    }
+                    "lost" => drop(store.requeue_machine("rental", "rental shut down", &|_| None).unwrap()),
+                    _ => {}
+                }
+                let ended = run_that(&api, &id, "ends with its film here", |row| {
+                    row.id == run && row.state == State::Settled && api.calcifer.record(row).unwrap().output.iter().all(|output| output.stays || output.path.is_some())
+                }).await;
+                let ended = api.calcifer.record(&ended).unwrap();
+                assert_eq!(ended.status, ::api::calcifer::Status::Completed, "{ending}: {:?}", ended.reason);
+                let film = ended.output.iter().find(|output| output.name == "video").unwrap();
+                assert_eq!((std::fs::read_to_string(film.path.as_ref().unwrap()).unwrap(), film.rev), (format!("film {goes}"), goes as u64 * REVISIONS + 1));
+                let kept = ended.output.iter().filter(|output| output.name == ::api::calcifer::goes::LATENTS);
+                assert_eq!(kept.map(|output| std::fs::read_to_string(output.path.as_ref().unwrap()).unwrap()).collect::<Vec<_>>(), (1..=goes).map(|n| format!("latents {n}")).collect::<Vec<_>>());
+                let result = ended.result.unwrap();
+                assert_eq!(result["seams"], serde_json::json!(ends[..goes - 1]), "{ending}");
+                assert_eq!(result["shot"]["segments"][1]["prompt"], "Step 2");
+                assert_eq!((ended.execution_ms, ended.retry.is_none()), (Some(goes as u64 * 100), true));
+                let short = ended.warnings.iter().find(|warning| warning.code == "shot_short").map(|warning| warning.message.as_str());
+                assert_eq!(short.is_some_and(|said| said.contains("24 s of the 60 s")), ending != "made", "{short:?}");
+                assert_eq!(short.is_some_and(|said| said.contains("rental shut down")), ending == "lost", "{short:?}");
+                // Asked again, it's the whole shot again, in the words that were typed.
+                let row = store.run(run.as_str()).unwrap().unwrap();
+                let again = super::asked(&row, &api.calcifer.prompt(&row).unwrap()).unwrap();
+                assert_eq!((&again.input["duration_s"], &again.input["prompt"]), (&serde_json::json!(60), &serde_json::json!("A fox runs through snow.")));
+                api.down().await.unwrap();
+            }
+        });
+    }
+
     /// A rental whose end is asked takes no rewrite: the run leaves it unsent, once, and has its prompt rewritten on another machine, one
     /// its project keeps beside that rental, or with none, the next to come up. One asked on that rental fails, as it runs nowhere else.
     #[test]

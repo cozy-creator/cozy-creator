@@ -330,6 +330,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
+            "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},
             "latents": {"type": "object", "readOnly": true},
             "fields": {"type": ["object", "null"], "readOnly": true, "description": "Recorded authoring fields with --full, null when unavailable"},
             "outputs": {"type": "object", "additionalProperties": {"type": "string"}, "readOnly": true},

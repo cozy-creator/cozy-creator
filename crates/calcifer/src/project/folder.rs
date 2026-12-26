@@ -292,6 +292,9 @@ pub(crate) struct Version {
     /// Segment boundaries reported by the run, independent of subsequent run history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seams: Option<Vec<u32>>,
+    /// Its segments and their words, if it was made in several goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<api::calcifer::goes::Shot>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,

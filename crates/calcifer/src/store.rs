@@ -4021,8 +4021,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             .and_then(|outcome| outcome.result.as_ref())
             .and_then(|result| serde_json::from_str(result.get()).ok()),
         execution_ms: row.outcome.as_ref().map(|outcome| {
-            let result = outcome.result.as_ref().and_then(|result| serde_json::from_str(result.get()).ok());
-            result.as_ref().and_then(api::calcifer::goes::execution_ms).unwrap_or(outcome.execution_ms)
+            let shot = outcome.result.as_ref().and_then(|result| api::calcifer::goes::Shot::of(&serde_json::from_str(result.get()).ok()?));
+            shot.map_or(outcome.execution_ms, |shot| shot.segments.iter().map(|part| part.execution_ms).sum())
         }).filter(|ms| *ms > 0),
         memo: (row.outcome.as_ref())
             .filter(|outcome| !outcome.computation_digest.is_empty())

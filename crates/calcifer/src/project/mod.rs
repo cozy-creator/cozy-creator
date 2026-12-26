@@ -8240,6 +8240,7 @@ impl Walk {
         version.seams = run.result.as_ref().and_then(|result| result.get("seams")?.as_array())
             .filter(|rows| !rows.is_empty())
             .and_then(|rows| rows.iter().map(|row| u32::try_from(row.as_u64()?).ok()).collect());
+        version.shot = run.result.as_ref().and_then(api::calcifer::goes::Shot::of);
         version.execution_ms += run.execution_ms.unwrap_or(0);
         for said in said_by(run) {
             let message = format!("{name}: {said}");
@@ -8265,7 +8266,7 @@ impl Walk {
             let video = video.map(|path| vault::resolve_path(path)).transpose()?.filter(|file| file.is_file())
                 .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
             let digest = video_timeline::finish(folder, draft, span, video)?;
-            version.seams = None;
+            (version.seams, version.shot) = (None, None);
             saved.insert("video".to_owned(), digest);
         }
         for output in run.output.iter().filter(|_| interval.is_none()) {
