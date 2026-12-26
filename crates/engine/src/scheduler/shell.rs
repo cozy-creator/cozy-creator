@@ -4342,6 +4342,7 @@ mod tests {
         starts_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, PathBuf)>>>,
         invokes_seen: Arc<Mutex<Vec<(PhysicalGpuId, u32, u32, Option<NcclBootstrap>)>>>,
         loads_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, Vec<String>)>>>,
+        maps_seen: Arc<Mutex<Vec<(String, Level)>>>,
         invoke_leases_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Vec<String>)>>>,
         yield_cmds_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Option<executor_api::AttemptId>)>>>,
         /// `(gpu, request, width, state)`.
@@ -4385,6 +4386,7 @@ mod tests {
                 starts_seen: Arc::new(Mutex::new(Vec::new())),
                 invokes_seen: Arc::new(Mutex::new(Vec::new())),
                 loads_seen: Arc::new(Mutex::new(Vec::new())),
+                maps_seen: Arc::default(),
                 invoke_leases_seen: Arc::new(Mutex::new(Vec::new())),
                 yield_cmds_seen: Arc::new(Mutex::new(Vec::new())),
                 resumed_with: Arc::new(Mutex::new(Vec::new())),
@@ -4534,6 +4536,7 @@ mod tests {
                 Arc::clone(&request_gates),
             );
             let short_inv_cmd = Arc::clone(&self.short_on_next_invoke);
+            let maps_cmd = Arc::clone(&self.maps_seen);
             let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, cancel_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
                 Arc::clone(&self.starts_seen), Arc::clone(&self.loads_seen), Arc::clone(&self.invoke_leases_seen), Arc::clone(&self.drop_eof_next_load), Arc::clone(&self.hang_next_invoke), Arc::clone(&self.hang_next_hello), Arc::clone(&self.request_on_next_invoke), Arc::clone(&self.refuse_next_load),
                 Arc::clone(&self.refuse_next_prepare), Arc::clone(&self.fail_next_invoke_quiescent),
@@ -4581,6 +4584,10 @@ mod tests {
                                 worker_leases.entry(load.construction).or_default().extend(load.store_leases);
                                 Some(Frame { reply: "load".into(), ok: true, quiescent: true, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
+                        }
+                        WireCommand::Map(map) => {
+                            maps_cmd.lock().unwrap().push((map.construction, map.level));
+                            Some(Frame { reply: "map".into(), ok: true, quiescent: true, ..Frame::default() })
                         }
                         WireCommand::Release(rel) => {
                             if !ignore_rel_cmd.lock().unwrap().contains(&g_cmd) {
@@ -5625,6 +5632,53 @@ mod tests {
         assert!(zt_rep.hash_matches && zt_rep.events_replayed > 0);
         assert!(std::fs::read_dir(zt_dir.path()).unwrap().next().is_none(), "zero_trace must create zero files");
         zt_sched.stop();
+    }
+
+    /// cr-497: the paused model's session and LoRAs are there when the job goes on.
+    #[test]
+    fn a_paused_jobs_model_leaves_the_gpu_but_stays_loaded() {
+        let spool = tempfile::tempdir().unwrap();
+        let spawner = MockSpawner::new();
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((3, 20)), ..Default::default() });
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let spec = |id, priority, model: &str| JobSpec {
+            id: JobId(id), priority, model_key: model.into(), allowed_widths: vec![1], total_steps: Some(20),
+            per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 8 * GIB, ..JobSpec::default()
+        };
+        let mut video = make_gang_payload("run-bg-video", "h3");
+        video.invoke_template.spool = spool.path().to_path_buf();
+        let (tx, video_done) = mpsc::channel();
+        sched.submit_job(spec(1, Priority::Normal, "h3"), JobMeta::default(), JobAction::GangInvoke { payload: video, reply: tx });
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
+        let (tx, rx) = mpsc::channel();
+        sched.submit_job(spec(2, Priority::Interactive, "qwen4"), JobMeta::default(), JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
+        let grant = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+
+        let pid = sched.gpu_occupancy()[0].worker_pid.unwrap();
+        let let_go = |model: &str, keep_paused| sched.release_constructions_outcome(pid, &[model.to_owned()], "test", keep_paused);
+        assert_eq!(let_go("h3", true), SchedulerReleaseOutcome::InRam);
+        assert_eq!(let_go("klein", true), SchedulerReleaseOutcome::Confirmed, "nothing waits for it");
+        assert_eq!(*spawner.maps_seen.lock().unwrap(), [("h3".to_owned(), Level::Ram)]);
+        assert!(grant.execute_gang(*make_gang_payload("run-int", "qwen4")).unwrap().ok);
+        assert!(video_done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        let loads = spawner.loads_seen.lock().unwrap().iter().filter(|(_, _, model, _)| model == "h3").count();
+        assert_eq!(loads, 1, "it goes on without being loaded again");
+        assert_eq!(let_go("h3", true), SchedulerReleaseOutcome::Confirmed, "it isn't paused any more");
+        sched.stop();
+    }
+
+    #[test]
+    fn a_model_has_left_the_gpu_when_its_worker_says_so() {
+        let on = |tier| Frame {
+            resident_models: Some(vec![ResidentModel { construction: "h3".into(), gpu: 0, tier, ..Default::default() }]),
+            ..Frame::default()
+        };
+        let there = |tier| [LetGo::Gpu, LetGo::All].map(|let_go| still_there(&on(tier), "h3", let_go));
+        assert_eq!(there(ResidencyTier::Gpu), [true, true]);
+        assert_eq!(there(ResidencyTier::Ram), [false, true]);
+        assert_eq!(there(ResidencyTier::Cold), [false, false]);
     }
 
     fn make_leased_payload(

@@ -11509,7 +11509,7 @@ mod option_b_pool_tests {
             let pool = service.pool().unwrap();
             pool.scheduler().plan_failed(job, "no live GPU can serve width 1");
             let (answers, answered) = std::sync::mpsc::channel();
-            std::thread::spawn(move || answers.send(pool.scheduler().release_constructions_outcome(1, &[], "test")));
+            std::thread::spawn(move || answers.send(pool.scheduler().release_constructions_outcome(1, &[], "test", false)));
             assert!(answered.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the scheduler waits for another run's outcome");
         });
         machine.comes_to(&refused, State::Failed);

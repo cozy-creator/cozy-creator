@@ -4560,7 +4560,24 @@ impl ExecutorSession {
     /// Same as [`Self::enforce_host_ram_budget`], while protecting `exclude` (e.g. the incoming
     /// construction about to be invoked) from eviction.
     fn enforce_host_ram_budget_excluding(&mut self, exclude: Option<&str>) -> usize {
-        let budget = self.effective_host_ram_budget_bytes();
+        self.keep_in_ram_at_most(self.effective_host_ram_budget_bytes(), exclude)
+    }
+
+    /// Drops sessions that wait in RAM if `incoming` needs it: for those of its weights that `vram_bytes` can't hold.
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    fn make_ram_for(&mut self, incoming: &str, vram_bytes: u64, room_in_ram: i64) -> usize {
+        let weights = self.constructions.get(incoming).map_or(0, LoadedConstruction::estimated_gpu_weight_bytes);
+        let short = weights.saturating_sub(vram_bytes).saturating_sub(u64::try_from(room_in_ram).unwrap_or(0));
+        if short == 0 {
+            return 0;
+        }
+        self.keep_in_ram_at_most(self.retained_host_ram_bytes().saturating_sub(short), Some(incoming))
+    }
+
+    fn keep_in_ram_at_most(&mut self, budget: u64, exclude: Option<&str>) -> usize {
         let exclude_cache_ptr = exclude
             .and_then(|ex| self.constructions.get(ex))
             .map(|c| Arc::as_ptr(&c.warm_runner) as usize);
@@ -4676,6 +4693,12 @@ impl ExecutorSession {
         let Some(&dev) = devs.first() else {
             return Ok(());
         };
+        let vram = self.vram_authority.device(dev).map_or(0, |ctx| ctx.total_vram_bytes());
+        self.make_ram_for(
+            incoming_name,
+            self.vram_cap_bytes.map_or(vram, |cap| cap.min(vram)),
+            varena::ledger::host::budget().room(),
+        );
         let cu_rt =
             strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(dev, 0).ok();
         let vram_authority_for_mem = Arc::clone(&self.vram_authority);
@@ -12977,6 +13000,14 @@ mod tests {
             Some(WarmResidency::HostRam),
             "most recently demoted construction (c2) must stay warm in HostRam"
         );
+
+        // It stays until another model needs that RAM: what of `c1`'s weights the GPU can't hold.
+        let weights = session.constructions["c1"].estimated_gpu_weight_bytes();
+        assert_eq!(session.make_ram_for("c1", weights, 0), 0);
+        assert_eq!(session.make_ram_for("c1", 0, weights as i64), 0);
+        assert_eq!(session.make_ram_for("c2", 0, 0), 0, "not for itself");
+        assert_eq!(session.make_ram_for("c1", 0, 0), 1);
+        assert_eq!(session.constructions["c2"].warm_runner.residency(), None);
 
         // With `host_ram_budget_bytes = Some(0)`, `Map(Level::Ram)` evicts immediately.
         let mut zero_budget = ExecutorSession::new(ServerConfig {
