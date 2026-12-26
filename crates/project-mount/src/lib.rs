@@ -819,10 +819,6 @@ impl Mounted {
     pub fn supervisor_birth(&self) -> &platform::process::Birth {
         self.owner.birth()
     }
-    /// Where its view's directory is now, wherever its folder moved (Linux, macOS): None where that can't be known.
-    pub fn view_now(&self) -> Option<PathBuf> {
-        self.state.view_now(self.guard.as_ref())
-    }
     /// What serves the view: the supervisor, whose exit is the mount's end (a lock, its provider dying, an unmount from outside), then
     /// what it runs, which may end a little after it.
     pub fn serving(&self) -> Result<Vec<platform::process::Exact>> {
@@ -1142,12 +1138,6 @@ pub fn detach_stale(view: &Path) {
 /// Whether something is mounted at `view`, by the mount table alone; a Windows view has no folder, so nothing else can be there.
 pub fn mounted(view: &Path) -> Result<bool> {
     sys::mounted(view)
-}
-
-/// Detaches the view mounted at `view` from where its project's folder is now, the folder having moved with it (Linux). What serves
-/// it sees that and ends. macOS and Windows end a moved view with what serves it.
-pub fn detach_moved(view: &Path) {
-    sys::detach_moved(view);
 }
 
 /// Takes away the view at `view`, which an ended process's supervisor still serves: [`Error::Busy`] if a program has a file open in it.

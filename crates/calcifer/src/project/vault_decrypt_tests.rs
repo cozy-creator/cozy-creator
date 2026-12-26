@@ -602,6 +602,7 @@ struct Replacing {
 impl Drop for Replacing {
     fn drop(&mut self) {
         self.close();
+        locking_tests::remove_outsides(&self.api.machines.hubs.home().vault_views().unwrap());
         LOCKING.lock().unwrap().remove(&self.root);
     }
 }
@@ -712,13 +713,13 @@ impl Replacing {
     /// at it: a recovery during a look leaves everything for the next time.
     fn open(&self) {
         LOCKING.lock().unwrap().insert(self.root.clone());
-        locking_tests::hold(&self.root, &self.view, self.created.keybag.clone(), self.created.secret.duplicate());
+        locking_tests::hold(&self.api, &self.root, &self.view, self.created.keybag.clone(), self.created.secret.duplicate());
         self.api.calcifer.store().project_opened(&self.id, "film", &self.root, None, None).unwrap();
     }
 
     fn close(&self) {
         SESSIONS.lock().unwrap().remove(&self.root);
-        ROOTS.lock().unwrap().retain(|_, root| root != &self.root);
+        forget_views(&self.root);
         KEY_ROOTS.lock().unwrap().remove(&self.id);
         TRUSTED_KEYS.lock().unwrap().remove(&self.root);
     }
@@ -992,7 +993,7 @@ async fn the_index_has_only_the_folder_of_an_encrypted_project() {
         switch_storage(&project.record).unwrap();
         if open {
             locking_tests::clocks_off(&project.root);
-            locking_tests::hold(&project.root, &project.view, project.created.keybag.clone(), project.created.secret.duplicate());
+            locking_tests::hold(&project.api, &project.root, &project.view, project.created.keybag.clone(), project.created.secret.duplicate());
         }
         let mut ask = VaultAsk { action: "encrypt".into(), passphrase: Some("switch passphrase".into()), recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
         let refused = tokio::task::block_in_place(|| operate(&project.api, &project.root, &mut ask, &mut Progress::quiet())).map(|changed| changed.vault).unwrap_err();
@@ -1314,11 +1315,11 @@ impl Changing {
             list_what_it_holds(&view);
             missing = !replaced;
             if missing { fs::remove_file(view.join("clip.mp4")).unwrap(); }
-            locking_tests::hold(root, &view, project.created.keybag.clone(), project.created.secret.duplicate());
+            locking_tests::hold(&project.api, root, &view, project.created.keybag.clone(), project.created.secret.duplicate());
             finish_or_set_aside(root).unwrap();
             assert!(!missing || kept_copies(root)[0].contains("the copying missed clip.mp4"), "{made}: {:?}", kept_copies(root));
             SESSIONS.lock().unwrap().remove(root);
-            ROOTS.lock().unwrap().retain(|_, at| at != root);
+            forget_views(root);
             KEY_ROOTS.lock().unwrap().remove(&project.id);
             TRUSTED_KEYS.lock().unwrap().remove(root);
             fs::remove_dir_all(root.join(RUNTIME_DIR)).unwrap();
@@ -1962,7 +1963,7 @@ async fn a_recovery_where_a_folder_moved_leaves_its_open_view() {
     let open = project.root.join(RUNTIME_DIR).join("one");
     fs::create_dir_all(open.join("view")).unwrap();
     fs::write(open.with_file_name("owner"), RUNTIME_MARKER).unwrap();
-    { let mut roots = ROOTS.lock().unwrap(); roots.retain(|_, root| root != &project.root); roots.insert(open.join("view"), project.root.clone()); }
+    RUNTIMES.lock().unwrap().insert(project.root.clone(), (open.clone(), None));
     let now = moved(&project.root, true, true);
     let left = now.join(RUNTIME_DIR).join("one");
     recovered(&now);
@@ -1988,7 +1989,7 @@ async fn an_open_view_whose_folder_moved_is_not_taken_for_a_copy() {
         let now = moved(&project.root, true, linked);
         let seen = now.join(view.strip_prefix(&project.root).unwrap());
         let refused = super::super::identify(&project.api, &seen).map(|identified| identified.id).unwrap_err();
-        assert_eq!((refused.code.as_str(), plain_project_id(&seen).as_deref()), ("project_gone", Some(project.id.as_str())));
+        assert_eq!((refused.code.as_str(), db::identity(&db::open(&seen.join(db::DB)).unwrap()).unwrap().0), ("project_gone", project.id.clone()));
         let was = project.root.parent().unwrap();
         if linked { fs::remove_file(was).unwrap(); }
         fs::rename(now.parent().unwrap(), was).unwrap();

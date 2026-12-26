@@ -238,9 +238,9 @@ async fn an_encrypted_project_keeps_its_code() {
     let api = restarted(api, &base, std::slice::from_ref(&id)).await;
     assert_eq!(found(&api), (id.clone(), root.clone()));
 
-    let _cleanup = locking_tests::CleanupRoot { id: id.clone(), root: root.clone() };
+    let _cleanup = locking_tests::CleanupRoot { id: id.clone(), root: root.clone(), views: api.machines.hubs.home().vault_views().unwrap() };
     locking_tests::clocks_off(&root);
-    locking_tests::hold(&root, &view, created.keybag, created.secret);
+    locking_tests::hold(&api, &root, &view, created.keybag, created.secret);
     assert_eq!(tokio::task::block_in_place(|| api.projects.open(&api, &root)).unwrap().code, code);
     assert_eq!(Keybag::load(&root.join(KEYBAG_FILE)).unwrap().info().code, code);
     let kept: String = rusqlite::Connection::open(view.join(super::super::db::DB)).unwrap().query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).unwrap();

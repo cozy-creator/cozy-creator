@@ -743,6 +743,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
             let said = format!("{text} is a relative path, and Cozy can't tell which folder it starts from.");
             return Err(Error::new(Kind::Usage, "project_path", said).remedy("Use the project's name, id or code, or the absolute path of its folder."));
         }
+        let path = &vault::of_a_project(path)?;
         vault::recover_opening(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
             Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
@@ -1304,10 +1305,9 @@ fn identify_loaded(api: &Api, dir: &FsPath, folder: &Folder) -> Result<Identifie
 
 fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_code: Option<String>, kept_keys: Vec<String>, review: bool, mut keep: impl FnMut(Keep<'_>) -> Result<(), Error>) -> Result<Identified, Error> {
     let store = api.calcifer.store();
-    let logical = vault::logical(dir);
+    // Not a view whose project is locked: it would pass for a copy of it, and be given another id.
+    let logical = vault::of_a_project(dir)?;
     refuse_own_folder(&logical)?;
-    // It would pass for a copy of its own project, and be given another id.
-    if vault::in_a_view(&logical) { return Err(Error::new(Kind::NotFound, "project_gone", "Its folder moved while it was unlocked. Open it where it is now.")); }
     let encrypted = vault::encrypted(&logical);
     // An encrypted project's keybag's code: empty for one kept before codes were.
     let mut sealed = None;
@@ -2243,7 +2243,7 @@ fn create_new(api: &Api, dir: &FsPath, name: &str, starter: bool, passphrase: Op
 }
 
 fn refuse_encrypted_parent(dir: &FsPath) -> Result<(), Error> {
-    if vault::logical(dir).ancestors().any(vault::encrypted) {
+    if vault::encrypted_within(dir) {
         return Err(Error::new(Kind::Conflict, "vault_nested_project", "This folder is inside a locked project. Make the new project somewhere outside it."));
     }
     Ok(())
@@ -2273,9 +2273,8 @@ fn owning(path: &FsPath, source: bool) -> Result<PathBuf, Error> {
     let start = platform::durable::canonical(existing).map_err(|_| unavailable())?;
     let metadata=std::fs::metadata(&start).map_err(|_|unavailable())?;
     let start=if metadata.is_file() {start.parent().ok_or_else(unavailable)?.to_owned()} else if metadata.is_dir() {start} else {return Err(unavailable());};
-    for dir in start.ancestors() {
-        let logical = vault::logical(dir);
-        if logical != dir || vault::encrypted(dir) { return Ok(logical); }
+    for dir in vault::of_a_project(&start)?.ancestors() {
+        if vault::encrypted(dir) { return Ok(dir.to_owned()); }
         for marker in [project_vault::KEYBAG_FILE, db::DB, "project.canvas.yaml", "project.db.new"] {
             match std::fs::symlink_metadata(dir.join(marker)) {
                 Ok(_) if marker == project_vault::KEYBAG_FILE || marker == db::DB => return Ok(dir.to_owned()),
