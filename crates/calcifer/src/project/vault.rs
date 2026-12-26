@@ -3928,7 +3928,7 @@ fn at_work(api: &Arc<Api>, root: &FsPath) -> Option<Work> {
     if project.moving.try_lock().is_err() || project.cutting.try_lock().is_err() { return going("a move or cut", true); }
     // Now or not at all: the clock's one thread looks at every vault. A storage change's end wakes it.
     let Some(inspection) = inspection_now(root) else { return going("a storage change", true) };
-    let Ok(store) = api.projects.inspection_store(api, &project.id, &inspection) else { return going("a journal it cannot read", false) };
+    let Ok(store) = super::Projects::inspection_of(api, project.clone(), &inspection) else { return going("a journal it cannot read", false) };
     // The inspection authority can read already-accepted work even if an idle
     // deadline just expired. Public viewing admission is deliberately stricter.
     let (Ok(sent), Ok(here), Ok(unstarted)) = (store.unsettled(), store.unsettled_here(), store.unsettled_unstarted()) else {
