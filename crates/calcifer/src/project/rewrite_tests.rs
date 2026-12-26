@@ -1,16 +1,16 @@
 //! A box's prompt is what a person or an agent wrote. Its rewrite is the rewriter's: shown, never edited, and skipped when they say so (cl-1476).
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use api::{calcifer::{On, SubmitRun}, machine as v1};
+use api::{calcifer::{On, Run, SubmitRun}, error::{Error, Kind}, machine as v1};
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, host::Host, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
+    Project, apply, assets, db, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
-use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
+use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, RunRow, Task}};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -705,6 +705,15 @@ async fn sent(project: &Project, take: &str) -> folder::Pending {
     decided(project, take).await.expect("the take wasn't sent")
 }
 
+/// The rewrite `run` ends on its machine with `end`.
+fn rewrite_ends(api: &Arc<Api>, store: &super::ProjectStore, run: &RunRow, end: Result<Value, Error>) {
+    store.place(run.id.as_str(), "rental").unwrap();
+    store.mark_sent(run.id.as_str(), "rental").unwrap();
+    let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+    store.accept(run.id.as_str(), "rental", &running).unwrap();
+    api.calcifer.ended_here(&run.id, end);
+}
+
 /// Ends each rewrite that is asked for until `take` is sent.
 async fn sent_rewritten(api: &Arc<Api>, project: &Project, take: &str) -> folder::Pending {
     let store = api.projects.store(api, &project.id).await.unwrap();
@@ -714,11 +723,7 @@ async fn sent_rewritten(api: &Arc<Api>, project: &Project, take: &str) -> folder
             let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
             for run in runs.into_iter().filter(|run| run.status.is_none() && run.target.contains("prompt-enhancer")) {
                 if ended.insert(run.number) {
-                    store.place(run.id.as_str(), "rental").unwrap();
-                    store.mark_sent(run.id.as_str(), "rental").unwrap();
-                    let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
-                    store.accept(run.id.as_str(), "rental", &running).unwrap();
-                    api.calcifer.ended_here(&run.id, Ok(json!({"text": REWRITTEN})));
+                    rewrite_ends(api, &store, &run, Ok(json!({"text": REWRITTEN})));
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -790,25 +795,47 @@ fn takes_are_numbered_in_the_order_asked() {
     });
 }
 
-/// Of two boxes rendered at once, the one that takes no rewrite is sent while the other still waits for its (cl-1714).
+/// Of two boxes rendered at once, the one that takes no rewrite is sent while the other still waits for its, and says so (cl-1714). That one goes
+/// with the new words once they're made, with those typed if they can't be, and not at all if it's stopped.
 #[test]
 fn a_take_that_is_ready_waits_for_no_rewrite() {
     deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let (api, project, _) = stage(root.path()).await;
-        let nodes = json!({"shot": {TOOL: {"prompt": WORDS}, "rewriter": "qwen4"}, "plain": {TOOL: {"prompt": WORDS}, "rewriter": "off"}});
-        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
-        assert!(applied.errors.is_empty(), "{applied:?}");
-        asked(&api, &project, json!({"names": ["shot", "plain"]})).await.unwrap();
-        until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
-        let walk = project.folder.walk_now().unwrap();
-        let waits = walk.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.asset == "shot").unwrap();
-        sent_rewritten(&api, &project, &waits.key).await;
-        api.down().await.unwrap();
+        for (end, words) in [
+            (Some(Ok(json!({"text": REWRITTEN}))), Some(REWRITTEN)),
+            (Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))), Some(WORDS)),
+            (None, None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            let nodes = json!({"shot": {TOOL: {"prompt": WORDS}, "rewriter": "qwen4"}, "plain": {TOOL: {"prompt": WORDS}, "rewriter": "off"}});
+            let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+            assert!(applied.errors.is_empty(), "{applied:?}");
+            asked(&api, &project, json!({"names": ["shot", "plain"]})).await.unwrap();
+            until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
+            let says = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().map(|item| (item.name, item.rewriting)).collect::<BTreeMap<_, _>>();
+            until("said", || says() == BTreeMap::from([("plain".into(), false), ("shot".into(), true)])).await;
+
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let rewrite = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().find(|run| run.target.contains("prompt-enhancer"));
+            until("asked for", || rewrite().is_some()).await;
+            let walk = project.folder.walk_now().unwrap();
+            let waits = walk.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.asset == "shot").unwrap();
+            match end {
+                Some(end) => rewrite_ends(&api, &store, &rewrite().unwrap(), end),
+                None => drop(super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap()),
+            }
+            let went = decided(&project, &waits.key).await.map(|pending| store.run_by_number(pending.run).unwrap().unwrap());
+            let sent = went.map(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"].clone());
+            assert_eq!(sent, words.map(|words| json!(words)));
+            until("ended", || rewrite().unwrap().status.is_some()).await;
+            assert!(says().values().all(|rewriting| !rewriting));
+            api.down().await.unwrap();
+        }
     });
 }
 
-/// Runs that go to a machine together, two of which wait for their rewrites: the third goes at once, and the two go together.
+/// Runs that go to a machine at once go together. Those that wait for their rewrites hold up none that's ready: they go together after it, without one
+/// that's stopped meanwhile.
 #[test]
 fn rewritten_takes_go_together() {
     deep(async {
@@ -820,14 +847,16 @@ fn rewritten_takes_go_together() {
             held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(),
         };
         let together = Host::for_project(&api, &project.id).together(on);
-        let [ready, one, other] = [(); 3].map(|()| together.member());
-        one.awaits_rewrite();
-        other.awaits_rewrite();
-        let ready = ready.submit("ready", run.clone()).await.unwrap();
-        let (one, _) = tokio::join!(one.submit("one", run.clone()), other.submit("other", run));
+        let [first, second, third, fourth, stopped] = [(); 5].map(|()| together.member());
+        for waits in [&third, &fourth, &stopped] {
+            waits.awaits_rewrite();
+        }
+        let send = |member: Member, key: &'static str| { let run = run.clone(); async move { member.submit(key, run).await.unwrap() } };
+        let (first, _) = tokio::join!(send(first, "first"), send(second, "second"));
+        let (third, ..) = tokio::join!(send(third, "third"), send(fourth, "fourth"), async { drop(stopped) });
         let store = api.projects.store(&api, &project.id).await.unwrap();
-        let with = |id: &str| store.batched(id).unwrap().into_iter().map(|run| run.number).collect::<Vec<_>>();
-        assert_eq!((with(ready.id.as_str()), with(one.unwrap().id.as_str())), (vec![1], vec![2, 3]));
+        let with = |run: Run| store.batched(run.id.as_str()).unwrap().into_iter().map(|run| run.number).collect::<Vec<_>>();
+        assert_eq!((with(first), with(third)), (vec![1, 2], vec![3, 4]));
         api.down().await.unwrap();
     });
 }
