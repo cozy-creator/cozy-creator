@@ -245,8 +245,6 @@ pub struct Qwen2PrefixOptPolicy {
     pub kv_storage_dtype: KvStorageDType,
     /// Residency placement policy for `strassen::KvCache` (default `KvResidencyPolicy::Auto`).
     pub kv_policy: KvResidencyPolicy,
-    /// Encrypt Tier 2 ephemeral disk spills with AES-256-GCM (`aws-lc-rs`).
-    pub kv_encrypt_disk: bool,
     /// Optional pre-DiT Spatial-PCRG + 2×2 centroid pooling applied to multi-reference runs.
     pub spatial_prune: Option<SpatialRefPruneConfig>,
     /// Minimum number of reference images required before engaging `spatial_prune` (default `2`).
@@ -276,7 +274,6 @@ impl Qwen2PrefixOptPolicy {
             InferenceProfile::Exact => Self {
                 kv_storage_dtype: KvStorageDType::Bf16,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 spatial_prune: None,
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
@@ -284,7 +281,6 @@ impl Qwen2PrefixOptPolicy {
             InferenceProfile::Quality => Self {
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 spatial_prune: None,
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
@@ -292,7 +288,6 @@ impl Qwen2PrefixOptPolicy {
             InferenceProfile::Fast => Self {
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 spatial_prune: Some(SpatialRefPruneConfig::default()),
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
@@ -300,7 +295,6 @@ impl Qwen2PrefixOptPolicy {
             InferenceProfile::Aggressive => Self {
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 spatial_prune: Some(SpatialRefPruneConfig::aggressive()),
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
@@ -308,7 +302,6 @@ impl Qwen2PrefixOptPolicy {
             _ => Self {
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 spatial_prune: None,
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
@@ -608,7 +601,7 @@ async fn denoise_by_block<'r>(
         .with_seq_axis(1)
         .with_policy(policy.kv_policy)
         .with_disk_spill(true)
-        .with_encrypt_disk(policy.kv_encrypt_disk)
+        .with_encrypt_disk(true)
         .with_staging_slots(2);
     if effective_vram > 0 && policy.kv_policy == KvResidencyPolicy::Auto {
         let sample_to_q_bytes = req.weight_bytes(None, "transformer_blocks.0.attn.to_q.weight");
@@ -1247,10 +1240,10 @@ async fn run_qwen2_entrypoint<'r>(
         steps = actual_steps, refs = layout.references.len(), prefix_len = joint.prefix_len,
         whole_steps = whole,
         kv_storage = ?if whole { KvStorageDType::Bf16 } else { policy.kv_storage_dtype },
-        kv_vram_layers = kv_stats.as_ref().map_or(0, |s| s.vram_layers),
-        kv_host_layers = kv_stats.as_ref().map_or(0, |s| s.host_layers),
-        kv_disk_layers = kv_stats.as_ref().map_or(0, |s| s.disk_layers),
-        kv_prefetch_hits = kv_stats.as_ref().map_or(0, |s| s.prefetch_hits),
+        kv_vram_layers = kv_stats.as_ref().map(|s| s.vram_layers),
+        kv_host_layers = kv_stats.as_ref().map(|s| s.host_layers),
+        kv_disk_layers = kv_stats.as_ref().map(|s| s.disk_layers),
+        kv_prefetch_hits = kv_stats.as_ref().map(|s| s.prefetch_hits),
         spatial_refs_compressed = spatial_stats.refs_compressed,
         spatial_tokens_before = spatial_stats.tokens_before,
         spatial_tokens_after = spatial_stats.tokens_after,
@@ -2618,8 +2611,7 @@ mod tests {
         let run_case = |host: &mut HostAuthorSession,
                         by_block: bool,
                         storage: KvStorageDType,
-                        kv_policy: KvResidencyPolicy,
-                        encrypt_disk: bool|
+                        kv_policy: KvResidencyPolicy|
          -> (Vec<f32>, KvCacheStats) {
             let tmp = tempfile::tempdir().unwrap();
             let mut harness = LocalRunHarness::new();
@@ -2631,7 +2623,6 @@ mod tests {
             let policy = Qwen2PrefixOptPolicy {
                 kv_storage_dtype: storage,
                 kv_policy,
-                kv_encrypt_disk: encrypt_disk,
                 spatial_prune: None,
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
@@ -2677,11 +2668,11 @@ mod tests {
         };
 
         let (bf16_vram, st_bf16_vram) =
-            run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false);
+            run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram);
         let (bf16_host, st_bf16_host) =
-            run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceHost, false);
+            run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceHost);
         let (bf16_disk, st_bf16_disk) =
-            run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceDisk, true);
+            run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceDisk);
         assert_eq!(st_bf16_vram.vram_layers, 2);
         assert_eq!(st_bf16_host.host_layers, 2);
         assert_eq!(st_bf16_disk.disk_layers, 2);
@@ -2690,15 +2681,15 @@ mod tests {
         assert_eq!(bf16_vram, bf16_host, "BF16 Tier 1 Host must be bit-exact to Tier 0 VRAM");
         assert_eq!(bf16_vram, bf16_disk, "BF16 Tier 2 Disk must be bit-exact to Tier 0 VRAM");
         // The policy is for what the card can't hold.
-        let (whole, _) = run_case(&mut host, false, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true);
+        let (whole, _) = run_case(&mut host, false, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk);
         assert_eq!(bf16_vram, whole, "block by block is the same computation");
 
         let (fp8_vram, st_fp8_vram) =
-            run_case(&mut host, true, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false);
+            run_case(&mut host, true, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram);
         let (fp8_host, st_fp8_host) =
-            run_case(&mut host, true, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false);
+            run_case(&mut host, true, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost);
         let (fp8_disk, st_fp8_disk) =
-            run_case(&mut host, true, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true);
+            run_case(&mut host, true, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk);
         assert_eq!(st_fp8_vram.vram_layers, 2);
         assert_eq!(st_fp8_host.host_layers, 2);
         assert_eq!(st_fp8_disk.disk_layers, 2);

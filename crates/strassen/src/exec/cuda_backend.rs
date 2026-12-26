@@ -1491,9 +1491,9 @@ pub struct LiveExecBackend {
     /// Handle IDs of active `ExecInput::DeviceDirect` inputs for the current graph step so
     /// `enforce_persistent_host_ram_tier` never evicts an in-place mutated state buffer mid-step.
     active_direct_input_ids: BTreeSet<u64>,
-    /// The step's inputs that travel with a block ([`OpGraph::travels`]), and whether each is on the card for all of it.
-    travelling: BTreeMap<ValId, (DeviceTensorId, bool)>,
-    /// Where the CPU's slots have those that aren't.
+    /// The inputs that this run, or the last one, reads in place, if its plans leave room for them.
+    in_place: BTreeMap<ValId, (DeviceTensorId, Lies)>,
+    /// Where the CPU's slots have those that lie in RAM.
     cpu_slot_inputs: BTreeMap<ValId, (SlotRef, usize)>,
     /// RAM for the outputs that travel with a block that is copied in for the run.
     outputs_in_ram: BTreeMap<ValId, RamForTensor>,
@@ -1559,7 +1559,7 @@ impl LiveExecBackend {
             cpu_arena: Vec::new(),
             cpu_prepared_outputs: BTreeMap::new(),
             leaving: BTreeMap::new(),
-            travelling: BTreeMap::new(),
+            in_place: BTreeMap::new(),
             cpu_slot_inputs: BTreeMap::new(),
             outputs_in_ram: BTreeMap::new(),
             cpu_pinned: PinnedWeightCache::new(),
@@ -2018,32 +2018,37 @@ impl LiveExecBackend {
         done.map_err(|err: ExecError| err.measured_by(self))
     }
 
-    /// What travels with blocks that are copied in goes to RAM before the run takes memory.
-    fn travelling_inputs_leave(&mut self) -> Result<(), ExecError> {
-        let travelling = std::mem::take(&mut self.travelling);
-        let leave = travelling.values().filter(|(_, stays)| !stays).map(|(tensor, _)| tensor);
-        let done = self.move_all_to_host(leave, &mut 0);
-        self.travelling = travelling;
-        done
+    /// What travels with blocks that are copied in goes to RAM before the run takes memory. Nothing does if there's no
+    /// room for all of it and for the `made` bytes of outputs that go there.
+    fn travelling_inputs_leave(&mut self, made: u64) -> Result<(), ExecError> {
+        let mut leave = BTreeMap::new();
+        for (tensor, lies) in self.in_place.values() {
+            if *lies == Lies::InRam && !self.tensor_store.is_in_host_ram_tier(tensor)? {
+                leave.insert(tensor.id(), tensor.clone());
+            }
+        }
+        let bytes = leave.values().map(DeviceTensorId::byte_len).sum::<u64>().saturating_add(made);
+        self.tensor_store.has_ram_for(bytes).map_err(|err| err.measured_by(self))?;
+        self.move_all_to_host(leave.values(), &mut 0)
     }
 
-    /// The bytes of the travelling inputs that are on the card for the whole run, and in RAM just now (`in_ram`) or not.
-    fn staying_input_bytes(&self, in_ram: bool) -> u64 {
-        let stay = self.travelling.values().filter(|(_, stays)| *stays).map(|(tensor, _)| tensor);
-        let stay = stay.filter(|tensor| self.tensor_store.is_in_host_ram_tier(tensor).is_ok_and(|away| away == in_ram));
-        stay.map(|tensor| (tensor.id(), tensor.byte_len())).collect::<BTreeMap<_, _>>().into_values().sum()
+    /// The bytes of the inputs read in place that lie as `lies` says, and are in RAM just now (`in_ram`) or not.
+    fn bytes_in_place(&self, lies: impl Fn(Lies) -> bool, in_ram: bool) -> u64 {
+        let there = self.in_place.values().filter(|(_, at)| lies(*at)).map(|(tensor, _)| tensor);
+        let there = there.filter(|tensor| self.tensor_store.is_in_host_ram_tier(tensor).is_ok_and(|away| away == in_ram));
+        there.map(|tensor| (tensor.id(), tensor.byte_len())).collect::<BTreeMap<_, _>>().into_values().sum()
     }
 
-    /// Those come back to the card once the run has its other memory.
+    /// Those that are on the card for the whole run come back once it has its other memory.
     fn staying_inputs_return(&mut self) -> Result<(), ExecError> {
-        let stay = self.travelling.values().filter(|(_, stays)| *stays).map(|(tensor, _)| tensor.clone());
+        let stay = self.in_place.values().filter(|(_, lies)| *lies != Lies::InRam).map(|(tensor, _)| tensor.clone());
         for tensor in stay.collect::<Vec<_>>() {
             if !self.tensor_store.is_in_host_ram_tier(&tensor)? {
                 continue;
             }
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
-                let left = self.staying_input_bytes(true);
+                let left = self.bytes_in_place(|lies| lies != Lies::InRam, true);
                 let failed = |e| map_strassen_err("staying_inputs_return", left, e);
                 let cuda = self.engine.cuda_inner().map_err(failed)?;
                 let (bytes, stream) = (tensor.byte_len().max(256) as usize, cuda.compute_stream());
@@ -2058,9 +2063,12 @@ impl LiveExecBackend {
         Ok(())
     }
 
-    /// What tensors take on the card beside a plan, whose own peak has what travels with its blocks.
+    /// What tensors take on the card beside the plan of this run, or of the last one, whose own peak has what travels
+    /// with its blocks.
     fn tensors_beside_plan(&self) -> u64 {
-        self.tensor_store.resident_tensor_bytes().saturating_sub(self.staying_input_bytes(false))
+        let on_card = self.tensor_store.resident_tensor_bytes();
+        let returning = self.bytes_in_place(|lies| lies == Lies::Beside, true);
+        on_card.saturating_add(returning).saturating_sub(self.bytes_in_place(|lies| lies == Lies::WithBlock, false))
     }
 
     /// The CPU's kernels read nothing but the arena. What a node reads elsewhere is copied behind it for that node.
@@ -2069,7 +2077,7 @@ impl LiveExecBackend {
         for (val, slice) in read.iter_mut().filter(|(_, slice)| slice.is_outside()) {
             let val = &*val;
             let away = |detail: &str| ExecError::Backend { context: format!("input {val}"), detail: detail.to_owned() };
-            let (tensor, _) = self.travelling.get(val).ok_or_else(|| away("only a GPU's kernels read it in place"))?;
+            let (tensor, _) = self.in_place.get(val).ok_or_else(|| away("only a GPU's kernels read it in place"))?;
             let bytes = match self.cpu_slot_inputs.get(val) {
                 Some((slot, at)) => {
                     let staged = self.cpu_staged.get(&slot.slot).filter(|staged| staged.generation == slot.generation);
@@ -2981,7 +2989,7 @@ impl LiveExecBackend {
                 ExecInput::Host(_) | ExecInput::Device(_) => None,
             })
             .collect();
-        self.travelling = travelling(graph, plan, inputs);
+        self.in_place = read_in_place(graph, plan, inputs);
         self.signs_after.clone_from(&plan.signs.after);
         let done = self.dispatch_bound_plan(
             graph,
@@ -2999,7 +3007,6 @@ impl LiveExecBackend {
             Ok(done)
         });
         self.active_direct_input_ids.clear();
-        self.travelling.clear();
         self.outputs_in_ram.clear();
         self.work_since_sign = plan.signs.since(self.work_since_sign);
         if done.is_ok() && self.work_since_sign >= WORK_PER_SIGN {
@@ -3052,7 +3059,8 @@ impl LiveExecBackend {
         } else {
             None
         };
-        self.travelling_inputs_leave()?;
+        let to_ram = output_bindings.iter().filter(|&(val, to)| *to == ExecOutputBinding::Device && plan.away(graph, *val));
+        self.travelling_inputs_leave(to_ram.map(|(val, _)| plan.arena.value_slices[val].len).sum())?;
         let resolved_rank = self.resolve_ulysses_topology(graph)?;
         let has_distributed_ulysses = resolved_rank.is_distributed()
             && (graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops());
@@ -9726,8 +9734,8 @@ impl ExecBackend for LiveExecBackend {
         inputs: &[(ValId, u64)],
         _bytes: u64,
     ) -> Result<(), ExecError> {
-        let tensor_of = |travelling: &BTreeMap<ValId, (DeviceTensorId, bool)>, val: &ValId| {
-            travelling.get(val).map(|(tensor, _)| tensor.clone()).ok_or(ExecError::MissingInput(*val))
+        let tensor_of = |in_place: &BTreeMap<ValId, (DeviceTensorId, Lies)>, val: &ValId| {
+            in_place.get(val).map(|(tensor, _)| tensor.clone()).ok_or(ExecError::MissingInput(*val))
         };
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -9805,7 +9813,7 @@ impl ExecBackend for LiveExecBackend {
                     total_bytes = total_bytes.saturating_add(len as u64);
                 }
                 for (val, bytes) in inputs {
-                    let tensor = tensor_of(&self.travelling, val)?;
+                    let tensor = tensor_of(&self.in_place, val)?;
                     let len = *bytes as usize;
                     let Some(held) = self.tensor_store.read_host_ram_tier(&tensor, tensor.desc())? else {
                         // On the card for another block that stays.
@@ -9861,7 +9869,7 @@ impl ExecBackend for LiveExecBackend {
         }
         let mut held_in_ram = Vec::with_capacity(inputs.len());
         for (val, _) in inputs {
-            let tensor = tensor_of(&self.travelling, val)?;
+            let tensor = tensor_of(&self.in_place, val)?;
             if let Some(held) = self.tensor_store.read_host_ram_tier(&tensor, tensor.desc())? {
                 total_bytes = total_bytes.saturating_add(held.len() as u64);
                 held_in_ram.push((*val, held));
@@ -10374,7 +10382,7 @@ impl ExecBackend for LiveExecBackend {
         expected_desc: &TensorDesc,
         handle: &DeviceTensorId,
     ) -> Result<(), ExecError> {
-        if let Some((tensor, _)) = self.travelling.get(&val_id)
+        if let Some((tensor, _)) = self.in_place.get(&val_id)
             && (!self.engine.is_cuda() || self.tensor_store.is_in_host_ram_tier(tensor)?)
         {
             // Its block's slot will have it. On the CPU, each node that reads it looks for it.
@@ -11126,20 +11134,41 @@ impl LiveExecBackend {
     }
 }
 
-/// The inputs that travel with blocks, each with whether it's on the card for the whole run: its block stays, or that of
-/// another input with the same tensor.
-fn travelling(
+/// Where a run finds a tensor that it reads in place. If it's several inputs, the last of these that one of them asks for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lies {
+    /// Its block's slot gets it from there.
+    InRam,
+    /// On the card for the whole run, beside the plan.
+    Beside,
+    /// On the card for the whole run, with its block, in the peak of the plan.
+    WithBlock,
+}
+
+/// The inputs that a run of `graph` reads in place, if its plans leave room for them.
+fn read_in_place(
     graph: &OpGraph,
     plan: &CompiledPlan,
     inputs: &BTreeMap<ValId, ExecInput<'_>>,
-) -> BTreeMap<ValId, (DeviceTensorId, bool)> {
-    let bound = graph.travels.keys().filter_map(|val| match inputs.get(val) {
+) -> BTreeMap<ValId, (DeviceTensorId, Lies)> {
+    if graph.travels.is_empty() && graph.beside == 0 {
+        return BTreeMap::new();
+    }
+    let bound = graph.in_place.iter().filter_map(|val| match inputs.get(val) {
         Some(ExecInput::DeviceDirect(tensor)) => Some((*val, tensor)),
         _ => None,
     });
-    let stay: BTreeSet<u64> =
-        bound.clone().filter(|&(val, _)| !plan.away(graph, val)).map(|(_, tensor)| tensor.id()).collect();
-    bound.map(|(val, tensor)| (val, (tensor.clone(), stay.contains(&tensor.id())))).collect()
+    let mut lies = BTreeMap::new();
+    for (val, tensor) in bound.clone() {
+        let asked = match graph.travels.get(&val) {
+            Some(&at) if plan.streams(at) => Lies::InRam,
+            Some(_) => Lies::WithBlock,
+            None => Lies::Beside,
+        };
+        let at = lies.entry(tensor.id()).or_insert(asked);
+        *at = asked.max(*at);
+    }
+    bound.map(|(val, tensor)| (val, (tensor.clone(), lies[&tensor.id()]))).collect()
 }
 
 fn slice_bounds(slice: &ArenaSlice, ctx: &str) -> Result<(usize, usize), ExecError> {
@@ -12523,7 +12552,7 @@ impl LiveExecBackend {
 
         let usable_limit = self.memory_limit();
         let tensor_bytes = self.tensor_store.resident_tensor_bytes().saturating_add(self.uncounted_bytes());
-        let tensor_bytes = tensor_bytes.saturating_add(self.staying_input_bytes(true));
+        let tensor_bytes = tensor_bytes.saturating_add(self.bytes_in_place(|lies| lies != Lies::InRam, true));
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
         state.prepared_outputs.clear();
         let mut exec_layout_changed = false;

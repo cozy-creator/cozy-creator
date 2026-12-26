@@ -3633,6 +3633,16 @@ impl OpGraph {
     /// See [`Self::travels`] and [`Self::beside`].
     pub fn with_room_beside(mut self) -> Self {
         self.travels = self.of_one_block(self.in_place.union(&self.leaving).copied().collect());
+        self.with_the_rest_beside()
+    }
+
+    /// This graph with nothing in [`Self::travels`]: all of it is on the card for the whole run.
+    pub(crate) fn with_all_beside(mut self) -> Self {
+        self.travels.clear();
+        self.with_the_rest_beside()
+    }
+
+    fn with_the_rest_beside(mut self) -> Self {
         let held = self.in_place.union(&self.leaving).filter(|val| !self.travels.contains_key(*val));
         let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
         self.beside = taken.sum();

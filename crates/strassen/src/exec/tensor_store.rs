@@ -863,6 +863,11 @@ impl DeviceTensorStore {
         self.insert_in_ram(desc, RamForTensor { bytes, reserved })
     }
 
+    /// Refuses `bytes` that RAM has no room for, like [`Self::ram_for`], and takes none.
+    pub(crate) fn has_ram_for(&self, bytes: u64) -> Result<(), ExecError> {
+        self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, "what_travels_with_blocks").map(drop)
+    }
+
     /// RAM for a tensor of `len` bytes that is still to be made.
     pub(crate) fn ram_for(&self, len: usize) -> Result<RamForTensor, ExecError> {
         let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "ram_for_output")?;

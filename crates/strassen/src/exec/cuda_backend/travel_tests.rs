@@ -1,17 +1,18 @@
 //! What only one block reads or leaves goes where its weights go ([`OpGraph::travels`]).
 use super::*;
 use crate::SmArch;
+use crate::author::{AuthorSession, OperationId, RequestSpec};
 use crate::exec::check::{CheckError, verify_schedule};
 use crate::exec::graph::{GraphBuilder, PrecisionReq};
-use crate::exec::{HardwareBudget, compile_plan_ladder};
+use crate::exec::{HardwareBudget, OomStepDownRunner, PlanLadder, compile_plan_ladder};
 
 const BLOCKS: usize = 5;
 const DIM: usize = 64;
 const ROW: u64 = 4 * DIM as u64;
 const WEIGHT: u64 = ROW * DIM as u64;
 
-/// Blocks that each read a tensor of their own and leave one, without and with `travels`.
-fn graphs() -> [OpGraph; 2] {
+/// Blocks of `model`'s that each read a tensor of their own and leave one, without and with `travels`.
+fn graphs(model: &str) -> [OpGraph; 2] {
     let desc = TensorDesc::contiguous([1, DIM], DType::F32);
     let mut gb = GraphBuilder::new();
     let mut h = gb.input("x", desc.clone());
@@ -23,7 +24,7 @@ fn graphs() -> [OpGraph; 2] {
     let mut made = BTreeSet::new();
     for (i, &kept) in kept.iter().enumerate() {
         let block = gb.block_enter(format!("block{i}"));
-        let weight = WeightRef::new("model", format!("{i}"), WEIGHT, WeightEncoding::F32);
+        let weight = WeightRef::new(model, format!("{i}"), WEIGHT, WeightEncoding::F32);
         let projected = gb.linear(format!("linear{i}"), h, DIM, DIM, weight, None, PrecisionReq::strict_f32());
         h = add(&mut gb, format!("h{i}"), projected, kept);
         made.insert(add(&mut gb, format!("made{i}"), h, h));
@@ -37,29 +38,50 @@ fn graphs() -> [OpGraph; 2] {
     [plain, travels]
 }
 
-/// From all blocks on the card to one slot for all.
-fn plans(graph: &OpGraph) -> Vec<CompiledPlan> {
-    let budget = HardwareBudget {
-        usable_vram_bytes: 64 << 20,
+fn budget(card_mib: u64) -> HardwareBudget {
+    HardwareBudget {
+        usable_vram_bytes: card_mib << 20,
         vram_cap_bytes: None,
         pcie_h2d_gbps: 25.0,
         steps: 1,
         block_compute_ms_hint: 1.0,
-    };
-    let ladder = compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).unwrap();
-    ladder.plans().unwrap().into_iter().cloned().collect()
+    }
+}
+
+fn ladder(graph: &OpGraph) -> PlanLadder {
+    compile_plan_ladder(graph, ExecTarget::CpuRef, &budget(64)).unwrap()
+}
+
+/// From all blocks on the card to one slot for all.
+fn plans(graph: &OpGraph) -> Vec<CompiledPlan> {
+    ladder(graph).plans().unwrap().into_iter().cloned().collect()
 }
 
 fn backend() -> (LiveExecBackend, Vec<DeviceTensorId>) {
     let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let inputs = fill(&mut be);
+    (be, inputs)
+}
+
+/// The weights of "model" and the graphs' inputs.
+fn fill(be: &mut LiveExecBackend) -> Vec<DeviceTensorId> {
     for i in 0..BLOCKS {
         let weight: Vec<f32> = (0..DIM * DIM).map(|at| ((at * 7 + i) % 11) as f32 / 64.0).collect();
         be.insert_weight_f32("model", format!("{i}"), &weight);
     }
     let row = |i: usize| (0..DIM).flat_map(|at| ((i * at) as f32 / 8.0).to_le_bytes()).collect::<Vec<u8>>();
     let desc = TensorDesc::contiguous([1, DIM], DType::F32);
-    let inputs = (0..=BLOCKS).map(|i| be.import_tensor(desc.clone(), &row(i + 1)).unwrap()).collect();
-    (be, inputs)
+    (0..=BLOCKS).map(|i| be.import_tensor(desc.clone(), &row(i + 1)).unwrap()).collect()
+}
+
+type Bindings<'a> = (BTreeMap<ValId, ExecInput<'a>>, BTreeMap<ValId, ExecOutputBinding>);
+
+fn bindings<'a>(graph: &OpGraph, inputs: &[DeviceTensorId]) -> Bindings<'a> {
+    let bound = graph.inputs.iter().zip(inputs).map(|(&val, tensor)| match graph.in_place.contains(&val) {
+        true => (val, ExecInput::DeviceDirect(tensor.clone())),
+        false => (val, ExecInput::Device(tensor.clone())),
+    });
+    (bound.collect(), graph.outputs.iter().map(|&out| (out, ExecOutputBinding::Device)).collect())
 }
 
 fn run(
@@ -68,19 +90,15 @@ fn run(
     plan: &CompiledPlan,
     inputs: &[DeviceTensorId],
 ) -> Result<Vec<DeviceTensorId>, ExecError> {
-    let bound = graph.inputs.iter().zip(inputs).map(|(&val, tensor)| match graph.in_place.contains(&val) {
-        true => (val, ExecInput::DeviceDirect(tensor.clone())),
-        false => (val, ExecInput::Device(tensor.clone())),
-    });
-    let device = graph.outputs.iter().map(|&out| (out, ExecOutputBinding::Device)).collect();
-    let ran = be.execute_bound_plan(graph, plan, &bound.collect(), &device, true, false)?;
+    let (bound, device) = bindings(graph, inputs);
+    let ran = be.execute_bound_plan(graph, plan, &bound, &device, true, false)?;
     assert_eq!(ran.allocations_during_run, 0);
     Ok(graph.outputs.iter().map(|out| ran.device_outputs[out].clone()).collect())
 }
 
 #[test]
 fn a_blocks_inputs_and_outputs_go_where_its_weights_go() {
-    let [plain, graph] = graphs();
+    let [plain, graph] = graphs("model");
     let (mut be, inputs) = backend();
     let read = |be: &mut LiveExecBackend, tensors: &[DeviceTensorId]| {
         tensors.iter().map(|tensor| be.readback_device_tensor(tensor).unwrap()).collect::<Vec<_>>()
@@ -109,7 +127,7 @@ fn a_blocks_inputs_and_outputs_go_where_its_weights_go() {
 
 #[test]
 fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
-    let [_, graph] = graphs();
+    let [_, graph] = graphs("model");
     let (mut be, inputs) = backend();
     let plan = plans(&graph).pop().unwrap();
     let want = {
@@ -120,15 +138,76 @@ fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
     let (mut be, inputs) = backend();
     be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit((BLOCKS + 2) * ROW as usize));
     let refused = run(&mut be, &graph, &plan, &inputs).unwrap_err();
-    assert!(matches!(refused, ExecError::OutOfMemory { .. }), "{refused:?}");
+    assert!(refused.lacks_ram(), "{refused:?}");
+    assert_eq!(be.stats().host_ram_tier_bytes, 0, "nothing moves for a run that can't be");
     be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(2 * BLOCKS * ROW as usize));
     let made = run(&mut be, &graph, &plan, &inputs).unwrap();
     assert_eq!(be.readback_device_tensor(&made[BLOCKS]).unwrap(), want);
 }
 
+/// Fails if such a step ends, or takes a smaller plan, which needs more RAM still.
+#[test]
+fn without_that_ram_a_step_keeps_all_of_it_on_the_card_if_it_can() {
+    let [_, graph] = graphs("model");
+    let rows = |rows: usize| varena::PinnedHostBudget::with_limit(rows * ROW as usize);
+    // One block stays in 11 MiB. Beside the plans of a larger one there's room for all rows.
+    let session = |card_mib: u64, ram| {
+        let spec = RequestSpec::new(1, OperationId::new("test", "travel"), budget(card_mib));
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+        let inputs = fill(session.backend_mut());
+        session.backend_mut().config_mut().oom_limit_bytes = Some(11 << 20);
+        session.backend_mut().set_host_ram_tier_budget(ram);
+        (session, inputs)
+    };
+    let step = |session: &mut AuthorSession, inputs: &[DeviceTensorId]| {
+        let (bound, device) = bindings(&graph, inputs);
+        let (ran, receipt) = session.execute_graph_with_bindings(&graph, &bound, &device)?;
+        assert_eq!(receipt.step_downs, 0);
+        let mut read = |out: &ValId| session.backend_mut().readback_device_tensor(&ran.device_outputs[out]).unwrap();
+        let made: Vec<Vec<u8>> = graph.outputs.iter().map(&mut read).collect();
+        Ok::<_, crate::author::AuthorError>((made, session.stats().host_ram_tier_bytes / ROW))
+    };
+    let (mut roomy, inputs) = session(64, rows(2 * BLOCKS));
+    let (want, away) = step(&mut roomy, &inputs).unwrap();
+    assert!(away > 0 && away % 2 == 0, "{away}");
+
+    let (mut short, its_inputs) = session(64, rows(1));
+    for _ in 0..2 {
+        assert_eq!(step(&mut short, &its_inputs).unwrap(), (want.clone(), 0));
+    }
+    // Those that were in RAM by then come back. What the first step made stays there.
+    roomy.backend_mut().set_host_ram_tier_budget(rows(0));
+    assert_eq!(step(&mut roomy, &inputs).unwrap(), (want, away / 2));
+
+    let (mut small, its_inputs) = session(16, rows(1));
+    let refused = step(&mut small, &its_inputs).unwrap_err();
+    assert!(refused.lacks_room_on_card() && matches!(&refused, crate::author::AuthorError::Exec(err) if err.lacks_ram()), "{refused:?}");
+}
+
+/// Fails if what the plan counts already is counted beside it too: then no weight seems to help.
+#[test]
+fn idle_weights_leave_before_blocks_whose_inputs_are_on_the_card() {
+    let ([idle, _], [_, graph]) = (graphs("idle"), graphs("model"));
+    let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+    be.set_retain_pinned_within_budget(true);
+    let inputs = fill(&mut be);
+    (0..BLOCKS).for_each(|i| be.insert_weight_f32("idle", format!("{i}"), &vec![1.0; DIM * DIM]));
+    for made in run(&mut be, &idle, &plans(&idle)[0], &inputs).unwrap() {
+        be.release_tensor(&made).unwrap();
+    }
+    // Room for the largest plan, the input that goes with no block, and the output of the last one.
+    let ladder = ladder(&graph);
+    be.config.oom_limit_bytes = Some(ladder.peak(0) + 2 * ROW);
+    be.inject_oom_once_at_node = Some(graph.blocks[2].enter_node);
+    let (bound, device) = bindings(&graph, &inputs);
+    let (_, receipt) = OomStepDownRunner::new().run_bound(&graph, &ladder, &mut be, &bound, &device).unwrap();
+    assert_eq!(receipt.winning_tier_index, 0);
+    assert!(be.resident_pinned_weight_count() < 2 * BLOCKS);
+}
+
 #[test]
 fn a_schedule_is_refused_that_reads_an_input_before_or_after_its_slot_has_it() {
-    let [_, graph] = graphs();
+    let [_, graph] = graphs("model");
     let plan = plans(&graph).pop().unwrap();
     verify_schedule(&graph, &plan).unwrap();
     let refused = |change: &dyn Fn(&mut Vec<ScheduleOp>)| {
