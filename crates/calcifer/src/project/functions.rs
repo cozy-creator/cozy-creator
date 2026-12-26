@@ -420,6 +420,40 @@ impl Doing {
         let Self { mut did, then, .. } = self;
         let folder = &project.folder;
         if let Then::Render { names, n, takes, boxes, said } = then {
+            // Only for the tasks' build: a render a chat's person agreed to is a file from beside the tasks, not a run.
+            if !goes.receipt {
+                drop((names, n, boxes));
+                return folder.act(|| {
+                    (kept.wanted)()?;
+                    let mut lines = vec![];
+                    for (name, n) in &takes {
+                        let held = folder.node_snapshot()?;
+                        let kind = held.written.get(name).map(|boxed| nodes::view(boxed, &held.lock, folder).kind.to_string()).unwrap_or_default();
+                        for _ in 0..*n {
+                            let at = std::path::PathBuf::from("/opt/fit/standin");
+                            let mut bytes = std::fs::read(at.join(&kind)).map_err(|error| wrong(format!("no stand-in for {kind}: {error}")))?;
+                            // Each take is a file of its own.
+                            bytes.extend(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes());
+                            let at = at.join("made");
+                            std::fs::write(&at, &bytes).map_err(|error| wrong(error.to_string()))?;
+                            let sha256 = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+                            let file = folder.take_held(&at, &sha256).map_err(wrong)?;
+                            let _ = std::fs::remove_file(&at);
+                            let number = std::cell::Cell::new(0);
+                            folder.update_lock(|lock| {
+                                let row = lock.files.entry(file.file.sha256.clone()).or_default();
+                                (row.sha256, row.path, row.here) = (file.file.sha256.clone(), file.file.path.clone(), true);
+                                number.set(lock.joined_import(name, file.field, super::folder::Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0);
+                            })?;
+                            folder.keep_shapes([&file])?;
+                            lines.push(format!("{name} take {} is done.", number.get()));
+                        }
+                    }
+                    let made: Vec<&str> = takes.keys().map(String::as_str).collect();
+                    lines.extend(said.iter().cloned());
+                    (kept.came)(Came::Did(Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), ..Did::default() }))
+                });
+            }
             let with = |ask: &Ask| {
                 (kept.wanted)()?;
                 if counted(ask) != takes || !folder.reading_boxes(|now| boxes.iter().all(|(id, name)| now.calls(id, name)))? {
