@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+use platform::durable::views::Behind;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -541,6 +542,7 @@ impl Provider {
             control,
             detached: false,
             retired: false,
+            behind: None,
         };
         let mut output = mounted
             .child
@@ -607,6 +609,7 @@ impl Provider {
             )?;
             mounted.state = state;
             mounted.helpers = helpers;
+            mounted.behind = Some(Behind::new(view, backing));
             return Ok(mounted);
         }
         Err(Error::NotReady)
@@ -687,6 +690,7 @@ impl Provider {
             "the adopted filesystem has no verified provider identity",
         )?;
         let mounted = Mounted {
+            behind: Some(Behind::new(&adopted.view, &adopted.backing)),
             provider: self.clone(),
             view: adopted.view,
             child: None,
@@ -796,6 +800,8 @@ pub struct Mounted {
     control: Option<detached::DetachedControl>,
     detached: bool,
     retired: bool,
+    /// Tells `platform::durable` where the encrypted files are, for as long as the view may be read.
+    behind: Option<Behind>,
 }
 
 /// Whether what serves a view is held up in the kernel, as by a slow disk: until that's over it can't end, not even if killed.

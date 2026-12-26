@@ -25,7 +25,8 @@ pub(crate) mod start_tests;
 #[path = "vault_index_tests.rs"]
 mod index_tests;
 
-pub(super) use platform::durable::torn::BACKING;
+/// An encrypted project's files as they are on the disk, in its folder.
+pub(super) const BACKING: &str = "project.vault.data";
 const RUNTIME_DIR: &str = ".vault-runtime";
 const RUNTIME_MARKER: &[u8] = b"cozy-project-mount-runtime/1\n";
 const TRANSITION_RECEIPT: &str = ".vault-transition.json";
