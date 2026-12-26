@@ -275,13 +275,6 @@ impl Look {
         u64::try_from(self.outside).is_ok_and(|outside| outside < varena::ledger::host::LAST_ROOM)
     }
 
-    /// Whether what runs still has to answer what it was asked at `then`. Else it's asked anew: some came back, other calls run, or
-    /// only now does it have to give what makes it slow. With hardly any left nothing puts its end off.
-    fn goes_on(&self, then: &Look) -> bool {
-        let same = self.held + CAME_BACK > then.held && self.calls == then.calls;
-        !self.can_wait() || same && (self.needed() == 0 || then.needed() > 0)
-    }
-
     /// Whether that still leaves the time for a step to end.
     pub(crate) fn can_wait(&self) -> bool {
         u64::try_from(self.outside).is_ok_and(|outside| outside >= varena::ledger::host::LAST_ROOM / 2)
@@ -303,9 +296,9 @@ struct Shortage {
     told: bool,
     /// When what runs was asked for RAM, or there was nothing to ask, and how the look was that led to it.
     asked: Option<(Instant, Look)>,
-    /// Runs were stopped, and wait until others have what they need.
+    /// Runs were stopped for it, and wait until it is over.
     stopped: bool,
-    /// They have, and the runs can go on.
+    /// They can go on: one that stopped them is over.
     over: bool,
 }
 
@@ -393,18 +386,15 @@ impl Host {
                 // Held while it reads: a look begun before something went is over before [`Host::went`] forgets it.
                 let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
                 let look = read();
-                // What was stopped doesn't wait for the whole reserve, which a small computer may never have free. Models take only
-                // what is beyond it anyway.
-                if known.stopped && look.needed() == 0 {
-                    (known.stopped, known.over) = (false, true);
-                }
                 if look.room() >= 0 {
-                    *known = Shortage { over: known.over, ..Default::default() };
+                    *known = Shortage { over: known.stopped || known.over, ..Default::default() };
+                    if known.over {
+                        signal.set();
+                    }
                 } else {
-                    known.asked = known.asked.filter(|(_, then)| look.goes_on(then));
+                    // Some came back, or other calls run now: they are asked anew.
+                    known.asked = known.asked.filter(|(_, then)| look.held + CAME_BACK > then.held && look.calls == then.calls);
                     known.look = look;
-                }
-                if look.room() < 0 || known.over {
                     signal.set();
                 }
                 next = look.next(known.stopped);
@@ -469,7 +459,7 @@ impl Host {
         self.shortage.lock().unwrap_or_else(PoisonError::into_inner).stopped
     }
 
-    /// Whether stopped runs can go on, told once.
+    /// Whether a shortage that stopped runs is over, told once.
     pub(crate) fn is_over(&self) -> bool {
         std::mem::take(&mut self.shortage.lock().unwrap_or_else(PoisonError::into_inner).over)
     }
@@ -600,23 +590,6 @@ mod tests {
         drop(events);
         host.stop();
         assert_eq!(*holders.lock().unwrap(), [8 * GIB]);
-    }
-
-    /// An ask that was only for what costs little says nothing of one that makes a run slow.
-    #[test]
-    fn a_run_is_asked_anew_unless_hardly_any_ram_is_left() {
-        let look = |mib: i64, held, calls| Look { outside: mib << 20, reserve: 4 << 30, held: held << 30, calls, ..Default::default() };
-        let first = look(3000, 10, 1);
-        for (now, then, goes_on) in [
-            (look(2100, 10, 1), first, true),
-            (look(2000, 10, 1), first, false),
-            (look(900, 10, 1), look(2000, 10, 1), true),
-            (look(900, 9, 1), look(2000, 10, 1), false),
-            (look(900, 10, 2), look(2000, 10, 1), false),
-            (look(500, 9, 2), first, true),
-        ] {
-            assert_eq!(now.goes_on(&then), goes_on, "{now:?} after {then:?}");
-        }
     }
 
     #[test]
