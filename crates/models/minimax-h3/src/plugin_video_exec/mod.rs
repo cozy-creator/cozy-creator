@@ -2067,12 +2067,9 @@ async fn decode_and_mux_h3_video_audio(
 
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
-        .with_metadata_tag("title", "cozy-runtime minimax-h3")
-        .with_preset("ultrafast");
+        .with_metadata_tag("title", "cozy-runtime minimax-h3");
     mp4_cfg.fps = H3_FPS;
-    if post_meta.splice.is_some() {
-        mp4_cfg = mp4_cfg.for_splicing();
-    }
+    mp4_cfg = if post_meta.splice.is_some() { mp4_cfg.for_splicing() } else { mp4_cfg.for_keeping() };
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
     let audio_slice: Option<(&[f32], &[f32])> = generated_audio.as_ref().map(|(audio_left, audio_right)| {
@@ -2135,6 +2132,9 @@ async fn decode_and_mux_h3_video_audio(
             let path = work_dir.join("minimax-h3-spliced.mp4");
             let spliced = splice_video(source, &prepared_mp4_path, &path, at)
                 .map_err(|e| invalid_op("splice_video", e))?;
+            if let Some(why) = spliced.encoded_again {
+                tracing::warn!("all of the film was encoded again to put a part behind it: {why}");
+            }
             (path, spliced.video, spliced.seams)
         }
         None => {
