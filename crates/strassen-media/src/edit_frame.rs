@@ -668,10 +668,17 @@ fn plan_edit_frame_op(
 
 /// Where the source goes on one axis of the canvas, at scale `s`: `(crop_start, crop_len, dst_start, dst_len)`. What the canvas has more or
 /// less than the frame goes to the sides that are `open`, painted by the model anyway; on the others the source reaches the canvas's edge.
+/// Two open sides give in proportion to their margins, so that neither cuts the source while the other has room.
 fn place_on_canvas((frame_start, frame_len): (f64, f64), src: u32, target: u32, s: f64, open: [bool; 2]) -> (u32, u32, u32, u32) {
     let (srcf, targetf) = (f64::from(src), f64::from(target));
     let extra = targetf - frame_len * s;
-    let lead = match open { [true, false] => extra, [false, true] => 0.0, _ => extra * 0.5 };
+    let margins = [(-frame_start).max(0.0), (frame_start + frame_len - srcf).max(0.0)];
+    let lead = match open {
+        [true, false] => extra,
+        [false, true] => 0.0,
+        _ if extra < 0.0 && margins[0] + margins[1] > 0.0 => extra * margins[0] / (margins[0] + margins[1]),
+        _ => extra * 0.5,
+    };
     let start = frame_start.max(0.0).max(frame_start - lead / s);
     let end = (frame_start + frame_len).min(srcf).min(frame_start + (targetf - lead) / s);
     let crop_start = start.round().clamp(0.0, srcf - 1.0);
@@ -1425,10 +1432,11 @@ mod tests {
     /// cr-584: Klein kept 11 rows of stretched edge at the top of a picture that was only extended to its sides.
     #[test]
     fn the_source_reaches_each_side_that_is_not_extended_and_the_lock_holds_nothing_else() {
-        let sources = [(896, 1184), (1001, 1600), (1184, 896), (1920, 1080), (640, 640), (333, 1000)];
+        let sources = [(896, 1184), (1001, 1600), (1184, 896), (1920, 1080), (640, 640), (333, 1000), (1008, 756)];
         let frames = [
             [-0.4, 0.0, 1.8, 1.0], [0.0, -0.3, 1.0, 1.6], [-0.5, 0.0, 1.5, 1.0], [0.0, 0.0, 1.5, 1.0], [0.0, -0.25, 1.0, 1.25],
             [-0.0954, 0.0, 1.5155, 0.9354], [0.2, -0.3, 0.6, 1.3], [-0.2, -0.2, 1.4, 1.4], [-0.01, 0.0, 1.02, 1.0],
+            [-0.01, 0.0, 1.51, 1.0], [0.0, -0.5, 1.0, 1.505],
         ];
         let mut unlike = 0;
         for (w, h) in sources {
@@ -1456,6 +1464,15 @@ mod tests {
                     let (sx, sy) = (f64::from(dst_w) / f64::from(crop_w), f64::from(dst_h) / f64::from(crop_h));
                     let off = |s: f64, len: u32| (s - sx.min(sy)) * f64::from(len);
                     assert!(off(sx, crop_w) <= 2.0 + sx && off(sy, crop_h) <= 2.0 + sy, "{case}: stretched {sx} {sy}");
+                    let s = sx.min(sy);
+                    for (name, start, len, src, target, crop) in [("wide", x, fw, w, tw, (crop_x, crop_w)), ("high", y, fh, h, th, (crop_y, crop_h))] {
+                        let (start, len, src) = (start * f64::from(src), len * f64::from(src), f64::from(src));
+                        let margins = (-start).max(0.0) + (start + len - src).max(0.0);
+                        if len * s - f64::from(target) + 2.0 * s < margins * s {
+                            let whole = (start.max(0.0).round() as u32, ((start + len).min(src).round() - start.max(0.0).round()) as u32);
+                            assert_eq!(crop, whole, "{case}: the source is cut, {name}, though a margin has room");
+                        }
+                    }
                     let locked = overlap_patches((dst_x, dst_y, dst_w, dst_h), grid).unwrap();
                     let weights = build_latent_keep_weights_f32(th / grid, tw / grid, locked, 1);
                     for (at, _) in weights.iter().enumerate().filter(|(_, weight)| **weight > 0.0) {
@@ -1467,6 +1484,10 @@ mod tests {
             }
         }
         assert!(unlike > 50, "{unlike} canvases without exactly the frame's shape");
+
+        let src = vec![9; 4032 * 3024 * 3];
+        let (op, _) = plan_edit_frame_op(src.len(), 4032, 3024, 3, &EditFrame::rect(-0.01, 0.0, 1.51, 1.0), 1440, 736).unwrap();
+        assert!(matches!(op, FrameOp::Outpaint { crop_x: 0, crop_w: 4032, crop_h: 3024, dst_y: 0, dst_h: 736, .. }), "a thin margin beside a wide one");
 
         let seen = prepare_edit_frame(&vec![9; 896 * 1184 * 3], 896, 1184, &EditFrame::rect(-0.4, 0.0, 1.8, 1.0), 2368, 1760).unwrap();
         assert_eq!(seen.overlap_rect, (518, 0, 1332, 1760));
