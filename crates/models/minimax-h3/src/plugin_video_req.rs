@@ -918,6 +918,14 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         (Vec::new(), None)
     };
 
+    if hear_source_audio && !generate_audio {
+        for voice in plan.parsed_refs.iter().filter(|r| r.input.lends_voice) {
+            warnings.push(format!(
+                "<{}> isn't used: `voice_owner` needs generate_audio=true, and this video gets no new sound",
+                voice.prompt_ref.name
+            ));
+        }
+    }
     if hear_source_audio
         && !generate_audio
         && guide_video.is_none()
@@ -2509,9 +2517,10 @@ mod tests {
         assert!(voice.should_encode_guide_audio(), "H3 hears the clip's sound");
         assert!(voice.references[1].lends_voice && voice.needs_audio_vae());
         assert!(voice.effective_prompt.contains("<Audio 1> is the voice-timbre reference for <Hero>."), "{}", voice.effective_prompt);
+        assert!(voice.warnings.iter().any(|said| said.starts_with("<Sample> isn't used: `voice_owner` needs generate_audio=true")), "{:?}", voice.warnings);
 
         let music = edit(None);
         assert_eq!(music.original_audio_source(), Some(Path::new("sample.wav")));
-        assert!(!music.should_encode_guide_audio());
+        assert!(!music.should_encode_guide_audio() && music.warnings.is_empty(), "{:?}", music.warnings);
     }
 }
