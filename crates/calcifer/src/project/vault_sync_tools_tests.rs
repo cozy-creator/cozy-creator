@@ -91,6 +91,9 @@ async fn a_setting_changed_beside_a_change_of_model() {
         ("ratio", json!({"tool": H3}), json!({"aspect_ratio": "4:3"}), json!({"aspect_ratio": "4:3"}), None),
         ("photo", json!({"tool": H3}), json!({"images": ["<one>", "<two>"]}), json!({"images": ["<one>", "<two>"]}), None),
         ("lora", json!({"tool": H3}), json!({"lora": loras(&["x/one", "x/two", "x/three"])}), json!({"lora": loras(&["x/one", "x/two", "x/three"])}), None),
+        ("first_photo", json!({"tool": H3}), json!({"sources": ["<one>"]}), json!({"sources": ["<one>"]}), None),
+        ("first_value", json!({"tool": H3}), json!({"megapixels": 2}), json!({"megapixels": 2}), None),
+        ("unset", json!({"tool": H3}), json!({"guidance": null, "images": null}), json!({"guidance": null, "images": null}), None),
         // It changed it too.
         ("both", json!({"tool": H3, "aspect_ratio": "16:9"}), json!({"aspect_ratio": "4:3"}), json!({"aspect_ratio": "16:9"}), Some("`aspect_ratio` 4:3")),
         ("loras", json!({"tool": H3, "lora": loras(&["x/two"])}), json!({"lora": loras(&["x/one", "x/two", "x/three"])}), json!({"lora": loras(&["x/two"])}), Some("x/three")),
@@ -161,6 +164,56 @@ async fn a_change_made_before_hearing_of_the_decision_stands() {
     set(&f.a, "shot", json!({"aspect_ratio": "2:3"}));
     names::settled(&f, &[&f.b, &f.a, &c]).await;
     assert_eq!(fields(&c, "shot")["aspect_ratio"], json!("2:3"));
+}
+
+/// A list that a decision put as a new one, and what the side whose model stands does in its old one before it hears of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_changed_before_hearing_of_the_decision() {
+    let at = |rows: &[(&str, f64)]| rows.iter().map(|(name, strength)| json!({"ref": name, "strength": strength})).collect::<Value>();
+    let (base, h3) = (("x/base", 1.0), ("x/of-h3", 1.0));
+    // What A changes without knowing, what B does knowing, what both have in the end, and what's told of.
+    let cases = [
+        ("one_more", json!({"lora": at(&[base, h3, ("x/more", 1.0)])}), json!({}), json!({"lora": at(&[base, h3, ("x/more", 1.0)])}), None),
+        ("strength", json!({"lora": at(&[("x/base", 0.5), h3])}), json!({}), json!({"lora": at(&[("x/base", 0.5), h3])}), None),
+        ("less", json!({"lora": at(&[h3])}), json!({}), json!({"lora": at(&[h3])}), None),
+        ("none", json!({"lora": null}), json!({}), json!({"lora": null}), None),
+        ("photo", json!({"images": ["<one>", "<two>"]}), json!({}), json!({"images": ["<one>", "<two>"]}), None),
+        ("no_photo", json!({"images": null}), json!({}), json!({"images": null}), None),
+        ("untouched", json!({"seed": 7}), json!({"lora": at(&[base, h3, ("x/late", 1.0)])}), json!({"lora": at(&[base, h3, ("x/late", 1.0)])}), None),
+        ("both", json!({"lora": at(&[("x/base", 0.5), h3])}), json!({"lora": at(&[("x/base", 0.7), h3])}), Value::Null, Some("The other had `lora` x/base (0.")),
+    ];
+    let f = Fixture::new().await;
+    cases.iter().for_each(|(name, ..)| set(&f.a, name, json!({"tool": KLEIN, "lora": at(&[base]), "images": ["<one>"]})));
+    f.replicas().await;
+    // The most operations are on A, so its models stand.
+    (0..80).for_each(|step| set(&f.a, "one", json!({"seed": step})));
+    for (name, ..) in &cases {
+        set(&f.a, name, json!({"tool": H3, "lora": at(&[base, h3])}));
+        set(&f.b, name, json!({"tool": QWEN, "lora": at(&[]), "images": null}));
+    }
+    f.sync(&f.a).await;
+    f.sync(&f.b).await;
+    for (name, on_a, on_b, ..) in &cases {
+        assert_eq!([&fields(&f.b, name)["tool"], &fields(&f.b, name)["lora"]], [&json!(H3), &at(&[base, h3])], "{name}");
+        set(&f.a, name, on_a.clone());
+        if *on_b != json!({}) {
+            set(&f.b, name, on_b.clone());
+        }
+    }
+    names::settled(&f, &[&f.a, &f.b]).await;
+    // `1` and `1.0` are one number.
+    let whole = |value: &Value| value.to_string().replace(".0", "");
+    for (name, _, _, right, words) in &cases {
+        let is = fields(&f.a, name);
+        assert_eq!((&fields(&f.b, name), &is["tool"]), (&is, &json!(H3)), "{name}");
+        for (field, value) in right.as_object().into_iter().flatten() {
+            assert_eq!(whole(is.get(field).unwrap_or(&Value::Null)), whole(value), "{name}, {field}");
+        }
+        if let Some(words) = words {
+            assert!([0.5, 0.7].iter().any(|strength| whole(&is["lora"]) == whole(&at(&[("x/base", *strength), h3]))), "{name}: {is:?}");
+            assert!(told(&f.a, name).iter().any(|told| told.contains(words)), "{name}: {:#?}", told(&f.a, name));
+        }
+    }
 }
 
 /// A LoRA that one side took out and the model that stands has: it comes back, and in no order of syncing twice.
@@ -262,7 +315,7 @@ async fn undo_of_the_model_that_stands_brings_what_was_before() {
 }
 
 /// Three computers change the model, a LoRA and a setting, and sync in any order: after each sync a box has all that its model brought and nothing
-/// of another, no LoRA twice, and at the end it's the same on all.
+/// of another, no LoRA twice, and at the end it's the same on all, with each LoRA that was added to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_computers_change_the_model_in_any_order() {
     let mut wrong = vec![];
@@ -281,6 +334,8 @@ async fn three_computers_change_the_model_in_any_order() {
         f.clone_to(&c).await;
         let dirs = [&f.a, &f.b, &c];
         let mut trail = vec![];
+        // Each LoRA that was added, by the change of model it was added to.
+        let mut added: Vec<(Value, String)> = vec![];
         for step in 0..16 {
             let at = dice.roll(3);
             let is = fields(dirs[at], "shot");
@@ -290,6 +345,7 @@ async fn three_computers_change_the_model_in_any_order() {
                 1 => {
                     let mut lora = is["lora"].as_array().unwrap().clone();
                     lora.insert(dice.roll(lora.len() + 1), json!({"ref": format!("x/m{model}-{step}"), "strength": 1.0}));
+                    added.push((is["aspect_ratio"].clone(), format!("x/m{model}-{step}")));
                     set(dirs[at], "shot", json!({"lora": lora}));
                 }
                 2 => set(dirs[at], "shot", json!({"seed": step})),
@@ -310,6 +366,10 @@ async fn three_computers_change_the_model_in_any_order() {
         }
         names::settled(&f, &dirs).await;
         let ends = dirs.map(|dir| (fields(dir, "shot"), told(dir, "shot")));
+        let there = ends[0].0["lora"].to_string();
+        if let Some((_, lora)) = added.iter().find(|(change, lora)| *change == ends[0].0["aspect_ratio"] && !there.contains(&format!("\"{lora}\""))) {
+            wrong.push(format!("run {seed}: {lora} is missing\n{}", trail.join("\n")));
+        }
         if ends[0] != ends[1] || ends[0] != ends[2] {
             wrong.push(format!("run {seed}: {ends:#?}\n{}", trail.join("\n")));
         }

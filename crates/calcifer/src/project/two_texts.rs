@@ -222,7 +222,8 @@ impl Document {
             let Some(now) = self.fields_at_heads(boxes, id, &self.heads) else { continue };
             let stands = tool(Some(now.clone()), &self.heads);
             let own = sides.iter().position(|side| tool(self.fields_at_heads(boxes, id, std::slice::from_ref(side)), std::slice::from_ref(side)) == stands).unwrap_or(0);
-            // By place, which side's value it is: of two that aren't the same, neither is put.
+            let its = At { heads: &sides[own..=own], fields: self.fields_at_heads(boxes, id, &sides[own..=own]), called: &called[own] };
+            // Where two sides want different values, it's that of the one whose tool stands.
             let mut at: BTreeMap<String, usize> = BTreeMap::new();
             for nth in (0..sides.len()).filter(|nth| *nth != own) {
                 let (first, second) = (own.min(nth), own.max(nth));
@@ -243,7 +244,7 @@ impl Document {
                             at.insert(place, puts.len());
                             puts.push(Some(put));
                         }
-                        Some(&nth) if puts[nth].as_ref() != Some(&put) => puts[nth] = None,
+                        Some(&nth) if puts[nth].as_ref() != Some(&put) => puts[nth] = self.put_as(&put, &its)?,
                         Some(_) => {}
                     }
                 }
