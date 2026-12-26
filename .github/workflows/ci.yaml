@@ -187,6 +187,9 @@ jobs:
         with:
           key: unit-tests-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
+      - name: Stage securefs for project-mount's tests
+        if: matrix.shard == 'core'
+        run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - name: Run ${{ matrix.lib_only_label }} (--lib) unit tests
         if: matrix.lib_only_packages != ''
         run: |
