@@ -225,6 +225,9 @@ pub struct Core {
     pub(super) files: BTreeMap<JobId, u64>,
     #[serde(default)]
     files_room_bytes: u64,
+    /// See `Event::HostRam`.
+    #[serde(default)]
+    pub(super) ram_is_gone: bool,
     pub(super) shared_slabs: BTreeMap<String, (u64, BTreeSet<JobId>)>,
     pub(super) gpu_attached_slabs: BTreeMap<PhysicalGpuId, BTreeMap<String, usize>>,
     pub(super) next_comm_id: u64,
@@ -762,6 +765,11 @@ impl Core {
             Event::FilesHeld { job_id, bytes } => drop(self.files.insert(job_id, bytes)),
             Event::FilesGone { job_id } => {
                 if self.files.remove(&job_id).is_some() {
+                    self.pump_all(at, &mut cmds);
+                }
+            }
+            Event::HostRam { gone } => {
+                if std::mem::replace(&mut self.ram_is_gone, gone) != gone {
                     self.pump_all(at, &mut cmds);
                 }
             }
@@ -2790,6 +2798,7 @@ impl Core {
             fixed_host_ram_bytes,
             fixed_slabs,
             files_room_bytes: self.files_room_bytes.saturating_sub(self.files_excluding(None)),
+            ram_is_gone: self.ram_is_gone,
             ready_comms,
             aborting_comms,
             last_non_interactive_model: self.last_non_interactive_model.clone(),

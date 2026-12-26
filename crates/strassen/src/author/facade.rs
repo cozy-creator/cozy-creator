@@ -7310,6 +7310,11 @@ impl RequestHost for SessionRequestHost<'_> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let name = "kv_cache_read_layer";
+        // Here, as a lack of room below is answered by reading over RAM, and by then the layers are gone.
+        if let Some(cache) = self.kv_caches.get_mut(&cache_id) {
+            let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+            cache.give_back(store).map_err(AuthorError::Exec)?;
+        }
         let read = match self.with_kv_cache(cache_id, name, |_| true, |cache, ctx| cache.read_on_card(ctx, layer)) {
             Err(AuthorError::Exec(ExecError::OutOfMemory { .. })) => {
                 self.with_kv_cache(cache_id, name, |_| true, |cache, ctx| cache.read_layer(ctx, layer))

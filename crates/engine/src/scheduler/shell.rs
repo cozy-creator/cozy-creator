@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use executor_api::{
     AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
-    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
+    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GiveBackRam, GpuResidency, Hello,
     InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release, Start,
     Yield as WireYield,
 };
@@ -766,6 +766,9 @@ fn is_nccl_cuda_error(detail: &str) -> bool {
     lower.contains("unhandled cuda error") || lower.contains("cuda_context_poisoned") || lower.contains("cuda_error_") || lower.contains("ncclunhandledcudaerror")
 }
 
+/// Why a worker is ended for want of the computer's RAM, and the code of what it ran: Calcifer sends that again.
+const RAM_TAKEN: &str = "ram_taken";
+
 struct WorkerHandle {
     ordinal: u32,
     incarnation: u64,
@@ -890,6 +893,8 @@ enum InboxMsg {
         files: Option<Vec<u64>>,
         reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
     },
+    GiveBackHostRam { ram: GiveBackRam, reply: mpsc::Sender<bool> },
+    StopForHostRam { wait: bool, reply: mpsc::Sender<Option<&'static str>> },
     HoldFiles { job_id: JobId, bytes: u64, reply: mpsc::Sender<bool> },
     ShortOfRam { reply: mpsc::Sender<ShortOfRam> },
     /// Released constructions the worker's `Hello` no longer lists.
@@ -1349,6 +1354,25 @@ impl NodeScheduler {
     /// when no idle worker has any.
     pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
         self.release_ram(None)
+    }
+
+    /// Has the workers that run something give back `ram` of the computer's between them, each before its next step. False when
+    /// none runs.
+    pub(crate) fn give_back_host_ram(&self, ram: GiveBackRam) -> bool {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::GiveBackHostRam { ram, reply }).is_ok() && rx.recv().unwrap_or(false)
+    }
+
+    /// If anything runs, nothing else starts until `ram_is_back`, and it pauses at its next step (`paused`). If nothing can, or
+    /// without `wait`, the worker that holds the most RAM ends with what it runs (`running`). None: nothing new was done.
+    pub(crate) fn stop_for_host_ram(&self, wait: bool) -> Option<&'static str> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::StopForHostRam { wait, reply }).ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    pub(crate) fn ram_is_back(&self) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::HostRam { gone: false }));
     }
 
     /// `release_host_ram`, but only of a worker that makes room by it (`Core::idle_that_make_room`).
@@ -2037,6 +2061,32 @@ impl Reactor {
                         self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
                     });
                     let _ = reply.send(step);
+                }
+                InboxMsg::GiveBackHostRam { ram, reply } => {
+                    let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
+                    let run: Vec<_> = self.workers.iter().filter(|(gpu, _)| !idle.contains(gpu)).collect();
+                    let share = |bytes: u64| bytes.div_ceil(run.len().max(1) as u64);
+                    let share = WireCommand::GiveBackRam(GiveBackRam { bytes: share(ram.bytes), needed: share(ram.needed) });
+                    let asked = run.iter().filter(|(_, w)| w.client.as_ref().is_some_and(|c| c.send_wire(&share).is_ok())).count();
+                    let _ = reply.send(asked > 0);
+                }
+                InboxMsg::StopForHostRam { wait, reply } => {
+                    let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
+                    let held = |w: &WorkerHandle| platform::contain::host_memory::resident(w.pid?).ok().map(|now| now.anon);
+                    let run = self.workers.iter().filter(|(gpu, _)| !idle.contains(gpu));
+                    let most = run.max_by_key(|(_, w)| held(w)).map(|(gpu, w)| (gpu.clone(), w.incarnation));
+                    let new = most.is_some() && !self.core.ram_is_gone;
+                    if new {
+                        self.apply_event(CoreEvent::HostRam { gone: true });
+                    }
+                    if wait && self.core.gpus.values().any(|r| matches!(r.state, GpuState::Busy { yielding: true, .. })) {
+                        let _ = reply.send(new.then_some("paused"));
+                        continue;
+                    }
+                    let _ = reply.send(most.is_some().then_some("running"));
+                    if let Some((gpu, incarnation)) = most {
+                        self.kill_worker_now(gpu, incarnation, RAM_TAKEN.into());
+                    }
                 }
                 InboxMsg::HoldFiles { job_id, bytes, reply } => {
                     let fits = self.core.files_fit(bytes, &[]);
@@ -3588,18 +3638,21 @@ fn build_worker_call_error(
         });
     }
     let lost = device_executor::channel_lost(&err);
+    let mut refusal_code = None;
     let (ended, stderr_tail, exit_unproven, message) = if lost {
         let reason = format!("rank {} worker {} (incarnation {}) closed during `{}`: {err}", r.rank, r.client.gpu, r.client.incarnation, phase.as_str());
         if inbox.send(InboxMsg::WorkerClosed { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason: reason.clone() }).is_err() {
             r.client.exit_evidence.resolve_fallback(&reason);
         }
-        let (ended, stderr_tail, exit_unproven, _) = r.client.exit_evidence.wait_snapshot();
-        (ended, stderr_tail, exit_unproven, reason)
+        let (ended, stderr_tail, exit_unproven, why) = r.client.exit_evidence.wait_snapshot();
+        refusal_code = (why == RAM_TAKEN).then_some(why);
+        let said = || "Other programs needed this computer's RAM, so this was stopped.".to_owned();
+        (ended, stderr_tail, exit_unproven, refusal_code.as_ref().map_or(reason, |_| said()))
     } else {
         (None, read_worker_stderr_tail(&r.root_path, from), None, format!("rank {} `{}` error: {err}", r.rank, phase.as_str()))
     };
     io::Error::new(kind, WorkerCallError {
-        pid: r.pid, phase, reused_worker, channel_lost: lost, refusal_code: None, ended,
+        pid: r.pid, phase, reused_worker, channel_lost: lost, refusal_code, ended,
         stderr_tail, exit_unproven, stalled: None, message,
     })
 }

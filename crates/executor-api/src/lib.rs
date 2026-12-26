@@ -259,6 +259,9 @@ pub enum Command {
     /// Constructions no call of its needs go (tfs-303); consumed out of band, without a reply. Sent
     /// only to an executor whose hello says `releases`.
     Release(Release),
+    /// Other programs need the computer's RAM: a running call gives some back before its next step and goes on slower;
+    /// consumed out of band, without a reply. What came back shows in what its process holds.
+    GiveBackRam(GiveBackRam),
     /// Evict all in-memory transient caches (Tier-0 stage memo, pre-encode cache, queued
     /// project-scoped preparations) associated with an encrypted/private project when that
     /// project locks or closes (`cl-1416` / RB-3).
@@ -281,7 +284,7 @@ pub enum Command {
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 16] = [
+    pub const NAMES: [&'static str; 17] = [
         "hello",
         "start",
         "load",
@@ -292,6 +295,7 @@ impl Command {
         "map",
         "preview",
         "release",
+        "give_back_ram",
         "forget_project",
         "mint_nccl_unique_id",
         "init_nccl_comm",
@@ -319,6 +323,7 @@ impl Command {
             "map" => Command::Map(one(fields)?),
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
+            "give_back_ram" => Command::GiveBackRam(one(fields)?),
             "forget_project" => Command::ForgetProject(one(fields)?),
             "mint_nccl_unique_id" => Command::MintNcclUniqueId(one(fields)?),
             "init_nccl_comm" => Command::InitNcclComm(one(fields)?),
@@ -342,6 +347,7 @@ impl Command {
             Self::Map(_) => "map",
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
+            Self::GiveBackRam(_) => "give_back_ram",
             Self::ForgetProject(_) => "forget_project",
             Self::MintNcclUniqueId(_) => "mint_nccl_unique_id",
             Self::InitNcclComm(_) => "init_nccl_comm",
@@ -507,6 +513,15 @@ pub struct Yield {
     /// attempt `N + 1` that reuses the same `request_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<AttemptId>,
+}
+
+/// How much RAM to give back. It replaces what was asked for before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiveBackRam {
+    pub bytes: u64,
+    /// How much of it even if the call gets many times slower.
+    #[serde(default)]
+    pub needed: u64,
 }
 
 /// Request the gang's rank-0 worker to mint an NCCL unique ID (`cl-1444`, Owner decision D2).

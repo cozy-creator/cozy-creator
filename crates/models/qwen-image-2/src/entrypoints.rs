@@ -771,7 +771,7 @@ async fn denoise_by_block<'r>(
                         kv_cache.prefetch_layer(idx + 1)?;
                     }
                     #[cfg(test)]
-                    tests::compute_block()?;
+                    tests::compute_block().inspect_err(|_| tests::lose_layers(&mut kv_cache))?;
                     let next_h = req
                         .compute(
                             &((&h, &step_mods), (&cos_target, &sin_target), (&k_p, &v_p)),
@@ -807,16 +807,23 @@ async fn denoise_by_block<'r>(
             .await;
             match made {
                 // Less is free than was counted, or by now: a run without room keeps a quarter less on the card, it doesn't end.
+                // Where other programs needed the RAM, the cache has already let the last layers go.
                 Err(err) if err.is_oom() && policy.kv_policy == KvResidencyPolicy::Auto => {
                     let mut on_card = Vec::new();
+                    let mut keeps = kept;
                     for idx in 0..kept {
-                        if kv_cache.layer_tier(idx)? == Some(strassen::KvTier::Vram) {
-                            on_card.push(idx);
+                        match kv_cache.layer_tier(idx)? {
+                            None => { keeps = idx; break; }
+                            Some(strassen::KvTier::Vram) => on_card.push(idx),
+                            Some(_) => {}
                         }
                     }
-                    let Some(&first) = on_card.get(on_card.len() - on_card.len().div_ceil(4)) else { return Err(err) };
-                    tracing::info!(kept, keeps = first, "the card has no room for a step beside the keys and values it keeps: {err}");
-                    kept = first;
+                    if keeps == kept {
+                        let Some(&first) = on_card.get(on_card.len() - on_card.len().div_ceil(4)) else { return Err(err) };
+                        keeps = first;
+                    }
+                    tracing::info!(kept, keeps, "there is no room for a step beside the keys and values it keeps: {err}");
+                    kept = keeps;
                     drop(rows_before_kept.take());
                     as_stored.clear_layer(0)?;
                     (kept..cfg.num_layers).try_for_each(|idx| kv_cache.clear_layer(idx))?;
@@ -1554,6 +1561,14 @@ mod tests {
         pub(super) static ROOM_WITHOUT_RAM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// The blocks computed so far, of the pass and of steps, and which of them find no room.
         static BLOCKS: std::cell::RefCell<(usize, &'static [usize])> = const { std::cell::RefCell::new((0, &[])) };
+        /// From which layer on the cache has let all go by itself when a block finds no room.
+        static LOST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn lose_layers(cache: &mut strassen::KvCache<'_>) {
+        for layer in LOST.take().map_or(0..0, |first| first..cache.num_layers()) {
+            cache.clear_layer(layer).unwrap();
+        }
     }
 
     /// Before each block of the pass or a step.
@@ -2723,6 +2738,12 @@ mod tests {
                 assert_eq!((stats.vram_layers, stats.populated_layers), (kept, kept), "room for {room}, none at {without_room:?}");
                 assert_eq!(&same, picture, "{storage:?}, room for {room}, none at {without_room:?}");
             }
+            // As where other programs need the RAM: it keeps none by itself, and not one of two.
+            ROOM_WITHOUT_RAM.set(Some(2));
+            BLOCKS.set((0, &[4]));
+            LOST.set(Some(0));
+            let (same, stats) = run_case(&mut host, true, storage, KvResidencyPolicy::Auto);
+            assert_eq!((stats.populated_layers, &same), (0, picture), "{storage:?}, all layers lost");
             BLOCKS.set((0, &[]));
             ROOM_WITHOUT_RAM.set(None);
         }

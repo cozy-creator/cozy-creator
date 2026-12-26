@@ -2781,6 +2781,25 @@ impl TieredKvStore {
         Ok(())
     }
 
+    /// Asked before a layer is read. If other programs have to have RAM back, the last layers there go, and all behind them, and
+    /// the step learns of it as of a lack of room: it begins again, and from then on the model computes them anew.
+    pub(crate) fn give_back(&mut self, store: &mut DeviceTensorStore) -> Result<(), ExecError> {
+        let (needed, before) = (store.host_ram_budget().owed_bytes().1 as u64, self.host_bytes);
+        let in_ram = |entry: &Option<LayerEntry>| entry.as_ref().is_some_and(|entry| entry.tier() == KvTier::PinnedHost);
+        while before - self.host_bytes < needed
+            && let Some(last) = self.layers.iter().rposition(in_ram)
+        {
+            (last..self.layers.len()).try_for_each(|layer| self.clear_layer(store, layer))?;
+        }
+        let given = before - self.host_bytes;
+        if given == 0 {
+            return Ok(());
+        }
+        store.host_ram_budget().gave_back(given as usize);
+        varena::runs_slow_down();
+        Err(no_room(Memory::Ram, "keys and values, as other programs need the RAM".into(), needed, 0))
+    }
+
     /// Clear every layer AND free all CUDA staging buffers (B11), reclaiming all VRAM and host RAM
     /// immediately.
     pub fn clear(&mut self, store: &mut DeviceTensorStore) {
@@ -4457,6 +4476,29 @@ mod tests {
         store.release_tensor(&v_big).unwrap();
         store.release_tensor(&k_after).unwrap();
         store.release_tensor(&v_after).unwrap();
+    }
+
+    #[test]
+    fn the_last_layers_go_when_other_programs_have_to_have_their_ram() {
+        let budget = varena::PinnedHostBudget::with_limit(1 << 20);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
+        let mut cache = TieredKvStore::new(KvCacheConfig::new(4).with_vram_budget(0)).unwrap();
+        let [(k, values), (v, _)] = [1, 2].map(|seed| make_tensor_bf16(&mut store, &[1, 8, 2, 8], seed, 1.0));
+        for layer in 0..4 {
+            cache.write_layer(&mut KvExecContext::cpu(&mut store), layer, &k, &v).unwrap();
+        }
+        let layer = budget.used_bytes() / 4;
+        budget.owe(4 * layer, 0);
+        cache.give_back(&mut store).unwrap();
+        assert_eq!(budget.used_bytes(), 4 * layer, "not for what other programs only should have");
+        budget.owe(4 * layer, layer + 1);
+        let short = cache.give_back(&mut store).unwrap_err();
+        assert!(matches!(short, ExecError::OutOfMemory { .. }), "a model knows it as a lack of room: {short}");
+        assert_eq!((budget.used_bytes(), budget.owed_bytes()), (2 * layer, (2 * layer, 0)));
+        assert_eq!([0, 1, 2, 3].map(|layer| cache.layer_tier(layer).unwrap().is_some()), [true, true, false, false]);
+        cache.give_back(&mut store).unwrap();
+        let (k, _) = cache.read_layer(&mut KvExecContext::cpu(&mut store), 1).unwrap();
+        assert_eq!(read_bf16_f32(&store, &k), values);
     }
 
     #[test]
