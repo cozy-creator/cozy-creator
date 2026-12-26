@@ -1180,12 +1180,7 @@ async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
     let api = make_api(temp.path());
     let vault = open_test_vault(&api, temp.path(), "past-its-limit", "one");
     clocks_off(&vault.root);
-    {
-        let session = held(&vault.root).unwrap();
-        let mut session = session.lock().unwrap();
-        (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
-        session.timer = timer(1, 0);
-    }
+    past_its_limit(&vault.root);
     let going = operating_now(&vault.root).unwrap();
     LOCKING.lock().unwrap().remove(&vault.root);
     stir();
@@ -1193,6 +1188,26 @@ async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(status(&vault.root).state, "unlocked");
     drop(going);
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+fn past_its_limit(root: &FsPath) {
+    let session = held(root).unwrap();
+    let mut session = session.lock().unwrap();
+    (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
+    session.timer = timer(1, 0);
+}
+
+/// A deadline's lock that broke off is begun again: the clock looks at the project once that one has ended, however it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_s_lock_that_broke_off_is_begun_again() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "broke-off", "one");
+    clocks_off(&vault.root);
+    past_its_limit(&vault.root);
+    lock_aside(&tokio::runtime::Handle::current(), vault.root.clone(), |_| panic!("this lock breaks off"));
     start_tests::until("locked", || status(&vault.root).state == "locked").await;
 }
 
