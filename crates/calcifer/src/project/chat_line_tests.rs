@@ -253,6 +253,7 @@ fn a_lock_keeps_what_was_not_sent() {
         // Asked of a model that hasn't said a word yet: a lock keeps it too, and once if it's tried again.
         let next = chat.begins("Go on.").await;
         chat.lines("and then", Some(&next)).await;
+        chat.till("its run", |chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)).await;
         for _ in 0..2 {
             super::chat_line::locked(&chat.api, &chat.project).unwrap();
         }

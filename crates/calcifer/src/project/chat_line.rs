@@ -323,29 +323,38 @@ pub(super) fn stopped(project: &Project, lock: &Lock, takes: &[String], wanted: 
 }
 
 /// `project` is being locked, before its runs end: what its person wrote stays, and nothing of it is asked by itself once it's open again. A
-/// question whose answer has no word yet is such a message too from here. Tried again, it keeps none twice.
+/// question whose answer has no word yet, sent or not, is such a message too from here. Tried again, it keeps none twice.
 pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
     let store = api.calcifer.project_store(&project.id).ok();
-    let says = |run: u64| {
+    // One that ended keeps its question with what it said, or why it failed.
+    let answered = |run: u64| {
         let run = store.as_ref().and_then(|store| store.run_by_number(run).ok()?);
-        run.is_some_and(|run| api.calcifer.live_text(&run.id).iter().any(|event| matches!(event, Event::OutputTextDelta { .. })))
+        run.is_some_and(|run| run.settled_at_ms.is_some() || api.calcifer.live_text(&run.id).iter().any(|event| matches!(event, Event::OutputTextDelta { .. })))
     };
     project.folder.act(|| {
         let walk = project.folder.walk_now()?;
-        let mut kept = vec![];
+        let mut asked: Vec<(&str, &str, String, Option<String>, Vec<Returned>, &Target)> = vec![];
+        for (key, pending) in walk.pending.iter().filter(|(_, pending)| !pending.stopped && !answered(pending.run)) {
+            let (Some(turn), Some(question)) = (&pending.version.turn, chat::asked(&pending.version)) else { continue };
+            asked.push((pending.job_of(key), &pending.asset, question.text, turn.after.clone(), turn.returned.clone(), &pending.target));
+        }
         for ask in &walk.walk.asks {
             let Some(doc) = project.read_for(ask) else { continue };
             for take in &ask.takes {
                 let (Some(next), Some(i)) = (&take.chat, doc.find(&take.asset)) else { continue };
                 let text = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-                let of = project.folder.reading_boxes(|written| written.get(&take.asset).map(unseen::id_of))?;
-                let answered = walk.pending.iter().any(|(key, pending)| pending.job_of(key) == take.key && pending.run > 0 && says(pending.run));
-                let kept_already = walk.walk.messages.iter().any(|message| Some(&message.of) == of.as_ref() && message.after == next.after && message.text == text);
-                let Some(of) = of.filter(|_| !answered && !kept_already && (!text.trim().is_empty() || !next.returned.is_empty())) else { continue };
-                let on = take.target.on.iter().filter(|on| !matches!(on, On::New(_))).cloned().collect::<Vec<_>>();
-                let target = Target { any: on.is_empty(), on, hub: take.target.hub.clone() };
-                kept.push((take.key.clone(), Message { key: new_key(), of, text, after: next.after.clone(), returned: next.returned.clone(), target, goes: Goes::Held, failure: None }));
+                asked.push((&take.key, &take.asset, text, next.after.clone(), next.returned.clone(), &take.target));
             }
+        }
+        let mut kept: Vec<(&str, Message)> = vec![];
+        for (take, name, text, after, returned, target) in asked.into_iter().filter(|(_, _, text, _, returned, _)| !text.trim().is_empty() || !returned.is_empty()) {
+            let Some(of) = project.folder.reading_boxes(|written| written.get(name).map(unseen::id_of))? else { continue };
+            if walk.walk.messages.iter().any(|message| message.of == of && message.after == after && message.text == text) {
+                continue;
+            }
+            let on = target.on.iter().filter(|on| !matches!(on, On::New(_))).cloned().collect::<Vec<_>>();
+            let target = Target { any: on.is_empty(), on, hub: target.hub.clone() };
+            kept.push((take, Message { key: new_key(), of, text, after, returned, target, goes: Goes::Held, failure: None }));
         }
         project.folder.update_walk(|walk| {
             for message in &mut walk.walk.messages {
