@@ -1057,12 +1057,11 @@ pub enum VideoColorRange {
     Limited,
 }
 
-/// Audio track configuration for [`Mp4StreamWriter`] (`32 kHz` stereo `fltp` AAC by default).
+/// How [`Mp4StreamWriter`] writes the stereo sound it's given (`32 kHz` `fltp` AAC by default).
 #[cfg(feature = "ffmpeg")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mp4AudioConfig {
     pub sample_rate: u32,
-    pub channels: u16,
     pub bitrate_kbps: u32,
 }
 
@@ -1071,7 +1070,6 @@ impl Default for Mp4AudioConfig {
     fn default() -> Self {
         Self {
             sample_rate: 32_000,
-            channels: 2,
             bitrate_kbps: 192,
         }
     }
@@ -1098,8 +1096,8 @@ pub struct Mp4StreamWriterConfig {
     pub preset: String,
     /// Color range (BT.709 primaries/transfer/matrix, default `Full`).
     pub color_range: VideoColorRange,
-    /// Optional audio track (`None` produces a silent MP4 with zero audio track).
-    pub audio: Option<Mp4AudioConfig>,
+    /// How a sound given to [`Mp4StreamWriter::start`] is written.
+    pub audio: Mp4AudioConfig,
     /// ALAC in place of AAC, which spoils the first 25 ms of a sound that starts loud.
     pub lossless_audio: bool,
     /// Optional container metadata tags (written via `-movflags +faststart+use_metadata_tags`).
@@ -1122,20 +1120,16 @@ impl Mp4StreamWriterConfig {
             crf: 18,
             preset: "medium".into(),
             color_range: VideoColorRange::Full,
-            audio: Some(Mp4AudioConfig::default()),
+            audio: Mp4AudioConfig::default(),
             lossless_audio: false,
             metadata: BTreeMap::new(),
             ffmpeg_bin: None,
         }
     }
 
-    /// Silent all-intra (`keyframe_interval = 1`, `-bf 0`) 24 fps BT.709 MP4 config (e.g. `orbit`).
-    pub fn orbit_silent(output_path: impl Into<PathBuf>, width: u32, height: u32) -> Self {
-        Self {
-            keyframe_interval: Some(1),
-            audio: None,
-            ..Self::new(output_path, width, height)
-        }
+    /// All-intra (`keyframe_interval = 1`, `-bf 0`) 24 fps BT.709 MP4 config (e.g. `orbit`).
+    pub fn all_intra(output_path: impl Into<PathBuf>, width: u32, height: u32) -> Self {
+        Self::new(output_path, width, height).with_keyframe_interval(1)
     }
 
     pub fn with_metadata_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -1145,11 +1139,6 @@ impl Mp4StreamWriterConfig {
 
     pub fn with_keyframe_interval(mut self, gop: u32) -> Self {
         self.keyframe_interval = Some(gop);
-        self
-    }
-
-    pub fn with_silent(mut self) -> Self {
-        self.audio = None;
         self
     }
 
@@ -1197,11 +1186,6 @@ impl Mp4StreamWriterConfig {
         self
     }
 
-    pub fn with_audio(mut self, audio: Option<Mp4AudioConfig>) -> Self {
-        self.audio = audio;
-        self
-    }
-
     fn validate(&self) -> Result<()> {
         if self.width == 0
             || self.height == 0
@@ -1227,12 +1211,8 @@ impl Mp4StreamWriterConfig {
                 "MP4 keyframe_interval must be >= 1".into(),
             ));
         }
-        if let Some(ref a) = self.audio
-            && (a.sample_rate == 0 || a.channels == 0)
-        {
-            return Err(MediaError::Config(
-                "MP4 audio sample_rate and channels must be positive".into(),
-            ));
+        if self.audio.sample_rate == 0 {
+            return Err(MediaError::Config("MP4 audio sample_rate must be positive".into()));
         }
         Ok(())
     }
@@ -1272,31 +1252,43 @@ fn spawn_stdin_writer(
     })
 }
 
+/// Both sides of a sound to a new file at `path`, a sample of each in turn.
+#[cfg(feature = "ffmpeg")]
+fn write_stereo_f32(path: &Path, (left, right): (&[f32], &[f32])) -> Result<()> {
+    let mut file = BufWriter::new(create_new_file_no_follow(path)?);
+    for sample in left.iter().zip(right).flat_map(|(l, r)| [l, r]) {
+        file.write_all(&sample.clamp(-1.0, 1.0).to_le_bytes())?;
+    }
+    Ok(file.flush()?)
+}
+
 /// Streaming BT.709 H.264/AAC MP4 writer accepting incremental RGB8 chunks so full-clip decoded
 /// frames never accumulate in RAM.
 #[cfg(feature = "ffmpeg")]
 pub struct Mp4StreamWriter {
     config: Mp4StreamWriterConfig,
-    ffmpeg_bin: PathBuf,
     frame_bytes: usize,
     frames_written: usize,
-    audio_samples_written: usize,
+    audio_samples: Option<usize>,
     video_child: Option<Child>,
     video_tx: Option<SyncSender<Vec<u8>>>,
     stdin_thread: Option<JoinHandle<std::io::Result<()>>>,
     stderr_thread: Option<JoinHandle<Vec<u8>>>,
-    tmp_work_dir: Option<TempDirGuard>,
-    tmp_video_path: Option<PathBuf>,
-    tmp_audio_path: Option<PathBuf>,
-    audio_spool: Option<BufWriter<File>>,
-    finished: bool,
+    /// Holds the sound while `ffmpeg` reads it.
+    sound_dir: Option<TempDirGuard>,
 }
 
 #[cfg(feature = "ffmpeg")]
 impl Mp4StreamWriter {
-    /// Start a streaming MP4 encode session. The output's folder has to be there: one that has gone meanwhile stays gone.
-    pub fn start(config: Mp4StreamWriterConfig) -> Result<Self> {
+    /// Start an MP4 of `sound`, its left and right side whole (`[-1.0, 1.0]`), and the pictures pushed after this.
+    /// The output's folder has to be there: one that has gone meanwhile stays gone.
+    pub fn start(config: Mp4StreamWriterConfig, sound: Option<(&[f32], &[f32])>) -> Result<Self> {
         config.validate()?;
+        if let Some((left, right)) = sound
+            && (left.is_empty() || left.len() != right.len())
+        {
+            return Err(MediaError::Geometry(format!("the sound's sides must be as long, and not empty: left={} right={}", left.len(), right.len())));
+        }
         validate_local_path_no_nul(&config.output_path)?;
         reject_if_symlink(&config.output_path)?;
         let ffmpeg_bin = config
@@ -1313,27 +1305,20 @@ impl Mp4StreamWriter {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(std::io::Error::new(ErrorKind::NotFound, format!("{} isn't a folder", parent.display())).into());
+        }
 
-        let has_audio = config.audio.is_some();
-        let (video_target, tmp_work_dir, tmp_video_path, tmp_audio_path, audio_spool) = if has_audio
-        {
-            let work_dir = TempDirGuard::create_private(parent, "mux")?;
-            let v_tmp = work_dir.path().join("video.mp4");
-            let a_tmp = work_dir.path().join("audio.f32le");
-            let a_file = BufWriter::new(create_new_file_no_follow(&a_tmp)?);
-            (
-                v_tmp.clone(),
-                Some(work_dir),
-                Some(v_tmp),
-                Some(a_tmp),
-                Some(a_file),
-            )
-        } else {
-            (config.output_path.clone(), None, None, None, None)
-        };
+        let sound_dir = sound.map(|sound| -> Result<_> {
+            let dir = TempDirGuard::create_private(parent, "mux")?;
+            let path = dir.path().join("audio.f32le");
+            write_stereo_f32(&path, sound)?;
+            Ok((path, dir))
+        });
+        let (sound_path, sound_dir) = sound_dir.transpose()?.unzip();
 
         let fps_arg = config.ffmpeg_fps_arg();
-        let target_arg = ffmpeg_file_arg(&video_target)?;
+        let target_arg = ffmpeg_file_arg(&config.output_path)?;
         let mut cmd = Command::new(&ffmpeg_bin);
         cmd.args([
             "-y",
@@ -1348,7 +1333,15 @@ impl Mp4StreamWriter {
             "-s:v",
         ])
         .arg(format!("{}x{}", config.width, config.height))
-        .args(["-r", &fps_arg, "-i", "pipe:0", "-an"]);
+        .args(["-r", &fps_arg, "-i", "pipe:0"]);
+        if let Some(path) = &sound_path {
+            let (codec, format) = if config.lossless_audio { ("alac", "s32p") } else { ("aac", "fltp") };
+            let rate = config.audio.sample_rate.to_string();
+            cmd.args(["-protocol_whitelist", "file", "-f", "f32le", "-ar", &rate, "-ac", "2", "-i"])
+                .arg(ffmpeg_file_arg(path)?)
+                .args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", codec, "-b:a", &format!("{}k", config.audio.bitrate_kbps)])
+                .args(["-af", &format!("aformat=sample_fmts={format}:sample_rates={rate}:channel_layouts=stereo")]);
+        }
 
         // Exact BT.709 color conversion + explicit container/VUI color signaling. From FFmpeg 7.1
         // the frames' tags override the encoder options, so the frames carry them too.
@@ -1386,13 +1379,9 @@ impl Mp4StreamWriter {
             }
         }
 
-        if !has_audio {
-            cmd.args(["-movflags", "+faststart+use_metadata_tags"]);
-            for (k, v) in &config.metadata {
-                cmd.args(["-metadata", &format!("{k}={v}")]);
-            }
-        } else {
-            cmd.args(["-movflags", "+faststart"]);
+        cmd.args(["-movflags", "+faststart+use_metadata_tags"]);
+        for (k, v) in &config.metadata {
+            cmd.args(["-metadata", &format!("{k}={v}")]);
         }
 
         cmd.arg(&target_arg)
@@ -1424,19 +1413,14 @@ impl Mp4StreamWriter {
 
         Ok(Self {
             config,
-            ffmpeg_bin,
             frame_bytes,
             frames_written: 0,
-            audio_samples_written: 0,
+            audio_samples: sound.map(|(left, _)| left.len()),
             video_child: Some(child),
             video_tx: Some(video_tx),
             stdin_thread: Some(stdin_thread),
             stderr_thread,
-            tmp_work_dir,
-            tmp_video_path,
-            tmp_audio_path,
-            audio_spool,
-            finished: false,
+            sound_dir,
         })
     }
 
@@ -1460,9 +1444,6 @@ impl Mp4StreamWriter {
     }
 
     fn validate_rgb8_chunk(&self, byte_len: usize, frame_count: usize) -> Result<()> {
-        if self.finished {
-            return Err(MediaError::Runtime("Mp4StreamWriter already finished".into()));
-        }
         let expected = self
             .frame_bytes
             .checked_mul(frame_count)
@@ -1481,65 +1462,27 @@ impl Mp4StreamWriter {
             return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
         };
         if tx.send(rgb8).is_err() {
-            drop(self.video_tx.take());
-            if let Some(h) = self.stdin_thread.take() {
-                match h.join() {
-                    Ok(Err(err)) => return Err(err.into()),
-                    Ok(Ok(())) => {}
-                    Err(_) => return Err(MediaError::Runtime("ffmpeg stdin writer thread panicked".into())),
-                }
-            }
+            self.end()?;
             return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
         }
         self.frames_written += frame_count;
         Ok(())
     }
 
-    /// Append a chunk of planar stereo F32 PCM (`[left, right]` in `[-1.0, 1.0]`) to the audio
-    /// track spool (refused loudly if writer was configured in silent mode or non-stereo channels).
-    pub fn push_audio_stereo_f32(&mut self, left: &[f32], right: &[f32]) -> Result<()> {
-        if self.finished {
-            return Err(MediaError::Runtime(
-                "Mp4StreamWriter already finished".into(),
-            ));
-        }
-        let Some(ref audio_cfg) = self.config.audio else {
-            return Err(MediaError::Config(
-                "cannot push audio to a silent Mp4StreamWriter (audio=None)".into(),
-            ));
-        };
-        if audio_cfg.channels != 2 {
-            return Err(MediaError::Config(format!(
-                "push_audio_stereo_f32 requires audio.channels == 2 (got {})",
-                audio_cfg.channels
-            )));
-        }
-        let Some(ref mut spool) = self.audio_spool else {
-            return Err(MediaError::Runtime(
-                "audio spool closed before finish".into(),
-            ));
-        };
-        if left.len() != right.len() {
-            return Err(MediaError::Geometry(format!(
-                "stereo audio channel lengths differ: left={} right={}",
-                left.len(),
-                right.len()
-            )));
-        }
-        let mut interleaved = Vec::with_capacity(left.len() * 8);
-        for (&l, &r) in left.iter().zip(right.iter()) {
-            interleaved.extend_from_slice(&l.clamp(-1.0, 1.0).to_le_bytes());
-            interleaved.extend_from_slice(&r.clamp(-1.0, 1.0).to_le_bytes());
-        }
-        spool.write_all(&interleaved)?;
-        self.audio_samples_written += left.len();
-        Ok(())
+    /// Finalize the MP4 container once the last picture is encoded.
+    pub fn finish(mut self) -> Result<Mp4WriteSummary> {
+        self.end()?;
+        drop(self.sound_dir.take());
+        Ok(Mp4WriteSummary {
+            output_path: self.config.output_path.clone(),
+            frames_written: self.frames_written,
+            audio_samples_written: self.audio_samples.unwrap_or(0),
+            has_audio: self.audio_samples.is_some(),
+        })
     }
 
-    /// Finalize the MP4 container, muxing AAC `fltp` audio via `-c:v copy` when audio is
-    /// configured, attaching container metadata, and cleaning up the private temp directory.
-    pub fn finish(mut self) -> Result<Mp4WriteSummary> {
-        self.finished = true;
+    /// Waits until ffmpeg has ended; if it failed, the error is what ffmpeg said.
+    fn end(&mut self) -> Result<()> {
         drop(self.video_tx.take());
         let mut deferred_broken_pipe: Option<std::io::Error> = None;
         if let Some(h) = self.stdin_thread.take() {
@@ -1556,111 +1499,23 @@ impl Mp4StreamWriter {
                 }
             }
         }
-        if let Some(mut child) = self.video_child.take() {
-            let status = child.wait()?;
-            let stderr_bytes = self
-                .stderr_thread
-                .take()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            if !status.success() {
-                let stderr = String::from_utf8_lossy(&stderr_bytes);
-                return Err(MediaError::Runtime(format!(
-                    "ffmpeg video encode failed ({status}): {}",
-                    stderr.trim()
-                )));
-            }
+        let Some(mut child) = self.video_child.take() else {
+            return Err(MediaError::Runtime("ffmpeg has already ended".into()));
+        };
+        let status = child.wait()?;
+        let stderr_bytes = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg video encode failed ({status}): {}",
+                stderr.trim()
+            )));
         }
-        if let Some(err) = deferred_broken_pipe {
-            return Err(err.into());
-        }
-        if let Some(mut spool) = self.audio_spool.take() {
-            spool.flush()?;
-            drop(spool);
-        }
-
-        if let (Some(audio_cfg), Some(v_tmp), Some(a_tmp)) = (
-            self.config.audio.as_ref(),
-            self.tmp_video_path.as_ref(),
-            self.tmp_audio_path.as_ref(),
-        ) {
-            reject_if_symlink(&self.config.output_path)?;
-            let layout = if audio_cfg.channels == 1 {
-                "mono"
-            } else {
-                "stereo"
-            };
-            let (codec, format) = if self.config.lossless_audio { ("alac", "s32p") } else { ("aac", "fltp") };
-            let v_arg = ffmpeg_file_arg(v_tmp)?;
-            let a_arg = ffmpeg_file_arg(a_tmp)?;
-            let out_arg = ffmpeg_file_arg(&self.config.output_path)?;
-            let mut mux = Command::new(&self.ffmpeg_bin);
-            mux.args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
-            .arg(&v_arg)
-            .args([
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "f32le",
-                "-ar",
-                &audio_cfg.sample_rate.to_string(),
-                "-ac",
-                &audio_cfg.channels.to_string(),
-                "-i",
-            ])
-            .arg(&a_arg)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                codec,
-                "-b:a",
-                &format!("{}k", audio_cfg.bitrate_kbps),
-                "-af",
-                &format!(
-                    "aformat=sample_fmts={format}:sample_rates={}:channel_layouts={layout}",
-                    audio_cfg.sample_rate
-                ),
-                "-movflags",
-                "+faststart+use_metadata_tags",
-            ]);
-            for (k, v) in &self.config.metadata {
-                mux.args(["-metadata", &format!("{k}={v}")]);
-            }
-            mux.arg(&out_arg)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-
-            let out = mux.output()?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return Err(MediaError::Runtime(format!(
-                    "ffmpeg A/V mux failed ({}): {}",
-                    out.status,
-                    stderr.trim()
-                )));
-            }
-        }
-
-        drop(self.tmp_work_dir.take());
-        Ok(Mp4WriteSummary {
-            output_path: self.config.output_path.clone(),
-            frames_written: self.frames_written,
-            audio_samples_written: self.audio_samples_written,
-            has_audio: self.config.audio.is_some(),
-        })
+        deferred_broken_pipe.map_or(Ok(()), |err| Err(err.into()))
     }
 }
 
@@ -1864,8 +1719,7 @@ impl Drop for Mp4StreamWriter {
         if let Some(h) = self.stderr_thread.take() {
             let _ = h.join();
         }
-        drop(self.audio_spool.take());
-        drop(self.tmp_work_dir.take());
+        drop(self.sound_dir.take());
     }
 }
 
@@ -2790,15 +2644,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_writer_does_not_bring_back_a_folder_that_has_gone() {
-        let dir = tempfile::tempdir().unwrap();
-        let gone = dir.path().join("project");
-        let started = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(gone.join("run/clip.mp4"), 64, 64));
-        assert!(matches!(started, Err(MediaError::Io(e)) if e.kind() == ErrorKind::NotFound));
-        assert!(!gone.exists());
-    }
-
-    #[test]
     fn parse_ffmpeg_version_and_fps_mode_floor() {
         for (raw, expected) in [
             ("4.4.2", Some((4, 4))), ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", Some((4, 4))),
@@ -2961,6 +2806,18 @@ mod tests {
 
     #[cfg(feature = "ffmpeg")]
     #[test]
+    fn a_writer_does_not_bring_back_a_folder_that_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gone, sound) = (dir.path().join("gone"), vec![0.1f32; 100]);
+        for sound in [None, Some((&sound[..], &sound[..]))] {
+            let started = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(gone.join("run/clip.mp4"), 64, 64), sound);
+            assert!(matches!(started, Err(MediaError::Io(e)) if e.kind() == ErrorKind::NotFound));
+            assert!(!gone.exists());
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
     fn live_ffmpeg_bt709_mux_probe_read_and_security_guards() {
         if !ffmpeg_available() || !ffprobe_available() {
             return;
@@ -2971,19 +2828,21 @@ mod tests {
 
         // 1. Streaming BT.709 H.264 + 32 kHz stereo AAC MP4
         let av_path = dir.path().join("clip.mp4");
+        let audio = vec![0.1f32; 16_000];
         let mut writer = Mp4StreamWriter::start(
             Mp4StreamWriterConfig::new(&av_path, w, h)
                 .with_preset("ultrafast")
                 .with_metadata_tag("comment", r#"{"ok":true}"#),
+            Some((&audio, &audio)),
         )
         .unwrap();
         let chunk = vec![128u8; 8 * frame_bytes];
         writer.push_rgb8_chunk(&chunk, 8).unwrap();
-        let audio = vec![0.1f32; 16_000];
-        writer.push_audio_stereo_f32(&audio, &audio).unwrap();
         let summary = writer.finish().unwrap();
-        assert_eq!(summary.frames_written, 8);
-        assert!(summary.has_audio);
+        assert_eq!((summary.frames_written, summary.audio_samples_written, summary.has_audio), (8, 16_000, true));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the video is left");
+        let sound = Mp4StreamWriterConfig::new(dir.path().join("uneven.mp4"), w, h);
+        assert!(Mp4StreamWriter::start(sound, Some((&audio, &audio[1..]))).is_err());
 
         let probe = Mp4Reader::probe(&av_path).unwrap();
         assert_eq!((probe.width, probe.height), (w, h));
@@ -3003,7 +2862,7 @@ mod tests {
 
         let aud_24k = Mp4Reader::read_audio_stereo_f32(&av_path, 24_000, None, None).unwrap();
         assert_eq!(aud_24k.sample_rate, 24_000);
-        assert!(!aud_24k.left.is_empty());
+        assert!((12_000..13_000).contains(&aud_24k.left.len()), "half a second of sound: {}", aud_24k.left.len());
 
         // 2. Hardened symlink guards on live MP4 paths
         #[cfg(unix)]
@@ -3012,14 +2871,15 @@ mod tests {
             std::os::unix::fs::symlink(&av_path, &link).unwrap();
             assert!(Mp4Reader::probe(&link).is_err());
             assert!(
-                Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(&link, w, h)).is_err()
+                Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(&link, w, h), None).is_err()
             );
         }
 
         // 3. Silent GOP=1
         let orbit_path = dir.path().join("orbit.mp4");
         let mut ow = Mp4StreamWriter::start(
-            Mp4StreamWriterConfig::orbit_silent(&orbit_path, w, h).with_preset("ultrafast"),
+            Mp4StreamWriterConfig::all_intra(&orbit_path, w, h).with_preset("ultrafast"),
+            None,
         )
         .unwrap();
         ow.push_rgb8_chunk(&chunk, 8).unwrap();
@@ -3027,7 +2887,7 @@ mod tests {
 
         // 4. Bounded async stdin writer (> queue cap 4), early drop, and bad-preset error propagation.
         let async_path = dir.path().join("async_multi.mp4");
-        let mut aw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(&async_path, w, h).with_preset("ultrafast")).unwrap();
+        let mut aw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(&async_path, w, h).with_preset("ultrafast"), None).unwrap();
         for i in 0..7u8 {
             let buf = vec![i.wrapping_mul(31); 2 * frame_bytes];
             if i % 2 == 0 { aw.push_rgb8_chunk_owned(buf, 2).unwrap(); } else { aw.push_rgb8_chunk(&buf, 2).unwrap(); }
@@ -3035,12 +2895,19 @@ mod tests {
         assert_eq!(aw.finish().unwrap().frames_written, 14);
         assert_eq!(Mp4Reader::probe(&async_path).unwrap().frame_count, Some(14));
 
-        let mut dw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(dir.path().join("early_drop.mp4"), w, h).with_preset("ultrafast")).unwrap();
+        let sound_left = || std::fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("cozy_media_mux"));
+        let mut dw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("early_drop.mp4"), w, h).with_preset("ultrafast"), Some((&audio, &audio))).unwrap();
         dw.push_rgb8_chunk_owned(vec![64u8; 4 * frame_bytes], 4).unwrap();
+        assert!(sound_left());
         drop(dw);
+        assert!(!sound_left(), "a dropped writer takes its sound along");
 
-        let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025")).unwrap();
-        assert!(bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).and_then(|()| bw.finish().map(|_| ())).is_err());
+        // Until ffmpeg is gone and a push fails: that one says why, not only that the pipe broke.
+        let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025"), Some((&audio, &audio))).unwrap();
+        let said = (0..100_000).find_map(|_| bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).err()).expect("ffmpeg refuses the preset").to_string();
+        assert!(said.contains("preset"), "{said}");
+        assert!(bw.finish().is_err(), "a video ffmpeg gave up isn't finished");
+        assert!(!sound_left(), "a failed one too");
 
         // 5. Hardened video frame sampling: scale, even temporal_patch=2 alignment, timestamps, cancel.
         let (sampled, ts) = Mp4Reader::sample_video_frames_rgb8(&orbit_path, Some(10.0), Some(2), Some(6), Some(32), Some(0.5), None).unwrap();
