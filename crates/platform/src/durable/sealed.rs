@@ -49,7 +49,6 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         // With any limit the last close empties the log. This one never cuts it before that.
         database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
         // Tells a commit's flush from all others (`flush`).
-        database.pragma_update(None, "checkpoint_fullfsync", "ON")?;
         Ok(database)
     };
     let alone = || open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with);
@@ -610,7 +609,7 @@ pub fn flushed_by(database: &Connection, durable: &Durable) -> rusqlite::Result<
     // SAFETY: this module opened the file.
     unsafe { (*ours(file(database)?)).flushed = flushed };
     database.execute_batch(match flushed {
-        true => "PRAGMA synchronous=FULL",
+        true => "PRAGMA checkpoint_fullfsync=ON; PRAGMA synchronous=FULL",
         false => "PRAGMA synchronous=OFF",
     })
 }
