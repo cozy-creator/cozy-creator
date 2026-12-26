@@ -516,9 +516,12 @@ impl LoadedConstruction {
         }
     }
 
-    /// Estimated host-RAM footprint (bytes) of this construction's packed weights when retained in
-    /// `WarmResidency::HostRam`.
+    /// Host-RAM footprint (bytes) of this construction when retained in `WarmResidency::HostRam`: what its session
+    /// holds, or else an estimate, its packed weights.
     fn estimated_host_ram_bytes(&self) -> u64 {
+        if let Some(held) = self.warm_runner.with_runner(crate::warm_cache::WarmCacheValue::bytes_in_ram).flatten() {
+            return held.max(1);
+        }
         let mut total = 0u64;
         if let Some((layout_total, _, _)) = &self.weight_layout {
             total = total.saturating_add(*layout_total);

@@ -1044,6 +1044,11 @@ impl WarmEntrypointSession {
         Some(self.host.has_mapped_gpu_weights())
     }
 
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn bytes_in_ram(&self) -> u64 {
+        self.host.bytes_in_ram()
+    }
+
     /// Whether it keeps anything in the computer's RAM besides the GPU.
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn keeps_host_ram(&self) -> bool {

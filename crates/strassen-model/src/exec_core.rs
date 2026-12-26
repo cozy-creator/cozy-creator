@@ -754,6 +754,12 @@ impl ExecHostCore {
         self.resident_gpu_bytes() > 0
     }
 
+    /// RAM that this host holds, whether its model is on the GPU or not.
+    pub fn bytes_in_ram(&self) -> u64 {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.tensor_store().host_ram_tier_bytes() + self.store.bytes_in_ram() + self.baked_cache.stats().current_bytes as u64
+    }
+
     /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
     /// offloaded chat prefix state, the experts of a mixture, mounted LoRA adapters, or baked adapter weights.
     pub fn keeps_host_ram(&self) -> bool {

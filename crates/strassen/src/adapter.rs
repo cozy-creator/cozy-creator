@@ -1963,6 +1963,12 @@ impl LoraSet {
         self.adapters.is_empty()
     }
 
+    /// RAM that its factors take.
+    pub fn bytes(&self) -> u64 {
+        let floats = |l: &LoraLayerDelta| l.down.len() + l.up.len() + l.dora_magnitude.as_ref().map_or(0, Vec::len);
+        self.adapters.iter().flat_map(|a| a.layers.values()).map(|l| 4 * floats(l) as u64).sum()
+    }
+
     pub fn adapters(&self) -> &[LoraAdapter] {
         &self.adapters
     }

@@ -857,6 +857,10 @@ impl HostAuthorSession {
 
     /// Whether it keeps anything in the computer's RAM besides the GPU (cr-514): the state of earlier
     /// chats moved off a full card, the experts of a mixture, a LoRA, or the weights one was worked into.
+    pub fn bytes_in_ram(&self) -> u64 {
+        self.core.bytes_in_ram()
+    }
+
     pub fn keeps_host_ram(&self) -> bool {
         self.core.keeps_host_ram()
     }

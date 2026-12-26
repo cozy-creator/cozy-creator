@@ -1797,6 +1797,16 @@ impl CheckpointWeightStore {
         (removed, self.adapters_changed(&mut st))
     }
 
+    /// RAM that it holds itself: weights made in memory and its adapters' factors, not what it reads from files.
+    pub fn bytes_in_ram(&self) -> u64 {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let made = st.entries.values().chain(st.overrides.values()).map(|e| match &e.source {
+            EntrySource::Inline(bytes) => bytes.len() as u64,
+            _ => 0,
+        });
+        made.sum::<u64>() + st.adapters.iter().map(|(_, a)| a.loras.bytes()).sum::<u64>()
+    }
+
     pub fn adapter_names(&self) -> Vec<String> {
         self.state
             .read()

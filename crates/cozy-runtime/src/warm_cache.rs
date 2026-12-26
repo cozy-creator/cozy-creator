@@ -105,6 +105,11 @@ pub trait WarmCacheValue {
         false
     }
 
+    /// RAM it holds, if it knows.
+    fn bytes_in_ram(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns `true` when this shared runner (e.g. a concurrent `WorkerLlmHost`) currently has
     /// one or more active requests in flight and therefore MUST NOT be demoted or evicted.
     fn is_busy(&self) -> bool {
@@ -1213,6 +1218,13 @@ impl WarmCacheValue for WarmRunner {
         match self {
             Self::Entrypoint(_) => false,
             Self::LlmWorker(w) => w.is_busy(),
+        }
+    }
+
+    fn bytes_in_ram(&self) -> Option<u64> {
+        match self {
+            Self::Entrypoint(s) => Some(s.bytes_in_ram()),
+            Self::LlmWorker(_) => None,
         }
     }
 
