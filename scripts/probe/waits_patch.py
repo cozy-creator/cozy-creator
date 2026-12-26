@@ -33,7 +33,8 @@ pub fn marked(began: std::time::SystemTime, what: String) {
             let names: Vec<String> = names.iter().map(|n| n.replace("::{{closure}}", "").rsplit("::h").last().unwrap_or(n).to_owned()).collect();
             let mut own: Vec<String> = vec![];
             for n in names { if own.last() != Some(&n) { own.push(n); } }
-            own.truncate(9);
+            own.retain(|n| !["flush_turn", "store::blocking", "acted", "act_outer", "write_past", "wrote_past", "poll", "block_in_place", "sealed_vault::within", "private_io::within", "with_journal_deferred"].iter().any(|w| n.contains(w)));
+            own.truncate(16);
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open("/tmp/chat-time.log") { let _ = writeln!(f, "{at:.1} {took:.0} ms {what} | {}", own.join(" < ")); }
         });
         tell
