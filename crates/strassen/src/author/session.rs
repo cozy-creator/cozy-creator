@@ -2629,6 +2629,8 @@ mod tests {
     #[test]
     fn an_idle_chat_leaves_before_weights_that_the_next_step_reads() {
         let (mut session, [graph, head], [all, _]) = eight_blocks();
+        // As the app does.
+        session.backend_mut().set_retain_pinned_within_budget(true);
         let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
         let [chat, saved] = [(); 2].map(|()| session.import_tensor(state.clone(), &vec![0; BLOCK as usize]).unwrap());
         for limit in [None, Some(all + 3 * BLOCK / 2)] {

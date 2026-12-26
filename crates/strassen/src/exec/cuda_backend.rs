@@ -9374,7 +9374,7 @@ impl ExecBackend for LiveExecBackend {
             true => self.beyond_limit(missing_bytes.saturating_add(arena_len as u64)),
             false => u64::MAX,
         };
-        if others > 0 && lacking > 0 {
+        if others > 0 && self.retain_pinned_within_budget && lacking > 0 {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
             if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
                 tracing::warn!("idle tensors stay on the device: {error}");
@@ -12520,7 +12520,7 @@ impl LiveExecBackend {
             true => 0,
             false => lacking(required_arena_bytes as u64),
         };
-        if idle_first && lacking > 0 {
+        if idle_first && retains && lacking > 0 {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
             // Without room in RAM weights leave after all.
             if let Err(error) =
