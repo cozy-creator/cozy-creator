@@ -1869,8 +1869,8 @@ fn only_one_chat_writes_behind_the_same_saved_rows() {
 }
 
 /// What's saved stays bit for bit what it was, whatever becomes of an answer that writes behind it: stopped after any word, failed halfway
-/// through a step, or with its drafts taken back. The same question gets the same words after that. The prompt ends within a pool's group,
-/// whose row an answer goes on writing.
+/// through a step, or with its drafts taken back, and also when another begins at an older one. The same question gets the same words after
+/// that. The prompt ends within a pool's group, whose row an answer goes on writing.
 #[test]
 fn saved_rows_stay_what_they_were() {
     let start = [2, 9, 4, 11, 6, 13, 8, 15, 10, 5];
@@ -1915,6 +1915,13 @@ fn saved_rows_stay_what_they_were() {
         assert!(got.usage.cached as usize == start.len() && got.usage.accepted < got.usage.drafted);
         let after = saved_bytes(host.session_mut());
         assert!(before.iter().all(|(key, bytes)| after.get(key) == Some(bytes)), "after drafts that were taken back");
+        // Another question from the older of the two, whose rows lie before the newer one's.
+        let newest = after.keys().map(|&(consumed, ..)| consumed).max().unwrap();
+        assert!(newest > ids.len());
+        with_request(host, |req| ask(model, req, &[&start[..], &[24, 25, 26, 27]].concat(), 5, DraftPolicy::Off, true));
+        let now = saved_bytes(host.session_mut());
+        assert!(now.keys().any(|&(consumed, ..)| consumed == newest));
+        assert!(after.iter().all(|(key, bytes)| now.get(key).is_none_or(|now| now == bytes)), "after a question from an older one");
         for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
             let again = with_request(host, |req| ask(model, req, &ids, 16, draft, true));
             assert_eq!((again.tokens, again.usage.cached > 0), (want.clone(), true), "{draft:?}");
