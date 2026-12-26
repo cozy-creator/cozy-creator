@@ -565,7 +565,7 @@ pub enum H3Quality {
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choice, default, inferable, extra_json = "{\"label\":\"Edit\"}")]
+    #[cozy(choice, default, inferable, extra_json = "{\"label\":\"Edit\",\"from_picture\":[\"character_swap\",\"head_swap\",\"motion_transfer\"]}")]
     pub edit: H3EditMode,
     #[cozy(default = true, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,

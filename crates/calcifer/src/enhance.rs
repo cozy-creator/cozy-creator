@@ -572,7 +572,7 @@ impl PromptFor<'_> {
             }
         };
         let inferable_params =
-            collect_inferable_params(self.callable, self.explicit_inputs, explicit_fields);
+            collect_inferable_params(self.callable, self.explicit_inputs, explicit_fields, has_images);
         let inferable_sig = serde_json::to_string(&inferable_params).unwrap_or_default();
 
         let cache_sig = guide_sha256(&format!(

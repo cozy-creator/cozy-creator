@@ -64,4 +64,4 @@ Stay **strictly grounded** in what is visible in the attached media plus only th
   - New sound that follows the source's ("adapt the soundtrack", "re-sync it"): both `true`.
   - New sound instead of the source's ("with new sound effects", "other music"): hear `false`, generate `true`.
 - `aspect_ratio`: what the user says about the format ("vertical", "for my phone", "widescreen", "1:1"). Otherwise `null`.
-- `edit`: how a video is edited. `character_swap` puts a referenced character in place of the person in it, `head_swap` only their head or face, `motion_transfer` has a referenced character do what the video's person does, `style_transfer` gives the whole video another look, `vfx_edit` is every other change.
+- `edit`: how a video is edited. `character_swap` puts somebody from an attached picture in place of the person in the video, `head_swap` only their head or face, `motion_transfer` has them do what the video's person does. `style_transfer` gives the whole video another look. `vfx_edit` is every other change: light, weather, the place, things, and also other clothes or hair for the same person.

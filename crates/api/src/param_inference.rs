@@ -399,10 +399,12 @@ pub fn set_by_hand(callable: &Callable, explicit_fields: &BTreeSet<String>) -> B
 ///   ratios cannot override explicit `edit_frame` crop/outpaint geometry).
 /// - A member of a struct never is: a saved box leaves out what its person unticked, such as
 ///   `edit_frame.preserve_interior`.
+/// - A choice that works from a picture isn't, unless the prompt `has_picture`.
 pub fn collect_inferable_params(
     callable: &Callable,
     raw_inputs: &Map<String, Value>,
     explicit_fields: &BTreeSet<String>,
+    has_picture: bool,
 ) -> Vec<InferableParamSpec> {
     let has_edit_frame = explicit_fields.contains("edit_frame")
         || raw_inputs.get("edit_frame").is_some_and(|v| !v.is_null());
@@ -414,7 +416,9 @@ pub fn collect_inferable_params(
         {
             continue;
         }
-        out.extend(InferableParamSpec::from_interface_field(&field.name, field));
+        let Some(mut spec) = InferableParamSpec::from_interface_field(&field.name, field) else { continue };
+        spec.choices.retain(|choice| has_picture || !field.from_picture(choice));
+        out.push(spec);
     }
     out
 }
@@ -859,12 +863,26 @@ mod tests {
 
     fn offered(callable: &Callable, raw: Value) -> Vec<String> {
         let raw = raw.as_object().unwrap();
-        collect_inferable_params(callable, raw, &collect_explicit_fields(raw)).into_iter().map(|spec| spec.name).collect()
+        collect_inferable_params(callable, raw, &collect_explicit_fields(raw), false).into_iter().map(|spec| spec.name).collect()
     }
 
     fn callable(package: &str, function: &str) -> Callable {
         let callables = crate::builtins::find(package).unwrap().interface().callables;
         callables.into_iter().find(|callable| callable.name == function).unwrap()
+    }
+
+    #[test]
+    fn an_edit_that_takes_somebody_from_a_picture_is_offered_only_with_one() {
+        let edit = callable("minimax-h3", "edit");
+        let spec = |has_picture: bool| {
+            let specs = collect_inferable_params(&edit, &Map::new(), &BTreeSet::new(), has_picture);
+            specs.into_iter().find(|spec| spec.name == "edit").unwrap()
+        };
+        assert_eq!(spec(false).choices, ["style_transfer", "vfx_edit"]);
+        assert_eq!(spec(true).choices.len(), 5);
+        let written = Written { prompt: "she wears a red coat".into(), edits: true };
+        let swap = |has_picture: bool| spec(has_picture).settle(&json!("character_swap"), "she wears a red coat", &written);
+        assert!(swap(false).is_none() && swap(true).is_some());
     }
 
     #[test]
