@@ -2488,7 +2488,11 @@ lease_expires_at_ms?: number | null, };
 /**
  * A text output's words so far, as its machine streams them (xs-209): `index` 0 for a single output, from 1 a list's item.
  */
-export type OutputText = { output: string, index: number, text: string, };
+export type OutputText = { output: string, index: number, text: string,
+/**
+ * All of it is said: what's left is to keep it.
+ */
+ended?: boolean, };
 
 /**
  * `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named.

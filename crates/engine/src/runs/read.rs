@@ -3,7 +3,7 @@
 use super::Runs;
 use crate::{
     api::auth::VerifiedActor,
-    execution::{Said, Words},
+    execution::{Heard, News, Said},
     gpu_service::{without_gpus, KeptMember, Level},
     journal::{Execution, State},
     objects::refusal,
@@ -1672,7 +1672,7 @@ pub(crate) struct Log {
     /// them appends.
     parts: HashMap<(String, u32), Parts>,
     /// How much of each text output's words it heard (bytes), and how many deltas (xs-209).
-    heard: BTreeMap<Words, usize>,
+    heard: Heard,
     said: u64,
     /// The run's own id and the cursor (`execution::Cursor::observed`) its record was last read whole at.
     looked: Option<(String, u64)>,
@@ -1870,9 +1870,8 @@ impl Runs {
         log.after = log.after.max(page.next_after);
         // The words its text outputs made since this follower last heard (xs-209), from memory, ahead of its outcome.
         let mut said = vec![];
-        for ((output, index, kind), byte_offset, delta) in self.service.engine.texts_after(&own, &mut log.heard) {
-            let delta = v1::OutputTextDelta::new(&output, index, delta, log.said)
-                .with_byte_offset(byte_offset);
+        for News { of: (output, index, kind), at, words, ended } in self.service.engine.texts_after(&own, &mut log.heard) {
+            let delta = v1::OutputTextDelta { ended, ..v1::OutputTextDelta::new(&output, index, words, log.said).with_byte_offset(at) };
             log.said += 1;
             let event = match kind {
                 Said::Answer => v1::Event::OutputTextDelta(delta),

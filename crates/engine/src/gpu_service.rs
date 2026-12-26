@@ -12161,7 +12161,7 @@ mod option_b_pool_tests {
         });
         let of = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.get(id).unwrap());
         let ends = |caller: &str, id: &str, state: State| wait(&format!("{caller}'s run {id} is {:?}, not {state:?}: {:?}", of(caller, id).state, of(caller, id).failure), &|| of(caller, id).state == state);
-        let heard = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.texts_after(id, &mut BTreeMap::new()).into_iter().map(|(_, _, text)| text).collect::<String>());
+        let heard = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.texts_after(id, &mut BTreeMap::new()).into_iter().map(|news| news.words).collect::<String>());
         let hear_their_own = |ids: &[String; 2], round: &str| for (caller, id) in callers.iter().zip(ids) {
             wait(&format!("{caller} hears {:?}", heard(caller, id)), &|| heard(caller, id) == format!("{round} of {caller}"));
         };

@@ -256,8 +256,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   }
 
   const writing = useWriting(view, live?.run)
-  // Its last word is written: what's left is Calcifer's, to keep it.
-  const written = Boolean(writing && settled(writing))
+  // Its last word is out: what's left is to keep it, and that takes as long as a disk does.
+  const written = Boolean(writing && (settled(writing) || writing.text?.some((item) => item.ended)))
   const now = streamedWords(writing)
   // Stopped, its run says nothing more; what it said stays until its version lands with it.
   const spoken = useRef<{ id?: string; words?: string }>({})
