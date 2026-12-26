@@ -65,6 +65,8 @@ mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
 #[cfg(test)]
+mod soon_tests;
+#[cfg(test)]
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
