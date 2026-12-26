@@ -2781,11 +2781,9 @@ impl Journal {
         Ok((held, record.invocation.parent))
     }
 
-    /// The rows an earlier build kept of its lists' items (`ahead`) go. So do, once, the plans and what functions read: they're made
-    /// anew, but for a plan that an unfinished run or a warm set names. Of what the Hub answered to a model's name, only what's of a
-    /// checkpoint whose header is `here` stays: for any other the Hub is asked again anyway. A project's rows stay (`metadata_actor`):
-    /// their answers are in its own storage, and its runs need them without a network. Then the journal is rewritten, by the next
-    /// start if a stop cuts that off: `secure_delete` zeroes a deleted cell, not a copy of it a page's rebalancing left in free space.
+    /// The rows an earlier build kept of its lists' items (`ahead`) go, and so do, once, its plans (`forget_plans`). Then the journal is
+    /// rewritten, by the next start if a stop cuts that off: `secure_delete` zeroes a deleted cell, not a copy of it a page's
+    /// rebalancing left in free space.
     pub(crate) fn forget_lists(&mut self, here: impl Fn(&tensorfs::format::ObjectRef) -> bool) -> io::Result<()> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         let rows: Vec<i64> = {
@@ -2796,37 +2794,55 @@ impl Journal {
         for id in &rows {
             delete_execution(&tx, *id)?;
         }
-        let earlier = tx.execute("UPDATE machine_metadata SET value='2' WHERE key='journal_format' AND value='1'", []).map_err(db_error)? > 0;
-        if earlier {
-            #[derive(serde::Deserialize)]
-            struct Answered {
-                header: tensorfs::format::ObjectRef,
-            }
-            let names: Vec<(String, String)> = {
-                let mut statement = tx.prepare("SELECT name,named FROM held_names WHERE name NOT LIKE 'local-private:%'").map_err(db_error)?;
-                let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db_error)?;
-                rows.collect::<Result<_, _>>().map_err(db_error)?
-            };
-            for (name, named) in names {
-                if !serde_json::from_str::<Answered>(&named).is_ok_and(|answered| here(&answered.header)) {
-                    tx.execute("DELETE FROM held_names WHERE name=?1", [name]).map_err(db_error)?;
-                }
-            }
-            // A project's name none (`encoded_metadata`).
-            tx.execute_batch("DELETE FROM resolutions WHERE actor NOT LIKE 'local-private:%';
-                DELETE FROM function_reads;
-                DELETE FROM preparations WHERE actor NOT LIKE 'local-private:%' AND id NOT IN (
-                    SELECT json_extract(record,'$.submission.preparation_id') FROM executions WHERE state IN ('queued','starting','running')
-                        AND json_extract(record,'$.submission.preparation_id') IS NOT NULL
-                    UNION SELECT json_extract(record,'$.preparation') FROM warm_sets WHERE json_extract(record,'$.preparation') IS NOT NULL);")
-                .map_err(db_error)?;
-        }
-        if earlier || !rows.is_empty() {
+        if !rows.is_empty() {
             tx.execute("DELETE FROM machine_metadata WHERE key='secure_delete'", []).map_err(db_error)?;
-            tracing::info!("{} list items' rows of an earlier build erased{}", rows.len(), if earlier { ", and its plans, which are made anew" } else { "" });
+            tracing::info!("{} list items' rows of an earlier build erased", rows.len());
         }
         commit(tx)?;
+        // A disk without room for it keeps no machine from starting.
+        if let Err(error) = self.forget_plans(here) {
+            tracing::warn!("an earlier build's plans stay until a start that can clear them: {error}");
+        }
         self.rewrite_owed()
+    }
+
+    /// The plans of an earlier build and what functions read go: they're made anew, but for a plan that an unfinished run or a warm set
+    /// names. Of what the Hub answered to a model's name, only what's of a checkpoint whose header is `here` stays: for any other the
+    /// Hub is asked again anyway. A project's rows stay (`metadata_actor`): their answers are in its own storage, and its runs need them
+    /// without a network.
+    fn forget_plans(&mut self, here: impl Fn(&tensorfs::format::ObjectRef) -> bool) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Answered {
+            header: tensorfs::format::ObjectRef,
+        }
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM machine_metadata WHERE key='journal_format' AND value='1')", [], |row| row.get::<_, bool>(0)).map_err(db_error)? {
+            return Ok(());
+        }
+        let names: Vec<(String, String)> = {
+            let mut statement = tx.prepare("SELECT name,named FROM held_names WHERE name NOT LIKE 'local-private:%'").map_err(db_error)?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        for (name, named) in names {
+            if !serde_json::from_str::<Answered>(&named).is_ok_and(|answered| here(&answered.header)) {
+                tx.execute("DELETE FROM held_names WHERE name=?1", [name]).map_err(db_error)?;
+            }
+        }
+        // A project's name none (`encoded_metadata`).
+        tx.execute_batch("DELETE FROM resolutions WHERE actor NOT LIKE 'local-private:%'; DELETE FROM function_reads; DELETE FROM machine_metadata WHERE key='secure_delete';")
+            .map_err(db_error)?;
+        commit(tx)?;
+        // In steps, the WAL emptied after each: in one, 1 GB of plans took a minute and as much room again.
+        while self.connection.execute("DELETE FROM preparations WHERE rowid IN (SELECT rowid FROM preparations WHERE actor NOT LIKE 'local-private:%' AND id NOT IN (
+                SELECT json_extract(record,'$.submission.preparation_id') FROM executions WHERE state IN ('queued','starting','running')
+                    AND json_extract(record,'$.submission.preparation_id') IS NOT NULL
+                UNION SELECT json_extract(record,'$.preparation') FROM warm_sets WHERE json_extract(record,'$.preparation') IS NOT NULL) LIMIT 100)", []).map_err(db_error)? > 0 {
+            self.empty_wal();
+        }
+        self.connection.execute("UPDATE machine_metadata SET value='2' WHERE key='journal_format'", []).map_err(db_error)?;
+        tracing::info!("an earlier build's plans erased: they're made anew");
+        Ok(())
     }
 
     /// A restarted machine holds no preparation. A preparing run it kept the spec of prepares
