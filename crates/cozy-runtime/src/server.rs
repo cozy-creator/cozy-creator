@@ -18258,6 +18258,13 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let least = table + head + block + spec.min_activation_bytes;
         assert_eq!(admit(least).unwrap().min_floor_bytes, least);
         assert!(matches!(admit(least - 2 * MIB), Err(LiveAdmissionRefusal::InfeasibleFloor { .. })));
+
+        // Before the GPU's libraries are loaded it isn't refused for what they may leave free.
+        let card = GpuDeviceResidency::new(-1, least + crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES);
+        let more = 192 * MIB;
+        let fresh = crate::gpu_residency::GpuResidencySnapshot { unmeasured_reserve_bytes: more, ..card.snapshot() };
+        assert_eq!(card.admit(&spec, &fresh, more).unwrap().min_floor_bytes, least);
+        assert!(card.admit(&spec, &fresh, more + 2 * MIB).is_err());
     }
 
     #[test]
