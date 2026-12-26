@@ -1180,12 +1180,7 @@ async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
     let api = make_api(temp.path());
     let vault = open_test_vault(&api, temp.path(), "past-its-limit", "one");
     clocks_off(&vault.root);
-    {
-        let session = held(&vault.root).unwrap();
-        let mut session = session.lock().unwrap();
-        (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
-        session.timer = timer(1, 0);
-    }
+    past_its_limit(&vault.root);
     let going = operating_now(&vault.root).unwrap();
     LOCKING.lock().unwrap().remove(&vault.root);
     stir();
@@ -1193,6 +1188,26 @@ async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(status(&vault.root).state, "unlocked");
     drop(going);
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+fn past_its_limit(root: &FsPath) {
+    let session = held(root).unwrap();
+    let mut session = session.lock().unwrap();
+    (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
+    session.timer = timer(1, 0);
+}
+
+/// A deadline's lock that broke off is begun again: the clock looks at the project once that one has ended, however it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_s_lock_that_broke_off_is_begun_again() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "broke-off", "one");
+    clocks_off(&vault.root);
+    past_its_limit(&vault.root);
+    lock_aside(&tokio::runtime::Handle::current(), vault.root.clone(), |_| panic!("this lock breaks off"));
     start_tests::until("locked", || status(&vault.root).state == "locked").await;
 }
 
@@ -2540,6 +2555,26 @@ async fn a_project_is_readable_only_outside_its_folder() {
         assert_eq!((mode(&outside), runtime.exists()), (0, false));
         assert!(platform::process::effective_uid() == 0 || fs::create_dir_all(outside.join("view/clips")).is_err());
     }
+}
+
+/// A lock that waits says who has a file of the project open, also where a link leads to Cozy's runtime folder: `/proc` names a file without
+/// the link.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_has_a_file_open_is_known_behind_a_link() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (base, link) = (temp.path().join("base"), temp.path().join("link"));
+    fs::create_dir(&base).unwrap();
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let api = make_api(&link);
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let view = view_path(&project_runtime(&api, &vault.root).unwrap()).unwrap();
+    fs::create_dir(&view).unwrap();
+    assert!(!own_files(&view));
+    let _open = fs::File::create(view.join("clip.mp4")).unwrap();
+    assert!(own_files(&view));
+    assert!(using(&view).contains(&format!("({})", std::process::id())), "{}", using(&view));
 }
 
 /// Once a project's view is closed, or its Calcifer has gone, a path in it is a locked project's to all that asks by a path, whatever

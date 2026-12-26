@@ -245,6 +245,8 @@ impl Home {
     /// - macOS: in this user's cache folder outside the home folder. Never a temporary one, which macOS empties of what wasn't read for
     ///   some days: a view there is a volume of its own, with the project's files.
     /// - Windows, whose views are drives, and an isolated home: in `runtime_dir()`.
+    ///
+    /// Its path has no link in it, so that a view is called what the mount table and `/proc` call it.
     pub fn vault_views(&self) -> crate::Result<PathBuf> {
         let runtime = self.runtime_dir();
         #[cfg(unix)]
@@ -254,7 +256,7 @@ impl Home {
         };
         let views = runtime.join(VAULT_VIEWS);
         durable::private_dir(&views)?;
-        Ok(views)
+        durable::canonical(&views)
     }
 
     /// Engine's state, identity and logs when this computer is a machine.
@@ -490,7 +492,7 @@ mod tests {
             dir.join(".cozy/run/calcifer-port.lock")
         );
         assert_eq!(home.vault_mounts(), dir.join(".cozy/run/vault-mounts"));
-        assert_eq!(home.vault_views().unwrap(), dir.join(".cozy/run/cozy-vault-views"));
+        assert_eq!(home.vault_views().unwrap(), durable::canonical(&dir).unwrap().join(".cozy/run/cozy-vault-views"));
         assert_eq!(
             home.calcifer_health(),
             dir.join(".cozy/cache/logs/health.log")

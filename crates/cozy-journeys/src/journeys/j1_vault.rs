@@ -6,8 +6,8 @@
 //! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project, its vault's configuration on the disk.
 //! 4. `cozy status --json` and `cozy vault status --json` confirm unlocked encrypted vault.
 //! 5. Applies a plaintext canary text node into the encrypted project.
-//! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext on disk. Open or locked, this computer's
-//!    index has only its folder.
+//! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext: neither in the project's folder, open or
+//!    locked, nor where the view was. Open or locked, this computer's index has only its folder.
 //! 7. Wrong passphrase fails with `vault_unlock_failed`.
 //! 8. Unlock via passphrase restores readable access.
 //! 9. Lock + unlock via `cozy1...` recovery secret restores readable access.
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     CozyRunner, HarnessConfig, JourneyError, ScratchProject, http_client, parse_last_json, random_hex,
-    refusal_code, scan_dir_for_plaintext,
+    refusal_code, scan_dir_for_plaintext, scan_ended_view,
 };
 
 const ECHO_TOML: &str = r#"[package]
@@ -275,6 +275,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         )));
     }
 
+    let view_of = |status: &Value| status["view"].as_str().map(std::path::PathBuf::from).ok_or_else(|| JourneyError::Assertion(format!("no view: {status}")));
+    let view = view_of(&vault_unlocked)?;
+
     // 5. Write a real plaintext canary text node into the encrypted project.
     let canary_yaml = format!("secret_note:\n  kind: text\n  text: \"{canary}\"\n");
     runner.run_ok_stdin(
@@ -285,6 +288,13 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     )?;
 
     only_its_folder_in_the_index(runner, &scratch.path, &[id, &code], "open")?;
+    if scan_dir_for_plaintext(&view, canary.as_bytes())?.is_empty() {
+        return Err(JourneyError::Assertion("the canary isn't found in the open view: the search proves nothing".into()));
+    }
+    let readable = scan_dir_for_plaintext(&scratch.path, canary.as_bytes())?;
+    if !readable.is_empty() {
+        return Err(JourneyError::Assertion(format!("an open project can be read in its own folder: {readable:?}")));
+    }
 
     // 6. Lock the project, confirm `project_locked` refusal, unmounted view, and ZERO plaintext on disk.
     runner.run_json("lock project", &["lock", "--json"], &scratch.path)?;
@@ -315,10 +325,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             locked_get.stdout, locked_get.stderr
         )));
     }
-    let leaked_files = scan_dir_for_plaintext(&scratch.path, canary.as_bytes())?;
+    let mut leaked_files = scan_dir_for_plaintext(&scratch.path, canary.as_bytes())?;
+    leaked_files.extend(scan_ended_view(&view, canary.as_bytes())?);
     if !leaked_files.is_empty() {
         return Err(JourneyError::Assertion(format!(
-            "plaintext canary leaked on disk inside locked encrypted project: {leaked_files:?}"
+            "plaintext canary leaked by the locked encrypted project: {leaked_files:?}"
         )));
     }
     only_its_folder_in_the_index(runner, &scratch.path, &[id, &code], "locked")?;
@@ -451,10 +462,12 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let unlock = |label: &str| runner.run_json(label, &["unlock", "--passphrase-file", &pass2.to_string_lossy(), "--json"], &scratch.path);
     let record = |label: &str, run: &str| runner.run_ok(label, &["run", "watch", run, "--once", "--json"], &scratch.path).map(|rec| rec.stdout);
     runner.run_json("run without a GPU", &["run", &echo, &input, "--json"], &scratch.path)?;
+    let view = view_of(&runner.run_json("the view of a run", &["vault", "status", "--json"], &scratch.path)?)?;
     runner.run_json("lock right after a run", &["lock", "--json"], &scratch.path)?;
-    let leaked = scan_dir_for_plaintext(&scratch.path, said.as_bytes())?;
+    let mut leaked = scan_dir_for_plaintext(&scratch.path, said.as_bytes())?;
+    leaked.extend(scan_ended_view(&view, said.as_bytes())?);
     if !leaked.is_empty() {
-        return Err(JourneyError::Assertion(format!("a run's text is on disk in the locked project: {leaked:?}")));
+        return Err(JourneyError::Assertion(format!("a run's text can be read of the locked project: {leaked:?}")));
     }
     unlock("unlock after a run")?;
     let first = record("the run, unlocked", "1")?;

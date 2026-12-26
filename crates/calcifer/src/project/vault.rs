@@ -73,11 +73,9 @@ static OPERATIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<OperationLock>>>> = Lazy
 static CONVERTING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// Each folder an operation holds, and the path it holds it by ([`guarded`]).
 static OPERATED: LazyLock<Mutex<HashMap<platform::durable::FileId, PathBuf>>> = LazyLock::new(Mutex::default);
-/// What wakes the vault clock (`start`) before its next deadline: a session began or is closing, its mount ended, work on its project
-/// began or ended (`stir`), an operation's reply is ready. A wall-clock alarm, which a suspend or a clock change doesn't put off.
-static CLOCK: LazyLock<Option<platform::alarm::Alarm>> = LazyLock::new(|| {
-    platform::alarm::Alarm::new().inspect_err(|e| tracing::warn!("vaults have no alarm, so the vault clock looks each second: {e}")).ok()
-});
+/// What wakes each `Api`'s vault clock (`start`) before its next deadline: a session began or is closing, its mount ended, work on its
+/// project began or ended (`stir`), an operation's reply is ready. A wall-clock alarm, which a suspend or a clock change doesn't put off.
+static CLOCKS: Mutex<Vec<Weak<platform::alarm::Alarm>>> = Mutex::new(Vec::new());
 /// How soon the clock looks at a vault again while what holds it or puts off its lock says nothing when it ends: a cut or a file
 /// move, a reader, an operation, a close a busy view or an unsaved page puts off.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -90,12 +88,12 @@ static STIRS: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| tokio
 
 pub(crate) fn stir() {
     nudge();
-    if let Some(clock) = &*CLOCK { clock.wake(); }
+    wake_clock();
 }
 
 /// The vault clock looks again; nothing waiting on a project's holders is told (a transition's or an operation's own end).
 pub(super) fn wake_clock() {
-    if let Some(clock) = &*CLOCK { clock.wake(); }
+    CLOCKS.lock().unwrap_or_else(PoisonError::into_inner).retain(|clock| clock.upgrade().map(|clock| clock.wake()).is_some());
 }
 
 /// What waits on a project's holders looks again (`STIRS`); the clock isn't woken.
@@ -3188,22 +3186,25 @@ pub(crate) fn start(api: &Arc<Api>) {
     });
     let runtime = tokio::runtime::Handle::current();
     let api = Arc::downgrade(api);
+    let alarm = platform::alarm::Alarm::new().inspect_err(|e| tracing::warn!("vaults have no alarm, so the vault clock looks each second: {e}")).ok().map(Arc::new);
+    CLOCKS.lock().unwrap_or_else(PoisonError::into_inner).extend(alarm.as_ref().map(Arc::downgrade));
     let clock = std::thread::Builder::new().name("vault-clock".into()).spawn(move || {
         let _runtime = runtime.enter();
         loop {
-            let Some(api) = api.upgrade() else { return };
+            // Another `Api`'s clock may have left a deadline to this one.
+            let Some(api) = api.upgrade() else { return wake_clock() };
             let roots: Vec<PathBuf> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
             let next = roots.into_iter().filter_map(|root| look(&api, &runtime, root)).chain(vault_operation::expire()).min();
             drop(api);
-            wait(next);
+            wait(alarm.as_deref(), next);
         }
     });
     if let Err(e) = clock { tracing::warn!("no vault clock, so no vault locks itself: {e}"); }
 }
 
 /// Until `at` passes or a stir. With no alarm, each second at most, so a vault still locks at its deadline.
-fn wait(at: Option<SystemTime>) {
-    let Some(clock) = &*CLOCK else {
+fn wait(alarm: Option<&platform::alarm::Alarm>, at: Option<SystemTime>) {
+    let Some(clock) = alarm else {
         return std::thread::sleep(at.map_or(AGAIN, |at| at.duration_since(SystemTime::now()).unwrap_or_default().min(AGAIN)));
     };
     if let Err(e) = clock.wait(at) {
@@ -3259,6 +3260,23 @@ fn held_on_local(api: &Arc<Api>, root: &FsPath, id: &str) -> Result<bool, Error>
 /// Vaults whose lock is going on a thread of its own.
 static LOCKING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
+/// `lock` for the project at `root`, on a task of its own. The clock leaves the project alone until it ends, and looks again then, also if
+/// it broke off.
+fn lock_aside(runtime: &tokio::runtime::Handle, root: PathBuf, lock: impl FnOnce(&FsPath) + Send + 'static) {
+    struct Going(PathBuf);
+    impl Drop for Going {
+        fn drop(&mut self) {
+            // One that broke off could do so again at once.
+            if std::thread::panicking() { std::thread::sleep(AGAIN); }
+            LOCKING.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+            wake_clock();
+        }
+    }
+    LOCKING.lock().expect("vault locks").insert(root.clone());
+    let going = Going(root);
+    runtime.spawn_blocking(move || { let going = going; lock(&going.0); });
+}
+
 /// One open vault's clocks and mount: when to look at it again (none: on a stir alone). Past its deadline, its lock begins as a task of
 /// its own (`lock_lapsed`), as one slow close must not delay another vault's deadline; the clock never waits on it.
 fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Option<SystemTime> {
@@ -3298,17 +3316,14 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
         let asked = ASKED.lock().expect("vault asks").get(&root).is_some_and(|at| at.elapsed() < ASKED_AGAIN);
         if !asked {
             ASKED.lock().expect("vault asks").insert(root.clone(), Instant::now());
-            LOCKING.lock().expect("vault locks").insert(root.clone());
             let api = api.clone();
-            let root = root.clone();
-            runtime.spawn_blocking(move || {
-                if unanswered(&api, &root) {
-                    if let Some(session) = held(&root) { mark_closing(&mut session.lock().expect("vault session")); }
-                    lock_lapsed(&api, &root, true);
+            lock_aside(runtime, root, move |root| {
+                if unanswered(&api, root) {
+                    if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
+                    lock_lapsed(&api, root, true);
                 }
-                LOCKING.lock().expect("vault locks").remove(&root);
-                ASKED.lock().expect("vault asks").remove(&root);
-                stir();
+                ASKED.lock().expect("vault asks").remove(root);
+                nudge();
             });
         }
         return Some(SystemTime::now() + ASKED_AGAIN);
@@ -3318,13 +3333,8 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
         let asks = until.filter(|_| work.is_some_and(|work| work.runs));
         return match work { Some(Work { told: false, .. }) => again(), _ => deadline.into_iter().chain(asks).min() };
     }
-    LOCKING.lock().expect("vault locks").insert(root.clone());
     let api = api.clone();
-    runtime.spawn_blocking(move || {
-        lock_lapsed(&api, &root, false);
-        LOCKING.lock().expect("vault locks").remove(&root);
-        wake_clock();
-    });
+    lock_aside(runtime, root, move |root| lock_lapsed(&api, root, false));
     None
 }
 
