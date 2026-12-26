@@ -151,13 +151,25 @@ pub(crate) struct BeatObservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AudioPlanMode {
-    /// Keep the source video's original soundtrack without generating new audio (`overall_soundscape: N/A`, `non_diegetic_music: N/A`).
+    /// Keep the source video's original soundtrack without generating new audio (`hear_source_audio=true, generate_audio=false`; `overall_soundscape: N/A`, `non_diegetic_music: N/A`).
     #[default]
     Original,
-    /// Generate synchronized audio through MiniMax-H3 (reusing `<Audio 1>` only when the source video actually has an audio stream).
+    /// Re-synthesize synchronized audio conditioned on the source video's soundtrack (`hear_source_audio=true, generate_audio=true`, reusing `<Audio 1>` only when the source video has an audio stream).
+    Resync,
+    /// Synthesize fresh synchronized audio from scratch without source audio conditioning (`hear_source_audio=false, generate_audio=true`).
     Generate,
-    /// Video only with no audio track (`overall_soundscape: N/A`, `non_diegetic_music: N/A`).
+    /// Video only with no audio track (`hear_source_audio=false, generate_audio=false`; `overall_soundscape: N/A`, `non_diegetic_music: N/A`).
     Mute,
+}
+
+impl AudioPlanMode {
+    pub(crate) const fn hear_source_audio(self) -> bool {
+        matches!(self, Self::Original | Self::Resync)
+    }
+
+    pub(crate) const fn generate_audio(self) -> bool {
+        matches!(self, Self::Resync | Self::Generate)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +193,7 @@ impl Default for H3PromptOptions {
 
 impl H3PromptOptions {
     pub(crate) fn include_generated_audio_reuse(self) -> bool {
-        self.audio == AudioPlanMode::Generate && self.source_has_audio
+        self.audio.hear_source_audio() && self.audio.generate_audio() && self.source_has_audio
     }
 }
 
@@ -1021,12 +1033,16 @@ fn compose_six_section(
     // ------------------------------------------------------------------------
     // 5. overall_soundscape: & 6. non_diegetic_music:
     // ------------------------------------------------------------------------
-    let soundscape = if !include_audio_reuse {
+    let soundscape = if !options.audio.generate_audio() {
         "N/A"
-    } else if uses_ref_media {
-        "The soundtrack <Audio 1> is copied in full."
+    } else if include_audio_reuse {
+        if uses_ref_media {
+            "The soundtrack <Audio 1> is copied in full."
+        } else {
+            "Preserve the original synchronized soundtrack from the guide plate."
+        }
     } else {
-        "Preserve the original synchronized soundtrack from the guide plate."
+        "Natural synchronized ambient and diegetic sound matching the visual scene and actions."
     };
     format!(
         "subject_definitions:\n{}\n\nsummary:\n{summary_text}\n\nretention_analysis:\n{}\n\ndetailed_description:\n{detailed}\n\noverall_soundscape:\n{soundscape}\n\nnon_diegetic_music:\nN/A",

@@ -32,26 +32,26 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::mount_h3_vae_on_store;
-use crate::image_h3::pack_h3_image_condition_and_target_latents;
+use crate::image_h3::pack_h3_image_condition_and_target_latents_with_prune;
 use crate::p_h3_image::{
     PH3_IMAGE_AUDIO_DIM, PH3_IMAGE_DEFAULT_MEGAPIXELS, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
     PH3_IMAGE_DUMMY_AUDIO_ROWS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_NOISE_AUG,
     PH3_IMAGE_PICTURE_MAX_PIXELS, PH3_IMAGE_PICTURE_MIN_PIXELS, PH3_IMAGE_STEPS,
     PH3_IMAGE_TEXT_LAYERS, PH3_IMAGE_UPSCALE_PROMPT, PH3_IMAGE_VISION_PIXELS,
     PH3_TEXT_CONNECTOR_SLOT, PH3ImageConfig, TextConnector, TextConnectorConfig,
-    build_ph3_image_packed_layout, draw_ph3_image_rng, encode_ph3_picture_rgb8,
+    build_ph3_image_packed_layout_with_compressed_refs, draw_ph3_image_rng, encode_ph3_picture_rgb8,
     ph3_image_sigmas_f32, ph3_image_timesteps, ph3_upscale_first_step, ph3_upscale_noise_start,
     size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageResumeMeta,
-    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
-    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source,
-    build_h3_image_prepare_hints, decode_and_finish_h3_image, decode_h3_image_resume_checkpoint,
-    encode_qwen3_vl_prompt, finish_h3_image_paused, h3_image_package_with_vae_slots, invalid_op,
-    mount_h3_image_dit_trunk, open_staged_references, push_text_tag_segments, resolve_adaln_source,
-    resolve_image_attn_and_seed, sample_h3_image_dit, unpatchify_h3_target_rows,
-    validate_even_latent_grid,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
+    H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome,
+    H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
+    build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
+    decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
+    h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
+    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
@@ -381,6 +381,9 @@ async fn run_ph3_entrypoint<'r>(
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
         req, meta.dit_lane, norm.seed, PH3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
+    let profile = req.inference_profile();
+    let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
+    let kv_policy = H3ImageKvPolicy::for_profile(profile, steps_per_img);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-4B text encoding, TextConnector, token_refiner,
     // and H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
@@ -392,6 +395,7 @@ async fn run_ph3_entrypoint<'r>(
         seq_len,
         text_tags,
         ref_grids,
+        ref_compressed_coords,
         cond_rows,
         refined_text,
         outpaint_mask,
@@ -441,6 +445,7 @@ async fn run_ph3_entrypoint<'r>(
             ckpt.meta.text_len,
             ckpt.meta.token_tags,
             ckpt.meta.ref_grids,
+            ckpt.meta.ref_compressed_coords,
             ckpt.meta.cond_len,
             refined_text,
             ckpt.outpaint_mask,
@@ -555,10 +560,34 @@ async fn run_ph3_entrypoint<'r>(
             None => None,
         };
         let target_init = upscale_init.as_deref().unwrap_or(&draws.target_noise);
-        let (cond_rows_f32, target_rows_f32, cond_rows) = pack_h3_image_condition_and_target_latents(
-            &ref_slices, &ref_noise_slices, target_init, target_lat_h, target_lat_w, PH3_IMAGE_NOISE_AUG,
+        let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
+            &ref_slices,
+            &ref_noise_slices,
+            target_init,
+            target_lat_h,
+            target_lat_w,
+            PH3_IMAGE_NOISE_AUG,
+            prune_cfg.as_ref(),
+            norm.upscale || interior_preserve,
         )
-        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents", e))?;
+        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
+        if packed_latents.spatial_stats.refs_compressed > 0 {
+            tracing::info!(
+                refs_compressed = packed_latents.spatial_stats.refs_compressed,
+                tokens_before = packed_latents.spatial_stats.tokens_before,
+                tokens_after = packed_latents.spatial_stats.tokens_after,
+                full_res = packed_latents.spatial_stats.full_res_tokens,
+                pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
+                dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
+                "p-h3-image spatial reference token compression complete"
+            );
+        }
+        let (cond_rows_f32, target_rows_f32, cond_rows, ref_compressed_coords) = (
+            packed_latents.cond_rows,
+            packed_latents.target_rows,
+            packed_latents.cond_row_count,
+            packed_latents.ref_compressed_coords,
+        );
 
         (
             target_width,
@@ -568,6 +597,7 @@ async fn run_ph3_entrypoint<'r>(
             seq_len,
             text_tags,
             ref_grids,
+            ref_compressed_coords,
             cond_rows,
             refined_text,
             outpaint_mask,
@@ -589,8 +619,16 @@ async fn run_ph3_entrypoint<'r>(
         req_pairs.extend([(t, H3_VIDEO_TAG), (t, H3_TEXT_TAG), (t, H3_AUDIO_TAG), (ref_t, H3_VIDEO_TAG)]);
     }
     let adaln_source = resolve_adaln_source(req, dit_cfg, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
-    let packed_layout = build_ph3_image_packed_layout(&text_tags, &ref_grids, target_lat_h, target_lat_w)
-        .map_err(|e| invalid_op("build_ph3_image_packed_layout", e))?;
+    let ref_specs: Vec<(u32, u32, Option<(u32, u32)>)> =
+        ref_grids.iter().map(|&(h, w)| (h, w, None)).collect();
+    let packed_layout = build_ph3_image_packed_layout_with_compressed_refs(
+        &text_tags,
+        &ref_specs,
+        ref_compressed_coords.as_deref(),
+        target_lat_h,
+        target_lat_w,
+    )
+    .map_err(|e| invalid_op("build_ph3_image_packed_layout_with_compressed_refs", e))?;
     if packed_layout.condition_rows != cond_rows {
         return Err(AuthorError::InvalidShape {
             op: "p_h3_image::resume_checkpoint".into(),
@@ -648,6 +686,7 @@ async fn run_ph3_entrypoint<'r>(
                 audio_rows: PH3_IMAGE_DUMMY_AUDIO_ROWS,
                 audio_dim: PH3_IMAGE_AUDIO_DIM,
             },
+            kv_policy,
         },
     )
     .await?;
@@ -667,6 +706,7 @@ async fn run_ph3_entrypoint<'r>(
                 cond_len: cond_rows,
                 token_tags: text_tags,
                 ref_grids,
+                ref_compressed_coords,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),

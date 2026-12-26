@@ -852,20 +852,6 @@ fn similarity_from_distance(dist: usize, len_a: usize, len_b: usize) -> f64 {
     round4((1.0 - (dist as f64) / (max_len as f64)).clamp(0.0, 1.0))
 }
 
-/// Pure-Rust normalized Levenshtein similarity (`1.0 - edit_dist / max_len`) after case-insensitive
-/// whitespace normalization. Returns `1.0` when both strings normalize to empty.
-pub fn normalized_levenshtein_similarity(expected: &str, observed: &str) -> f64 {
-    let a = normalize_ocr_text(expected);
-    let b = normalize_ocr_text(observed);
-    let a_len = a.chars().count();
-    let b_len = b.chars().count();
-    if a_len == 0 && b_len == 0 {
-        return 1.0;
-    }
-    let dist = levenshtein_distance(&a, &b);
-    similarity_from_distance(dist, a_len, b_len)
-}
-
 fn is_leading_apostrophe_elision(chars: &[char], quote_idx: usize) -> bool {
     let next_idx = quote_idx + 1;
     if next_idx >= chars.len() {

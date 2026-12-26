@@ -158,7 +158,7 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
 ///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
-pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error> {
+pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, Error> {
     let encrypted = match work.project {
         Some(named) => {
             let root = crate::project::named(api, named)?;
@@ -210,7 +210,7 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     } else if !work.named.is_empty() {
         normalize(work.named)
     } else if let Some(project) = work.project {
-        let pinned: Vec<On> = crate::project::pinned_machines(api, project).into_iter().map(On::Machine).collect();
+        let pinned: Vec<On> = crate::project::pinned_machines(api, project)?.into_iter().map(On::Machine).collect();
         // One that is ending still answers, so it would be quoted and picked, but it takes no new run (cl-1578).
         let mut live = normalize(&pinned);
         live.retain(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some()));
@@ -218,7 +218,7 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
             // Every pinned machine is gone: fall back to own pool (never an unnamed peer, cl-1066).
             return Ok(Candidates {
                 machines: usable_own_pool,
-                warnings: vec![],
+                warnings: vec!["No machine this project chose is there any more, so this goes to another of yours.".into()],
                 encrypted,
             });
         }
@@ -284,6 +284,8 @@ pub(crate) struct Job {
     /// It builds a model on a GPU, itself or a call it makes (`Interface::needs_gpu`): a machine with none takes it only on a time
     /// that stands on something (`api::estimate::quote`).
     pub gpu: bool,
+    /// As its run will ask: a question's quote knows that it pauses a render.
+    pub priority: v1::Priority,
     /// The machines it may go to.
     pub on: Vec<On>,
     /// Its project's scope: its history (`prior`) and what `local` holds of it (`scoped_picture`) are read in its project alone. None:
@@ -430,6 +432,8 @@ pub(crate) struct Picture {
     pub ready_at_ms: Option<i64>,
     /// What waits there that its frame doesn't list yet, as jobs ahead of any asked: every run sent to one on its way.
     pub ahead: Vec<v1::EstimateJob>,
+    /// The most urgent it runs anything of this computer's (`most_urgent`).
+    pub most: v1::Priority,
     /// The benchmarks its quotes stand on where a function's runs don't (cl-1024): those of every job quoted with it (`benched`).
     pub references: Arc<References>,
 }
@@ -635,6 +639,7 @@ pub(crate) fn asked(job: &Job, prior: Prior) -> v1::EstimateJob {
         size: job.size.clone(),
         gpus: job.gpus,
         gpu: job.gpu,
+        priority: job.priority,
         files_bytes: job.files_bytes,
         prior: prior.runs,
         prior_runs: prior.own,
@@ -682,11 +687,11 @@ pub(crate) fn formula(ask: &mut v1::EstimateJob, cost: Option<&::needs::Cost>, p
 }
 
 /// When `picture`'s machine would run each of `jobs` were they all sent there now, after its queue and what is ahead of it there; one on
-/// its way begins none before it serves. On this computer's clock.
+/// its way begins none before it serves. None is more urgent than the machine will run it. On this computer's clock.
 pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Vec<Offer> {
     let ready = picture.ready_at_ms.map_or(0, |at| (at - now).max(0) as u64);
     let asks: Vec<v1::EstimateJob> = (picture.ahead.iter().chain(jobs))
-        .map(|job| v1::EstimateJob { after_ms: job.after_ms.max(ready), ..job.clone() })
+        .map(|job| v1::EstimateJob { after_ms: job.after_ms.max(ready), priority: job.priority.min(picture.most), ..job.clone() })
         .collect();
     let quotes = api::estimate::quote(&picture.frame, now, &asks, &picture.references);
     let load = (picture.frame.queue.as_ref().map_or(0, Vec::len) + picture.ahead.len()) as u32;
@@ -779,7 +784,8 @@ fn last_picture(api: &Arc<Api>, on: &On, name: &str) -> Result<Picture, String> 
     if let Some(broken) = &frame.broken {
         return Err(format!("it's broken: {}", broken.message));
     }
-    Ok(Picture { on: on.clone(), name: name.to_owned(), frame: linked(api, name, frame), ready_at_ms: None, ahead: vec![], references: Arc::default() })
+    let most = most_urgent(api.calcifer.store(), name);
+    Ok(Picture { on: on.clone(), name: name.to_owned(), frame: linked(api, name, frame), ready_at_ms: None, ahead: vec![], most, references: Arc::default() })
 }
 
 /// Whether `frame` is its machine's whole picture: Engine answers its status while it starts with its identity and boot step alone
@@ -798,6 +804,13 @@ pub(crate) fn linked(api: &Arc<Api>, name: &str, mut frame: v1::StatusFrame) -> 
         frame.link_bytes_per_s = guess;
     }
     frame
+}
+
+/// The most urgent a run of this computer's can be on `machine`: someone else's computer runs it as `Normal` (cl-1607), unless it's
+/// joined as the owner's own (`--tier vault`).
+fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
+    let guest = |row: crate::store::MachineRow| row.trust.is_peer() && row.tier != Some(v1::PeerTier::VaultPeer);
+    if store.machine(machine).ok().flatten().is_some_and(guest) { v1::Priority::Normal } else { v1::Priority::Interactive }
 }
 
 /// Each job quoted on each of `machines` as `pictured`.
@@ -973,7 +986,8 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it's updating to cozy {own} first (run {})", run.name));
     }
     let frame = linked(api, &row.name, frame);
-    Ok(Picture { on: on.clone(), name: row.name, frame, ready_at_ms: None, ahead: vec![], references: Arc::default() })
+    let most = most_urgent(api.calcifer.store(), &row.name);
+    Ok(Picture { on: on.clone(), name: row.name, frame, ready_at_ms: None, ahead: vec![], most, references: Arc::default() })
 }
 
 /// An offer in a line of the log: `stand-c finishes in 480 s (Measured, warm)`, `pluto finishes in 390 s (None; 120 s preparing,
@@ -1131,6 +1145,67 @@ pub(crate) mod tests {
         }
     }
 
+    /// A fast machine in a ten-minute video against a slow idle one (cl-1607).
+    #[test]
+    fn a_question_goes_to_a_busy_machine_only_if_it_pauses_there() {
+        let picture = |name: &str, answer_ms: f64, most: v1::Priority| Picture {
+            on: On::Machine(name.into()),
+            name: name.into(),
+            frame: v1::StatusFrame {
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
+                serving_gpus: 1,
+                gpus: vec![v1::Gpu { name: "RTX 4090".into(), memory_bytes: 24 << 30, ..Default::default() }],
+                environments: vec![v1::Environment {
+                    package: "org/chat".into(),
+                    release: "1.0.0".into(),
+                    functions: vec![v1::HeldFunction { entrypoint: "write".into(), timed_as: "org/chat/write".into(), widths: vec![1] }],
+                    ..Default::default()
+                }],
+                times: Some(
+                    [("org/chat/write", answer_ms), ("org/video/generate", 600_000.0)]
+                        .map(|(function, ms)| v1::Timed {
+                            function: function.into(),
+                            runs: vec![v1::TimedRun { width: 1, ms, ..Default::default() }],
+                            ..Default::default()
+                        })
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            ready_at_ms: None,
+            ahead: vec![],
+            most,
+            references: Arc::default(),
+        };
+        let goes_to = |most: v1::Priority| {
+            let mut busy = picture("busy", 2_000.0, most);
+            busy.frame.gpus[0].tier2_yield_eta_ms = Some(1_200);
+            busy.frame.queue = Some(vec![v1::Queued {
+                run: "video".into(),
+                function: "org/video/generate".into(),
+                widths: vec![1],
+                running: true,
+                width: 1,
+                gpu_at_unix_ms: 1_000,
+                ..Default::default()
+            }]);
+            let question = crate::plan::Job {
+                ask: v1::EstimateJob { key: "0".into(), function: "org/chat/write@1.0.0".into(), gpu: true, priority: v1::Priority::Interactive, ..Default::default() },
+                priors: vec![],
+                machines: vec![0, 1],
+                needs: vec![],
+                after_at_ms: None,
+                after_untimed: false,
+                stay: None,
+                cost: None,
+            };
+            let placed = crate::plan::plan(&[busy, picture("idle", 20_000.0, v1::Priority::Interactive)], &[question], 1_000);
+            placed[0].chosen.as_ref().map(|(_, offer)| offer.machine.to_string())
+        };
+        assert_eq!(goes_to(v1::Priority::Interactive).as_deref(), Some("busy"));
+        assert_eq!(goes_to(v1::Priority::Normal).as_deref(), Some("idle"));
+    }
+
     #[test]
     fn soonest_normalizes_load_by_serving_gpus_on_tie() {
         // 1-GPU pod `gremmy` (1/1 saturated) vs 8-GPU pod `omega` (1/8 busy) and 2-GPU `zodd` (1/2 busy).
@@ -1236,7 +1311,7 @@ pub(crate) mod tests {
         assert_eq!(fallback.machine, On::Machine("alpha".into()));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn encrypted_project_never_placed_on_peers_across_all_paths() {
         let dir = tempfile::tempdir().unwrap();
         let home = platform::paths::Home::under(&dir.path().join("cozy"));
@@ -1303,15 +1378,17 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        // Create a real encrypted project directory (with KEYBAG_FILE) and an unencrypted one.
-        let enc_dir = dir.path().join("enc-proj");
-        std::fs::create_dir_all(&enc_dir).unwrap();
-        std::fs::write(enc_dir.join(project_vault::KEYBAG_FILE), b"{}").unwrap();
-        let enc_str = enc_dir.to_string_lossy().to_string();
+        // A question is quoted as urgent as its engine will run it.
+        let most = ["local", "peer-vault", "peer-compute"].map(|name| most_urgent(calcifer.store(), name));
+        assert_eq!(most, [v1::Priority::Interactive, v1::Priority::Interactive, v1::Priority::Normal]);
 
+        let _serial = crate::project::vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+        let vault = crate::project::vault::locking_tests::open_test_vault(&api, dir.path(), "enc-proj", "one");
+        let enc_dir = vault.root.clone();
+        let enc_str = enc_dir.to_string_lossy().to_string();
         let plain_dir = dir.path().join("plain-proj");
         std::fs::create_dir_all(&plain_dir).unwrap();
-        std::fs::write(plain_dir.join("project.db"), b"").unwrap();
+        crate::project::made_new(&api, &plain_dir, "Plain", false).unwrap();
         let plain_str = plain_dir.to_string_lossy().to_string();
 
         // 1. Naming no machine, an encrypted project never gets a peer, and any other project does.

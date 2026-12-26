@@ -2267,11 +2267,11 @@ impl Calcifer {
     }
 
     /// A wait its machine names, kept in the run's log once as it begins, at the machine's time: whether it is news there
-    /// (cl-1086: a wait no line names was a hang to whoever read the logs).
+    /// (cl-1086: a wait no line names was a hang to whoever read the logs). While runs before it follow one another, it's one wait.
     fn wait_said(&self, id: &RunId, reason: &str) -> bool {
         let mut live = lock(&self.live);
         let said = &mut live.entry(id.clone()).or_default().said_wait;
-        let news = said.as_deref() != Some(reason);
+        let news = said.as_deref().map(v1::waits_on) != Some(v1::waits_on(reason));
         if news {
             *said = Some(reason.to_owned());
         }
@@ -2645,6 +2645,8 @@ impl Calcifer {
             on: vec![On::Machine(machine.to_owned())],
             placed: !run.pinned,
             hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            // `Batch` would leave the prompt as typed while its machine is busy.
+            priority: run.spec.priority.max(::api::machine::Priority::Normal),
             ..Place::default()
         };
         let mut rewrite = Box::pin(api.enhancer.rewritten(&api, unwritten.rewriting.clone(), place, false, false));

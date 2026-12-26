@@ -1,8 +1,8 @@
 //! Pure-Rust general-purpose cached benchmark & checking system (`cozy-eval bench`).
 //!
 //! Covers:
-//! - Persistent content-addressed caching (`fal`, `cozy`, `comfyui`, `eval`, `blobs`) with
-//!   idempotent seeding from verified v0.1.0 live & perf runs ([`cache`]).
+//! - Persistent content-addressed caching (`fal`, `cozy`, `comfyui`, `eval`, `blobs`)
+//!   ([`cache`]).
 //! - 7-GPU target matrix (`B200`, `H100`, `RTX 5090`, `RTX 4090`, `RTX 5070 Ti`, `RTX 3090`,
 //!   `RTX 3060`) plus `RTX PRO 6000`, manifest-driven active model benchmark specs + data-only
 //!   external oracle overlays, TensorHub dataset suite resolution ([`resolve_hub_bench_suite`]),
@@ -25,7 +25,7 @@ pub mod schema;
 pub mod serve;
 
 pub use cache::{
-    BenchCache, CacheCounts, CacheStatus, SeedSummary, comfy_cache_key, cozy_cache_key,
+    BenchCache, CacheCounts, CacheStatus, comfy_cache_key, cozy_cache_key,
     cozy_kernel_cache_key, eval_cache_key, fal_cache_key, kernel_ref_cache_key,
 };
 pub use comfy::{
@@ -41,7 +41,7 @@ pub use report::{
 pub use runners::{
     ConsecutiveFailureGuard, CozyRunner, CozyRunnerConfig, DEFAULT_MAX_CONSECUTIVE_FAILURES,
     FalRunner, MachineBuildInfo, PodManager, PodRentOutcome, PromptRewriter, RentedPod,
-    RewriteOutcome, detect_git_rc_tag, detect_machine_gpu, detect_machine_info,
+    RewriteOutcome, detect_git_rc_tag, detect_machine_info, gpu_memory_limit,
     is_fatal_preflight_error, resolve_rc_version,
 };
 pub use schema::{

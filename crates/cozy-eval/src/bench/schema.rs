@@ -1654,6 +1654,9 @@ pub struct CacheRecord {
     /// Canonical GPU SKU slug (`"b200"`, `"h100-sxm5-80gb"`, etc.).
     #[serde(default)]
     pub gpu_sku: Option<String>,
+    /// How much of the GPU's memory the run could use, in bytes; `None` for all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_limit: Option<u64>,
     /// Output image/video height in pixels.
     #[serde(default)]
     pub height: Option<u32>,

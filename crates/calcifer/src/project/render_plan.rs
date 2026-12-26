@@ -508,6 +508,7 @@ fn compact(fields: &Map<String, Value>) -> Map<String, Value> {
         "fps",
         "duration",
         "audio",
+        "hear_source_audio",
         "generate_audio",
         "precision",
         "guidance",

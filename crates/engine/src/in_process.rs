@@ -1348,6 +1348,7 @@ impl InProcessMachine {
                     })?;
                 }
                 runs.purge_private_wasm_memo(&descriptor.project_id);
+                runs.service.let_go_in(&descriptor.project_id);
                 runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| {
                     Error::conflict("private_storage_busy", "private output custody is still active")
                 })?;
@@ -3019,12 +3020,11 @@ mod tests {
         let items = items.map(|(key, spec)| v1::Predicted { key, spec, interface: None });
         machine.prepare(v1::Prepare { items: items.to_vec() }).await.unwrap();
         says("its request (2 fields)", String::new()).await;
-        // A project's run, its function no interactive one.
+        // A project's run.
         let (project, token, _) = project(dir.path());
         let in_project = machine.with_private(project, token);
-        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: v1::RunSpec { priority: v1::RequestPriority::Interactive, ..marked(Default::default()) } };
+        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: marked(Default::default()) };
         in_project.submit_batch(v1::RunBatch { runs: vec![run], ..Default::default() }).await.unwrap().0.remove(0).unwrap();
-        says("interactive priority", String::new()).await;
         // Its own project is told by name what it waits for.
         let mut told = in_project.events(&format!("{MARK}-in-project"), 0).await.unwrap();
         while !matches!(told.next().await.unwrap().unwrap().event, v1::Event::State(state) if state.waiting.contains("can't connect") && state.waiting.contains(MARK)) {}
@@ -3226,7 +3226,7 @@ mod tests {
             lane: String::new(),
             order: 0,
             card: None,
-            wasm_object: None,
+            module: None,
             input: serde_json::Value::Null,
         };
         std::thread::spawn(move || {
@@ -3467,6 +3467,223 @@ mod tests {
         stop(host);
     }
 
+    /// `project` at `folder`, as its marker says.
+    fn at(project: &mut v1::LocalPrivateStorage, token: &str, folder: &Path) {
+        project.view_root = platform::durable::canonical(folder).unwrap();
+        let marker = v1::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: token.to_owned() };
+        std::fs::write(folder.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+    }
+
+    const OWN: &str = "quiet-heron";
+
+    /// Sends run `id` of the project's own package, which traps as soon as it runs.
+    async fn send_own(machine: &InProcessMachine, project: &v1::LocalPrivateStorage, id: &str) -> Vec<u8> {
+        let package = format!("local/{OWN}");
+        let (sha, wasm, card_digest, card) = stage_pkg(&package, build_pkg("(unreachable)"));
+        let (wasm_path, card_path) = (project.view_root.join("sent.wasm"), project.view_root.join("sent.card.json"));
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&card_path, &card).unwrap();
+        machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+        let release = v1::Release { package, release: "local".into(), card: card_digest, ..Default::default() };
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(release)),
+            entrypoint: "run".into(),
+            payload: Some(v1::Json::parse("{}").unwrap()),
+            ..Default::default()
+        };
+        machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
+        wasm
+    }
+
+    async fn trapped(machine: &InProcessMachine, id: &str) {
+        let mut events = machine.events(id, 0).await.unwrap();
+        loop {
+            if let v1::Event::Outcome(ended) = events.next().await.unwrap().unwrap().event {
+                assert_eq!(ended.reason.unwrap().code, "wasm_trap", "{id}: it ran");
+                return;
+            }
+        }
+    }
+
+    /// The only package in `packages`.
+    #[track_caller]
+    fn only(packages: &Path) -> PathBuf {
+        let mut found: Vec<_> = std::fs::read_dir(packages).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.join("module.wasm").is_file()).collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.remove(0)
+    }
+
+    /// cl-1585: an encrypted project's own package is in the project only, also where two projects have the same one. It's found after the
+    /// project was moved, and nothing keeps it open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encrypted_projects_own_package_is_in_the_project_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = || local_options(dir.path(), 14);
+        let mut host = InProcessMachine::boot_local(opts()).await.unwrap();
+        let shared = host.live().unwrap().runs.service.catalog.root().to_path_buf();
+        // Copies it to where all packages are, for whoever has it now.
+        let for_all = |own: &Path| {
+            let records = rusqlite::Connection::open(shared.with_file_name("execution/executions.sqlite3")).unwrap();
+            records.execute("UPDATE installations SET record=json_remove(record,'$.in_project')", []).unwrap();
+            let to = shared.join(own.file_name().unwrap());
+            std::fs::create_dir(&to).unwrap();
+            for file in ["module.wasm", "release.json", ".hold"] {
+                std::fs::copy(own.join(file), to.join(file)).unwrap();
+            }
+            let record = std::fs::read_to_string(own.join("generation.json")).unwrap();
+            let path = serde_json::to_string(&to.join("module.wasm")).unwrap();
+            assert!(record.contains("\"module.wasm\""), "{record}");
+            std::fs::write(to.join("generation.json"), record.replace("\"module.wasm\"", &path)).unwrap();
+            for old in ["gpu/interfaces", "execution/tmp/wasm-objects"] {
+                let old = shared.with_file_name(old);
+                std::fs::create_dir_all(&old).unwrap();
+                std::fs::write(old.join("own"), OWN).unwrap();
+            }
+        };
+        let (mut project, token, _) = project(dir.path());
+        project.ordinary = false;
+        let mut view = dir.path().join("project");
+        std::fs::create_dir(dir.path().join("second")).unwrap();
+        let (mut second, second_token, _) = self::project(&dir.path().join("second"));
+        second.ordinary = false;
+        at(&mut second, &second_token, &dir.path().join("second/project"));
+        let second_packages = second.view_root.join(".vault-machine/generations");
+        for id in ["here", "moved", "two-have-it", "one-was-closed", "unnamed"] {
+            if id == "moved" {
+                let elsewhere = dir.path().join("elsewhere");
+                std::fs::rename(&view, &elsewhere).unwrap();
+                view = elsewhere;
+            }
+            at(&mut project, &token, &view);
+            let machine = host.machine().with_private(project.clone(), token.clone());
+            let wasm = send_own(&machine, &project, id).await;
+            trapped(&machine, id).await;
+            let packages = view.join(".vault-machine/generations");
+            if ["two-have-it", "one-was-closed"].contains(&id) {
+                let (closed, run) = (id == "one-was-closed", format!("{id}-second"));
+                let machine = host.machine().with_private(second.clone(), second_token.clone());
+                send_own(&machine, &second, &run).await;
+                trapped(&machine, &run).await;
+                if closed {
+                    machine.close_private().await.unwrap();
+                }
+                stop(host);
+                let own = only(&packages);
+                std::fs::remove_dir_all(only(&second_packages)).unwrap();
+                for_all(&own);
+                std::fs::remove_dir_all(&own).unwrap();
+                host = InProcessMachine::boot_local(opts()).await.unwrap();
+                assert_eq!(std::fs::read(only(&shared).join("module.wasm")).unwrap(), wasm, "its project isn't open yet");
+                if closed {
+                    // Installed again, in the second one, before the first one opens.
+                    let machine = host.machine().with_private(second.clone(), second_token.clone());
+                    send_own(&machine, &second, "again").await;
+                    trapped(&machine, "again").await;
+                    // Until the run has let go of the package.
+                    std::fs::File::open(shared.join(own.file_name().unwrap()).join(".hold")).unwrap().lock().unwrap();
+                }
+                assert_eq!(std::fs::read(only(&shared).join("module.wasm")).unwrap(), wasm, "the first one has no copy yet");
+                let machine = host.machine().with_private(project.clone(), token.clone());
+                machine.probe_private().await.unwrap();
+                assert_eq!(std::fs::read(only(&packages).join("module.wasm")).unwrap(), wasm, "as its project opened");
+                assert_eq!(shared.join(own.file_name().unwrap()).exists(), !closed, "it goes once each has its own");
+                let machine = host.machine().with_private(second.clone(), second_token.clone());
+                machine.probe_private().await.unwrap();
+                assert_eq!(std::fs::read(only(&second_packages).join("module.wasm")).unwrap(), wasm, "as the second one opened");
+                machine.close_private().await.unwrap();
+                let machine = host.machine().with_private(project.clone(), token.clone());
+                let run = format!("{id}-2");
+                send_own(&machine, &project, &run).await;
+                trapped(&machine, &run).await;
+            }
+            let own = only(&packages);
+            assert_eq!(std::fs::read(own.join("module.wasm")).unwrap(), wasm, "{id}");
+
+            host.machine().with_private(project.clone(), token.clone()).close_private().await.unwrap();
+            #[cfg(target_os = "linux")]
+            for open in std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|open| std::fs::read_link(open.path()).ok()) {
+                assert!(!open.starts_with(&project.view_root), "{id}: {} is still open", open.display());
+            }
+            if id == "unnamed" {
+                stop(host);
+                for_all(&own);
+                host = InProcessMachine::boot_local(opts()).await.unwrap();
+            }
+            let mut folders = vec![dir.path().to_path_buf()];
+            while let Some(at) = folders.pop() {
+                for path in std::fs::read_dir(at).unwrap().flatten().map(|entry| entry.path()).filter(|path| *path != view && *path != second.view_root) {
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else if let Ok(bytes) = std::fs::read(&path) {
+                        let holds = |what: &[u8]| bytes.windows(what.len()).any(|part| part == what);
+                        assert!(!holds(&wasm) && !holds(OWN.as_bytes()), "{id}: {} has it too", path.display());
+                    }
+                }
+            }
+        }
+        stop(host);
+    }
+
+    /// A run of a project's own package waits as the project's folder goes away for a moment: it runs once the folder is back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_of_a_projects_own_package_waits_for_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 14)).await.unwrap();
+        let service = host.live().unwrap().runs.service.clone();
+        // Runs that take all of the CPU's places.
+        let (sha, wasm, card_digest, card) = stage_pkg("acme/spins", build_pkg("(loop $s (br $s))"));
+        let (wasm_path, card_path) = (dir.path().join("spins.wasm"), dir.path().join("spins.card.json"));
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&card_path, &card).unwrap();
+        host.machine().put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+        let spins: Vec<String> = (0..std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 4).max(1))).map(|n| format!("spins-{n}")).collect();
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "acme/spins".into(), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
+            entrypoint: "run".into(),
+            payload: Some(v1::Json::parse("{}").unwrap()),
+            ..Default::default()
+        };
+        let runs = spins.iter().map(|id| v1::RunRequest { id: id.clone(), spec: spec.clone() }).collect();
+        host.machine().submit_batch(v1::RunBatch { runs, ..Default::default() }).await.unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let listed = |id: &str, there: fn(&v1::RunState) -> bool, machine: InProcessMachine| {
+            let id = id.to_owned();
+            async move {
+                while !machine.runs(0, 100).await.unwrap().runs.iter().any(|run| run.id == id && there(run)) {
+                    assert!(std::time::Instant::now() < until, "{id}: {:?}", machine.runs(0, 100).await.unwrap().runs);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        for id in &spins {
+            listed(id, |run| run.state == "running", host.machine()).await;
+        }
+        let (mut project, token, _) = project(dir.path());
+        project.ordinary = false;
+        let view = dir.path().join("project");
+        at(&mut project, &token, &view);
+        let machine = host.machine().with_private(project.clone(), token.clone());
+        send_own(&machine, &project, "waits").await;
+        let mut events = machine.events("waits", 0).await.unwrap();
+        while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.waiting.contains("CPU")) {}
+        drop(events);
+        let away = dir.path().join("away");
+        std::fs::rename(&view, &away).unwrap();
+        for id in &spins {
+            host.machine().cancel(id).await.unwrap();
+        }
+        while !service.engine.is_away(Some(&project)) {
+            assert!(std::time::Instant::now() < until, "it doesn't wait for its folder");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::rename(&away, &view).unwrap();
+        trapped(&machine, "waits").await;
+        drop(service);
+        stop(host);
+    }
+
     /// One weightless `.wasm` run ended and one still runs; neither may keep the store from the next boot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_machine_that_ran_wasm_packages_stops_and_boots_again() {
@@ -3544,10 +3761,8 @@ mod tests {
         let (project, token, other) = project(dir.path());
         let mut held = None;
         let mut host = host;
-        use v1::RequestPriority::{Background, Interactive, Speculative};
-        // Only Cozy's own functions run as interactive.
-        let cases = [("running", "", Speculative, Speculative), ("compiling", &*slow_to_compile, Interactive, Background), ("silent", "", Speculative, Speculative)];
-        for (id, ahead, asked, ran_at) in cases {
+        use v1::Priority::{Batch, Interactive};
+        for (id, ahead, asked) in [("running", "", Batch), ("compiling", &*slow_to_compile, Interactive), ("silent", "", Batch)] {
             drop(held.take());
             let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
@@ -3620,7 +3835,7 @@ mod tests {
                     break ended;
                 }
             };
-            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", Some(ran_at)), "{id} went on until its fuel was gone");
+            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", Some(asked)), "{id} went on until its fuel was gone");
         }
         host.shutdown();
     }

@@ -182,15 +182,7 @@ pub fn validate_run_vram_telemetry(
             [a, b, c].into_iter().flatten().max()
         })
         .max();
-    let direct_peak = [
-        full.pointer("/measurements/memory/peak_bytes")
-            .and_then(Value::as_u64),
-        full.pointer("/measurements/memory/stats/peak_bytes")
-            .and_then(Value::as_u64),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
+    let direct_peak = full.pointer("/measurements/memory/peak_bytes").and_then(Value::as_u64);
     let report_peak = full
         .pointer("/report/measured")
         .and_then(Value::as_array)

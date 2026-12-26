@@ -256,6 +256,7 @@ pub fn parse_comfy_cell_output(stdout: &str, stderr: &str) -> ComfyCellOutput {
 pub struct ComfyRunner {
     cozy_bin: PathBuf,
     comfy_dir: String,
+    gpu_memory_limit: Option<u64>,
     warm_runs: usize,
     refresh: bool,
     dry_run: bool,
@@ -266,6 +267,7 @@ impl ComfyRunner {
         Self {
             cozy_bin,
             comfy_dir: DEFAULT_POD_COMFY_DIR.to_owned(),
+            gpu_memory_limit: None,
             warm_runs,
             refresh,
             dry_run,
@@ -275,6 +277,12 @@ impl ComfyRunner {
     /// Override the ComfyUI installation directory on the remote pod.
     pub fn with_comfy_dir(mut self, dir: impl Into<String>) -> Self {
         self.comfy_dir = dir.into();
+        self
+    }
+
+    /// ComfyUI has no such limit: another process holds the rest of the GPU's memory while a case runs, as if the GPU were smaller.
+    pub fn with_gpu_memory_limit(mut self, limit: Option<u64>) -> Self {
+        self.gpu_memory_limit = limit;
         self
     }
 
@@ -506,7 +514,8 @@ impl ComfyRunner {
             .as_deref()
             .map(normalize_comfy_lane_label);
 
-        let retry_flag_tiers: &[&str] = if profile.is_some_and(|p| p.lowvram_retry) {
+        let lowvram_retry = self.gpu_memory_limit.is_some() || profile.is_some_and(|p| p.lowvram_retry);
+        let retry_flag_tiers: &[&str] = if lowvram_retry {
             &["", "--lowvram", "--novram"]
         } else {
             &[""]
@@ -556,6 +565,7 @@ impl ComfyRunner {
                     case.width,
                     case.height,
                 )?;
+                let key = super::cache::with_gpu_memory_limit(key, self.gpu_memory_limit)?;
                 if let Some(hit) = cache.get_record("comfyui", &key)?
                     && hit.status == "ok"
                     && hit.output_blob.is_some()
@@ -580,6 +590,7 @@ impl ComfyRunner {
                 case.width,
                 case.height,
             )?;
+            let key = super::cache::with_gpu_memory_limit(key, self.gpu_memory_limit)?;
             let mut metadata = BTreeMap::new();
             if let Some(ref dt) = matched_weight_dtype {
                 metadata.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
@@ -603,6 +614,7 @@ impl ComfyRunner {
                 execution_s: None,
                 fal_endpoint: None,
                 gpu_sku: Some(gpu_norm),
+                gpu_memory_limit: self.gpu_memory_limit,
                 height: case.height,
                 kernel_setting: None,
                 lane: matched_lane,
@@ -680,6 +692,7 @@ impl ComfyRunner {
                 "flags": comfy_flags,
                 "ref_paths": remote_ref_paths,
                 "gpu_sku": gpu_norm,
+                "gpu_memory_limit": self.gpu_memory_limit,
             });
 
             let job_slug = format!("{}_{}", shell_safe(&model.id), shell_safe(&case.id));
@@ -710,7 +723,7 @@ impl ComfyRunner {
             );
             let is_oom = parsed.status == "oom" || is_oom_text(&err_text.to_ascii_lowercase());
             last_parsed = parsed;
-            if is_oom && profile.is_some_and(|p| p.lowvram_retry) {
+            if is_oom && lowvram_retry {
                 eprintln!(
                     "[comfy] OOM on {gpu_norm} for {}/{} (tier `{tier_flag}`); retrying next VRAM tier",
                     model.id, case.id
@@ -784,6 +797,7 @@ impl ComfyRunner {
             cache,
             pod_name,
             &gpu_norm,
+            self.gpu_memory_limit,
             model,
             case,
             &ref_sha256s,
@@ -805,6 +819,7 @@ pub fn materialize_comfy_record(
     cache: &BenchCache,
     pod_name: &str,
     gpu_norm: &str,
+    gpu_memory_limit: Option<u64>,
     model: &ModelBenchSpec,
     case: &PromptCase,
     ref_sha256s: &[String],
@@ -848,6 +863,7 @@ pub fn materialize_comfy_record(
         case.width,
         case.height,
     )?;
+    let cache_key = super::cache::with_gpu_memory_limit(cache_key, gpu_memory_limit)?;
 
     let warm_median_s = parsed
         .warm_median_s
@@ -912,6 +928,7 @@ pub fn materialize_comfy_record(
         execution_s: warm_median_s.or(cold_s),
         fal_endpoint: None,
         gpu_sku: Some(gpu_norm.to_owned()),
+        gpu_memory_limit,
         height,
         kernel_setting: None,
         lane: matched_lane,
@@ -1248,6 +1265,7 @@ COZY_COMFY_DRIVER_EOF
 /// Embedded ComfyUI cell runner executed ONLY inside ComfyUI's own isolated pod venv.
 /// Never swallows exceptions or tracebacks (`traceback.format_exc()` always emitted + returned).
 const COMFY_REMOTE_DRIVER_SRC: &str = r#"
+import atexit
 import glob
 import importlib.metadata as md
 import json
@@ -1313,6 +1331,39 @@ def collect_fingerprint() -> dict:
     return fp
 
 
+def used_mib() -> float:
+    out = subprocess.check_output(
+        ["nvidia-smi", "-i", "0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        text=True, timeout=10,
+    )
+    return float(out.splitlines()[0].strip())
+
+
+class RestOfTheGpu:
+    """Another process that holds the GPU's memory but for `limit` bytes, until this one ends."""
+    HOLD = (
+        "import sys, torch\n"
+        "free = torch.cuda.mem_get_info()[0]\n"
+        "held = torch.empty(max(free - int(sys.argv[1]), 0), dtype=torch.uint8, device='cuda')\n"
+        "print(torch.cuda.mem_get_info()[0], flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    held_mib = 0.0
+
+    def __init__(self, limit: int):
+        before = used_mib()
+        self.proc = subprocess.Popen([str(VENV_PY), "-c", self.HOLD, str(limit)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        atexit.register(self.stop)
+        free = self.proc.stdout.readline().strip()
+        if not free or int(free) > limit + (64 << 20):
+            raise RuntimeError(f"at most {limit} bytes of the GPU should be free, but it's {free or 'unknown'}")
+        RestOfTheGpu.held_mib = used_mib() - before
+
+    def stop(self) -> None:
+        self.proc.stdin.close()
+        self.proc.wait(timeout=30)
+
+
 class NvmlPeak:
     def __init__(self, interval: float = 0.15):
         self.interval = interval
@@ -1326,19 +1377,12 @@ class NvmlPeak:
     def stop(self) -> float:
         self._stop.set()
         self._t.join(timeout=2.0)
-        return self.peak_mib
+        return max(self.peak_mib - RestOfTheGpu.held_mib, 0.0)
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                out = subprocess.check_output(
-                    ["nvidia-smi", "-i", "0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                    text=True, timeout=3,
-                ).strip()
-                if out:
-                    v = float(out.splitlines()[0].strip())
-                    if v > self.peak_mib:
-                        self.peak_mib = v
+                self.peak_mib = max(self.peak_mib, used_mib())
             except Exception:
                 pass
             self._stop.wait(self.interval)
@@ -1853,6 +1897,8 @@ def main() -> None:
     w = int(JOB.get("width") or 1024)
     h = int(JOB.get("height") or 1024)
     steps = JOB.get("steps")
+    if JOB.get("gpu_memory_limit"):
+        RestOfTheGpu(int(JOB["gpu_memory_limit"]))
 
     if model == "p-h3-image":
         dl_file("PrunaAI/P-H3-Image-comfy", "diffusion_models/p-h3-image_int8_convrot.safetensors", "diffusion_models")
@@ -2078,6 +2124,7 @@ mod tests {
             &cache,
             "h100-pod",
             "h100-sxm5-80gb",
+            None,
             &model,
             &case,
             &[],
@@ -2123,6 +2170,7 @@ mod tests {
             &cache,
             "h100-pod",
             "h100-sxm5-80gb",
+            None,
             &model,
             &case,
             &[],

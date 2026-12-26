@@ -1,45 +1,16 @@
-//! Pluggable semantic similarity traits (`ImageTextScorer`, `SubjectSimilarityScorer`,
-//! `DistributionScorer`) plus pure-Rust cosine, RGB histogram, perceptual difference-hash (`dHash`),
-//! and population diversity (mode-collapse) metrics.
-//!
-//! Native Strassen CLIP / SigLIP2 / DINOv2 encoders plug straight into these traits without
-//! changing downstream scoring, reporting, or trajectory gates.
-
-use std::collections::BTreeMap;
+//! The [`SubjectSimilarityScorer`] trait of the CLIP and DINOv2 encoders, plus pure-Rust cosine,
+//! RGB histogram, perceptual difference-hash (`dHash`) and population diversity (mode-collapse)
+//! metrics.
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 
-use crate::manifest::EvalLane;
-use crate::metrics::{Metric, MetricCostClass, MetricInput, MetricOutput, MetricScope, MetricSpec};
 use crate::Result;
-
-/// Pluggable image-text alignment scorer (e.g. CLIP-T, SigLIP2-T).
-pub trait ImageTextScorer: Send + Sync {
-    /// Scorer implementation name for protocol metadata (e.g. `"strassen:clip-vit-l14"`).
-    fn name(&self) -> &str;
-
-    /// Return semantic similarity between `image` and `prompt` (typically cosine similarity).
-    fn score_image_text(&self, image: &RgbImage, prompt: &str) -> Result<f64>;
-}
 
 /// Pluggable visual subject similarity scorer (e.g. DINOv2, CLIP-I, or color histogram baseline).
 pub trait SubjectSimilarityScorer: Send + Sync {
-    /// Scorer implementation name for protocol metadata (e.g. `"strassen:dinov2-base"`).
-    fn name(&self) -> &str;
-
     /// Return subject similarity between `reference` and `candidate`.
     fn score_subject_pair(&self, reference: &RgbImage, candidate: &RgbImage) -> Result<f64>;
-}
-
-/// Pluggable population distribution distance scorer (e.g. embedding FID / KID for training runs).
-pub trait DistributionScorer: Send + Sync {
-    /// Scorer implementation name (e.g. `"strassen:dinov2-kid@1"`).
-    fn name(&self) -> &str;
-
-    /// Compute distribution distance between a reference image set and a candidate image set.
-    fn score_distribution(&self, reference_set: &[&RgbImage], candidate_set: &[&RgbImage]) -> Result<f64>;
 }
 
 /// Compute cosine similarity in `[-1.0, 1.0]` between two equal-length float vectors (`0.0` if
@@ -203,15 +174,6 @@ impl DiversityAccumulator {
     }
 }
 
-/// Compute pairwise structural and color diversity across a slice of generated images.
-pub fn compute_set_diversity(images: &[&RgbImage]) -> Result<PairwiseDiversityReport> {
-    let mut set = DiversityAccumulator::default();
-    for img in images {
-        set.observe(img)?;
-    }
-    Ok(set.report())
-}
-
 /// Zero-weight pure-Rust color histogram + perceptual hash subject similarity baseline.
 #[derive(Debug, Clone)]
 pub struct ColorHistogramScorer {
@@ -225,49 +187,10 @@ impl Default for ColorHistogramScorer {
 }
 
 impl SubjectSimilarityScorer for ColorHistogramScorer {
-    fn name(&self) -> &str {
-        "cozy-eval/color-histogram@1"
-    }
-
     fn score_subject_pair(&self, reference: &RgbImage, candidate: &RgbImage) -> Result<f64> {
         Ok(round4(rgb_histogram_similarity(
             reference, candidate, self.bins,
         )))
-    }
-}
-
-impl Metric for ColorHistogramScorer {
-    fn spec(&self) -> MetricSpec {
-        MetricSpec {
-            name: "color_histogram".to_owned(),
-            impl_version: "cozy-eval/color-histogram@1".to_owned(),
-            cost_class: MetricCostClass::CheapDeterministic,
-            scope: MetricScope::PairedReference,
-            admissible_lanes: vec![
-                EvalLane::PairedParity,
-                EvalLane::QualityBenchmark,
-                EvalLane::TrainingTrajectory,
-            ],
-            description: "32-bin RGB color histogram cosine similarity and 64-bit dHash perceptual similarity".to_owned(),
-        }
-    }
-
-    fn evaluate(&self, input: &MetricInput<'_>) -> Result<Option<MetricOutput>> {
-        let Some(reference) = input.reference else {
-            return Ok(None);
-        };
-        let hist_sim = rgb_histogram_similarity(reference, input.output, self.bins);
-        let dhash_sim = perceptual_hash_similarity(reference, input.output)?;
-        let mut details = BTreeMap::new();
-        details.insert("hist_sim".to_owned(), json!(round4(hist_sim)));
-        details.insert("dhash_sim".to_owned(), json!(round4(dhash_sim)));
-        Ok(Some(MetricOutput {
-            name: self.spec().name,
-            impl_version: self.spec().impl_version,
-            value: round4(hist_sim),
-            details,
-            flags: Vec::new(),
-        }))
     }
 }
 

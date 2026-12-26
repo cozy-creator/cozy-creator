@@ -1154,7 +1154,7 @@ impl Client {
             };
             // The next attempt reads Calcifer's record again: a restart publishes a new one.
             self.remember(None);
-            let why = if restarting { RESTARTING } else { error.message.as_str() };
+            let why = if restarting { RESTARTING } else { error.message.trim_end_matches('.') };
             match backoff.again(why, false, stated) {
                 Some((wait, said)) => {
                     if !self.0.json {

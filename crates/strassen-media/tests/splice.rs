@@ -98,15 +98,17 @@ fn red(mean: [f64; 3]) -> bool {
     mean.iter().zip(RED).all(|(got, want)| (got - want).abs() < 4.0)
 }
 
-/// The largest step away from `SOUND`, in full scale.
+/// The largest step away from `SOUND`, in full scale. It is read from the picture's start on, by the file's
+/// own clock: a whole read may be a sample off that.
 fn off_sound(video: &Path) -> f64 {
-    let heard = Mp4Reader::read_audio_stereo_f32(video, 48_000, None, None).unwrap().left;
+    let from_s = Mp4Reader::probe(video).unwrap().picture_from_s;
+    let heard = Mp4Reader::read_audio_stereo_f32(video, 48_000, Some(0.0), None).unwrap().left;
     let edge = 2_400; // AAC starts and ends softly.
     heard[..heard.len() - edge]
         .iter()
         .enumerate()
         .skip(edge)
-        .map(|(i, heard)| (sound_at(i as f64 / 48_000.0) - f64::from(*heard)).abs())
+        .map(|(i, heard)| (sound_at(from_s + i as f64 / 48_000.0) - f64::from(*heard)).abs())
         .fold(0.0, f64::max)
 }
 
@@ -167,7 +169,7 @@ fn a_retake_changes_only_its_own_time() {
             assert!((from..to).contains(&i) || off < most, "{name}: frame {i} is {off} off the source's");
         }
         let heard = Mp4Reader::read_audio_stereo_f32(&out, 48_000, None, None).unwrap().left;
-        let lasts = was.picture_from_s + was.duration_secs.unwrap();
+        let lasts = was.duration_secs.unwrap();
         assert!((heard.len() as f64 / 48_000.0 - lasts).abs() < 0.03, "{name}: {} samples", heard.len());
         if made.channels > 0 {
             let off = off_sound(&out);
