@@ -1738,7 +1738,7 @@ mod tests {
         let (frames, h, w, dim) = (16usize, 6usize, 8usize, 8usize);
         let latents = make_latents(frames, h * w, dim, |t, p, d| {
             let phase = (t as f32) * 1.15 + (p as f32) * 0.37;
-            let angle = phase + (d as f32) * 0.785_398_2;
+            let angle = phase + (d as f32) * std::f32::consts::FRAC_PI_4;
             angle.sin()
         });
         let cfg = PcrgPruneConfig::adaptive();
