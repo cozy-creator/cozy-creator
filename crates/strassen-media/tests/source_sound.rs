@@ -85,7 +85,7 @@ fn heard(path: &Path, from: f64, t: f64) -> (Vec<f32>, f64) {
 }
 
 fn layout(path: &Path) -> String {
-    let args = ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,channels", "-of", "csv=p=0"];
+    let args = ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,channel_layout", "-of", "csv=p=0"];
     run("ffprobe", &[&args[..], &[path.to_str().unwrap()]].concat()).trim().to_owned()
 }
 
@@ -236,21 +236,28 @@ fn a_sound_file_goes_under_the_video_from_its_start() {
 }
 
 #[test]
-fn a_layout_aac_cant_take_is_mixed_to_stereo_and_others_stay() {
+fn a_layout_every_player_knows_stays_and_others_are_mixed_to_stereo() {
     let dir = tempfile::tempdir().unwrap();
     let (video, out) = (video(dir.path(), 3.0), dir.path().join("out.mp4"));
-    let over_head = "FL+FR+FC+LFE+BL+BR+TFL+TFR+TBL+TBR"; // 5.1.4
     for (channels, lossless, wanted) in [
-        (over_head, false, "aac,2"),
-        (over_head, true, "alac,2"),
-        ("FL+FR+FC+LFE+BL+BR", false, "aac,6"),
-        ("FC", false, "aac,1"),
-        ("FC", true, "alac,2"),
+        ("FC", false, "aac,mono"),
+        ("FC", true, "alac,stereo"),
+        ("FL+FR", false, "aac,stereo"),
+        ("FL+FR+BL+BR", false, "aac,stereo"),
+        ("FL+FR+FC+LFE+BL+BR", false, "aac,5.1"),
+        ("FL+FR+FC+LFE+SL+SR", false, "aac,5.1"),
+        ("FL+FR+FC+LFE+BC+SL+SR", false, "aac,stereo"),
+        ("FL+FR+FC+LFE+BL+BR+SL+SR", false, "aac,7.1"),
+        ("FL+FR+FC+LFE+BL+BR+FLC+FRC", false, "aac,stereo"),
+        // 5.1.4: FFmpeg writes it as AAC from some version on.
+        ("FL+FR+FC+LFE+BL+BR+TFL+TFR+TBL+TBR", false, "aac,stereo"),
+        ("FL+FR+FC+LFE+BL+BR+TFL+TFR+TBL+TBR", true, "alac,stereo"),
     ] {
         let source = clip(dir.path(), "source.mov", 3.0, 3.0, channels);
         assert!(mux_video_with_source_audio(&video, &source, &out, 0.0, 3.0, lossless, &BTreeMap::new()).unwrap(), "{channels}");
         assert_eq!(layout(&out), wanted, "{channels}");
-        if wanted != "aac,6" {
+        // The reader mixes the others to stereo itself, whose loudness differs.
+        if !wanted.ends_with(".1") {
             let (left, off) = heard(&out, 0.0, 1.5);
             assert!(off < 0.25, "{channels}: {off} off");
             let loud = (left[48_000..96_000].iter().map(|v| v * v).sum::<f32>() / 48_000.0).sqrt();
