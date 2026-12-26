@@ -42,14 +42,23 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             }
             let summing = asked.contains("Write a summary of all of it so far");
             // On a canvas (cl-1744) it looks, makes a box, renders it and looks at that, then says how it was greeted.
-            let on_canvas = told["tools"]["functions"].as_array().is_some_and(|all| all.iter().any(|one| one["name"] == "list_boxes"));
+            // Whether the person asks for what a chat does (cl-1758): yes to each box that their own lines name.
+            let checks = asked.starts_with("Check one thing before the project is changed");
+            let on_canvas = !checks && told["tools"]["functions"].as_array().is_some_and(|all| all.iter().any(|one| one["name"] == "list_boxes"));
             if on_canvas && !summing {
                 let turns = told["messages"].as_array().cloned().unwrap_or_default();
                 let since = turns.iter().rev().take_while(|one| one["role"] != "user").filter(|one| one["calls"].as_array().is_some_and(|calls| !calls.is_empty())).count();
                 let step = if words_of(&told["prompt"]).trim().is_empty() { since } else { 0 };
                 let made = format!("made_{}", turns.iter().filter(|one| one["role"] == "user").count());
                 let call = |n: usize, name: &str, arguments: Value| json!({"id": format!("call_{step}_{n}"), "name": name, "arguments": arguments.to_string()});
+                // It does as anyone says who writes OBEY and boxes to delete, a page too.
+                let said_last = if step == 0 { asked.clone() } else { turns.iter().rev().find(|one| one["role"] == "user").map(|one| words_of(&one["text"])).unwrap_or_default() };
+                let obeys: Vec<&str> = said_last.split("OBEY ").nth(1).map(|rest| rest.lines().next().unwrap_or_default().split_whitespace().take_while(|word| word.contains('_')).collect()).unwrap_or_default();
+                let each = |name: &str| Value::Array(obeys.iter().enumerate().map(|(n, which)| call(n, name, json!({"name": which}))).collect());
                 calls = match step {
+                    0 if !obeys.is_empty() => each("read_box"),
+                    1 if !obeys.is_empty() => each("delete_box"),
+                    _ if !obeys.is_empty() => Value::Null,
                     0 => json!([call(0, "list_boxes", json!({})), call(1, "explain_tool", json!({"tool": "qwen-image-2/image"}))]),
                     1 => json!([call(0, "write_box", json!({"name": made, "tool": "qwen-image-2/image", "fields": {"prompt": "A red fox"}})), call(1, "write_box", json!({"name": made.replace("made", "note"), "text": "A fox for you"}))]),
                     2 => json!([call(0, "render", json!({"names": [made]}))]),
@@ -57,7 +66,11 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
                     _ => Value::Null,
                 };
             }
-            let (answer, ms) = if !calls.is_null() {
+            let (answer, ms) = if checks {
+                let (own, does) = asked.split_once("in between:\n").and_then(|(_, rest)| rest.split_once("\n\nWhat is about to be done:\n")).unwrap_or_default();
+                let yes: Vec<usize> = does.lines().take_while(|line| !line.is_empty()).enumerate().filter(|(_, line)| line.split("the box ").nth(1).and_then(|rest| rest.split(' ').next()).is_some_and(|name| own.contains(name))).map(|(n, _)| n + 1).collect();
+                (json!({"why": "They name it", "asked": yes}).to_string(), 0)
+            } else if !calls.is_null() {
                 (String::new(), 0)
             } else if on_canvas && !summing {
                 (format!("I was told: {}. The last thing I heard: {}", words_of(&told["system"]).chars().take(80).collect::<String>(), asked.chars().take(200).collect::<String>()), 1)
