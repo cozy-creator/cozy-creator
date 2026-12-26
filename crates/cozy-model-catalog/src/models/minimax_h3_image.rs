@@ -198,7 +198,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_SLOTS,
     parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4608, max_mp: 20.0, default_mp: 4.0 }),
+    canvas: Some(CanvasPolicy { grid: 32, min_side: 512, max_side: 8192, max_mp: 20.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,

@@ -820,7 +820,7 @@ mod tests {
         let canvas = spec.canvas.expect("qwen-image-2 canvas policy");
         assert_eq!(
             (canvas.grid, canvas.min_side, canvas.max_side, canvas.max_mp, canvas.default_mp),
-            (32, 64, 4096, 16.0, 4.0)
+            (32, 64, 8192, 16.0, 4.0)
         );
         let rec = spec
             .prompting
