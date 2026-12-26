@@ -18,7 +18,7 @@ use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
-    is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect, settle_pure_outpaint,
+    is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::entrypoint_pkg::{
@@ -50,7 +50,7 @@ use crate::plugin_image_shared::{
     build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
     decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
     h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
-    pictures_to_look_at, push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
     unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
@@ -62,7 +62,6 @@ use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Config};
 const PH3_META_RESOURCE_KEY: &str = "p_h3_image:session_meta";
 const PH3_IMAGE_I2I_NOISE_DOMAIN: &str = "p-h3-image.i2i-noise-stream/1:";
 
-/// What the VAE sees beside the source. The model gets the source's patches alone: any filling it may repeat (cr-629).
 pub const PH3_IMAGE_OUTPAINT_FILL: OutpaintFill = OutpaintFill::EdgeSmear;
 pub const PH3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 
@@ -460,7 +459,7 @@ async fn run_ph3_entrypoint<'r>(
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
         let interior_preserve =
             !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
-        let H3EditFrame { mask: outpaint_mask, patches, source } = if norm.upscale {
+        let H3EditFrame { mask: outpaint_mask, .. } = if norm.upscale {
             H3EditFrame::default()
         } else {
             apply_h3_edit_frame(
@@ -488,11 +487,9 @@ async fn run_ph3_entrypoint<'r>(
             ref_vae_resized.push((vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?));
         }
 
-        let patches = patches.filter(|_| ref_vae_resized.first().is_some_and(|r| (r.0, r.1) == (target_width, target_height)));
-
         // 2. Encode Qwen3-VL-4B [12, 18, 24, 30] + FinalNorm -> GPU FP32 `TextConnector` -> `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| patches.is_some()), &ref_decoded) {
+        for &(w, h, ref rgb) in &ref_decoded {
             let (vw, vh) = if w >= PH3_IMAGE_GRID && h >= PH3_IMAGE_GRID {
                 size_at_area(w, h, PH3_IMAGE_VISION_PIXELS).map_err(|e| invalid_op("size_at_area", e))?
             } else {
@@ -565,7 +562,7 @@ async fn run_ph3_entrypoint<'r>(
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
             norm.upscale || interior_preserve,
-            patches,
+            None,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if packed_latents.spatial_stats.refs_compressed > 0 {
@@ -747,13 +744,16 @@ fn finalize_ph3_hints(
 ) -> ModelResult<EntrypointPrepareHints> {
     let (planned_steps, is_upscale) = (req.planned_steps(), req.upscale);
     let refs = std::mem::take(&mut req.references);
-    let edit_preserve = !is_upscale
-        && (settle_pure_outpaint(&mut req.edit_frame, &mut req.prompt, refs.len(), "<Picture 1>")
-            || (refs.is_empty()
-                && req.edit_frame.is_some_and(|ef| {
-                    ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt))
-                })));
     let encoded_prompt = ph3_encoded_prompt(&req.prompt, (req.has_edit_target || is_upscale) && !refs.is_empty());
+    if !is_upscale && is_pure_outpaint(req.edit_frame, &req.prompt, refs.len()) {
+        // It repeats what fills the added sides, and with the source alone it enlarges the picture, as nothing holds the inside (cr-635).
+        return Err(ModelError::InvalidInput(
+            "P-H3-Image can't extend a picture with its interior locked yet. FLUX.3 Klein, MiniMax-H3-Image and Qwen-Image 2 can.".into(),
+        ));
+    }
+    let edit_preserve = !is_upscale
+        && refs.is_empty()
+        && req.edit_frame.is_some_and(|ef| ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt)));
     let mut hints = build_h3_image_prepare_hints(
         ctx, encoded_prompt, req.width, req.height, planned_steps, req.seed, req.megapixels,
         req.aspect_ratio.clone(), is_upscale.then_some(req.denoise), edit_preserve, "ph3_ref",
