@@ -1080,8 +1080,8 @@ async fn h3s_audio_becomes_its_two_switches() {
     api.calcifer.close();
 }
 
-/// xs-222: H3's `quality: draft` is `fast` since. A project that has it opens, and its boxes, takes and queued renders ask for the same
-/// under the new name.
+/// xs-222: H3's `quality: draft` is `fast` since. A project that has it opens, and its boxes, defaults, takes and queued renders ask for the
+/// same under the new name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h3s_draft_quality_becomes_fast() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1105,14 +1105,20 @@ async fn h3s_draft_quality_becomes_fast() {
     saved.in_stored_order();
     legacy_database(&dir, saved.clone());
     let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    let key_of = |name: &str| {
+        let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
+        doc.stand(&lock)[doc.find(name).unwrap()].inputs.clone().unwrap()
+    };
+    folder.update_lock(|lock| drop(lock.makes.insert(generate.into(), "video".into()))).unwrap();
+    let old_key = key_of("inherits");
     let (digest, snapshot) = saved.snapshot();
     folder.act(|| {
         folder.keep_snapshot(&digest, &snapshot)?;
         folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "ask-1".into(), digest: digest.clone(), ..Default::default() }))
     }).unwrap();
     folder.update_lock(|lock| {
-        lock.asset_mut("quick", "video").list(Version {
-            id: "barn-1".into(), number: 1, files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
+        lock.asset_mut("inherits", "video").list(Version {
+            id: "barn-1".into(), number: 1, inputs: old_key.clone(), files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
             fields: Some(serde_json::Map::from_iter([("quality".into(), json!("draft"))])), ..Default::default()
         });
     }).unwrap();
@@ -1122,12 +1128,27 @@ async fn h3s_draft_quality_becomes_fast() {
     let queued = folder.asked(&folder.walk_now().unwrap().walk.asks[0]).unwrap();
     for written in [&migrated, &queued] {
         let qualities = ["quick", "inherits", "cleared", "full", "custom"].map(|name| written.get(name).unwrap().get("quality").cloned());
-        assert_eq!(qualities, [Some(json!("fast")), Some(json!("fast")), Some(Value::Null), Some(json!("full")), Some(json!("draft"))]);
+        assert_eq!(qualities, [Some(json!("fast")), None, Some(Value::Null), Some(json!("full")), Some(json!("draft"))]);
+        assert_eq!(written.head[0], ("defaults".into(), json!({"video": {"quality": "fast"}})));
     }
-    assert_eq!(lock.asset("quick").unwrap().versions[0].fields.as_ref().unwrap()["quality"], json!("fast"));
-    let doc = Doc::load(&folder).unwrap();
-    let bound = bind_box(&doc, &lock, "quick", "minimax-h3", "generate").unwrap();
-    assert_eq!((&bound.payload["quality"], bound.warnings.len()), (&json!("fast"), 0), "{:?}", bound.warnings);
+    // The take is still its box's newest: neither is asked for again.
+    let take = &lock.asset("inherits").unwrap().versions[0];
+    assert_eq!((&take.fields.as_ref().unwrap()["quality"], &take.inputs), (&json!("fast"), &key_of("inherits")));
+    assert_ne!(take.inputs, old_key);
     assert!(migrate::on_open(&folder).unwrap().is_empty() && folder.written().unwrap() == migrated);
+    folder.edit(|written| written.added("later", generate, &serde_json::Map::from_iter([("prompt".into(), json!("A mill"))])).map(drop)).unwrap();
+    let doc = Doc::load(&folder).unwrap();
+    for name in ["quick", "inherits", "later"] {
+        let bound = bind_box(&doc, &lock, name, "minimax-h3", "generate").unwrap();
+        assert_eq!((&bound.payload["quality"], bound.warnings.len()), (&json!("fast"), 0), "{name}: {:?}", bound.warnings);
+    }
+
+    // A project with nothing but the default has it renamed too.
+    let dir = tmp.path().join("vocab_default");
+    std::fs::create_dir(&dir).unwrap();
+    legacy_database(&dir, Written { boxes: vec![], ..saved });
+    let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    migrate::on_open(&folder).unwrap();
+    assert_eq!(folder.written().unwrap().head[0].1, json!({"video": {"quality": "fast"}}));
     api.calcifer.close();
 }
