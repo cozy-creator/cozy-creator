@@ -149,7 +149,7 @@ impl Working {
     }
 
     /// Whether it's done here, with nothing said since that it should look at.
-    fn over(&mut self) -> bool {
+    pub(super) fn over(&mut self) -> bool {
         let mut working = self.project.working.lock().expect("working lock");
         if let Some(again) = working.get_mut(&self.answer).filter(|again| **again) {
             *again = false;

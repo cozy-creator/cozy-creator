@@ -243,6 +243,10 @@ work?: Array<WorkNow>,
  */
 sums?: Array<SumNow>,
 /**
+ * What's written to it while it answers, in line, in the order written (cl-1743).
+ */
+messages?: Array<MessageNow>,
+/**
  * Its memo key's inputs now; None while something it reads has no state.
  */
 inputs?: string | null,
@@ -1947,6 +1951,58 @@ memoized: boolean,
  * What keyed its code (`machine::Outcome::memo_basis`); empty from a machine that predates it.
  */
 basis?: string, };
+
+/**
+ * `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`: changes a message in line, or sends it, answered as `MessageSay` is.
+ */
+export type MessageChange = { text?: string | null, send?: MessageSend | null, };
+
+/**
+ * A message in line in a chat (cl-1743): it's asked by itself once the answer before it is done.
+ */
+export type MessageNow = {
+/**
+ * The take that will answer it. A cancel of that take takes it back.
+ */
+take: string, text: string,
+/**
+ * `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
+ */
+cut?: boolean,
+/**
+ * The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
+ */
+after?: string | null,
+/**
+ * It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
+ */
+held?: boolean,
+/**
+ * Why it couldn't be asked.
+ */
+failure?: ErrorBody | null, };
+
+/**
+ * `POST /v1/projects/{id}/assets/{name}/messages`: puts a message in line in chat `name`, answered with all that are (`MessageNow`).
+ */
+export type MessageSay = {
+/**
+ * The id its asker makes for the take that will answer it (`Runs::takes`).
+ */
+take: string, text: string,
+/**
+ * The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
+ */
+after?: string | null, returned?: Array<Returned>,
+/**
+ * The machines that may answer it, as `Runs::on`. It rents none.
+ */
+on: Array<On>, };
+
+/**
+ * A person says that a message goes: on from `after`, or as a conversation of its own, as soon as nothing goes on there.
+ */
+export type MessageSend = { after?: string | null, on: Array<On>, };
 
 /**
  * A model repository the machine holds.

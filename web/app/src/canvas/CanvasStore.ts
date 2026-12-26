@@ -33,6 +33,7 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  MessageNow,
   WorkNow,
   WorkSay,
 } from "../api/calcifer"
@@ -3345,7 +3346,7 @@ export class CanvasStore {
     const take = newTakeId()
     const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
     const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
-    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }], editing: rec.ui.chat?.editing } })
+    this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }] } })
     const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
     this.run(name, { take, pickup, question: words, returned })
   }
@@ -3401,6 +3402,77 @@ export class CanvasStore {
     void this.write(key, { tools }, "change that", { edit })
   }
 
+  /** Puts `words` in line in chat `name`: Calcifer asks them once the turn or message `after` is done (cl-1743). */
+  lineUp(name: string, words: string, after: string | undefined) {
+    this.acceptNames()
+    const id = this.idOf(name)
+    const project = this.projectId
+    if (!id || !project) return
+    const take = newTakeId()
+    const line = (change: (line: readonly MessageNow[]) => MessageNow[]) => {
+      const chat = this.getById(id)?.ui.chat
+      if (this.getById(id)) this.patchUiById(id, { chat: { ...chat, line: change(chat?.line ?? []) } })
+    }
+    const gone = () => line((all) => all.filter((one) => one.take !== take))
+    line((all) => [...all, { take, text: words, after }])
+    this.start<MessageNow[]>(id, [id, take], {
+      send: (served, write) => this.client.lineUp(project, served, { take, text: words, after, on: this.ports.machines() }, write),
+      gone,
+      refused: (error) => {
+        gone()
+        if (error === CANCELED) return
+        this.writeAgain(id, words)
+        this.note(`Couldn't send that to ${name}`, error)
+      },
+    })
+  }
+
+  /** Changes message `take`, in line in chat `name`, or sends it on from turn `send.after`. */
+  changeMessage(name: string, take: string, change: { text?: string; send?: { after?: string } }) {
+    this.acceptNames()
+    const id = this.idOf(name)
+    const project = this.projectId
+    if (!id || !project) return
+    this.start<MessageNow[]>(id, [id, take], {
+      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, send: change.send && { ...change.send, on: this.ports.machines() } }, write),
+      refused: (error) => {
+        if (error === CANCELED) return
+        if (change.text) this.writeAgain(id, change.text)
+        this.note(change.text ? "Couldn't change that message" : "Couldn't send that message", error)
+      },
+    })
+  }
+
+  /** Takes message `take` out of the line of chat `name`. */
+  async unline(name: string, take: string) {
+    const id = this.idOf(name)
+    if (!id) return
+    const chat = this.getById(id)?.ui.chat
+    this.patchUiById(id, { chat: { ...chat, back: [...(chat?.back ?? []), take] } })
+    await this.stopWork(take)
+  }
+
+  /** All of message `take`: a read of the project holds only how a long one begins. */
+  async messageOf(name: string, message: MessageNow): Promise<string | undefined> {
+    if (!message.cut || !this.projectId) return message.text
+    try {
+      return (await this.client.message(this.projectId, this.servedName(name), message.take)).text
+    } catch (error) {
+      this.note("Couldn't read the whole message", error)
+    }
+  }
+
+  /** `words` that weren't sent are back where they were written, before what was written since. */
+  private writeAgain(id: NodeId, words: string) {
+    const rec = this.getById(id)
+    const field = rec && this.chatOf(rec.localName)?.field
+    if (!field) return
+    const { chat } = rec.ui
+    const back = (since: string) => [words, since].filter((some) => some.trim()).join("\n\n")
+    if (chat?.editing) this.patchUiById(id, { chat: { ...chat, editing: { ...chat.editing, typed: back(chat.editing.typed) } } })
+    else this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
+  }
+
   /** Says `said` to chat `name` as it works on the project. A refusal is said. */
   async sayToChat(name: string, said: WorkSay): Promise<void> {
     this.acceptNames()
@@ -3433,14 +3505,11 @@ export class CanvasStore {
   /** The question `take` asked wasn't sent, as a file isn't there: it's back where it was written, before what was written since. */
   private unasked(id: NodeId, take: string, question: string, error: ApiError) {
     const rec = this.getById(id)
-    const field = rec && this.chatOf(rec.localName)?.field
-    if (!field) return
+    if (!rec || !this.chatOf(rec.localName)) return
     const { chat } = rec.ui
     const asked = chat?.sent?.find((one) => one.take === take)
-    const back = (since: string) => [question, since].filter((words) => words.trim()).join("\n\n")
-    const editing = chat?.editing && { ...chat.editing, typed: back(chat.editing.typed) }
-    this.patchUiById(id, { chat: { ...chat, editing, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
-    if (!editing) this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
+    this.patchUiById(id, { chat: { ...chat, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
+    this.writeAgain(id, question)
     this.note(`Couldn't ask ${rec.localName}`, error)
   }
 
@@ -4977,7 +5046,8 @@ export class CanvasStore {
       }
       const { waiting, continuing, chat } = this.getById(id)!.ui
       const asked = chat?.sent?.map((one) => ({ ...one, asked: { ...one.asked, text: one.asked.text && String(change(one.asked.text) ?? "") } }))
-      if (asked && !same(asked, chat!.sent)) this.patchUiById(id, { chat: { ...chat, sent: asked } })
+      const line = chat?.line?.map((one) => ({ ...one, text: String(change(one.text) ?? "") }))
+      if (chat && !(same(asked, chat.sent) && same(line, chat.line))) this.patchUiById(id, { chat: { ...chat, sent: asked, line } })
       if (continuing && !same(change(continuing), continuing)) this.patchUiById(id, { continuing: change(continuing) as typeof continuing })
       if (waiting && !same(change(waiting), waiting)) {
         // It waits for a computer to be picked: a question goes back where it was written if a file it names won't come.

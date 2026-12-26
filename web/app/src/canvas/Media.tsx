@@ -29,7 +29,7 @@ import type { NodeRecord } from "./state"
 import type { VideoPlayback } from "./timeline/Player"
 
 export { downloadable, sourceOf, type Source } from "./mediaViewModel"
-export { Answer, Ghosts, Spread, useWords, type SpreadPicture } from "./media/MakingBackdrop"
+export { Answer, Ghosts, Spread, useWords, useWriting, type SpreadPicture } from "./media/MakingBackdrop"
 export { Player } from "./media/MediaPlayer"
 export { Preview, Thumb, useHeldMedia, usePreview, WalkedFrames } from "./media/Thumb"
 

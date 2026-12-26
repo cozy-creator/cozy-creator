@@ -1,20 +1,22 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
-import type { Called, ErrorBody, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
+import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
 import { follow } from "../panels/follow"
+import { settled } from "../panels/runs/words"
 import { CopyButton } from "../ui/Copyable"
 import { formatRenderFailure } from "../ui/errorCopy"
 import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
-import { answered, beside, branch, type ChatUi, endOf, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
+import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
 import { Asks, canWork, Did, LetsWork } from "./ChatWork"
 import { useCanvasStore } from "./context"
-import { Thumb, useWords } from "./Media"
+import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
 import { RunFace } from "./RunFace"
+import { streamedWords } from "./streamed"
 import { type NodeRecord, suppressedTakesOf } from "./state"
 import { chipWords, withMentions } from "./text"
 import { ToolLine } from "./ToolLine"
@@ -133,7 +135,7 @@ function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?: (retu
 }
 
 /** What was asked: its words, each mention a chip, and the files it mentions as they were sent. */
-function Asked({ name, asked }: { name: string; asked: Question }) {
+function Asked({ name, asked }: { name: string; asked: Pick<Question, "text" | "files" | "cut"> }) {
   const toolFields = useCanvasStore().toolFieldsOf(name)
   return (
     <div className="chat-asked">
@@ -194,6 +196,21 @@ function SummingUp({ view, sum, children }: { view: NodeRecord; sum: SumNow; chi
   )
 }
 
+/** A message in line, and what can be done with it. */
+function Waits({ name, message, first, onSend, onChange, onBack }: { name: string; message: MessageNow; first: boolean; onSend(): void; onChange(): void; onBack(): void }) {
+  return (
+    <li data-message={message.take} data-held={message.held || undefined}>
+      <Asked name={name} asked={message} />
+      <p className="chat-note">
+        {message.failure ? `Not sent: ${message.failure.message}` : message.held ? "Not sent" : first ? "Sent once this answer is done" : "Waiting"}
+        {message.held && <button type="button" className="tb canvas-control" onClick={onSend}>Send</button>}
+        <button type="button" className="iconb" aria-label="Change message" title="Change message" onClick={onChange}><Icon name="edit" /></button>
+        <button type="button" className="iconb" aria-label="Take message back" title="Take message back" onClick={onBack}><Icon name="close" /></button>
+      </p>
+    </li>
+  )
+}
+
 function Failed({ name, failure }: { name: string; failure: ErrorBody }) {
   const said = formatRenderFailure(name, failure)
   return (
@@ -224,6 +241,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const turns = useMemo(() => turnsOf(view), [view])
   const end = endOf(turns, chat)
   const { turns: said, cut } = useMemo(() => branch(turns, end), [turns, end])
+  const line = useMemo(() => lineOf(view, turns, said), [view, turns, said])
   const last = said.at(-1)
   const live = last?.live ? last : undefined
   const stopping = Boolean(live && suppressedTakesOf(view).has(live.id))
@@ -237,7 +255,10 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     void store.stopWork(answer).finally(() => setEnding(undefined))
   }
 
-  const now = useWords(view, live?.run)
+  const writing = useWriting(view, live?.run)
+  // Its last word is written: what's left is Calcifer's, to keep it.
+  const written = Boolean(writing && settled(writing))
+  const now = streamedWords(writing)
   // Stopped, its run says nothing more; what it said stays until its version lands with it.
   const spoken = useRef<{ id?: string; words?: string }>({})
   if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
@@ -247,19 +268,29 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
 
   // What has landed is its version's from here.
   useEffect(() => {
-    const landed = new Set(view.asset?.prefixes?.map((version) => version.id))
-    if (chat?.sent?.some((one) => landed.has(one.take))) store.patchUi(name, { chat: { ...chat, sent: chat.sent.filter((one) => !landed.has(one.take)) } })
-  }, [store, name, chat, view.asset?.prefixes])
+    const heard = chat && heardOf(view, chat)
+    if (heard !== chat) store.patchUi(name, { chat: heard })
+  }, [store, name, chat, view])
+  // Sent while it was being changed, what's typed is a message of its own.
+  const changing = editing?.message
+  const gone = changing !== undefined && !line.some((message) => message.take === changing)
+  useEffect(() => {
+    if (gone) store.patchUi(name, { chat: { ...store.get(name)?.ui.chat, editing: undefined } })
+  }, [store, name, gone])
 
-  const written = () => {
+  const inComposer = () => {
     const value = store.valueOf(name, field.field)
     return typeof value === "string" ? value : ""
   }
-  const typed = written()
+  const typed = inComposer()
   // What a person let it do waits for the files being saved: Stop takes it back.
   const saying = view.ui.saying
   const busy = Boolean(live || (work ? !work.asks || saying === work.answer || !typed.trim() : saying))
-  const ready = Boolean(typed.trim()) && !busy
+  // What's said now goes on once all that is done: an answer, what it calls for, a yes on its way, and what's in line already.
+  const inLine = line.filter((message) => !message.held).at(-1)
+  const behind = inLine?.take ?? live?.id ?? (work && !work.asks ? work.answer : undefined) ?? saying
+  const ready = Boolean(typed.trim()) && !(editing?.turn && busy)
+  const stops = busy && !(live && written)
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
   // Hidden while it enters, it can't take the caret: once shown, it does.
@@ -269,9 +300,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     if (look.current !== undefined) held?.querySelector(`[data-turn="${look.current}"]`)?.scrollIntoView({ block: "nearest" })
     else if (held && atEnd.current) held.scrollTop = held.scrollHeight
     look.current = undefined
-  }, [said, words, thinking, status, work, sum])
+  }, [said, words, thinking, status, work, sum, line])
 
   const compose = (text: string) => store.setDraft(name, field.field, text)
+  /** The turn that what's said next goes on from. */
+  const from = last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last
   const send = () => {
     if (!ready) return
     doing.current++
@@ -279,21 +312,32 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     const instead = turns.find((turn) => turn.id === editing?.turn)
     compose(editing?.typed ?? "")
     if (editing) store.patchUi(name, { chat: { ...chat, editing: undefined } })
-    if (instead) void store.askAgain(name, instead, typed)
-    else store.ask(name, typed, last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last)
+    if (editing?.message) store.changeMessage(name, editing.message, { text: typed })
+    else if (instead) void store.askAgain(name, instead, typed)
+    else if (behind) store.lineUp(name, typed, behind)
+    else store.ask(name, typed, from)
     focusComposer()
   }
   const show = (change: ChatUi) => {
     doing.current++
     if (editing) compose(editing.typed)
-    store.patchUi(name, { chat: { sent: chat?.sent, ...change } })
+    store.patchUi(name, { chat: { sent: chat?.sent, line: chat?.line, back: chat?.back, ...change } })
   }
   const edit = async (turn: Turn) => {
     const mine = ++doing.current
     const words = turn.asked?.cut ? await store.wordsOf(name, turn) : turn.asked?.text
     if (words === undefined || doing.current !== mine) return
     const now = store.get(name)?.ui.chat
-    store.patchUi(name, { chat: { ...now, editing: { turn: turn.id, typed: now?.editing?.typed ?? written() } } })
+    store.patchUi(name, { chat: { ...now, editing: { turn: turn.id, typed: now?.editing?.typed ?? inComposer() } } })
+    compose(words)
+    focusComposer()
+  }
+  const change = async (message: MessageNow) => {
+    const mine = ++doing.current
+    const words = await store.messageOf(name, message)
+    if (words === undefined || doing.current !== mine) return
+    const now = store.get(name)?.ui.chat
+    store.patchUi(name, { chat: { ...now, editing: { message: message.take, typed: now?.editing?.typed ?? inComposer() } } })
     compose(words)
     focusComposer()
   }
@@ -421,12 +465,34 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             </article>
           )
         })}
+        {line.length > 0 && (
+          <ul className="chat-line" aria-label="Messages in line">
+            {line.map((message, at) => (
+              <Waits
+                key={message.take}
+                name={name}
+                message={message}
+                first={at === 0}
+                onSend={() => {
+                  doing.current++
+                  atEnd.current = true
+                  store.changeMessage(name, message.take, { send: { after: behind ?? from?.id } })
+                }}
+                onChange={() => void change(message)}
+                onBack={() => {
+                  if (changing === message.take) leaveEdit()
+                  void store.unline(name, message.take)
+                }}
+              />
+            ))}
+          </ul>
+        )}
       </div>
       {status}
       <div className="chat-composer canvas-control">
         {editing && (
           <p className="chat-editing">
-            Editing a question. Its answer appears beside the first one.
+            {editing.message ? "Changing a message that isn't sent yet." : "Editing a question. Its answer appears beside the first one."}
             <button type="button" className="tb" onClick={leaveEdit}>Cancel</button>
           </p>
         )}
@@ -444,12 +510,13 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             onSave={() => void store.save(name)}
             onSubmit={send}
           />
-          {busy
-            ? <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === (work?.answer ?? saying)} onClick={() => {
+          {(!stops || ready) && <button type="button" className="run chat-send" aria-label="Send" title={behind ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
+          {stops && (
+            <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === (work?.answer ?? saying)} onClick={() => {
                 if (live) return store.stopAsking(name, live)
                 endWork(work?.answer ?? saying!)
               }}><Icon name="stop" />Stop</button>
-            : <button type="button" className="run chat-send" aria-label="Send" title="Send (Enter)" disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
+          )}
         </div>
       </div>
     </div>

@@ -1,4 +1,4 @@
-import type { Called, ErrorBody, Question, SummaryNow, SumNow, Tool, ToolField } from "../api/calcifer"
+import type { Called, ErrorBody, MessageNow, Question, SummaryNow, SumNow, Tool, ToolField } from "../api/calcifer"
 import type { NodeRecord } from "./state"
 
 // A chat (cl-1462): a box whose tool reads `messages`. Each of its versions is one turn, the question and its answer, and goes on from the
@@ -21,8 +21,11 @@ export interface ChatUi {
   /** A conversation being opened: nothing said in it yet. */
   readonly fresh?: boolean
   readonly sent?: readonly Sent[]
-  /** The turn whose question is being written again in the composer, and what was being typed there. */
-  readonly editing?: { readonly turn: string; readonly typed: string }
+  /** What this page put in line, until Calcifer says it's there, and what it took back, until it says that it's gone. */
+  readonly line?: readonly MessageNow[]
+  readonly back?: readonly string[]
+  /** The turn whose question, or the message in line, being written again in the composer, and what was being typed there. */
+  readonly editing?: { readonly turn?: string; readonly message?: string; readonly typed: string }
 }
 
 export interface Turn {
@@ -118,6 +121,33 @@ export function turnsOf(view: NodeRecord): Turn[] {
     placed.push({ at: live ? last : one.at + 0.5, turn: { id: one.take, asked: one.asked, after: one.after, failure: one.failure, live, waits: one.take === waits } })
   }
   return placed.sort((a, b) => a.at - b.at).map(({ turn }) => turn)
+}
+
+/** The takes `view` has: asked, or a version by now. */
+const takesOf = (view: NodeRecord) => new Set([...(view.asset?.prefixes ?? []), ...(view.asset?.takes ?? [])].map((one) => one.id))
+
+/** `chat` without what its row in `view` says by now. The same one, if that's nothing. */
+export function heardOf(view: NodeRecord, chat: ChatUi): ChatUi {
+  const [takes, told] = [takesOf(view), new Set(view.asset?.messages?.map((one) => one.take))]
+  const landed = new Set(view.asset?.prefixes?.map((version) => version.id))
+  const sent = chat.sent?.filter((one) => !landed.has(one.take))
+  const line = chat.line?.filter((one) => !told.has(one.take) && !takes.has(one.take))
+  const back = chat.back?.filter((take) => told.has(take))
+  return sent?.length === chat.sent?.length && line?.length === chat.line?.length && back?.length === chat.back?.length ? chat : { ...chat, sent, line, back }
+}
+
+/** The messages in line in the conversation `said`, one of `turns`, in the order they go (cl-1743). One that went on from what isn't there
+ *  any more is shown wherever one looks. */
+export function lineOf(view: NodeRecord, turns: Turn[], said: Turn[]): MessageNow[] {
+  const chat = heardOf(view, view.ui.chat ?? {})
+  const all = [...(view.asset?.messages ?? []), ...(chat.line ?? [])].filter((one) => !chat.back?.includes(one.take))
+  const here = new Set(said.map((turn) => turn.id))
+  const there = new Set(turns.map((turn) => turn.id).filter((id) => !here.has(id)))
+  return all.filter(({ take, after }) => {
+    const elsewhere = after ? there.has(after) : said.length > 0
+    if (elsewhere) there.add(take)
+    return !elsewhere
+  })
 }
 
 /** The turns up to `end`, the first first. `cut`: what came before them was deleted. */
