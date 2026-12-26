@@ -24,8 +24,7 @@ use crate::{
 /// `_/prompt-enhancer/enhance` (`xs-291`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InferableParamSpec {
-    /// Canonical field name (top-level like `"aspect_ratio"`, `"duration_s"`, `"edit"`,
-    /// or nested dotted path like `"edit_frame.preserve_interior"`).
+    /// Canonical field name, such as `"aspect_ratio"`.
     pub name: String,
     /// Simplified parameter kind: `"bool"`, `"int"`, `"float"`, `"str"`, `"choice"`,
     /// `"aspect_ratio"`, or `"seed"`.
@@ -180,43 +179,13 @@ pub enum BoundsPolicy {
 }
 
 /// Collect the set of field names explicitly set to a non-null value by the user before schema
-/// defaults or normalization run. Includes dotted `"parent.child"` keys for non-null object
-/// sub-fields (e.g. `"edit_frame.preserve_interior"`).
+/// defaults or normalization run.
 pub fn collect_explicit_fields(raw_inputs: &Map<String, Value>) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for (k, v) in raw_inputs {
-        if v.is_null() {
-            continue;
-        }
-        out.insert(k.clone());
-        if let Value::Object(obj) = v {
-            for (sub_k, sub_v) in obj {
-                if !sub_v.is_null() {
-                    out.insert(format!("{k}.{sub_k}"));
-                }
-            }
-        }
-    }
-    out
+    raw_inputs.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.clone()).collect()
 }
 
-/// Returns `true` if a raw `edit_frame` JSON object extends outside the normalized `[0, 1]`
-/// source image rectangle (i.e. performs outpainting rather than a pure interior crop).
-fn edit_frame_has_outpaint(obj: &Map<String, Value>) -> bool {
-    const EPS: f64 = 1e-6;
-    let (Some(x), Some(y), Some(w), Some(h)) = (
-        obj.get("x").and_then(Value::as_f64).filter(|n| n.is_finite()),
-        obj.get("y").and_then(Value::as_f64).filter(|n| n.is_finite()),
-        obj.get("w").and_then(Value::as_f64).filter(|n| n.is_finite()),
-        obj.get("h").and_then(Value::as_f64).filter(|n| n.is_finite()),
-    ) else {
-        return false;
-    };
-    w > 0.0 && h > 0.0 && (x < -EPS || y < -EPS || x + w > 1.0 + EPS || y + h > 1.0 + EPS)
-}
-
-/// Returns `true` when `param_key` (canonical top-level name, declared alias, or dotted
-/// `"parent.child"`) is explicitly locked in `explicit_fields`.
+/// Returns `true` when `param_key` (its name or a declared alias) is explicitly locked in
+/// `explicit_fields`.
 pub fn is_param_locked(
     callable: &Callable,
     param_key: &str,
@@ -231,17 +200,23 @@ pub fn is_param_locked(
     false
 }
 
+/// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
+/// may fit settings that don't go out.
+pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
+    names.into_iter().all(|name| {
+        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
+    })
+}
+
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
 /// `explicit_fields`.
 ///
-/// - Top-level inferable fields are included only if neither their canonical name nor any declared
-///   alias is in `explicit_fields`.
+/// - A field is included only if neither its canonical name nor any declared alias is in
+///   `explicit_fields`.
 /// - `aspect_ratio` is never offered when an explicit `edit_frame` is present (so inferred aspect
 ///   ratios cannot override explicit `edit_frame` crop/outpaint geometry).
-/// - Nested struct inferable sub-fields (such as `edit_frame.preserve_interior`) are included only
-///   when the parent struct is already present as a JSON object in `raw_inputs` (and for
-///   `edit_frame`, actually outpaints outside `[0, 1]`) and the sub-field is not in
-///   `explicit_fields`.
+/// - A member of a struct never is: a saved box leaves out what its person unticked, such as
+///   `edit_frame.preserve_interior`.
 pub fn collect_inferable_params(
     callable: &Callable,
     raw_inputs: &Map<String, Value>,
@@ -251,36 +226,13 @@ pub fn collect_inferable_params(
         || raw_inputs.get("edit_frame").is_some_and(|v| !v.is_null());
     let mut out = Vec::new();
     for field in &callable.request.fields {
-        if field.is_inferable() {
-            if field.name == "aspect_ratio" && has_edit_frame {
-                continue;
-            }
-            if !is_param_locked(callable, &field.name, explicit_fields)
-                && let Some(spec) = InferableParamSpec::from_interface_field(&field.name, field)
-            {
-                out.push(spec);
-            }
+        if !field.is_inferable()
+            || (field.name == "aspect_ratio" && has_edit_frame)
+            || is_param_locked(callable, &field.name, explicit_fields)
+        {
             continue;
         }
-        if let Type::Struct(members) = field.ty.plain()
-            && let Some(Value::Object(parent_obj)) = raw_inputs.get(&field.name)
-        {
-            if field.name == "edit_frame" && !edit_frame_has_outpaint(parent_obj) {
-                continue;
-            }
-            for sub in &members.fields {
-                if sub.is_inferable() {
-                    let dotted = format!("{}.{}", field.name, sub.name);
-                    let locked = explicit_fields.contains(&dotted)
-                        || parent_obj.get(&sub.name).is_some_and(|v| !v.is_null());
-                    if !locked
-                        && let Some(spec) = InferableParamSpec::from_interface_field(&dotted, sub)
-                    {
-                        out.push(spec);
-                    }
-                }
-            }
-        }
+        out.extend(InferableParamSpec::from_interface_field(&field.name, field));
     }
     out
 }
@@ -691,7 +643,7 @@ mod tests {
         assert_eq!(sanitize_param_value(&json!("4:3"), &allowed_ar_spec), None);
 
         let bool_spec = InferableParamSpec {
-            name: "edit_frame.preserve_interior".into(),
+            name: "turbo".into(),
             ty: "bool".into(),
             choices: vec![],
             min: None,
@@ -723,135 +675,58 @@ mod tests {
         assert!(extract_json_object_lenient("{\"prompt\":\"truncated\",\"params\":{\"a\":1}").is_none());
     }
 
+    fn offered(callable: &Callable, raw: Value) -> Vec<String> {
+        let raw = raw.as_object().unwrap();
+        collect_inferable_params(callable, raw, &collect_explicit_fields(raw)).into_iter().map(|spec| spec.name).collect()
+    }
+
     #[test]
-    fn collect_inferable_params_respects_explicit_fields_aliases_and_outpaint_frame() {
-        let qwen = crate::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let qwen_iface = qwen.interface();
-        let qwen_image = qwen_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "image")
-            .unwrap();
+    fn only_marked_fields_a_person_left_unset_are_inferred() {
+        let marked = |package: &str, function: &str, names: &[&str]| {
+            let callables = crate::builtins::find(package).unwrap().interface().callables;
+            let mut callable = callables.into_iter().find(|c| c.name == function).unwrap();
+            for field in callable.request.fields.iter_mut().filter(|field| names.contains(&field.name.as_str())) {
+                field.extra.insert("inferable".into(), json!(true));
+            }
+            callable
+        };
+        let image = marked("qwen-image-2", "image", &["aspect_ratio"]);
+        assert_eq!(offered(&image, json!({"prompt": "wide panoramic sunset"})), ["aspect_ratio"]);
+        assert!(offered(&image, json!({"prompt": "wide panoramic sunset", "aspect_ratio": "1:1"})).is_empty());
+        // An `edit_frame` says the shape itself.
+        assert!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})).is_empty());
 
-        // 1. Neither aspect_ratio nor edit_frame set -> only aspect_ratio is inferable.
-        let raw_plain = Map::from_iter([("prompt".into(), json!("wide panoramic sunset"))]);
-        let explicit_plain = collect_explicit_fields(&raw_plain);
-        let specs = collect_inferable_params(qwen_image, &raw_plain, &explicit_plain);
-        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["aspect_ratio"]);
+        let generate = marked("minimax-h3", "generate", &["duration_s", "generate_audio"]);
+        assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "generate_audio"]);
+        // `duration` is another name of `duration_s`.
+        assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["generate_audio"]);
 
-        // 2. User locked aspect_ratio="1:1" -> aspect_ratio is NOT offered.
-        let raw_locked = Map::from_iter([
-            ("prompt".into(), json!("wide panoramic sunset")),
-            ("aspect_ratio".into(), json!("1:1")),
-        ]);
-        let explicit_locked = collect_explicit_fields(&raw_locked);
-        let specs_locked = collect_inferable_params(qwen_image, &raw_locked, &explicit_locked);
-        assert!(specs_locked.is_empty());
+        // A rewrite is sent while all it chose may still be chosen.
+        let fits = |callable: &Callable, names: &[&str], set: Value| {
+            still_fits(callable, &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), &collect_explicit_fields(set.as_object().unwrap()))
+        };
+        assert!(fits(&generate, &["duration_s"], json!({})) && fits(&generate, &[], json!({"duration_s": 5.0})));
+        assert!(!fits(&generate, &["duration_s"], json!({"duration": 5.0})));
+        assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
+    }
 
-        // 3. Outpainting edit_frame without explicit aspect_ratio or preserve_interior:
-        //    must offer ONLY `edit_frame.preserve_interior` (NOT `aspect_ratio`, because
-        //    `edit_frame` owns the explicit framing geometry).
-        let raw_outpaint = Map::from_iter([
-            ("prompt".into(), json!("extend the sky")),
-            (
-                "edit_frame".into(),
-                json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0}),
-            ),
-        ]);
-        let explicit_outpaint = collect_explicit_fields(&raw_outpaint);
-        let specs_outpaint =
-            collect_inferable_params(qwen_image, &raw_outpaint, &explicit_outpaint);
-        let names_outpaint: Vec<&str> = specs_outpaint.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names_outpaint, vec!["edit_frame.preserve_interior"]);
-
-        // 4. Outpainting edit_frame WITH explicit preserve_interior: false -> user-locked!
-        let raw_locked_pi = Map::from_iter([
-            ("prompt".into(), json!("extend the sky")),
-            (
-                "edit_frame".into(),
-                json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0, "preserve_interior": false}),
-            ),
-        ]);
-        let explicit_locked_pi = collect_explicit_fields(&raw_locked_pi);
-        assert!(explicit_locked_pi.contains("edit_frame.preserve_interior"));
-        assert!(
-            collect_inferable_params(qwen_image, &raw_locked_pi, &explicit_locked_pi).is_empty()
-        );
-
-        // 5. Pure crop edit_frame (no outpaint) -> suppresses BOTH `aspect_ratio` and `preserve_interior`.
-        let raw_crop = Map::from_iter([
-            ("prompt".into(), json!("zoom in")),
-            (
-                "edit_frame".into(),
-                json!({"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}),
-            ),
-        ]);
-        let explicit_crop = collect_explicit_fields(&raw_crop);
-        assert!(collect_inferable_params(qwen_image, &raw_crop, &explicit_crop).is_empty());
-
-        // 6. MiniMax H3 generate & edit: `audio` + `duration_s` / `edit` inferable, duration alias locks duration_s.
-        let h3 = crate::builtins::find("minimax-h3").expect("minimax-h3");
-        let h3_iface = h3.interface();
-        let h3_gen = h3_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "generate")
-            .unwrap();
-        let raw_h3_unset = Map::from_iter([("prompt".into(), json!("a 10 second sunset"))]);
-        let specs_h3 = collect_inferable_params(
-            h3_gen,
-            &raw_h3_unset,
-            &collect_explicit_fields(&raw_h3_unset),
-        );
-        assert_eq!(
-            specs_h3.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["duration_s", "audio"]
-        );
-        let raw_h3_alias = Map::from_iter([
-            ("prompt".into(), json!("a 10 second sunset")),
-            ("duration".into(), json!(5.0)),
-            ("audio".into(), json!("mute")),
-        ]);
-        assert!(
-            collect_inferable_params(
-                h3_gen,
-                &raw_h3_alias,
-                &collect_explicit_fields(&raw_h3_alias),
-            )
-            .is_empty()
-        );
-
-        let h3_edit = h3_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "edit")
-            .unwrap();
-        let raw_h3_edit = Map::from_iter([("prompt".into(), json!("keep original audio"))]);
-        let specs_h3_edit = collect_inferable_params(
-            h3_edit,
-            &raw_h3_edit,
-            &collect_explicit_fields(&raw_h3_edit),
-        );
-        assert_eq!(
-            specs_h3_edit.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["edit", "audio"]
-        );
-        let raw_h3_edit_locked = Map::from_iter([
-            ("prompt".into(), json!("keep original audio")),
-            ("audio".into(), json!("mute")),
-        ]);
-        let specs_h3_edit_locked = collect_inferable_params(
-            h3_edit,
-            &raw_h3_edit_locked,
-            &collect_explicit_fields(&raw_h3_edit_locked),
-        );
-        assert_eq!(
-            specs_h3_edit_locked
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["edit"]
-        );
+    /// What the page shows is what's sent: it draws an unset field's default, and a shape's ratio beside "Auto" (xs-291).
+    #[test]
+    fn no_built_in_field_that_the_page_shows_a_value_for_is_inferred() {
+        for package in crate::builtins::all() {
+            for callable in &package.interface().callables {
+                let mut unset = json!({});
+                if callable.field("edit_frame").is_some() {
+                    unset["edit_frame"] = json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0});
+                }
+                for raw in [json!({}), unset] {
+                    for name in offered(callable, raw) {
+                        let field = callable.field(&name).unwrap_or_else(|| panic!("{}/{}: {name} is no field of its own", package.package, callable.name));
+                        let shown = field.default.is_some() || matches!(field.ty.plain(), Type::Shape);
+                        assert!(!shown, "{}/{}: the page shows a value for {name} while it's unset", package.package, callable.name);
+                    }
+                }
+            }
+        }
     }
 }

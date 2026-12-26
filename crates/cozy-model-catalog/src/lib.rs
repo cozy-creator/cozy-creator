@@ -415,6 +415,9 @@ mod tests {
         .expect("minimax-h3/generate accepts single `prompt` with default duration_s");
         assert_eq!(h3_gen.prompt.text, "[summary]\nA red fox runs across fresh snow.");
         assert_eq!(h3_gen.duration_s, 5.0);
+        assert!(!h3_gen.hear_source_audio);
+        assert!(h3_gen.generate_audio);
+        assert_eq!(h3_gen.quality, models::minimax_h3::H3Quality::Standard);
 
         let h3_gen_alias = models::minimax_h3::GenerateInput::from_wire_value(json!({
             "prompt": "A red fox runs across fresh snow.",
@@ -430,6 +433,10 @@ mod tests {
         .expect("minimax-h3/edit accepts single `prompt` and omits duration_s by default");
         assert_eq!(h3_edit_default.prompt.text, "Turn daylight into moody twilight rain.");
         assert_eq!(h3_edit_default.duration_s, None);
+        assert!(h3_edit_default.hear_source_audio);
+        assert!(!h3_edit_default.generate_audio);
+        assert_eq!(h3_edit_default.edit, models::minimax_h3::H3EditMode::VfxEdit);
+        assert_eq!(h3_edit_default.quality, models::minimax_h3::H3Quality::Standard);
 
         let h3_edit_alias = models::minimax_h3::EditInput::from_wire_value(json!({
             "plate": "sha256:plate0",
@@ -685,11 +692,6 @@ mod tests {
                 caps.concurrency,
                 ConcurrencyMode::Exclusive,
                 "{}/quantize MUST declare concurrency == Exclusive",
-                spec.id
-            );
-            assert!(
-                !caps.is_interactive(),
-                "{}/quantize must NOT declare Interactive priority",
                 spec.id
             );
 

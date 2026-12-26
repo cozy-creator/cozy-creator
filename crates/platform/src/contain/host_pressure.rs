@@ -24,12 +24,9 @@ pub enum HostMode {
 /// "something stalled on memory in the last window".
 pub(crate) const WINDOW: Duration = Duration::from_secs(2);
 
-/// The most the live calls grew their anonymous bytes beyond what was measured to come, between
-/// two looks: what can arrive before the next look answers, so it stays free. An unmeasured
-/// call's every byte is unforeseen, a measured one's only past its peak. Page cache is no part of
-/// it: clean cache is room.
-/// Each call that ends measured settles it: what was seen since the last one stays, the rest
-/// halves.
+/// The most the live calls grew their anonymous bytes between two looks: what can arrive before the next look answers, so it
+/// stays free. Page cache is no part of it: clean cache is room.
+/// Each call that ends settles it: what was seen since the last one stays, the rest halves.
 #[derive(Debug, Default)]
 pub struct Growth {
     last: BTreeMap<String, u64>,
@@ -38,16 +35,16 @@ pub struct Growth {
 }
 
 impl Growth {
-    /// Each live call's unforeseen anonymous bytes now; a call first seen has grown nothing.
-    pub fn observe(&mut self, unforeseen: BTreeMap<String, u64>) -> u64 {
-        let grew = unforeseen.iter().filter_map(|(call, now)| Some(now.saturating_sub(*self.last.get(call)?))).sum();
+    /// Each live call's anonymous bytes now; a call first seen has grown nothing.
+    pub fn observe(&mut self, now: BTreeMap<String, u64>) -> u64 {
+        let grew = now.iter().filter_map(|(call, bytes)| Some(bytes.saturating_sub(*self.last.get(call)?))).sum();
         self.seen = self.seen.max(grew);
         self.most = self.most.max(grew);
-        self.last = unforeseen;
+        self.last = now;
         self.most
     }
 
-    /// A call ended measured.
+    /// A call ended.
     pub fn settle(&mut self) {
         self.most = self.seen + (self.most - self.seen) / 2;
         self.seen = 0;

@@ -12,7 +12,8 @@ pub mod spatial_prune;
 
 pub use pcrg::{PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens};
 pub use spatial_prune::{
-    SpatialRefCompressResult, SpatialRefPruneConfig, compress_spatial_ref_tokens,
+    CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
+    compress_spatial_ref_tokens, validate_compressed_ref_coords,
 };
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,

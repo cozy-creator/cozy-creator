@@ -307,46 +307,20 @@ async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcif
 /// answers the run that makes it ready (`preparing`): its client follows that, then asks again.
 /// The files it's given join its project, so asking it again still finds them once what held them is gone.
 pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Result<Submitted, Error> {
-    request_with_priority(api, key, ask, v1::RequestPriority::Background).await
-}
-
-/// Like [`request`], stamping an explicit scheduling `priority` onto the submitted `RunSpec`
-/// (`xs-262`, Owner decision 2026-12-17: live user-blocked VLM requests use
-/// [`v1::RequestPriority::Interactive`]; standard generation renders use
-/// [`v1::RequestPriority::Background`]).
-pub(crate) async fn request_with_priority(
-    api: &Arc<Api>,
-    key: &str,
-    ask: RunRequest,
-    priority: v1::RequestPriority,
-) -> Result<Submitted, Error> {
-    request_inner(api, key, ask, priority, false, None).await
+    request_inner(api, key, ask, false, None).await
 }
 
 /// A run's own request once more, whose prompt was `asked` that way.
 pub(crate) async fn request_again(api: &Arc<Api>, key: &str, ask: RunRequest, asked: api::calcifer::AskedPrompt) -> Result<Submitted, Error> {
-    request_inner(api, key, ask, v1::RequestPriority::Background, false, Some(asked)).await
+    request_inner(api, key, ask, false, Some(asked)).await
 }
 
-/// Internal submission entry for Calcifer's own VLM calls (`vlm.rs`). `placed`: nobody named its machine (`SubmitRun::placed`).
-pub(crate) async fn request_vlm(
-    api: &Arc<Api>,
-    key: &str,
-    ask: RunRequest,
-    priority: v1::RequestPriority,
-    placed: bool,
-) -> Result<Submitted, Error> {
-    request_inner(api, key, ask, priority, placed, None).await
+/// For Calcifer's own VLM calls (`vlm.rs`). `placed`: nobody named its machine (`SubmitRun::placed`).
+pub(crate) async fn request_vlm(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool) -> Result<Submitted, Error> {
+    request_inner(api, key, ask, placed, None).await
 }
 
-async fn request_inner(
-    api: &Arc<Api>,
-    key: &str,
-    ask: RunRequest,
-    priority: v1::RequestPriority,
-    placed: bool,
-    asked: Option<api::calcifer::AskedPrompt>,
-) -> Result<Submitted, Error> {
+async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool, asked: Option<api::calcifer::AskedPrompt>) -> Result<Submitted, Error> {
     // A job that plans a call (a quantization) goes on as that call, here: Calcifer's job of that type (cl-1028).
     let job = crate::store::Task::of_job(&ask.target);
     let ask = match crate::hub::jobs::is(&ask.target) {
@@ -402,7 +376,7 @@ async fn request_inner(
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
         Prepared::Run { mut submit, mut notes, offers, unwritten } => {
-            submit.spec.priority = priority;
+            submit.spec.priority = ask.priority;
             submit.prompt = asked.clone().unwrap_or(submit.prompt);
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= placed || as_new.is_some();
@@ -425,7 +399,7 @@ async fn request_inner(
                         (ask.on, ask.gpus) = (on, gpus);
                     }
                     let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
-                    submit.spec.priority = priority;
+                    submit.spec.priority = ask.priority;
                     submit.prompt = asked.unwrap_or(submit.prompt);
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
@@ -441,7 +415,7 @@ async fn request_inner(
             }
             if let Some(project) = project.filter(|_| !submitted.replay) {
                 // What Calcifer holds is in this computer's store.
-                let uploads = crate::project::private_upload_root(api,&project.to_string_lossy()).ok().flatten().map(|root|root.join(".vault-uploads"));
+                let uploads = crate::project::private_upload_root(api,&project.to_string_lossy()).ok().map(|(_,root)|root.join(".vault-uploads"));
                 if let Some(uploads) = uploads {
                     // Even if this request is canceled, the queued worker owns
                     // the lease until its retention work has finished.
@@ -799,6 +773,7 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
         gpus: ask.gpus,
         agreed: ask.agreed.clone(),
         plain: ask.plain,
+        priority: ask.priority,
         ..Default::default()
     }
 }
@@ -1061,12 +1036,6 @@ pub(crate) struct Unwritten {
 }
 
 impl Unwritten {
-    /// Whether `field` (canonical top-level name or dotted `"parent.child"`) was explicitly set
-    /// by the user before binding/normalization.
-    pub(crate) fn has_explicit_field(&self, field: &str) -> bool {
-        self.explicit_fields.contains(field)
-    }
-
     /// What `run` is sent with once its prompt is `words` and its inferred parameters are
     /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
     pub(crate) fn payload(
@@ -1181,10 +1150,14 @@ async fn prepare(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> R
 
 async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> Result<Prepared, Error> {
     // Resolved first on the first of its set; all placement flows through `placement::candidates`.
-    if let Some(named) = ask.project.as_deref() {
-        let store = api.projects.store(api, named).await?;
-        store.admit_new_work().map_err(|error| refused(error.into()))?;
-    }
+    let opened = match ask.project.as_deref() {
+        Some(named) => {
+            let store = api.projects.store(api, named).await?;
+            store.admit_new_work().map_err(|error| refused(error.into()))?;
+            Some(store)
+        }
+        None => None,
+    };
     api::calcifer::machine_set(&ask.on)?;
     // Validate `--rewriter` upfront for `For::Quote`, `For::Estimate`, and `For::Run` alike so
     // an invalid rewriter flag refuses before placement, quoting, or rental provisioning (`cl-1496`).
@@ -1194,6 +1167,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         api,
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
+    // A person's run says it, not what Cozy asks a model for itself (`submit_internal_run`).
+    let ended = opened.as_ref().filter(|_| purpose == For::Run && ask.on.is_empty() && !key.starts_with("vlm-")).and_then(|store| store.machines_ended());
+    drop(opened);
     let set = candidates.machines;
     let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));
@@ -1296,7 +1272,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         }
     };
     let (mut submit, mut notes, remote_inputs, explicit_fields) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
-    for warning in placement_warnings {
+    if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
+        api.projects.store(api, named).await?.machines_ended_said();
+    }
+    for warning in placement_warnings.into_iter().chain(ended) {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
     let preferred_machines: Vec<String> = remote_inputs
@@ -1338,7 +1317,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -2540,6 +2519,43 @@ pub(crate) mod tests {
         });
     }
 
+    /// Once the last machine a project chose has ended, a person's next run says so, and none after it. Choosing anew says nothing either.
+    #[test]
+    fn a_run_says_once_that_the_chosen_machines_ended() {
+        use ::api::calcifer::MachineState::{Booting, Ended};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            let machine = |name: &str, state| api.calcifer.maintenance_store().put_machine(&rented(dir.path(), name, state)).unwrap();
+            let choose = |key: &str, machines: &[&str]| {
+                let body = serde_json::json!({ "machines": machines });
+                reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", key).json(&body).send()
+            };
+            let says = async |key: &str| {
+                let ask = RunRequest {
+                    target: "_/qwen4/ask".into(), project: Some(id.clone()), input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                };
+                match super::prepare(&api, key, &ask, super::For::Run).await {
+                    Ok(super::Prepared::Run { notes, .. }) => notes.iter().filter(|note| note.message.contains("None of the machines chosen for this project")).count(),
+                    Ok(_) => panic!("{key} installs something first"),
+                    Err(e) => panic!("{key}: {}", e.message),
+                }
+            };
+            machine("other", Booting);
+            for (round, anew) in [("first", false), ("second", true)] {
+                machine("chosen", Booting);
+                assert!(choose(round, &["chosen"]).await.unwrap().status().is_success());
+                machine("chosen", Ended);
+                assert_eq!(says("vlm-its-own").await, 0);
+                if anew {
+                    assert!(choose("anew", &["other"]).await.unwrap().status().is_success());
+                }
+                assert_eq!([says("a-persons").await, says("the-next").await], [usize::from(!anew), 0]);
+            }
+            api.down().await.unwrap();
+        });
+    }
+
     /// An answer comes though its run's end was among the events its reader fell behind, and nothing else has the project open: for a question
     /// Cozy asks itself and at the Responses endpoint, also if the project was moved meanwhile. If the run was deleted, it ends too.
     #[test]
@@ -2560,7 +2576,7 @@ pub(crate) mod tests {
                         let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
                         let question = crate::vlm::ChatRequest {
                             system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
-                            thinking: false, stop: vec![], priority: ::api::machine::RequestPriority::Interactive, allow_rent: false, cancel: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, cancel: None,
                         };
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }
@@ -2651,7 +2667,7 @@ pub(crate) mod tests {
                     target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
                     input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
                 };
-                let run = super::request_vlm(&api, "cat", ask, api::machine::RequestPriority::Interactive, placed).await.unwrap().run.id;
+                let run = super::request_vlm(&api, "cat", ask, placed).await.unwrap().run.id;
                 store.begin_ask(&crate::store::Ask {
                     key: "end-r-1".into(), kind: crate::store::AskKind::End, hub: booting.hub.clone(), digest: "r-1".into(), body: b"{}".to_vec(),
                     machine: Some("rental".into()), run: None, state: crate::store::AskState::Pending, reason: None,
@@ -2756,7 +2772,7 @@ pub(crate) mod tests {
                 target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
                 input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
             };
-            let run = super::request_vlm(&api, "cat", ask, api::machine::RequestPriority::Interactive, true).await.unwrap().run.id;
+            let run = super::request_vlm(&api, "cat", ask, true).await.unwrap().run.id;
             let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await.id;
             api.calcifer.machine_ended("rental", "its host is gone").unwrap();
             // Their drivers see the rental's end too, so either puts them back.

@@ -197,6 +197,25 @@ impl KvCacheConfig {
         Self::new(num_layers).with_storage_dtype(KvStorageDType::Fp8E4m3)
     }
 
+    /// Standard diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`, disk spill
+    /// enabled, 2 rotating staging slots) paired with [`crate::author::Request::place_kv_cache`]
+    /// (`cr-595` / `cr-612`).
+    pub fn for_diffusion_prefix(
+        num_layers: usize,
+        storage_dtype: KvStorageDType,
+        policy: KvResidencyPolicy,
+        encrypt_disk: bool,
+    ) -> Self {
+        Self::new(num_layers)
+            .with_storage_dtype(storage_dtype)
+            .with_scale_granularity(KvScaleGranularity::PerHead)
+            .with_seq_axis(1)
+            .with_policy(policy)
+            .with_disk_spill(true)
+            .with_encrypt_disk(encrypt_disk)
+            .with_staging_slots(2)
+    }
+
     #[inline]
     pub fn with_storage_dtype(mut self, storage_dtype: KvStorageDType) -> Self {
         self.storage_dtype = storage_dtype;
@@ -1752,6 +1771,16 @@ impl PinnedHostPayload {
             Self::Empty => &[],
         }
     }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::CudaPinned(buf) => buf.as_mut_slice(),
+            Self::BudgetedHost { bytes, .. } => bytes.as_mut_slice(),
+            Self::Empty => &mut [],
+        }
+    }
 }
 
 struct HostBacking {
@@ -2265,6 +2294,13 @@ impl<'a> KvExecContext<'a> {
         }
     }
 
+    fn is_on_a_card(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.cuda.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
     /// Query live VRAM headroom from `varena::GpuMemoryManager` (on CUDA) or caller-supplied hint.
     fn live_vram_headroom(&self) -> Option<u64> {
         #[cfg(feature = "cuda")]
@@ -2308,23 +2344,25 @@ impl<'a> KvExecContext<'a> {
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = self.cuda {
-            let len = bytes.len();
-            let alloc_len = if len == 0 { 0 } else { len.max(256) };
-            let buf = DeviceBuf::alloc_on_stream(
-                cuda.driver_arc(),
-                cuda.device(),
-                alloc_len,
-                cuda.compute_stream(),
-            )
-            .map_err(|e| map_cuda_kv_err("kv_insert_cuda_alloc", alloc_len as u64, e))?;
-            if len > 0 {
-                buf.upload_sync(&bytes, cuda.compute_stream())
-                    .map_err(|e| map_cuda_kv_err("kv_insert_cuda_h2d", len as u64, e))?;
-            }
-            return self.store.insert_cuda_device(desc, buf, len as u64);
+        if self.cuda.is_some() {
+            let buf = self.upload(&bytes)?;
+            return self.store.insert_cuda_device(desc, buf, bytes.len() as u64);
         }
         self.store.insert_cpu_resident(desc, bytes)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn upload(&self, bytes: &[u8]) -> Result<DeviceBuf, ExecError> {
+        let cuda = self.cuda.expect("CUDA engine checked by caller");
+        let len = bytes.len();
+        let alloc_len = if len == 0 { 0 } else { len.max(256) };
+        let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
+            .map_err(|e| map_cuda_kv_err("kv_insert_cuda_alloc", alloc_len as u64, e))?;
+        if len > 0 {
+            buf.upload_sync(bytes, cuda.compute_stream())
+                .map_err(|e| map_cuda_kv_err("kv_insert_cuda_h2d", len as u64, e))?;
+        }
+        Ok(buf)
     }
 }
 
@@ -2519,7 +2557,10 @@ impl TieredKvStore {
                 return (false, avail);
             }
         }
+        // One that has to be on the card isn't measured against what is free there now: the allocation itself makes room or fails.
+        let asks_the_card = self.config.policy == KvResidencyPolicy::ForceVram && ctx.is_on_a_card();
         if additional_alloc_bytes > 0
+            && !asks_the_card
             && let Some(live) = ctx.live_vram_headroom()
         {
             let effective_live = live.saturating_add(existing_vram);
@@ -3295,36 +3336,26 @@ impl TieredKvStore {
                 }
                 #[cfg(feature = "cuda")]
                 VramBacking::EncodedCuda { packed, layout } => {
-                    let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
-                        context: "kv_read_vram_encoded_cuda".to_owned(),
-                        detail: "EncodedCuda layer read without active CUDA engine".to_owned(),
-                    })?;
-                    let packed_buf =
-                        ctx.store.cuda_device_buf(packed, "kv_read_vram_encoded_cuda")?;
-                    let (k_buf, v_buf) = cuda_decode_packed_on_gpu(
-                        cuda,
-                        packed_buf.ptr(),
-                        &entry.k_desc,
-                        &entry.v_desc,
-                        entry.storage_dtype,
-                        entry.scale_granularity,
-                        entry.seq_axis,
-                        *layout,
-                    )?;
-                    let k_len = entry.k_desc.byte_len().unwrap_or(0);
-                    let v_len = entry.v_desc.byte_len().unwrap_or(0);
-                    let k_id = ctx
-                        .store
-                        .insert_cuda_device(entry.k_desc.clone(), k_buf, k_len)?;
-                    let v_id = match ctx.store.insert_cuda_device(entry.v_desc.clone(), v_buf, v_len)
-                    {
-                        Ok(id) => id,
-                        Err(err) => {
-                            let _ = ctx.store.release_tensor(&k_id);
-                            return Err(err);
-                        }
+                    // With `ForceVram` it isn't read from RAM instead. Where the card has no room, the CPU would decode it, and that its values are
+                    // exactly the card's isn't shown (the test allows 1%). The same request could then give a third result, beside those with and
+                    // without the cache. As a lack of memory it leads the model to the one without.
+                    let has_to_be_there = self.config.policy == KvResidencyPolicy::ForceVram;
+                    if has_to_be_there && !ctx.store.is_cuda_device(packed) {
+                        return Err(ExecError::OutOfMemory {
+                            location: format!("kv_read_layer: layer {layer} has left the card"),
+                            requested_bytes: layout.total_bytes as u64,
+                            available_bytes: 0,
+                        });
+                    }
+                    let mut read = Self::expand_on_card(ctx, entry, packed, *layout);
+                    if matches!(read, Err(ExecError::OutOfMemory { .. })) {
+                        self.staging.release_all_buffers();
+                        read = Self::expand_on_card(ctx, entry, packed, *layout);
+                    }
+                    return match read {
+                        Err(ExecError::OutOfMemory { .. }) if !has_to_be_there => self.read_into_host_ram(ctx, layer),
+                        read => read,
                     };
-                    return Ok((k_id, v_id));
                 }
                 VramBacking::EncodedCpu { packed, layout } => {
                     let packed_bytes = ctx.readback_bytes(packed)?;
@@ -3375,22 +3406,69 @@ impl TieredKvStore {
                     Ok(pair) => Ok(pair),
                     Err(ExecError::OutOfMemory { .. }) => {
                         self.staging.release_all_buffers();
-                        let (k_bytes, v_bytes, k_desc, v_desc) =
-                            self.materialize_layer_bytes(ctx, layer)?;
-                        let k_id = ctx.store.insert_host_ram_tier(k_desc, k_bytes)?;
-                        let v_id = match ctx.store.insert_host_ram_tier(v_desc, v_bytes) {
-                            Ok(id) => id,
-                            Err(err) => {
-                                let _ = ctx.store.release_tensor(&k_id);
-                                return Err(err);
-                            }
-                        };
-                        Ok((k_id, v_id))
+                        self.read_into_host_ram(ctx, layer)
                     }
                     Err(err) => Err(err),
                 }
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// `(K, V)` of a compact layer, from the card or, if a step without room has moved the layer away, from RAM. It
+    /// stays where it is.
+    #[cfg(feature = "cuda")]
+    fn expand_on_card(
+        ctx: &mut KvExecContext<'_>,
+        entry: &LayerEntry,
+        packed: &DeviceTensorId,
+        layout: PackedKvLayout,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
+        let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
+            context: "kv_read_vram_encoded_cuda".to_owned(),
+            detail: "EncodedCuda layer read without active CUDA engine".to_owned(),
+        })?;
+        let copy = if ctx.store.is_cuda_device(packed) { None } else { Some(ctx.upload(&ctx.readback_bytes(packed)?)?) };
+        let packed = match &copy {
+            Some(copy) => copy,
+            None => ctx.store.cuda_device_buf(packed, "kv_read_vram_encoded_cuda")?,
+        };
+        let (k_buf, v_buf) = cuda_decode_packed_on_gpu(
+            cuda,
+            packed.ptr(),
+            &entry.k_desc,
+            &entry.v_desc,
+            entry.storage_dtype,
+            entry.scale_granularity,
+            entry.seq_axis,
+            layout,
+        )?;
+        let k_len = entry.k_desc.byte_len().unwrap_or(0);
+        let v_len = entry.v_desc.byte_len().unwrap_or(0);
+        let k_id = ctx.store.insert_cuda_device(entry.k_desc.clone(), k_buf, k_len)?;
+        match ctx.store.insert_cuda_device(entry.v_desc.clone(), v_buf, v_len) {
+            Ok(v_id) => Ok((k_id, v_id)),
+            Err(err) => {
+                let _ = ctx.store.release_tensor(&k_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// `(K, V)` in RAM, for a card without room for them: the graph executor streams them from there.
+    fn read_into_host_ram(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
+        let (k_bytes, v_bytes, k_desc, v_desc) = self.materialize_layer_bytes(ctx, layer)?;
+        let k_id = ctx.store.insert_host_ram_tier(k_desc, k_bytes)?;
+        match ctx.store.insert_host_ram_tier(v_desc, v_bytes) {
+            Ok(v_id) => Ok((k_id, v_id)),
+            Err(err) => {
+                let _ = ctx.store.release_tensor(&k_id);
+                Err(err)
+            }
         }
     }
 
@@ -3677,9 +3755,11 @@ impl TieredKvStore {
         }))
     }
 
-    /// B9: Atomic CUDA Tier 1 write/overwrite — attempts reservation before freeing old layer,
-    /// snapshots old bytes if exact-fit replacement requires freeing old first, and restores old
-    /// layer cleanly on failure so a failed overwrite NEVER destroys a valid layer!
+    /// B9: Atomic CUDA Tier 1 write/overwrite — reuses an existing same-size `PinnedHostBuf`
+    /// in-place on mid-loop refreshes (zero `cuMemHostAlloc` + page-fault zero-touch churn!),
+    /// otherwise attempts fresh reservation before freeing old layer, snapshots old bytes if
+    /// exact-fit replacement requires freeing old first, and restores old layer cleanly on failure
+    /// so a failed overwrite NEVER destroys a valid layer!
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn try_write_host_cuda_from_handles_atomic(
@@ -3694,6 +3774,139 @@ impl TieredKvStore {
         logical_bytes: u64,
         write_seq: u64,
     ) -> Result<Option<LayerEntry>, ExecError> {
+        // Fast in-place overwrite when `layer` is ALREADY `PinnedHost` backed by a `PinnedHostBuf`
+        // of the exact same `layout.total_bytes`: encode on GPU FIRST (so GPU OOM leaves the old
+        // layer 100% untouched for retry/rollback), synchronize & invalidate any staging slot
+        // reading `layer`, then DMA straight into the existing `PinnedHostBuf` with ZERO
+        // `cuMemHostAlloc` / zero-touch / `PinnedHostBudget` churn!
+        let can_reuse_in_place = layout.total_bytes > 0
+            && matches!(
+                self.layers[layer].as_ref().map(|e| &e.backing),
+                Some(LayerBacking::PinnedHost(HostBacking {
+                    payload: PinnedHostPayload::CudaPinned(buf),
+                    ..
+                })) if buf.len() == layout.total_bytes
+            );
+        if can_reuse_in_place {
+            let cuda = ctx.cuda.expect("CUDA engine checked by caller");
+            let k_buf = ctx.store.cuda_device_buf(k, "kv_write_host_cuda(k)")?;
+            let v_buf = ctx.store.cuda_device_buf(v, "kv_write_host_cuda(v)")?;
+            let stream = cuda.compute_stream();
+            let native_bf16 =
+                self.config.storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16;
+            // Perform GPU-side FP8/cast encoding BEFORE touching `self.layers[layer]` so any GPU
+            // OOM preserves the existing valid Tier 1 layer atomically.
+            let tmp_packed = if native_bf16 {
+                None
+            } else {
+                Some(cuda_encode_packed_on_gpu(
+                    cuda,
+                    k_buf,
+                    k_desc,
+                    v_buf,
+                    v_desc,
+                    self.config.storage_dtype,
+                    self.config.scale_granularity,
+                    self.config.seq_axis,
+                    layout,
+                )?)
+            };
+
+            // Sync any in-flight `copy_stream` H2D prefetch reading from `pinned` before writing.
+            self.staging.invalidate_layer(layer);
+            let mut entry = self.layers[layer].take().expect("checked above");
+            self.host_bytes = self.host_bytes.saturating_sub(entry.stored_bytes);
+
+            let dma_res = match &mut entry.backing {
+                LayerBacking::PinnedHost(HostBacking {
+                    payload: PinnedHostPayload::CudaPinned(pinned),
+                    ..
+                }) => {
+                    if let Some(ref packed) = tmp_packed {
+                        packed
+                            .download_at_to_pinned_sync(0, pinned, layout.total_bytes, stream)
+                            .map_err(|e| {
+                                map_cuda_kv_err(
+                                    "kv_host_d2h_packed_reuse",
+                                    layout.total_bytes as u64,
+                                    e,
+                                )
+                            })
+                    } else {
+                        let k_res = if layout.k_data_len > 0 {
+                            k_buf
+                                .download_at_to_pinned_offset_async(
+                                    0,
+                                    pinned,
+                                    layout.k_data_off,
+                                    layout.k_data_len,
+                                    stream,
+                                )
+                                .map_err(|e| {
+                                    map_cuda_kv_err(
+                                        "kv_host_d2h_bf16_k_reuse",
+                                        layout.k_data_len as u64,
+                                        e,
+                                    )
+                                })
+                        } else {
+                            Ok(())
+                        };
+                        k_res
+                            .and_then(|()| {
+                                if layout.v_data_len > 0 {
+                                    v_buf
+                                        .download_at_to_pinned_offset_async(
+                                            0,
+                                            pinned,
+                                            layout.v_data_off,
+                                            layout.v_data_len,
+                                            stream,
+                                        )
+                                        .map_err(|e| {
+                                            map_cuda_kv_err(
+                                                "kv_host_d2h_bf16_v_reuse",
+                                                layout.v_data_len as u64,
+                                                e,
+                                            )
+                                        })
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .and_then(|()| {
+                                cuda.sync_compute_stream().map_err(|e| {
+                                    map_cuda_kv_err("kv_host_d2h_bf16_sync_reuse", 0, e)
+                                })
+                            })
+                    }
+                }
+                _ => unreachable!("checked above"),
+            };
+
+            match dma_res {
+                Ok(()) => {
+                    entry.k_desc = k_desc.clone();
+                    entry.v_desc = v_desc.clone();
+                    entry.storage_dtype = self.config.storage_dtype;
+                    entry.scale_granularity = self.config.scale_granularity;
+                    entry.seq_axis = self.config.seq_axis;
+                    entry.stored_bytes = layout.total_bytes as u64;
+                    entry.logical_bytes = logical_bytes;
+                    entry.write_seq = write_seq;
+                    if let LayerBacking::PinnedHost(host) = &mut entry.backing {
+                        host.layout = layout;
+                    }
+                    return Ok(Some(entry));
+                }
+                Err(err) => {
+                    self.host_bytes = self.host_bytes.saturating_add(entry.stored_bytes);
+                    self.layers[layer] = Some(entry);
+                    return Err(err);
+                }
+            }
+        }
+
         if let Some(entry) = self.try_build_host_entry_cuda_from_handles(
             ctx,
             k,
@@ -3855,7 +4068,8 @@ impl TieredKvStore {
         Ok(KvTier::Disk)
     }
 
-    /// B9: Atomic Tier 1 overwrite from packed bytes.
+    /// B9: Atomic Tier 1 overwrite from packed bytes — reuses an existing same-size host buffer
+    /// in-place on mid-loop refreshes (zero realloc / `cuMemHostAlloc` / budget churn).
     #[allow(clippy::too_many_arguments)]
     fn try_write_host_from_packed_atomic(
         &mut self,
@@ -3868,6 +4082,31 @@ impl TieredKvStore {
         logical_bytes: u64,
         write_seq: u64,
     ) -> Result<Option<LayerEntry>, ExecError> {
+        let can_reuse_in_place = !packed_bytes.is_empty()
+            && matches!(
+                self.layers[layer].as_ref().map(|e| &e.backing),
+                Some(LayerBacking::PinnedHost(HostBacking { payload, .. }))
+                    if payload.as_slice().len() == packed_bytes.len()
+            );
+        if can_reuse_in_place {
+            self.staging.invalidate_layer(layer);
+            let mut entry = self.layers[layer].take().expect("checked above");
+            self.host_bytes = self.host_bytes.saturating_sub(entry.stored_bytes);
+            if let LayerBacking::PinnedHost(host) = &mut entry.backing {
+                host.payload.as_mut_slice().copy_from_slice(packed_bytes);
+                host.layout = layout;
+            }
+            entry.k_desc = k_desc.clone();
+            entry.v_desc = v_desc.clone();
+            entry.storage_dtype = self.config.storage_dtype;
+            entry.scale_granularity = self.config.scale_granularity;
+            entry.seq_axis = self.config.seq_axis;
+            entry.stored_bytes = layout.total_bytes as u64;
+            entry.logical_bytes = logical_bytes;
+            entry.write_seq = write_seq;
+            return Ok(Some(entry));
+        }
+
         if let Some(payload) = self.try_alloc_host_payload_from_packed(ctx, packed_bytes)? {
             return Ok(Some(LayerEntry {
                 k_desc: k_desc.clone(),
@@ -4055,6 +4294,19 @@ impl TieredKvStore {
         self.staging.invalidate_layer(layer);
         if let Some(old) = self.layers[layer].take() {
             self.release_layer_entry(store, old);
+        }
+        // Weights that a step doesn't read leave the card for it, not a cache that has to be there.
+        if self.config.policy == KvResidencyPolicy::ForceVram {
+            match &entry.backing {
+                LayerBacking::Vram(VramBacking::Direct { k, v }) => {
+                    store.stays_on_device(k);
+                    store.stays_on_device(v);
+                }
+                #[cfg(feature = "cuda")]
+                LayerBacking::Vram(VramBacking::EncodedCuda { packed, .. }) => store.stays_on_device(packed),
+                LayerBacking::Vram(VramBacking::EncodedCpu { packed, .. }) => store.stays_on_device(packed),
+                _ => {}
+            }
         }
         match entry.tier() {
             KvTier::Vram => self.vram_bytes = self.vram_bytes.saturating_add(entry.stored_bytes),
@@ -5004,6 +5256,128 @@ mod tests {
         decode_f32_slice(&bytes, DType::Bf16).unwrap()
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_layer_that_left_the_card_is_read_from_ram() {
+        const MIB: usize = 1 << 20;
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default().with_vram_budget_bytes(1 << 30)) else {
+            eprintln!("[skip] a_layer_that_left_the_card_is_read_from_ram: no CUDA GPU");
+            return;
+        };
+        let cuda = engine.cuda_inner().unwrap();
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, varena::PinnedHostBudget::with_limit(256 * MIB));
+        let budget = Some(1 << 30);
+        // 8 MiB each.
+        let desc = TensorDesc::contiguous([1, 2048, 8, 256], DType::Bf16);
+        let mut ctx = KvExecContext::from_engine(&mut store, &engine, budget);
+        let [k, v] = [1.0, -0.5].map(|scale: f32| {
+            let values: Vec<f32> = (0..desc.numel().unwrap()).map(|i| scale * (i % 100) as f32).collect();
+            ctx.insert_bytes(desc.clone(), encode_f32_slice(&values, DType::Bf16).unwrap()).unwrap()
+        });
+        let config = KvCacheConfig::new(1).with_storage_dtype(KvStorageDType::Fp8E4m3);
+        let mut cache = TieredKvStore::new(config).unwrap();
+        assert_eq!(cache.write_layer(&mut ctx, 0, &k, &v).unwrap(), KvTier::Vram);
+        let mut read = |store: &mut DeviceTensorStore| {
+            let mut ctx = KvExecContext::from_engine(store, &engine, budget);
+            let (k, v) = cache.read_layer(&mut ctx, 0).unwrap();
+            let got = [&k, &v].map(|id| (ctx.is_vram_resident(id), ctx.readback_bytes(id).unwrap()));
+            for id in [&k, &v] {
+                store.release_tensor(id).unwrap();
+            }
+            got
+        };
+        let before = read(&mut store);
+        assert!(before.iter().all(|(on_card, _)| *on_card));
+        // As a step that lacks room does it, with the tensors nobody has used for longest.
+        let none = BTreeSet::new();
+        for idle in store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none) {
+            assert!(store.evict_to_host_ram_cuda(cuda, &idle).unwrap() > 0);
+        }
+        assert_eq!(store.resident_tensor_bytes(), 0);
+        assert_eq!(read(&mut store), before);
+        // And while the card has no room for keys and values either.
+        let (mut full, mut piece) = (Vec::new(), varena::GpuMemoryManager::open(cuda.device()).unwrap().free_bytes());
+        while piece >= MIB {
+            match DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), piece, cuda.compute_stream()) {
+                Ok(buf) => full.push(buf),
+                Err(_) => piece /= 2,
+            }
+        }
+        let in_ram = read(&mut store);
+        drop(full);
+        for ((on_card, got), (_, want)) in in_ram.iter().zip(&before) {
+            let [got, want] = [got, want].map(|bytes| decode_f32_slice(bytes, DType::Bf16).unwrap());
+            assert!(!on_card && got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= b.abs() / 100.0));
+        }
+    }
+
+    #[test]
+    fn a_cache_that_has_to_be_on_the_card_stays_when_tensors_leave() {
+        let engine = Engine::cpu(crate::SmArch::Sm120);
+        for (dtype, leave) in [(KvStorageDType::Fp8E4m3, 3), (KvStorageDType::Bf16, 1)] {
+            let mut store = DeviceTensorStore::with_host_ram_budget(None, varena::PinnedHostBudget::with_limit(16 << 20));
+            let [k, v, _other] = [1, 2, 3].map(|seed| make_tensor_bf16(&mut store, &[1, 16, 4, 8], seed, 1.0).0);
+            let config = KvCacheConfig::new(2).with_storage_dtype(dtype).with_policy(KvResidencyPolicy::ForceVram);
+            let mut cache = TieredKvStore::new(config).unwrap();
+            for layer in 0..2 {
+                cache.write_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), layer, &k, &v).unwrap();
+            }
+            // In BF16 the cache keeps K and V as they are.
+            let none = std::collections::BTreeSet::new();
+            assert_eq!(store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none).len(), leave, "{dtype:?}");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_cache_that_has_to_be_on_the_card_makes_its_room_there() {
+        const MIB: usize = 1 << 20;
+        let config = crate::EngineConfig::default().with_vram_budget_bytes(4 << 30);
+        let Ok(engine) = Engine::cuda(config) else {
+            eprintln!("[skip] a_cache_that_has_to_be_on_the_card_makes_its_room_there: no CUDA GPU");
+            return;
+        };
+        let cuda = engine.cuda_inner().unwrap();
+        let buf = |bytes: usize| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), bytes, cuda.compute_stream()).unwrap();
+        // A model that nobody uses leaves room for K, V and two of the four layers.
+        let model = varena::GpuMemoryManager::open(cuda.device()).unwrap().free_bytes().checked_sub(144 * MIB).unwrap();
+        let idle = Arc::new(std::sync::Mutex::new(vec![buf(model)]));
+        let (held, holds) = (Arc::clone(&idle), Arc::clone(&idle));
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leaves = Arc::clone(&left);
+        let _hook = engine.register_warm_cache_reclaim_hook(
+            "idle",
+            move || holds.lock().unwrap().len() * model,
+            move |_| {
+                leaves.fetch_add(held.lock().unwrap().drain(..).count(), std::sync::atomic::Ordering::Relaxed);
+                0
+            },
+        );
+        let mut store = DeviceTensorStore::new();
+        // 32 MiB each.
+        let desc = TensorDesc::contiguous([1, 4096, 8, 512], DType::Bf16);
+        let mut on_the_card = || {
+            store.insert_cuda_device(desc.clone(), buf(32 * MIB), 32 * MIB as u64).unwrap()
+        };
+        let (k, v) = (on_the_card(), on_the_card());
+        let config = KvCacheConfig::new(4).with_storage_dtype(KvStorageDType::Fp8E4m3).with_policy(KvResidencyPolicy::ForceVram);
+        let mut cache = TieredKvStore::new(config).unwrap();
+        for layer in 0..4 {
+            let tier = cache.write_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), layer, &k, &v);
+            assert_eq!(tier.unwrap(), KvTier::Vram, "layer {layer}");
+        }
+        assert_eq!(left.load(std::sync::atomic::Ordering::Relaxed), 1, "the idle model leaves once");
+        // Without room for a layer the reader hears of it, whatever took the layer off the card.
+        let Some(LayerBacking::Vram(VramBacking::EncodedCuda { packed, .. })) = cache.layers[0].as_ref().map(|layer| &layer.backing) else {
+            panic!("the first layer is on the card")
+        };
+        assert!(store.evict_to_host_ram_cuda(cuda, packed).unwrap() > 0);
+        let read = cache.read_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), 0);
+        assert!(matches!(read, Err(ExecError::OutOfMemory { .. })), "{read:?}");
+        cache.clear(&mut store);
+        assert_eq!(cache.vram_bytes, 0);
+    }
+
     #[test]
     fn all_three_tiers_round_trip_bf16_exact_and_encrypted_disk_cleanup() {
         let policies = [
@@ -5652,6 +6026,65 @@ mod tests {
         expected_v.extend_from_slice(&v2_vals);
         assert_eq!(read_bf16_f32(&store, &k_out), expected_k);
         assert_eq!(read_bf16_f32(&store, &v_out), expected_v);
+
+        kv.release_all(&mut store);
+        store.release_tensor(&k1).unwrap();
+        store.release_tensor(&v1).unwrap();
+        store.release_tensor(&k2).unwrap();
+        store.release_tensor(&v2).unwrap();
+        store.release_tensor(&k_out).unwrap();
+        store.release_tensor(&v_out).unwrap();
+    }
+
+    #[test]
+    fn host_tier_same_size_overwrite_reuses_existing_buffer_in_place_under_exact_fit_budget() {
+        // Exact-fit pinned host budget: enough for ONE [1, 8, 2, 8] BF16 layer (512 B) with 0 B
+        // headroom left. Mid-loop refresh overwrite MUST reuse the existing allocation in-place
+        // (identical pointer, zero realloc, exact updated payload, exact host_bytes accounting).
+        let host_budget = varena::PinnedHostBudget::with_limit(512);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, host_budget);
+        let cfg = KvCacheConfig::new(1)
+            .with_storage_dtype(KvStorageDType::Bf16)
+            .with_policy(KvResidencyPolicy::ForceHost);
+        let mut kv = TieredKvStore::new(cfg).unwrap();
+
+        let (k1, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 11, 1.0);
+        let (v1, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 12, 1.0);
+        let (k2, k2_vals) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 21, 1.0);
+        let (v2, v2_vals) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 22, 1.0);
+
+        assert_eq!(
+            kv.write_layer(&mut KvExecContext::cpu(&mut store), 0, &k1, &v1)
+                .unwrap(),
+            KvTier::PinnedHost
+        );
+        let ptr_before = match &kv.layers[0].as_ref().unwrap().backing {
+            LayerBacking::PinnedHost(h) => h.payload.as_slice().as_ptr() as usize,
+            _ => panic!("expected PinnedHost"),
+        };
+        assert_eq!(kv.stats().host_bytes, 512);
+        assert_eq!(store.host_ram_budget().remaining_bytes(), 0);
+
+        // Overwrite with new values of identical size -> MUST reuse buffer in-place!
+        assert_eq!(
+            kv.write_layer(&mut KvExecContext::cpu(&mut store), 0, &k2, &v2)
+                .unwrap(),
+            KvTier::PinnedHost
+        );
+        let ptr_after = match &kv.layers[0].as_ref().unwrap().backing {
+            LayerBacking::PinnedHost(h) => h.payload.as_slice().as_ptr() as usize,
+            _ => panic!("expected PinnedHost"),
+        };
+        assert_eq!(
+            ptr_before, ptr_after,
+            "same-size Tier 1 refresh must reuse the existing host buffer in-place"
+        );
+        assert_eq!(kv.stats().host_bytes, 512);
+        let (k_out, v_out) = kv
+            .read_layer(&mut KvExecContext::cpu(&mut store), 0)
+            .unwrap();
+        assert_eq!(read_bf16_f32(&store, &k_out), k2_vals);
+        assert_eq!(read_bf16_f32(&store, &v_out), v2_vals);
 
         kv.release_all(&mut store);
         store.release_tensor(&k1).unwrap();

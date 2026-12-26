@@ -208,7 +208,7 @@ pub use crate::author::facade::{
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::kv_cache::{
-    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvCache, KvCacheConfig, KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
     KvStorageDType, KvTier,
 };
 pub use crate::author::llm::{
@@ -264,7 +264,8 @@ pub use crate::toolkit::diffusion::pcrg::{
     PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens,
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
-    SpatialRefCompressResult, SpatialRefPruneConfig, compress_spatial_ref_tokens,
+    CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
+    compress_spatial_ref_tokens, validate_compressed_ref_coords,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

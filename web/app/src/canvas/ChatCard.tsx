@@ -340,7 +340,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} full above />)}
+                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}

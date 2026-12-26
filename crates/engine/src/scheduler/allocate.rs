@@ -2,21 +2,21 @@
 //!
 //! Replaces both `preempt.rs` and `elastic.rs` with ONE pure allocation pass (`BTreeMap`/`BTreeSet`
 //! ONLY, ZERO `HashMap`, ZERO `Instant`, ZERO I/O) built around:
-//! - 3 priority tiers (`High`, `Regular`, `Flex`) plus deadlock-prevention boost for parked-parent children,
+//! - 3 priority tiers (`Interactive`, `Normal`, `Batch`) plus deadlock-prevention boost for parked-parent children,
 //! - unified gang resizing `G -> G'` (`|G'| ∈ {0} ∪ allowed_widths`, where pause = `0`),
 //! - strict anti-thrash (`< 2` remaining steps, `< PAUSE_MIN_REMAINING_MS`, `MIN_RUN_STEPS_BEFORE_REPAUSE`,
-//!   `MIN_RESIDENCY_MS`, `MAX_CONSECUTIVE_HIGH`, `EXPAND_HYSTERESIS_MS`),
+//!   `MIN_RESIDENCY_MS`, `MAX_CONSECUTIVE_INTERACTIVE`, `EXPAND_HYSTERESIS_MS`),
 //! - warm-model & rank-0 stickiness.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use api::estimate::{Scaling, min_tokens_for_width, sanitize_ulysses_degrees};
 use executor_api::{JobId, PhysicalGpuId, StagePhase};
 
-pub use super::types::Priority;
-use super::types::{CommKey, PairwiseTopology, Tick};
+use super::types::{CommKey, PairwiseTopology, Priority, Tick};
 
 /// Minimum remaining duration (ms) before a running job may be yielded for pause/shrink/expand.
 pub const PAUSE_MIN_REMAINING_MS: u64 = 8_000;
@@ -26,14 +26,14 @@ pub const MIN_YIELD_REMAINING_STEPS: u32 = 2;
 pub const MIN_RUN_STEPS_BEFORE_REPAUSE: u32 = 1;
 /// Fallback minimum wall-clock residency (ms) before a previously yielded job may yield again.
 pub const MIN_RESIDENCY_MS: u64 = 4_000;
-/// Maximum consecutive `High` dispatches/overtakes before `Regular` is guaranteed a turn.
-pub const MAX_CONSECUTIVE_HIGH: usize = api::estimate::MAX_INTERACTIVE_CONSECUTIVE;
+/// Maximum consecutive `Interactive` dispatches/overtakes before `Normal` is guaranteed a turn.
+pub const MAX_CONSECUTIVE_INTERACTIVE: usize = api::estimate::MAX_INTERACTIVE_CONSECUTIVE;
 /// Net time-savings margin (ms) above attach overhead required before opportunistically expanding.
 pub const EXPAND_HYSTERESIS_MS: u64 = 1_500;
 /// Maximum total yield/resize transitions permitted for one job.
 pub const MAX_RESIZES_PER_JOB: u32 = 8;
-/// Age threshold (ms) after which a waiting `Flex` job receives a starvation boost.
-pub const FLEX_STARVE_AGE_MS: u64 = 120_000;
+/// Age threshold (ms) after which a waiting `Batch` job receives a starvation boost.
+pub const BATCH_STARVE_AGE_MS: u64 = 120_000;
 
 const DEFAULT_ATTACH_VRAM_WARM_MS: u64 = 150;
 const DEFAULT_ATTACH_HOST_WARM_MS: u64 = 1_200;
@@ -121,7 +121,7 @@ pub struct RunnableJob {
 pub struct AllocationContext {
     pub topology: PairwiseTopology,
     pub total_cluster_gpus: u32,
-    pub high_consecutive: usize,
+    pub interactive_consecutive: usize,
     pub host_budget_limit_bytes: u64,
     /// Host RAM committed by parked parents + jobs mid-`CommInit` (excluding runnable jobs placed in this pass).
     pub fixed_host_ram_bytes: u64,
@@ -197,6 +197,51 @@ pub fn remaining_steps_and_ms(job: &RunnableJob) -> (Option<u32>, Option<u64>) {
     (rem_steps, eff_rem_ms)
 }
 
+/// Whether a running job has enough left for a pause to be worth it.
+pub fn worth_pausing(job: &RunnableJob) -> bool {
+    let (steps, ms) = remaining_steps_and_ms(job);
+    steps.is_none_or(|steps| steps >= MIN_YIELD_REMAINING_STEPS) && ms.is_none_or(|ms| ms >= PAUSE_MIN_REMAINING_MS)
+}
+
+/// Which waiting jobs get a GPU of which running one before that ends: `(waiting, running)`. The running one is less urgent, and
+/// leaves now or can at a step to come; its GPU and the host then have the memory the waiting one asks, as in `choose_placement`.
+pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -> BTreeSet<(JobId, JobId)> {
+    let gpu_by_id: BTreeMap<PhysicalGpuId, &GpuSlot> = gpus.iter().map(|s| (s.gpu.clone(), s)).collect();
+    let running: Vec<(&RunnableJob, &Vec<PhysicalGpuId>, bool, bool)> = jobs
+        .iter()
+        .filter_map(|job| match &job.state {
+            JobRunState::Running { current_gpus, phase, yielding, yieldable, .. } => {
+                Some((job, current_gpus, *yielding, *yieldable && !phase.is_peak() && worth_pausing(job)))
+            }
+            _ => None,
+        })
+        .collect();
+    let levels: BTreeSet<Priority> = jobs.iter().filter(|job| is_waiting(job)).map(|job| job.priority).collect();
+    let mut found = BTreeSet::new();
+    for (holder, held, ..) in running.iter().filter(|(_, _, leaves, can)| *leaves || *can) {
+        for &level in levels.range((Bound::Excluded(holder.priority), Bound::Unbounded)) {
+            let mut host = HostAccounting::new(gpus, jobs, ctx);
+            for (other, on, leaves, can) in running.iter().filter(|(other, ..)| other.id != holder.id) {
+                if *leaves || !*can {
+                    host.commit_pinned(other, on, &gpu_by_id);
+                } else if other.priority >= level {
+                    host.commit(other, on);
+                }
+            }
+            for job in jobs.iter().filter(|job| is_waiting(job) && job.priority == level) {
+                let room = |g: &PhysicalGpuId| {
+                    gpu_by_id.get(g).is_some_and(|s| s.total_vram_bytes >= job.per_rank_vram_bytes && s.avail_vram_bytes >= job.free_vram_bytes)
+                        && host.fits(job, std::slice::from_ref(g))
+                };
+                if held.iter().any(room) {
+                    found.insert((job.id, holder.id));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Strict anti-thrash & liveness predicate: true iff a running job may cooperatively yield now.
 pub fn can_yield_job(job: &RunnableJob, now: Tick) -> bool {
     let JobRunState::Running {
@@ -213,11 +258,7 @@ pub fn can_yield_job(job: &RunnableJob, now: Tick) -> bool {
     if !*yieldable || *yielding || !phase.is_yieldable() || job.has_parked_gpu_ancestor {
         return false;
     }
-    let (rem_steps, rem_ms) = remaining_steps_and_ms(job);
-    if rem_steps.is_some_and(|s| s < MIN_YIELD_REMAINING_STEPS) {
-        return false;
-    }
-    if rem_ms.is_some_and(|ms| ms < PAUSE_MIN_REMAINING_MS) {
+    if !worth_pausing(job) {
         return false;
     }
     if job.yield_count > 0
@@ -308,7 +349,7 @@ pub fn plan_allocation(
         }
     }
 
-    let mut sim_high_consecutive = ctx.high_consecutive;
+    let mut sim_interactive_consecutive = ctx.interactive_consecutive;
     let mut sim_last_model = ctx.last_non_interactive_model.clone();
     let mut sim_per_model = ctx.per_model_served.clone();
     let mut drained_for_same_or_lower: BTreeMap<PhysicalGpuId, (JobId, Priority)> = BTreeMap::new();
@@ -316,7 +357,8 @@ pub fn plan_allocation(
         if yielding_now.contains(&job.id) {
             for slot in gpus {
                 if slot.idle && slot.draining_for == Some(job.id) && !gpu_owner.contains_key(&slot.gpu) {
-                    drained_for_same_or_lower.insert(slot.gpu.clone(), (job.id, job.priority));
+                    // Idle until this job's step ends: anything but batch may take it, and the job goes on without it (cr-597).
+                    drained_for_same_or_lower.insert(slot.gpu.clone(), (job.id, Priority::Batch));
                 }
             }
         }
@@ -334,7 +376,7 @@ pub fn plan_allocation(
         }
         if !bypass_drain {
             if let Some(&(dj, dprio)) = drains.get(g) {
-                if dj != job_id && dprio <= prio {
+                if dj != job_id && dprio >= prio {
                     return false;
                 }
             }
@@ -404,25 +446,25 @@ pub fn plan_allocation(
             ctx,
             total_gpus,
             &host,
-            ReclaimPolicy::AllowUpTo(Priority::Flex),
+            ReclaimPolicy::AllowUpTo(Priority::Batch),
             true,
         ) {
             commit_waiting(job, target, &mut placed, &mut gpu_owner, &mut plan.desired, &mut placement_order, &mut host);
         }
     }
 
-    // Step 2b: Starved Flex jobs (`>= FLEX_STARVE_AGE_MS`) run ahead of normal queue.
-    let mut starved_flex: Vec<&RunnableJob> = jobs
+    // Step 2b: Starved Batch jobs (`>= BATCH_STARVE_AGE_MS`) run ahead of normal queue.
+    let mut starved_batch: Vec<&RunnableJob> = jobs
         .iter()
         .filter(|j| {
             is_waiting(j)
                 && !placed.contains(&j.id)
-                && j.priority == Priority::Flex
-                && now.elapsed_since(j.enqueued_at) >= FLEX_STARVE_AGE_MS
+                && j.priority == Priority::Batch
+                && now.elapsed_since(j.enqueued_at) >= BATCH_STARVE_AGE_MS
         })
         .collect();
-    starved_flex.sort_by_key(|j| (j.enqueued_at, j.id));
-    for job in starved_flex {
+    starved_batch.sort_by_key(|j| (j.enqueued_at, j.id));
+    for job in starved_batch {
         if let Some(target) = choose_placement(
             job,
             &ordered_gpus,
@@ -438,42 +480,42 @@ pub fn plan_allocation(
             true,
         ) {
             commit_waiting(job, target, &mut placed, &mut gpu_owner, &mut plan.desired, &mut placement_order, &mut host);
-            sim_high_consecutive = 0;
+            sim_interactive_consecutive = 0;
         }
     }
 
-    // Step 2c: Running `High` jobs ALWAYS keep their GPUs (never preempted by other jobs).
-    lock_running_tier(Priority::High, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
+    // Step 2c: Running `Interactive` jobs ALWAYS keep their GPUs (never preempted by other jobs).
+    lock_running_tier(Priority::Interactive, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
 
-    // Step 2d: Interleaved `High` vs `Regular` scheduling obeying `MAX_CONSECUTIVE_HIGH` per slot!
+    // Step 2d: Interleaved `Interactive` vs `Normal` scheduling obeying `MAX_CONSECUTIVE_INTERACTIVE` per slot!
     let mut tried: BTreeSet<JobId> = BTreeSet::new();
-    let mut regular_running_locked = false;
+    let mut normal_running_locked = false;
 
     loop {
-        let has_waiting_high = jobs.iter().any(|j| {
-            is_waiting(j) && j.priority == Priority::High && !placed.contains(&j.id) && !tried.contains(&j.id)
+        let has_waiting_interactive = jobs.iter().any(|j| {
+            is_waiting(j) && j.priority == Priority::Interactive && !placed.contains(&j.id) && !tried.contains(&j.id)
         });
-        let has_waiting_reg = jobs.iter().any(|j| {
-            is_waiting(j) && j.priority == Priority::Regular && !placed.contains(&j.id) && !tried.contains(&j.id)
+        let has_waiting_normal = jobs.iter().any(|j| {
+            is_waiting(j) && j.priority == Priority::Normal && !placed.contains(&j.id) && !tried.contains(&j.id)
         });
-        let any_non_high_waiting_or_paused = jobs.iter().any(|j| {
-            is_waiting(j) && j.priority != Priority::High && !placed.contains(&j.id)
+        let any_other_waiting_or_paused = jobs.iter().any(|j| {
+            is_waiting(j) && j.priority != Priority::Interactive && !placed.contains(&j.id)
         }) || yieldable_running.iter().any(|id| {
             let j = job_by_id[id];
-            j.priority != Priority::High && !placed.contains(id)
+            j.priority != Priority::Interactive && !placed.contains(id)
         });
 
-        let high_turn = has_waiting_high && (!has_waiting_reg || sim_high_consecutive < MAX_CONSECUTIVE_HIGH);
-        if high_turn {
+        let interactive_turn = has_waiting_interactive && (!has_waiting_normal || sim_interactive_consecutive < MAX_CONSECUTIVE_INTERACTIVE);
+        if interactive_turn {
             let warm_free: BTreeSet<&str> = ordered_gpus
                 .iter()
                 .filter(|g| !gpu_owner.contains_key(*g) && !running_owner.contains_key(*g))
                 .flat_map(|g| gpu_by_id[g].warm_models.iter().map(String::as_str))
                 .collect();
-            let next_high = jobs
+            let next_interactive = jobs
                 .iter()
                 .filter(|j| {
-                    is_waiting(j) && j.priority == Priority::High && !placed.contains(&j.id) && !tried.contains(&j.id)
+                    is_waiting(j) && j.priority == Priority::Interactive && !placed.contains(&j.id) && !tried.contains(&j.id)
                 })
                 .min_by_key(|j| (
                     !warm_free.contains(j.model_key.as_str()),
@@ -481,9 +523,9 @@ pub fn plan_allocation(
                     j.enqueued_at,
                     j.id,
                 ));
-            let Some(job) = next_high else { break };
+            let Some(job) = next_interactive else { break };
 
-            // Attempt 1: Free GPUs only -> Attempt 2: Free ∪ Flex -> Attempt 3: Free ∪ Flex ∪ Regular (if under cap).
+            // Attempt 1: Free GPUs only -> Attempt 2: Free ∪ Batch -> Attempt 3: Free ∪ Batch ∪ Normal (if under cap).
             let mut chosen = choose_placement(
                 job,
                 &ordered_gpus,
@@ -510,11 +552,11 @@ pub fn plan_allocation(
                     ctx,
                     total_gpus,
                     &host,
-                    ReclaimPolicy::AllowUpTo(Priority::Flex),
+                    ReclaimPolicy::AllowUpTo(Priority::Batch),
                     true,
                 );
             }
-            if chosen.is_none() && !regular_running_locked && sim_high_consecutive < MAX_CONSECUTIVE_HIGH {
+            if chosen.is_none() && !normal_running_locked && sim_interactive_consecutive < MAX_CONSECUTIVE_INTERACTIVE {
                 chosen = choose_placement(
                     job,
                     &ordered_gpus,
@@ -526,25 +568,25 @@ pub fn plan_allocation(
                     ctx,
                     total_gpus,
                     &host,
-                    ReclaimPolicy::AllowUpTo(Priority::Regular),
+                    ReclaimPolicy::AllowUpTo(Priority::Normal),
                     true,
                 );
             }
             if let Some(target) = chosen {
                 commit_waiting(job, target, &mut placed, &mut gpu_owner, &mut plan.desired, &mut placement_order, &mut host);
-                sim_high_consecutive = if any_non_high_waiting_or_paused {
-                    sim_high_consecutive.saturating_add(1)
+                sim_interactive_consecutive = if any_other_waiting_or_paused {
+                    sim_interactive_consecutive.saturating_add(1)
                 } else {
                     0
                 };
             } else {
-                // High job couldn't fit -> reserve drain target if multi-GPU and blocked by pinned/yielding jobs.
+                // Interactive job couldn't fit -> reserve drain target if multi-GPU and blocked by pinned/yielding jobs.
                 if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, !pinned.is_empty() || !yielding_now.is_empty()) {
                     for g in drain_gpus {
-                        if is_unclaimed_and_undrained(&g, job.id, Priority::High, true, &gpu_owner, &drained_for_same_or_lower)
+                        if is_unclaimed_and_undrained(&g, job.id, Priority::Interactive, true, &gpu_owner, &drained_for_same_or_lower)
                             && gpu_by_id[&g].idle
                         {
-                            drained_for_same_or_lower.insert(g, (job.id, Priority::High));
+                            drained_for_same_or_lower.insert(g, (job.id, Priority::Interactive));
                         }
                     }
                 }
@@ -553,14 +595,14 @@ pub fn plan_allocation(
             continue;
         }
 
-        // Before placing any waiting `Regular` job, lock all surviving running `Regular` jobs
-        // (FIFO finish-first: zero peer shrink churn between same-tier `Regular` jobs!).
-        if !regular_running_locked {
-            lock_running_tier(Priority::Regular, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
-            regular_running_locked = true;
+        // Before placing any waiting `Normal` job, lock all surviving running `Normal` jobs
+        // (FIFO finish-first: zero peer shrink churn between same-tier `Normal` jobs!).
+        if !normal_running_locked {
+            lock_running_tier(Priority::Normal, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
+            normal_running_locked = true;
         }
 
-        if !has_waiting_reg {
+        if !has_waiting_normal {
             break;
         }
 
@@ -569,9 +611,9 @@ pub fn plan_allocation(
             .filter(|g| !gpu_owner.contains_key(*g) && !running_owner.contains_key(*g))
             .flat_map(|g| gpu_by_id[g].warm_models.iter().map(String::as_str))
             .collect();
-        let next_reg = pick_next_non_high(
+        let next_normal = pick_next_in_tier(
             jobs,
-            Priority::Regular,
+            Priority::Normal,
             &placed,
             &tried,
             &warm_free,
@@ -580,7 +622,7 @@ pub fn plan_allocation(
             ctx,
             now,
         );
-        let Some(job) = next_reg else { break };
+        let Some(job) = next_normal else { break };
 
         if let Some(target) = choose_placement(
             job,
@@ -593,11 +635,11 @@ pub fn plan_allocation(
             ctx,
             total_gpus,
             &host,
-            ReclaimPolicy::AllowUpTo(Priority::Flex),
+            ReclaimPolicy::AllowUpTo(Priority::Batch),
             false,
         ) {
             commit_waiting(job, target, &mut placed, &mut gpu_owner, &mut plan.desired, &mut placement_order, &mut host);
-            sim_high_consecutive = 0;
+            sim_interactive_consecutive = 0;
             if sim_last_model.as_deref() == Some(job.model_key.as_str()) {
                 *sim_per_model.entry(job.model_key.clone()).or_insert(0) += 1;
             } else {
@@ -606,13 +648,13 @@ pub fn plan_allocation(
             }
             sim_last_model = Some(job.model_key.clone());
         } else {
-            let any_busy = !pinned.is_empty() || !gpu_owner.is_empty();
+            let any_busy = !pinned.is_empty() || !yielding_now.is_empty() || !gpu_owner.is_empty();
             if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, any_busy) {
                 for g in drain_gpus {
-                    if is_unclaimed_and_undrained(&g, job.id, Priority::Regular, false, &gpu_owner, &drained_for_same_or_lower)
+                    if is_unclaimed_and_undrained(&g, job.id, Priority::Normal, false, &gpu_owner, &drained_for_same_or_lower)
                         && gpu_by_id[&g].idle
                     {
-                        drained_for_same_or_lower.insert(g, (job.id, Priority::Regular));
+                        drained_for_same_or_lower.insert(g, (job.id, Priority::Normal));
                     }
                 }
             }
@@ -620,15 +662,15 @@ pub fn plan_allocation(
         }
     }
 
-    if !regular_running_locked {
-        lock_running_tier(Priority::Regular, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
+    if !normal_running_locked {
+        lock_running_tier(Priority::Normal, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
     }
 
-    // Reserve idle GPUs already targeted by an in-flight `Regular`/`High` expand yield so `Flex`
+    // Reserve idle GPUs already targeted by an in-flight `Normal`/`Interactive` expand yield so `Batch`
     // does not steal them during the 1-step yield window.
     for &jid in &yielding_now {
         let job = job_by_id[&jid];
-        if job.priority < Priority::Flex {
+        if job.priority > Priority::Batch {
             if let JobRunState::Running { yielding_expand_target: Some(ref tgt), .. } = job.state {
                 for g in tgt {
                     if !gpu_owner.contains_key(g) && gpu_by_id.get(g).is_some_and(|s| s.idle) {
@@ -639,17 +681,17 @@ pub fn plan_allocation(
         }
     }
 
-    // Step 2e: Lock surviving running `Flex` jobs, then fill leftover free GPUs with waiting `Flex` jobs.
-    lock_running_tier(Priority::Flex, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
+    // Step 2e: Lock surviving running `Batch` jobs, then fill leftover free GPUs with waiting `Batch` jobs.
+    lock_running_tier(Priority::Batch, &mut placed, &mut gpu_owner, &mut plan.desired, &mut host);
     loop {
         let warm_free: BTreeSet<&str> = ordered_gpus
             .iter()
             .filter(|g| !gpu_owner.contains_key(*g) && !running_owner.contains_key(*g))
             .flat_map(|g| gpu_by_id[g].warm_models.iter().map(String::as_str))
             .collect();
-        let next_flex = pick_next_non_high(
+        let next_batch = pick_next_in_tier(
             jobs,
-            Priority::Flex,
+            Priority::Batch,
             &placed,
             &tried,
             &warm_free,
@@ -658,7 +700,7 @@ pub fn plan_allocation(
             ctx,
             now,
         );
-        let Some(job) = next_flex else { break };
+        let Some(job) = next_batch else { break };
         if let Some(target) = choose_placement(
             job,
             &ordered_gpus,
@@ -697,7 +739,7 @@ pub fn plan_allocation(
         let scaling = Scaling::for_interconnect(ic);
         loop {
             plan.kept_by_cost.clear();
-            let mut best_expand: Option<(Reverse<Priority>, u64, Reverse<JobId>, JobId, Vec<PhysicalGpuId>)> = None;
+            let mut best_expand: Option<(Priority, u64, Reverse<JobId>, JobId, Vec<PhysicalGpuId>)> = None;
             for &jid in &yieldable_running {
                 let job = job_by_id[&jid];
                 if job.yield_count >= MAX_RESIZES_PER_JOB {
@@ -752,7 +794,7 @@ pub fn plan_allocation(
                         continue;
                     }
                     let net_gain = savings_ms.saturating_sub(attach_ms);
-                    let key = (Reverse(job.priority), net_gain, Reverse(jid));
+                    let key = (job.priority, net_gain, Reverse(jid));
                     if best_expand.as_ref().is_none_or(|b| key > (b.0, b.1, b.2)) {
                         best_expand = Some((key.0, key.1, key.2, jid, target));
                     }
@@ -1126,7 +1168,7 @@ pub(super) fn has_topology_subset(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pick_next_non_high<'a>(
+fn pick_next_in_tier<'a>(
     jobs: &'a [RunnableJob],
     tier: Priority,
     placed: &BTreeSet<JobId>,
@@ -1216,7 +1258,7 @@ fn choose_placement(
             }
             if !bypass_drain {
                 if let Some(&(dj, dprio)) = drains.get(*g) {
-                    if dj != job.id && dprio <= job.priority {
+                    if dj != job.id && dprio >= job.priority {
                         return false;
                     }
                 }
@@ -1231,7 +1273,7 @@ fn choose_placement(
                     if let Some(&(_, yprio)) = yielding_owner.get(*g) {
                         match reclaim {
                             ReclaimPolicy::FreeOnly => false,
-                            ReclaimPolicy::AllowUpTo(min_victim_prio) => yprio >= min_victim_prio,
+                            ReclaimPolicy::AllowUpTo(limit) => yprio <= limit,
                         }
                     } else {
                         s.idle
@@ -1239,7 +1281,7 @@ fn choose_placement(
                 }
                 Some(&(_, vprio, _, _)) => match reclaim {
                     ReclaimPolicy::FreeOnly => false,
-                    ReclaimPolicy::AllowUpTo(min_victim_prio) => vprio >= min_victim_prio,
+                    ReclaimPolicy::AllowUpTo(limit) => vprio <= limit,
                 },
             }
         })
@@ -1305,7 +1347,7 @@ fn gpu_pick_score(
     let (free_tier, shrink_friendly, non_rank0, ord_tie) = match running_owner.get(gpu) {
         None => {
             let tier_score = if s.idle { 3u8 } else { 2u8 };
-            let tie = if job.priority == Priority::High {
+            let tie = if job.priority == Priority::Interactive {
                 i64::from(s.ordinal)
             } else {
                 -i64::from(s.ordinal)
@@ -1313,7 +1355,7 @@ fn gpu_pick_score(
             (tier_score, true, true, tie)
         }
         Some(&(_, vprio, rank_idx, can_shrink)) => {
-            let tier_score = if vprio == Priority::Flex { 1u8 } else { 0u8 };
+            let tier_score = if vprio == Priority::Batch { 1u8 } else { 0u8 };
             (tier_score, can_shrink, rank_idx > 0, rank_idx as i64)
         }
     };
@@ -1364,7 +1406,7 @@ fn find_best_subset(
                 .count(),
             ctx.ready_comms.contains(&CommKey::new(sub.to_vec())),
             sub.iter().filter(|g| gpu_by_id[*g].warm_models.is_empty()).count(),
-            if job.priority == Priority::High {
+            if job.priority == Priority::Interactive {
                 i64::from(sub.iter().map(|g| gpu_by_id[g].ordinal).min().unwrap_or(0))
             } else {
                 -i64::from(sub.iter().map(|g| gpu_by_id[g].ordinal).min().unwrap_or(0))
@@ -1730,8 +1772,8 @@ mod tests {
     #[test]
     fn single_gpu_regular_pauses_for_high_and_resumes_when_high_done() {
         let gpus = vec![slot(0, false, &["minimax-h3"])];
-        let reg = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
-        let mut high = queued(2, Priority::High, vec![1], 50);
+        let reg = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
+        let mut high = queued(2, Priority::Interactive, vec![1], 50);
         high.model_key = "qwen35".into();
         let p = plan_allocation(&gpus, &[reg, high], &ctx(1), Tick(100));
         assert_eq!(p.yields.len(), 1);
@@ -1741,33 +1783,49 @@ mod tests {
         assert_eq!(p.desired.get(&JobId(2)), Some(&vec![gpu(0)]));
         assert!(p.dispatches.is_empty(), "GPU 0 not idle yet");
 
-        // After Regular pauses and High finishes, Paused Regular resumes on GPU 0.
+        // After Normal pauses and Interactive finishes, Paused Normal resumes on GPU 0.
         let idle_gpu = vec![slot(0, true, &["minimax-h3"])];
-        let mut paused = queued(1, Priority::Regular, vec![1], 1);
+        let mut paused = queued(1, Priority::Normal, vec![1], 1);
         paused.state = JobRunState::Paused { next_step: 5, total_steps: 20, paused_at: Tick(120) };
         let p2 = plan_allocation(&idle_gpu, &[paused], &ctx(1), Tick(200));
         assert_eq!(p2.dispatches, vec![(JobId(1), vec![gpu(0)])]);
     }
 
+    /// A job of the waiting one's own level keeps its host memory, so the batch job beside it is paused only if both have room.
+    #[test]
+    fn a_batch_job_pauses_only_with_host_memory_for_who_stays() {
+        let gpus = vec![slot(0, false, &[]), slot(1, false, &[])];
+        let peer = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
+        let batch = running(2, Priority::Batch, vec![gpu(1)], vec![1], 15, 1_500);
+        let mut waits = queued(3, Priority::Normal, vec![1], 50);
+        waits.per_rank_host_ram_bytes = 6 * GIB;
+        let jobs = [peer, batch, waits];
+        for (limit, pauses_it) in [(8 * GIB, false), (10 * GIB, true)] {
+            let ctx = AllocationContext { host_budget_limit_bytes: limit, ..ctx(2) };
+            assert_eq!(pauses(&gpus, &jobs, &ctx).contains(&(JobId(3), JobId(2))), pauses_it);
+            assert_eq!(plan_allocation(&gpus, &jobs, &ctx, Tick(100)).yields.iter().any(|y| y.job_id == JobId(2)), pauses_it);
+        }
+    }
+
     #[test]
     fn four_gpu_regular_shrinks_keeping_rank0_for_high_and_reexpands_after() {
         let gpus: Vec<_> = (0..4).map(|i| slot(i, false, &["minimax-h3"])).collect();
-        let reg = running(1, Priority::Regular, (0..4).map(gpu).collect(), vec![1, 2, 4], 16, 1_500);
-        let high = queued(2, Priority::High, vec![2], 50);
+        let reg = running(1, Priority::Normal, (0..4).map(gpu).collect(), vec![1, 2, 4], 16, 1_500);
+        let high = queued(2, Priority::Interactive, vec![2], 50);
         let p = plan_allocation(&gpus, &[reg, high], &ctx(4), Tick(100));
         assert_eq!(p.yields.len(), 1);
         assert_eq!(p.yields[0].reason, YieldReason::ShrinkForHigherPriority);
         assert_eq!(p.yields[0].target_gpus, vec![gpu(0), gpu(1)], "must keep rank 0 & GPU 1 warm");
         assert_eq!(p.desired.get(&JobId(2)), Some(&vec![gpu(2), gpu(3)]));
 
-        // Once High finishes, GPUs 2,3 are idle -> Regular on [0,1] expands back to [0,1,2,3]!
+        // Once Interactive finishes, GPUs 2,3 are idle -> Normal on [0,1] expands back to [0,1,2,3]!
         let gpus_after = vec![
             slot(0, false, &["minimax-h3"]),
             slot(1, false, &["minimax-h3"]),
             slot(2, true, &["minimax-h3"]),
             slot(3, true, &["minimax-h3"]),
         ];
-        let mut reg_shrunk = running(1, Priority::Regular, vec![gpu(0), gpu(1)], vec![1, 2, 4], 14, 2_500);
+        let mut reg_shrunk = running(1, Priority::Normal, vec![gpu(0), gpu(1)], vec![1, 2, 4], 14, 2_500);
         reg_shrunk.yield_count = 1;
         let p2 = plan_allocation(&gpus_after, &[reg_shrunk], &ctx(4), Tick(500));
         assert_eq!(p2.yields.len(), 1);
@@ -1778,8 +1836,8 @@ mod tests {
     #[test]
     fn four_gpu_regular_full_pause_for_four_gpu_high() {
         let gpus: Vec<_> = (0..4).map(|i| slot(i, false, &["minimax-h3"])).collect();
-        let reg = running(1, Priority::Regular, (0..4).map(gpu).collect(), vec![1, 2, 4], 16, 1_500);
-        let high4 = queued(2, Priority::High, vec![4], 50);
+        let reg = running(1, Priority::Normal, (0..4).map(gpu).collect(), vec![1, 2, 4], 16, 1_500);
+        let high4 = queued(2, Priority::Interactive, vec![4], 50);
         let p = plan_allocation(&gpus, &[reg, high4], &ctx(4), Tick(100));
         assert_eq!(p.yields.len(), 1);
         assert_eq!(p.yields[0].reason, YieldReason::PauseForHigherPriority);
@@ -1790,7 +1848,7 @@ mod tests {
     #[test]
     fn two_gpu_opportunistic_expand_from_gpu1_to_01_when_gpu0_frees() {
         let gpus = vec![slot(0, true, &["minimax-h3"]), slot(1, false, &["minimax-h3"])];
-        let reg = running(1, Priority::Regular, vec![gpu(1)], vec![1, 2], 15, 2_000);
+        let reg = running(1, Priority::Normal, vec![gpu(1)], vec![1, 2], 15, 2_000);
         let p = plan_allocation(&gpus, &[reg], &ctx(2), Tick(100));
         assert_eq!(p.yields.len(), 1);
         assert_eq!(p.yields[0].reason, YieldReason::ExpandIntoIdleGpus);
@@ -1800,20 +1858,20 @@ mod tests {
 
     #[test]
     fn flex_yields_to_regular_while_same_tier_regular_is_fifo_no_peer_churn() {
-        // Flex on [0,1] yields immediately when Regular (width 2) arrives.
+        // Batch on [0,1] yields immediately when Normal (width 2) arrives.
         let gpus = vec![slot(0, false, &[]), slot(1, false, &[])];
-        let flex = running(1, Priority::Flex, vec![gpu(0), gpu(1)], vec![1, 2], 15, 1_500);
-        let reg = queued(2, Priority::Regular, vec![1, 2], 50);
+        let flex = running(1, Priority::Batch, vec![gpu(0), gpu(1)], vec![1, 2], 15, 1_500);
+        let reg = queued(2, Priority::Normal, vec![1, 2], 50);
         let p = plan_allocation(&gpus, &[flex, reg], &ctx(2), Tick(100));
         assert_eq!(p.yields.len(), 1);
         assert_eq!(p.yields[0].job_id, JobId(1));
         assert_eq!(p.yields[0].reason, YieldReason::PauseForHigherPriority);
 
-        // Same-tier Regular #1 on [0,1] NEVER shrinks or pauses for Regular #2!
-        let reg1 = running(1, Priority::Regular, vec![gpu(0), gpu(1)], vec![1, 2], 15, 1_500);
-        let reg2 = queued(2, Priority::Regular, vec![1, 2], 50);
+        // Same-tier Normal #1 on [0,1] NEVER shrinks or pauses for Normal #2!
+        let reg1 = running(1, Priority::Normal, vec![gpu(0), gpu(1)], vec![1, 2], 15, 1_500);
+        let reg2 = queued(2, Priority::Normal, vec![1, 2], 50);
         let p2 = plan_allocation(&gpus, &[reg1, reg2], &ctx(2), Tick(100));
-        assert!(p2.yields.is_empty(), "same-tier Regular must never shrink peer: {p2:?}");
+        assert!(p2.yields.is_empty(), "a Normal job must never shrink peer: {p2:?}");
         assert_eq!(p2.desired.get(&JobId(1)), Some(&vec![gpu(0), gpu(1)]));
         assert!(!p2.desired.contains_key(&JobId(2)));
     }
@@ -1822,16 +1880,16 @@ mod tests {
     fn anti_thrash_guards_block_near_finish_and_freshly_resumed_and_starvation_cap() {
         let gpus = vec![slot(0, false, &[])];
         // 1. `< 2` remaining steps never yields even with large remaining_ms.
-        let near_done = running(1, Priority::Regular, vec![gpu(0)], vec![1], 1, 15_000);
-        let high = queued(2, Priority::High, vec![1], 50);
+        let near_done = running(1, Priority::Normal, vec![gpu(0)], vec![1], 1, 15_000);
+        let high = queued(2, Priority::Interactive, vec![1], 50);
         assert!(plan_allocation(&gpus, &[near_done, high.clone()], &ctx(1), Tick(100)).yields.is_empty());
 
         // 2. `< PAUSE_MIN_REMAINING_MS` never yields even with >= 2 steps.
-        let short_rem = running(1, Priority::Regular, vec![gpu(0)], vec![1], 3, 2_000);
+        let short_rem = running(1, Priority::Normal, vec![gpu(0)], vec![1], 3, 2_000);
         assert!(plan_allocation(&gpus, &[short_rem, high.clone()], &ctx(1), Tick(100)).yields.is_empty());
 
         // 3. Previously yielded job (`yield_count == 1`) with 0 steps in current attempt and `< MIN_RESIDENCY_MS` never yields.
-        let mut fresh_resume = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+        let mut fresh_resume = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
         fresh_resume.yield_count = 1;
         if let JobRunState::Running { ref mut steps_in_current_attempt, ref mut started_at, .. } = fresh_resume.state {
             *steps_in_current_attempt = 0;
@@ -1841,10 +1899,10 @@ mod tests {
         // Once MIN_RESIDENCY_MS elapses (or 1 step completes), yielding is allowed again.
         assert_eq!(plan_allocation(&gpus, &[fresh_resume, high.clone()], &ctx(1), Tick(100 + MIN_RESIDENCY_MS)).yields.len(), 1);
 
-        // 4. `MAX_CONSECUTIVE_HIGH` blocks High from preempting Regular!
-        let reg = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+        // 4. `MAX_CONSECUTIVE_INTERACTIVE` blocks Interactive from preempting Normal!
+        let reg = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
         let mut capped_ctx = ctx(1);
-        capped_ctx.high_consecutive = MAX_CONSECUTIVE_HIGH;
+        capped_ctx.interactive_consecutive = MAX_CONSECUTIVE_INTERACTIVE;
         assert!(plan_allocation(&gpus, &[reg, high], &capped_ctx, Tick(100)).yields.is_empty());
     }
 
@@ -1852,13 +1910,15 @@ mod tests {
     fn a_job_is_only_paused_with_room_for_its_state() {
         let gpus = vec![slot(0, false, &[])];
         let paused_for = |high_gib: u64, state_bytes: u64| {
-            let mut regular = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+            let mut regular = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
             regular.paused_state_bytes = state_bytes;
-            let mut high = queued(2, Priority::High, vec![1], 50);
+            let mut high = queued(2, Priority::Interactive, vec![1], 50);
             high.per_rank_host_ram_bytes = high_gib * GIB;
             let mut tight = ctx(1);
             tight.host_budget_limit_bytes = 64 * GIB;
-            let plan = plan_allocation(&gpus, &[regular, high], &tight, Tick(100));
+            let jobs = [regular, high];
+            let plan = plan_allocation(&gpus, &jobs, &tight, Tick(100));
+            assert_eq!(pauses(&gpus, &jobs, &tight).len(), plan.yields.len(), "what the waiting job is told");
             (plan.yields.len(), plan.short_of_ram.contains(&JobId(2)))
         };
         assert_eq!(paused_for(63, GIB), (1, false));
@@ -1867,7 +1927,7 @@ mod tests {
         // What two running jobs would take paused never costs one of them its GPU.
         let two: Vec<RunnableJob> = [(1, 63 * GIB), (2, GIB / 2)]
             .map(|(id, ram)| {
-                let mut job = running(id, Priority::Regular, vec![gpu(id as u32 - 1)], vec![1], 15, 1_500);
+                let mut job = running(id, Priority::Normal, vec![gpu(id as u32 - 1)], vec![1], 15, 1_500);
                 (job.per_rank_host_ram_bytes, job.paused_state_bytes) = (ram, GIB);
                 job
             })
@@ -1877,7 +1937,7 @@ mod tests {
         assert!(plan_allocation(&[slot(0, false, &[]), slot(1, false, &[])], &two, &tight, Tick(100)).yields.is_empty());
 
         // Its own state never keeps a paused job from going on.
-        let mut paused = queued(1, Priority::Regular, vec![1], 10);
+        let mut paused = queued(1, Priority::Normal, vec![1], 10);
         paused.state = JobRunState::Paused { next_step: 3, total_steps: 20, paused_at: Tick(50) };
         (paused.per_rank_host_ram_bytes, paused.paused_state_bytes) = (64 * GIB, GIB);
         let mut tight = ctx(1);
@@ -1890,12 +1950,12 @@ mod tests {
         // 1. Live host RAM of a `yielding == true` job MUST stay committed so a concurrent job on
         //    another idle GPU cannot overcommit host RAM before `JobPaused` releases it!
         let gpus = vec![slot(0, false, &[]), slot(1, true, &[])];
-        let mut yielding_reg = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+        let mut yielding_reg = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
         yielding_reg.per_rank_host_ram_bytes = 48 * GIB;
         if let JobRunState::Running { ref mut yielding, .. } = yielding_reg.state {
             *yielding = true;
         }
-        let mut other = queued(2, Priority::Regular, vec![1], 50);
+        let mut other = queued(2, Priority::Normal, vec![1], 50);
         other.per_rank_host_ram_bytes = 32 * GIB;
         let mut tight_ctx = ctx(2);
         tight_ctx.host_budget_limit_bytes = 64 * GIB;
@@ -1905,13 +1965,13 @@ mod tests {
             "48 GiB yielding job + 32 GiB queued job exceeds 64 GiB host RAM and must not dispatch: {p_host:?}"
         );
 
-        // 2. Flex (`FreeOnly`) MUST NOT claim a still-busy `yielding == true` GPU or place a
+        // 2. Batch (`FreeOnly`) MUST NOT claim a still-busy `yielding == true` GPU or place a
         //    spurious `DrainingForGang` barrier on idle GPU 1 waiting for it!
-        let mut flex2 = queued(3, Priority::Flex, vec![2], 60);
+        let mut flex2 = queued(3, Priority::Batch, vec![2], 60);
         flex2.is_gang_capable = true;
         flex2.per_rank_host_ram_bytes = 4 * GIB;
         let p_flex = plan_allocation(&gpus, &[yielding_reg, flex2], &ctx(2), Tick(100));
-        assert!(!p_flex.desired.contains_key(&JobId(3)), "Flex must never claim a yielding GPU: {p_flex:?}");
-        assert!(p_flex.drains.is_empty(), "Flex must not drain idle GPU 1 for a yielding GPU: {p_flex:?}");
+        assert!(!p_flex.desired.contains_key(&JobId(3)), "Batch must never claim a yielding GPU: {p_flex:?}");
+        assert!(p_flex.drains.is_empty(), "Batch must not drain idle GPU 1 for a yielding GPU: {p_flex:?}");
     }
 }

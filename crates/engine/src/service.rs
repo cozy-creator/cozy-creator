@@ -2,7 +2,7 @@
 //! one path: its plan (journaled when it binds models, else weightless) on the pool.
 use platform::process::Birth;
 use crate::{
-    catalog::Catalog,
+    catalog::{Catalog, HeldGeneration},
     execution::Engine,
     gpu_service::{Plan, Pool},
     journal::Execution,
@@ -12,7 +12,6 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::File,
     io,
     path::Path,
     sync::{Arc, Mutex},
@@ -28,7 +27,7 @@ pub(crate) struct Call {
     pub project_scope: Option<String>,
     pub gpus: u32,
     pub lane: String,
-    pub priority: api::machine::RequestPriority,
+    pub priority: api::machine::Priority,
     pub inputs: Vec<crate::journal::InputFile>,
     /// GPUs its plan runs on: 0 deviceless.
     pub degree: u32,
@@ -47,7 +46,7 @@ pub(crate) struct Service {
     builtins: std::sync::RwLock<crate::registry::Builtins>,
     parallelism: usize,
     stopped: Mutex<bool>,
-    retained: Mutex<HashMap<RunKey, Arc<File>>>,
+    retained: Mutex<HashMap<RunKey, HeldGeneration>>,
     pool: Mutex<Option<Arc<Pool>>>,
     /// The child-call broker and weights grants.
     calls: Mutex<Option<Arc<crate::calls::Calls>>>,
@@ -223,14 +222,15 @@ impl Service {
         if !skip_startup_journal {
             service.engine.reconcile()?;
             // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
-            // Keep queued runs' generations alive, including a prior boot's.
+            // Keep queued runs' generations alive, including a prior boot's. An encrypted project's run finds its own once that opens.
             for record in service.engine.nonterminal(usize::MAX)? {
-                if let Ok(held) = service.catalog.resolve(&record.invocation.generation) {
+                let closed = record.invocation.local_private.as_ref().is_some_and(|project| !project.ordinary);
+                if let Some(held) = (!closed).then(|| service.catalog.resolve(&record.invocation.generation).ok()).flatten() {
                     service
                         .retained
                         .lock()
                         .unwrap()
-                        .insert(service.engine.run_key(&record.id), held.retention());
+                        .insert(service.engine.run_key(&record.id), held);
                 }
                 if let Some(pending) = record.held_outcome() {
                     for birth in pending.processes {
@@ -240,6 +240,10 @@ impl Service {
                     service.engine.end_orphan(birth)?;
                 }
             }
+            service.clear_unnamed_packages();
+        }
+        for old in ["gpu/interfaces", "execution/tmp/wasm-objects"] {
+            let _ = std::fs::remove_dir_all(root.join(old)); // nothing uses it
         }
         let owner = service.clone();
         let dispatch = std::thread::Builder::new()
@@ -394,6 +398,13 @@ impl Service {
         invocation.degree = call.degree;
         invocation.widths = call.widths;
         invocation.parent = call.parent;
+        // Before it's bound, as dispatch may take it at once.
+        let mut retained = self.retained.lock().unwrap();
+        // Waiting runs of a package share its record.
+        let shared = retained.values().find(|other| other.is(&held)).cloned();
+        let earlier = retained.insert(self.engine.run_key(id), shared.unwrap_or_else(|| held.clone()));
+        drop(retained);
+        drop((earlier, held));
         // A run doesn't fail because the journal can't take what it's bound to, or its known answer, just now: it says what it waits for,
         // and goes on once the journal takes a write. What other runs do meanwhile changes nothing, so it isn't woken by that.
         let bind = || self.engine.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone());
@@ -410,17 +421,30 @@ impl Service {
             std::thread::sleep(std::time::Duration::from_secs(1));
             bound = self.engine.writable(id).and_then(|()| bind());
         }
-        let record = bound?;
-        self.retain(&record, held.retention());
-        Ok(record)
+        bound
     }
-    fn retain(&self, record: &Execution, hold: Arc<File>) {
-        if !record.state.terminal() {
-            self.retained
-                .lock()
-                .unwrap()
-                .insert(self.engine.run_key(&record.id), hold);
+    /// Lets go of the packages of runs that have ended. One in a project's folder is closed by that project's own thread: a folder that
+    /// doesn't answer holds up no other run.
+    fn let_go_of_ended(&self) {
+        let mut ended: Vec<RunKey> = self.retained.lock().unwrap().keys().cloned().collect();
+        ended.retain(|key| match self.engine.state_in_scope(key) {
+            Ok(state) => state.terminal(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        });
+        let mut retained = self.retained.lock().unwrap();
+        let mut others = vec![];
+        for package in ended.iter().filter_map(|key| retained.remove(key)) {
+            match package.project.clone() {
+                Some(project) => self.engine.later_by(project, move || drop(package)),
+                None => others.push(package),
+            }
         }
+        drop(retained);
+    }
+    /// Before `project` closes: nothing holds a package in it for a run that has ended.
+    pub(crate) fn let_go_in(&self, project: &str) {
+        self.let_go_of_ended();
+        self.engine.caught_up(project);
     }
     /// An install or GPU configuration changed what can dispatch.
     pub(crate) fn changed_environment(&self) -> io::Result<()> {
@@ -428,7 +452,7 @@ impl Service {
         Ok(())
     }
     /// A package installed: updates reclaim accounting and notifies activity.
-    pub(crate) fn installed(&self, _held: &crate::catalog::HeldGeneration) {
+    pub(crate) fn installed(&self, _held: &HeldGeneration) {
         crate::reclaim::environments_changed();
         self.engine.notify_activity();
     }
@@ -525,13 +549,7 @@ impl Service {
                 errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
             });
         }
-        self.retained.lock().unwrap().retain(|key, _| {
-            match self.engine.state_in_scope(key) {
-                Ok(state) => !state.terminal(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            }
-        });
+        self.let_go_of_ended();
         errors.extend(self.dispatch_ready(&scopes).err());
         errors
     }
@@ -624,6 +642,29 @@ impl Service {
     fn letting(&self) -> (BTreeSet<u32>, BTreeMap<u32, crate::gpu_service::LoadedModels>) {
         let idle = self.pool().map(|pool| pool.idle_executors().into_iter().flat_map(|(pids, _)| pids).collect()).unwrap_or_default();
         (idle, self.pool().map(|pool| pool.executor_models()).unwrap_or_default())
+    }
+    /// Deletes projects' own packages that nothing here names any more. One that can't be deleted is the sweep's (`reclaim`).
+    fn clear_unnamed_packages(&self) {
+        let unnamed = || {
+            let named = self.engine.read_journal(|journal| Ok(&journal.shared_generations()? | &journal.unsettled_generations()?))?;
+            Ok::<_, io::Error>(&self.catalog.of_projects()? - &named)
+        };
+        let deleted = unnamed().and_then(|unnamed| each(unnamed, |own| crate::reclaim::remove_generation(self.catalog.root().join(own)).map(drop)));
+        if let Err(error) = deleted {
+            tracing::warn!("projects' own packages that nothing uses weren't all deleted: {}", crate::private_io::kind(&error));
+        }
+    }
+    /// Sees to it that the current encrypted project's own packages are in it, and nowhere else once that holds for each project that has them.
+    pub(crate) fn own_packages_in_project(&self, actor: &str) -> io::Result<()> {
+        let Some(packages) = crate::private_io::packages()? else { return Ok(()) };
+        let shared = self.catalog.of_projects()?;
+        each(self.engine.installations(actor)?.into_iter().map(|installed| installed.generation).filter(|own| shared.contains(own)), |own| {
+            self.catalog.copy_into(&packages, &own)?;
+            if self.engine.with_journal(|journal| journal.has_its_own(actor, &own))? {
+                crate::reclaim::remove_generation(self.catalog.root().join(&own))?;
+            }
+            Ok(())
+        })
     }
     /// `actor`'s installations `named` leave the journal, their warm set members and the GPU
     /// pool. Each environment no installation or unfinished run names any more is deleted,
@@ -1087,13 +1128,8 @@ impl Service {
             }
         }
         source_ready.sort_by(|(sa, a), (sb, b)| {
-            let prio = |r: &Execution| match r.invocation.priority {
-                api::machine::RequestPriority::Interactive => 0u8,
-                api::machine::RequestPriority::Background => 1u8,
-                api::machine::RequestPriority::Speculative => 2u8,
-            };
-            prio(a)
-                .cmp(&prio(b))
+            (b.invocation.priority())
+                .cmp(&a.invocation.priority())
                 .then_with(|| a.accepted_at_ms.cmp(&b.accepted_at_ms))
                 .then_with(|| {
                     a.id.parse::<u64>()
@@ -1103,6 +1139,7 @@ impl Service {
                 .then_with(|| sa.cmp(sb))
         });
 
+        let on_gpus = if source_ready.is_empty() { vec![] } else { self.on_gpus(&pool) };
         let (mut place, held) = (0, self.engine.held());
         let mut next_gpu: Option<(RunKey, Execution, Plan)> = None;
         let mut next_gpu_seen = false;
@@ -1174,6 +1211,7 @@ impl Service {
                         0 => holders.len() >= self.parallelism,
                         _ => holders.len() > self.parallelism,
                     };
+                    let mut others: Vec<(&Option<String>, &Execution)> = vec![];
                     // As the log says it: the runs holding the CPU by their numbers here.
                     let mut numbered = None;
                     let why = if held {
@@ -1183,23 +1221,25 @@ impl Service {
                     } else if cpu_full {
                         let runs: Vec<&str> = holders.iter().map(|(_, holder)| holder.id.as_str()).collect();
                         numbered = Some(format!("waiting for this machine's CPU, held by {}", runs.join(", ")));
-                        self.cpu_wait(&scope, &record, &holders)
+                        others.extend(holders.iter().map(|(scope, holder)| (scope, holder)));
+                        self.cpu_wait(&scope, &record, &others)
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
                         match sent {
                             Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
                             Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),
-                            _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned()),
+                            _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| {
+                                others.extend(on_gpus.iter().map(|(scope, holder, _)| (scope, holder)));
+                                let held: Vec<_> = on_gpus.iter().map(|(scope, holder, job)| (scope, holder, pool.pauses(sent, *job))).collect();
+                                self.gpu_wait(&scope, &record, &held)
+                            }),
                         }
                     } else if no_room {
                         WAITS_FOR_ROOM.to_owned()
                     } else {
                         "waiting for its turn".to_owned()
                     };
-                    let private = cpu_full
-                        && holders.iter().any(|(hscope, holder)| {
-                            hscope != &scope || holder.invocation.local_private.is_some()
-                        });
+                    let private = others.iter().any(|(hscope, holder)| *hscope != &scope || holder.invocation.local_private.is_some());
                     self.waits_for(&key, &record, numbered.as_deref().unwrap_or(&why), private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
                         crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
@@ -1298,17 +1338,44 @@ impl Service {
         if !self.engine.files_in_memory() {
             return Ok(0);
         }
-        let (held, run) = (self.catalog.resolve(&record.invocation.generation)?, &record.invocation);
+        let (held, run) = (self.held(record)?, &record.invocation);
         let function = api::interface::entrypoint(&held.record.interface, &run.entrypoint);
         function.map_or(Ok(0), |function| self.engine.files_size(&record.id, function, &run.input, &run.inputs))
     }
-    /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them as its readers hear them
-    /// (`others`, cl-1223), by their callers' ids, which each caller names as people know them (`waiting for LAB2-12 to finish with
-    /// this machine's CPU`), and another project's only as that.
-    fn cpu_wait(&self, record_scope: &Option<String>, record: &Execution, holders: &[(Option<String>, Execution)]) -> String {
+    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with its job there.
+    fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, Option<crate::scheduler::JobId>)> {
+        let asked = |key: &RunKey| {
+            crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
+                let run = self.engine.get(&key.id)?;
+                if run.invocation.root.is_empty() { Ok(run) } else { self.engine.get(&run.invocation.root) }
+            })
+        };
+        pool.gpu_holders().into_iter().filter_map(|(key, job)| Some((key.scope.clone(), asked(&key).ok()?, job))).collect()
+    }
+    /// What GPU run `record` waits for: those holding the GPUs that pause for it, else those that end first.
+    pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(&Option<String>, &Execution, bool)]) -> String {
+        let said = |pausing: bool| {
+            let those: Vec<_> = held.iter().filter(|(.., pauses)| *pauses == pausing).map(|(scope, holder, _)| (*scope, *holder)).collect();
+            self.others_said(scope, record, &those)
+        };
+        match said(true) {
+            Some(pausing) => format!("waiting for {pausing} to pause"),
+            None => said(false).map_or_else(|| "waiting for a free GPU".to_owned(), |busy| format!("waiting for {busy} to finish")),
+        }
+    }
+    /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them.
+    fn cpu_wait(&self, scope: &Option<String>, record: &Execution, holders: &[(&Option<String>, &Execution)]) -> String {
+        match self.others_said(scope, record, holders) {
+            None => "waiting for this machine's CPU to free up".to_owned(),
+            Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
+        }
+    }
+    /// `holders` as the readers of `record` hear them (`others`, cl-1223): by their callers' ids, which each caller names as people know
+    /// them (`waiting for LAB2-12 to finish`), and another project's only as that.
+    fn others_said(&self, record_scope: &Option<String>, record: &Execution, holders: &[(&Option<String>, &Execution)]) -> Option<String> {
         let ids: Vec<(String, &Option<String>, &Execution)> = holders
             .iter()
-            .map(|(scope, holder)| {
+            .map(|&(scope, holder)| {
                 let caller = if scope == record_scope {
                     crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.run_name(&holder.id).sent_as().to_owned())
                 } else {
@@ -1328,10 +1395,7 @@ impl Service {
                     }
                 })
         };
-        match Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or") {
-            None => "waiting for this machine's CPU to free up".to_owned(),
-            Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
-        }
+        Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or")
     }
     /// Run `record` left waiting `why` this pass: this machine's log says so when what it waits for changes. A project's run (each of
     /// a rental's is), or a wait that names one (`private`), it doesn't say: no log of the machine's names a project's run (cl-1130).
@@ -1343,7 +1407,7 @@ impl Service {
         let (_, said) = waits.entry(key.clone()).or_insert_with(|| (std::time::Instant::now(), String::new()));
         if said.as_str() != why {
             // Said again only when what it waits on changes, not its bytes so far (cl-1185: 134 lines a second while a download moved).
-            let moved = gist(said) != gist(why);
+            let moved = gist(api::machine::waits_on(said)) != gist(api::machine::waits_on(why));
             why.clone_into(said);
             drop(waits);
             if moved && !why.is_empty() { tracing::info!(run = %record.id, "queue: {why}"); }
@@ -1353,6 +1417,11 @@ impl Service {
     fn went(&self, key: &RunKey, record: &Execution) {
         let Some((since, why)) = self.waits.lock().unwrap().remove(key).filter(|(_, why)| !why.is_empty()) else { return };
         tracing::info!(run = %record.id, "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
+    }
+    /// The package `record` runs, as it was found when the run was prepared: dispatch asks no project's folder.
+    fn held(&self, record: &Execution) -> io::Result<HeldGeneration> {
+        let held = self.retained.lock().unwrap().get(&self.engine.run_key(&record.id)).cloned();
+        held.map_or_else(|| self.catalog.resolve(&record.invocation.generation), Ok)
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
@@ -1378,7 +1447,7 @@ impl Service {
         record: &Execution,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<Offered> {
-        let held = match self.catalog.resolve(&record.invocation.generation) {
+        let held = match self.held(record) {
             Ok(held) => held,
             Err(error) => {
                 self.engine.refuse(
@@ -1424,7 +1493,7 @@ impl Service {
         record: &Execution,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<crate::gpu_service::Submitted>> {
-        let held = match self.catalog.resolve(&record.invocation.generation) {
+        let held = match self.held(record) {
             Ok(held) => held,
             Err(error) => {
                 self.engine.refuse(
@@ -1473,6 +1542,11 @@ const WAITS_FOR_ROOM: &str = "waiting for memory for its files";
 
 /// The most `free_executor_holds` waits for what busy executors let go to leave the store's holds.
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Does `act` for each of `all`, also after one fails; the last error.
+fn each<T>(all: impl IntoIterator<Item = T>, act: impl Fn(T) -> io::Result<()>) -> io::Result<()> {
+    all.into_iter().filter_map(|one| act(one).err()).last().map_or(Ok(()), Err)
+}
 
 /// What a waiting reason says without its counts (`52GB to download`, `215MB of 18GB`, `305 of 484 pieces`): its words.
 fn gist(why: &str) -> String {

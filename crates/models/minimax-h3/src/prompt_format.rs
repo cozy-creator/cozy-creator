@@ -134,6 +134,7 @@ impl PromptReference {
     pub fn with_use_audio(mut self, use_audio: bool) -> Self { self.use_audio = use_audio; self }
     pub fn with_voice(mut self, has_voice: bool) -> Self { self.has_voice = has_voice; self }
     pub fn with_source_index(mut self, index: usize) -> Self { self.source_index = Some(index); self }
+    pub fn with_voice_owner(mut self, owner: impl Into<String>) -> Self { self.voice_owner = Some(owner.into()); self }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,8 +142,11 @@ pub struct SegmentCallOptions {
     pub forced: BTreeSet<String>,
     pub keyframes: bool,
     pub continues: bool,
-    /// When `false` (`audio = "original"` or `"mute"`), suppress `<Audio N>` slot synthesis,
-    /// `audio reuse`/`audio reference` task tags, and unmatched `<Audio N>` warnings.
+    /// When `false`, drop `<Audio N>` refs, suppress `<Audio N>` slot synthesis / `audio reuse` /
+    /// `audio reference` task tags, and suppress unmatched `<Audio N>` warnings.
+    pub allow_audio_conditioning: bool,
+    /// When `false` (`generate_audio == false`), suppress unmatched `<Audio N>` warnings when no
+    /// audio reference is attached.
     pub generate_audio: bool,
 }
 
@@ -152,6 +156,7 @@ impl Default for SegmentCallOptions {
             forced: BTreeSet::new(),
             keyframes: false,
             continues: false,
+            allow_audio_conditioning: true,
             generate_audio: true,
         }
     }
@@ -262,9 +267,10 @@ pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
 }
 
 /// Deterministically enforce silent audio sections (`overall_soundscape: N/A` and
-/// `non_diegetic_music: N/A`) when MiniMax-H3 is not generating target audio (`audio = "original"`
-/// or `"mute"`), stripping dangling soundtrack-copy / `<Audio N>` directives so the joint A/V DiT
-/// does not hallucinate speech, lip-sync, or background music (`cr-609`).
+/// `non_diegetic_music: N/A`) when MiniMax-H3 is not generating target audio and has no active
+/// locked source audio (`generate_audio == false` without active locked audio), stripping dangling
+/// soundtrack-copy / `<Audio N>` directives so the joint A/V DiT does not hallucinate speech,
+/// lip-sync, or background music (`cr-609`, `cr-611`).
 pub fn enforce_silent_audio_sections(is_fl2va: bool, prompt: &str) -> String {
     if is_fl2va {
         let mut kept: Vec<String> = Vec::new();
@@ -436,8 +442,9 @@ pub fn segment_call(
 ) -> SegmentCall {
     use PromptReferenceKind as K;
 
+    let allow_audio = options.allow_audio_conditioning;
     let filtered_refs: Vec<PromptReference>;
-    let effective_refs: &[PromptReference] = if options.generate_audio {
+    let effective_refs: &[PromptReference] = if allow_audio {
         references
     } else {
         filtered_refs = references
@@ -464,7 +471,7 @@ pub fn segment_call(
         if let Some(idx) = index.lookup(inner) {
             named.insert(index.pool[idx].name.clone());
         } else if let Some((kind, _)) = parse_media_label(&name_key(inner))
-            && (options.generate_audio || kind != "audio")
+            && ((allow_audio && options.generate_audio) || kind != "audio")
         {
             let full = format!("<{inner}>");
             if unmatched_seen.insert(full.clone()) { unmatched.push(full); }
@@ -474,10 +481,22 @@ pub fn segment_call(
         warnings.push(format!("{} match no reference; left as written.", unmatched.join(", ")));
     }
 
-    let active_owners: BTreeSet<String> = named.union(&options.forced).cloned().collect();
+    let active_owner_keys: BTreeSet<String> = named
+        .union(&options.forced)
+        .map(|s| name_key(s))
+        .collect();
     for r in &index.pool {
-        if r.voice_owner.as_ref().is_some_and(|o| active_owners.contains(o)) {
-            named.insert(r.name.clone());
+        if let Some(ref owner) = r.voice_owner {
+            if let Some(owner_idx) = index.lookup(owner) {
+                if active_owner_keys.contains(&name_key(&index.pool[owner_idx].name)) {
+                    named.insert(r.name.clone());
+                }
+            } else {
+                warnings.push(format!(
+                    "audio reference <{}> sets voice_owner={owner:?}, which matches no reference.",
+                    r.name
+                ));
+            }
         }
     }
 
@@ -557,14 +576,14 @@ pub fn segment_call(
 
     for r in used.iter().filter(|r| r.kind != K::AnchorVideo) {
         let slot = slot_of(&r.name, r.kind.slot_kind());
-        if options.generate_audio && (r.kind == K::Audio || r.use_audio) {
+        if allow_audio && (r.kind == K::Audio || r.use_audio) {
             tasks.insert(if r.voice_owner.is_none() && copied_audio.contains(&r.name) {
                 "audio reuse"
             } else {
                 "audio reference"
             });
         }
-        if options.generate_audio
+        if allow_audio
             && r.kind == K::Video
             && r.use_audio
             && !own.contains(&(r.name.clone(), "audio"))
@@ -576,7 +595,11 @@ pub fn segment_call(
         }
         let mut def = if let Some(ref owner) = r.voice_owner {
             let spk = voiced.get(&r.name).map(String::as_str).unwrap_or("");
-            format!("{slot} is the voice-timbre reference for <{owner}>{spk}.")
+            let canonical_owner = index
+                .lookup(owner)
+                .map(|i| index.pool[i].name.as_str())
+                .unwrap_or(owner.as_str());
+            format!("{slot} is the voice-timbre reference for <{canonical_owner}>{spk}.")
         } else {
             match r.kind {
                 K::Audio => format!("{slot} is the supplied audio reference for <{}>.", r.name),
@@ -662,7 +685,7 @@ impl RefIndex {
         let mut pool = Vec::with_capacity(references.len());
         for r in references {
             pool.push(r.clone());
-            if r.has_voice && r.voice_owner.is_none() {
+            if r.has_voice && r.voice_owner.is_none() && r.kind != PromptReferenceKind::Audio {
                 pool.push(PromptReference {
                     name: format!("{}'s voice", r.name),
                     kind: PromptReferenceKind::Audio,
@@ -697,8 +720,12 @@ impl RefIndex {
     }
 
     fn speaker_tag(&self, text: &str, owner: &str) -> String {
+        let owner_key = self
+            .lookup(owner)
+            .map(|i| name_key(&self.pool[i].name))
+            .unwrap_or_else(|| name_key(owner));
         for (_, end, inner) in find_mentions(text) {
-            if self.lookup(inner).is_some_and(|i| self.pool[i].name == owner) {
+            if self.lookup(inner).is_some_and(|i| name_key(&self.pool[i].name) == owner_key) {
                 let trimmed = text[end..].trim_start();
                 let b = trimmed.as_bytes();
                 if b.starts_with(b"(S") {
@@ -1313,5 +1340,42 @@ detailed_description:
         assert!(!silent_ref2va.contains("Studio chatter"));
         assert!(!silent_ref2va.contains("Pop beat"));
         assert!(silent_ref2va.contains("overall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"));
+
+        // `voice_owner` accepts slot labels like `"Picture 1"` identically to canonical names
+        // (including `(S1)` speaker-tag matching), and warns when `voice_owner` matches no ref.
+        let slot_voice_refs = vec![
+            PromptReference::new("Hero", PromptReferenceKind::Character),
+            PromptReference::new("HeroVoice", PromptReferenceKind::Audio)
+                .with_voice_owner("Picture 1"),
+        ];
+        let slot_call = segment_call(
+            "<Hero> (S1) smiles and says <d>Ready when you are.</d>",
+            &slot_voice_refs,
+            &opts,
+        );
+        assert!(slot_call.warnings.is_empty(), "warnings: {:?}", slot_call.warnings);
+        assert_eq!(slot_call.references.len(), 2);
+        assert!(
+            slot_call
+                .prompt
+                .contains("<Audio 1> is the voice-timbre reference for <Hero> (S1)."),
+            "prompt:\n{}",
+            slot_call.prompt
+        );
+
+        let missing_owner_refs = vec![
+            PromptReference::new("Hero", PromptReferenceKind::Character),
+            PromptReference::new("MysteryVoice", PromptReferenceKind::Audio)
+                .with_voice_owner("Ghost"),
+        ];
+        let missing_call = segment_call("<Hero> waves.", &missing_owner_refs, &opts);
+        assert!(
+            missing_call
+                .warnings
+                .iter()
+                .any(|w| w.contains("voice_owner") && w.contains("Ghost")),
+            "expected unmatched voice_owner warning, got: {:?}",
+            missing_call.warnings
+        );
     }
 }

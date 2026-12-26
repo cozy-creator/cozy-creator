@@ -749,39 +749,36 @@ pub struct WarmSet {
     pub items: Vec<WarmItem>,
 }
 
-/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17; `cl-1426` / `cl-1443`,
-/// Owner decision 2026-12-18): speculative draft preparation (`Speculative`) stays strictly below
-/// standard renders (`Background` / alias `"normal"`), and live user-blocked interactive requests
-/// (`Interactive`) take priority over both.
+/// How urgent a run is, from the request to the scheduler (cl-1607). What a run calls has its caller's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RequestPriority {
-    /// Speculative background preparation while the user drafts (`cl-1426`): strictly below active/queued renders.
-    #[serde(alias = "low")]
-    Speculative,
-    /// Standard generation / batch render (default for backward compatibility).
+pub enum Priority {
+    /// Work nobody asked for yet, or that can wait: it gives way to any other.
+    #[serde(alias = "speculative")]
+    Batch,
+    /// A render.
     #[default]
-    #[serde(alias = "normal")]
-    Background,
-    /// Live user-blocked interactive request (`qwen4/ask`, prompt enhancer, auto-route, caption).
+    #[serde(alias = "background")]
+    Normal,
+    /// Someone waits for the answer: it goes first, and a render on its GPU pauses at its next step. Only the machine's owner may ask
+    /// for it; anyone else's run is `Normal`.
     Interactive,
 }
 
-impl RequestPriority {
-    /// Returns `true` when this priority is the default (`Background`), for compact wire serialization.
-    pub fn is_default(&self) -> bool {
-        matches!(self, Self::Background)
+impl Priority {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
     }
 
-    /// Returns `true` when this request is live user-blocked interactive work.
     pub fn is_interactive(self) -> bool {
-        matches!(self, Self::Interactive)
+        self == Self::Interactive
     }
+}
 
-    /// Returns `true` when this request is speculative background preparation.
-    pub fn is_speculative(self) -> bool {
-        matches!(self, Self::Speculative)
-    }
+/// What a waiting reason waits on, for a log, which says each once: a run on the GPU is one wait, whichever runs hold it meanwhile.
+pub fn waits_on(why: &str) -> &str {
+    let on_a_run = why.starts_with("waiting for ") && (why.ends_with(" to pause") || why.ends_with(" to finish"));
+    if on_a_run { "waiting for a run" } else { why }
 }
 
 /// What a run runs and how: its kind, source, function, payload, inputs, models, Hub and GPUs.
@@ -833,10 +830,8 @@ pub struct RunSpec {
     /// (its run identity, `sha256` of the spec as sent, access aside) adopts what the item made ready.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicted: Option<String>,
-    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17). Default `Background`
-    /// preserves full backward compatibility over wire and persisted state.
-    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
+    pub priority: Priority,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
@@ -1354,14 +1349,20 @@ pub struct Outcome {
     /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
-    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word only a newer cozy knows.
+    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word this cozy doesn't know. An engine says
+    /// `normal` for a run it has stored with such a word.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "known_priority")]
-    pub priority: Option<RequestPriority>,
+    pub priority: Option<Priority>,
 }
 
 /// A run's record is read whole though a newer cozy stored a priority this one has no word for.
-fn known_priority<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<RequestPriority>, D::Error> {
+fn known_priority<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Priority>, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// A run isn't refused, and what's stored not unreadable, for a priority only a newer cozy knows.
+pub fn priority_or_normal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Priority, D::Error> {
+    Ok(known_priority(d)?.unwrap_or_default())
 }
 
 /// One request field served other than as sent.
@@ -1520,9 +1521,8 @@ pub struct EstimateJob {
     /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
     #[serde(skip_serializing_if = "is_zero")]
     pub files_bytes: u64,
-    /// Scheduling priority class for unified `api::estimate::plan_queue` Tier 0/1/2 modeling (`cl-1443`).
-    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
+    pub priority: Priority,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -2020,9 +2020,8 @@ pub struct Queued {
     /// Machine GPU indices this run currently holds (empty while queued or on CPU).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<u32>,
-    /// Scheduling priority class of this queued or running root (`cl-1443`).
-    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
+    pub priority: Priority,
 }
 
 fn is_zero_i64(n: &i64) -> bool {
@@ -2739,43 +2738,26 @@ mod tests {
         assert_eq!(parsed_lease, lease);
     }
 
+    /// A build before cl-1607 wrote a priority only for `interactive`, in the same word: what it stored or sends reads as it is.
     #[test]
-    fn run_spec_priority_defaults_to_background_and_roundtrips_interactive() {
-        // Omitted on wire for backward compatibility when Background (default).
-        let bg = RunSpec::default();
-        assert_eq!(bg.priority, RequestPriority::Background);
-        let wire_bg = serde_json::to_value(&bg).unwrap();
-        assert!(wire_bg.get("priority").is_none());
-
-        // Legacy payload missing `priority` deserializes as Background.
-        let legacy: RunSpec = serde_json::from_value(serde_json::json!({
-            "kind": "call",
-            "entrypoint": "generate"
-        }))
-        .unwrap();
-        assert_eq!(legacy.priority, RequestPriority::Background);
-
-        // Interactive serializes explicitly and round-trips cleanly.
-        let interactive = RunSpec {
-            priority: RequestPriority::Interactive,
-            ..Default::default()
-        };
-        let wire = serde_json::to_value(&interactive).unwrap();
-        assert_eq!(wire["priority"], serde_json::json!("interactive"));
-        let parsed: RunSpec = serde_json::from_value(wire).unwrap();
-        assert_eq!(parsed.priority, RequestPriority::Interactive);
-        assert!(parsed.priority > bg.priority);
-
-        // A word this cozy doesn't know refuses a request, and says nothing in a run's record, which is read with all else in it.
-        assert!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).is_err());
-        let outcome = |said: serde_json::Value| serde_json::from_value::<Outcome>(said).unwrap();
-        let read = |word: &str| outcome(serde_json::json!({"status": "succeeded", "gpu": "RTX 5090", "gpu_width": 2, "priority": word}));
-        let known = Outcome { status: "succeeded".into(), gpu: "RTX 5090".into(), gpu_width: Some(2), ..Default::default() };
-        assert_eq!(read("later"), known);
-        for (word, priority) in [("low", RequestPriority::Speculative), ("normal", RequestPriority::Background), ("interactive", RequestPriority::Interactive)] {
-            assert_eq!(read(word), Outcome { priority: Some(priority), ..known.clone() });
+    fn a_priority_is_said_only_when_it_is_not_normal() {
+        let said = |priority| serde_json::to_value(RunSpec { priority, ..Default::default() }).unwrap().get("priority").cloned();
+        assert_eq!(said(Priority::Normal), None);
+        assert_eq!(said(Priority::Interactive), Some("interactive".into()));
+        assert_eq!(said(Priority::Batch), Some("batch".into()));
+        assert_eq!(serde_json::from_str::<RunSpec>("{}").unwrap().priority, Priority::Normal);
+        assert!(Priority::Batch < Priority::Normal && Priority::Normal < Priority::Interactive);
+        // A run's record is read whole, whatever word it has: release candidates of 0.30.0 had two others, and a newer cozy may have more.
+        fn later<T: Serialize + serde::de::DeserializeOwned + Default>() -> T {
+            let mut said = serde_json::to_value(T::default()).unwrap();
+            said["priority"] = "later".into();
+            serde_json::from_value(said).unwrap()
         }
-        assert_eq!(outcome(serde_json::json!({})).priority, None);
+        assert_eq!([later::<RunSpec>().priority, later::<EstimateJob>().priority, later::<Queued>().priority], [Priority::Normal; 3]);
+        let read = |word: &str| serde_json::from_value::<Outcome>(serde_json::json!({"status": "succeeded", "gpu_width": 2, "priority": word})).unwrap();
+        for (word, priority) in [("later", None), ("speculative", Some(Priority::Batch)), ("batch", Some(Priority::Batch)), ("background", Some(Priority::Normal)), ("normal", Some(Priority::Normal)), ("interactive", Some(Priority::Interactive))] {
+            assert_eq!(read(word), Outcome { status: "succeeded".into(), gpu_width: Some(2), priority, ..Default::default() });
+        }
     }
 
     #[test]

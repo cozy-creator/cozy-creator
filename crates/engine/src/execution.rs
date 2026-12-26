@@ -1106,8 +1106,12 @@ impl Engine {
         self.backend.sealed_vault.as_ref()?.memory_root()
     }
 
-    /// Where a package that came with the current scope's run is installed: `shared`, or in memory with an encrypted project's files.
-    pub(crate) fn packages_root(&self, shared: &Path) -> io::Result<PathBuf> {
+    /// Where `package`, which came with the current scope's run, is installed: `shared`, or with an encrypted project's files (on a
+    /// rental in memory, else in the project if it's its own).
+    pub(crate) fn packages_root(&self, shared: &Path, package: &str) -> io::Result<PathBuf> {
+        if let Some(own) = crate::private_io::packages()?.filter(|_| package.starts_with("local/")) {
+            return Ok(own);
+        }
         match self.backend.sealed_vault.as_ref().filter(|_| crate::sealed_vault::in_project()) {
             Some(vault) => Ok(vault.need_memory()?.join("generations")),
             None => Ok(shared.to_path_buf()),
@@ -1240,15 +1244,6 @@ impl Engine {
         };
         overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
         Ok(record)
-    }
-    /// The priority `record` is scheduled at: its root's, and below every run's for a guess.
-    pub(crate) fn priority(&self, record: &Execution) -> api::machine::RequestPriority {
-        let root = Some(&record.invocation.root).filter(|root| !root.is_empty()).and_then(|root| self.get(root).ok());
-        let root = &root.as_ref().unwrap_or(record).invocation;
-        if record.invocation.background || root.background {
-            return api::machine::RequestPriority::Speculative;
-        }
-        root.priority
     }
     pub(crate) fn workspace_id(&self) -> String {
         self.read_journal(|j| Ok(j.workspace_id().to_owned()))
@@ -3215,6 +3210,7 @@ impl Engine {
                 self.run_table.evict_flushed_top_level(&key);
                 self.ended(&record);
             }
+            self.let_go(&record);
         }
         flushed.map(|()| record)
     }
@@ -4741,6 +4737,18 @@ impl Engine {
                 crate::private_io::within(Some(scope), || work(&engine));
             }
         });
+    }
+
+    /// `work` in `project`'s folder that nobody waits for, by its own thread.
+    pub(crate) fn later_by(&self, project: String, work: impl FnOnce() + Send + 'static) {
+        self.threads.add(Some(project), work);
+    }
+
+    /// Waits until `project`'s own thread has done what it was given before now.
+    pub(crate) fn caught_up(&self, project: &str) {
+        let (done, until) = std::sync::mpsc::channel::<()>();
+        self.later_by(project.to_owned(), move || drop(done));
+        let _ = until.recv();
     }
 
     /// The project run `id` is a root of.
@@ -7512,7 +7520,7 @@ pub(crate) mod tests {
 
         // A package that came with the project's run.
         let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap().with_private(engine.memory_root().map(|root| root.join("generations")));
-        let (own, identity) = (crate::sealed_vault::within_scope("project:alpha".into(), || engine.packages_root(catalog.root())).unwrap(), "0".repeat(32));
+        let (own, identity) = (crate::sealed_vault::within_scope("project:alpha".into(), || engine.packages_root(catalog.root(), "local/own")).unwrap(), "0".repeat(32));
         assert!(!on_disk(&own));
         fs::create_dir_all(own.join(&identity)).unwrap();
         assert_eq!(catalog.directory(&identity).unwrap(), own.join(&identity));

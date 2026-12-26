@@ -8,7 +8,7 @@ One `cozy` binary carries:
 
 - **CLI (`cozy`)** — scriptable runs, model/LoRA discovery, GPU rentals, and agent-friendly YAML project authoring.
 - **Calcifer** — local loopback controller (`127.0.0.1:8818`), encrypted SQLite + CRDT project store, embedded **React + PixiJS Canvas Web UI**, and a project-scoped **OpenAI Responses API**.
-- **Engine** — deterministic multi-GPU scheduler (`High`/`Regular`/`Flex` priority tiers, gang resizing, step-boundary checkpoints), peer machine pairing, and on-demand GPU rentals.
+- **Engine** — deterministic multi-GPU scheduler (`batch`, `normal` and `interactive` runs, gang resizing, step-boundary checkpoints), peer machine pairing, and on-demand GPU rentals.
 - **Strassen & `varena`** — native Rust inference engine (`strassen::author` + `strassen::exec`), per-GPU VMM VRAM manager targeting a 6 GiB floor, precompiled per-SM CUDA sidecars, and sandboxed `.wasm` workflow packages.
 - **TensorFS & `cozytensors/2`** — pure-Rust content-addressed weight store with single-writer leases and execution-ready quantized checkpoints.
 

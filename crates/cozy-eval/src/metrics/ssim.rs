@@ -3,15 +3,10 @@
 //!
 //! Zero Python / OpenCV / external image crate dependencies — built strictly on `strassen-media`.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use strassen_media::{RgbImage, RoundingMode, resize_lanczos3_rgb8};
 
-use crate::manifest::EvalLane;
 use crate::metrics::similarity::rgb_histogram_similarity;
-use crate::metrics::{Metric, MetricCostClass, MetricInput, MetricOutput, MetricScope, MetricSpec};
 use crate::{EvalError, Result};
 
 /// Classic Wang et al. (2003) 5-scale MS-SSIM exponent weights.
@@ -621,103 +616,4 @@ fn round4(v: f64) -> f64 {
 
 fn round6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
-}
-
-// ---------------------------------------------------------------------------
-// `Metric` trait implementations for `MetricRegistry`
-// ---------------------------------------------------------------------------
-
-/// Pixel-parity SSIM + MS-SSIM + PSNR metric.
-///
-/// Strictly admissible ONLY in [`EvalLane::PairedParity`] — refused in quality/trajectory lanes!
-#[derive(Debug, Clone)]
-pub struct SsimMetric {
-    pub block: usize,
-}
-
-impl Default for SsimMetric {
-    fn default() -> Self {
-        Self {
-            block: DEFAULT_SSIM_WINDOW,
-        }
-    }
-}
-
-impl Metric for SsimMetric {
-    fn spec(&self) -> MetricSpec {
-        MetricSpec {
-            name: "ssim_parity".to_owned(),
-            impl_version: "cozy-eval/ssim-parity@2".to_owned(),
-            cost_class: MetricCostClass::CheapDeterministic,
-            scope: MetricScope::PairedReference,
-            admissible_lanes: vec![EvalLane::PairedParity],
-            description: "Wang (2004) 11x11 Gaussian luminance/RGB SSIM, 5-scale MS-SSIM, and PSNR for same-trajectory paired parity".to_owned(),
-        }
-    }
-
-    fn evaluate(&self, input: &MetricInput<'_>) -> Result<Option<MetricOutput>> {
-        let Some(reference) = input.reference else {
-            return Ok(None);
-        };
-        let ssim_luma = compute_ssim_luma(reference, input.output, self.block)?;
-        let ssim_rgb = compute_ssim_rgb(reference, input.output, self.block)?;
-        let ms_ssim = compute_ms_ssim_luma(reference, input.output, self.block)?;
-        let psnr_db = compute_psnr(reference, input.output)?;
-        let mut details = BTreeMap::new();
-        details.insert("ssim_luma".to_owned(), json!(round4(ssim_luma)));
-        details.insert("ssim_rgb".to_owned(), json!(round4(ssim_rgb)));
-        details.insert("ms_ssim".to_owned(), json!(round4(ms_ssim)));
-        details.insert("psnr_db".to_owned(), json!(round2(psnr_db)));
-        Ok(Some(MetricOutput {
-            name: self.spec().name,
-            impl_version: self.spec().impl_version,
-            value: round4(ssim_luma),
-            details,
-            flags: Vec::new(),
-        }))
-    }
-}
-
-/// Reference-free image signal integrity metric admissible in all lanes.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ImageSignalMetric;
-
-impl Metric for ImageSignalMetric {
-    fn spec(&self) -> MetricSpec {
-        MetricSpec {
-            name: "image_signal".to_owned(),
-            impl_version: "cozy-eval/image-signal@1".to_owned(),
-            cost_class: MetricCostClass::CheapDeterministic,
-            scope: MetricScope::PerItem,
-            admissible_lanes: vec![
-                EvalLane::PairedParity,
-                EvalLane::QualityBenchmark,
-                EvalLane::TrainingTrajectory,
-            ],
-            description: "No-reference sharpness, contrast, entropy, and blank/degenerate output check".to_owned(),
-        }
-    }
-
-    fn evaluate(&self, input: &MetricInput<'_>) -> Result<Option<MetricOutput>> {
-        let stats = compute_image_signal_stats(input.output)?;
-        let mut details = BTreeMap::new();
-        details.insert("luma_mean".to_owned(), json!(stats.luma_mean));
-        details.insert("luma_std".to_owned(), json!(stats.luma_std));
-        details.insert("laplacian_var".to_owned(), json!(stats.laplacian_var));
-        details.insert("mean_saturation".to_owned(), json!(stats.mean_saturation));
-        details.insert("luma_entropy_bits".to_owned(), json!(stats.luma_entropy_bits));
-        details.insert("is_degenerate".to_owned(), json!(stats.is_degenerate));
-        let flags = if stats.is_degenerate {
-            vec!["degenerate_output".to_owned()]
-        } else {
-            Vec::new()
-        };
-        Ok(Some(MetricOutput {
-            name: self.spec().name,
-            impl_version: self.spec().impl_version,
-            value: stats.luma_std,
-            details,
-            flags,
-        }))
-    }
 }

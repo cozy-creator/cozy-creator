@@ -215,7 +215,7 @@ fn identity(item: &v1::Predicted) -> String {
         getrandom::fill(&mut bytes).expect("the OS provides randomness");
         bytes
     });
-    let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, priority: v1::RequestPriority::default(), ..item.spec.clone() };
+    let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, priority: v1::Priority::default(), ..item.spec.clone() };
     let shape = serde_json::to_value(&spec).unwrap_or_default();
     let digest = Sha256::new_with_prefix(*STARTED).chain_update(shape.to_string().as_bytes()).finalize();
     digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect()

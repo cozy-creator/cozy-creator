@@ -2836,7 +2836,13 @@ impl Machines {
                 self.rent_for(&run, run.wants.strip_prefix("new:").unwrap_or_default());
                 continue;
             }
-            let set = Box::pin(crate::project::queue_set(&api, &run)).await;
+            let set = match crate::project::queue_set(&api, &run) {
+                Ok(set) => set,
+                Err(e) => {
+                    self.calcifer.waiting(&run.id, format!("waiting for its project's machines: {}", e.message));
+                    continue;
+                }
+            };
             let placed = match run.kind {
                 wire::Kind::Call => Box::pin(crate::project::queued_on(&api, &set, &run)).await.map(|offer| (offer.machine.clone(), Some(offer), None)),
                 _ => match Box::pin(crate::placement::takes(&api, &set, &[], None)).await {

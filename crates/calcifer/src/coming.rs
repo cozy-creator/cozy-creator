@@ -58,5 +58,5 @@ pub(crate) async fn picture(api: &Arc<Api>, coming: &Coming) -> Picture {
         let prior = api.calcifer.card_runs(&row.target, &way.card);
         ahead.push(v1::EstimateJob { key: row.id.to_string(), function: row.target.clone(), size, gpus: row.spec.gpus, prior, ..Default::default() });
     }
-    Picture { on: On::Machine(coming.name.clone()), name: coming.name.clone(), frame, ready_at_ms: Some(way.ready_at_ms), ahead, references: Default::default() }
+    Picture { on: On::Machine(coming.name.clone()), name: coming.name.clone(), frame, ready_at_ms: Some(way.ready_at_ms), ahead, most: v1::Priority::Interactive, references: Default::default() }
 }

@@ -313,11 +313,11 @@ fn from_store_rows(
     lease_id: Option<String>,
 ) -> Option<ResolvedArtifact> {
     let digest: Digest = item.digest.parse().ok()?;
-    let local_path = item.path.filter(|path| {
-        item.exported_rev == Some(item.rev)
-            && crate::project::vault::require_path(path).is_ok()
-            && path.is_file()
-    });
+    let local_path = item
+        .path
+        .filter(|_| item.exported_rev == Some(item.rev))
+        .and_then(|path| crate::project::vault::resolve_path(&path).ok())
+        .filter(|path| path.is_file());
     let sent_id = row.sent_id();
     Some(ResolvedArtifact {
         digest,
@@ -658,13 +658,7 @@ impl Calcifer {
             return Ok(path.clone());
         }
         if let Some(project_id) = project {
-            let root = crate::project::private_upload_root(api, project_id)?.ok_or_else(|| {
-                Error::new(
-                    Kind::Conflict,
-                    "private_storage_unavailable",
-                    "This project's private storage is unavailable.",
-                )
-            })?;
+            let (_, root) = crate::project::private_upload_root(api, project_id)?;
             if let Some(path) = crate::runs::files::held_for(&root, &resolved.digest) {
                 return Ok(path);
             }
@@ -739,13 +733,7 @@ impl Calcifer {
             ));
         }
         if let Some(project_id) = project {
-            let root = crate::project::private_upload_root(api, project_id)?.ok_or_else(|| {
-                Error::new(
-                    Kind::Conflict,
-                    "private_storage_unavailable",
-                    "This project's private storage is unavailable.",
-                )
-            })?;
+            let (_, root) = crate::project::private_upload_root(api, project_id)?;
             crate::runs::files::hold_in(api, project_id, &bytes)?;
             return crate::runs::files::held_for(&root, &resolved.digest).ok_or_else(|| {
                 Error::new(
