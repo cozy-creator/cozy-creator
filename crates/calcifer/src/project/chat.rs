@@ -283,6 +283,23 @@ pub(crate) fn asked(version: &folder::Version) -> Option<Question> {
     Some(Question { text: written(version).unwrap_or_else(|| turn.words()).to_owned(), cut: false, files: turn.files().cloned().collect(), pasted: turn.pasted.clone(), returned: turn.returned.clone() })
 }
 
+/// `written`, a question, in pieces, each with whether its person wrote it: `pasted` says what they didn't.
+fn pieces(written: &str, pasted: &[(u32, u32)]) -> Vec<(bool, String)> {
+    let parts = graph::parts(written);
+    let theirs = |at: &usize| !pasted.iter().any(|(from, to)| (*from as usize..*to as usize).contains(at));
+    let places: Vec<usize> = (0..parts.len()).collect();
+    places.chunk_by(|a, b| theirs(a) == theirs(b)).map(|run| (theirs(&run[0]), run.iter().map(|&at| parts[at]).collect())).collect()
+}
+
+/// What the person wrote themselves of the question `version` answers, on one line, with `[pasted]` for the rest: all of it if its box doesn't
+/// say what they wrote, as what was sent has the rest in it. None: nobody asked it.
+pub(crate) fn own_words(version: &folder::Version) -> Option<String> {
+    let turn = version.turn.as_ref().filter(|turn| turn.asks())?;
+    let own = |(theirs, words): (bool, String)| if theirs { words } else { " [pasted] ".to_owned() };
+    let words: String = written(version).map_or_else(|| "[pasted]".to_owned(), |written| pieces(written, &turn.pasted).into_iter().map(own).collect());
+    Some(words.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// The summary `version`'s question goes on from in place of its conversation's older messages, as a person reads it.
 pub(crate) fn summary(version: &folder::Version) -> Option<SummaryNow> {
     let summary = &version.turn.as_ref()?.summed.as_ref()?.summary;
@@ -352,12 +369,8 @@ pub(crate) fn marked(project: &str, doc: &Doc, i: usize, prompt: &str, pasted: &
     let around = |words: &str| format!("{}{words}{}", borders[0], borders[1]);
     let is_words = |mention: &str| graph::mention(mention).and_then(|read| doc.find(read.name)).is_some_and(|j| doc.assets[j].text.is_some());
     let (mut text, mut own, mut found) = (String::new(), String::new(), false);
-    let parts = graph::parts(written);
-    let theirs = |at: &usize| !pasted.iter().any(|(from, to)| (*from as usize..*to as usize).contains(at));
-    let places: Vec<usize> = (0..parts.len()).collect();
-    for run in places.chunk_by(|a, b| theirs(a) == theirs(b)) {
-        let words: String = run.iter().map(|&at| parts[at]).collect();
-        if theirs(&run[0]) {
+    for (theirs, words) in pieces(written, pasted) {
+        if theirs {
             own += &words;
             text += &graph::mentions_replaced(&words, &mut |mention| is_words(mention).then(|| {
                 found = true;

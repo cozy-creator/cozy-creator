@@ -305,7 +305,7 @@ pub(crate) struct Compacted {
 }
 
 /// The words of a message or a prompt.
-fn said(message: &Value) -> &str {
+pub(crate) fn said(message: &Value) -> &str {
     message.as_str().or_else(|| message["text"].as_str()).or_else(|| message["text"]["text"].as_str()).unwrap_or_default()
 }
 
@@ -451,18 +451,25 @@ fn request(most: u64, shown: &[File], again: bool) -> String {
 }
 
 /// `input` of the run that answers `request` after `messages`. `again`: without a thought.
-fn asks(talk: &Talk<'_>, mut messages: Vec<Value>, request: String, most: u64, again: bool) -> Map<String, Value> {
-    let mut asked = talk.input.clone();
+fn asks(talk: &Talk<'_>, messages: Vec<Value>, request: String, most: u64, again: bool) -> Map<String, Value> {
+    let mut asked = beside(talk.input, talk.prompt, messages, &request, !again);
+    if talk.max_tokens {
+        asked.insert("max_tokens".into(), json!(most));
+    }
+    asked
+}
+
+/// `input`, a chat's call of its model with its question in field `prompt`, asked `request` after `messages` instead, which it answers with
+/// no call. What comes before the messages stays as it was, so what the model kept of that is used. `thinks`: as the chat does, else not.
+pub(crate) fn beside(input: &Map<String, Value>, prompt: Option<&str>, mut messages: Vec<Value>, request: &str, thinks: bool) -> Map<String, Value> {
+    let mut asked = input.clone();
     // Its answer's own form and dice. What says how it thinks stays, as that may be written before the conversation.
     for own in ["schema", "stop", "seed", "temperature", "top_p", "top_k", "presence_penalty"] {
         asked.remove(own);
     }
-    if again {
+    if !thinks {
         asked.remove("reasoning_effort");
         asked.get_mut("thinking").into_iter().for_each(|thinking| *thinking = json!(false));
-    }
-    if talk.max_tokens {
-        asked.insert("max_tokens".into(), json!(most));
     }
     if let Some(Value::Object(tools)) = asked.get_mut("tools")
         && tools.get("choice").is_none_or(|choice| choice != "none")
@@ -472,7 +479,7 @@ fn asks(talk: &Talk<'_>, mut messages: Vec<Value>, request: String, most: u64, a
     // A call is read with what it returned.
     let open: Vec<Value> = messages.last().map(calls).unwrap_or_default().iter().map(|call| json!({"role": "tool", "call": call["id"], "text": "It hasn't returned yet."})).collect();
     messages.extend(open);
-    match talk.prompt {
+    match prompt {
         Some(prompt) => {
             let plain = asked.get(prompt).is_some_and(Value::is_string);
             asked.insert(prompt.to_owned(), if plain { json!(request) } else { json!({"text": request, "references": []}) });
