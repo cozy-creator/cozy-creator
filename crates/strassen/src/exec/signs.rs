@@ -86,7 +86,7 @@ fn work(graph: &OpGraph, node: &OpNode) -> u64 {
 /// An engine's signs.
 #[derive(Default)]
 pub struct Signs {
-    given: Arc<AtomicU64>,
+    given: AtomicU64,
     /// Set by the card. Marks since the last look count as one sign.
     #[cfg(feature = "cuda")]
     mark: Option<PinnedCounter>,
@@ -115,7 +115,7 @@ impl Signs {
     /// For an engine on a card.
     #[cfg(feature = "cuda")]
     pub(crate) fn on_card(driver: &Arc<CudaDriver>) -> crate::Result<Self> {
-        Ok(Self { given: Arc::default(), mark: Some(PinnedCounter::new(Arc::clone(driver))?) })
+        Ok(Self { given: AtomicU64::default(), mark: Some(PinnedCounter::new(Arc::clone(driver))?) })
     }
 
     /// Gives one once `stream` has done what is on it. While `stream` is being captured this becomes a node of the graph, which gives one
@@ -139,7 +139,10 @@ impl Signs {
             }
         }
         let (over, ends) = (&Mutex::new(false), &Condvar::new());
-        let mut seen = self.given();
+        // Of this run alone: an FFmpeg left over from another one gives its signs to nobody.
+        let encoders = Arc::new(AtomicU64::new(0));
+        let given = || (self.given(), encoders.load(Ordering::Acquire));
+        let mut seen = given();
         std::thread::scope(|scope| {
             let _over = Over(over, ends);
             scope.spawn(move || {
@@ -147,9 +150,9 @@ impl Signs {
                     let guard = over.lock().unwrap_or_else(PoisonError::into_inner);
                     let looked = ends.wait_timeout_while(guard, LOOK_EVERY, |over| !*over);
                     let over = *looked.unwrap_or_else(PoisonError::into_inner).0;
-                    let given = self.given();
-                    if given != seen {
-                        seen = given;
+                    let now = given();
+                    if now != seen {
+                        seen = now;
                         told();
                     }
                     if over {
@@ -157,7 +160,7 @@ impl Signs {
                     }
                 }
             });
-            strassen_media::signs::counted_in(&self.given, run)
+            strassen_media::signs::counted_in(&encoders, run)
         })
     }
 }
@@ -250,14 +253,16 @@ mod tests {
         signs.with(tell, || signs.give());
         assert_eq!(told.load(Ordering::Relaxed), 2, "the last one isn't left out");
 
-        // An encoder is fed on a thread of its own.
-        signs.with(tell, || {
+        // An encoder is fed on a thread of its own. Were one left over, it wouldn't hide that the next run hangs.
+        let encoder = signs.with(tell, || {
             let encoder = strassen_media::signs::Sign::of_this_run();
-            std::thread::spawn(move || encoder.give()).join().unwrap();
+            let gives = encoder.clone();
+            std::thread::spawn(move || gives.give()).join().unwrap();
+            encoder
         });
-        strassen_media::signs::Sign::of_this_run().give();
-        signs.with(tell, || ());
-        assert_eq!(told.into_inner(), 3, "once the run is over, nobody counts");
+        assert_eq!(told.load(Ordering::Relaxed), 3);
+        signs.with(tell, || encoder.give());
+        assert_eq!(told.into_inner(), 3, "one of another run's encoder");
     }
 
     /// A graph recorded on a card keeps its signs: each run gives them, the first as well as the replayed ones, and computes the same.
