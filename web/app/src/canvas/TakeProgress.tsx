@@ -41,6 +41,8 @@ export function takeNow(run: Run | undefined, on: Operation | undefined, machine
   if (phase === "loading") return { phase: "Loading", share: bytes ?? counted ?? stage }
   if (phase === "saving" || phase === "result") return { phase: "Saving", share: bytes ?? counted }
   if (phase === "queued") return { phase: "Queued" }
+  // Others have its GPUs for a moment (cl-1707): it has got this far, and goes on from there.
+  if (phase === "paused") return { phase: "Paused", share: counted ?? stage }
   if (phase && phase !== "working") return { phase: "Preparing", share: counted ?? stage }
   // A count of anything but steps is its stage's alone: under one name for all of them it would fill several times over.
   if (counts === "share" || counts === "frame" || (progress.unit && counts !== "token")) return { phase: stageName(progress.stage), share: counted }
@@ -60,7 +62,7 @@ export function TakeProgress({ view, run }: { view: NodeRecord; run?: number }) 
   const machine = mine?.machine ? machines?.machines.find((held) => held.name === mine.machine) : undefined
   const now = takeNow(mine, on, machine)
   const stopped = now.phase === "Canceled" || now.phase === "Canceling"
-  const queued = stopped || now.phase === "Queued" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
+  const queued = stopped || now.phase === "Queued" || now.phase === "Paused" || now.phase === boxWaitWords("download") || now.phase === boxWaitWords("install")
   const where = machine ? called(machine) : (mine?.machine ?? undefined)
   // What it has made so far plays on its tile, silent (cl-907): a pick of the tile plays it with its sound.
   const heldGlimpse = glimpseOf(view)
