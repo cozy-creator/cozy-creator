@@ -1,5 +1,6 @@
 //! Durable acceptance and transitions. Observation has no lifecycle side effects.
 use platform::process::Birth;
+use crate::plans;
 use crate::private_journal::{self, Change};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,12 @@ pub(crate) struct Installation {
     /// Local code's manifest (`sha256:<hex>`) it was installed from; empty for a release.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub manifest: String,
+}
+impl Installation {
+    /// Plans made for `was` don't serve this.
+    pub(crate) fn replaces(&self, was: &Self) -> bool {
+        self.generation != was.generation || self.interface != was.interface || self.package != was.package
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -952,11 +959,6 @@ impl InstallationRows {
 fn metadata_actor(actor: &str) -> String {
     crate::private_io::resource_key(actor)
 }
-fn metadata_name(name: &str) -> String {
-    if crate::private_io::current().is_some() {
-        metadata_actor(&tensorfs::sha256::hex_digest(name.as_bytes()))
-    } else { name.to_owned() }
-}
 fn encoded_metadata(value: &impl Serialize, scope: Option<&api::machine::LocalPrivateStorage>, context: &str, mut index: Value) -> io::Result<String> {
     let Some(scope) = scope else { return encoded(value) };
     let pointer = private_journal::write(Some(scope), context, encoded(value)?.as_bytes())?;
@@ -1013,8 +1015,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)?;
     connection.execute_batch("BEGIN; CREATE TABLE IF NOT EXISTS machine_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS update_run_ids(actor TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(actor,id));
-            CREATE TABLE IF NOT EXISTS installations(actor TEXT NOT NULL,alias TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,alias));
-            CREATE TABLE IF NOT EXISTS preparations(actor TEXT NOT NULL,id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,id));
             CREATE TABLE IF NOT EXISTS warm_sets(actor TEXT NOT NULL,position INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,position));
             CREATE TABLE IF NOT EXISTS public_terminals(execution INTEGER PRIMARY KEY REFERENCES executions(id),outcome BLOB NOT NULL,events BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS run_products(execution INTEGER NOT NULL REFERENCES executions(id),sequence INTEGER NOT NULL,at_ms INTEGER NOT NULL,product BLOB NOT NULL,PRIMARY KEY(execution,sequence));
@@ -1027,8 +1027,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS native_outputs(actor TEXT NOT NULL,owner TEXT NOT NULL,source BLOB NOT NULL,PRIMARY KEY(actor,owner));
             CREATE TABLE IF NOT EXISTS run_native_outputs(execution INTEGER NOT NULL REFERENCES executions(id),actor TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(execution,actor,owner));
             CREATE TABLE IF NOT EXISTS triage(execution INTEGER PRIMARY KEY REFERENCES executions(id),record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS resolutions(actor TEXT NOT NULL,key TEXT NOT NULL,package TEXT NOT NULL,preparation TEXT NOT NULL,PRIMARY KEY(actor,key));
-            CREATE TABLE IF NOT EXISTS held_names(name TEXT PRIMARY KEY,named TEXT NOT NULL,read_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));
             CREATE TABLE IF NOT EXISTS object_uses(sha256 TEXT PRIMARY KEY,length INTEGER NOT NULL,used_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL REFERENCES executions(id),sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
@@ -1049,6 +1047,7 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
+    connection.execute_batch(plans::TABLES).map_err(db_error)?;
     crate::project_objects::ensure_objects_client_sealed_column(connection)?;
     ensure_root_times_memory_limit_column(connection)?;
     let existing: Option<String> = connection
@@ -1121,6 +1120,10 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
 /// The tables with rows in a project's name (`private_io::resource_key`), and the column that has it.
 const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
     ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
+/// Those of them that only an earlier build wrote a project's rows in (`plans`).
+const PLANS: [(&str, &str); 3] = [("resolutions", "actor"), ("held_names", "name"), ("preparations", "actor")];
+/// An installation of a package that's in its encrypted project, whose row only an earlier build wrote here (`plans`).
+const IN_PROJECT: &str = "json_extract(record,'$.in_project') IS NOT NULL";
 
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`).
@@ -1609,10 +1612,18 @@ impl Journal {
             let (project, root) = row.map_err(db_error)?;
             projects.entry(project).or_default().extend(root.map(std::path::PathBuf::from));
         }
-        for (table, column) in KEYED {
+        for project in self.keyed(&KEYED)? {
+            projects.entry(project).or_default();
+        }
+        Ok(projects)
+    }
+    /// The projects in whose name `tables` have rows.
+    fn keyed(&self, tables: &[(&str, &str)]) -> io::Result<std::collections::BTreeSet<String>> {
+        let mut projects = std::collections::BTreeSet::new();
+        for (table, column) in tables {
             let mut statement = self.connection.prepare(&format!("SELECT DISTINCT {column} FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'")).map_err(db_error)?;
             for key in statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)? {
-                if let Some(project) = crate::private_io::keyed_by(&key.map_err(db_error)?) { projects.entry(project.to_owned()).or_default(); }
+                projects.extend(crate::private_io::keyed_by(&key.map_err(db_error)?).map(str::to_owned));
             }
         }
         Ok(projects)
@@ -1763,10 +1774,7 @@ impl Journal {
         validate_scope(&record.actor, &record.alias, &record.generation)?;
         let scope = crate::private_io::current().filter(|_| record.package.starts_with("local/"));
         let actor = if scope.is_some() { metadata_actor(&record.actor) } else { record.actor.clone() };
-        let mut index = serde_json::json!({"generation": record.generation});
-        if scope.as_ref().is_some_and(|project| !project.ordinary) {
-            index["in_project"] = 1.into();
-        }
+        let index = serde_json::json!({"generation": record.generation});
         let prior: Option<String> = self
             .connection
             .query_row("SELECT record FROM installations WHERE actor=?1 AND alias=?2", params![actor, record.alias], |row| row.get(0))
@@ -1781,9 +1789,7 @@ impl Journal {
                     if prior == record {
                         return Ok(prior);
                     }
-                    prior.generation != record.generation
-                        || prior.interface != record.interface
-                        || prior.package != record.package
+                    record.replaces(&prior)
                 }
                 Err(error) if private_journal::lacks(&error) => return Err(error),
                 Err(error) => {
@@ -1803,14 +1809,8 @@ impl Journal {
             let scoped_actor = metadata_actor(&record.actor);
             let tx = self.connection.transaction().map_err(db_error)?;
             if changed {
-                for statement in [
-                    "DELETE FROM resolutions WHERE actor=?1 AND preparation IN
-                        (SELECT id FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2)",
-                    "DELETE FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
-                    "DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
-                ] {
-                    tx.execute(statement, params![scoped_actor, record.alias]).map_err(db_error)?;
-                }
+                plans::forget(&tx, &scoped_actor, &record.alias).map_err(db_error)?;
+                tx.execute("DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2", params![scoped_actor, record.alias]).map_err(db_error)?;
             }
             tx.execute(
                 "UPDATE installations SET record=?3 WHERE actor=?1 AND alias=?2",
@@ -1834,10 +1834,8 @@ impl Journal {
         let owned_actor = if installed.package.starts_with("local/") { metadata_actor(actor) } else { actor.to_owned() };
         let actor = owned_actor.as_str();
         let tx = self.connection.transaction().map_err(db_error)?;
+        plans::forget(&tx, actor, alias).map_err(db_error)?;
         for statement in [
-            "DELETE FROM resolutions WHERE actor=?1 AND preparation IN
-                (SELECT id FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2)",
-            "DELETE FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
             "DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
             "DELETE FROM installations WHERE actor=?1 AND alias=?2",
         ] {
@@ -1847,48 +1845,15 @@ impl Journal {
         Ok(Some(installed))
     }
 
-    pub(crate) fn resolution(&self, actor: &str, key: &str) -> io::Result<Option<String>> {
-        self.connection
-            .query_row(
-                "SELECT preparation FROM resolutions WHERE actor=?1 AND key=?2",
-                params![metadata_actor(actor), key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)
+    /// `read` of what planning left for runs outside any project (`plans`).
+    pub(crate) fn planned<T>(&self, read: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> io::Result<T> {
+        read(&self.connection).map_err(db_error)
     }
-    pub(crate) fn bind_resolution(
-        &mut self,
-        actor: &str,
-        key: &str,
-        package: &str,
-        preparation: &str,
-    ) -> io::Result<()> {
-        let scope = crate::private_io::current();
-        let package = private_journal::write(scope.as_ref(), &format!("resolution:{actor}:{key}:package"), package.as_bytes())?;
-        let package = String::from_utf8(package).map_err(db_error)?;
-        recorded(|| self.connection.execute("INSERT OR REPLACE INTO resolutions(actor,key,package,preparation) VALUES(?1,?2,?3,?4)", params![metadata_actor(actor), key, package, preparation]))?;
-        Ok(())
-    }
-    /// Private preparation warnings share this cache with public Hub names, so both the
-    /// private value and its lookup label must stay outside the global plaintext journal.
-    pub(crate) fn named(&self, name: &str) -> io::Result<Option<(String, i64)>> {
-        let name = metadata_name(name);
-        let row: Option<(String, i64)> = self.connection
-            .query_row("SELECT named,read_ms FROM held_names WHERE name=?1", [&name], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional().map_err(db_error)?;
-        row.map(|(body, read_ms)| {
-            let body = private_journal::read_scoped(&format!("named:{name}"), body.as_bytes())?;
-            Ok((String::from_utf8(body).map_err(db_error)?, read_ms))
-        }).transpose()
-    }
-    /// `name` as read now.
-    pub(crate) fn bind_named(&mut self, name: &str, named: &str) -> io::Result<()> {
-        let name = metadata_name(name);
-        let body = private_journal::write(crate::private_io::current().as_ref(), &format!("named:{name}"), named.as_bytes())?;
-        let body = String::from_utf8(body).map_err(db_error)?;
-        recorded(|| self.connection.execute("INSERT OR REPLACE INTO held_names(name,named,read_ms) VALUES(?1,?2,?3)", params![name, body, timestamp()]))?;
-        Ok(())
+    /// `write` there, all of it or nothing.
+    pub(crate) fn plan_with(&mut self, write: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> io::Result<()> {
+        let tx = self.connection.transaction().map_err(db_error)?;
+        write(&tx).map_err(db_error)?;
+        commit(tx)
     }
     /// This machine's catalog: how many times a held name has resolved anew. Held preparations
     /// are kept per catalog.
@@ -2078,11 +2043,6 @@ impl Journal {
         }).transpose()
     }
 
-    pub(crate) fn preparation(&self, actor: &str, id: &str) -> io::Result<Option<Preparation>> {
-        let body: Option<String> = self.connection.query_row("SELECT record FROM preparations WHERE actor=?1 AND id=?2",params![metadata_actor(actor),id],|row|row.get(0)).optional().map_err(db_error)?;
-        body.map(|body| decoded_metadata(&body,&format!("preparation:{actor}:{id}"))).transpose()
-    }
-
     /// Replace `actor`'s warm set with `members` (each one's record, in its order).
     pub(crate) fn replace_warm_set(&mut self, actor: &str, members: &[String]) -> io::Result<()> {
         let owned_actor = metadata_actor(actor);
@@ -2124,75 +2084,6 @@ impl Journal {
             } else {found.push((actor,body));}
         }
         Ok(found)
-    }
-
-    /// Every preparation `actor` bound to `installation`.
-    pub(crate) fn preparations_of(&self, actor: &str, installation: &str) -> io::Result<Vec<Preparation>> {
-        let mut statement = self.connection.prepare("SELECT id,record FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2").map_err(db_error)?;
-        let rows = statement.query_map(params![metadata_actor(actor),installation],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).map_err(db_error)?;
-        let mut found = Vec::new();
-        for row in rows {
-            let (id, body) = row.map_err(db_error)?;
-            match decoded_metadata(&body, &format!("preparation:{actor}:{id}")) {
-                Ok(preparation) => found.push(preparation),
-                Err(error) if private_journal::lacks(&error) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        error = crate::private_io::kind(&error),
-                        "skipping undecodable cached preparation row"
-                    );
-                }
-            }
-        }
-        Ok(found)
-    }
-    pub(crate) fn bind_preparation(&mut self, record: Preparation) -> io::Result<Preparation> {
-        validate_scope(&record.actor, &record.id, &record.installation)?;
-        if self.installation(&record.actor, &record.installation)?.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "Package installation '{}' is not registered on this machine. Retry the run to reinstall it.",
-                    record.installation
-                ),
-            ));
-        }
-        let prior: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT record FROM preparations WHERE actor=?1 AND id=?2",
-                params![metadata_actor(&record.actor), record.id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if let Some(prior) = prior {
-            match decoded_metadata::<Preparation>(
-                &prior,
-                &format!("preparation:{}:{}", record.actor, record.id),
-            ) {
-                Ok(prior) if prior == record => return Ok(prior),
-                Ok(_) => {}
-                Err(error) if private_journal::lacks(&error) => return Err(error),
-                Err(error) => {
-                    tracing::warn!(
-                        error = crate::private_io::kind(&error),
-                        "overwriting undecodable cached preparation row"
-                    );
-                }
-            }
-            let body = encoded_metadata(
-                &record,
-                crate::private_io::current().as_ref(),
-                &format!("preparation:{}:{}", record.actor, record.id),
-                serde_json::json!({"installation": record.installation}),
-            )?;
-            recorded(|| self.connection.execute("UPDATE preparations SET record=?3 WHERE actor=?1 AND id=?2", params![metadata_actor(&record.actor), record.id, body]))?;
-            return Ok(record);
-        }
-        let body=encoded_metadata(&record,crate::private_io::current().as_ref(),&format!("preparation:{}:{}",record.actor,record.id),serde_json::json!({"installation":record.installation}))?;
-        recorded(|| self.connection.execute("INSERT INTO preparations(actor,id,record) VALUES(?1,?2,?3)",params![metadata_actor(&record.actor),record.id,body]))?;
-        Ok(record)
     }
 
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
@@ -2811,13 +2702,15 @@ impl Journal {
         if let Err(error) = self.forget_plans(here) {
             tracing::warn!("an earlier build's plans stay until a start that can clear them: {error}");
         }
+        if let Err(error) = self.forget_projects_plans() {
+            tracing::warn!("what an earlier build kept of projects' plans stays until a start that can clear it: {error}");
+        }
         self.rewrite_owed()
     }
 
     /// The plans of an earlier build and what functions read go: they're made anew, but for a plan that an unfinished run or a warm set
     /// names. Of what the Hub answered to a model's name, only what's of a checkpoint whose header is `here` stays: for any other the
-    /// Hub is asked again anyway. A project's rows stay (`metadata_actor`): their answers are in its own storage, and its runs need them
-    /// without a network.
+    /// Hub is asked again anyway. Projects' rows aren't its own to clear (`forget_projects_plans`).
     fn forget_plans(&mut self, here: impl Fn(&tensorfs::format::ObjectRef) -> bool) -> io::Result<()> {
         #[derive(serde::Deserialize)]
         struct Answered {
@@ -2837,7 +2730,6 @@ impl Journal {
                 tx.execute("DELETE FROM held_names WHERE name=?1", [name]).map_err(db_error)?;
             }
         }
-        // A project's name none (`encoded_metadata`).
         tx.execute_batch("DELETE FROM resolutions WHERE actor NOT LIKE 'local-private:%'; DELETE FROM function_reads; DELETE FROM machine_metadata WHERE key='secure_delete';")
             .map_err(db_error)?;
         commit(tx)?;
@@ -2851,6 +2743,32 @@ impl Journal {
         self.connection.execute("UPDATE machine_metadata SET value='2' WHERE key='journal_format'", []).map_err(db_error)?;
         tracing::info!("an earlier build's plans erased: they're made anew");
         Ok(())
+    }
+
+    /// What an earlier build kept here of projects' plans goes: a run that waits is planned again after a restart (`prepare_again`). So do the
+    /// installations of encrypted projects' own packages, but for a project with an unfinished run, which looks them up. They go as it
+    /// locks, or at a later start.
+    fn forget_projects_plans(&mut self) -> io::Result<()> {
+        let owned: Vec<String> = {
+            let mut statement = self.connection.prepare(&format!("SELECT DISTINCT actor FROM installations WHERE {IN_PROJECT}")).map_err(db_error)?;
+            let rows = statement.query_map([], |row| row.get(0)).map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        let mut unused = vec![];
+        for actor in owned {
+            let project = crate::private_io::keyed_by(&actor).unwrap_or_default();
+            if !self.private_active(project)? { unused.push(actor); }
+        }
+        if unused.is_empty() && self.keyed(&PLANS)?.is_empty() { return Ok(()); }
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        for (table, column) in PLANS {
+            tx.execute(&format!("DELETE FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'"), []).map_err(db_error)?;
+        }
+        for actor in &unused {
+            tx.execute(&format!("DELETE FROM installations WHERE actor=?1 AND {IN_PROJECT}"), [actor]).map_err(db_error)?;
+        }
+        tx.execute("DELETE FROM machine_metadata WHERE key='secure_delete'", []).map_err(db_error)?;
+        commit(tx)
     }
 
     /// A restarted machine holds no preparation. A preparing run it kept the spec of prepares
@@ -4600,7 +4518,7 @@ impl PendingCompletion {
     }
 }
 
-fn validate_scope(actor: &str, request_id: &str, submission_id: &str) -> io::Result<()> {
+pub(crate) fn validate_scope(actor: &str, request_id: &str, submission_id: &str) -> io::Result<()> {
     if [actor, request_id, submission_id]
         .iter()
         .any(|value| value.is_empty() || value.len() > 512)
@@ -4725,9 +4643,11 @@ mod tests {
         journal.bind_installation(Installation { actor: "actor".into(), alias: "held".into(), generation: "a".repeat(32), package: "author/package".into(), ..Default::default() }).unwrap();
         let plan = |journal: &mut Journal, id: &str| {
             let document = format!("a plan of qz7{id}").into_bytes();
-            journal.bind_preparation(Preparation { actor: "actor".into(), id: id.into(), installation: "held".into(), document }).unwrap();
-            journal.bind_resolution("actor", &format!("hub-{id}"), "author/package", id).unwrap();
-            journal.bind_named(&format!("[\"warnings\",\"hub-{id}\"]"), "qz7warning").unwrap();
+            journal.plan_with(|at| {
+                plans::bind(at, &Preparation { actor: "actor".into(), id: id.into(), installation: "held".into(), document })?;
+                plans::bind_resolution(at, "actor", &format!("hub-{id}"), "author/package", id)?;
+                plans::bind_named(at, &format!("[\"warnings\",\"hub-{id}\"]"), "qz7warning")
+            }).unwrap();
         };
         for id in ["run", "over", "warm", "guess"] { plan(&mut journal, id); }
         for id in ["run", "over"] {
@@ -4739,20 +4659,45 @@ mod tests {
         journal.replace_warm_set("actor", &[serde_json::json!({ "installation": "held", "preparation": "warm" }).to_string()]).unwrap();
         for header in ["here", "gone"] {
             let answer = serde_json::json!({ "lane": format!("qz7{header}"), "header": ObjectRef::of(header.as_bytes()) }).to_string();
-            journal.bind_named(&format!("[\"resolve-v2\",\"{header}\"]"), &answer).unwrap();
+            journal.plan_with(|at| plans::bind_named(at, &format!("[\"resolve-v2\",\"{header}\"]"), &answer)).unwrap();
         }
         journal.connection.execute("INSERT INTO held_names(name,named,read_ms) VALUES('local-private:4:film:1f','qz7pointer',0)", []).unwrap();
         journal.record_reads("author/package/draw", &[FunctionRead { checkpoint: "sha256:2".into(), model: "author/qz7model".into(), components: vec![], bytes: 1 }]).unwrap();
         journal.connection.execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
-        let plans = |journal: &Journal| journal.preparations_of("actor", "held").unwrap().into_iter().map(|plan| plan.id).collect::<std::collections::BTreeSet<_>>();
+        let ids = |journal: &Journal| journal.planned(|at| plans::all(at, "actor", "held")).unwrap().into_iter().map(|plan| plan.id).collect::<std::collections::BTreeSet<_>>();
         journal.forget_lists(|header| *header == ObjectRef::of(b"here")).unwrap();
-        assert_eq!(plans(&journal), ["run", "warm"].map(String::from).into());
-        assert_eq!((journal.resolution("actor", "hub-run").unwrap(), journal.function_reads().unwrap()), (None, vec![]));
-        for gone in ["qz7over", "qz7guess", "qz7warning", "qz7model", "qz7gone"] { assert!(!holds(dir.path(), gone), "{gone}"); }
-        for kept in ["qz7warm", "qz7here", "qz7pointer"] { assert!(holds(dir.path(), kept), "{kept}"); }
+        assert_eq!(ids(&journal), ["run", "warm"].map(String::from).into());
+        let resolved = journal.planned(|at| plans::resolution(at, "actor", "hub-run")).unwrap();
+        assert_eq!((resolved, journal.function_reads().unwrap()), (None, vec![]));
+        for gone in ["qz7over", "qz7guess", "qz7warning", "qz7model", "qz7gone", "qz7pointer"] { assert!(!holds(dir.path(), gone), "{gone}"); }
+        for kept in ["qz7warm", "qz7here"] { assert!(holds(dir.path(), kept), "{kept}"); }
         plan(&mut journal, "guess");
         journal.forget_lists(|_| true).unwrap();
-        assert_eq!(plans(&journal).len(), 3);
+        assert_eq!(ids(&journal).len(), 3);
+    }
+
+    /// Encrypted projects' own packages that an earlier build installed here go at a start, but for a project with an unfinished run.
+    #[test]
+    fn an_earlier_builds_own_packages_go_unless_a_run_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        journal.bind_installation(Installation { actor: "actor".into(), alias: "everybodys".into(), generation: "a".repeat(32), package: "author/package".into(), ..Default::default() }).unwrap();
+        for project in ["going", "without"] {
+            let record = serde_json::json!({ "in_project": project, "package": "local/own" }).to_string();
+            journal.connection.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", params![format!("local-private:{}:{project}:actor", project.len()), project, record]).unwrap();
+        }
+        let run = Accepting { id: "run", digest: "sha256:1", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap();
+        journal.connection.execute("UPDATE executions SET invocation=json_set(invocation,'$.local_private',json('{\"project_id\":\"going\"}'))", []).unwrap();
+        let left = |journal: &mut Journal| -> Vec<String> {
+            journal.forget_projects_plans().unwrap();
+            let mut statement = journal.connection.prepare("SELECT alias FROM installations ORDER BY alias").unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(left(&mut journal), ["everybodys", "going"]);
+        journal.connection.execute("UPDATE executions SET state='failed'", []).unwrap();
+        assert_eq!(left(&mut journal), ["everybodys"]);
     }
 
     /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
@@ -4798,7 +4743,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_preparation_upserts_cleanly_across_upgrades() {
+    fn a_plan_bound_again_replaces_the_one_before() {
         use crate::gpu_service::{Plan, PlanSlot, PlanSource};
         use executor_api::Binding;
         use std::collections::BTreeMap;
@@ -4864,7 +4809,11 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&initial_plan).unwrap(),
         };
-        journal.bind_preparation(initial_prep).unwrap();
+        let mut bind = |plan: Preparation| {
+            journal.plan_with(|at| plans::bind(at, &plan)).unwrap();
+            journal.planned(|at| plans::plan(at, "actor-1", &plan.id)).unwrap().unwrap()
+        };
+        bind(initial_prep);
 
         // 2. Subsequent `cozy machine update --strassen` binary swap succeeds cleanly.
         let swapped_plan = make_plan(
@@ -4879,9 +4828,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&swapped_plan).unwrap(),
         };
-        let bound_swapped = journal
-            .bind_preparation(swapped_prep)
-            .expect("strassen binary path swap must not trigger BindingConflict");
+        let bound_swapped = bind(swapped_prep);
         let restored_swapped = Plan::of(&bound_swapped).unwrap();
         assert_eq!(
             restored_swapped.executor_binary.as_deref(),
@@ -4908,9 +4855,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&upgraded_plan).unwrap(),
         };
-        let bound_none = journal
-            .bind_preparation(upgraded_prep)
-            .expect("executor_binary and runtime-field upgrade must not trigger BindingConflict");
+        let bound_none = bind(upgraded_prep);
         assert_eq!(Plan::of(&bound_none).unwrap().executor_binary, None);
 
         // And upgrading back from `None` -> `Some(...)` also succeeds cleanly.
@@ -4926,9 +4871,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&back_to_some).unwrap(),
         };
-        let bound_back = journal
-            .bind_preparation(back_prep)
-            .expect("None -> Some executor_binary upgrade must not trigger BindingConflict");
+        let bound_back = bind(back_prep);
         assert_eq!(
             Plan::of(&bound_back).unwrap().executor_binary.as_deref(),
             Some("/usr/local/bin/cozy:multi_call")
@@ -4948,9 +4891,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&updated_plan).unwrap(),
         };
-        let bound_updated = journal
-            .bind_preparation(updated_prep)
-            .expect("bind_preparation must upsert cleanly instead of failing with BindingConflict");
+        let bound_updated = bind(updated_prep);
         let restored_updated = Plan::of(&bound_updated).unwrap();
         assert_eq!(restored_updated.entrypoint, "different_entrypoint");
         assert_eq!(restored_updated.slots[0].binding.snapshot, "sha256:different-weights");
@@ -5003,16 +4944,17 @@ mod tests {
             unbound: BTreeMap::new(),
             degree: 1,
         };
+        let prepared = Preparation {
+            actor: "actor-1".into(),
+            id: old_plan.id.clone(),
+            installation: alias.into(),
+            document: serde_json::to_vec(&old_plan).unwrap(),
+        };
         journal
-            .bind_preparation(Preparation {
-                actor: "actor-1".into(),
-                id: old_plan.id.clone(),
-                installation: alias.into(),
-                document: serde_json::to_vec(&old_plan).unwrap(),
+            .plan_with(|at| {
+                plans::bind(at, &prepared)?;
+                plans::bind_resolution(at, "actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
             })
-            .unwrap();
-        journal
-            .bind_resolution("actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
             .unwrap();
 
         // Engine upgrade updates the embedded built-in card interface & generation under the same alias.
@@ -5035,8 +4977,8 @@ mod tests {
             Some(upgraded)
         );
         // Stale preparation and cached resolution for the superseded generation must be cleared.
-        assert!(journal.preparation("actor-1", "plan-fir-v1").unwrap().is_none());
-        assert!(journal.resolution("actor-1", "res-key-fir").unwrap().is_none());
+        assert!(journal.planned(|at| plans::plan(at, "actor-1", "plan-fir-v1")).unwrap().is_none());
+        assert!(journal.planned(|at| plans::resolution(at, "actor-1", "res-key-fir")).unwrap().is_none());
 
         // Rebinding the alias (e.g. after a rename/upgrade) also upserts cleanly and clears stale rows.
         let replaced = Installation {

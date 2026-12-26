@@ -319,3 +319,34 @@ async fn an_answer_goes_in_time_though_nothing_else_happens() {
     tokio::time::timeout(Duration::from_secs(20), ends).await.expect("it's kept");
     assert!(!operation.available.load(Ordering::Acquire));
 }
+
+/// cl-1755: a run waits in a project that was locked as Calcifer started. The unlock takes it up, though nobody asks for the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlock_takes_up_the_projects_runs() {
+    use crate::{project::vault::locking_tests, store::RunJournal as _};
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let api = locking_tests::make_api(home.path());
+    let vault = locking_tests::open_test_vault(&api, home.path(), "film", "one");
+    locking_tests::clocks_off(&vault.root);
+    let run = crate::store::NewRun {
+        project: Some(vault.id.clone()), id: crate::RunId::mint([7; 12]), kind: ::api::calcifer::Kind::Call, target: "qwen4/ask".into(), hub: None,
+        machine: None, pinned: false, spec: Default::default(), out_dir: crate::project::landing(&vault.root), warnings: vec![], inputs: vec![],
+        wants: Some("new:rtx-4090".into()), agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+    };
+    crate::store::RunStore::Project(api.projects.store(&api, &vault.id).await.unwrap()).submit("run", "d", run).unwrap();
+    api.calcifer.retire_project(&vault.id);
+    let project = crate::project::vault::view(&vault.root).unwrap().join(crate::project::db::DB);
+    let state = || rusqlite::Connection::open(&project).unwrap().query_row("SELECT state FROM runs", [], |row| row.get::<_, String>(0)).unwrap();
+    assert_eq!(state(), "queued");
+
+    let lease: crate::api::MutationLease = Arc::new((Arc::new(tokio::sync::RwLock::new(false)).read_owned().await, None));
+    let (named, operation) = (vault.root.to_str().unwrap().to_owned(), "p3_an_unlock_takes_up".to_owned());
+    let body = Bytes::from(serde_json::to_vec(&VaultAsk { action: "unlock".into(), ..ask("one") }).unwrap());
+    write(State(api.clone()), Path((named, operation.clone())), Extension(lease), Ok(body)).await.map_err(|why| why.0).unwrap();
+    let mut said = OPERATIONS.lock().unwrap()[&operation].events.subscribe();
+    let ended = said.wait_for(terminal).await.unwrap().clone();
+    assert!(matches!(ended, VaultEvent::Completed { .. }), "{}", serde_json::to_string(&ended).unwrap());
+    // Taken up, it ends: there's no rental to be had here.
+    crate::project::vault::start_tests::until("taken up", || state() == "settled").await;
+}
