@@ -12,7 +12,7 @@ for turn in range(int(os.environ.get("TURNS", 3))):
         for _ in range(150):
             if (state := p.vault()).get("state") == "locked": break
             time.sleep(.5)
-        check(f"{tag}: it locks", q.code == 0 and state.get("state") == "locked", (q.code, state.get("state"))); say(f"{tag}: {state.get('state')} {time.time() - t:.1f} s after it was asked; its files can be read there: {root.exists() and os.access(root / 'project.db', os.R_OK)}")
+        check(f"{tag}: it locks", q.code == 0 and state.get("state") == "locked", (q.code, state.get("state"))); say(f"{tag}: {state.get('state')} {time.time() - t:.1f} s after it was asked; its files can be read there: {os.access(root / 'project.db', os.R_OK)}")
         pid = h.pid(); ticks = lambda: int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[11]); a = ticks(); time.sleep(1); say(f"{tag}: in a second Calcifer works {ticks() - a} ticks of 100"); disk.set([]); time.sleep(3)
         if p.vault().get("state") != "locked": say(f"{tag}: locked on the sound disk:", p.lock().code)
         u = p.unlock(); check(f"{tag}: it opens again", u.code == 0, u); have = p.cozy("get", "--json").out; check(f"{tag}: what was saved is there", '"before"' in have, have[-300:])
