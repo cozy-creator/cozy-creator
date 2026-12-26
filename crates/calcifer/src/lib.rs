@@ -5201,3 +5201,8 @@ mod tests {
     // `pod_capability_gates_legacy_card_projection` removed in `cr-405` Wave 3 (Owner decision
     // 2026-12-18: hard-cut pre-`xs-247` `cozy.package.interface/1` card projection; all pods speak `cozy.package/1`).
 }
+
+#[doc(hidden)]
+pub(crate) fn trace(said: String) {
+    eprintln!("LINE {:?} {:?} {said}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 10_000_000, std::thread::current().id());
+}

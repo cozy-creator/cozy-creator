@@ -286,6 +286,7 @@ async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &
 
 /// `message` isn't asked by itself any more, unless it was changed since.
 fn holds(project: &Project, message: &Message, failure: Option<Error>) -> Result<(), Error> {
+    crate::trace(format!("holds {} after {:?}: {failure:?}; versions {:?}", message.key, message.after, project.folder.lock().map(|lock| lock.assets.values().flat_map(|held| held.versions.iter()).map(|version| (version.id.clone(), version.number, version.failure.clone(), version.turn.as_ref().map(|turn| turn.ended.clone()))).collect::<Vec<_>>()).ok()));
     project.folder.update_walk(|walk| walk.walk.messages.iter_mut().filter(|held| *held == message).for_each(|held| held.holds(failure.clone())))?;
     crate::events::project_settled(&project.folder.dir);
     Ok(())

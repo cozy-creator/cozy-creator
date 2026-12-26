@@ -330,9 +330,11 @@ impl Chat {
 
     /// As its process ends: nothing of it goes on, or it would send and cancel runs beside the one that starts after it.
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
+        crate::trace(format!("down of api {}", Arc::as_ptr(&self.api) as usize % 100_000));
         self.answering.abort();
         self.api.down().await.unwrap();
-        let _ = tokio::task::block_in_place(|| super::stop(&self.api, &self.project));
+        crate::trace(format!("stop: {:?}", tokio::task::block_in_place(|| super::stop(&self.api, &self.project)).map_err(|e| e.code)));
+        crate::trace("is down".into());
         (self.root, self.model)
     }
 }

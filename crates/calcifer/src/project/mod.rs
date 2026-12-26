@@ -1574,6 +1574,7 @@ fn carry_on(api: &Arc<Api>, store: &journal::ProjectStore, walking: &mut bool) -
         return Ok(());
     }
     let project = store.project();
+    crate::trace(format!("api {} carries on {:?}", Arc::as_ptr(api) as usize % 100_000, project.folder.walk_now().map(|walk| (walk.walk.asks.iter().map(|ask| (ask.id.clone(), ask.takes.len(), ask.sent.clone())).collect::<Vec<_>>(), walk.pending.iter().map(|(key, pending)| (key.clone(), pending.run)).collect::<Vec<_>>())).ok()));
     owe_unsent(store)?;
     *project.walker.lock().expect("walker lock") = Walker::default();
     if project.folder.lock()?.owes() {
@@ -5506,6 +5507,7 @@ impl Walk {
 
     /// A render has nothing more that can go: each cut it ends on is said, and it is done.
     async fn finish(&self, id: &str) -> Result<(), Error> {
+        crate::trace(format!("api {} finish of ask {id}; walk {:?}", std::sync::Arc::as_ptr(&self.host.api()) as usize % 100_000, self.folder().walk_now().map(|walk| (walk.walk.asks.iter().map(|ask| (ask.id.clone(), ask.takes.len(), ask.sent.clone())).collect::<Vec<_>>(), walk.pending.iter().map(|(key, pending)| (key.clone(), pending.run)).collect::<Vec<_>>())).ok()));
         {
             let walker = self.project.walker.lock().expect("walker lock");
             let open: Vec<&str> = walker.graph.open_jobs().into_iter().map(|job| &walker.graph.jobs[job]).filter(|job| job.ask == id).map(|job| job.asset.as_str()).collect();
@@ -7881,6 +7883,7 @@ impl Walk {
         let mut stopped = false;
         self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
+                crate::trace(format!("api {} notes {key} as sent, ask {}", std::sync::Arc::as_ptr(&self.host.api()) as usize % 100_000, pending.ask));
                 pending.asset = self.called(&job, &name);
                 pending.take.iter_mut().for_each(|take| take.asset.clone_from(&pending.asset));
                 walk.pending.insert(key.into(), pending.clone());
@@ -7909,6 +7912,7 @@ impl Walk {
         let run = match sent {
             Ok(run) => run,
             Err(error) => {
+                crate::trace(format!("api {} send of {key} failed: {} {}", std::sync::Arc::as_ptr(&self.host.api()) as usize % 100_000, error.code, error.message));
                 self.folder().update_walk(|walk| {
                     walk.pending.remove(key);
                 })?;
@@ -7922,6 +7926,7 @@ impl Walk {
             // Canceled while its run was being made (`stop_jobs`): it ends at its machine, and nothing of it lands.
             false => stopped = true,
         })?;
+        crate::trace(format!("api {} sent {key}: run {} stopped {stopped} status {:?} reason {:?}", std::sync::Arc::as_ptr(&self.host.api()) as usize % 100_000, run.number, run.status, run.reason));
         if stopped {
             self.host.api().calcifer.cancel(&run.id).map_err(|e| Error::new(Kind::Internal, "run_cancel", e.to_string()))?;
             return Ok(());
@@ -8046,6 +8051,7 @@ impl Walk {
         }
         .await;
         let mut removed = None;
+        crate::trace(format!("api {} followed {key}: {:?}", std::sync::Arc::as_ptr(&self.host.api()) as usize % 100_000, landed.as_ref().map(|landed| landed.as_ref().map(|(id, _)| id.clone())).map_err(|e| (e.code.clone(), e.message.clone()))));
         let landed = match self.folder().update_walk(|walk| removed = walk.pending.remove(&key)) {
             Ok(()) => Ok(landed),
             Err(error) => Err(error),
@@ -8149,6 +8155,7 @@ impl Walk {
         let folder = self.folder();
         let Some(mut pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
         let name = pending.asset.clone();
+        crate::trace(format!("land {key}: run {} {:?} {:?} machine {:?} started {:?}", run.number, run.status, run.reason, run.machine, run.started_at_ms));
         // Nothing lands under a name that's gone: a later asset of that name would inherit it.
         if self.gone(&name) {
             self.deleted(pending.job_of(key), &name);

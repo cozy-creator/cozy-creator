@@ -832,12 +832,14 @@ impl WalkFile {
     pub(crate) fn sent_as(&mut self, key: &str, number: u64) {
         let Some(pending) = self.pending.get_mut(key) else { return };
         pending.run = number;
+        crate::trace(format!("sent_as {} run {number}", &key[..20.min(key.len())]));
         self.walk.runs.insert(number, None);
     }
 
     /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
     pub(crate) fn owe_again(&mut self, key: &str) {
         let Some(pending) = self.pending.remove(key) else { return };
+        crate::trace(format!("owe_again {} ask {} there {} take {} stopped {}", &key[..20.min(key.len())], pending.ask, self.walk.asks.iter().any(|ask| ask.id == pending.ask), pending.take.is_some(), pending.stopped));
         if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
             ask.sent.remove(&name_key(&pending.asset));
             ask.takes.push(Take { asset: pending.asset, ..*take });
