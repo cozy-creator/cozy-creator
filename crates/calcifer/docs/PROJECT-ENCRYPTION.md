@@ -66,12 +66,13 @@ while locked when you need a ciphertext backup.
 
 ## What the system and other programs keep
 
-Cozy can't prevent these. With the whole disk encrypted (LUKS, FileVault, BitLocker), none of them can be read while the computer is off.
+Cozy doesn't prevent these. With the whole disk encrypted (LUKS, FileVault, BitLocker), none of them can be read while the computer is off.
 
 - **A shell's history** keeps each command as you typed it, with the prompt in it. Put the prompt into a file in the unlocked project instead and name the file: `cozy run minimax-h3/generate --input shot.yaml`. Or write it into a box on the page.
 - **A file manager or viewer** can keep thumbnails, names and a list of recent files of its own for what you open in the unlocked project.
-- **Swap and hibernation** write the memory of running programs to the disk.
+- **Swap, hibernation and sleep:** swap and hibernation write the memory of running programs to the disk (macOS encrypts its swap), and when the computer goes to sleep, NVIDIA's driver can save the card's memory to a file.
 - **A deleted original:** after `cozy vault encrypt`, special tools can still read the unencrypted files until the disk reuses their space. A normal browser window in which the project was open before keeps pictures in its cache: clear that browser's cache and its data for Cozy.
+- **A computer you joined** may keep what it has of runs it made before the project was encrypted.
 
 ## Turning encryption off
 
