@@ -807,6 +807,118 @@ pub fn preserve_unchanged_rgba8_masked(
     Ok((output_rgba, kept))
 }
 
+/// Puts the original back into its place on a picture painted around it (cr-629). `canvas` holds the source at its place, `mask` is 255 on
+/// the added sides. The whole painted picture first gets the original's colour: mean and spread of each channel, measured where both exist.
+/// What still differs along the source's edge runs out over the added sides, so that no step shows. Without `paste` the colour is all.
+/// Pixels of the original that aren't opaque stay as painted.
+pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8], paste: bool) -> Result<()> {
+    const BLOCK: usize = 32;
+    const SOFT_EDGE: usize = 16;
+    /// A larger difference is another shape, not another colour.
+    const COLOUR: f32 = 24.0;
+    validate_source_image(canvas)?;
+    let (width, height, channels) = (canvas.width, canvas.height, canvas.channels);
+    if mask.len() != width * height || painted.len() != mask.len() * 4 {
+        return Err(MediaError::Geometry(format!(
+            "paste_original: {width}x{height} canvas, {} mask and {} RGBA bytes",
+            mask.len(),
+            painted.len()
+        )));
+    }
+    let (Some(first), Some(last)) = (mask.iter().position(|&m| m < 255), mask.iter().rposition(|&m| m < 255)) else {
+        return Ok(());
+    };
+    let (x0, y0, x1, y1) = (first % width, first / width, last % width + 1, last / width + 1);
+    let original = |i: usize| -> Option<[f32; 3]> {
+        let px = &canvas.pixels[i * channels..][..channels];
+        (channels == 3 || px[3] == 255).then(|| [0, 1, 2].map(|c| f32::from(px[c])))
+    };
+    let inside = || (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (x, y)));
+
+    let (mut count, mut sums) = (0.0_f64, [[0.0_f64; 4]; 3]);
+    for (x, y) in inside() {
+        let i = y * width + x;
+        let Some(o) = original(i) else { continue };
+        count += 1.0;
+        for c in 0..3 {
+            let (p, o) = (f64::from(painted[i * 4 + c]), f64::from(o[c]));
+            for (sum, v) in sums[c].iter_mut().zip([p, p * p, o, o * o]) {
+                *sum += v;
+            }
+        }
+    }
+    if count == 0.0 {
+        return Ok(());
+    }
+    let tables: [[u8; 256]; 3] = std::array::from_fn(|c| {
+        let [p, pp, o, oo] = sums[c].map(|s| s / count);
+        let gain = ((oo - o * o + 1.0) / (pp - p * p + 1.0)).max(0.0).sqrt().clamp(0.8, 1.25);
+        std::array::from_fn(|v| (gain * (v as f64 - p) + o).round().clamp(0.0, 255.0) as u8)
+    });
+    for px in painted.as_chunks_mut::<4>().0 {
+        for c in 0..3 {
+            px[c] = tables[c][usize::from(px[c])];
+        }
+    }
+    if !paste {
+        return Ok(());
+    }
+
+    let (cols, rows) = ((x1 - x0).div_ceil(BLOCK), (y1 - y0).div_ceil(BLOCK));
+    let mut left = vec![[(0.0_f32, 0.0_f32); 3]; cols * rows];
+    for (x, y) in inside() {
+        let i = y * width + x;
+        let Some(o) = original(i) else { continue };
+        for c in 0..3 {
+            let d = o[c] - f32::from(painted[i * 4 + c]);
+            if d.abs() < COLOUR {
+                let sum = &mut left[(y - y0) / BLOCK * cols + (x - x0) / BLOCK][c];
+                *sum = (sum.0 + d, sum.1 + 1.0);
+            }
+        }
+    }
+    let left: Vec<[f32; 3]> = left.iter().map(|b| b.map(|(sum, n)| sum / n.max(1.0))).collect();
+    // The two blocks around a place inside the source and the second one's weight.
+    let between = |at: usize, n: usize| {
+        let f = ((at as f32 + 0.5) / BLOCK as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        (f as usize, (f as usize + 1).min(n - 1), f.fract())
+    };
+    // How far outside the source, as a part of that side; and how far inside its open edges.
+    let beyond = |at: usize, lo: usize, hi: usize, end: usize| match at {
+        _ if at < lo => (lo - at) as f32 / lo as f32,
+        _ if at >= hi => (at + 1 - hi) as f32 / (end - hi) as f32,
+        _ => 0.0,
+    };
+    let depth = |at: usize, lo: usize, hi: usize, end: usize| {
+        let soft = SOFT_EDGE.min((hi - lo) / 4).max(1) as f32;
+        let from = |open: bool, d: usize| if open { ((d as f32 + 0.5) / soft).min(1.0) } else { 1.0 };
+        from(lo > 0, at - lo).min(from(hi < end, hi - 1 - at))
+    };
+    for y in 0..height {
+        let (r0, r1, fy) = between(y.clamp(y0, y1 - 1) - y0, rows);
+        let (out_y, in_y) = (beyond(y, y0, y1, height), (y0..y1).contains(&y));
+        for x in 0..width {
+            let i = y * width + x;
+            let px = &mut painted[i * 4..i * 4 + 4];
+            let source = if in_y && (x0..x1).contains(&x) { original(i) } else { None };
+            let keep = if source.is_some() { depth(x, x0, x1, width).min(depth(y, y0, y1, height)) } else { 0.0 };
+            px[3] = (f32::from(px[3]) + keep * f32::from(255 - px[3])).round() as u8;
+            if keep >= 1.0 {
+                px[..3].copy_from_slice(&canvas.pixels[i * channels..][..3]);
+                continue;
+            }
+            let (c0, c1, fx) = between(x.clamp(x0, x1 - 1) - x0, cols);
+            let fade = (1.0 - beyond(x, x0, x1, width)) * (1.0 - out_y);
+            for c in 0..3 {
+                let row = |r: usize| left[r * cols + c0][c] * (1.0 - fx) + left[r * cols + c1][c] * fx;
+                let p = f32::from(px[c]) + fade * (row(r0) * (1.0 - fy) + row(r1) * fy);
+                px[c] = (p + source.map_or(0.0, |o| keep * (o[c] - p))).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Image Resampling, Warping, Blur, Lab & Edge Correlation Helpers
 // ============================================================================
@@ -1606,6 +1718,43 @@ impl Fft2dPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall that gets lighter from left to right with a dark bar across it, painted warmer than it is, and more so on the left (cr-629).
+    #[test]
+    fn the_original_returns_into_the_painted_picture_without_a_step() {
+        let (w, h, x0, x1) = (640usize, 256usize, 160usize, 480usize);
+        let truth = |x: usize, y: usize, c: usize| {
+            let wall = 90.0 + x as f32 * 0.1 + (y * 7 % 5) as f32;
+            if (100..130).contains(&y) { 40.0 + c as f32 * 5.0 } else { wall }
+        };
+        let warm = |v: f32, x: usize, c: usize| v * 1.1 + [9.0, 0.0, -9.0][c] + 6.0 * (1.0 - x as f32 / w as f32);
+        let (mut canvas, mut painted, mut mask) = (Vec::new(), Vec::new(), Vec::new());
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (x0..x1).contains(&x);
+                canvas.extend((0..3).map(|c| if inside { truth(x, y, c).round() as u8 } else { 0 }));
+                painted.extend((0..3).map(|c| warm(truth(x, y, c), x, c).round() as u8).chain([255]));
+                mask.push(if inside { 0 } else { 255u8 });
+            }
+        }
+        let canvas = SourceImage::rgb8(w, h, canvas).unwrap();
+        let off = |painted: &[u8], x: usize| {
+            let sum: f32 = (0..h).flat_map(|y| (0..3).map(move |c| (y, c))).map(|(y, c)| f32::from(painted[(y * w + x) * 4 + c]) - truth(x, y, c)).sum();
+            (sum / (3 * h) as f32).abs()
+        };
+        let mut coloured = painted.clone();
+        paste_original_rgba8(&mut coloured, &canvas, &mask, false).unwrap();
+        paste_original_rgba8(&mut painted, &canvas, &mask, true).unwrap();
+        for y in 0..h {
+            for x in x0 + 16..x1 - 16 {
+                assert_eq!(painted[(y * w + x) * 4..][..3], canvas.pixels[(y * w + x) * 3..][..3], "{x},{y}");
+            }
+        }
+        for x in [x0 - 1, x0, x1 - 1, x1] {
+            assert!(off(&painted, x) < 0.8, "a step of {} at {x}", off(&painted, x));
+        }
+        assert!(off(&painted, 4) < 3.0 && off(&coloured, 4) < 3.0 && off(&coloured, w / 2) < 1.0);
+    }
 
     fn synthetic_textured_picture(w: usize, h: usize) -> SourceImage {
         let mut pixels = Vec::with_capacity(w * h * 3);

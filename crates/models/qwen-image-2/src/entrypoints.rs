@@ -22,8 +22,8 @@ use strassen_components::vae::{
     qwen_image_vae_encode_packed_on_request,
 };
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
-    is_blank_edit_prompt, is_pure_outpaint,
+    EditFrame, OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_pure_outpaint,
+    settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
@@ -70,12 +70,8 @@ const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
-/// Empirically proven Qwen-Image 2.1 outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// opaque `White` padded canvas dominates all 4 geometries (`SSIM=0.86/0.88/0.61/0.86`, zero bars,
-/// zero poster-frame hallucination, zero smear blobs) paired with post-decode `PixelPaste`.
-pub const QWEN2_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::White,
-};
+/// White beside the source, which the model paints over in all four geometries tried, with the original pasted back (`cl-1463`).
+pub const QWEN2_OUTPAINT_FILL: OutpaintFill = OutpaintFill::White;
 pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     aspect_grid: QWEN2_SIZE_MULTIPLE,
@@ -1019,7 +1015,7 @@ async fn run_qwen2_entrypoint<'r>(
                 op_prefix: "qwen_image_2",
                 vae_in_channels: vae_cfg.in_channels,
                 patch_px: vae_scale,
-                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_fill: QWEN2_OUTPAINT_FILL,
                 outpaint_blend: if interior_preserve {
                     QWEN2_OUTPAINT_BLEND
                 } else {
@@ -1363,28 +1359,15 @@ fn build_qwen2_layout(
         Some(orig) => renumber_promoted_angle_ref_labels(&prompt_text, orig, prompt_ref_count),
         None => prompt_text,
     };
-    let effective_prompt = if upscale_source_prepended {
+    let mut effective_prompt = if upscale_source_prepended {
         let extra = references.len() - 1;
         upscale_request(&shift_angle_ref_labels(&renumbered, extra), extra > 0)
     } else {
         renumbered
     };
 
-    let interior_preserve =
-        !f.upscale && is_pure_outpaint(f.edit_frame, &effective_prompt, references.len());
-    if interior_preserve {
-        // Carry the resolved Workflow (1) pure-outpaint decision into `layout.edit_frame` so
-        // filling a blank prompt below never flips `is_pure_outpaint` back to `false` at run time.
-        f.edit_frame = f.edit_frame.map(|ef| ef.with_preserve_interior(true));
-    }
-    // When the user leaves the prompt blank (empty or bare `<image1>` tag from Canvas) on a
-    // Workflow (1) pure outpaint, `OutpaintFill::White` needs an explicit continuation prompt so
-    // Qwen-Image 2.1 extends the scene instead of keeping the padded border margins blank.
-    let effective_prompt = if interior_preserve && is_blank_edit_prompt(&effective_prompt) {
-        "Extend <image1> naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged.".to_owned()
-    } else {
-        effective_prompt
-    };
+    let interior_preserve = !f.upscale
+        && settle_pure_outpaint(&mut f.edit_frame, &mut effective_prompt, references.len(), "<image1>");
     let planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "Qwen-Image 2.1", ref_id_prefix: "qwen2_ref", init_id_prefix: "qwen2_init",
@@ -2984,7 +2967,7 @@ mod tests {
                 op_prefix: "qwen_image_2",
                 vae_in_channels: 4,
                 patch_px: QWEN2_VAE_SCALE_FACTOR,
-                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_fill: QWEN2_OUTPAINT_FILL,
                 outpaint_blend: OutpaintBlendMode::None,
                 allow_outpaint_padding: false,
                 allow_pixel_preserve: false,
@@ -3047,7 +3030,7 @@ mod tests {
                 op_prefix: "qwen_image_2",
                 vae_in_channels: 4,
                 patch_px: QWEN2_VAE_SCALE_FACTOR,
-                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_fill: QWEN2_OUTPAINT_FILL,
                 outpaint_blend: QWEN2_OUTPAINT_BLEND,
                 allow_outpaint_padding: true,
                 allow_pixel_preserve: true,
@@ -3114,7 +3097,7 @@ mod tests {
             assert_eq!(hints_blank.features.get("edit_preserve"), Some(&json!(true)));
             let layout_blank = hints_blank.prepared_state::<Qwen2ResolvedLayout>().unwrap();
             assert!(layout_blank.edit_frame.is_some_and(|ef| ef.preserve_interior));
-            assert!(!is_blank_edit_prompt(&layout_blank.effective_prompt));
+            assert!(layout_blank.effective_prompt.starts_with("Extend <image1> naturally"));
             assert!(is_pure_outpaint(
                 layout_blank.edit_frame,
                 &layout_blank.effective_prompt,

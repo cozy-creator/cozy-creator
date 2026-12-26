@@ -209,7 +209,7 @@ pub fn frame_position_grid(
 
 /// Compute continuous FP64 `(h, w)` RoPE coordinates for a sub-rectangle `(patch_row_off,
 /// patch_col_off, ref_lat_h, ref_lat_w)` embedded inside a target canvas `(target_lat_h,
-/// target_lat_w)` (used by [`strassen_media::edit_frame::OutpaintStrategy::UnpaddedShiftedRope`]).
+/// target_lat_w)`.
 pub fn subrect_frame_position_grid(
     ref_latent_h: u32,
     ref_latent_w: u32,

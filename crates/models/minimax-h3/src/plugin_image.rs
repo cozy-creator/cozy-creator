@@ -17,9 +17,9 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
+    EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect,
+    resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -60,13 +60,9 @@ const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
 const H3_IMAGE_META_RESOURCE_KEY: &str = "minimax_h3_image:session_meta";
 const MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN: &str = "minimax-h3-image.i2i-noise-stream/1:";
 
-/// Empirically proven MiniMax-H3-Image outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// `EdgeSmear` is the only conditioning mode that succeeded across all 4 geometries (including
-/// 4-sided zoom-out where `White`/`NeutralGray`/`Unpadded*` collapsed to close-up), paired with
-/// `LatentEarly` to eliminate window/backdrop pixel-paste seams (`seam_ratio < 1.0`).
-pub const H3_IMAGE_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::EdgeSmear,
-};
+/// What the model sees beside the source. It repeats it as stripes in some pictures; with the source alone, as FLUX.3 Klein gets it, a
+/// straight line may continue with a step (cr-637).
+pub const H3_IMAGE_OUTPAINT_FILL: OutpaintFill = OutpaintFill::EdgeSmear;
 pub const H3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
 
 pub const MINIMAX_H3_IMAGE_PARALLEL_DEGREES: &[usize] =
@@ -361,7 +357,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
             let (mask, overlap) = apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
-                H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+                H3_IMAGE_OUTPAINT_FILL,
                 interior_preserve,
             )?;
             (Some((tw, th)), mask, overlap)
@@ -708,7 +704,7 @@ fn prepare_h3_image_generate(
         input.prompt.clone(), input.aspect_ratio.clone(), input.megapixels, input.seed, input.edit_frame.clone(),
     )?;
     let refs = std::mem::take(&mut req.references);
-    let edit_preserve = is_pure_outpaint(req.edit_frame, &req.prompt, refs.len())
+    let edit_preserve = settle_pure_outpaint(&mut req.edit_frame, &mut req.prompt, refs.len(), "<Picture 1>")
         || (refs.is_empty()
             && req.edit_frame.is_some_and(|ef| {
                 ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt))
@@ -1105,7 +1101,7 @@ mod tests {
             256,
             256,
             H3_IMAGE_GRID,
-            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            H3_IMAGE_OUTPAINT_FILL,
             false,
         )
         .unwrap();
@@ -1151,7 +1147,7 @@ mod tests {
             256,
             256,
             H3_IMAGE_GRID,
-            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            H3_IMAGE_OUTPAINT_FILL,
             true,
         )
         .unwrap();

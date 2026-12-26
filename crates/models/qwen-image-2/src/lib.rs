@@ -467,7 +467,7 @@ fn build_qwen2_rope_coords_f32(
 }
 
 /// Build 3-axis centered integer M-RoPE IDs with optional per-block `(h_offset, w_offset)`
-/// spatial shifts (used by [`OutpaintStrategy::UnpaddedShiftedRope`]).
+/// spatial shifts.
 pub fn build_qwen2_rope_ids_with_offsets(
     img_shapes: &[(u32, u32, u32)],
     expanded_image_mask: &[bool],
