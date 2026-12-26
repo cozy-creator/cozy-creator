@@ -7595,24 +7595,6 @@ impl LiveExecBackend {
             &input_slices[0].1,
             &node.name,
         )?;
-        let shift_ptr = if has_shift {
-            resolve_cuda_input_ptr(
-                state,
-                arena,
-                input_slices[1].0,
-                &input_slices[1].1,
-                &node.name,
-            )?
-        } else {
-            0
-        };
-        let scale_ptr = resolve_cuda_input_ptr(
-            state,
-            arena,
-            input_slices[scale_idx].0,
-            &input_slices[scale_idx].1,
-            &node.name,
-        )?;
         let (scales_at, need) = act_quant_layout(rows, dim).ok_or_else(|| ExecError::Backend {
             context: node.name.clone(),
             detail: "fused_modulate_int8_quant size overflow".to_owned(),
@@ -7715,10 +7697,14 @@ impl LiveExecBackend {
                 row_off += sc_seg.rows;
             }
         } else {
+            let whole = |at: usize| {
+                let (val, slice) = &input_slices[at];
+                resolve_cuda_input_ptr(state, arena, *val, slice, &node.name)
+            };
             let prologue = CozyInt8Prologue {
-                scale: scale_ptr as *const std::ffi::c_void,
+                scale: whole(scale_idx)? as *const std::ffi::c_void,
                 shift: if has_shift {
-                    shift_ptr as *const std::ffi::c_void
+                    whole(1)? as *const std::ffi::c_void
                 } else {
                     std::ptr::null()
                 },
@@ -9056,6 +9042,10 @@ fn resolve_cpu_weight_slice<'a>(
     weight: &WeightRef,
     weight_slot: Option<SlotRef>,
 ) -> Result<&'a [u8], ExecError> {
+    let first = weight.first_byte().ok_or_else(|| ExecError::Backend {
+        context: format!("weight '{}'", weight.key),
+        detail: format!("{} can't be read in part here", weight.encoding),
+    })? as usize;
     let key = weight.scoped_cache_key();
     if let Some(slot_ref) = weight_slot {
         let slot = staged
@@ -9074,14 +9064,14 @@ fn resolve_cpu_weight_slice<'a>(
             });
         }
         if let Some(&(off, len)) = slot.offsets.get(&key) {
-            return Ok(&slot.storage[off..off + len]);
+            return Ok(&slot.storage[off + first..off + len]);
         }
         // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
         // `pinned`; explicitly staged weights are never double-registered as pinned (`#5342`).
     }
     pinned
         .get(&key)
-        .map(Vec::as_slice)
+        .and_then(|bytes| bytes.get(first..))
         .ok_or_else(|| ExecError::MissingWeight {
             slot: weight.slot.clone(),
             key: weight.key.clone(),
@@ -9095,6 +9085,8 @@ fn resolve_cuda_weight_ptr(
     weight_slot: Option<SlotRef>,
 ) -> Result<CuDevicePtr, ExecError> {
     let key = weight.scoped_cache_key();
+    // `dispatch_cuda_quant_linear` finds the rows of a weight with scales, and those.
+    let rows_at = weight.first_byte().unwrap_or(0);
     if let Some(slot_ref) = weight_slot {
         let slot = state
             .staged
@@ -9116,6 +9108,7 @@ fn resolve_cuda_weight_ptr(
             return slot
                 .buf
                 .ptr_at(off)
+                .map(|ptr| ptr + rows_at)
                 .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
         }
         // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
@@ -9124,7 +9117,7 @@ fn resolve_cuda_weight_ptr(
     state
         .pinned
         .get(&key)
-        .map(PinnedWeightBuf::ptr)
+        .map(|weight| weight.ptr() + rows_at)
         .ok_or_else(|| ExecError::MissingWeight {
             slot: weight.slot.clone(),
             key: weight.key.clone(),
@@ -23295,14 +23288,20 @@ fn dispatch_cuda_quant_linear(
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
     let fail = |detail: String| Error::Config(format!("{kernel_id} '{}': {detail}", weight.key));
+    let in_all = weight.rows_in_all(n);
     let layout = weight
         .encoding
-        .quant_layout(&[n, k])
-        .ok_or_else(|| fail(format!("{} has no [{n}, {k}] layout", weight.encoding)))?;
+        .quant_layout(&[in_all, k])
+        .ok_or_else(|| fail(format!("{} has no [{in_all}, {k}] layout", weight.encoding)))?;
+    let first = weight.rows.map_or(0, |rows| rows.start);
+    if first > 0 && !matches!(weight.encoding, WeightEncoding::Int8 | WeightEncoding::Fp8) {
+        return Err(fail(format!("{} can't be read from row {first}", weight.encoding)));
+    }
     let part = |role: &str| {
+        let row = if role == "weight" { k } else { 4 };
         layout
             .offset(role)
-            .map(|off| w_base + off)
+            .map(|off| w_base + off + (first * row) as u64)
             .ok_or_else(|| fail(format!("{} has no '{role}' part", weight.encoding)))
     };
     if dtype != DType::Bf16 {
@@ -32498,6 +32497,97 @@ mod cr444_runtime_safety_tests {
                 let (one, three) = (furthest(true), furthest(false));
                 eprintln!("{tokens} tokens of {STREAMS} x {dim}, {dtype}: off by at most {one:.2e}, as three operations {three:.2e}");
                 assert!(one <= most && (dtype == DType::F32 || one <= three));
+            }
+        }
+    }
+
+    /// Dense and Sol attention in 8 bits, and FlashAttention and cuDNN in 16, give a group of heads as they give it in the
+    /// whole, bit for bit, also from a captured graph (cr-619).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_group_of_heads_is_computed_as_in_the_whole() {
+        use crate::exec::graph::{AttentionParams, OperandQuantMask};
+        const HEADS: usize = 8;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_group_of_heads_is_computed_as_in_the_whole: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 8 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let random = |seed: u64| {
+            let z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        // Rows of one block of 64 share one of 24 directions, so that Sol has something to choose between.
+        let tensor = |seed: u64, rows: usize| -> Vec<u8> {
+            const ROW: usize = 1024;
+            (0..rows * ROW)
+                .flat_map(|at| {
+                    let (row, column) = ((at / ROW) as u64, (at % ROW) as u64);
+                    let direction = (row / 64).wrapping_mul(7) % 24;
+                    let shared = random((direction << 32) | column);
+                    f32_to_bf16_bits(shared + 0.5 * random((seed << 56) | at as u64)).to_le_bytes()
+                })
+                .collect()
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        let exact = PrecisionReq::exact_dense();
+        for (seq_q, seq_k) in [(8_192usize, 8_192usize), (9_000, 9_400), (41_000, 41_000)] {
+            let values = [tensor(1, seq_q), tensor(2, seq_k), tensor(3, seq_k)];
+            for (kernel, mask) in [
+                ("attention_int8_mma", AttentionMask::Dense),
+                ("block_sparse_attention_int8_mma", AttentionMask::sol_block_sparse(700, 1.0)),
+                ("flash_attention_bf16", AttentionMask::Dense),
+                ("cudnn_sdpa_bf16", AttentionMask::Dense),
+            ] {
+                let precision = if kernel.contains("int8") { exact.with_operand_quant(OperandQuantMask::INT8) } else { exact };
+                let (heads, head_dim) = if kernel.starts_with("cudnn") { (HEADS * 2, 64) } else { (HEADS, 128) };
+                let run = |groups: usize, capture: bool| {
+                    let rows = |n| TensorDesc::new(vec![1, n, heads, head_dim], DType::Bf16, Layout::Bshd);
+                    let of = heads / groups;
+                    let g = Net::record(&[("q", rows(seq_q)), ("k", rows(seq_k)), ("v", rows(seq_k))], store.as_ref(), |net, xs| {
+                        let (plain, net) = (net.with_precision(exact), net.with_precision(precision));
+                        let params = AttentionParams { heads: of, kv_heads: of, head_dim, mask, scale: None };
+                        if groups == 1 {
+                            return net.attention(xs[0], xs[1], xs[2], params);
+                        }
+                        let part = |x, group: usize| plain.slice(x, 2, group * of, of);
+                        let made: Result<Vec<_>, _> = (0..groups)
+                            .map(|group| net.attention(part(xs[0], group)?, part(xs[1], group)?, part(xs[2], group)?, params.clone()))
+                            .collect();
+                        plain.concat(&made?, 2)
+                    })
+                    .unwrap();
+                    let config = LiveBackendConfig { enable_cuda_graphs: capture, ..LiveBackendConfig::default() };
+                    let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
+                    backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                    let ladder = compile_plan_for(&g, &backend, &budget).unwrap();
+                    let plan = ladder.primary().unwrap();
+                    let by = plan.arena.kernel_choices.iter().filter(|choice| choice.kernel_id == kernel).count();
+                    assert_eq!(by, groups, "{kernel} in {:?}", plan.arena.kernel_choices);
+                    let inputs: BTreeMap<_, _> = g.inputs.iter().copied().zip(values.iter().cloned()).collect();
+                    let mut out = Vec::new();
+                    for _ in 0..if capture { 3 } else { 1 } {
+                        out = backend.execute_plan_with_graph_capture(&g, plan, &inputs).unwrap().outputs[&g.outputs[0]].clone();
+                    }
+                    if capture {
+                        let stats = backend.stats();
+                        assert_eq!((stats.cuda_graph_replays, stats.cuda_graph_fallbacks), (2, 0), "{kernel}, {groups} groups");
+                    }
+                    out
+                };
+                let whole = run(1, false);
+                for (groups, capture) in [(2, false), (4, false), (8, false), (8, true)] {
+                    assert!(run(groups, capture) == whole, "{kernel}: {groups} groups, {seq_q} queries over {seq_k} keys, captured {capture}");
+                }
             }
         }
     }
