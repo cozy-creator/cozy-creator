@@ -779,10 +779,18 @@ pub fn windows_cublaslt_library_candidates() -> Vec<PathBuf> {
     )
 }
 
+static CUDA_RUNTIME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// This process takes NVIDIA's libraries from `dir`, Cozy's own package of them, before any the computer has.
+pub fn use_cuda_runtime(dir: PathBuf) {
+    let _ = CUDA_RUNTIME.set(dir);
+}
+
 /// Ordered search directories for bundled NVIDIA runtime libraries (`cudart`, `cuBLAS`,
 /// `cuBLASLt`, `cuDNN 9`), checking Cozy's sidecar directories FIRST so driver-only hosts
 /// without a system CUDA Toolkit load bundled libraries cleanly:
 ///
+/// 0. The folder of Cozy's package ([`use_cuda_runtime`])
 /// 1. Explicit `sidecar_dir` (directory beside the loaded per-SM sidecar, if known)
 /// 2. Versioned user sidecar dir (`<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>`)
 /// 3. User Cozy lib dir (`<home>/.cozy/lib`)
@@ -796,6 +804,9 @@ pub fn cuda_runtime_lib_search_dirs(sidecar_dir: Option<&Path>) -> Vec<PathBuf> 
             dirs.push(dir);
         }
     };
+    if let Some(dir) = CUDA_RUNTIME.get() {
+        push_unique(dir.clone());
+    }
     if let Some(dir) = sidecar_dir {
         push_unique(dir.to_path_buf());
     }
@@ -2098,5 +2109,13 @@ mod tests {
             |_| Some(good_sha_static),
         );
         assert_eq!(override_found, Some(stale));
+    }
+
+    /// A cuBLASLt of the computer's, as in `CUDA_PATH` or beside `cozy`, comes after the package's.
+    #[test]
+    fn cozys_package_of_nvidias_libraries_comes_first() {
+        use_cuda_runtime("/package".into());
+        let found = cuda_runtime_library_candidates(&["libcublasLt.so.13"], Some(Path::new("/kernels")));
+        assert_eq!(found[..2], [PathBuf::from("/package/libcublasLt.so.13"), PathBuf::from("/kernels/libcublasLt.so.13")]);
     }
 }

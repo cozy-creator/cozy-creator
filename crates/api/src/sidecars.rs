@@ -144,6 +144,8 @@ pub struct SidecarDirs {
     pub lib_dir: PathBuf,
     pub extra_bin_dirs: Vec<PathBuf>,
     pub extra_lib_dirs: Vec<PathBuf>,
+    /// Where NVIDIA's libraries lie ([`cuda_runtime`]): first where a package is installed, then where one is only read.
+    pub cuda_runtimes: Vec<PathBuf>,
 }
 
 impl SidecarDirs {
@@ -557,7 +559,7 @@ pub fn resolve_dirs_for_version(
     });
     let primary_writable = !is_user_bin
         && match (&primary_bin, &primary_lib) {
-            (Some(bin), Some(lib)) => is_dir_writable(bin) && is_dir_writable(lib),
+            (Some(bin), Some(lib)) => cozys_alone(lib) && is_dir_writable(bin) && is_dir_writable(lib),
             _ => false,
         };
 
@@ -606,7 +608,23 @@ pub fn resolve_dirs_for_version(
         lib_dir,
         extra_bin_dirs,
         extra_lib_dirs,
+        cuda_runtimes: cuda_runtimes(home),
     })
+}
+
+/// Whether nothing but Cozy's lies in `lib`, as in `/usr/local/lib/cozy/strassen`. The kernels take a cuDNN beside themselves first, so
+/// they don't go where a person may have one, such as `/usr/local/lib`.
+pub fn cozys_alone(lib: &Path) -> bool {
+    lib.ends_with("cozy/strassen")
+}
+
+/// Where Cozy's packages of NVIDIA's libraries lie: this computer's, and a rental image's.
+pub fn cuda_runtimes(home: &Home) -> Vec<PathBuf> {
+    let mut places = vec![home.cuda_runtimes()];
+    if cfg!(unix) {
+        places.push("/usr/local/lib/cozy/cuda-runtime".into());
+    }
+    places
 }
 
 fn resolve_strassen_lib_dir(bin_dir: &Path) -> PathBuf {
@@ -639,9 +657,8 @@ fn is_dir_writable(dir: &Path) -> bool {
         .is_ok()
 }
 
-/// What lacks of Cozy's package of NVIDIA's libraries in the fullest of Cozy's folders `lib_dirs`: the kernels take cuDNN and all its
-/// parts from one folder. A CUDA or cuDNN the computer has itself never counts, as its version doesn't say whether it's for CUDA 12 (cr-538).
-pub fn missing_cuda_runtime(lib_dirs: &[&Path], target: &str) -> Vec<String> {
+/// What lacks in `dir` of Cozy's package of NVIDIA's libraries.
+pub fn missing_cuda_libs(dir: &Path, target: &str) -> Vec<String> {
     let libs = match target {
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
             ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libcudnn.so.9", "libcudnn_engines_tensor_ir.so.9"]
@@ -652,8 +669,32 @@ pub fn missing_cuda_runtime(lib_dirs: &[&Path], target: &str) -> Vec<String> {
         // Apple Silicon needs only `strassen_kernels_apple.metallib`, one of the kernels.
         _ => return Vec::new(),
     };
-    let lacks = |dir: &&Path| libs.iter().filter(|lib| !dir.join(lib).is_file()).map(|lib| (*lib).to_owned()).collect();
-    lib_dirs.iter().map(lacks).min_by_key(Vec::<String>::len).unwrap_or_default()
+    libs.into_iter().filter(|lib| !dir.join(lib).is_file()).map(str::to_owned).collect()
+}
+
+/// The folder of Cozy's package of NVIDIA's libraries: the one of digest `pin`, else the newest here, which works too. Its digest is its
+/// name, which it gets once all its files are written, so it's whole or not there (cr-583). A CUDA or cuDNN the computer has itself never
+/// counts, as its version doesn't say whether it's for CUDA 12 (cr-538).
+pub fn cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>) -> Option<PathBuf> {
+    let packages = dirs.cuda_runtimes.iter().filter_map(|place| fs::read_dir(place).ok()).flatten().flatten();
+    packages
+        .filter(|package| package.file_name().to_str().is_some_and(strassen_kernels::pins::is_valid_sha256_hex))
+        .filter(|package| missing_cuda_libs(&package.path(), target).is_empty())
+        .max_by_key(|package| (pin.is_some_and(|pin| package.file_name() == pin), package.metadata().and_then(|about| about.modified()).ok()))
+        .map(|package| package.path())
+}
+
+/// The digest of this build's package of NVIDIA's libraries. One compiled at home has none.
+pub fn cuda_runtime_digest(target: &str) -> Option<&'static str> {
+    strassen_kernels::pins::kernel_pin(target, "cuda-runtime").map(|pin| pin.sha256).filter(|digest| strassen_kernels::pins::is_valid_sha256_hex(digest))
+}
+
+/// What lacks of NVIDIA's libraries here, where there's no whole package of them.
+pub fn missing_cuda_runtime(dirs: &SidecarDirs, target: &str) -> Vec<String> {
+    match cuda_runtime(dirs, target, None) {
+        Some(_) => Vec::new(),
+        None => missing_cuda_libs(Path::new(""), target),
+    }
 }
 
 /// Checks whether all required native sidecars for `(target, backend)` are installed.
@@ -681,7 +722,7 @@ pub fn check_completeness_with(
     }
 
     CompletenessReport {
-        missing_runtime_items: missing_cuda_runtime(&lib_dirs, target),
+        missing_runtime_items: missing_cuda_runtime(dirs, target),
         missing_sm_arches: missing_sm,
     }
 }
@@ -849,6 +890,7 @@ mod tests {
                 lib_dir: dir.path().to_path_buf(),
                 extra_bin_dirs: vec![],
                 extra_lib_dirs: vec![],
+                cuda_runtimes: vec![dir.path().join("cuda-runtime")],
             };
             let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
             let empty = check_completeness_with(&dirs, target, &sm89);
@@ -858,16 +900,14 @@ mod tests {
             assert!(empty.missing_runtime_items.contains(&"libcudnn.so.9".into()), "{target}");
             assert_eq!(empty.missing_sm_arches, vec!["sm89".to_owned()], "{target}");
 
-            for file in [
-                "libcudart.so.13",
-                "libcublas.so.13",
-                "libcublasLt.so.13",
-                "libcudnn.so.9",
-                "libcudnn_engines_tensor_ir.so.9",
-                "libstrassen_kernels_sm89.so",
-            ] {
-                fs::write(dir.path().join(file), b"ok").unwrap();
+            fs::write(dir.path().join("libstrassen_kernels_sm89.so"), b"ok").unwrap();
+            let package = dirs.cuda_runtimes[0].join("a".repeat(64));
+            fs::create_dir_all(&package).unwrap();
+            for file in missing_cuda_libs(&package, target) {
+                assert_eq!(cuda_runtime(&dirs, target, None), None, "{target}");
+                fs::write(package.join(file), b"ok").unwrap();
             }
+            assert_eq!(cuda_runtime(&dirs, target, Some(&"b".repeat(64))), Some(package), "{target}");
             let full = check_completeness_with(&dirs, target, &sm89);
             assert!(full.is_complete(), "{target}: {full:?}");
         }

@@ -484,6 +484,8 @@ pub fn glibc_version() -> String {
 }
 
 #[cfg(windows)]
+pub use sys::dll_directory;
+#[cfg(windows)]
 pub(crate) use sys::command_line;
 #[cfg(windows)]
 pub(crate) use sys::job;
