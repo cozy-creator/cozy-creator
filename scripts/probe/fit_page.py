@@ -100,7 +100,8 @@ def talk(pw, p):
         line = g.lines.last; g.press(line.get_by_role("button")); g.page.wait_for_timeout(300); g.shot("summary-opened"); read = squash(line.inner_text())
         check(f"{tag}: the summary can be read", all(fact in read for fact in FACTS) and "planning a week at sea" in read, read)
         g.press(line.get_by_role("button")); g.page.wait_for_timeout(200); check(f"{tag}: and closed", "planning a week" not in line.inner_text(), line.inner_text())
-        had = len(runs(p)); check(f"{tag}: one run for each question and each summary", had == n + 2, (had, n))
+        # One run at a time here: a question asked meanwhile has the summary called off, which is made again after it.
+        gone = [r.get("status") for r in runs(p)].count("canceled"); had = len(runs(p)); check(f"{tag}: one run for each question and each summary", had - gone == n + 2 and gone <= 1, (had, gone, n))
         g.click("Answer again"); g.page.wait_for_timeout(300); text, note = g.answer(); check(f"{tag}: answered again without another summary", FACTS[0] in text and not note and len(runs(p)) == had + 1, (text, note, len(runs(p)), had)); g.shot("answered-again")
         g.open(); g.page.wait_for_timeout(1000); check(f"{tag}: all of it is there when the page is loaded again", g.turns.count() == n and g.lines.count() == 2, (g.turns.count(), g.lines.count())); g.shot("loaded-again")
 
@@ -113,11 +114,11 @@ def talk(pw, p):
         g.click("New conversation"); k = tight(g, "SLOWLY, please. " + FIRST); g.till("how far it is", lambda: "so far" in g.says(), 20); g.press(g.now.get_by_role("button", name="Stop")); g.till("Stop ends it", lambda: not g.says(), 20); g.page.wait_for_timeout(500); g.shot("summary-stopped")
         t = time.time()
         while time.time() - t < 20 and lasting(): time.sleep(0.3)
-        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: its run ends, nothing else does", ends.count("canceled") == 1 and set(ends) == {"completed", "canceled"} and g.sends() and not g.last()[2], (ends, g.last()))
+        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: its run ends, nothing else does", ends.count("canceled") == 1 + gone and set(ends) == {"completed", "canceled"} and g.sends() and not g.last()[2], (ends, g.last()))
         g.ask(MUCH); g.till("the question's own summary", lambda: g.last()[1] and "Summing up" in g.last()[2], 30); g.page.wait_for_timeout(700); g.click("Stop"); g.till("its end", lambda: not g.last()[1], 30); g.page.wait_for_timeout(500); g.shot("question-stopped")
         t = time.time()
         while time.time() - t < 20 and lasting(): time.sleep(0.3)
-        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: Stop ends that summary with its question", ends.count("canceled") == 2 and set(ends) == {"completed", "canceled"}, ends)
+        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: Stop ends that summary with its question", ends.count("canceled") == 2 + gone and set(ends) == {"completed", "canceled"}, ends)
         check(f"{tag}: the question is there", g.turns.count() == k + 1, (g.turns.count(), k))
         g.ask(ASK); text, note = g.answer(); check(f"{tag}: a short one is answered without a summary", all(fact in text for fact in FACTS) and g.lines.count() == 0, (text, note, g.lines.count()))
 
