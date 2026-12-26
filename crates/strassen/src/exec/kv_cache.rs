@@ -197,31 +197,23 @@ impl KvCacheConfig {
         Self::new(num_layers).with_storage_dtype(KvStorageDType::Fp8E4m3)
     }
 
-    /// Standard 3-tier diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`,
-    /// disk spill enabled, 2 rotating staging slots) that automatically sets `vram_budget_bytes`
-    /// to `effective_vram_bytes.saturating_sub(working_bytes)` under `KvResidencyPolicy::Auto` so
-    /// resident DiT weights are preserved on 24–32 GiB GPUs while spilling cleanly under 6–12 GiB
-    /// VRAM caps (`cr-612`).
+    /// Standard diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`, disk spill
+    /// enabled, 2 rotating staging slots) paired with [`crate::author::Request::place_kv_cache`]
+    /// (`cr-595` / `cr-612`).
     pub fn for_diffusion_prefix(
         num_layers: usize,
         storage_dtype: KvStorageDType,
         policy: KvResidencyPolicy,
         encrypt_disk: bool,
-        effective_vram_bytes: u64,
-        working_bytes: u64,
     ) -> Self {
-        let mut cfg = Self::new(num_layers)
+        Self::new(num_layers)
             .with_storage_dtype(storage_dtype)
             .with_scale_granularity(KvScaleGranularity::PerHead)
             .with_seq_axis(1)
             .with_policy(policy)
             .with_disk_spill(true)
             .with_encrypt_disk(encrypt_disk)
-            .with_staging_slots(2);
-        if effective_vram_bytes > 0 && policy == KvResidencyPolicy::Auto {
-            cfg = cfg.with_vram_budget(effective_vram_bytes.saturating_sub(working_bytes));
-        }
-        cfg
+            .with_staging_slots(2)
     }
 
     #[inline]

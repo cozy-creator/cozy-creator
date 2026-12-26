@@ -265,7 +265,7 @@ pub use crate::toolkit::diffusion::pcrg::{
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    compress_spatial_ref_tokens, estimate_dit_weight_bytes, validate_compressed_ref_coords,
+    compress_spatial_ref_tokens, validate_compressed_ref_coords,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

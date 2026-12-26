@@ -224,30 +224,6 @@ pub fn validate_compressed_ref_coords(
     Ok(total)
 }
 
-/// Estimate resident DiT weight bytes across `num_layers` from a single mounted sample linear
-/// weight's encoded device footprint (e.g. `to_q.weight`), preserving accurate `KvCache` Tier 0
-/// VRAM budgets across BF16 (~2.0 B/param), INT8/FP8 (~1.15 B/param), and 4-bit (~0.6 B/param)
-/// checkpoints while falling back conservatively to BF16 when the sample weight is absent.
-pub fn estimate_dit_weight_bytes(
-    num_layers: usize,
-    per_layer_params: u64,
-    sample_params: u64,
-    sample_weight_bytes: Option<u64>,
-) -> u64 {
-    let denom = sample_params.max(1);
-    let bpp_x100 = sample_weight_bytes
-        .filter(|&b| b > 0)
-        .map_or(205u64, |b| {
-            let measured = b.saturating_mul(100).div_ceil(denom);
-            // Add 15% overhead for quantization scales/headers, shared embeddings, and norms.
-            measured.saturating_mul(115).div_ceil(100).clamp(60, 240)
-        });
-    (num_layers as u64)
-        .saturating_mul(per_layer_params)
-        .saturating_mul(bpp_x100)
-        / 100
-}
-
 /// Flat, zero-per-token-allocation output of [`compress_spatial_ref_tokens`].
 ///
 /// Exact token conservation invariant:
@@ -1567,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_mapping_coord_validation_and_dit_weight_estimator_invariants() {
+    fn profile_mapping_and_coord_validation_invariants() {
         use crate::adapter::InferenceProfile;
 
         assert!(SpatialRefPruneConfig::for_profile(InferenceProfile::Exact).is_none());
@@ -1592,12 +1568,5 @@ mod tests {
         assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![(f32::NAN, 0.0)])], 1).is_err());
         assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![])], 1).is_err());
         assert!(validate_compressed_ref_coords(&[(4, 4)], &comp, 0).is_err());
-
-        // Weight byte estimator scales cleanly across BF16, INT8, 4-bit, and fallback.
-        let bf16 = estimate_dit_weight_bytes(10, 1000, 100, Some(200));
-        let int8 = estimate_dit_weight_bytes(10, 1000, 100, Some(100));
-        let fallback = estimate_dit_weight_bytes(10, 1000, 100, None);
-        assert!(bf16 > int8 && int8 > 0);
-        assert_eq!(fallback, 20_500);
     }
 }

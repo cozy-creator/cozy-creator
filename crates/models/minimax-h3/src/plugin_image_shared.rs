@@ -46,7 +46,7 @@ use crate::image_h3::unpatchify_h3_image_rows;
 use crate::pdd::AdalnTableLayout;
 use crate::runner::{
     H3AdalnSource, H3BlockKvMode, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
-    PrecomputedAdalnTables, canonical_f32_bits, detect_outlier_key_blocks,
+    PrecomputedAdalnTables, canonical_f32_bits, detect_outlier_key_blocks, forward_h3_dit_blocks,
     forward_h3_ref2va_dit_velocities, forward_h3_single_dit_block, linear_auto_cast,
     load_h3_block_norm_weights_from_store, pack_h3_ref2va_step_inputs,
     project_h3_modality_velocity_f32,
@@ -684,31 +684,39 @@ fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResul
     if ops.dtype(v)? != target { ops.cast(v, target) } else { Ok(v) }
 }
 
-fn estimate_h3_image_dit_working_bytes(
+/// Decide whether and where (`ForceVram`, `ForceHost`, or `None`) the H3 image conditioning KV
+/// cache fits beside a whole DiT step via Strassen's unified [`Request::place_kv_cache`] planner
+/// (`cr-595`, mirrors `runner.rs::h3_kv_cache_place` with zero manual weight-byte heuristics).
+fn h3_image_kv_cache_place(
+    req: &mut Request<'_>,
     cfg: &MinimaxH3Config,
-    live_len: usize,
-    prefix_len: usize,
-    ff_stripes_live: usize,
-    sample_to_q_bytes: Option<u64>,
-) -> u64 {
-    let h = cfg.hidden_size as u64;
-    let inner = cfg.attn_inner_dim() as u64;
-    let ff = cfg.ffn_dim as u64;
-    let per_layer_params = 4 * h * inner + 3 * h * ff;
-    let dit_weights_bytes =
-        estimate_dit_weight_bytes(cfg.num_layers, per_layer_params, h * inner, sample_to_q_bytes);
-    let live = live_len as u64;
-    let pref = prefix_len as u64;
-    let stripes = (ff_stripes_live.max(1)) as u64;
-    let live_act_bytes = live.saturating_mul(h).saturating_mul(6)
-        + live.div_ceil(stripes).saturating_mul(ff).saturating_mul(5);
-    // ~18 B/elem active KV headroom: arena copy (4 B) + BF16 read (4 B) + SDPA concat (4 B) +
-    // 2 rotating staging slots (4–6 B).
-    let kv_active_bytes = pref.saturating_mul(inner).saturating_mul(18);
-    let base = dit_weights_bytes
-        .saturating_add(live_act_bytes)
-        .saturating_add(kv_active_bytes);
-    base.saturating_add(base / 10)
+    spec: &H3DitBlockSpec,
+    total_tokens: usize,
+    u_len: usize,
+    dtype: KvStorageDType,
+) -> AuthorResult<Option<KvResidencyPolicy>> {
+    let (h, layers) = (cfg.hidden_size as usize, cfg.num_layers);
+    let values = 2 * u_len as u64 * cfg.attn_inner_dim() as u64;
+    let needs = KvCacheNeeds {
+        layers,
+        layer: values * if dtype == KvStorageDType::Bf16 { 2 } else { 1 },
+        // Static rows wait beside the steps, and the block at work has its K and V in BF16 as
+        // they are read and used.
+        beside: 4 * values + (total_tokens * h * 2) as u64,
+        // For 6–8 step image models, reloading all 50 DiT blocks every step when they cannot stay
+        // resident beside the cache costs more than whole steps (cr-595).
+        outweighs_loading: false,
+    };
+    let rope = TensorDesc::contiguous([total_tokens, cfg.rotary_dim() / 2], DType::F32);
+    let inputs = [
+        ("x", TensorDesc::contiguous([total_tokens, h], DType::Bf16)),
+        ("adaln", TensorDesc::contiguous([layers, spec.segments.len() * 6, h], DType::Bf16)),
+        ("cos", rope.clone()),
+        ("sin", rope),
+    ];
+    req.place_kv_cache(&inputs, needs, |ops, v| {
+        forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3])
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,7 +737,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     target_audio_len: usize,
     start_step: usize,
     ff_stripes_capture: usize,
-    effective_vram_capture: u64,
+    kv_policy: KvResidencyPolicy,
     params: &H3ImageSampleParams<'_>,
 ) -> AuthorResult<H3ImageSampleOutcome> {
     let cfg = params.dit_cfg;
@@ -819,33 +827,33 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
             None
         };
 
-    let mem_live = req.memory_phase(MemoryPhase::PreDenoise {
-        rows: live_len,
-        ffn_dim: cfg.ffn_dim as usize,
-    });
-    let ff_stripes_live = mem_live.ffn_row_stripes;
-    let effective_vram = if mem_live.vram_budget_bytes > 0 {
-        mem_live.vram_budget_bytes
-    } else {
-        effective_vram_capture
-    };
-    let sample_to_q_bytes = req.weight_bytes(None, "transformer_blocks.0.attn.to_q.weight");
-    let working_bytes = estimate_h3_image_dit_working_bytes(
-        cfg,
-        live_len,
-        u_len,
-        ff_stripes_live,
-        sample_to_q_bytes,
-    );
+    let ff_stripes_live = req
+        .memory_phase(MemoryPhase::PreDenoise {
+            rows: live_len,
+            ffn_dim: cfg.ffn_dim as usize,
+        })
+        .ffn_row_stripes;
     let kv_cfg = KvCacheConfig::for_diffusion_prefix(
         cfg.num_layers,
         params.kv_policy.storage_dtype,
-        params.kv_policy.policy,
+        kv_policy,
         params.kv_policy.encrypt_disk,
-        effective_vram,
-        working_bytes,
     );
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
+
+    // If memory runs out mid-step after placement, drop the cache cleanly and finish with whole
+    // steps (retrying a failed reuse step as a whole step, matching `runner.rs` `cr-595`).
+    let give_up = |cache: &mut KvCache<'r>, s_idx: usize, err: AuthorError| {
+        if !err.is_oom() {
+            return Err(err);
+        }
+        tracing::warn!(
+            step = s_idx,
+            error = %err,
+            "H3-Image K/V cache given up on OOM; continuing with whole steps"
+        );
+        cache.clear()
+    };
 
     let active_refresh_step = params
         .kv_policy
@@ -854,14 +862,15 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     let times: Vec<f32> = params.sigmas.iter().map(|&s| 1.0_f32 - s).collect();
     let clamp_steps = outpaint_early_clamp_steps(num_steps);
     let t_run = std::time::Instant::now();
-    let mut kv_populated = false;
+    let (mut caches, mut kv_populated) = (true, false);
     let mut capture_steps = 0usize;
     let mut cached_steps = 0usize;
 
-    for s_idx in start_step..num_steps {
+    let mut s_idx = start_step;
+    while s_idx < num_steps {
         req.check_cancelled()?;
         let is_capture = !kv_populated || active_refresh_step == Some(s_idx);
-        let write_kv = is_capture && s_idx + 1 < num_steps;
+        let mut write_kv = caches && is_capture && s_idx + 1 < num_steps;
         let active_segs: &[H3PackedSegment] = if is_capture {
             params.segments
         } else {
@@ -941,7 +950,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
             for blk_idx in 0..cfg.num_layers {
                 req.check_cancelled()?;
                 if write_kv {
-                    let mut outs = req
+                    let filled = req
                         .compute_many(
                             &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
                             |ops, (x, ad, c, s)| {
@@ -963,57 +972,28 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
                                 Ok(vec![h_out, k_u, v_u])
                             },
                         )
-                        .await?;
-                    let v_u = outs.pop().expect("v_u");
-                    let k_u = outs.pop().expect("k_u");
-                    let next_cur = outs.pop().expect("h_out");
-                    // Drop previous full-sequence activation BEFORE writing `(k_u, v_u)` into
-                    // `kv_cache` so VRAM headroom is reclaimed immediately for FP8 encoding.
-                    cur = next_cur;
-                    kv_cache.write_layer(blk_idx, &k_u, &v_u)?;
-                    drop((k_u, v_u));
-                } else {
-                    cur = req
-                        .compute(
-                            &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
-                            |ops, (x, ad, c, s)| {
-                                let (h_out, _) = forward_h3_single_dit_block(
-                                    ops,
-                                    cfg,
-                                    &block_spec,
-                                    blk_idx,
-                                    x,
-                                    ad,
-                                    c,
-                                    s,
-                                    H3BlockKvMode::None,
-                                )?;
-                                Ok(h_out)
-                            },
-                        )
-                        .await?;
+                        .await;
+                    let computed = filled.is_ok();
+                    let kept = filled.and_then(|mut outs| {
+                        let v_u = outs.pop().expect("v_u");
+                        let k_u = outs.pop().expect("k_u");
+                        // Drop previous full-sequence activation BEFORE writing `(k_u, v_u)` into
+                        // `kv_cache` so VRAM headroom is reclaimed immediately for FP8 encoding.
+                        cur = outs.pop().expect("h_out");
+                        kv_cache.write_layer(blk_idx, &k_u, &v_u)
+                    });
+                    if let Err(err) = kept {
+                        give_up(&mut kv_cache, s_idx, err)?;
+                        (caches, kv_populated, write_kv) = (false, false, false);
+                    }
+                    if computed {
+                        continue;
+                    }
                 }
-            }
-            if write_kv {
-                kv_populated = true;
-            }
-        } else {
-            cached_steps += 1;
-            kv_cache.prefetch_layer(0)?;
-            for blk_idx in 0..cfg.num_layers {
-                req.check_cancelled()?;
-                let (k_u, v_u) = kv_cache.read_layer(blk_idx)?;
-                if blk_idx + 1 < cfg.num_layers {
-                    kv_cache.prefetch_layer(blk_idx + 1)?;
-                }
-                let next_cur = req
+                cur = req
                     .compute(
-                        &(
-                            (&cur, &adaln_dev),
-                            (&cos_live_dev, &sin_live_dev),
-                            (&k_u, &v_u),
-                        ),
-                        |ops, ((x, ad), (c, s), (ku, vu))| {
+                        &(&cur, &adaln_dev, cos_full_dev, sin_full_dev),
+                        |ops, (x, ad, c, s)| {
                             let (h_out, _) = forward_h3_single_dit_block(
                                 ops,
                                 cfg,
@@ -1023,19 +1003,63 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
                                 ad,
                                 c,
                                 s,
-                                H3BlockKvMode::Reuse {
-                                    p_len,
-                                    k_u: ku,
-                                    v_u: vu,
-                                },
+                                H3BlockKvMode::None,
                             )?;
                             Ok(h_out)
                         },
                     )
                     .await?;
-                drop((k_u, v_u));
-                cur = next_cur;
             }
+            if write_kv {
+                kv_populated = true;
+            }
+        } else {
+            let passed = async {
+                kv_cache.prefetch_layer(0)?;
+                for blk_idx in 0..cfg.num_layers {
+                    req.check_cancelled()?;
+                    let (k_u, v_u) = kv_cache.read_layer(blk_idx)?;
+                    if blk_idx + 1 < cfg.num_layers {
+                        kv_cache.prefetch_layer(blk_idx + 1)?;
+                    }
+                    let next_cur = req
+                        .compute(
+                            &(
+                                (&cur, &adaln_dev),
+                                (&cos_live_dev, &sin_live_dev),
+                                (&k_u, &v_u),
+                            ),
+                            |ops, ((x, ad), (c, s), (ku, vu))| {
+                                let (h_out, _) = forward_h3_single_dit_block(
+                                    ops,
+                                    cfg,
+                                    &block_spec,
+                                    blk_idx,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::Reuse {
+                                        p_len,
+                                        k_u: ku,
+                                        v_u: vu,
+                                    },
+                                )?;
+                                Ok(h_out)
+                            },
+                        )
+                        .await?;
+                    drop((k_u, v_u));
+                    cur = next_cur;
+                }
+                Ok::<_, AuthorError>(())
+            };
+            if let Err(err) = passed.await {
+                give_up(&mut kv_cache, s_idx, err)?;
+                (caches, kv_populated) = (false, false);
+                continue;
+            }
+            cached_steps += 1;
         }
 
         let dt = times[s_idx + 1] - times[s_idx];
@@ -1194,6 +1218,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
             }));
         }
         let _ = req.maybe_yield(s_idx, num_steps)?;
+        s_idx += 1;
     }
 
     let kv_stats = kv_cache.stats().ok();
@@ -1204,6 +1229,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     tracing::info!(
         capture_steps,
         cached_steps,
+        ?kv_policy,
         refresh_step = ?active_refresh_step,
         live_text_tokens = p_len,
         cached_cond_tokens = u_len,
@@ -1393,12 +1419,25 @@ pub(crate) async fn sample_h3_image_dit<'r>(
     };
     pack_runs.push(H3PackRun::TargetVideo { offset: 0, len: params.target_len });
 
-    // 3-tier FP8/BF16 `strassen::KvCache` path (`cr-612`): engaged on non-`Exact` profiles when
-    // sufficient step-invariant conditioning reference tokens (`cond_len >= min_cond_tokens`) are
-    // present and >= 2 steps remain. Text tokens `P = [0..text_len)` stay live on every step (they
-    // receive step-varying `AdaLN(ts[s_idx])`); only step-invariant `U = [text_len..text_len+cond_len)`
-    // is cached on Step 0 (plus optional mid-loop refresh) and spliced on reuse steps via
-    // `H3BlockKvMode::Reuse { p_len: text_len, k_u, v_u }`.
+    let whole_step = H3DitBlockSpec {
+        segments: params.segments.to_vec(),
+        step_idx: 0,
+        total_steps: num_steps,
+        global_seq_len: params.total_tokens,
+        protected_prefix: static_len,
+        attn_policy: params.attn_policy.clone(),
+        outlier_key_blocks: params.outlier_key_blocks.to_vec(),
+        sequence_parallel: false,
+        ff_stripes,
+        fold_norm_weights,
+    };
+
+    // 3-tier FP8/BF16 `strassen::KvCache` path (`cr-595` / `cr-612`): engaged on non-`Exact`
+    // profiles when sufficient step-invariant conditioning reference tokens
+    // (`cond_len >= min_cond_tokens`) are present, >= 2 steps remain, AND `Request::place_kv_cache`
+    // confirms the model's blocks fit beside the cache on the card (or in pinned host RAM).
+    // Text tokens `P = [0..text_len)` stay live on every step (they receive step-varying
+    // `AdaLN(ts[s_idx])`); only step-invariant `U = [text_len..text_len+cond_len)` is cached.
     if params.kv_policy.enabled
         && params.cond_len > 0
         && params.cond_len >= params.kv_policy.min_cond_tokens
@@ -1414,7 +1453,20 @@ pub(crate) async fn sample_h3_image_dit<'r>(
             params.cond_len,
         )
         && let Some(ref static_dev) = static_packed
+        && let Some(place) = h3_image_kv_cache_place(
+            req,
+            params.dit_cfg,
+            &whole_step,
+            params.total_tokens,
+            params.cond_len,
+            params.kv_policy.storage_dtype,
+        )?
     {
+        let resolved_kv_policy = if params.kv_policy.policy == KvResidencyPolicy::Auto {
+            place
+        } else {
+            params.kv_policy.policy
+        };
         return sample_h3_image_dit_with_kv_cache(
             req,
             refined_text,
@@ -1432,25 +1484,14 @@ pub(crate) async fn sample_h3_image_dit<'r>(
             target_audio_len,
             start_step,
             ff_stripes,
-            mem_capture.vram_budget_bytes,
+            resolved_kv_policy,
             params,
         )
         .await;
     }
 
     let base_spec = H3Ref2VaStepSpec {
-        blocks: H3DitBlockSpec {
-            segments: params.segments.to_vec(),
-            step_idx: 0,
-            total_steps: num_steps,
-            global_seq_len: params.total_tokens,
-            protected_prefix: static_len,
-            attn_policy: params.attn_policy.clone(),
-            outlier_key_blocks: params.outlier_key_blocks.to_vec(),
-            sequence_parallel: false,
-            ff_stripes,
-            fold_norm_weights,
-        },
+        blocks: whole_step,
         pack_runs,
         target_video_len: params.target_len,
         target_audio_len,
@@ -2168,9 +2209,12 @@ mod tests {
             })
         };
 
-        let mut host = HostAuthorSession::open_cpu(strassen::engine::Engine::cpu(strassen::SmArch::Sm89), store)
-            .unwrap()
-            .with_default_slot("model");
+        let mut host = HostAuthorSession::open_cpu(
+            strassen::engine::Engine::cpu(strassen::SmArch::Sm89),
+            Arc::clone(&store),
+        )
+        .unwrap()
+        .with_default_slot("model");
 
         // --- Case 1: MiniMax-H3-Image (6-step PddSingle + per-step PDD heads + LatentEarly outpaint) ---
         let h3_ts = h3_image_timesteps();
@@ -2713,9 +2757,12 @@ mod tests {
             })
         };
 
-        let mut host = HostAuthorSession::open_cpu(strassen::engine::Engine::cpu(strassen::SmArch::Sm89), store)
-            .unwrap()
-            .with_default_slot("model");
+        let mut host = HostAuthorSession::open_cpu(
+            strassen::engine::Engine::cpu(strassen::SmArch::Sm89),
+            Arc::clone(&store),
+        )
+        .unwrap()
+        .with_default_slot("model");
 
         let h3_ts = h3_image_timesteps();
         let h3_sigs = h3_image_sigmas_f32();
@@ -3236,5 +3283,98 @@ mod tests {
             kv_resume_diff < 5e-2,
             "H3-Image KvCache cr-497 pause/resume with ref_compressed_coords must closely track uncached (max_diff={kv_resume_diff})"
         );
+
+        // 3e. `cr-595` `Request::place_kv_cache` integration: 6 MiB card (above the 4 MiB floor so
+        //     whole steps run, below `whole + beside + 2*layer` so `place_kv_cache` returns `None`)
+        //     declines the cache cleanly and matches uncached whole steps bit-for-bit, while an
+        //     8 MiB card fits the cache on the card (`ForceVram`), matching `runner.rs:4022-4030`!
+        {
+            let mut tight_harness = LocalRunHarness::new().with_engine(
+                strassen::engine::Engine::cpu_with_vram_budget(strassen::SmArch::Sm120, 6 << 20),
+            );
+            let mut tight_host = HostAuthorSession::open_cpu(
+                Arc::clone(&tight_harness.engine),
+                Arc::clone(&store),
+            )
+            .unwrap()
+            .with_default_slot("model");
+            let mut env = tight_harness.env();
+            let (cfg_c, adaln_c, fsegs, st_c, nt_c, heads_c, pos_c, norms_c) = (
+                dit_cfg.clone(), h3_adaln.clone(), full_segs.clone(), slot_ts.clone(),
+                norm_ts.clone(), pdd_heads.clone(), pos_ids.clone(), folded_norms.clone(),
+            );
+            let (txt_c, cond_c, tgt_c) = (text_ht.clone(), cond_f32.clone(), target_f32.clone());
+            let tight_out = tight_host
+                .run_request(&mut env, H3_IMAGE_STEPS, move |req| {
+                    Box::pin(async move {
+                        let attn_policy = AttentionPolicy::default();
+                        let whole_spec = H3DitBlockSpec {
+                            segments: fsegs.clone(),
+                            step_idx: 0,
+                            total_steps: H3_IMAGE_STEPS,
+                            global_seq_len: 5,
+                            protected_prefix: 3,
+                            attn_policy: attn_policy.clone(),
+                            outlier_key_blocks: vec![false, false],
+                            sequence_parallel: false,
+                            ff_stripes: 1,
+                            fold_norm_weights: true,
+                        };
+                        assert_eq!(
+                            h3_image_kv_cache_place(req, &cfg_c, &whole_spec, 5, 2, KvStorageDType::Fp8E4m3)?,
+                            None,
+                            "6 MiB card must decline H3-Image KvCache via place_kv_cache"
+                        );
+                        let rt = req.import(txt_c).await?;
+                        let H3ImageSampleOutcome::Completed(rows) = sample_h3_image_dit(
+                            req,
+                            &rt,
+                            H3ImageSampleInput::Fresh {
+                                cond_rows_f32: Some(cond_c),
+                                target_rows_f32: tgt_c,
+                                dummy_audio_f32: None,
+                                latent_outpaint: Some((vec![0.1_f32; 8], vec![1.0, 0.0])),
+                            },
+                            &H3ImageSampleParams {
+                                dit_cfg: &cfg_c,
+                                adaln_source: &adaln_c,
+                                segments: &fsegs,
+                                step_slot_timesteps: &st_c,
+                                step_norm_timesteps: &nt_c,
+                                sigmas: &h3_sigs,
+                                pdd_heads: Some(&heads_c),
+                                position_ids: &pos_c,
+                                text_len: 1,
+                                cond_len: 2,
+                                target_len: 2,
+                                total_tokens: 5,
+                                attn_policy: &attn_policy,
+                                outlier_key_blocks: &[false, false],
+                                block_norm_weights: Some(&norms_c),
+                                mode: H3ImageSampleMode::PddSingle { has_dynamic_heads: true },
+                                kv_policy: H3ImageKvPolicy {
+                                    enabled: true,
+                                    storage_dtype: KvStorageDType::Fp8E4m3,
+                                    policy: KvResidencyPolicy::Auto,
+                                    encrypt_disk: false,
+                                    min_cond_tokens: 0,
+                                    refresh_step: Some(H3_IMAGE_STEPS / 2),
+                                },
+                            },
+                        )
+                        .await?
+                        else {
+                            panic!("unexpected pause");
+                        };
+                        Ok(rows)
+                    })
+                })
+                .unwrap();
+            assert_eq!(
+                tight_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                uncached_h3.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "tight card must decline KvCache via place_kv_cache and match uncached whole steps bit-for-bit"
+            );
+        }
     }
 }
