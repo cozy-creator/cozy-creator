@@ -90,7 +90,25 @@ pub(super) struct Function {
 
 type Run = for<'a> fn(&'a At<'a>, &'a Args<'a>) -> BoxFuture<'a, Result<Doing, Error>>;
 
+/// Only for the 25 tasks: a text tried in place of one here, from a file beside them.
+fn tried(name: &str, own: &'static str) -> &'static str {
+    static TEXTS: LazyLock<HashMap<String, String>> = LazyLock::new(|| std::fs::read("/opt/fit/texts.json").ok().and_then(|file| serde_json::from_slice(&file).ok()).unwrap_or_default());
+    TEXTS.get(name).map_or(own, String::as_str)
+}
+
 static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
+    let mut functions = written();
+    for function in &mut functions {
+        function.description = tried(function.name, function.description);
+        for (field, schema) in function.parameters["properties"].as_object_mut().into_iter().flatten() {
+            let said = tried(&format!("{}.{field}", function.name), "");
+            if !said.is_empty() { schema["description"] = json!(said); }
+        }
+    }
+    functions
+});
+
+fn written() -> Vec<Function> {
     let name = json!({"type": "string", "description": "The box's name"});
     let kinds = json!({"type": "string", "enum": ["image", "video", "audio", "text"]});
     let takes = |properties: Value, required: &[&str]| json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
@@ -185,7 +203,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             run: |at, args| Box::pin(render(at, args)),
         },
     ]
-});
+}
 
 pub(super) fn function(name: &str) -> Result<&'static Function, Error> {
     FUNCTIONS.iter().find(|function| function.name == name).ok_or_else(|| {
@@ -214,7 +232,7 @@ pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<Strin
     let calls = accepts.contains(FIELD);
     if accepts.contains(SYSTEM) {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
-        let said = [HERE, if calls { ABLE } else { UNABLE }, MATERIAL, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let said = [tried("HERE", HERE), if calls { tried("ABLE", ABLE) } else { UNABLE }, tried("MATERIAL", MATERIAL), own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
         payload.insert(SYSTEM.into(), said.into());
     }
     if !calls {
@@ -1048,6 +1066,10 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     let mut touched: Vec<String> = Map::keys(&fields).cloned().collect();
     // Fields given with a new tool are said beside it.
     let along = if with.as_ref().is_some_and(|with| !same(&with.id)) { touched.clone() } else { vec![] };
+    let sees_itself = graph::mentions_in(&Value::Object(fields.clone())).iter().filter_map(|inner| graph::mention(inner)).any(|mention| mention.name == "self" || name_key(mention.name) == name_key(&name));
+    if with.is_some() && has.is_none() && !sees_itself && !tried("guard", "").is_empty() && held.is_some_and(|held| held.get("approved").is_some_and(|approved| !approved.is_null())) {
+        return Err(wrong(tried("guard", "").replace("{}", &name)));
+    }
     if let Some(with) = &with {
         models_named(with, &fields, held.map(|held| held.map()).as_ref())?;
         node.insert(if same(&with.id) { has.expect("the same tool").to_owned() } else { with.id.clone() }, Value::Object(fields));
