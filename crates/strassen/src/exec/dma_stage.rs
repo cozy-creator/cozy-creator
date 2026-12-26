@@ -23,6 +23,8 @@ use crate::cuda_ffi::{
 };
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::executor::ExecError;
+#[cfg(feature = "cuda")]
+use crate::exec::executor::map_strassen_err;
 
 pub const DEFAULT_PINNED_DMA_SLOT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PINNED_DMA_STAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -490,16 +492,9 @@ impl<B: DmaRingBackend> Drop for DmaRing<B> {
 #[cfg(feature = "cuda")]
 fn map_dma_err(ctx: &str, bytes: u64, err: crate::Error) -> ExecError {
     match err {
-        crate::Error::Cancelled => ExecError::Cancelled,
-        crate::Error::OutOfMemory(m) => ExecError::OutOfMemory {
-            location: format!("{ctx}: {m}"),
-            requested_bytes: bytes,
-            available_bytes: 0,
-        },
-        other => ExecError::Backend {
-            context: ctx.to_owned(),
-            detail: other.to_string(),
-        },
+        // Another program's memory doesn't step this one's plan down.
+        crate::Error::ForeignMemoryPressure { .. } => ExecError::Backend { context: ctx.to_owned(), detail: err.to_string() },
+        err => map_strassen_err(ctx, bytes, err),
     }
 }
 
@@ -635,7 +630,7 @@ mod tests {
     }
 
     fn full() -> ExecError {
-        ExecError::OutOfMemory { location: "mock".into(), requested_bytes: 0, available_bytes: 0 }
+        ExecError::past_limit("mock".into(), 0, 0)
     }
 
     type Card = Rc<RefCell<Vec<u8>>>;

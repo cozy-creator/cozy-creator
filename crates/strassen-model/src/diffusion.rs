@@ -1376,7 +1376,7 @@ mod tests {
         assert!(!policy.backend.is_lossy());
 
         assert!(is_vram_oom_error(&strassen::Error::OutOfMemory(
-            "vmm full".into()
+            strassen::OutOfMemory::gpu("vmm full")
         )));
         assert!(is_vram_oom_error(&strassen::Error::Kernel(
             "CUDA_ERROR_OUT_OF_MEMORY during decode".into()

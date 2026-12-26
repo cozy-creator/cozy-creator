@@ -1296,7 +1296,7 @@ fn is_oom_error(err: Option<&str>) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("oom")
         || lower.contains("out of memory")
-        || lower.contains("device_out_of_memory")
+        || lower.contains("out_of_memory")
         || lower.contains("memory_exhausted")
 }
 
