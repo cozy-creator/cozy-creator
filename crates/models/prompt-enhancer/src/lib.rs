@@ -388,6 +388,7 @@ fn with_settings(guide: &str, specs: &[InferableParamSpec]) -> String {
          Instead of plain text, answer with one JSON object: {{\"params\": {{…}}, \"prompt\": \"<the final prompt, written by the guide above>\"}}.\n\
          `params` names every setting below. Each is `null`, which keeps its default, or {{\"said\": \"…\", \"value\": …}}.\n\
          - Settle `params` first, from the request's `prompt`, then write the final prompt so that it fits them.\n\
+         - The final prompt keeps the guide's format: the same sections, each on lines of its own, in the guide's order.\n\
          - `said` is the user's own words that ask for the value, copied letter for letter in their language. Without such words it is \"\", and the value stays `null` unless the guide lets you choose it by yourself.\n\
          - What the user asked for goes into the setting, whatever the guide says about sound, length or format of the text.\n\
          - Keep every media label (`<Picture 1>`, `<image1>`, `image 1`) in the final prompt.\n\n\
