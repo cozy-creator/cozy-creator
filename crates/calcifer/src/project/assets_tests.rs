@@ -534,7 +534,7 @@ fn patched_typed_splices_dot_containing_enhanced_model_key() {
     let patch_req = AssetPatch {
         fields: Map::new(),
         tool: None,
-        made_on: BTreeMap::new(),
+        made_on: BTreeMap::new(), after: None,
         typed: Some(api::calcifer::project::Typed {
             heads,
             fields: BTreeMap::from([
@@ -586,7 +586,7 @@ fn typed_words_follow_their_row() {
         let asked = AssetPatch {
             fields: Map::new(),
             tool: None,
-            made_on: BTreeMap::new(),
+            made_on: BTreeMap::new(), after: None,
             typed: Some(api::calcifer::project::Typed {
                 heads,
                 fields: BTreeMap::from([(path.clone(), vec![api::calcifer::project::Splice { at: 8, delete: 0, insert: " hard".into() }])]),
