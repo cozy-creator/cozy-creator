@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
-    vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, vlm_routes,
+    vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
 use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
 
@@ -60,7 +60,8 @@ async fn a_run_of_a_project_no_one_has_open_shows_the_words_typed() {
         id
     };
     api.calcifer.release_run(&id);
-    assert!(api.projects.open_now(&vault.id).is_none(), "something still has it open");
+    // Whatever looks at every open project, as the vault clock does, has it for a moment.
+    until("closed", || api.projects.open_now(&vault.id).is_none()).await;
 
     let routes = super::routes(&api).with_state(api.clone());
     let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
