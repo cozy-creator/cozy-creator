@@ -548,6 +548,14 @@ impl Machines {
         if joins
             && let Some(order) = self.unanswered_order(&digest)?
         {
+            // One agreed at a higher price isn't joined: it may be billed at that.
+            let (most, now) = (RentBody::of(&order)?.request.max_usd_micros_per_hour, shape.agreed.map(|agreed| agreed.usd_micros_per_hour));
+            if let (Some(most), Some(now)) = (most, now) && most > now {
+                let mut dearer = order_pending(&order);
+                let [most, now] = [most, now].map(|micros| micros as f64 / 1e6);
+                dearer.message += &format!(" That one may cost up to ${most:.2}/h, more than the ${now:.2}/h agreed to now.");
+                return Err(dearer);
+            }
             return Ok((order, false));
         }
         // An ask the Hub would refuse unasked, or one this computer cannot sign, records nothing.
@@ -2804,6 +2812,44 @@ pub(crate) mod tests {
         calcifer.store().delete_ask(&key).unwrap();
         assert!(calcifer.store().ask(&key).unwrap().is_none());
 
+        machines.close();
+        calcifer.close();
+    }
+
+    /// A rent asked again while its Hub hasn't answered the first is that one order, unless that one agreed to a higher price than this one
+    /// does: then nothing is joined, and nothing more is ordered (cl-1721).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_order_is_joined_at_no_higher_price_than_agreed() {
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, routing::post};
+        let orders = Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+        let heard = orders.clone();
+        let app = Router::new()
+            .route("/v1/rental-quotes", post(|| async { Json(serde_json::json!({"price_usd_micros_per_hour": 1_440_000, "container_disk_gb": 300, "expected_price": {}})) }))
+            .route("/v1/rentals", post(move |headers: HeaderMap| async move {
+                lock(&heard).insert(headers["idempotency-key"].to_str().unwrap().to_owned());
+                (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": {"kind": "unavailable", "code": "hub_restarting", "message": "Restarting"}})))
+            }));
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let hub_gone = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub.clone(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        let rent = async |key: &str, usd_micros_per_hour| {
+            let shape = Shape { agreed: Some(Agreed { usd_micros_per_hour }), ..Shape::default() };
+            machines.rent(key, hub.as_str(), "rtx-4090", shape).await.err().expect("no order was taken")
+        };
+        assert_eq!(rent("first", 1_440_000).await.code, "hub_restarting");
+        let dearer = rent("cheaper", 1_100_000).await;
+        assert!(dearer.code == "rental_order_pending" && dearer.message.contains("up to $1.44/h, more than the $1.10/h"), "{dearer:?}");
+        assert_eq!(rent("same", 1_440_000).await.code, "hub_restarting");
+        assert_eq!(*lock(&orders), ["first".to_owned()].into());
+        hub_gone.abort();
         machines.close();
         calcifer.close();
     }
