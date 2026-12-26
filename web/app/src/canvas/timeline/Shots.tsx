@@ -106,7 +106,7 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
 
   // One go of its model needs no division, and is rewritten as it always was.
   const undivided = oneGo ? [] : plan.generate.filter((held) => held.prompt.trim() && !held.segments)
-  const state = useDivision(name, view.asset?.tool ?? "", undivided, unsaid, (asked, answer) => keep(dividedAs(plan, asked.id, answer, asked.start)))
+  const { state, warned } = useDivision(name, view.asset?.tool ?? "", undivided, unsaid, (asked, answer) => keep(dividedAs(plan, asked.id, answer, asked.start)))
 
   const silent = plan.generate.findIndex((held) => !held.prompt.trim())
   const why = unrendered(plan, shots)
@@ -175,6 +175,12 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
             </>
           )}
         </Words>
+        {warned(shot).map((warning) => (
+          <p key={warning} className="shot-warned">
+            <Icon name="warning" />
+            {warning}
+          </p>
+        ))}
         {oneGo && view.asset?.tool && <EnhancedPromptDrawer quiet name={name} view={view} prompt={plan.generate[0].prompt} blurTick={blurred} />}
         <div className="shot-set">
           <ToolName name={name} plain />
@@ -310,7 +316,8 @@ function Making({ name, view, shots: { plan } }: Omit<Drawn<"making">, "slot">) 
   const store = useCanvasStore()
   const playback = store.playbackOf(name, FPS)
   const film = useSignal(playback.length)
-  const there = view.run?.video_progress?.completed_frames ?? film
+  // A run of several goes may say only how far the one in hand is.
+  const there = Math.max(view.run?.video_progress?.completed_frames ?? 0, film)
   const [picked, pick] = useState<Picked>({ id: plan.generate[0]?.id })
   const shot = plan.generate.find((held) => held.id === picked.id) ?? plan.generate[0]
   const part = picked.part === undefined ? undefined : shot?.segments?.[picked.part]
