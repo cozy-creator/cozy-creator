@@ -418,6 +418,7 @@ async fn a_run_of_calcifers_own_that_found_the_folder_gone_begins_again_alone() 
     let ask = serde_json::json!({ "target": job::PACKAGE_PUBLISH, "on": ["local"], "code": { "tree": format!("sha256:{}", "0".repeat(64)) }, "input": {} });
     let ask = serde_json::to_vec(&ask).unwrap();
     for taken_up in [false, true] {
+        let mut heard = api.calcifer.events.subscribe();
         let key = format!("own-{taken_up}");
         let work = move |_| async move { if taken_up { std::future::pending().await } else { Err(gone()) } };
         let made = api.calcifer.here(Some(&open.id), &key, "digest", job::PACKAGE_PUBLISH.into(), Default::default(), &Default::default(), ask.clone(), work).await.unwrap();
@@ -427,12 +428,15 @@ async fn a_run_of_calcifers_own_that_found_the_folder_gone_begins_again_alone() 
             api.calcifer.ended_here(&own, Err(gone()));
         }
         let row = || store.run(own.as_str()).unwrap().unwrap();
-        until(|| waits(&api, &own).is_some_and(|why| why.contains("project's files")) || row().state == State::Settled).await;
-        assert_ne!(row().state, State::Settled);
         until(|| row().state == State::Settled).await;
         // Published anew, which this computer without a Hub can't.
         let why = row().reason.unwrap().code;
         assert!(why != "calcifer_stopped" && why != crate::private_io::MOVED_AWAY, "{why}");
+        let mut said = vec![];
+        while let Ok((id, event)) = heard.try_recv() {
+            if let (true, ::api::calcifer::Event::Waiting { reason, .. }) = (id == own, event) { said.push(reason); }
+        }
+        assert!(said.iter().any(|reason| reason.contains("project's files")), "{said:?}");
         assert_eq!((waits(&api, &own), driven()), (None, driver));
         assert!(api.projects.left.lock().unwrap().is_empty());
     }
