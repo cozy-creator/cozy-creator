@@ -28,8 +28,9 @@ use strassen_media::edit_frame::{
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
-    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, compute_aspect_snapped_size,
-    concat_optional_tensors, enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
+    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
+    compress_staged_ref_latents, compute_aspect_snapped_size, concat_optional_tensors,
+    enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
     prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
     resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
 };
@@ -322,74 +323,6 @@ fn estimate_qwen2_dit_working_bytes(
         .saturating_add(act_bytes)
         .saturating_add(kv_active_bytes);
     base.saturating_add(base / 10)
-}
-
-async fn maybe_compress_qwen2_ref_latents<'r>(
-    req: &mut Request<'r>,
-    mut enc_refs: Vec<Tensor<'r>>,
-    ref_grids: &[(u32, u32)],
-    rgb_guides: Option<&[SpatialRgbGuide]>,
-    packed_in_ch: usize,
-    protect_first_ref: bool,
-    policy: &Qwen2PrefixOptPolicy,
-) -> Result<(
-    Vec<Tensor<'r>>,
-    Option<Vec<CompressedRefCoords>>,
-    SpatialRefPruneStats,
-)> {
-    let mut stats = SpatialRefPruneStats::default();
-    let Some(prune_cfg) = policy.spatial_prune.as_ref() else {
-        return Ok((enc_refs, None, stats));
-    };
-    if enc_refs.len() < policy.spatial_prune_min_refs || enc_refs.len() != ref_grids.len() {
-        return Ok((enc_refs, None, stats));
-    }
-    if let Some(gs) = rgb_guides
-        && gs.len() != enc_refs.len()
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "qwen_image_2::spatial_prune".into(),
-            detail: format!("rgb_guides len ({}) != enc_refs len ({})", gs.len(), enc_refs.len()),
-        });
-    }
-
-    let mut coords_per_ref: Vec<Option<Vec<(f32, f32)>>> = Vec::with_capacity(enc_refs.len());
-    let mut any_compressed = false;
-    for (idx, (ref_t, &(rh, rw))) in enc_refs.iter_mut().zip(ref_grids.iter()).enumerate() {
-        let orig_tokens = (rh as usize) * (rw as usize);
-        if idx == 0 && protect_first_ref {
-            stats.record_uncompressed(orig_tokens);
-            coords_per_ref.push(None);
-            continue;
-        }
-        let lat_f32 = req.readback(ref_t).await?.to_f32()?;
-        let res = compress_spatial_ref_tokens_with_rgb_guide(
-            &lat_f32,
-            rh as usize,
-            rw as usize,
-            packed_in_ch,
-            None,
-            rgb_guides.map(|gs| &gs[idx]),
-            prune_cfg,
-        )
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "qwen_image_2::spatial_prune".into(),
-            detail: e.to_string(),
-        })?;
-        if stats.record_result(&res) {
-            let compressed_ht = HostTensor::from_f32_as(
-                &res.latents_f32,
-                [1, res.kept_tokens, packed_in_ch],
-                ref_t.dtype(),
-            )?;
-            *ref_t = req.import(compressed_ht).await?;
-            coords_per_ref.push(Some(res.coords_yx));
-            any_compressed = true;
-        } else {
-            coords_per_ref.push(None);
-        }
-    }
-    Ok((enc_refs, any_compressed.then_some(coords_per_ref), stats))
 }
 
 enum Qwen2DenoiseOutcome<'r> {
@@ -792,68 +725,6 @@ struct Qwen2ResumeState {
     edit_source: Option<SourceImage>,
 }
 
-fn validate_compressed_ref_tokens(
-    ref_grids: &[(u32, u32)],
-    compressed: &[CompressedRefCoords],
-    op: &str,
-) -> Result<usize> {
-    if compressed.len() != ref_grids.len() {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint ref_compressed_coords len ({}) != ref_grids len ({})",
-                compressed.len(),
-                ref_grids.len()
-            ),
-        });
-    }
-    let mut total = 0usize;
-    for (idx, (&(rh, rw), coords_opt)) in ref_grids.iter().zip(compressed.iter()).enumerate() {
-        let orig = (rh as usize)
-            .checked_mul(rw as usize)
-            .ok_or_else(|| AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!("checkpoint ref_grid {idx} ({rh}x{rw}) overflows usize"),
-            })?;
-        let count = match coords_opt.as_deref() {
-            Some(coords) => {
-                if coords.is_empty() || coords.len() > orig {
-                    return Err(AuthorError::InvalidShape {
-                        op: op.into(),
-                        detail: format!(
-                            "checkpoint compressed ref {idx} token count {} out of range 1..={orig}",
-                            coords.len()
-                        ),
-                    });
-                }
-                for &(y, x) in coords {
-                    if !y.is_finite()
-                        || !x.is_finite()
-                        || y < 0.0
-                        || x < 0.0
-                        || y >= rh as f32
-                        || x >= rw as f32
-                    {
-                        return Err(AuthorError::InvalidShape {
-                            op: op.into(),
-                            detail: format!(
-                                "checkpoint compressed ref {idx} coord ({y}, {x}) out of [0, {rh})×[0, {rw})"
-                            ),
-                        });
-                    }
-                }
-                coords.len()
-            }
-            None => orig,
-        };
-        total = total.checked_add(count).ok_or_else(|| AuthorError::InvalidShape {
-            op: op.into(),
-            detail: "checkpoint compressed reference token count overflow".into(),
-        })?;
-    }
-    Ok(total)
-}
-
 fn decode_qwen2_resume_checkpoint(
     raw: &[u8],
     layout: &Qwen2ResolvedLayout,
@@ -883,7 +754,11 @@ fn decode_qwen2_resume_checkpoint(
         &ckpt.meta.ref_grids, layout.references.len(), QWEN2_MAX_REFERENCES, 1, QWEN2_IMG_TOKENS_PER_SLOT, op,
     )?;
     let total_ref_tokens = match ckpt.meta.ref_compressed_coords.as_deref() {
-        Some(compressed) => validate_compressed_ref_tokens(&ckpt.meta.ref_grids, compressed, op)?,
+        Some(compressed) => validate_compressed_ref_coords(&ckpt.meta.ref_grids, compressed, 1)
+            .map_err(|e| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: e.to_string(),
+            })?,
         None => raw_ref_tokens,
     };
     let text_seq_exp = ckpt.meta.text_seq_len;
@@ -1075,14 +950,18 @@ async fn run_qwen2_entrypoint<'r>(
                 || layout.edit_frame.is_some()
                 || layout.upscale
                 || interior_preserve);
-        let (enc_refs, ref_compressed_coords, spatial_stats) = maybe_compress_qwen2_ref_latents(
+        let (enc_refs, ref_compressed_coords, spatial_stats) = compress_staged_ref_latents(
             req,
             enc_refs,
             &prep_refs.grids,
             Some(&prep_refs.rgb_guides),
             packed_in_ch,
+            StagedRefLatentRank::Rank3Batch1,
             protect_first,
-            &policy,
+            None,
+            policy.spatial_prune_min_refs,
+            policy.spatial_prune.as_ref(),
+            "qwen_image_2::spatial_prune",
         )
         .await?;
         if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
@@ -2714,36 +2593,48 @@ mod tests {
                         SpatialRgbGuide::from_rgba8_for_vae(&r2_rgba, 48, 48, 4, 6, 6)
                             .map_err(|e| AuthorError::InvalidOp { op: "rgb_guide_r2".into(), detail: e.to_string() })?,
                     ];
-                    let (_, _, noisy_none_stats) = maybe_compress_qwen2_ref_latents(
+                    let (_, _, noisy_none_stats) = compress_staged_ref_latents(
                         req,
                         vec![noisy_r1_t.clone(), noisy_r2_t.clone()],
                         &ref_grids,
                         None,
                         in_c,
+                        StagedRefLatentRank::Rank3Batch1,
                         true,
-                        &quality_policy,
+                        None,
+                        quality_policy.spatial_prune_min_refs,
+                        quality_policy.spatial_prune.as_ref(),
+                        "qwen_image_2::spatial_prune",
                     )
                     .await?;
                     assert_eq!(noisy_none_stats.refs_compressed, 0, "noisy latents without RGB guide must drop 0");
-                    let (_, lone_coords, _) = maybe_compress_qwen2_ref_latents(
+                    let (_, lone_coords, _) = compress_staged_ref_latents(
                         req,
                         vec![noisy_r2_t.clone()],
                         &ref_grids[1..],
                         Some(&rgb_guides[1..]),
                         in_c,
+                        StagedRefLatentRank::Rank3Batch1,
                         false,
-                        &quality_policy,
+                        None,
+                        quality_policy.spatial_prune_min_refs,
+                        quality_policy.spatial_prune.as_ref(),
+                        "qwen_image_2::spatial_prune",
                     )
                     .await?;
                     assert!(lone_coords.is_none(), "a lone reference stays whole");
-                    let (_, rgb_comp_coords, rgb_stats) = maybe_compress_qwen2_ref_latents(
+                    let (_, rgb_comp_coords, rgb_stats) = compress_staged_ref_latents(
                         req,
                         vec![noisy_r1_t, noisy_r2_t],
                         &ref_grids,
                         Some(&rgb_guides),
                         in_c,
+                        StagedRefLatentRank::Rank3Batch1,
                         true, // protect <image1>
-                        &quality_policy,
+                        None,
+                        quality_policy.spatial_prune_min_refs,
+                        quality_policy.spatial_prune.as_ref(),
+                        "qwen_image_2::spatial_prune",
                     )
                     .await?;
                     assert_eq!(rgb_stats.refs_compressed, 1);
@@ -2753,14 +2644,18 @@ mod tests {
                     assert!(rgb_comp[0].is_none(), "protected <image1> must stay uncompressed");
                     assert!(rgb_comp[1].is_some(), "RGB-guided <image2> must be spatially compressed");
 
-                    let (enc_refs, comp_coords, sp_stats) = maybe_compress_qwen2_ref_latents(
+                    let (enc_refs, comp_coords, sp_stats) = compress_staged_ref_latents(
                         req,
                         enc_refs,
                         &ref_grids,
                         None,
                         in_c,
+                        StagedRefLatentRank::Rank3Batch1,
                         true, // protect <image1>
-                        &policy,
+                        None,
+                        policy.spatial_prune_min_refs,
+                        policy.spatial_prune.as_ref(),
+                        "qwen_image_2::spatial_prune",
                     )
                     .await?;
                     assert_eq!(sp_stats.refs_compressed, 1);
@@ -3144,5 +3039,327 @@ mod tests {
             ref0_crop.prep_width,
             ref0_crop.prep_height
         );
+    }
+
+    #[test]
+    fn qwen2_entrypoint_pause_resume_preserves_by_block_serialization() {
+        let (cfg, store) = make_tiny_qwen2_2layer_fixture();
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store)
+            .unwrap()
+            .with_default_slot(DIT_SLOT)
+            .with_slot_config_json(DIT_SLOT, json!(cfg))
+            .with_slot_config_json(VAE_SLOT, json!(QwenImage21VaeConfig::default()));
+        let asked = json!({"prompt": "fox", "width": 64, "height": 64, "seed": 42});
+        let asked = package()
+            .prepare_invocation("generate", asked, &PrepareMeta::default(), None)
+            .unwrap();
+        let layout = asked
+            .prepared_state::<Qwen2ResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+
+        for by_block in [false, true] {
+            let meta = Qwen2ResumeMeta {
+                seed: 42,
+                eff_w: 64,
+                eff_h: 64,
+                turbo: false,
+                text_seq_len: 3,
+                has_padded_tokens: false,
+                ref_grids: vec![],
+                ref_compressed_coords: None,
+                by_block,
+            };
+            let mut first = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, 1, 40, meta);
+            first
+                .push_host_tensor("latent", HostTensor::from_f32(&[0.25; 64], [1, 16, 4]).unwrap())
+                .unwrap();
+            let prompt = HostTensor::from_f32_as(&[1.0; 12], [1, 3, 4], DType::Bf16).unwrap();
+            first.push_host_tensor("prompt_embeds", prompt).unwrap();
+            first.push_opt_host_tensor("ref_latents", None).unwrap();
+            first.push_opt_bool_mask("image_pad_mask", None).unwrap();
+            first.push_outpaint_artifacts(None, None).unwrap();
+            let state = Some(Arc::from(first.finish().unwrap()));
+
+            let mut harness = LocalRunHarness::new();
+            let gate = StepYieldGate::new_arc();
+            harness.yield_gate = Some(Arc::clone(&gate));
+            let mut env = harness.env().with_invoke_meta(InvokeMeta {
+                resume_checkpoint: state,
+                ..Default::default()
+            });
+            let of_run = layout.clone();
+            let paused = host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    gate.request_clean_yield();
+                    run_qwen2_entrypoint(req, &of_run).await
+                })
+            });
+            let state = match paused {
+                Err(ModelError::Paused { state: Some(state), .. }) => state,
+                other => panic!("expected paused checkpoint for by_block={by_block}, got: {:?}", other.err()),
+            };
+            let second =
+                decode_qwen2_resume_checkpoint(state.bytes(), &layout, &cfg, 64, 64, 16, 40)
+                    .unwrap();
+            assert_eq!(second.next_step, 2);
+            assert_eq!(
+                second.meta.by_block, by_block,
+                "real entrypoint pause must preserve by_block={by_block}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen2_resume_checkpoint_handles_legacy_missing_by_block_and_rejects_invalid_compressed_refs() {
+        let (cfg, _) = make_tiny_qwen2_2layer_fixture();
+        let latent = HostTensor::from_f32(&[0.25_f32; 8], [1, 2, 4]).unwrap();
+        let prompt = HostTensor::from_f32_as(&[1.0_f32; 12], [1, 3, 4], DType::Bf16).unwrap();
+        let pad_mask = vec![false, true, false];
+
+        // 1. Legacy payload omitting `by_block` and `ref_compressed_coords` defaults cleanly.
+        let t2i_layout = package()
+            .prepare_invocation(
+                "generate",
+                json!({"prompt": "fox", "width": 64, "height": 64, "seed": 42}),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<Qwen2ResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        let mut legacy = StepCheckpointWriter::new(
+            QWEN2_CHECKPOINT_KIND,
+            2,
+            40,
+            json!({
+                "seed": 42,
+                "eff_w": 64,
+                "eff_h": 64,
+                "turbo": false,
+                "text_seq_len": 3,
+                "has_padded_tokens": false,
+                "ref_grids": []
+            }),
+        );
+        legacy.push_host_tensor("latent", latent.clone()).unwrap();
+        legacy.push_host_tensor("prompt_embeds", prompt.clone()).unwrap();
+        legacy.push_opt_host_tensor("ref_latents", None).unwrap();
+        legacy.push_opt_bool_mask("image_pad_mask", None).unwrap();
+        legacy.push_outpaint_artifacts(None, None).unwrap();
+        let dec_legacy = decode_qwen2_resume_checkpoint(
+            &legacy.finish().unwrap(),
+            &t2i_layout,
+            &cfg,
+            64,
+            64,
+            2,
+            40,
+        )
+        .unwrap();
+        assert!(!dec_legacy.meta.by_block, "missing legacy by_block must default to false");
+        assert!(dec_legacy.meta.ref_compressed_coords.is_none());
+
+        // Explicit `by_block: true` round-trips through wire serialization.
+        let mut block_w = StepCheckpointWriter::new(
+            QWEN2_CHECKPOINT_KIND,
+            3,
+            40,
+            Qwen2ResumeMeta {
+                seed: 42,
+                eff_w: 64,
+                eff_h: 64,
+                turbo: false,
+                text_seq_len: 3,
+                has_padded_tokens: false,
+                ref_grids: vec![],
+                ref_compressed_coords: None,
+                by_block: true,
+            },
+        );
+        block_w.push_host_tensor("latent", latent.clone()).unwrap();
+        block_w.push_host_tensor("prompt_embeds", prompt.clone()).unwrap();
+        block_w.push_opt_host_tensor("ref_latents", None).unwrap();
+        block_w.push_opt_bool_mask("image_pad_mask", None).unwrap();
+        block_w.push_outpaint_artifacts(None, None).unwrap();
+        let dec_block = decode_qwen2_resume_checkpoint(
+            &block_w.finish().unwrap(),
+            &t2i_layout,
+            &cfg,
+            64,
+            64,
+            2,
+            40,
+        )
+        .unwrap();
+        assert_eq!((dec_block.next_step, dec_block.meta.by_block), (3, true));
+
+        // 2. Compressed-reference validation via shared `validate_compressed_ref_coords(..., 1)`:
+        //    zero grids, overflow, length mismatch, empty/excess counts, invalid coords, and
+        //    missing/mismatched `ref_latents` tensor all fail closed with InvalidShape.
+        let ref_layout = package()
+            .prepare_invocation(
+                "generate_turbo",
+                json!({
+                    "prompt": { "text": "edit <ref>", "references": { "ref": "img0" } },
+                    "width": 64,
+                    "height": 64,
+                    "seed": 7
+                }),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<Qwen2ResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        let pack_ref = |ref_grids: Vec<(u32, u32)>,
+                        coords: Option<Vec<CompressedRefCoords>>,
+                        refs: Option<HostTensor>| {
+            let mut w = StepCheckpointWriter::new(
+                QWEN2_CHECKPOINT_KIND,
+                2,
+                4,
+                Qwen2ResumeMeta {
+                    seed: 7,
+                    eff_w: 64,
+                    eff_h: 64,
+                    turbo: true,
+                    text_seq_len: 3,
+                    has_padded_tokens: true,
+                    ref_grids,
+                    ref_compressed_coords: coords,
+                    by_block: false,
+                },
+            );
+            w.push_host_tensor("latent", latent.clone()).unwrap();
+            w.push_host_tensor("prompt_embeds", prompt.clone()).unwrap();
+            w.push_opt_host_tensor("ref_latents", refs).unwrap();
+            w.push_opt_bool_mask("image_pad_mask", Some(&pad_mask)).unwrap();
+            w.push_outpaint_artifacts(None, None).unwrap();
+            w.finish().unwrap()
+        };
+        let two_tok_refs = HostTensor::from_f32_as(&[0.5_f32; 8], [1, 2, 4], DType::Bf16).unwrap();
+
+        #[derive(Clone, Copy)]
+        enum ExpectedErr {
+            Shape(&'static str),
+            Op(&'static str),
+        }
+
+        let invalid_cases: Vec<(&str, ExpectedErr, Vec<u8>)> = vec![
+            (
+                "zero grid height",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(vec![(0, 2)], Some(vec![Some(vec![(0.0, 0.0)])]), Some(two_tok_refs.clone())),
+            ),
+            (
+                "zero grid width",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(vec![(2, 0)], Some(vec![Some(vec![(0.0, 0.0)])]), Some(two_tok_refs.clone())),
+            ),
+            (
+                "overflowing grid with compressed coords",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(
+                    vec![(u32::MAX, u32::MAX)],
+                    Some(vec![Some(vec![(0.0, 0.0), (0.5, 0.5)])]),
+                    Some(two_tok_refs.clone()),
+                ),
+            ),
+            (
+                "ref_compressed_coords len mismatch",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(0.0, 0.0)]), None]),
+                    Some(two_tok_refs.clone()),
+                ),
+            ),
+            (
+                "empty compressed coords",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(vec![(2, 2)], Some(vec![Some(vec![])]), Some(two_tok_refs.clone())),
+            ),
+            (
+                "compressed coords exceed grid area",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(0.0, 0.0); 5])]),
+                    Some(HostTensor::from_f32_as(&[0.5_f32; 20], [1, 5, 4], DType::Bf16).unwrap()),
+                ),
+            ),
+            (
+                "negative coord",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(-0.1, 0.0), (0.5, 0.5)])]),
+                    Some(two_tok_refs.clone()),
+                ),
+            ),
+            (
+                "coord at upper y bound",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(2.0, 0.0), (0.5, 0.5)])]),
+                    Some(two_tok_refs.clone()),
+                ),
+            ),
+            (
+                "coord at upper x bound",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(0.0, 2.0), (0.5, 0.5)])]),
+                    Some(two_tok_refs.clone()),
+                ),
+            ),
+            (
+                "missing ref_latents tensor",
+                ExpectedErr::Op("qwen-image-2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(0.0, 0.0), (0.5, 0.5)])]),
+                    None,
+                ),
+            ),
+            (
+                "wrong ref_latents token count",
+                ExpectedErr::Shape("qwen-image-2::resume_checkpoint"),
+                pack_ref(
+                    vec![(2, 2)],
+                    Some(vec![Some(vec![(0.0, 0.0)])]),
+                    Some(two_tok_refs),
+                ),
+            ),
+        ];
+        for (label, expected, raw) in invalid_cases {
+            let err = decode_qwen2_resume_checkpoint(&raw, &ref_layout, &cfg, 64, 64, 2, 4)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {label}"));
+            match (expected, &err) {
+                (ExpectedErr::Shape(exp_op), AuthorError::InvalidShape { op, .. })
+                | (ExpectedErr::Op(exp_op), AuthorError::InvalidOp { op, .. })
+                    if op == exp_op => {}
+                _ => panic!("unexpected error for {label}: {err:?}"),
+            }
+        }
+
+        // Also directly assert non-finite coords, zero-grid, and 64-bit `checked_add` total
+        // token overflow on `validate_compressed_ref_coords` (divisor 1).
+        assert!(validate_compressed_ref_coords(&[(0, 2)], &[None], 1).is_err());
+        assert!(
+            validate_compressed_ref_coords(&[(u32::MAX, u32::MAX), (u32::MAX, u32::MAX)], &[None, None], 1)
+                .is_err()
+        );
+        assert!(validate_compressed_ref_coords(&[(2, 2)], &[Some(vec![(f32::NAN, 0.0)])], 1).is_err());
+        assert!(validate_compressed_ref_coords(&[(2, 2)], &[Some(vec![(f32::INFINITY, 0.0)])], 1).is_err());
     }
 }
