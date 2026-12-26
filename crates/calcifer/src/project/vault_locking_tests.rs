@@ -1146,6 +1146,31 @@ async fn a_project_with_a_view_nobody_took_over_is_not_locked() {
     drop(served);
 }
 
+/// The clock gives way to an operation that's going at a project's deadline, however short, and looks again as it ends: the project
+/// locks then, with nothing else going on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "past-its-limit", "one");
+    clocks_off(&vault.root);
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
+        session.timer = timer(1, 0);
+    }
+    let going = operating_now(&vault.root).unwrap();
+    LOCKING.lock().unwrap().remove(&vault.root);
+    stir();
+    // The clock's look comes to nothing meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status(&vault.root).state, "unlocked");
+    drop(going);
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
 /// A lock past its deadline too: its session goes before its view does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forced_lock_is_locking_until_its_view_is_gone() {
