@@ -432,6 +432,8 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
     /** A picture from the computer, let go on the last clip's second half: behind it. */
     const drop = async (name: string) => {
       const last = page.locator(".tl-clip").last(), file = picture(name)
+      const rail = await page.locator(".here-side").count()
+      console.log(`RAIL before ${name}: ${rail}, ${rail ? (await page.locator(".here-side").innerText()).replace(/\s+/g, " ").slice(0, 80) : ""}; versions ${JSON.stringify(saved("cut").cut.versions ?? saved("cut").cut.approved ?? null).slice(0, 200)}`)
       await point(last)
       const { x, y, width, height } = (await last.boundingBox())!
       const sent: string[] = [], t0 = Date.now()
