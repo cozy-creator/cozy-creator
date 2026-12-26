@@ -207,6 +207,8 @@ pub(crate) struct ExpertFit {
     state: u64,
     /// What steps needed beyond all that is counted.
     uncounted: u64,
+    /// Bytes that each layer's slots have copied in since it got them, as of when experts last could come back.
+    pub copied: Vec<u64>,
     /// The first layers whose experts RAM could be page-locked for, once it couldn't be for all that should have left.
     ram_for: Option<usize>,
     /// Steps run since one lacked memory or experts came back from being streamed, a draft head's too.
@@ -270,30 +272,52 @@ impl ExpertFit {
         self.layers.iter().map(ExpertLayer::fewest).max().unwrap_or(0)
     }
 
-    /// Chooses the slots if that hasn't been done yet, or if what is needed no longer fits, or if experts can come back
-    /// because so much more is free than a choice leaves that the next one won't undo it. `state` is what the running chat
-    /// keeps; `ram` finds page-locked memory for the experts of the layers it is given. True if they changed.
-    pub(crate) fn choose(&mut self, limits: ExpertLimits, state: u64, ram: impl FnMut(&[ExpertLayer]) -> bool) -> bool {
+    /// Whether so much more is free than a choice of slots leaves that the next one won't undo it.
+    pub(crate) fn can_come_back(&mut self, limits: ExpertLimits, state: u64) -> bool {
         self.state = state;
         // Never within the step that lacked memory: what is free goes up and down, and it might never end.
-        let ran = self.steps > 0;
+        self.steps > 0 && self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES)
+    }
+
+    /// Whether the slots that `to` changes have copied in as much as it takes to load what `to` keeps there instead, and to
+    /// make the room again. So a few short answers move nothing, and at the worst twice as much is copied as had to be.
+    fn worth_it(&self, to: Option<SlotLayers>) -> bool {
+        let (mut takes, mut copied) = (0, 0u64);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let [now, then] = [self.slots, to].map(|slots| slots.and_then(|s| s.of(i, layer.experts)));
+            if now != then {
+                takes += 2 * layer.bytes(then);
+                copied = copied.saturating_add(self.copied.get(i).copied().unwrap_or(0));
+            }
+        }
+        copied >= takes
+    }
+
+    /// Chooses the slots if that hasn't been done yet, or if what is needed no longer fits, or if experts can come back
+    /// and that is worth it. `state` is what the running chat keeps; `ram` finds page-locked memory for the experts of the
+    /// layers it is given. True if they changed.
+    pub(crate) fn choose(&mut self, limits: ExpertLimits, state: u64, ram: impl FnMut(&[ExpertLayer]) -> bool) -> bool {
+        let come_back = self.can_come_back(limits, state);
         let streamed = self.chosen && !self.resident;
-        if streamed && (!ran || (self.steps < self.wait && state + SPARE_BYTES > self.lacked_with)) {
+        if streamed && (self.steps == 0 || (self.steps < self.wait && state + SPARE_BYTES > self.lacked_with)) {
             return false;
         }
         if streamed && self.steps >= self.wait {
             (self.uncounted, self.ram_for) = (self.uncounted / 2, None);
         }
-        let come_back = ran && self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES);
         let before = self.slots;
         if self.chosen && !come_back && self.fits(limits, self.slots, 0) {
             // Also if they were streamed while there was too little room for them.
             self.resident = true;
         } else {
-            self.slots = match self.fits(limits, None, SPARE_BYTES_WITH_ALL) {
+            let slots = match self.fits(limits, None, SPARE_BYTES_WITH_ALL) {
                 true => None,
                 false => self.slots_that_fit(limits, ram),
             };
+            if come_back && !self.worth_it(slots) {
+                return false;
+            }
+            self.slots = slots;
             self.resident = self.slots.is_some() || self.fits(limits, None, 0);
             self.chosen = true;
         }
@@ -650,7 +674,8 @@ pub(crate) mod tests {
         let layer = ExpertLayer { experts: 256, top_k: 8, weights, slots };
         let stays = BTreeMap::from([(("model".into(), "all but the experts".into()), 4 * GIB)]);
         let step = [200 << 20, 0, 60 << 20, 0];
-        ExpertFit { stays, step, plan: 4 * GIB + (260 << 20), steps: 1, ..ExpertFit::of(vec![layer; 40], (0, 0)) }
+        let copied = vec![u64::MAX; 40];
+        ExpertFit { stays, step, plan: 4 * GIB + (260 << 20), steps: 1, copied, ..ExpertFit::of(vec![layer; 40], (0, 0)) }
     }
     const GIB: u64 = 1 << 30;
     /// All experts of a layer.
@@ -732,6 +757,25 @@ pub(crate) mod tests {
         assert!(fit.choose_fewer(card, None, ram_for(40)) && fit.can_leave(32 * GIB) < left);
         while fit.choose_fewer(card, None, ram_for(40)) {}
         assert_eq!((fit.slots, fit.resident), (None, false), "in the end layers are streamed");
+    }
+
+    /// Fails if experts come back for a few short answers, or if what other slots copied counts for them.
+    #[test]
+    fn experts_come_back_from_slots_once_that_is_worth_it() {
+        let (mut fit, card, long, short) = (qwen4(), card_of(23 * GIB), 3 * GIB, 3 * GIB / 2);
+        let [few, many] = [short, long].map(|state| {
+            assert!(fit.choose(card, state, ram_for(40)));
+            fit.slots.unwrap()
+        });
+        assert!(0 < few.layers && few.layers < many.layers);
+        // Each of the others is loaded whole, and leaves again.
+        let takes = 2 * (many.layers - few.layers) as u64 * fit.layers[0].bytes(None);
+        for (copied, slots) in [(takes - 1, many), (takes, few)] {
+            fit.copied[few.layers..many.layers].fill(0);
+            fit.copied[few.layers] = copied;
+            assert_eq!(fit.choose(card, short, ram_for(40)), slots == few);
+            assert_eq!(fit.slots, Some(slots));
+        }
     }
 
     /// Fails if a passing shortage costs experts, or the draft head, for as long as the model is loaded.

@@ -1338,6 +1338,9 @@ impl AuthorSession {
         if fit.layers.is_empty() {
             return Ok(false);
         }
+        if fit.can_come_back(limits, state) {
+            fit.copied = self.backend.expert_bytes_copied(&fit.layers);
+        }
         let changed = fit.choose(limits, state, |layers| self.backend.has_ram_for_experts(layers));
         if changed {
             self.keep_experts(limits);

@@ -80,7 +80,8 @@ fn slots_give_the_same(engine: &Arc<Engine>, slots: usize) {
         }
     }
     assert!(some.stats().cuda_graph_replays > 20, "the slots change inside a captured graph");
-    let (_, copied, picked, _) = some.expert_copies().unwrap().remove(0);
+    let (_, copied, picked, bytes) = some.expert_copies().unwrap().remove(0);
+    assert_eq!(some.expert_bytes_copied(&graph(&store, 1).expert_layers()), [u64::from(copied) * bytes]);
     let picks = 12 * TOP_K * (40 + 1 + 3 + 8 + 200 + 1);
     assert_eq!(picked as usize, picks);
     let least = if slots == SLOTS { 100 } else { slots as u32 };
