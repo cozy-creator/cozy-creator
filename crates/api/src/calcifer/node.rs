@@ -426,8 +426,11 @@ pub fn field_schema(field: &ToolField) -> Value {
     if field.label.to_lowercase() != field.field.replace('_', " ") {
         said["title"] = json!(field.label);
     }
+    if let Some(unset) = unset_is_read(field) {
+        said["description"] = json!(format!("Null {unset}"));
+    }
     if let Some(description) = &field.description {
-        said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{description} {ours}.")));
+        said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{}. {ours}.", description.trim_end_matches('.'))));
     }
     if let Some(default) = &field.default {
         said["default"] = default.clone();
@@ -652,16 +655,24 @@ fn row(name: &str, said: &str) -> String {
     format!("{name:13}{said}")
 }
 
+fn value(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+}
+
+/// What null does for a field that a rewriter may read.
+fn unset_is_read(field: &ToolField) -> Option<String> {
+    let usual = field.usual.as_ref().map(|usual| format!(", else {}", value(usual)));
+    field.inferable.then(|| format!("reads it from the prompt{}", usual.unwrap_or_default()))
+}
+
 /// A field's type in words, its range, choices and default.
 pub fn words(field: &ToolField) -> String {
-    let default = |shown: &str| match (&field.usual, &field.default) {
-        (Some(_), _) => format!("; null reads it from the prompt, else {shown}"),
-        (None, _) if field.inferable => "; null reads it from the prompt".to_owned(),
+    let default = |shown: &str| match (unset_is_read(field), &field.default) {
+        (Some(read), _) => format!("; null {read}"),
         (None, Some(_)) => format!(", default {shown}"),
         (None, None) => String::new(),
     };
-    let value = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-    let default_value = field.usual.as_ref().or(field.default.as_ref()).map(value).unwrap_or_default();
+    let default_value = field.default.as_ref().map(value).unwrap_or_default();
     let said = match field.ty {
         FieldType::Words => "text".to_owned(),
         FieldType::Prompt => match &field.takes {
@@ -737,7 +748,7 @@ mod tests {
         assert_eq!((lines[at].ends_with("true or false; null reads it from the prompt, else true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
         assert_eq!(explain_tool(&tool, &["hear_source_audio"]).unwrap()[1..], [said.clone()]);
         let schema = block_schema(&tool);
-        assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));
+        assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(format!("{said}. Null reads it from the prompt, else true.")));
         assert!(schema["properties"]["turbo"].get("description").is_none());
         assert_eq!(explain_tool(&tool, &["turbo"]).unwrap().len(), 1);
         let seed = ToolField { ty: FieldType::Seed, description: Some("Which noise it starts from.".into()), ..ToolField::default() };

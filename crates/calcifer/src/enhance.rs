@@ -457,7 +457,7 @@ impl EnhancerService {
                 })
                 .collect();
             let done = EnhancedResult {
-                as_written: reply.as_written,
+                as_written: reply.as_written && prompt == asked.written.prompt.trim(),
                 prompt,
                 rewriter,
                 rewriter_label,
@@ -571,8 +571,10 @@ impl PromptFor<'_> {
                 &explicit_owned
             }
         };
+        // Also one without a file yet, as an angle of an orbit.
+        let has_picture = self.canonical.media.iter().any(|media| media.kind.eq_ignore_ascii_case("image"));
         let inferable_params =
-            collect_inferable_params(self.callable, self.explicit_inputs, explicit_fields, has_images);
+            collect_inferable_params(self.callable, self.explicit_inputs, explicit_fields, has_picture);
         let inferable_sig = serde_json::to_string(&inferable_params).unwrap_or_default();
 
         let cache_sig = guide_sha256(&format!(
@@ -1916,6 +1918,29 @@ mod tests {
         assert!(unset.unasked.is_empty());
         assert_eq!(rewriting(json!({"prompt": written, "duration": 8.0})).unasked, BTreeSet::from(["duration_s".to_owned()]));
 
+        // A swap needs a picture, and an angle of an orbit is one before its file is cut.
+        let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+        let kinds = |pictures: &[&str]| {
+            let media = pictures.iter().map(|asset| CanonicalMedia { slot: 2, role: "reference".into(), kind: "image".into(), label: "<hero>".into(), asset: (*asset).into(), description: None });
+            let canonical = CanonicalPrompt { prompt: "Replace the man with <hero>".into(), media: media.collect(), edit_mode: None, negative_prompt: None, aspect_ratio: None };
+            let rewriting = PromptFor {
+                package: h3.package,
+                entrypoint: "edit",
+                model_target: "minimax-h3/edit",
+                callable: edit,
+                interface: Some(&interface),
+                made: &Map::new(),
+                canonical: &canonical,
+                explicit_inputs: &Map::new(),
+                explicit_fields: None,
+                mode: EnhancerMode::Qwen4,
+            }
+            .rewriting()
+            .unwrap();
+            rewriting.inferable_params.iter().find(|spec| spec.name == "edit").unwrap().choices.len()
+        };
+        assert_eq!((kinds(&[]), kinds(&["sha256:dddd"]), kinds(&["cut:0"])), (2, 5, 5));
+
         let chosen = async |params: Value| {
             let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": "[Shot 1] A lighthouse.", "params": params})).unwrap();
             let asked = Asked { unset: unset.inferable_params.clone(), written: Written { prompt: written.into(), edits: false }, ..Default::default() };
@@ -1931,10 +1956,13 @@ mod tests {
         assert_eq!(chosen(json!({"duration_s": {"said": "a long shot", "value": 15}, "turbo": {"said": "", "value": false}, "generate_audio": {"said": "", "value": false}})).await, json!({}));
 
         // Without a usable rewrite the package sends the person's own prompt back, with what was read from it, and the run says so.
-        let own = Asked { written: Written { prompt: written.into(), edits: false }, ..Default::default() };
-        let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": written, "as_written": true})).unwrap();
-        let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), own, false, false, || async { Ok(reply) }).await;
-        assert!(matches!(outcome, Ok(EnhanceOutcome::Enhanced(kept)) if kept.as_written && kept.said().contains("as you wrote it")));
+        // One from outside that says so of other words isn't believed.
+        for (sent, own) in [(written, true), ("Another prompt.", false)] {
+            let asked = Asked { written: Written { prompt: written.into(), edits: false }, ..Default::default() };
+            let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": sent, "as_written": true})).unwrap();
+            let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), asked, false, false, || async { Ok(reply) }).await;
+            assert!(matches!(outcome, Ok(EnhanceOutcome::Enhanced(kept)) if kept.as_written == own && kept.said().contains("as you wrote it") == own), "{sent}");
+        }
 
         // On a direct run, what its person set stays, though the rewrite came for something else.
         let read = BTreeMap::from([("duration_s".to_owned(), Chosen { value: json!(15), said: "15 second".into() })]);

@@ -214,7 +214,7 @@ export function EnhancedPromptDrawer({
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
           {entry?.as_written ? (
-            <p className="enhanced-drawer-note muted">{entry.rewriter_label || "The rewriter"} gave no usable rewrite, so your prompt goes as you wrote it. Refresh asks again.</p>
+            <p className="enhanced-drawer-note muted">{entry.rewriter_label || "The rewriter"} gave no usable rewrite, so your prompt goes as you wrote it. Another wording may help.</p>
           ) : rewrite ? (
             <p className="enhanced-drawer-text">{rewrite}</p>
           ) : (
