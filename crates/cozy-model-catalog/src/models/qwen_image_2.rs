@@ -3,8 +3,8 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
-    QUANTIZE_SOURCE_SLOTS, QuantizeInput, RATIO_16_EXTRA_JSON, weights_output,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, RATIO_16_EXTRA_JSON,
+    quantize_entrypoint, weights_output,
 };
 
 const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}";
@@ -202,21 +202,6 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
     EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT_WITH_FUN_ACC, TEXT_ENCODER_SLOT,
     turbo_lora_slot(false, Some("request.turbo")), VAE_SLOT,
 ];
-const QUANTIZE_SLOTS: &[SlotSpec] = &[
-    QUANTIZE_SOURCE_SLOTS[0],
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: false,
-        class: Some("QwenImage21Model"),
-        components: &["text_encoder", "transformer"],
-        component_use: &[("denoise", &["transformer"]), ("encode", &["text_encoder"])],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
 const UPSCALE_SLOTS: &[SlotSpec] = &[
     MODEL_SLOT_WITH_FUN_ACC, RESTORE_LORA_SLOT, TEXT_ENCODER_SLOT, turbo_lora_slot(true, None), VAE_SLOT,
 ];
@@ -248,15 +233,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(90)
         .with_result_json(IMAGE_RESULT_JSON)
         .with_estimate(EstimateSpec { size: &[("megapixels", "double(request.megapixels)"), ("steps", "request.turbo ? 4.0 : 40.0")], ms: "measured(machine, \"generate\").warm_ms * (0.966 * pow(size.megapixels / measured(machine, \"generate\").request.megapixels, 1.19) * size.steps / 40.0 + 0.034)" }),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_export("quantize_calibrated")
-        .with_memoize(false, &[])
-        .with_concurrency(cozy_plugin_spec::ConcurrencyMode::Exclusive)
-        .with_ephemeral_outputs(true)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("qwen_image_2")
@@ -307,12 +284,12 @@ const fn qwen2_recipe(
 const RECIPES: &[RecipeSpec] = &[
     qwen2_recipe(
         "int8", "int8", "INT8",
-        "sha256:d589f0eec53010fbf2be21dc31482a181c04386d203aeeb5f4fef314e589b0d4",
+        "sha256:1a0dc761464469a6bf243a565121e37a759e40f5d8563cc50c6f6b7eda2fca7f",
         &[("text_encoder.*", "ggml.q8_0")],
     ),
     qwen2_recipe(
         "w4a8", "w4a8", "W4A8",
-        "sha256:a7cd0d09bc38560b3c7d8dfc53ccb8fc7f3eeb5657b67145dd646d62aa69f62c",
+        "sha256:a4d45eb5141e28ef79a47065a573b3fa6110b9e0f969d634bfb2e8bd6eaab5c9",
         &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "w4a8.convrot")],
     ),
 ];
