@@ -1355,21 +1355,17 @@ mod tests {
         }
     }
 
-    /// The tokens of 15 s from 36 tokens of text.
-    const FROM_TEXT: usize = 109_098;
-    /// Those of 15 s that go by a clip as long and a picture, as cr-619's run counted them.
-    const WITH_CLIP: usize = 233_678;
-
-    /// A whole step of 15 s with so many tokens in all, dense and with Sol, first and last layer included, with its
-    /// feed-forward in so many `parts`; and the kernel of its attention.
-    fn steps_of_15_s(rows: usize, parts: usize) -> [(strassen::exec::graph::OpGraph, &'static str); 2] {
+    /// A whole step of so many frames, dense and with Sol, first and last layer included, with its feed-forward in so many
+    /// `parts`; its tokens, and the kernel of its attention. From 36 tokens of text, or by a clip as long: then what the text
+    /// encoder makes of both is 16,340 tokens, as in cr-664's run, and the clip's own rows lie behind the sound's.
+    fn steps(frames: u32, by_clip: bool, parts: usize) -> [(strassen::exec::graph::OpGraph, usize, &'static str); 2] {
         let mut cfg = MinimaxH3Config::fl2va();
         // Every block needs the same, and checking each plan of all 50 takes an unoptimized build minutes.
         let blocks = std::mem::replace(&mut cfg.num_layers, 4);
-        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, 362, 36, Vec::new()).unwrap();
-        assert_eq!(geom.total_tokens, FROM_TEXT);
+        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, frames, 36, Vec::new()).unwrap();
         let (audio, video) = (geom.audio_tokens, geom.target_video_tokens);
-        let given = rows - audio - video;
+        let (text, clip) = if by_clip { (16_340, video) } else { (36, 0) };
+        let rows = text + audio + clip + video;
         let (h, ff, inner) = (cfg.hidden_size as usize, cfg.ffn_dim as usize, cfg.attn_inner_dim() as usize);
         let (hd, half) = (cfg.attention_head_dim as usize, H3_ROPE_HALF_ROTARY_DIM);
         let (video_width, audio_width) = (cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize);
@@ -1401,11 +1397,14 @@ mod tests {
         [(0, "attention_int8_mma"), (6, "block_sparse_attention_int8_mma")].map(|(step_idx, kernel)| {
             let spec = crate::runner::H3Ref2VaStepSpec {
                 blocks: crate::runner::H3DitBlockSpec {
-                    segments: vec![segment(0, given, H3_TEXT_TAG), segment(given, audio, H3_AUDIO_TAG), segment(given + audio, video, H3_VIDEO_TAG)],
+                    segments: [segment(0, text, H3_TEXT_TAG), segment(text, audio, H3_AUDIO_TAG), segment(text + audio, clip, H3_VIDEO_TAG), segment(rows - video, video, H3_VIDEO_TAG)]
+                        .into_iter()
+                        .filter(|segment| segment.len > 0)
+                        .collect(),
                     step_idx,
                     total_steps: 8,
                     global_seq_len: rows,
-                    protected_prefix: given.min(16_580) + audio,
+                    protected_prefix: text + audio,
                     attn_policy: policy.clone(),
                     outlier_key_blocks: vec![false; cfg.num_layers],
                     sequence_parallel: false,
@@ -1413,10 +1412,14 @@ mod tests {
                     fold_norm_weights: true,
                 },
                 pack_runs: vec![
-                    crate::runner::H3PackRun::Static { offset: 0, len: given },
+                    crate::runner::H3PackRun::Static { offset: 0, len: text },
                     crate::runner::H3PackRun::TargetAudio { offset: 0, len: audio },
+                    crate::runner::H3PackRun::Static { offset: text, len: clip },
                     crate::runner::H3PackRun::TargetVideo { offset: 0, len: video },
-                ],
+                ]
+                .into_iter()
+                .filter(|run| !matches!(run, crate::runner::H3PackRun::Static { len: 0, .. }))
+                .collect(),
                 target_video_len: video,
                 target_audio_len: audio,
                 update_video: true,
@@ -1427,7 +1430,7 @@ mod tests {
             let inputs = [
                 ("video", of(&[video, video_width], DType::F32)),
                 ("audio", of(&[audio, audio_width], DType::F32)),
-                ("given", of(&[given, h], DType::Bf16)),
+                ("given", of(&[text + clip, h], DType::Bf16)),
                 ("adaln", of(&[blocks, 3, 6, h], DType::Bf16)),
                 ("norm_out", of(&[2, 2, h], DType::Bf16)),
                 ("cos", of(&[rows, half], DType::F32)),
@@ -1444,7 +1447,7 @@ mod tests {
                 )?;
                 Ok(vec![ops.add(xs[0], ops.scale_by(video.unwrap(), xs[11])?)?, ops.add(xs[1], ops.scale_by(audio.unwrap(), xs[11])?)?])
             });
-            (g.unwrap(), kernel)
+            (g.unwrap(), rows, kernel)
         })
     }
 
@@ -1476,7 +1479,7 @@ mod tests {
     fn a_step_of_15_s_fits_in_6_gib_by_groups_of_heads() {
         // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
         let on_a_card = [[10_358, 6_578, 5_082, 4_172], [10_940, 6_868, 5_082, 4_172]];
-        let calculated = steps_of_15_s(FROM_TEXT, 8).map(|(step, kernel)| {
+        let calculated = steps(362, false, 8).map(|(step, _, kernel)| {
             [least(&step, kernel, false, 60 << 30), least_in_groups(&step, kernel, 2), least_in_groups(&step, kernel, 4), least_in_groups(&step, kernel, 8)].map(|bytes| bytes >> 20)
         });
         eprintln!("15 s: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
@@ -1484,27 +1487,34 @@ mod tests {
     }
 
     /// With the smallest budget that admission lets a run in with, and with larger ones, a step fits beside the run's own
-    /// tensors. Its feed-forward goes in fewer parts with a larger budget, and 15 s with a clip as long were let in at 10 GiB
+    /// tensors. Its feed-forward goes in fewer parts with a larger budget, and 15 s by a clip as long were let in at 10 GiB
     /// where they needed 10.3 (cr-664).
     #[test]
     fn a_step_fits_wherever_admission_lets_it_in() {
         const MIB: u64 = 1 << 20;
         let cfg = MinimaxH3Config::fl2va();
         let (h, ff) = (cfg.hidden_size as u64, cfg.ffn_dim as usize);
-        // Beside the step the card held 298 and 411 MiB of the run's own tensors, by the session's log on an RTX 4090.
-        for (rows, kept) in [(FROM_TEXT, 298 * MIB), (WITH_CLIP, 411 * MIB)] {
+        let mut short = Vec::new();
+        for (frames, by_clip) in [(124, false), (243, false), (362, false), (124, true), (243, true), (362, true)] {
+            // What the card held of the run's own tensors beside a step of 15 s, by the session's log on an RTX 4090; shorter
+            // ones have less.
+            let kept = 298 * MIB;
+            let rows = steps(frames, by_clip, 8)[0].1;
             let a_block = 372 * MIB;
             let counted = strassen::models::least_step_bytes(rows as u64, h, true) + a_block;
             for budget in [counted, 9_600 * MIB, 11_520 * MIB, 15_360 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);
-                for (step, kernel) in steps_of_15_s(rows, parts) {
-                    let needs = least_in_groups(&step, kernel, 8) + kept;
-                    eprintln!("{rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);
-                    assert!(needs <= budget, "{rows} tokens in {parts} parts need {} of {} MiB", needs / MIB, budget / MIB);
+                for (step, _, kernel) in steps(frames, by_clip, parts) {
+                    let needs = least_in_groups(&step, kernel, 8);
+                    eprintln!("{frames} frames, by a clip: {by_clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);
+                    if needs + kept > budget {
+                        short.push(format!("{rows} tokens in {parts} parts need {} and {} of {} MiB", needs / MIB, kept / MIB, budget / MIB));
+                    }
                 }
             }
         }
+        assert!(short.is_empty(), "{short:#?}");
     }
 
     #[test]
