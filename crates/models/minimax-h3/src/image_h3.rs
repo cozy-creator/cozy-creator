@@ -624,6 +624,8 @@ pub fn build_h3_packed_image_layout_with_compressed_refs(
     let (mut cursor, mut time) = (texts, texts as f64);
     for (idx, &(rh, rw, offset)) in ref_specs.iter().enumerate() {
         let compressed = ref_compressed_coords.and_then(|c| c[idx].as_deref());
+        // Trial (cr-637): the source of an extended picture lies in the picture's own time, as a given frame does in H3's video.
+        let in_the_picture = idx == 0 && ref_specs.len() == 1 && compressed.is_some() && (rh, rw) == (target_latent_h, target_latent_w);
         if let Some(coords_yx) = compressed {
             match offset {
                 Some((ro, co)) => {
@@ -669,7 +671,9 @@ pub fn build_h3_packed_image_layout_with_compressed_refs(
                 cursor += 1;
             }
         }
-        time += 1.0;
+        if !in_the_picture {
+            time += 1.0;
+        }
     }
     let audio_start = cursor;
     let video_start = audio_start + audio_rows;
