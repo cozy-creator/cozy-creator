@@ -4,7 +4,7 @@
 //! leave a copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be
 //! what reading the same tokens once would leave.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1737,47 +1737,55 @@ fn chats_that_take_turns_share_a_graph() {
     });
 }
 
-/// Two chats that take turns on a card with room for the state of both, but not for that of a saved one that nobody goes on from. Fails
-/// if a question pushes the state of either off the card, though unread for longer: its rows would cross the bus at every step from then on.
+/// A text of a state's size, another for each `seed`. A card holds its limit against the tensors alone, and against what a step plans by
+/// itself, which takes whole pages: so a state is larger there.
+fn text(host: &SessionRequestHost<'_>, seed: u32, tokens: u32) -> Vec<u32> {
+    (0..if host.is_cuda_host() { 1_000 * tokens } else { tokens }).map(|i| (i * 5 + seed) % 29 + 2).collect()
+}
+
+/// What `run` says of the first limit under which an eighth of `states` leaves the card, so rows of a state too, from room for all of them
+/// down to half. It returns how many bytes left last.
+fn first_to_leave<T>(host: &mut SessionRequestHost<'_>, states: u64, mut run: impl FnMut(&mut SessionRequestHost<'_>, Option<u64>) -> (T, u64)) -> (T, u64) {
+    let steps = if host.is_cuda_host() { 0 } else { host.session().peak_plan_vram_bytes() };
+    let mut lower = (4..=8).rev().map(|n| run(host, Some(steps + states * n / 8)));
+    lower.find(|(_, left)| *left >= states / 8).expect("nothing had to leave")
+}
+
+/// Three saved chats, of which one is being answered and another is asked, on a card without room for all. Fails if that pushes the state of
+/// either off the card: its rows would cross the bus at every step from then on. The idle one was read last, so it's the last to go if
+/// nothing else decided.
 #[test]
 fn a_saved_chat_leaves_the_card_before_one_being_written() {
-    fn ask<'r>(model: &'static Lm, req: &mut Request<'r>, ids: &[u32], turn: usize) -> Generated {
-        let mut prompt = Tokens::from_ids(ids);
-        prompt.turn_boundaries = vec![turn];
-        // A token at a time, so that every step has the same plan.
-        let mut s = in_pieces(req, 1).reusable();
-        say(model, req, &mut s, Prompt(prompt), 2, DraftPolicy::Off).unwrap()
-    }
-    let run = |host: &mut SessionRequestHost<'_>, model: &'static Lm, limit: Option<u64>| {
-        host.session_mut().clear_llm_prefix_cache();
-        host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
-        let before = host.session().stats().host_ram_evicted_bytes_total;
-        let (said, state) = with_request(host, |req| {
-            ask(model, req, &[2, 9, 4], 2);
-            let mut written = in_pieces(req, 1);
-            let mut ids = vec![3, 10, 5, 12];
-            let begun = say(model, req, &mut written, &ids, 4, DraftPolicy::Off).unwrap();
-            ids.extend(begun.tokens);
-            // Read last, and so the last to go if nothing else decided.
-            ask(model, req, &[7, 13, 8], 2);
-            let answer = ask(model, req, &[2, 9, 4, 11, 6, 13, 8], 5);
-            assert_eq!(answer.usage.cached, 2);
-            let next = say(model, req, &mut written, &ids, 1, DraftPolicy::Off).unwrap();
-            let state = written.state.target.values().map(|t| t.desc().byte_len().unwrap());
-            ((ids, answer.tokens, next.tokens), state.sum::<u64>())
-        });
-        let stats = host.session().stats();
-        let left = stats.host_ram_evicted_bytes_total - before;
-        (said, state, stats.host_to_device_input_bytes_last_run, left)
-    };
     everywhere(|host, model| {
-        let (want, state, crossed, left) = run(host, model, None);
+        let [written, asked, idle] = [1, 2, 3].map(|seed| text(host, seed, 8));
+        let states = Cell::new(0);
+        let mut run = |host: &mut SessionRequestHost<'_>, limit: Option<u64>| {
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
+            host.session_mut().clear_llm_prefix_cache();
+            [&written, &asked, &idle].map(|ids| save(host, model, ids));
+            states.set(saved_size(host.session()));
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
+            host.session_mut().clear_peak_plan_vram_bytes();
+            let before = host.session().stats().host_ram_evicted_bytes_total;
+            let said = with_request(host, |req| {
+                let (mut s, prompt) = (req.session("m").reusable(), Tokens::from_ids(&[&written[..], &[9]].concat()));
+                let opts = GenerateOptions { max_tokens: 6, draft: DraftPolicy::Off, ..GenerateOptions::default() };
+                let mut writes = req.generate(&mut s, &prompt, model, &opts);
+                (0..3).for_each(|_| _ = writes.step_one());
+                let others = [(&idle, 7), (&asked, 11)].map(|(ids, next)| {
+                    let answer = ask(model, req, &[&ids[..], &[next]].concat(), 4, DraftPolicy::Off, true);
+                    assert_eq!(answer.usage.cached as usize, ids.len());
+                    answer.tokens
+                });
+                (block_on(writes).unwrap().tokens, others)
+            });
+            let stats = host.session().stats();
+            ((said, stats.host_to_device_input_bytes_last_run), stats.host_ram_evicted_bytes_total - before)
+        };
+        let (want, left) = run(host, None);
         assert_eq!(left, 0);
-        let limit = host.session().peak_plan_vram_bytes() + state * 5 / 2;
-        let (said, _, crosses, left) = run(host, model, Some(limit));
-        assert_eq!(said, want);
-        assert!(left > 0, "there was room for all of it");
-        assert_eq!(crosses, crossed, "of a state of {state} B");
+        let (got, left) = first_to_leave(host, states.get(), &mut run);
+        assert_eq!(got, want, "{left} B of {} B left", states.get());
     });
 }
 
@@ -1807,6 +1815,11 @@ fn saved_bytes(session: &mut AuthorSession) -> BTreeMap<(usize, bool, StateKey),
         }
     }
     all
+}
+
+/// How much that takes.
+fn saved_size(session: &AuthorSession) -> u64 {
+    saved(session).iter().flat_map(|(_, values)| values).map(|(.., t)| t.byte_len()).sum()
 }
 
 /// `ids` answered in a chat of its own, or in one that goes on from a saved prompt and is `saved`.
@@ -1990,45 +2003,31 @@ fn no_chat_writes_behind_the_system_turn() {
     });
 }
 
-/// Two saved chats on a card with room for little more than one. A question in the one that was read longest ago writes on behind its rows,
-/// so they're a running chat's, though a saved prompt has them too: the other's leave the card. Fails if its own do, as they'd cross the
-/// bus at every step from then on.
+/// Two saved chats on a card without room for both. A question in the one that was read longest ago writes on behind its rows, so they're a
+/// running chat's, though a saved prompt has them too: the other's leave the card. Fails if its own do, as they'd cross the bus at every
+/// step from then on.
 #[test]
 fn rows_written_behind_stay_on_the_card() {
-    let start = [2, 9, 4, 11, 6, 13, 8];
-    // It has room for 512 tokens, to tell whose left.
-    let other: Vec<u32> = (0..300).map(|i| i * 7 % 29 + 2).collect();
-    let state = |session: &AuthorSession, tokens: usize| {
-        let of = saved(session).into_iter().find(|(consumed, _)| *consumed == tokens).unwrap().1;
-        of.iter().map(|(.., t)| t.byte_len()).sum::<u64>()
-    };
     everywhere(|host, model| {
-        let run = |host: &mut SessionRequestHost<'_>, room: Option<(u64, u64)>| {
+        let (start, other) = (text(host, 1, 8), text(host, 2, 12));
+        let states = Cell::new(0);
+        let mut run = |host: &mut SessionRequestHost<'_>, limit: Option<u64>| {
             host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
             host.session_mut().clear_llm_prefix_cache();
-            save(host, model, &start);
-            save(host, model, &other);
-            let (own, others) = (state(host.session(), start.len()), state(host.session(), other.len()));
-            host.session_mut().backend_mut().config_mut().oom_limit_bytes = room.map(|(steps, state)| steps + state);
-            // Of the question's own steps: on a card a longer one can take whole pages more than these states do.
+            [&start, &other].map(|ids| save(host, model, ids));
+            states.set(saved_size(host.session()));
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
             host.session_mut().clear_peak_plan_vram_bytes();
             let before = host.session().stats().host_ram_evicted_bytes_total;
-            let ids = [&start[..], &[15, 16]].concat();
-            let said = with_request(host, |req| ask(model, req, &ids, 6, DraftPolicy::Off, true));
+            let said = with_request(host, |req| ask(model, req, &[&start[..], &[15, 16]].concat(), 6, DraftPolicy::Off, true));
             assert_eq!(said.usage.cached as usize, start.len());
             let stats = host.session().stats();
-            let left = stats.host_ram_evicted_bytes_total - before;
-            (said.tokens, own, others, stats.host_to_device_input_bytes_last_run, left)
+            ((said.tokens, stats.host_to_device_input_bytes_last_run), stats.host_ram_evicted_bytes_total - before)
         };
-        let (want, own, others, crossed, left) = run(host, None);
+        let (want, left) = run(host, None);
         assert_eq!(left, 0);
-        let steps = host.session().peak_plan_vram_bytes();
-        // The first limit that is too low for both.
-        let mut lower = (0..=8).rev().map(|n| run(host, Some((steps, own + others * n / 8))));
-        let (said, .., crosses, left) = lower.find(|(.., left)| *left > 0).expect("nothing had to leave");
-        assert_eq!(said, want);
-        assert!(0 < left && left <= others, "{left} B left, {own} B are its own and {others} B the other's");
-        assert_eq!(crosses, crossed, "of a state of {own} B");
+        let (got, left) = first_to_leave(host, states.get(), &mut run);
+        assert_eq!(got, want, "{left} B of {} B left", states.get());
     });
 }
 
