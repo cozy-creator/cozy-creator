@@ -14,7 +14,8 @@ use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use qwen_lm::qwen3_vl;
 use serde::{Deserialize, Serialize};
 use strassen::Error;
-use strassen::adapter::InferenceProfile;
+use strassen::adapter::{InferenceProfile, has_outlier_key_gain};
+use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_components::vae::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_bf16,
@@ -65,8 +66,10 @@ pub const QWEN2_UPSCALE_MAX_EXTRA_REFERENCES: usize = QWEN2_MAX_REFERENCES - 1;
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
+const QWEN2_OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "qwen_image_2.outlier_qk_layers";
 
 const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
+const QWEN2_REFERENCE_MIN_PIXELS: u64 = 65_536;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
@@ -341,6 +344,46 @@ enum Qwen2DenoiseOutcome<'r> {
     },
 }
 
+/// Inspect `transformer_blocks.{i}.attn.{norm_q,norm_k}.weight` via
+/// [`CheckpointWeightStore::read_f32`] and [`strassen::adapter::has_outlier_key_gain`] to find
+/// every block whose Q or K RMSNorm gain carries an outlier channel
+/// (`max(|w|) >= KEY_GAIN_CREST * rms(w)`), always including block `0`.
+///
+/// On `Qwen/Qwen-Image-2.1`, block 19 (`norm_q[73] = 6.469`, `norm_k[73] = 6.438`, `3.54× RMS`)
+/// is automatically detected alongside block 0 so default `Int8Mma` attention routes blocks
+/// `[0, 19]` to lossless 16-bit exact SDPA while blocks `1..18, 20..31` stay on `Int8Mma`.
+pub fn detect_qwen2_outlier_qk_layers(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    num_layers: usize,
+) -> Vec<usize> {
+    let mut layers = Vec::new();
+    if num_layers > 0 {
+        layers.push(0);
+    }
+    for i in 1..num_layers {
+        let is_outlier = ["norm_q", "norm_k"].iter().any(|norm| {
+            let key = format!("transformer_blocks.{i}.attn.{norm}.weight");
+            store
+                .read_f32(slot, &key)
+                .ok()
+                .is_some_and(|vals| has_outlier_key_gain(&vals))
+        });
+        if is_outlier {
+            layers.push(i);
+        }
+    }
+    layers
+}
+
+fn resolve_qwen2_attention(req: &Request<'_>) -> DenseAttention {
+    let base = req.dense_attention();
+    match req.host_resource::<Vec<usize>>(QWEN2_OUTLIER_QK_LAYERS_RESOURCE_KEY) {
+        Some(layers) => base.with_outlier_layers(layers.iter().copied()),
+        None => base,
+    }
+}
+
 /// The picture from `latent` on. The pass over prompt and references, and each step, are one computation where the card
 /// can hold it with all keys and values. If there's no plan for that, or memory runs out in it, they run block by
 /// block, as does a picture that was paused so (`by_block`): its keys and values may be less exact.
@@ -419,7 +462,7 @@ async fn denoise_whole<'r>(
 
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
-    let attention = req.dense_attention();
+    let attention = resolve_qwen2_attention(req);
     let cond = (&cos_target, &sin_target, &prefix_kv);
     let outcome = req
         .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
@@ -591,7 +634,7 @@ async fn denoise_by_block<'r>(
     // 2. Per-step FP32 Euler denoising overlapping `prefetch_layer(idx + 1)` with `read_layer(idx)`.
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
-    let attention = req.dense_attention();
+    let attention = resolve_qwen2_attention(req);
 
     for (s_idx, st) in sampler.steps().enumerate().skip(start_step) {
         req.check_cancelled()?;
@@ -1188,6 +1231,23 @@ fn qwen2_from_upscale(i: &UpscaleInput) -> ImageDitRequestInput {
     }
 }
 
+/// Upscale `(w, h)` on the `QWEN2_REFERENCE_ALIGN` (32 px) grid when its area falls below
+/// Qwen3-VL's `min_pixels` (`65_536`), matching `qwen3_vl::smart_resize`'s `ceil` rounding so
+/// VLM vision slots and VAE latent grids stay 100% token-aligned.
+fn enforce_ref_min_pixels(w: u32, h: u32) -> (u32, u32) {
+    let area = u64::from(w).saturating_mul(u64::from(h));
+    if area >= QWEN2_REFERENCE_MIN_PIXELS || area == 0 {
+        return (w, h);
+    }
+    let beta = (QWEN2_REFERENCE_MIN_PIXELS as f64 / area as f64).sqrt();
+    let f = f64::from(QWEN2_REFERENCE_ALIGN);
+    let w_up = (((f64::from(w) * beta / f).ceil() as u32) * QWEN2_REFERENCE_ALIGN)
+        .clamp(QWEN2_REFERENCE_ALIGN, QWEN2_CANVAS.max_side);
+    let h_up = (((f64::from(h) * beta / f).ceil() as u32) * QWEN2_REFERENCE_ALIGN)
+        .clamp(QWEN2_REFERENCE_ALIGN, QWEN2_CANVAS.max_side);
+    (w_up, h_up)
+}
+
 fn resolve_ref_dims(
     upscale: bool, has_edit_target: bool, edit_frame: Option<EditFrame>,
     allow_outpaint_padding: bool, ref_count: usize, idx: usize,
@@ -1196,16 +1256,15 @@ fn resolve_ref_dims(
     if src_w == 0 || src_h == 0 {
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
-    if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
+    let (w, h) = if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
         if !upscale && !allow_outpaint_padding && ref_count > 1 {
             // For multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
             // `QwenImage21Pipeline`'s 1 MP condition area using the cropped/overlap aspect ratio
             // (handling no-frame, pure-crop, and outpaint uniformly with zero letterbox slabs) so
             // 4+ references never blow the 32-layer BF16 prefix KV budget on 24–32 GiB GPUs.
             let (rw, rh) = edit_frame.map_or((src_w, src_h), |ef| ef.overlap_dimensions(src_w, src_h));
-            return Ok(calculate_qwen2_reference_dimensions(rw, rh)?);
-        }
-        if let Some(ef) = edit_frame
+            calculate_qwen2_reference_dimensions(rw, rh)?
+        } else if let Some(ef) = edit_frame
             && !upscale
             && ef.has_outpaint()
             && !allow_outpaint_padding
@@ -1214,19 +1273,21 @@ fn resolve_ref_dims(
             // aspect ratio so `<image1>` is neither white-padded nor cover-cropped.
             let (ov_w, ov_h) = ef.overlap_dimensions(src_w, src_h);
             let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
-            return QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", ov_w, ov_h, canvas_mp);
-        }
-        if upscale || edit_frame.is_some() || !aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h) {
-            return if u64::from(canvas_w) * u64::from(canvas_h) <= QWEN2_MAX_PIXELS {
-                Ok((canvas_w, canvas_h))
+            QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", ov_w, ov_h, canvas_mp)?
+        } else if upscale || edit_frame.is_some() || !aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h) {
+            if u64::from(canvas_w) * u64::from(canvas_h) <= QWEN2_MAX_PIXELS {
+                (canvas_w, canvas_h)
             } else {
-                QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", canvas_w, canvas_h, 16.0)
-            };
+                QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", canvas_w, canvas_h, 16.0)?
+            }
+        } else {
+            let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
+            QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", src_w, src_h, canvas_mp)?
         }
-        let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
-        return QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", src_w, src_h, canvas_mp);
-    }
-    Ok(calculate_qwen2_reference_dimensions(src_w, src_h)?)
+    } else {
+        calculate_qwen2_reference_dimensions(src_w, src_h)?
+    };
+    Ok(enforce_ref_min_pixels(w, h))
 }
 
 fn parse_angle_ref_parts(inner: &str) -> Option<(usize, usize, usize)> {
@@ -1432,7 +1493,7 @@ fn finalize_qwen2_hints(
 }
 
 fn qwen_image_vae_mount() -> CustomSlotMountFn {
-    Arc::new(|_engine, store, weights, slot_configs, _resources| {
+    Arc::new(|_engine, store, weights, slot_configs, resources| {
         let ckpt = weights
             .checkpoint(VAE_SLOT)
             .or_else(|| weights.checkpoint_by_leaf(VAE_SLOT))
@@ -1468,6 +1529,22 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
         let vae_cfg_json = serde_json::to_value(&vae_cfg)
             .map_err(|e| ModelError::Weights(format!("serialize Qwen-Image VAE config: {e}")))?;
         slot_configs.insert(VAE_SLOT.into(), vae_cfg_json);
+
+        let num_layers = slot_configs
+            .get(DIT_SLOT)
+            .and_then(|v| serde_json::from_value::<QwenImage2Config>(v.clone()).ok())
+            .map_or_else(|| QwenImage2Config::base_21().num_layers, |c| c.num_layers);
+        let outlier_layers = detect_qwen2_outlier_qk_layers(store, DIT_SLOT, num_layers);
+        if outlier_layers.len() > 1 {
+            tracing::info!(
+                ?outlier_layers,
+                "Qwen-Image 2.1 QK-norm outlier blocks protected with lossless exact attention"
+            );
+        }
+        resources.insert(
+            QWEN2_OUTLIER_QK_LAYERS_RESOURCE_KEY.to_owned(),
+            Arc::new(outlier_layers),
+        );
         Ok(())
     })
 }
@@ -3514,5 +3591,242 @@ mod tests {
         );
         assert!(validate_compressed_ref_coords(&[(2, 2)], &[Some(vec![(f32::NAN, 0.0)])], 1).is_err());
         assert!(validate_compressed_ref_coords(&[(2, 2)], &[Some(vec![(f32::INFINITY, 0.0)])], 1).is_err());
+    }
+
+    #[test]
+    fn qwen2_block0_and_block19_qk_norm_outliers_route_to_exact_attention_under_int8_mma() {
+        use strassen::adapter::{AttentionBackend, AttentionPolicy, ModelWorkload};
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::{OpKind, OperandQuantMask, WeightEncoding, bind_cuda_plan};
+        use strassen::kernels::QuantLane;
+
+        let cfg = QwenImage2Config::base_21();
+        let (d, heads, hd, ff) = (
+            cfg.hidden_dim() as usize,
+            cfg.num_attention_heads as usize,
+            cfg.attention_head_dim as usize,
+            cfg.mlp_hidden_dim() as usize,
+        );
+
+        // 1. Populate a 32-layer store matching real `Qwen/Qwen-Image-2.1` QK-norm statistics:
+        //    blocks 0..18 & 20..31 uniform ~1.8 (absmax 2.5 < 3.0× RMS); block 19 spikes to
+        //    `norm_q[73] = 6.469`, `norm_k[73] = 6.438` (~3.54× RMS).
+        let store = Arc::new(CheckpointWeightStore::new());
+        for layer in 0..cfg.num_layers {
+            let mut nq = vec![1.77_f32; hd];
+            let mut nk = vec![1.77_f32; hd];
+            if layer == 19 {
+                nq[73] = 6.469;
+                nk[73] = 6.438;
+            } else {
+                nq[0] = 2.5;
+                nk[0] = 2.5;
+            }
+            store
+                .insert_bf16(DIT_SLOT, format!("transformer_blocks.{layer}.attn.norm_q.weight"), [hd], &nq)
+                .unwrap();
+            store
+                .insert_bf16(DIT_SLOT, format!("transformer_blocks.{layer}.attn.norm_k.weight"), [hd], &nk)
+                .unwrap();
+        }
+        let detected = detect_qwen2_outlier_qk_layers(&store, DIT_SLOT, cfg.num_layers);
+        assert_eq!(detected, vec![0, 19]);
+
+        // Single-sided outliers (norm_q-only OR norm_k-only) must also be detected.
+        let single_sided = CheckpointWeightStore::new();
+        for layer in 0..4 {
+            let mut nq = vec![1.0_f32; hd];
+            let mut nk = vec![1.0_f32; hd];
+            if layer == 1 {
+                nq[12] = 4.0;
+            }
+            if layer == 3 {
+                nk[99] = 4.0;
+            }
+            single_sided
+                .insert_bf16(DIT_SLOT, format!("transformer_blocks.{layer}.attn.norm_q.weight"), [hd], &nq)
+                .unwrap();
+            single_sided
+                .insert_bf16(DIT_SLOT, format!("transformer_blocks.{layer}.attn.norm_k.weight"), [hd], &nk)
+                .unwrap();
+        }
+        assert_eq!(detect_qwen2_outlier_qk_layers(&single_sided, DIT_SLOT, 4), vec![0, 1, 3]);
+
+        // 2. Verify graph-level precision AND CUDA plan kernel choice across all 32 blocks under
+        //    default `Int8Mma` (`Quality` + `Int8ConvRot`) on both `Sm89` and `Sm120`:
+        //    blocks 0 and 19 route to lossless Exact 16-bit attention, while 1..18 & 20..31 keep Int8Mma.
+        let mut r = strassen::author::MemoryWeightResolver::new();
+        for layer in 0..cfg.num_layers {
+            let p = format!("transformer_blocks.{layer}");
+            for leaf in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+                r.insert_shaped(DIT_SLOT, format!("{p}.{leaf}.weight"), vec![d, d], WeightEncoding::Int8)
+                    .unwrap();
+            }
+            r.insert_bf16(DIT_SLOT, format!("{p}.attn.norm_q.weight"), vec![hd]).unwrap();
+            r.insert_bf16(DIT_SLOT, format!("{p}.attn.norm_k.weight"), vec![hd]).unwrap();
+            r.insert_shaped(DIT_SLOT, format!("{p}.img_mlp.gate_layer.weight"), vec![ff, d], WeightEncoding::Int8)
+                .unwrap();
+            r.insert_shaped(DIT_SLOT, format!("{p}.img_mlp.proj.weight"), vec![ff, d], WeightEncoding::Int8)
+                .unwrap();
+            r.insert_shaped(DIT_SLOT, format!("{p}.img_mlp.out.weight"), vec![d, ff], WeightEncoding::Int8)
+                .unwrap();
+        }
+
+        let seq = 2048usize;
+        let sb_descs = [
+            ("h", TensorDesc::contiguous(vec![1, seq, d], DType::Bf16)),
+            ("m", TensorDesc::contiguous(vec![1, 4 * d], DType::Bf16)),
+            ("ct", TensorDesc::contiguous(vec![seq, hd / 2], DType::F32)),
+            ("st", TensorDesc::contiguous(vec![seq, hd / 2], DType::F32)),
+            ("kp", TensorDesc::contiguous(vec![1, 64, heads, hd], DType::Bf16)),
+            ("vp", TensorDesc::contiguous(vec![1, 64, heads, hd], DType::Bf16)),
+        ];
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        for (arch, target) in [(SmArch::Sm89, ExecTarget::Sm89), (SmArch::Sm120, ExecTarget::Sm120)] {
+            let policy = AttentionPolicy::from_table_for_lane(
+                ModelWorkload::ImageDit,
+                InferenceProfile::Quality,
+                arch,
+                QuantLane::Int8ConvRot,
+            );
+            assert_eq!(policy.backend, AttentionBackend::Int8Mma);
+            assert_eq!(policy.outlier_layers, vec![0]);
+
+            let dense = DenseAttention::from_policy(policy).with_outlier_layers(detected.iter().copied());
+            assert!(dense.is_outlier_layer(0));
+            assert!(dense.is_outlier_layer(19));
+
+            for layer in 0..cfg.num_layers {
+                let g = Ops::record(&sb_descs, &r, |ops, i| {
+                    forward_step_block(
+                        ops,
+                        layer,
+                        i[0],
+                        slice_block_mods(ops, i[1], &cfg)?,
+                        i[2],
+                        i[3],
+                        Some((i[4], i[5])),
+                        &cfg,
+                        &dense,
+                    )
+                })
+                .unwrap();
+                let attn_nodes: Vec<_> = g
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n.op, OpKind::Attention(_) | OpKind::MaskedAttention { .. }))
+                    .collect();
+                assert_eq!(attn_nodes.len(), 1, "block {layer} must emit one attention node");
+                let expect_exact = layer == 0 || layer == 19;
+                if expect_exact {
+                    assert_eq!(
+                        attn_nodes[0].precision.allowed_operand_quant,
+                        OperandQuantMask::FULL,
+                        "block {layer} on {arch:?} must route to lossless Exact attention"
+                    );
+                } else {
+                    assert_eq!(
+                        attn_nodes[0].precision.allowed_operand_quant,
+                        OperandQuantMask::INT8,
+                        "block {layer} on {arch:?} must keep Int8Mma attention"
+                    );
+                }
+
+                // Verify real CUDA plan binding on block 0, block 1 (Int8Mma), and block 19 (Exact).
+                if matches!(layer, 0 | 1 | 19) {
+                    let ladder = compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(1 << 20))
+                        .unwrap_or_else(|e| panic!("plan block {layer} on {target:?}: {e}"));
+                    let plan = ladder.primary().expect("primary plan");
+                    bind_cuda_plan(&g, plan)
+                        .unwrap_or_else(|e| panic!("bind block {layer} on {target:?}: {e}"));
+                    let uses_int8_kernel = plan
+                        .arena
+                        .kernel_choices
+                        .iter()
+                        .any(|k| k.kernel_id == "attention_int8_mma");
+                    assert_eq!(
+                        uses_int8_kernel,
+                        !expect_exact,
+                        "block {layer} on {target:?} kernel_choices mismatch (expect_exact={expect_exact})"
+                    );
+                }
+            }
+        }
+
+        // 3. Explicit caller `--attention-backend int8-mma` pin (with cleared `outlier_layers`)
+        //    must stay untouched by automatic outlier-layer augmentation.
+        let mut explicit_pol = AttentionPolicy::from_table_for_lane(
+            ModelWorkload::ImageDit,
+            InferenceProfile::Quality,
+            SmArch::Sm120,
+            QuantLane::Int8ConvRot,
+        )
+        .with_validated_backend(AttentionBackend::Int8Mma, SmArch::Sm120)
+        .unwrap();
+        explicit_pol.outlier_layers.clear();
+        let explicit_dense =
+            DenseAttention::from_policy(explicit_pol).with_outlier_layers(detected.iter().copied());
+        assert!(!explicit_dense.is_outlier_layer(0));
+        assert!(!explicit_dense.is_outlier_layer(19));
+    }
+
+    #[test]
+    fn resolve_ref_dims_enforces_min_pixels_for_vlm_vae_token_parity() {
+        let tiny_cases = [
+            (64u32, 64u32, 64u32, 64u32),
+            (128, 128, 128, 128),
+            (128, 160, 128, 160),
+            (64, 256, 64, 256),
+            (96, 128, 96, 128),
+            (512, 512, 128, 128),
+        ];
+        let outpaint = EditFrame::rect(-0.25, 0.0, 1.5, 1.0);
+        for (sw, sh, cw, ch) in tiny_cases {
+            for (upscale, has_edit, ef, allow_pad) in [
+                (false, true, None, false),
+                (true, false, None, false),
+                (false, true, Some(outpaint), false),
+                (false, true, Some(outpaint), true),
+            ] {
+                let (rw, rh) =
+                    resolve_ref_dims(upscale, has_edit, ef, allow_pad, 1, 0, sw, sh, cw, ch)
+                        .unwrap();
+                assert!(
+                    rw.is_multiple_of(QWEN2_REFERENCE_ALIGN) && rh.is_multiple_of(QWEN2_REFERENCE_ALIGN),
+                    "ref dims ({rw}x{rh}) must align to {QWEN2_REFERENCE_ALIGN}"
+                );
+                assert!(
+                    u64::from(rw) * u64::from(rh) >= QWEN2_REFERENCE_MIN_PIXELS,
+                    "ref dims ({rw}x{rh}) area {} < min_pixels {QWEN2_REFERENCE_MIN_PIXELS}",
+                    u64::from(rw) * u64::from(rh)
+                );
+                // Exact VLM/VAE token parity: Qwen3-VL smart_resize must keep `(rh, rw)` unchanged!
+                let (vlm_h, vlm_w) =
+                    qwen3_vl::smart_resize(rh, rw, QWEN2_REFERENCE_ALIGN, QWEN2_REFERENCE_MIN_PIXELS, QWEN2_MAX_PIXELS)
+                        .unwrap();
+                assert_eq!(
+                    (vlm_w, vlm_h),
+                    (rw, rh),
+                    "VLM smart_resize must match VAE ref dims ({rw}x{rh}) exactly"
+                );
+            }
+        }
+        // Standard >= 256×256 single-ref edit & upscale canvases remain unchanged.
+        assert_eq!(
+            resolve_ref_dims(false, true, None, false, 1, 0, 1024, 1024, 1024, 1024).unwrap(),
+            (1024, 1024)
+        );
+        assert_eq!(
+            resolve_ref_dims(true, false, None, false, 1, 0, 512, 512, 2048, 2048).unwrap(),
+            (2048, 2048)
+        );
     }
 }
