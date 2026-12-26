@@ -1408,9 +1408,9 @@ pub(crate) mod follow_tests {
         take(&store, id, &machine, state)
     }
 
-    /// Run `id`'s machine, which prepared it, has it in line, waiting `why`, as an engine says it.
-    pub(crate) async fn in_line(calcifer: &Calcifer, id: &RunId, why: &str) {
-        let queued = v1::RunState { id: id.to_string(), state: "queued".into(), waiting: why.into(), ..Default::default() };
+    /// Run `id`, which its machine prepared, waits `why` there, at `place` in its line if it only waits for its turn, as an engine says it.
+    pub(crate) async fn waits(calcifer: &Calcifer, id: &RunId, why: &str, place: Option<u32>) {
+        let queued = v1::RunState { id: id.to_string(), state: "queued".into(), waiting: why.into(), place, ..Default::default() };
         hear(calcifer, id, "preparing", vec![v1::Event::State(queued)]).await;
     }
 
