@@ -5,12 +5,12 @@ use std::{
 };
 
 use api::{
-    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSku, RentalSkus, Rented, RunQuote},
+    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSku, RentalSkus, Rented, RunQuote, usd_an_hour},
     config::Origin,
     error::{Error, Kind},
 };
 
-use super::{Following, list::state_cell, usd};
+use super::{Following, list::state_cell};
 use crate::{Context, calcifer_client::Client, output};
 
 #[derive(clap::Args, Debug)]
@@ -134,7 +134,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let mut record = output::Record::new()
         .field("machine", machine.called())
         .field("gpus", gpus)
-        .field("$/hour", usd(rented.quote.usd_micros_per_hour));
+        .field("$/hour", usd_an_hour(hourly(&machine, &rented.quote)));
     if let Some(ssh) = machine.rental.as_ref().and_then(|r| r.ssh.as_deref()) {
         record = record.field("ssh", ssh);
     }
@@ -211,7 +211,12 @@ impl Notices {
 fn price(sku: &str, gpus: u32, q: &Quote) -> String {
     let at = q.provider.iter().chain(&q.datacenter).map(|w| format!(" {w}")).collect::<String>();
     let at = if at.is_empty() { at } else { format!(" on{at}") };
-    format!("{gpus}× {} at {}/h{at}", sku.to_ascii_uppercase(), usd(q.usd_micros_per_hour))
+    format!("{gpus}× {} at {}/h{at}", sku.to_ascii_uppercase(), usd_an_hour(q.usd_micros_per_hour))
+}
+
+/// What `machine` costs an hour, which may be less than its order's quote.
+fn hourly(machine: &Machine, quote: &Quote) -> i64 {
+    machine.rental.as_ref().map(|r| r.usd_micros_per_hour).filter(|&usd| usd > 0).unwrap_or(quote.usd_micros_per_hour)
 }
 
 /// The renter's yes to `quoted` (said as `price`, then what is still open):
@@ -518,7 +523,7 @@ fn catalog_row(sku: &RentalSku) -> [String; 6] {
     let price = sku
         .widths
         .first()
-        .map_or_else(|| "—".into(), |w| usd(w.price_usd_micros_per_hour));
+        .map_or_else(|| "—".into(), |w| usd_an_hour(w.price_usd_micros_per_hour));
     [
         sku.name.clone(),
         sku.accelerator_model.clone(),
@@ -603,6 +608,65 @@ mod tests {
         .unwrap();
         let err = agree(&ctx, &quoted).unwrap_err();
         assert_eq!(err.code, "quote_unagreed");
+    }
+
+    /// An order and a run agree to the price they were shown, here $1.441, and not to more: if it has risen, that's said, and nothing is
+    /// rented (cl-1721).
+    #[tokio::test]
+    async fn an_order_and_a_run_agree_to_the_price_they_were_shown() {
+        use std::{io::{Read as _, Write as _}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
+        use serde_json::{Value, json};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let agreed = Arc::<Mutex<Vec<(String, i64)>>>::default();
+        let (heard, risen) = (agreed.clone(), Arc::new(AtomicBool::new(false)));
+        let rose = risen.clone();
+        std::thread::spawn(move || for socket in listener.incoming() {
+            let (mut socket, mut raw, mut part) = (socket.unwrap(), Vec::new(), [0; 4096]);
+            let (line, body) = loop {
+                let n = socket.read(&mut part).unwrap();
+                raw.extend_from_slice(&part[..n]);
+                let asked = String::from_utf8_lossy(&raw).into_owned();
+                let Some((head, body)) = asked.split_once("\r\n\r\n") else { continue };
+                let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+                if n == 0 || body.len() >= length { break (head.lines().next().unwrap_or_default().to_owned(), body.to_owned()); }
+            };
+            let quote = json!({"usd_micros_per_hour": 1_441_000, "disk_gb": 300, "expected_hours": 1.0, "expected_download_gb": 30,
+                "expected_total_usd_micros": 1_441_000, "agreed": {"usd_micros_per_hour": 1_441_000}});
+            let (path, body) = (line.split(' ').nth(1).unwrap_or_default().to_owned(), serde_json::from_str::<Value>(&body).unwrap_or_default());
+            let most = body.pointer("/agreed/usd_micros_per_hour").and_then(Value::as_i64);
+            if let Some(most) = most { heard.lock().unwrap().push((path.clone(), most)); }
+            let refused = |code: &str, message: &str| ("409 Conflict", json!(api::error::Envelope { error: Error::new(Kind::Conflict, code, message) }));
+            let (status, answer) = match path.as_str() {
+                "/v1/rental-quotes" => ("200 OK", quote),
+                "/v1/run-quotes" => ("200 OK", json!({"sku": "rtx-4090", "quote": quote})),
+                "/v1/machines" if rose.load(Relaxed) => refused("rental.price_rose", "rtx-4090 now costs $1.55/h, above the $1.44/h agreed"),
+                "/v1/machines" => ("200 OK", json!({"quote": quote, "replay": false, "machine": {"name": "ryuk", "kind": "rental", "state": "ready", "hub": "https://tensorhub.com"}})),
+                _ => refused("not_here", "Not here"),
+            };
+            let answer = answer.to_string();
+            let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = api::config::Loaded { config: Default::default(), home: platform::paths::Home::under(dir.path()), user_home: dir.path().into(), warnings: vec![] };
+        let ctx = Context::new(true, false, true, loaded, output::Term::detect()).with_calcifer(Client::for_test(dir.path(), address));
+        for rose in [false, true] {
+            risen.store(rose, Relaxed);
+            let ended = exec(&ctx, TestCli::try_parse_from(["rent", "rtx-4090"]).unwrap().rent).await;
+            assert_eq!(std::mem::take(&mut *agreed.lock().unwrap()), [("/v1/machines".to_owned(), 1_441_000)]);
+            assert_eq!(ended.err().map(|e| e.code.clone()), rose.then(|| "rental.price_rose".to_owned()));
+        }
+        let on = Some(api::calcifer::On::New("rtx-4090".into()));
+        assert_eq!(crate::run::job(&ctx, api::calcifer::hub::job::MODEL_DOWNLOAD, &json!({}), on, None, None).await.unwrap_err().code, "not_here");
+        assert_eq!(std::mem::take(&mut *agreed.lock().unwrap()), [("/v1/runs".to_owned(), 1_441_000)]);
+    }
+
+    #[test]
+    fn a_price_is_told_as_it_is() {
+        for (micros, shown) in [(1_441_000, "$1.441"), (1_440_000, "$1.44"), (3_403_001, "$3.404"), (400, "$0.001"), (90_000_000, "$90.00")] {
+            assert_eq!(usd_an_hour(micros), shown);
+        }
     }
 
     #[test]
