@@ -321,6 +321,27 @@ static STACKED: Lm = Lm {
     chat_dialect: None,
 };
 
+/// The output matrix of [`TOPPED`], in parts as large as a block, so that no step has larger activations than another.
+const OUT_PARTS: [&str; 3] = ["heavy_out.0", "heavy_out.1", "heavy_out.2"];
+
+/// [`STACKED`] with a large output matrix, which only a step that returns logits reads.
+static TOPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        x = block(o, x, p, kv, average, true)?;
+        for part in OUT_PARTS.iter().filter(|_| p.needs_logits()) {
+            x = weighed(o, x, part, LAYER)?;
+        }
+        out(o, x, p, "lm_head")
+    },
+    media: None,
+    draft: None,
+    chat_dialect: None,
+};
+
 /// Its tokens go through a mixture whose experts can leave a card.
 static MIXED: Lm = Lm {
     forward: |o, t, p, kv| {
@@ -971,6 +992,40 @@ fn only_the_first_word_tries_a_plan_that_finds_no_room() {
         // Once for the prompt, which is a step of its own.
         let tried = 99 - session.backend_mut().inject_oom_above.unwrap().1;
         assert!((2..=most).contains(&tried), "{tried} tries");
+    }
+}
+
+/// Only the last step of a prompt reads the output matrix. Once the one before pushed that out for blocks of its own, and the last
+/// one those for the matrix: 1.3 GB for each question to a 27B at 15 GiB. Fails if a question loads anything again.
+#[test]
+fn a_question_pushes_nothing_out_that_its_answer_reads() {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(OUT_PARTS.map(str::to_owned)) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let answer = |session: &mut AuthorSession, limit, first| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let loaded = session.stats().pinned_bytes_uploaded_total;
+        let ids = [first, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12];
+        let said = with_request(&mut host_of(session, &store, &names), |req| {
+            let mut s = in_pieces(req, 8);
+            say(&TOPPED, req, &mut s, ids, 6, DraftPolicy::Off).unwrap()
+        });
+        (said.tokens, session.stats().pinned_bytes_uploaded_total - loaded)
+    };
+    let mut whole = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let want: Vec<_> = (2..6).map(|first| answer(&mut whole, None, first).0).collect();
+    let limit = Some(whole.peak_plan_vram_bytes() - 2 * LAYER_BYTES);
+    for engine in engines() {
+        let mut session = session_with(engine, &store);
+        answer(&mut session, limit, 7);
+        for (first, want) in (2..6).zip(&want) {
+            let (said, loaded) = answer(&mut session, limit, first);
+            assert_eq!(&said, want);
+            assert!(session.stats().streamed_bytes_h2d_last_run > 0, "all blocks have room");
+            assert_eq!(loaded, 0, "{} blocks", loaded as f64 / LAYER_BYTES as f64);
+        }
     }
 }
 

@@ -648,6 +648,8 @@ pub struct AuthorSession {
     lacked_room_bytes: Option<u64>,
     /// Whether the target's last step was to keep room for a draft head, and no other chat had that room.
     keeps_room: bool,
+    /// Whether a language model's step reads a prompt. It runs once, and the answer's steps come after it.
+    pub(super) reads_prompt: bool,
     /// Strict leaf lock: never acquire `AuthorSession`/`DeviceTensorStore` locks while held.
     reusable_cache: Arc<Mutex<BoundedReusableCache>>,
     reusable_cache_hits: u64,
@@ -976,6 +978,7 @@ impl AuthorSession {
             refused_state_room: None,
             lacked_room_bytes: None,
             keeps_room: false,
+            reads_prompt: false,
             reusable_cache,
             reusable_cache_hits: 0,
             reusable_cache_misses: 0,
@@ -2018,6 +2021,8 @@ impl AuthorSession {
         self.backend.running.clear();
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
+        self.backend.others_stay = false;
+        self.reads_prompt = false;
         let plans = &self.plan_cache.entries;
         self.fits.retain(|key, fit| {
             fit.ram_rung = 0;
@@ -2215,6 +2220,7 @@ impl AuthorSession {
         drafted: Drafted<'_>,
     ) -> AuthorResult<OomStepDownRunner> {
         let in_use = tensors_of(inputs);
+        self.backend.others_stay = false;
         if matches!(drafted, Drafted::Head) {
             // As the target's step left them.
             let fit = self.running_fit;
@@ -2257,11 +2263,17 @@ impl AuthorSession {
         };
         let fit = least.saturating_add(all) <= room;
         let kept = if fit { all } else { alone };
+        // Blocks that a prompt's step loads for itself push out what the answer's steps read, and they load that again.
+        let counted_with_head: &[_] = if for_head > 0 { &self.draft_head.weights } else { &[] };
+        let others = if self.reads_prompt { self.backend.loaded_beside(graph, counted_with_head) } else { 0 };
+        let others = Some(others).filter(|others| least.saturating_add(kept).saturating_add(*others) <= room).unwrap_or(0);
+        self.backend.others_stay = others > 0;
         let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(head) <= room;
         // By the best plan for each, as the last one may have left the head its room already.
         let lacked = runner.start(ladder, room, 0).1;
-        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked), None);
-        let without = runner.first_or(counted(kept), ladder, &self.backend, room, kept + surviving, &in_use);
+        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked + others), None);
+        let beside = kept + surviving + others;
+        let without = runner.keeping_free(others).first_or(counted(kept), ladder, &self.backend, room, beside, &in_use);
         let mut with = counted(kept + head);
         let mut rounding = 0;
         if with > 0 && self.backend.has_weights(&self.draft_head.weights) {
@@ -2279,7 +2291,7 @@ impl AuthorSession {
             self.backend.running.retain(|id| in_use.contains(id));
         }
         self.running_fit = fit;
-        Ok(runner.keeping_free(keep_free).with_room(self.step_room))
+        Ok(runner.keeping_free(keep_free + others).with_room(self.step_room))
     }
 
     /// [`Self::count_draft_head`], once for the same two steps. `None` if the head's can't be planned.
