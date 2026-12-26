@@ -6,14 +6,16 @@ use strassen_media::{FrameGrid, timeline::Goes as Grid};
 /// The most goes a run has.
 const MOST: u32 = 64;
 
-fn grid(on: &GoesOn) -> Grid {
-    Grid { fps: on.fps, grid: FrameGrid::new(on.every, on.offset, on.least, on.most), carries: on.carries }
+/// How a function that says `on` makes a longer one; None: its numbers don't work.
+pub(crate) fn grid(on: &GoesOn) -> Option<Grid> {
+    Grid::new(on.fps, FrameGrid::new(on.every, on.offset, on.least, on.most), on.carries)
 }
 
 /// The most seconds `field` of a call of `callable` takes where it's the length of what's made in several goes.
 pub(crate) fn most_seconds(callable: &Callable, field: &str) -> Option<f64> {
     let on = callable.goes_on.as_ref().filter(|on| on.length == field)?;
-    let adds = on.most.saturating_sub(on.carries) / on.every.max(1) * on.every;
+    grid(on)?;
+    let adds = on.most.saturating_sub(on.carries) / on.every * on.every;
     Some((f64::from(on.most + (MOST - 1) * adds) / f64::from(on.fps)).floor())
 }
 
@@ -24,7 +26,7 @@ fn ends(callable: &Callable, payload: &Map<String, Value>) -> Option<Vec<u32>> {
     let frames = (seconds * f64::from(on.fps)).round() as u32;
     // One that goes on from a take of its own already says how its first go begins.
     let goes_on = payload.get(&on.pickup).is_some_and(|pickup| !pickup.is_null());
-    (frames > on.most && !goes_on).then(|| grid(on).ends(frames, false))
+    grid(on).filter(|_| frames > on.most && !goes_on).map(|grid| grid.ends(frames, false))
 }
 
 /// How many goes a call of `callable` with `payload` has.
@@ -59,6 +61,16 @@ mod tests {
             result: v1::Json::parse(&json!({"video": {"num_frames": frames}, "seams": [1]}).to_string()).ok(),
             outputs: vec![output("video", film.into()), output("latents", format!("{film}-end"))],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_function_that_goes_on_says_numbers_that_work() {
+        let interfaces = api::builtins::all().iter().map(|builtin| (builtin.package, builtin.interface()));
+        let said: Vec<_> = interfaces.flat_map(|(package, interface)| interface.callables.into_iter().filter_map(move |callable| Some((package, callable.goes_on?)))).collect();
+        assert!(said.iter().any(|(package, _)| package.contains("minimax-h3")));
+        for (package, on) in said {
+            assert!(grid(&on).is_some(), "{package}: {on:?}");
         }
     }
 

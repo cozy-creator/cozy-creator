@@ -85,7 +85,7 @@ use super::{format, written::Written};
 use api::calcifer::project::Runs;
 use serde_json::json;
 use std::path::PathBuf;
-use strassen_media::{FrameGrid, timeline::{Goes, Kind, Plan, Prepared, Span}};
+use strassen_media::timeline::{Goes, Kind, Plan, Prepared, Span};
 
 /// What `function` of the built-in `package` makes in one go.
 fn goes(package: &str, function: &str) -> Option<Goes> {
@@ -94,8 +94,7 @@ fn goes(package: &str, function: &str) -> Option<Goes> {
 }
 
 pub(super) fn goes_of(goes: &api::interface::GoesOn) -> Option<Goes> {
-    let grid = FrameGrid::new(goes.every, goes.offset, goes.least, goes.most);
-    Goes::new(goes.fps, grid, goes.carries)
+    crate::runs::goes::grid(goes)
 }
 
 /// A single approved interval. Never publish a composite containing unrendered draft spans.
