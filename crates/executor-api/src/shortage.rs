@@ -55,6 +55,9 @@ pub struct Shortage {
     /// knows who holds the rest (`tell_others`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub others: bool,
+    /// The run makes a video: a shorter one, or a shorter clip to go by, needs less.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +81,7 @@ pub struct Shortage {
 
 impl Shortage {
     pub const fn of(memory: Memory, at: ShortAt) -> Self {
-        Self { memory, at, gpu: None, others: false, asked: None, free: None, reserved: None, limit: None, share: None, gpu_free: None, weights: None }
+        Self { memory, at, gpu: None, others: false, video: false, asked: None, free: None, reserved: None, limit: None, share: None, gpu_free: None, weights: None }
     }
 
     /// The code of a run that ended for it.
@@ -107,11 +110,15 @@ impl Shortage {
         matches!(self.memory, Memory::Gpu) || matches!(self.at, ShortAt::GpuFull | ShortAt::HostRamTier | ShortAt::Experts)
     }
 
-    /// For the person whose run it was: which memory, its numbers, and what helps.
+    /// For the person whose run it was: which memory, its numbers, and what helps. The page shows no more than 180 letters.
     pub fn in_words(&self) -> String {
         let (ram, lora) = (self.memory == Memory::Ram, self.at == ShortAt::Lora);
         let machine = ram && self.share.is_none() && self.limit.is_none();
+        // Before a run begins, nothing has run out yet.
+        let needs = self.asked.filter(|_| !ram && self.at == ShortAt::Admission).map(size);
         let who = match self.gpu {
+            Some(gpu) if let Some(needs) = &needs => format!("This run needs {needs} of memory on GPU {gpu}"),
+            None if let Some(needs) = &needs => format!("This run needs {needs} of GPU memory"),
             _ if machine => "The machine ran out of RAM".to_owned(),
             _ if ram => "The run ran out of RAM".to_owned(),
             Some(gpu) => format!("GPU {gpu} ran out of memory"),
@@ -126,7 +133,7 @@ impl Shortage {
             None => "is Cozy's limit on this machine",
         };
         let numbers = [
-            (self.asked, "asked for"),
+            (self.asked.filter(|_| needs.is_none()), "asked for"),
             (free, "free"),
             (self.share, "is its share of the machine's"),
             (self.limit.filter(|_| !self.others), limit),
@@ -135,12 +142,14 @@ impl Shortage {
         let numbers = if numbers.is_empty() { String::new() } else { format!(" ({})", numbers.join(", ")) };
         let others = if self.others { ", as other programs hold some of it" } else { "" };
 
+        let larger = if needs.is_some() && !self.others { "a larger GPU, such as a rental" } else { "a larger GPU" };
         let other = [
             (!(ram && lora)).then_some("a smaller size"),
-            self.spared_by_gpu_memory().then_some("a larger GPU"),
+            (needs.is_some() && self.video).then_some("a shorter video or clip"),
+            self.spared_by_gpu_memory().then_some(larger),
             (ram && self.share.is_none()).then_some("a machine with more RAM"),
         ];
-        let other = one_of(&other.into_iter().flatten().collect::<Vec<_>>(), " or ");
+        let other = one_of(&other.into_iter().flatten().collect::<Vec<_>>(), if needs.is_some() { ", or " } else { " or " });
         let other = (!other.is_empty()).then(|| format!("use {other}"));
         let helps = [self.others.then_some("close them"), machine.then_some("close other programs"), lora.then_some("leave out the LoRA"), other.as_deref()];
         let helps = one_of(&helps.into_iter().flatten().collect::<Vec<_>>(), ", or ");
@@ -234,6 +243,17 @@ mod tests {
     fn a_person_reads_which_memory_was_short_and_what_helps() {
         let gpu = Shortage { asked: Some(12 << 30), free: Some(300 << 20), ..Shortage::of(Memory::Gpu, ShortAt::Step) };
         assert_eq!(gpu.in_words(), "The GPU ran out of memory (12.00 GiB asked for, 300 MiB free): use a smaller size or a larger GPU.");
+        // 5 s with a clip as long, by MiniMax H3 at a limit of 8 GiB (cr-619).
+        let refused = Shortage { at: ShortAt::Admission, video: true, asked: Some(7664 << 20), free: Some(7496 << 20), limit: Some(8 << 30), ..gpu };
+        assert_eq!(
+            refused.in_words(),
+            "This run needs 7.48 GiB of GPU memory (7.32 GiB free, 8.00 GiB is Cozy's limit): use a smaller size, a shorter video or clip, or a larger GPU, such as a rental."
+        );
+        assert!(Shortage { video: false, ..refused }.in_words().ends_with(": use a smaller size, or a larger GPU, such as a rental."));
+        for longest in [Shortage { others: true, free: Some(21 << 30), ..refused }, Shortage { gpu: Some(7), limit: Some(22 << 30), ..refused }] {
+            let said = Shortage { asked: Some(23 << 30), ..longest }.in_words();
+            assert!(said.len() <= 180, "{}: {said}", said.len());
+        }
         assert!(!Shortage { asked: Some(1), ..gpu }.in_words().contains("free"));
         assert!(Shortage { asked: Some(MIB - 1), free: Some(MIB - 2), ..gpu }.in_words().contains("(1 MiB asked for, 0 MiB free)"));
         assert!(Shortage { gpu: Some(1), ..gpu }.in_words().starts_with("GPU 1 ran out of memory (12.00 GiB"));
