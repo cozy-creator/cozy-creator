@@ -111,8 +111,8 @@ fn what_waits_for_a_stopped_answer_waits_for_its_person() {
 #[test]
 fn nothing_follows_an_answer_that_failed() {
     deep(async {
-        let chat = Chat::new(SMALL, 40).await;
-        let first = chat.begins(&"word ".repeat(60)).await;
+        let chat = Chat::new(SMALL, 1_000).await;
+        let first = chat.begins(&"word ".repeat(1_100)).await;
         chat.lines("and then", Some(&first)).await;
         chat.lets(false);
         chat.till("its failure", Chat::idle).await;
@@ -123,6 +123,14 @@ fn nothing_follows_an_answer_that_failed() {
         assert_eq!(chat.says_send(&line[0].take, Some(&gone)).await, 200);
         chat.till("a refusal", |chat| chat.project.folder.walk_now().unwrap().walk.messages.iter().any(|message| message.failure.is_some())).await;
         assert_eq!(texts(&chat.line().await), [("and then", true)]);
+        // It goes on from the last answer there is, past the failure.
+        chat.lets(true);
+        let good = chat.asks_after(None, "Hello FACT-marigold.").await;
+        let failed = chat.asks_after(Some(good), &"word ".repeat(1_100)).await;
+        assert!(chat.shown("chat").await.pop().unwrap().4.is_some() && failed > good);
+        assert_eq!(chat.says_send(&line[0].take, Some(&chat.id_of(good))).await, 200);
+        chat.till("its answer", |chat| chat.newest("chat") > failed && chat.idle()).await;
+        assert_eq!(ids(&chat.row("chat").await).last().unwrap(), &(line[0].take.clone(), Some(chat.id_of(good))));
         chat.down().await;
     });
 }

@@ -125,13 +125,14 @@ enum Before {
 }
 
 /// The turn a chat `name` has come to from turn `from`: by itself, from what an answer called for, or by what its person said a call returned.
-fn come_to(lock: &Lock, name: &str, from: &str) -> String {
+/// `answered`: past none that has no answer to go on from.
+fn come_to(lock: &Lock, name: &str, from: &str, answered: bool) -> String {
     let (mut at, mut seen) = (from.to_owned(), BTreeSet::new());
     while seen.insert(at.clone()) {
         let after = |after: Option<&String>| after == Some(&at);
         let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| after(take.chat.as_ref().and_then(|next| next.after.as_ref()))).map(|take| &take.key);
         let sent = || lock.pending.iter().find(|(_, pending)| after(pending.version.turn.as_ref().and_then(|turn| turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key));
-        let landed = || lock.asset(name)?.versions.iter().filter(|version| after(version.turn.as_ref().and_then(|turn| turn.after.as_ref()))).max_by_key(|version| version.number).map(|version| version.id.as_str());
+        let landed = || lock.asset(name)?.versions.iter().filter(|version| after(version.turn.as_ref().and_then(|turn| turn.after.as_ref())) && (!answered || version.answers())).max_by_key(|version| version.number).map(|version| version.id.as_str());
         let Some(next) = asked.map(String::as_str).or_else(sent).or_else(landed) else { break };
         at = next.to_owned();
     }
@@ -148,7 +149,7 @@ fn going(lock: &Lock, id: &str) -> bool {
 
 /// None: it opens a conversation.
 fn before(lock: &Lock, name: &str, message: &Message) -> Option<Before> {
-    let at = come_to(lock, name, message.after.as_deref()?);
+    let at = come_to(lock, name, message.after.as_deref()?, message.goes == Goes::Now);
     if going(lock, &at) {
         return Some(Before::Going);
     }
@@ -275,7 +276,7 @@ pub(super) fn stopped(project: &Project, lock: &Lock, takes: &[String], wanted: 
     let mut over = BTreeSet::new();
     for message in &lock.walk.messages {
         let name = called(project, &message.of)?.unwrap_or_default();
-        let at = first(message).map(|after| come_to(lock, &name, &after)).unwrap_or_default();
+        let at = first(message).map(|after| come_to(lock, &name, &after, false)).unwrap_or_default();
         if !takes.contains(&message.key) && wanted(&name, &at) {
             over.insert(message.key.clone());
         }
