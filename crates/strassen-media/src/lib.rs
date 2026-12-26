@@ -81,12 +81,13 @@ pub use aspect::{
 pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, PreparedEditFrame,
-    aspect_ratio_mismatches, build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8,
-    crop_edit_frame_overlap_rgba8, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed,
-    overlap_patches, patch_places, prepare_edit_frame, prepare_edit_frame_rgba8,
+    UnpaddedOverlapPlacement, aspect_ratio_mismatches, build_latent_keep_weights_f32,
+    crop_edit_frame_overlap_rgb8, crop_edit_frame_overlap_rgba8, crop_unpadded_overlap_rgb8,
+    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, overlap_patches, patch_places,
+    plan_unpadded_overlap_placement, prepare_edit_frame, prepare_edit_frame_rgba8,
     prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
-    prepare_edit_frame_with_options, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
-    settle_pure_outpaint,
+    prepare_edit_frame_with_options, prepare_unpadded_overlap_rgba8, resize_unpadded_overlap_rgb8,
+    resolve_effective_edit_frame, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 pub use edit_preserve::{
     KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_FEATHER_FRACTION,
