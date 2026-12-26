@@ -67,7 +67,7 @@ impl Default for H3CondOptConfig {
         Self {
             pcrg: None,
             kv_cache_enabled: true,
-            kv_storage_dtype: KvStorageDType::Fp8E4m3,
+            kv_storage_dtype: KvStorageDType::Bf16,
             kv_policy: KvResidencyPolicy::Auto,
             kv_refresh_step: Some(4),
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
