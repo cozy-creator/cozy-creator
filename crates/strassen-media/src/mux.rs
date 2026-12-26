@@ -2291,6 +2291,11 @@ impl Mp4Reader {
 
     /// When each frame is shown, in seconds from the first. A file that doesn't say plays at its constant rate.
     pub fn video_frame_times(path: &Path) -> Result<Vec<f64>> {
+        Self::probe_frame_times(path).map(|(_, times)| times)
+    }
+
+    /// [`Self::probe`] and [`Self::video_frame_times`] in one.
+    pub fn probe_frame_times(path: &Path) -> Result<(Mp4Probe, Vec<f64>)> {
         let probe = Self::probe(path)?;
         let mut cmd = Command::new("ffprobe");
         cmd.args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0"])
@@ -2305,12 +2310,13 @@ impl Mp4Reader {
         });
         let Ok(mut times) = shown.map(str::parse::<f64>).collect::<std::result::Result<Vec<_>, _>>() else {
             let frames = probe.frame_count.unwrap_or(0);
-            return Ok((0..frames).map(|frame| frame as f64 / probe.fps()).collect());
+            let times = (0..frames).map(|frame| frame as f64 / probe.fps()).collect();
+            return Ok((probe, times));
         };
         times.sort_by(f64::total_cmp);
         let first = times.first().copied().unwrap_or(0.0);
         times.iter_mut().for_each(|time| *time -= first);
-        Ok(times)
+        Ok((probe, times))
     }
 
     /// Decode RGB8 video frames starting at `start_frame` (up to `max_frames` if `Some`).

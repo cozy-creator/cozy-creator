@@ -177,7 +177,7 @@ fn resolve_h3_entrypoint_alias(application: &str, entrypoint: &str) -> Option<&'
 }
 
 fn finalize_h3_hints(
-    req: MinimaxH3PreparedRequest,
+    mut req: MinimaxH3PreparedRequest,
     ctx: &TypedPrepareCtx<'_>,
 ) -> ModelResult<EntrypointPrepareHints> {
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
@@ -187,7 +187,11 @@ fn finalize_h3_hints(
         hints.set_feature("residency_mode", mode.clone());
     }
 
-    hints.geometry = Some(req.denoise_geometry());
+    let geometry = req.denoise_geometry();
+    if let MinimaxH3PreparedRequest::Standard(r) = &mut req {
+        r.counted_tokens = geometry.sequence_tokens;
+    }
+    hints.geometry = Some(geometry);
     hints.variant_override = match &req {
         MinimaxH3PreparedRequest::Standard(r) => Some(minimax_h3_active_variant_name(
             &ctx.meta.variant_name,

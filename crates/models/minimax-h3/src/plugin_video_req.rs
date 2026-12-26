@@ -22,14 +22,14 @@ use cozy_plugin_spec::{AspectRatio, MediaKind, StagedMedia};
 use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
-use strassen_media::mux::Mp4Reader;
+use strassen_media::mux::{Mp4Probe, Mp4Reader};
 use strassen_model::{
     EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
     validate_time_range,
 };
 use tensorfs::sha256::hex_digest;
 
-use crate::continuation::{AVContext, Carry, RETAKE_PREFIX_FRAMES};
+use crate::continuation::{AVContext, CONTEXT_FRAMES, Carry, RETAKE_PREFIX_FRAMES};
 use crate::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitLoopMode,
     OrbitOrchestrationPlan, orbit_metadata_json, plan_orbit_turn,
@@ -163,11 +163,16 @@ impl MediaSource {
         }
     }
 
-    /// A video's frames and its frame rate.
-    pub(crate) fn video_frames(&self) -> Option<(usize, f64)> {
+    /// What a video's header says, and how many frames it shows.
+    pub(crate) fn probe_video(&self) -> Option<(Mp4Probe, usize)> {
         let Self::Staged(path) = self else { return None };
-        let frames = Mp4Reader::video_frame_times(path).ok()?.len();
-        Some((frames, Mp4Reader::probe(path).ok()?.fps())).filter(|(frames, fps)| *frames > 0 && *fps > 0.0)
+        let (probe, times) = Mp4Reader::probe_frame_times(path).ok()?;
+        (probe.width > 0 && probe.height > 0 && probe.fps() > 0.0 && !times.is_empty()).then(|| (probe, times.len()))
+    }
+
+    /// A video's frames and its frame rate.
+    fn video_frames(&self) -> Option<(usize, f64)> {
+        self.probe_video().map(|(probe, frames)| (frames, probe.fps()))
     }
 
     /// A video's frames on H3's 24 fps clock.
@@ -218,6 +223,17 @@ pub struct PickupRequest {
 }
 
 impl PickupRequest {
+    /// The take's frames before the pickup that are read, on H3's clock. They end exactly at it, wherever that falls
+    /// between two of H3's frames.
+    pub(crate) fn frames_before(&self) -> usize {
+        ((self.start_s * f64::from(H3_FPS) + 1e-3) as usize).clamp(1, CONTEXT_FRAMES[2] as usize)
+    }
+
+    /// How many of `there` frames before the pickup are carried in; `None` if they're fewer than H3 can carry.
+    pub(crate) fn frames_carried(&self, there: usize) -> Option<u32> {
+        CONTEXT_FRAMES.into_iter().filter(|&c| c <= self.carry_frames && c as usize <= there).max()
+    }
+
     /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
     /// take's end, so a pickup before it goes on from the video's own frames there.
     fn new(
@@ -314,6 +330,8 @@ pub struct MinimaxH3Request {
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     pub warnings: Vec<String>,
+    /// The tokens of a step that admission was told, for the log.
+    pub counted_tokens: Option<u32>,
 }
 
 pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) -> (u32, u32) {
@@ -1055,6 +1073,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         profile,
         attention_backend: None,
         warnings,
+        counted_tokens: None,
     };
     req.refresh_canvas_from_media();
     req.refresh_plate_frames_from_media();
@@ -1431,6 +1450,7 @@ impl MinimaxH3Request {
             profile: InferenceProfile::Fast,
             attention_backend: None,
             warnings: call.warnings,
+            counted_tokens: None,
         })
     }
 
@@ -1972,7 +1992,7 @@ pub fn build_orbit_h3_request(
     };
     let fitted = strassen_media::fit::cover(subject_rgb, subject_w, subject_h, target_w, target_h)
         .map_err(|e| Error::Media(e.to_string()))?;
-    MinimaxH3Request::for_orbit(
+    let mut built = MinimaxH3Request::for_orbit(
         &plan.caption,
         subject_rgb.to_vec(),
         subject_w,
@@ -1984,7 +2004,9 @@ pub fn build_orbit_h3_request(
         req.seed,
         req.turbo,
         req.loop_mode == OrbitLoopMode::Pinned,
-    )
+    )?;
+    built.counted_tokens = built.step_rows().ok().and_then(|rows| u32::try_from(rows).ok());
+    Ok(built)
 }
 
 // ============================================================================
@@ -2111,6 +2133,42 @@ mod tests {
         // With a clip of 2 s cr-595 measured 39,284, 1,056 of them the clip's: the same but for the prompt's words.
         req.references.truncate(1);
         assert_eq!(tokens(&req), 39_334);
+
+        // A context counts with the frames its file holds, here 39, whatever was asked for.
+        let context = dir.path().join("context.safetensors");
+        let held = AVContext::new(
+            Some(AVContextVideo { shape: [1, 24, 12, 48, 84], data: vec![0.0; 24 * 12 * 48 * 84] }),
+            None,
+            Rational::from_int(0),
+            r#"{"model_manifest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        std::fs::write(&context, held.encode_safetensors().unwrap()).unwrap();
+        req.references.clear();
+        let alone = tokens(&req);
+        req.continuation = Some(ContinuationRequest {
+            source: MediaSource::Staged(context),
+            carry_frames: 56,
+            carry_audio: false,
+        });
+        assert_eq!(tokens(&req), alone + 12 * 1008);
+        req.continuation = None;
+
+        // A redo of a part renders whole chunks and carries frames in from before and after it. One that ends close to the
+        // take's end runs on to it, and then nothing comes after.
+        let mut redone = |frames: usize, start_s, end_s| {
+            let take = dir.path().join(format!("take-{frames}.mp4"));
+            let mut writer =
+                Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&take, 64, 64).with_silent().with_fps(24)).unwrap();
+            writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * frames], frames).unwrap();
+            writer.finish().unwrap();
+            req.retake = Some(RetakeRequest { start_s, end_s, source_video: Some(MediaSource::Staged(take)) });
+            tokens(&req)
+        };
+        // 192 frames, so 57 latent ones; 22 frames before it are 7, 39 after it 12, and the last one stands by itself.
+        assert_eq!(redone(243, 1.0, 6.0), (57 + 7 + 12 + 1) * 1008 + 2 * 320 + 128);
+        // 277 frames, so 82 latent ones.
+        assert_eq!(redone(362, 5.0, 15.0), (82 + 7) * 1008 + 2 * 462 + 128);
 
         // An upscale pads the clip's 48 frames to 56, so 17 latent ones.
         let input = UpscaleInput::from_wire_value(json!({ "video": { "file": "clip" } })).unwrap();

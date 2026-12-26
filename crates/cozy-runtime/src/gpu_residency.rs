@@ -148,8 +148,10 @@ pub fn estimate_invoke_activation_working_set(
         let h = (hidden_dim as u64).max(256);
         // Bytes for each token and unit of width, with the MLP whole and cut. MiniMax H3, the only model that states its
         // tokens, takes 124 KB a token at 5,376 (measured, cr-590), and 69 with its MLP cut, which attention needs
-        // (calculated, cr-621). For the others it's a guess: 8 BF16 tensors `[rank_tokens, h]`, and a quarter of that.
-        let (whole, cut) = if g.sequence_tokens.is_some() { (23, 13) } else { (16, 4) };
+        // (calculated, cr-621). With several cards, buffers of 86 KB a token to exchange them come on top (cr-590). For the
+        // others it's a guess: 8 BF16 tensors `[rank_tokens, h]`, and a quarter of that.
+        let exchange = if ranks > 1 { 16 } else { 0 };
+        let (whole, cut) = if g.sequence_tokens.is_some() { (23 + exchange, 13 + exchange) } else { (16, 4) };
         let bytes = |each: u64| vmm_align_saturating(rank_tokens.saturating_mul(h).saturating_mul(each)).max(min_page);
         let (peak_vmm, min_vmm) = (bytes(whole), bytes(cut));
         (peak_vmm, min_vmm)
@@ -1559,6 +1561,9 @@ mod tests {
         let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
         assert!(refused(admit(12, upscale)));
         assert!(admit(12, upscale.with_sequence_tokens(133_200)).is_ok());
+        // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
+        let (taken, _) = estimate_invoke_activation_working_set(Some(video.with_sequence_tokens(39_804)), 5376, 0, 2);
+        assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
         // 5 s with a clip as long runs at 6 GiB, and 15 s without one doesn't.
         assert!(admit(6, video.with_sequence_tokens(58_797)).is_ok());
         assert!(refused(admit(6, video.with_sequence_tokens(109_190))));
