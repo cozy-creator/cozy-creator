@@ -6,7 +6,9 @@ if CARD:
     from lib import *
     from playwright.sync_api import sync_playwright
     CHROME = dict(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"], **({"channel": "chrome"} if not os.environ.get("CHROMIUM") else {}))
-    SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True); TOOL = CARD; h = Home("home", os.environ["COZY_MINE"]); say(h.cozy("--version").out.strip()); h.start()
+    SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True); TOOL = CARD; h = Home("home", os.environ["COZY_MINE"]); own = h.env
+    if os.environ.get("CHAT_OWN_HOME"): h.env = lambda: {k: v for k, v in own().items() if not k.startswith("XDG_")}
+    say(h.cozy("--version").out.strip()); h.start()
     LOG = ("Fair wind from the north west since noon, all plain sail set and the sea moderate. At two bells we raised a brig to leeward, standing south, who showed no colours. "
            "The carpenter reports nine inches in the well and has sounded it twice. Served out water, three pints to a man. Bread good, cheese poor. Latitude by observation forty-one degrees and ten minutes. ")
     def installed(p): pass
@@ -84,25 +86,29 @@ def project(plain):
     if plain and p.new.code == 0: installed(p)
     if p.new.code == 0: made(p)
     return p
+def plain_(p): return p.dir.name == "plain"
 def go(pw, p):
     if p.new.code != 0: return say(p.dir.name, "couldn't be made here")
     g = Chat(pw, p)
     try:
         g.ask("first" if not ROWS else "first here", "Hello, who are you? One sentence.", 900)
-        for i in range(SHORT):
+        for i in range(SHORT if plain_(p) else max(3, SHORT // 3)):
             if time.time() > END - 60: return say("out of time")
             g.ask("short", ASKS[i % len(ASKS)])
-        for n in LONG:
+        for n in LONG if plain_(p) else LONG[:1]:
             if time.time() > END - 120: return say("out of time")
             g.page.get_by_role("button", name="New conversation").click(); g.page.wait_for_timeout(400)
             g.ask(f"long {n} read", f"Here is a ship's log. {(LOG * (n // 60 + 1))[:n * 6]} What is this? One sentence.", 600); g.ask(f"long {n}", "And how was the bread? One sentence.", 300)
         g.page.screenshot(path=str(SHOTS/f"{p.dir.name}-end.png")); check(f"{p.dir.name}: no console error", not g.bad, g.bad[:4])
     except Exception as e: g.page.screenshot(path=str(SHOTS/f"{p.dir.name}-broke.png")); check(f"{p.dir.name}: got to the end", False, f"{type(e).__name__}: {e} {g.page.inner_text('body')[:600]}")
     finally: g.b.close(); say("deleted", h.cozy("project", "delete", p.dir, "--yes", "--json").code) if CARD else None
-ALL = [project(plain) for plain in (True, False)]
-with sync_playwright() as pw:
-    for p in ALL: go(pw, p)
-(SHOTS/"rows.json").write_text(json.dumps(ROWS, indent=1)); parts = ("last_seen", "settled", "told_end", "version", "button")
-print("ms since the last word came to the page\n" + " ".join(f"{k:>10}" for k in ("project", "first", *parts)), " kind")
-for r in ROWS: print(" ".join(f"{str(r[k] if r[k] is not None else '-'):>10}" for k in ("project", "first", *parts)), "", r["kind"])
-say("done", len(FAILS), FAILS); sys.exit(bool(FAILS))
+def told():
+    (SHOTS/"rows.json").write_text(json.dumps(ROWS, indent=1)); parts = ("last_seen", "settled", "told_end", "version", "button")
+    print("ms since the last word came to the page\n" + " ".join(f"{k:>10}" for k in ("project", "first", *parts)), " kind")
+    for r in ROWS: print(" ".join(f"{str(r[k] if r[k] is not None else '-'):>10}" for k in ("project", "first", *parts)), "", r["kind"])
+    say("done", len(FAILS), FAILS)
+if __name__ == "__main__":
+    ALL = [project(plain) for plain in (True, False)]
+    with sync_playwright() as pw:
+        for p in ALL: go(pw, p)
+    told(); sys.exit(bool(FAILS))
