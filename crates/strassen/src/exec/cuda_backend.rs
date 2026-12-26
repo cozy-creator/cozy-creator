@@ -1110,7 +1110,9 @@ struct SmallInputs {
 
 #[cfg(feature = "cuda")]
 impl SmallInputs {
-    const BYTES: usize = 64 * 1024;
+    const BYTES: usize = 512 * 1024;
+    /// Holds the token table's rows for a step of a few tokens, which the processor looks up.
+    const LARGEST: usize = 128 * 1024;
 
     fn allocate(&mut self, driver: Arc<crate::cuda_ffi::CudaDriver>) {
         if self.pinned.is_none() {
@@ -1121,7 +1123,7 @@ impl SmallInputs {
     /// `false` if `bytes` have to go another way.
     fn upload(&mut self, cuda: &CudaEngineInner, to: &DeviceBuf, at: usize, bytes: &[u8]) -> crate::Result<bool> {
         self.allocate(cuda.driver_arc());
-        let Some(pinned) = self.pinned.as_mut().filter(|_| bytes.len() <= 4096) else { return Ok(false) };
+        let Some(pinned) = self.pinned.as_mut().filter(|_| bytes.len() <= Self::LARGEST) else { return Ok(false) };
         if self.cursor + bytes.len() > pinned.len() {
             cuda.sync_compute_stream()?;
             self.cursor = 0;

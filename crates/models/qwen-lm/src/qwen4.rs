@@ -759,26 +759,10 @@ pub fn ple_ngram_hash_exact_u64(
 /// scale, as `[seq_len, n_heads * embd_dim]` of `ctx.dtype` (compatible with `FastGraphInput::Host`
 /// CUDA-graph replay).
 fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
-    let owned_ple;
-    let ple: &Qwen4PleConfig = if let Some(p) = ctx
-        .payload
-        .and_then(|p| p.downcast_ref::<Qwen4PleConfig>())
-    {
-        p
-    } else {
-        let ple_val = ctx
-            .slot_config
-            .and_then(|v| v.get("ple"))
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "qwen4::gather_ple_bytes".into(),
-                detail: format!("slot '{}' config missing 'ple' section", ctx.role),
-            })?;
-        owned_ple = Qwen4PleConfig::deserialize(ple_val).map_err(|e| AuthorError::InvalidOp {
-            op: "qwen4::gather_ple_bytes".into(),
-            detail: format!("invalid Qwen4PleConfig in slot '{}': {e}", ctx.role),
-        })?;
-        &owned_ple
-    };
+    let ple = ctx.payload.and_then(|p| p.downcast_ref::<Qwen4PleConfig>()).ok_or_else(|| AuthorError::InvalidOp {
+        op: "qwen4::gather_ple_bytes".into(),
+        detail: format!("slot '{}' has no 'ple' config attached", ctx.role),
+    })?;
     let seq_len = ctx.token_ids.len();
     let n_heads = ple.num_heads();
     let tail_keep = ple.ngram_size.saturating_sub(1);

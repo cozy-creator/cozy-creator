@@ -361,9 +361,8 @@ pub struct DeltaNet<'g> {
 pub struct HostTableCtx<'a> {
     pub resolver: &'a dyn crate::author::net::WeightResolver,
     pub role: &'a str,
-    pub slot_config: Option<&'a serde_json::Value>,
-    /// Optional model-owned pre-parsed config/state attached to [`HostTableSpec::payload`] so
-    /// hot-path decode gathers avoid per-token JSON deserialization.
+    /// What the model attached to [`HostTableSpec::payload`], such as its config. A lookup gets no other: it runs before
+    /// every step.
     pub payload: Option<&'a (dyn std::any::Any + Send + Sync)>,
     pub tag: &'a str,
     pub cols: usize,
@@ -6177,7 +6176,6 @@ where
                 let raw = gather_host_table_bytes(
                     host.weight_resolver(),
                     role,
-                    slot_configs_owned.as_ref().and_then(|m| m.get(role)),
                     &hs.spec,
                     &[],
                     0,
@@ -6297,7 +6295,6 @@ where
 fn gather_host_table_bytes(
     resolver: &dyn crate::author::net::WeightResolver,
     role: &str,
-    slot_config: Option<&serde_json::Value>,
     spec: &HostTableSpec,
     history_ids: &[u32],
     cursor: usize,
@@ -6307,7 +6304,6 @@ fn gather_host_table_bytes(
     let raw = (spec.gather)(&HostTableCtx {
         resolver,
         role,
-        slot_config,
         payload: spec.payload.as_deref(),
         tag: &spec.tag,
         cols: spec.cols,
@@ -7100,19 +7096,15 @@ fn keep_step<'r>(
     for bound in &recorded.bound {
         let text = session.history.ids();
         match *bound {
-            Bound::HostTable(i) => {
-                let slot_configs = host.slot_configs_map();
-                looked_up.push(gather_host_table_bytes(
-                    host.weight_resolver(),
-                    &session.role,
-                    slot_configs.as_deref().and_then(|m| m.get(&session.role)),
-                    &recorded.host_table_specs[i].spec,
-                    text,
-                    cursor,
-                    step.ids,
-                    n,
-                )?)
-            }
+            Bound::HostTable(i) => looked_up.push(gather_host_table_bytes(
+                host.weight_resolver(),
+                &session.role,
+                &recorded.host_table_specs[i].spec,
+                text,
+                cursor,
+                step.ids,
+                n,
+            )?),
             Bound::Window(k) => {
                 let token = |at: usize| match at.checked_sub(cursor) {
                     Some(r) => ids[r],
