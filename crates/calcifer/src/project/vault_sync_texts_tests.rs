@@ -150,6 +150,49 @@ async fn undo_brings_the_other(from: Value) {
     }
 }
 
+/// Both rewrite a box of words and put a model on it, which moves the words into its prompt. Undo takes that prompt out, whoever's entry goes first,
+/// and leaves the other's in no field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_a_model_on_a_box_of_words_leaves_no_prompt() {
+    for (on_a, on_b) in [(LIGHTHOUSE, STORM), (STORM, LIGHTHOUSE)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            let fields = vec![("kind".to_owned(), json!("text")), ("text".to_owned(), json!(FOX))];
+            written.boxes.push(crate::project::written::Boxed { id: crate::project::new_key(), name: "note".to_owned(), fields, at: None });
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        for (of, words) in [(&a, on_a), (&b, on_b)] {
+            save(of, "note", json!({"text": words})).await;
+            save(of, "note", json!({"tool": "qwen3/write", "text": null, "prompt": words})).await;
+        }
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let seen = |of: &Computer| ["tool", "text", "prompt"].map(|name| field(of, "note", name));
+        for of in [&a, &b] {
+            let (merged, lost) = (seen(of), told(of));
+            assert_eq!((merged[1].clone(), lost.len()), (Value::Null, 1), "{merged:?}");
+            let step = async |way: &str| {
+                let (status, said) = ask("POST", of, &format!("history/{way}"), json!({})).await;
+                assert_eq!(status, 200, "{way}: {said}");
+            };
+            let mut steps = 0;
+            while steps < 2 && (steps == 0 || !seen(of)[0].is_null() || !seen(of)[2].is_null()) {
+                step("undo").await;
+                steps += 1;
+            }
+            let back = seen(of);
+            assert!(back[0].is_null() && back[2].is_null() && [on_a, on_b].iter().any(|words| back[1] == json!(words)), "after {steps}: {back:?}");
+            for _ in 0..steps {
+                step("redo").await;
+            }
+            assert_eq!((seen(of), told(of)), (merged, lost));
+        }
+    }
+}
+
 /// A person types on what they see while a sync brings the other text. What's typed stands, and the other is told of: never the two mixed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_typed_as_a_sync_brings_the_other_text_stands() {
