@@ -524,7 +524,11 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
                 // Its last run may have ended, and let go, just before there was anything to let go.
                 let turn = records.turn();
                 if !unfinished()? {
-                    records.clear_plans();
+                    // Nor has another Cozy a run in it, so what's left there of runs is nobody's.
+                    if records.keep().is_ok() {
+                        records.clear_plans();
+                        engine.drop_left(&root(&scope.descriptor)?);
+                    }
                     records.let_go(turn, 0);
                 }
                 let runs = engine.read_journal(|journal| journal.unfinished_records(&descriptor.project_id))?;
