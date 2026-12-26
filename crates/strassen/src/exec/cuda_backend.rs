@@ -8880,6 +8880,41 @@ fn ggml_float_type(context: &str, dtype: DType) -> Result<i32, ExecError> {
         })
 }
 
+/// The convolution of an [`OpKind::CausalConv3d`], from its definition: `x` is `[N, T, H, W, C]`, `weight` `[K, C, T, H, W]`.
+fn causal_conv3d_reference(
+    x: &[f32],
+    x_shape: &[usize],
+    weight: &[f32],
+    y_shape: &[usize],
+    [kt, kh, kw]: [usize; 3],
+    [st, sh, sw]: [usize; 3],
+    [left, _, top, _]: [usize; 4],
+) -> Vec<f32> {
+    let (&[_, t, h, w, c], &[n, t_out, h_out, w_out, k]) = (x_shape, y_shape) else { unreachable!("bound as [N, T, H, W, C]") };
+    // One pixel beyond an edge is the second one inside it.
+    let mirror = |at: usize, before: usize, size: usize| {
+        let at = at.abs_diff(before);
+        if at < size { at } else { 2 * (size - 1) - at }
+    };
+    let mut y = Vec::with_capacity(y_shape.iter().product());
+    for at in 0..n * t_out * h_out * w_out * k {
+        let (at, k) = (at / k, at % k);
+        let (at, wo) = (at / w_out, at % w_out);
+        let (at, ho) = (at / h_out, at % h_out);
+        let (n, to) = (at / t_out, at % t_out);
+        let mut sum = 0.0f64;
+        for (tk, hk, wk) in (0..kt).flat_map(|t| (0..kh).flat_map(move |h| (0..kw).map(move |w| (t, h, w)))) {
+            let Some(ti) = (to * st + tk).checked_sub(kt - 1) else { continue };
+            let pixel = (((n * t + ti) * h + mirror(ho * sh + hk, top, h)) * w + mirror(wo * sw + wk, left, w)) * c;
+            for ci in 0..c {
+                sum += f64::from(x[pixel + ci]) * f64::from(weight[(((k * c + ci) * kt + tk) * kh + hk) * kw + wk]);
+            }
+        }
+        y.push(sum as f32);
+    }
+    y
+}
+
 fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f32, ExecError> {
     match dtype {
         DType::F32 => {
@@ -11114,6 +11149,66 @@ fn conv3d_cudnn_spans(
     (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
 }
 
+/// How an [`OpKind::CausalConv3d`] runs on the card, and the `(offset, bytes)` of each part of its workspace.
+#[cfg(feature = "cuda")]
+struct CausalConvPlan {
+    /// `[N, T, H, W, C]` as the convolution reads it, after norm and padding.
+    input: [usize; 5],
+    /// Its kernel in time: a lone frame meets only the last tap, as all others would meet zeros.
+    taps: usize,
+    front: usize,
+    /// Empty if the convolution reads the op's own input.
+    padded: (usize, usize),
+    /// The weight as `[K, T, H, W, C]`.
+    weight: (usize, usize),
+    /// For the norm's statistics, then for cuDNN.
+    scratch: (usize, usize),
+}
+
+#[cfg(feature = "cuda")]
+impl CausalConvPlan {
+    /// `None` if the loaded libraries can't run it.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ops: &crate::cuda_ffi::StrassenKernelOps,
+        x: &TensorDesc,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        edges: [usize; 4],
+        groups: Option<usize>,
+    ) -> Option<Self> {
+        let &[n, t, h, w, c] = x.shape.as_slice() else { return None };
+        let [left, right, top, bottom] = edges;
+        let taps = if t == 1 { 1 } else { kernel[0] };
+        let front = taps - 1;
+        let input = [n, t + front, h + top + bottom, w + left + right, c];
+        let reads_x = groups.is_none() && front == 0 && edges == [0; 4];
+        let stats = match groups {
+            Some(groups) => ops.group_norm_silu_pad3d_workspace_bytes([n, t, h, w, c], groups)?,
+            None => 0,
+        };
+        let conv = ops.conv3d_ndhwc_workspace_bytes(x.dtype, input, out_channels, [taps, kernel[1], kernel[2]], stride)?;
+        let elem = x.dtype.byte_size();
+        let sizes = [
+            if reads_x { 0 } else { input.iter().product::<usize>() * elem },
+            out_channels * taps * kernel[1] * kernel[2] * c * elem,
+            stats.max(conv),
+        ];
+        let mut at = 0;
+        let [padded, weight, scratch] = sizes.map(|bytes| {
+            let span = (at, bytes);
+            at += bytes.next_multiple_of(256);
+            span
+        });
+        Some(Self { input, taps, front, padded, weight, scratch })
+    }
+
+    fn bytes(&self) -> usize {
+        self.scratch.0 + self.scratch.1.next_multiple_of(256)
+    }
+}
+
 #[cfg(test)]
 mod workspace_query_tests {
     use super::*;
@@ -12288,6 +12383,15 @@ impl LiveExecBackend {
                     *padding,
                 );
                 Ok(conv3d_cudnn_workspace_bytes(cudnn) as u64)
+            }
+            (
+                "cudnn_conv3d_workspace_bytes",
+                OpKind::CausalConv3d { out_channels, kernel, stride, edges, norm, .. },
+            ) => {
+                let x = input(0, 5)?;
+                CausalConvPlan::new(cuda.ops(), x, *out_channels, *kernel, *stride, *edges, norm.as_ref().map(|norm| norm.groups))
+                    .map(|plan| plan.bytes() as u64)
+                    .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
             }
             // The arm splits the slice into 256-aligned im2col and output halves; each holds at
             // least one output row strip.
@@ -16796,6 +16900,84 @@ impl LiveExecBackend {
                     ))),
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::CausalConv3d { out_channels, kernel, stride, edges, norm, weight, bias, .. } => {
+                let (x, y) = (input_descs[0], output_descs[0]);
+                let ops = cuda.ops();
+                let run = |node: &OpNode| -> Result<(), ExecError> {
+                    let failed = |e| map_strassen_err(&node.name, 0, e);
+                    let plan = CausalConvPlan::new(ops, x, *out_channels, *kernel, *stride, *edges, norm.as_ref().map(|norm| norm.groups))
+                        .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
+                    let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("causal_conv3d needs {} B of workspace", plan.bytes()),
+                    })?;
+                    let base = ptr_of(space)?;
+                    let part = |(at, bytes): (usize, usize)| ArenaSliceMemView { ptr: base + at as u64, bytes };
+                    let (x_ptr, out) = (in_ptr(0)?, ptr_of(&output_slices[0].1)?);
+                    let &[n, t, h, w, c] = x.shape.as_slice() else { unreachable!("bound as [N, T, H, W, C]") };
+
+                    let read = if plan.padded.1 == 0 {
+                        x_ptr
+                    } else {
+                        let norm = match norm {
+                            Some(norm) => Some((
+                                norm.groups,
+                                norm.eps.to_f32(),
+                                resolve_cuda_weight_ptr(state, &norm.weight, weight_slot)?,
+                                resolve_cuda_weight_ptr(state, &norm.bias, weight_slot)?,
+                            )),
+                            None => None,
+                        };
+                        let padded = part(plan.padded).ptr;
+                        ops.group_norm_silu_pad3d(x.dtype, x_ptr, padded, [n, t, h, w, c], norm, plan.front, *edges, &part(plan.scratch), stream)
+                            .map_err(failed)?;
+                        padded
+                    };
+
+                    // `[K, C, T, H, W]` in the checkpoint, of which a lone frame needs the last tap only.
+                    let [kt, kh, kw] = *kernel;
+                    let elem = x.dtype.byte_size();
+                    let first = (kt - plan.taps) * kh * kw * elem;
+                    let turned = part(plan.weight).ptr;
+                    ops.copy_strided(
+                        resolve_cuda_weight_ptr(state, weight, weight_slot)? + first as u64,
+                        turned,
+                        &[*out_channels, plan.taps, kh, kw, c].map(|d| d as i64),
+                        &[c * kt * kh * kw, kh * kw, kw, 1, kt * kh * kw].map(|d| d as i64),
+                        elem as i32,
+                        stream,
+                    )
+                    .map_err(failed)?;
+                    let ran = ops
+                        .conv3d_ndhwc(x.dtype, read, turned, out, plan.input, *out_channels, [plan.taps, kh, kw], *stride, &part(plan.scratch), stream)
+                        .map_err(failed)?;
+                    if !ran {
+                        return Err(failed(Error::Unsupported("cuDNN declined a planned causal_conv3d".into())));
+                    }
+
+                    let cv = cuda.conv_vae_ops().ok_or_else(|| failed(Error::Unsupported("the kernel library has no conv_vae ops".into())))?;
+                    let numel: usize = y.shape.iter().product();
+                    if let Some(bias) = bias {
+                        let bias = resolve_cuda_weight_ptr(state, bias, weight_slot)?;
+                        let rows = numel / out_channels;
+                        match x.dtype {
+                            DType::Bf16 => cv.add_bias_bf16(out, bias, rows, *out_channels, stream),
+                            _ => cv.add_bias_f16(out, bias, rows, *out_channels, stream),
+                        }
+                        .map_err(failed)?;
+                    }
+                    if input_descs.len() == 2 {
+                        let sum = in_ptr(1)?;
+                        match x.dtype {
+                            DType::Bf16 => cv.add_residual_bf16(out, out, sum, numel, stream),
+                            _ => cv.add_residual_f16(out, out, sum, numel, stream),
+                        }
+                        .map_err(failed)?;
+                    }
+                    Ok(())
+                };
+                run(node)
             }
             OpKind::Elementwise(ew) => {
                 let out_desc = output_descs[0];
@@ -25174,6 +25356,49 @@ impl LiveExecBackend {
                     }
                 }
                 Ok(())
+            }
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+                let (x, y) = (input_descs[0], output_descs[0]);
+                let weights = |w: &WeightRef| -> Result<Vec<f32>, ExecError> {
+                    let bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?;
+                    let dtype = weight_dtype(w)?;
+                    (0..bytes.len() / dtype.byte_size()).map(|i| read_elem_f32(bytes, 0, i, dtype)).collect()
+                };
+                let values = |i: usize| -> Result<Vec<f32>, ExecError> {
+                    let (desc, at) = (input_descs[i], input_slices[i].1.offset as usize);
+                    (0..desc.shape.iter().product()).map(|i| read_elem_f32(&self.cpu_arena, at, i, desc.dtype)).collect()
+                };
+                let mut input = values(0)?;
+                if let Some(norm) = norm {
+                    let (gamma, beta) = (weights(&norm.weight)?, weights(&norm.bias)?);
+                    let (size, frame) = (in_channels / norm.groups, x.shape[2] * x.shape[3] * in_channels);
+                    for frame in input.chunks_exact_mut(frame) {
+                        for g in 0..norm.groups {
+                            let group = g * size..(g + 1) * size;
+                            let count = (frame.len() / norm.groups) as f64;
+                            let all = || frame.chunks_exact(*in_channels).flat_map(|pixel| &pixel[group.clone()]).map(|&v| f64::from(v));
+                            let mean = all().sum::<f64>() / count;
+                            let variance = all().map(|v| (v - mean).powi(2)).sum::<f64>() / count;
+                            let scale = (variance + f64::from(norm.eps.to_f32())).sqrt().recip();
+                            for pixel in frame.chunks_exact_mut(*in_channels) {
+                                for c in group.clone() {
+                                    let v = ((f64::from(pixel[c]) - mean) * scale) as f32 * gamma[c] + beta[c];
+                                    pixel[c] = v / (1.0 + (-v).exp());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut out = causal_conv3d_reference(&input, &x.shape, &weights(weight)?, &y.shape, *kernel, *stride, *edges);
+                if let Some(bias) = bias {
+                    let bias = weights(bias)?;
+                    out.chunks_exact_mut(*out_channels).for_each(|pixel| pixel.iter_mut().zip(&bias).for_each(|(v, b)| *v += b));
+                }
+                if input_descs.len() == 2 {
+                    out.iter_mut().zip(values(1)?).for_each(|(v, r)| *v += r);
+                }
+                let at = output_slices[0].1.offset as usize;
+                out.into_iter().enumerate().try_for_each(|(i, v)| write_elem_f32(&mut self.cpu_arena, at, i, y.dtype, v))
             }
             OpKind::Elementwise(ew) => {
                 let numel = super::executor::cpu_elementwise_len(

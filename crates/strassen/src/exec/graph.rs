@@ -1414,6 +1414,7 @@ pub enum OpTag {
     SiluMul,
     Conv2d,
     Conv3d,
+    CausalConv3d,
     Elementwise,
     Cast,
     Reshape,
@@ -1485,6 +1486,7 @@ impl OpTag {
         Self::SiluMul,
         Self::Conv2d,
         Self::Conv3d,
+        Self::CausalConv3d,
         Self::Elementwise,
         Self::Cast,
         Self::Reshape,
@@ -1556,6 +1558,7 @@ impl OpTag {
             Self::SiluMul => "silu_mul",
             Self::Conv2d => "conv2d",
             Self::Conv3d => "conv3d",
+            Self::CausalConv3d => "causal_conv3d",
             Self::Elementwise => "elementwise",
             Self::Cast => "cast",
             Self::Reshape => "reshape",
@@ -1620,6 +1623,33 @@ impl fmt::Display for OpTag {
 
 fn one() -> usize {
     1
+}
+
+/// What [`OpKind::CausalConv3d`] makes of `[N, T, H, W, C]`, or `None` if its kernel doesn't fit.
+pub fn causal_conv3d_shape(
+    x: &[usize],
+    out_channels: usize,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    [left, right, top, bottom]: [usize; 4],
+) -> Option<Vec<usize>> {
+    let &[n, t, h, w, _] = x else { return None };
+    // A mirrored edge needs a pixel beyond the outermost one.
+    if left.max(right) >= w || top.max(bottom) >= h || kernel[0] == 0 {
+        return None;
+    }
+    let dim = |padded: usize, k: usize, s: usize| Some(padded.checked_sub(k)?.checked_div(s)? + 1);
+    let t = dim(t + kernel[0] - 1, kernel[0], stride[0])?;
+    Some(vec![n, t, dim(h + top + bottom, kernel[1], stride[1])?, dim(w + left + right, kernel[2], stride[2])?, out_channels])
+}
+
+/// GroupNorm over each frame, then SiLU, ahead of an [`OpKind::CausalConv3d`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FrameNorm {
+    pub groups: usize,
+    pub eps: CanonicalF32,
+    pub weight: WeightRef,
+    pub bias: WeightRef,
 }
 
 /// Strongly-typed operation descriptor (zero string parsing, explicit composites per D17).
@@ -1738,6 +1768,20 @@ pub enum OpKind {
         stride: [usize; 3],
         padding: [usize; 3],
         groups: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    /// 3D convolution with channels last, `[N, T, H, W, C] -> [N, T', H', W', K]`, together with what surrounds it in a
+    /// residual block: GroupNorm over each frame and SiLU before it, zero frames in front, mirrored edges in space, and
+    /// the sum with `inputs[1]`, if there is one, after it. Its temporal kernel sees only the past.
+    CausalConv3d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        /// Mirrored pixels to the left, right, top and bottom.
+        edges: [usize; 4],
+        norm: Option<FrameNorm>,
         weight: WeightRef,
         bias: Option<WeightRef>,
     },
@@ -2113,6 +2157,7 @@ impl OpKind {
             Self::SiluMul | Self::SwiGluPacked { .. } => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
+            Self::CausalConv3d { .. } => OpTag::CausalConv3d,
             Self::Elementwise(_) => OpTag::Elementwise,
             Self::Cast { .. } => OpTag::Cast,
             Self::Reshape { .. } => OpTag::Reshape,
@@ -2180,6 +2225,7 @@ impl OpKind {
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
             | Self::Conv3d { weight, .. }
+            | Self::CausalConv3d { weight, .. }
             | Self::Conv1d { weight, .. }
             | Self::ConvTranspose1d { weight, .. }
             | Self::WeightH2D { weight, .. }
@@ -2295,6 +2341,13 @@ impl OpKind {
                 if let Some(b) = bias {
                     out.push(b);
                 }
+            }
+            Self::CausalConv3d { norm, weight, bias, .. } => {
+                if let Some(FrameNorm { weight, bias, .. }) = norm {
+                    out.extend([weight, bias]);
+                }
+                out.push(weight);
+                out.extend(bias);
             }
             Self::Snake1d { alpha, beta, .. } => {
                 out.push(alpha);
@@ -2451,6 +2504,7 @@ impl OpKind {
             | Self::TimestepEmbedding { .. }
             | Self::Conv2d { .. }
             | Self::Conv3d { .. }
+            | Self::CausalConv3d { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::SliceAt { .. }
@@ -2996,6 +3050,25 @@ impl CanonicalHasher {
                     self.write_usize(v);
                 }
                 self.write_usize(*groups);
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+                self.write_usize(*in_channels);
+                self.write_usize(*out_channels);
+                for &v in kernel.iter().chain(stride).chain(edges) {
+                    self.write_usize(v);
+                }
+                match norm {
+                    Some(FrameNorm { groups, eps, weight, bias }) => {
+                        self.write_u8(1);
+                        self.write_usize(*groups);
+                        self.write_u32(eps.to_bits());
+                        self.write_weight_ref(weight);
+                        self.write_weight_ref(bias);
+                    }
+                    None => self.write_u8(0),
+                }
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
             }
