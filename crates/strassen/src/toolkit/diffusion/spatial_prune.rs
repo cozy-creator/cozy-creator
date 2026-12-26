@@ -131,7 +131,8 @@ impl SpatialRefPruneConfig {
     pub fn for_profile(profile: crate::adapter::InferenceProfile) -> Option<Self> {
         use crate::adapter::InferenceProfile;
         match profile {
-            InferenceProfile::Exact | InferenceProfile::Quality => None,
+            InferenceProfile::Exact => None,
+            InferenceProfile::Quality => Some(Self { rgb_uniform_drop_threshold: 0.0, ..Self::conservative() }),
             InferenceProfile::Fast => Some(Self::default()),
             InferenceProfile::Aggressive => Some(Self::aggressive()),
         }
@@ -1251,6 +1252,7 @@ pub fn compress_spatial_ref_tokens_with_rgb_guide(
     // 4. Form 2×2 centroid pooled tokens over eligible smooth non-uniform 2×2 blocks.
     let mut consumed = vec![false; total_tokens];
     let mut emitted: Vec<EmittedToken> = Vec::new();
+    let mut left_out = 0usize;
 
     if pool_thresh > 0.0 {
         for by in 0..(height / 2) {
@@ -1289,12 +1291,8 @@ pub fn compress_spatial_ref_tokens_with_rgb_guide(
                         .iter()
                         .map(|&c| energy[c])
                         .fold(0.0_f64, f64::max);
-                    emitted.push(EmittedToken::Pooled2x2 {
-                        y: y0,
-                        x: x0,
-                        cells,
-                        energy: blk_energy,
-                    });
+                    emitted.push(EmittedToken::Full { idx: c00, y: y0, x: x0, energy: blk_energy, protected: false });
+                    left_out += 3;
                 }
             }
         }
@@ -1319,7 +1317,7 @@ pub fn compress_spatial_ref_tokens_with_rgb_guide(
     // 5. Enforce deterministic `max_keep_ratio` and `min_keep_ratio` bounds.
     let min_keep = ratio_to_count(total_tokens, cfg.min_keep_ratio);
     let max_keep = ratio_to_count(total_tokens, cfg.max_keep_ratio).max(min_keep);
-    let mut dropped_uniform_tokens = dropped_uniform_candidates.len();
+    let mut dropped_uniform_tokens = dropped_uniform_candidates.len() + left_out;
 
     if emitted.len() > max_keep {
         // Phase 5a (zero-hole compaction): greedily 2×2-pool remaining lowest-delta aligned 2×2
