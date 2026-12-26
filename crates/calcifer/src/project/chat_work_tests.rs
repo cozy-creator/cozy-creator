@@ -243,8 +243,198 @@ fn undo_goes_back_to_what_a_person_wrote_in_between() {
         assert_eq!(undo(json!({"edit": format!("chat:{}", id_of(1))})).await, (json!("Mine"), json!(["shot_2"])));
         assert_eq!(undo(json!({})).await, (json!("Dark"), Value::Null));
         assert_eq!(undo(json!({})).await, (json!("The fox sleeps"), Value::Null));
+
+        // Under the name they gave it since, it says which box stays.
+        chat.does("And a note", &[("write_box", json!({"name": "note", "text": "Three foxes"})), ("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "shot_2", "fields": {"prompt": "Dark"}}))]).await;
+        assert_eq!(chat.asks(reqwest::Method::POST, "rename", json!({"from": "note", "to": "foxes"})).await.0, 200);
+        assert_eq!(undo(json!({"edit": format!("chat:{}", id_of(3))})).await, (json!("The fox sleeps"), json!(["foxes"])));
         chat.api.down().await.unwrap();
     });
+}
+
+/// A box, and what a chat (small) and a person (capital) do to it by turns: `m`ake it, `w`rite its prompt anew, `A`dd a word to it, write its
+/// `n`ote, `d`elete it.
+#[derive(Clone)]
+struct Case {
+    name: String,
+    does: String,
+    /// Which of the boxes that had this name is there now.
+    now: Option<usize>,
+    /// Of each of them, the person's words in its prompt and its note as they last left them.
+    own: Vec<[Vec<String>; 2]>,
+    /// Those that are the person's: there from the start, or made or changed by them, and not deleted by them.
+    theirs: Vec<usize>,
+    /// Whether the chat knows it as it is.
+    seen: bool,
+}
+
+/// Every such sequence of up to `most` steps, from a box that's there or none.
+fn sequences(there: bool, most: usize) -> Vec<String> {
+    if most == 0 {
+        return vec![];
+    }
+    let next = |does: char| [String::new()].into_iter().chain(sequences(!"dD".contains(does), most - 1)).map(move |rest| format!("{does}{rest}"));
+    if there { "wndWAND" } else { "mM" }.chars().flat_map(next).collect()
+}
+
+/// After any short sequence of what a chat and a person do to a box, one Undo of the chat's message leaves nothing of the chat's but where it
+/// says so, and no word of the person's is lost. Redo brings back what was there, and Undo one by one what was there at first.
+#[test]
+fn undo_after_any_short_sequence_loses_no_words_of_a_person() {
+    deep(async {
+        // All of up to three steps, and some of four and five.
+        let (short, long): (Vec<_>, Vec<_>) = [true, false].into_iter().flat_map(|there| sequences(there, 5).into_iter().map(move |does| (there, does))).partition(|(_, does)| does.len() <= 3);
+        let mut all: Vec<(bool, String)> = short.into_iter().chain(long.into_iter().step_by(151)).collect();
+        all.retain(|(_, does)| does.contains(char::is_lowercase));
+        // A message does up to 50 things.
+        let mut messages: Vec<Vec<(bool, String)>> = vec![vec![]];
+        let mut calls = 0;
+        for case in all {
+            let more = 2 * case.1.chars().filter(|does| does.is_lowercase()).count();
+            if calls + more > 48 {
+                messages.push(vec![]);
+                calls = 0;
+            }
+            calls += more;
+            messages.last_mut().unwrap().push(case);
+        }
+        let mut wrong = vec![];
+        for message in messages {
+            one_message(message, &mut wrong).await;
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    });
+}
+
+async fn one_message(cases: Vec<(bool, String)>, wrong: &mut Vec<String>) {
+    const FIELDS: [&str; 2] = ["prompt", "description"];
+    let mut chat = Chat::new().await;
+    let mut cases: Vec<Case> = cases.into_iter().enumerate()
+        .map(|(i, (there, does))| Case { name: format!("b{i}"), does, now: there.then_some(0), own: vec![Default::default(); there.into()], theirs: if there { vec![0] } else { vec![] }, seen: false })
+        .collect();
+    for case in cases.iter().filter(|case| case.now.is_some()) {
+        make(&chat.api, &chat.project, json!({"name": case.name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "start"}})).await;
+    }
+    let read = |chat: &Chat| -> BTreeMap<String, [String; 2]> {
+        let said = |held: &Map<String, Value>, field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+        chat.boxes().into_iter().filter(|(name, _)| name.starts_with('b')).map(|(name, held)| (name, FIELDS.map(|field| said(&held, field)))).collect()
+    };
+    let start = read(&chat);
+    let mut question = None;
+    for step in 0..cases.iter().map(|case| case.does.len()).max().unwrap() {
+        let mut calls = vec![];
+        for case in &mut cases {
+            let Some(does) = case.does.chars().nth(step).filter(|does| does.is_lowercase()) else { continue };
+            let (name, words) = (case.name.clone(), format!("chat{step}"));
+            if does != 'm' && !case.seen {
+                calls.push(("read_box", json!({"name": name})));
+            }
+            calls.push(match does {
+                'm' => ("write_box", json!({"name": name, "tool": IMAGE, "fields": {"prompt": words}})),
+                'w' => ("write_box", json!({"name": name, "fields": {"prompt": words}})),
+                'n' => ("write_box", json!({"name": name, "description": words})),
+                _ => ("delete_box", json!({"name": name})),
+            });
+            case.seen = true;
+            match does {
+                'm' => {
+                    case.now = Some(case.own.len());
+                    case.own.push(Default::default());
+                }
+                'd' => case.now = None,
+                _ => {}
+            }
+        }
+        if !calls.is_empty() {
+            let did = chat.does(if question.is_none() { "All of these" } else { "" }, &calls).await;
+            question.get_or_insert(chat.n);
+            assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        }
+        for case in &mut cases {
+            let Some(does) = case.does.chars().nth(step).filter(|does| does.is_uppercase()) else { continue };
+            let (name, words) = (&case.name, format!("person{step}"));
+            let asset = format!("assets/{name}");
+            let patch = async |field: &str, words: String| chat.asks(reqwest::Method::PATCH, &asset, json!({"fields": {field: words}})).await;
+            let (status, said) = match does {
+                'M' => chat.asks(reqwest::Method::POST, "assets", json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": words}})).await,
+                'W' => patch("prompt", words).await,
+                'A' => patch("prompt", format!("{} {words}", chat.field(name, "prompt").as_str().unwrap())).await,
+                'N' => patch("description", words).await,
+                _ => chat.asks(reqwest::Method::DELETE, &asset, json!({})).await,
+            };
+            assert_eq!(status / 100, 2, "{}: {said}", case.does);
+            case.seen = false;
+            if does == 'D' {
+                let gone = case.now.take();
+                case.theirs.retain(|held| Some(*held) != gone);
+                continue;
+            }
+            if does == 'M' {
+                case.now = Some(case.own.len());
+                case.own.push(Default::default());
+            }
+            let now = case.now.unwrap();
+            if !case.theirs.contains(&now) {
+                case.theirs.push(now);
+            }
+            let field = usize::from(does == 'N');
+            case.own[now][field] = read(&chat)[name][field].split(' ').filter(|word| word.starts_with("person")).map(str::to_owned).collect();
+        }
+    }
+    let edit = json!({"edit": format!("chat:{}", id_of(question.unwrap()))});
+    let step = async |way: &str, what: &Value| {
+        let (status, said) = chat.asks(reqwest::Method::POST, &format!("history/{way}"), what.clone()).await;
+        assert_eq!(status, 200, "{said}");
+        said["entries"][0]["undone"]["except"].clone()
+    };
+    let before = read(&chat);
+    let except = step("undo", &edit).await;
+    let undone = read(&chat);
+    for case in &cases {
+        let (name, is) = (&case.name, undone.get(&case.name));
+        let stays = except.as_array().is_some_and(|except| except.contains(&json!(name)));
+        let has = |field: usize, word: &String| is.is_some_and(|is| is[field].split(' ').any(|held| held == word));
+        let what = if !case.does.contains(char::is_uppercase) && (stays || is != start.get(name)) {
+            "not as it was before the chat"
+        } else if is.is_some() == case.theirs.is_empty() {
+            "there, or not, against what the person did"
+        } else if case.theirs.last().is_some_and(|&held| (0..2).any(|field| case.own[held][field].iter().any(|word| !has(field, word)))) {
+            "words of the person are lost"
+        } else if is.is_some_and(|is| is.concat().contains("chat")) && !stays {
+            "words of the chat stay, and it doesn't say so"
+        } else {
+            continue;
+        };
+        wrong.push(format!("{} from {:?}: {what}. It was {:?}, is {is:?}, except: {stays}", case.does, start.get(name), before.get(name)));
+    }
+    let mut differ = |what: &str, is: &BTreeMap<String, [String; 2]>, should: &BTreeMap<String, [String; 2]>| {
+        // A word a person added to a text goes only while that text is whole: once Undo took the chat's from under it, it stays.
+        let same = |case: &&Case| match is.get(&case.name) {
+            Some(held) if what == "all undone" && case.does.contains('A') => !held.concat().contains("chat"),
+            held => held == should.get(&case.name),
+        };
+        for case in cases.iter().filter(|case| !same(case)) {
+            wrong.push(format!("{} from {:?}: {what}: {:?}, not {:?}", case.does, start.get(&case.name), is.get(&case.name), should.get(&case.name)));
+        }
+    };
+    step("redo", &edit).await;
+    differ("done again", &read(&chat), &before);
+    step("undo", &edit).await;
+    differ("undone again", &read(&chat), &undone);
+    // One by one, as Ctrl+Z does it, to the start.
+    let steps: usize = cases.iter().map(|case| case.does.len()).sum();
+    for _ in 0..=steps {
+        if read(&chat) == start {
+            break;
+        }
+        let (status, said) = chat.asks(reqwest::Method::POST, "history/undo", json!({})).await;
+        if status != 200 {
+            assert!(said.to_string().contains("history_empty"), "{said}");
+            break;
+        }
+    }
+    differ("all undone", &read(&chat), &start);
+    chat.api.down().await.unwrap();
 }
 
 /// Calcifer stops between a call and the next: what was done isn't done again, and the rest is.

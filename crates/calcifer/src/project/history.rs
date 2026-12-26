@@ -199,8 +199,9 @@ impl Entry {
         for change in &mut self.changes {
             if let Change::Asset { name, before, after } = change
                 && name_key(name.as_str()) == name_key(&back.name)
+                && let (None, wanted) = way.ends(before, after)
             {
-                *(if way == Way::Back { before } else { after }) = Some(back.clone());
+                *wanted = Some(back.clone());
             }
         }
     }
@@ -341,6 +342,46 @@ fn after<'a>(entries: &'a [Entry], uid: &str) -> &'a [Entry] {
     entries.iter().position(|entry| entry.uid == uid).map_or(&[], |at| &entries[at + 1..])
 }
 
+/// The boxes as the changes a step went through so far leave them: a chat's entry can have many of one box.
+struct Walked<'a> {
+    written: &'a Written,
+    boxes: BTreeMap<String, Option<Boxed>>,
+    /// By the name of each box that a change was to bring back, whether the last one did.
+    back: BTreeMap<String, bool>,
+}
+
+impl Walked<'_> {
+    fn get(&self, name: &str) -> Option<&Boxed> {
+        self.boxes.get(&name_key(name)).map_or_else(|| self.written.get(name), Option::as_ref)
+    }
+
+    /// Past `change`, which `went` or stays.
+    fn step(&mut self, change: &Change, way: Way, went: bool) {
+        let key = name_key(change.name());
+        if let Change::Asset { before, after, .. } = change
+            && way.ends(before, after).0.is_none()
+        {
+            self.back.insert(key.clone(), went);
+        }
+        match change {
+            Change::Asset { before, after, .. } if went => drop(self.boxes.insert(key, way.ends(before, after).1.clone())),
+            Change::Fields { name, fields } if went => {
+                let mut is = self.get(name).cloned();
+                for (field, (before, after)) in fields {
+                    is.iter_mut().for_each(|is| is.set(field, way.ends(before, after).1.clone()));
+                }
+                self.boxes.insert(key, is);
+            }
+            Change::Renamed { from, to } if went => {
+                let (called, free) = way.ends(from, to);
+                let is = self.get(called).map(|is| Boxed { name: free.clone(), ..is.clone() });
+                self.boxes.extend([(name_key(called), None), (name_key(free), is)]);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// What a step looks at: the project's boxes and history as they are.
 struct Now<'a> {
     folder: &'a Folder,
@@ -364,33 +405,31 @@ impl<'a> Now<'a> {
 
     /// The same, and between them the changes that stay, as `entry` has them.
     fn parted(&self, entry: &Entry, way: Way) -> (Entry, Vec<Change>, Vec<String>) {
-        let brought = brought(entry, way);
-        // What a field holds once the changes before are put back: a chat's entry can have two of one field, with somebody else's between.
-        let mut held: BTreeMap<(String, String), Value> = BTreeMap::new();
-        let mut goes = |change: &mut Change, why: &mut Vec<String>| {
+        let goes = |change: &mut Change, walked: &Walked, why: &mut Vec<String>| {
             let mut stays = |what: String| {
                 why.push(what);
                 false
             };
             let name = change.name().to_owned();
-            let (at, gone) = (self.written.find(&name), format!("{name} is gone"));
+            let (now, gone) = (walked.get(&name), format!("{name} is gone"));
             if matches!(change, Change::Fields { .. } | Change::Take { .. } | Change::Metadata { .. }) {
-                // With a box that the entry itself brings back, all it says of it.
-                match brought.contains(&name_key(&name)) {
-                    true => return at.is_none(),
-                    false if at.is_none() => return stays(gone),
-                    false => {}
+                match walked.back.get(&name_key(&name)) {
+                    // Of a box that didn't come back, whatever has its name now.
+                    Some(false) => return false,
+                    _ if now.is_none() => return stays(gone),
+                    // What a box had made comes back with it.
+                    Some(true) if !matches!(change, Change::Fields { .. }) => return true,
+                    _ => {}
                 }
             }
             match change {
                 Change::Card { .. } => true,
                 Change::Fields { fields, .. } => {
-                    let prose = self.folder.prose(at.and_then(|at| self.written.boxes[at].get("tool")));
-                    let id = at.filter(|_| way == Way::Back).map(|at| &self.written.boxes[at].id);
+                    let prose = self.folder.prose(now.and_then(|now| now.get("tool")));
+                    let id = now.filter(|_| way == Way::Back).map(|now| &now.id);
                     let mut stayed = vec![];
                     fields.retain(|field, (before, after)| {
-                        let of = (name_key(&name), field.clone());
-                        let now = held.get(&of).or_else(|| at.and_then(|at| self.written.boxes[at].get(field))).cloned().unwrap_or_default();
+                        let now = now.and_then(|now| now.get(field)).cloned().unwrap_or_default();
                         let (found, wanted) = way.ends(before, after);
                         if now != *found {
                             let is = super::crdt::taken_back(&prose, field, found, wanted, &now);
@@ -405,7 +444,6 @@ impl<'a> Now<'a> {
                                 *wanted = super::crdt::with_lost(found, wanted, lost);
                             }
                         }
-                        held.insert(of, wanted.clone());
                         true
                     });
                     if !stayed.is_empty() {
@@ -418,20 +456,19 @@ impl<'a> Now<'a> {
                     let Some(was) = found else {
                         // Also under another name, as a sync can leave it.
                         let there = |back: &Boxed| self.written.boxes.iter().any(|held| held.id == back.id);
-                        return (at.is_none() && !wanted.as_ref().is_some_and(there)) || stays(format!("{name} is in the project again"));
+                        return (now.is_none() && !wanted.as_ref().is_some_and(there)) || stays(format!("{name} is in the project again"));
                     };
                     // Another box can have its name now.
-                    let Some(at) = at.filter(|&at| was.id.is_empty() || was.id == self.written.boxes[at].id) else { return stays(gone) };
-                    let now = &self.written.boxes[at];
+                    let Some(now) = now.filter(|now| was.id.is_empty() || was.id == now.id) else { return stays(gone) };
                     if wanted.is_some() {
                         return same_fields(was, now) || stays(format!("{name} changed since"));
                     }
-                    if entry.is_chats() && !same_fields(was, now) {
-                        return stays(format!("{name} changed since"));
-                    }
-                    // Going the other way it comes back as it is now.
                     if !same_fields(was, now) {
-                        *was = Boxed { at: Some(at), ..now.clone() };
+                        if entry.is_chats() {
+                            return stays(format!("{name} changed since"));
+                        }
+                        // Going the other way it comes back as it is now.
+                        *was = Boxed { at: self.written.find(&name).or(now.at), ..now.clone() };
                     }
                     true
                 }
@@ -452,29 +489,31 @@ impl<'a> Now<'a> {
                 }
                 Change::Renamed { from, to } => {
                     let (called, free) = way.ends(from, to);
-                    let taken = self.written.get(free).is_some();
-                    (self.written.get(called).is_some() && !taken) || stays(if taken { format!("{free} is taken") } else { format!("{called} is gone") })
+                    let taken = walked.get(free).is_some();
+                    (walked.get(called).is_some() && !taken) || stays(if taken { format!("{free} is taken") } else { format!("{called} is gone") })
                 }
             }
         };
         let (mut left, mut rest, mut why) = (entry.clone(), vec![], vec![]);
+        let mut walked = Walked { written: &self.written, boxes: BTreeMap::new(), back: BTreeMap::new() };
         // In the order they're put back in, as `taken`.
         let turned = |changes: &mut Vec<Change>| if way == Way::Back { changes.reverse() };
         turned(&mut left.changes);
         left.changes.retain_mut(|change| {
-            let (was, told) = (change.clone(), why.len());
-            let taken = goes(change, &mut why);
+            let was = change.clone();
+            let went = goes(change, &walked, &mut why);
+            walked.step(change, way, went);
             match (was, &*change) {
-                (Change::Fields { name, mut fields }, Change::Fields { fields: gone, .. }) if taken => {
+                (was, _) if !went => rest.push(was),
+                (Change::Fields { name, mut fields }, Change::Fields { fields: gone, .. }) => {
                     fields.retain(|field, _| !gone.contains_key(field));
                     if !fields.is_empty() {
                         rest.push(Change::Fields { name, fields });
                     }
                 }
-                (was, _) if !taken && why.len() > told => rest.push(was),
                 _ => {}
             }
-            taken
+            went
         });
         turned(&mut left.changes);
         turned(&mut rest);
@@ -502,6 +541,16 @@ impl<'a> Now<'a> {
         Ok(())
     }
 
+    /// What the box that was `name` in `entry` is called in `written`, if it's there: the page says what stays by it.
+    fn called<'b>(&self, written: &'b Written, entry: &Entry, name: &str) -> Option<&'b str> {
+        let since = after(&self.entries, &entry.uid).iter().filter(|later| later.undone.is_none()).flat_map(|later| &later.changes);
+        let is = since.fold(name, |is, change| match change {
+            Change::Renamed { from, to } if name_key(from) == name_key(is) => to,
+            _ => is,
+        });
+        written.get(name).or_else(|| written.get(is)).map(|held| held.name.as_str())
+    }
+
     fn takes(&self, entry: &Entry, way: Way) -> bool {
         !self.left(entry, way).0.changes.is_empty()
     }
@@ -525,25 +574,15 @@ impl<'a> Now<'a> {
     }
 }
 
-/// The boxes `entry` itself puts back going `way`.
-fn brought(entry: &Entry, way: Way) -> Vec<String> {
-    (entry.changes.iter())
-        .filter_map(|change| match change {
-            Change::Asset { name, before, after } if matches!(way.ends(before, after), (None, Some(_))) => Some(name_key(name)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether a field that `next` changes isn't as the last of `changes` left it.
+/// Whether what `next` changes isn't as the last of `changes` left it.
 fn between(changes: &[Change], next: &Change) -> bool {
-    let Change::Fields { name, fields: next } = next else { return false };
-    let last = changes.iter().rfind(|change| matches!(change, Change::Fields { .. } | Change::Asset { .. }) && name_key(change.name()) == name_key(name));
-    next.iter().any(|(field, (before, _))| match last {
-        Some(Change::Fields { fields, .. }) => fields.get(field).is_some_and(|(_, left)| left != before),
-        Some(Change::Asset { after: Some(left), .. }) => left.get(field).unwrap_or(&Value::Null) != before,
+    let last = changes.iter().rfind(|change| matches!(change, Change::Fields { .. } | Change::Asset { .. }) && name_key(change.name()) == name_key(next.name()));
+    match (last, next) {
+        (Some(Change::Fields { fields: left, .. }), Change::Fields { fields, .. }) => fields.iter().any(|(field, (before, _))| left.get(field).is_some_and(|(_, left)| left != before)),
+        (Some(Change::Asset { after: Some(left), .. }), Change::Fields { fields, .. }) => fields.iter().any(|(field, (before, _))| left.get(field).unwrap_or(&Value::Null) != before),
+        (Some(Change::Asset { after: Some(left), .. }), Change::Asset { before: Some(before), .. }) => !same_fields(left, before),
         _ => false,
-    })
+    }
 }
 
 /// `next` after `changes`: onto the last change of the same thing, if it can go on it, else one more.
@@ -1045,7 +1084,10 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         // As it is now: a merge since may have renamed its box.
         let now = Now::of(&project.folder, book.entries())?;
         let entry = now.entries.iter().find(|held| held.uid == chosen.uid).unwrap_or(&chosen);
-        let (mut left, rest, passed) = now.parted(entry, way);
+        let mut entry = entry.clone();
+        now.as_documented(&mut entry, way)?;
+        let entry = &entry;
+        let (left, rest, passed) = now.parted(entry, way);
         // One that is named goes back whole, or is refused with the reason: only the one whose turn it is goes back in part, and a chat's,
         // where a person can't name less.
         let early = way == Way::Back && !entry.is_chats() && left.changes != entry.changes && now.undo_head().is_none_or(|head| head.uid != entry.uid);
@@ -1055,7 +1097,6 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         if left.changes.is_empty() {
             return Ok((None, HistoryStepped { lost: passed, ..already(&now) }));
         }
-        now.as_documented(&mut left, way)?;
         // A step that only changed a text that stands against another's: that one is still told of.
         for change in &left.changes {
             let Change::Fields { name, fields } = change else { continue };
@@ -1076,9 +1117,10 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let mut stands = None;
         let mut except: Vec<String> = vec![];
         if entry.is_chats() && !rest.is_empty() {
-            for change in &rest {
-                if now.written.find(change.name()).is_some() && !except.iter().any(|name| name == change.name()) {
-                    except.push(change.name().to_owned());
+            let written = project.folder.written()?;
+            for name in rest.iter().filter_map(|change| now.called(&written, entry, change.name())) {
+                if !except.iter().any(|held| held == name) {
+                    except.push(name.to_owned());
                 }
             }
             stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), ..entry.clone() });
@@ -1160,7 +1202,7 @@ fn taken(api: &Arc<Api>, project: &Arc<Project>, id: &str, entry: &Entry, way: W
         let of = bare.iter().find(|held| name_key(&held.back.name) == name_key(change.name()));
         match (change, of) {
             (Change::Take { .. } | Change::Metadata { .. }, Some(_)) => {}
-            (Change::Asset { .. }, Some(held)) => {
+            (Change::Asset { before, after, .. }, Some(held)) if way.ends(before, after).0.is_none() => {
                 super::assets::put_back_box(project, id, held.back.clone(), None)?;
             }
             _ => put(api, project, id, change, way, follows)?,
@@ -1179,15 +1221,17 @@ struct Bare {
 fn purged_boxes(folder: &Folder, entry: &Entry, way: Way) -> Result<Vec<Bare>, Error> {
     let backs: Vec<&Boxed> = (entry.changes.iter())
         .filter_map(|change| match change {
-            Change::Asset { before, after, .. } => wanted(way, before, after).as_ref(),
+            Change::Asset { before, after, .. } => match way.ends(before, after) {
+                (None, back) => back.as_ref(),
+                _ => None,
+            },
             _ => None,
         })
         .collect();
     if backs.is_empty() {
         return Ok(vec![]);
     }
-    let gone: Vec<&Boxed> = folder.reading_boxes(|written| backs.into_iter().filter(|back| written.get(&back.name).is_none()).collect())?;
-    let purged: Vec<&Boxed> = folder.reading_lock(|lock| gone.into_iter().filter(|back| lapsed(folder, lock, back)).collect())?;
+    let purged: Vec<&Boxed> = folder.reading_lock(|lock| backs.into_iter().filter(|back| lapsed(folder, lock, back)).collect())?;
     let window = super::purge::window_said();
     Ok(purged
         .into_iter()
