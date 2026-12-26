@@ -41,6 +41,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "layer_norm_f32" => (OpTag::LayerNorm, F32),
         "group_norm_bf16" => (OpTag::GroupNorm, BF16),
         "group_norm_f16" => (OpTag::GroupNorm, FP16),
+        "group_norm_f32" => (OpTag::GroupNorm, F32),
         "cublaslt_matmul_bf16" => (OpTag::Linear, BF16),
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
@@ -60,7 +61,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cudnn_sdpa_f16" | "cudnn_sdpa_causal_f16" | "cuda_backend::single_head_sdpa_tiled_f16" => {
             (OpTag::Attention, FP16)
         }
-        "cuda_backend::rope" => (OpTag::RoPE, BF16),
+        "cuda_backend::rope" => (OpTag::RoPE, DENSE),
         "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
         "cudnn_conv2d_bf16" => (OpTag::Conv2d, BF16),

@@ -181,17 +181,55 @@ pub fn forward_h3_token_refiner<'g>(
 
 /// Pure stateless `Ops<'g>` forward pass for hoisted `time_embedder` + `norm_out.linear`
 /// (`[U, freq_dim] -> (temb_silu [U, te_dim], norm_out_raw [U, 2 * hidden_size])`).
+///
+/// Matches upstream `transformer_minimax_h3.py:124-154,497` (`cr-669`): runs the entire
+/// `sinusoid -> linear_1 -> silu -> linear_2 -> silu` chain in `F32`, casting `temb_silu` to
+/// `BF16` (or `norm_out.linear.weight`'s dtype) strictly AFTER the final `silu`.
 pub fn forward_h3_adaln_time_embed<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     sinusoid: Value<'g>,
 ) -> AuthorResult<(Value<'g>, Value<'g>)> {
+    let temb_out_dt = match ops.weight_encoding("norm_out.linear.weight") {
+        Ok(WeightEncoding::F32) => DType::F32,
+        Ok(WeightEncoding::F16) => DType::Fp16,
+        _ => DType::Bf16,
+    };
+    forward_h3_adaln_time_embed_with_out_dtype(ops, cfg, sinusoid, temb_out_dt)
+}
+
+fn forward_h3_adaln_time_embed_with_out_dtype<'g>(
+    ops: &Ops<'g>,
+    cfg: &MinimaxH3Config,
+    sinusoid: Value<'g>,
+    temb_out_dtype: DType,
+) -> AuthorResult<(Value<'g>, Value<'g>)> {
     let te = ops.sub("time_embedder");
-    let h1 = ops.silu(te.linear_bias("linear_1", sinusoid, cfg.time_embed_hidden_dim as usize)?)?;
-    let temb_silu = ops.silu(te.linear_bias("linear_2", h1, cfg.time_embed_dim as usize)?)?;
-    let norm_out_raw = ops
-        .sub("norm_out")
-        .linear_bias("linear", temb_silu, 2 * cfg.hidden_size as usize)?;
+    let sin_f32 = cast_if_needed(ops, sinusoid, DType::F32)?;
+    let l1 = linear_auto_cast(
+        &te,
+        "linear_1",
+        sin_f32,
+        cfg.time_embed_hidden_dim as usize,
+        BiasMode::Required,
+    )?;
+    let h1 = ops.silu(cast_if_needed(ops, l1, DType::F32)?)?;
+    let l2 = linear_auto_cast(
+        &te,
+        "linear_2",
+        h1,
+        cfg.time_embed_dim as usize,
+        BiasMode::Required,
+    )?;
+    let temb_silu_f32 = ops.silu(cast_if_needed(ops, l2, DType::F32)?)?;
+    let temb_silu = cast_if_needed(ops, temb_silu_f32, temb_out_dtype)?;
+    let norm_out_raw = linear_auto_cast(
+        &ops.sub("norm_out"),
+        "linear",
+        temb_silu,
+        2 * cfg.hidden_size as usize,
+        BiasMode::Required,
+    )?;
     Ok((temb_silu, norm_out_raw))
 }
 
@@ -203,8 +241,13 @@ pub fn forward_h3_adaln_block_proj<'g>(
     blk_idx: usize,
     temb_silu: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
-    ops.sub(format!("transformer_blocks.{blk_idx}.adaln_proj"))
-        .linear_bias("linear", temb_silu, cfg.adaln_out_dim() as usize)
+    linear_auto_cast(
+        &ops.sub(format!("transformer_blocks.{blk_idx}.adaln_proj")),
+        "linear",
+        temb_silu,
+        cfg.adaln_out_dim() as usize,
+        BiasMode::Required,
+    )
 }
 
 /// Per-step execution policy for the shared 50-block MiniMax-H3 DiT stack.
@@ -235,7 +278,8 @@ pub struct H3DitBlockSpec {
 }
 
 impl H3DitBlockSpec {
-    fn block_attention_approx(&self, blk_idx: usize) -> Approx {
+    #[cfg(test)]
+    pub(crate) fn block_attention_approx(&self, blk_idx: usize) -> Approx {
         self.block_attention_approx_with_sink_q(blk_idx, None)
     }
 
@@ -1934,7 +1978,7 @@ impl PrecomputedAdalnTables {
         cfg: &MinimaxH3Config,
         required_timesteps: &[f32],
         required_pairs: &[(f32, u8)],
-        act_dtype: DType,
+        temb_out_dtype: DType,
     ) -> AuthorResult<Self> {
         let h = cfg.hidden_size as usize;
         let f_dim = cfg.freq_dim as usize;
@@ -1983,19 +2027,18 @@ impl PrecomputedAdalnTables {
         for &tv in &unique_t {
             sin_f32.extend_from_slice(&timestep_sinusoidal_f32(tv, f_dim));
         }
+        // Keep `sinusoid -> linear_1 -> silu -> linear_2 -> silu` strictly in F32, casting
+        // `temb` to `temb_out_dtype` (`BF16`) only AFTER the final `silu` (`cr-669`).
         let sin_dev = req
-            .import(HostTensor::from_f32_as(
-                &sin_f32,
-                vec![num_t, f_dim],
-                act_dtype,
-            )?)
+            .import(HostTensor::from_f32(&sin_f32, vec![num_t, f_dim])?)
             .await?;
         let slot_name = slot.to_owned();
         let outs = req
             .reusable()
             .compute_many(&sin_dev, |ops, x| {
                 let sc = ops.slot(&slot_name)?;
-                let (t, n) = forward_h3_adaln_time_embed(&sc, cfg, x)?;
+                let (t, n) =
+                    forward_h3_adaln_time_embed_with_out_dtype(&sc, cfg, x, temb_out_dtype)?;
                 Ok(vec![t, n])
             })
             .await?;
@@ -2025,9 +2068,10 @@ impl PrecomputedAdalnTables {
                         let mut out_list = Vec::with_capacity(chunk_end - chunk_start);
                         for blk_idx in chunk_start..chunk_end {
                             let proj = forward_h3_adaln_block_proj(&sc, cfg, blk_idx, x)?;
+                            let proj_rows = ops.reshape(proj, [num_t * 3, 6 * h])?;
                             let mut slices = Vec::with_capacity(row_indices.len());
                             for &src_row in &row_indices {
-                                slices.push(ops.slice(proj, 0, src_row, 1)?);
+                                slices.push(ops.slice(proj_rows, 0, src_row, 1)?);
                             }
                             let compact = if slices.len() == 1 {
                                 slices[0]
@@ -2302,7 +2346,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
         let adaln_g = Ops::record_multi(
             &[(
                 "sin",
-                TensorDesc::contiguous(vec![1, cfg.freq_dim as usize], DType::Bf16),
+                TensorDesc::contiguous(vec![1, cfg.freq_dim as usize], DType::F32),
             )],
             &probe,
             |ops, xs| {
@@ -3274,5 +3318,157 @@ mod tests {
             let out_b = run_q1(&mut host, &mut harness, &plan_alt_audio, fold);
             assert!(max_diff(&out_a.target_video_f32, &out_b.target_video_f32) > 1e-4, "fold={fold}");
         }
+    }
+
+    #[test]
+    fn adaln_time_embedder_runs_in_f32_casts_after_final_silu_and_binds_cuda_plan() {
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::{ElementwiseOp, OpKind, bind_cuda_plan};
+
+        let mut cfg = MinimaxH3Config::fl2va();
+        cfg.num_layers = 1;
+        cfg.hidden_size = 16;
+        cfg.freq_dim = 8;
+        cfg.time_embed_hidden_dim = 16;
+        cfg.time_embed_dim = 12;
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        let f_dim = cfg.freq_dim as usize;
+        let te_h = cfg.time_embed_hidden_dim as usize;
+        let te_d = cfg.time_embed_dim as usize;
+        let h = cfg.hidden_size as usize;
+        let adaln_out = cfg.adaln_out_dim() as usize;
+
+        store
+            .insert_f32("model", "time_embedder.linear_1.weight", [te_h, f_dim], &det_vec(te_h * f_dim, 1, 0.3))
+            .unwrap();
+        store
+            .insert_f32("model", "time_embedder.linear_1.bias", [te_h], &det_vec(te_h, 2, 0.1))
+            .unwrap();
+        store
+            .insert_f32("model", "time_embedder.linear_2.weight", [te_d, te_h], &det_vec(te_d * te_h, 3, 0.3))
+            .unwrap();
+        store
+            .insert_f32("model", "time_embedder.linear_2.bias", [te_d], &det_vec(te_d, 4, 0.1))
+            .unwrap();
+        store
+            .insert_bf16("model", "norm_out.linear.weight", [2 * h, te_d], &det_vec(2 * h * te_d, 5, 0.2))
+            .unwrap();
+        store
+            .insert_bf16("model", "norm_out.linear.bias", [2 * h], &det_vec(2 * h, 6, 0.05))
+            .unwrap();
+        store
+            .insert_bf16("model", "transformer_blocks.0.adaln_proj.linear.weight", [adaln_out, te_d], &det_vec(adaln_out * te_d, 7, 0.2))
+            .unwrap();
+        store
+            .insert_bf16("model", "transformer_blocks.0.adaln_proj.linear.bias", [adaln_out], &det_vec(adaln_out, 8, 0.05))
+            .unwrap();
+
+        let graph = Ops::record_multi(
+            &[("sin", TensorDesc::contiguous(vec![4, f_dim], DType::F32))],
+            store.as_ref(),
+            |ops, xs| {
+                let sc = ops.slot("model")?;
+                let (temb, norm_out) =
+                    forward_h3_adaln_time_embed_with_out_dtype(&sc, &cfg, xs[0], DType::Bf16)?;
+                let blk = forward_h3_adaln_block_proj(&sc, &cfg, 0, temb)?;
+                Ok(vec![temb, norm_out, blk])
+            },
+        )
+        .unwrap();
+
+        // Verify `linear_1 -> silu -> linear_2 -> silu` are ALL F32, followed by a single F32 -> BF16
+        // cast before `norm_out.linear` and `adaln_proj.linear`.
+        let mut silu_indices = Vec::new();
+        let mut bf16_cast_indices = Vec::new();
+        let mut f32_linears = 0usize;
+        let mut bf16_linears = 0usize;
+        for (idx, n) in graph.nodes.iter().enumerate() {
+            match &n.op {
+                OpKind::Linear { .. } => {
+                    let dt = graph.value_desc(n.outputs[0]).unwrap().dtype;
+                    if dt == DType::F32 {
+                        f32_linears += 1;
+                    } else if dt == DType::Bf16 {
+                        bf16_linears += 1;
+                    }
+                }
+                OpKind::Elementwise(ElementwiseOp::Silu) => {
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                    silu_indices.push(idx);
+                }
+                OpKind::Cast { target: DType::Bf16 } => {
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    bf16_cast_indices.push(idx);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((f32_linears, bf16_linears), (2, 2));
+        assert_eq!(silu_indices.len(), 2);
+        assert_eq!(bf16_cast_indices.len(), 1);
+        assert!(
+            bf16_cast_indices[0] > silu_indices[1],
+            "F32 -> BF16 cast must occur strictly AFTER the final silu"
+        );
+        assert_eq!(graph.value_desc(graph.outputs[0]).unwrap().dtype, DType::Bf16);
+        assert_eq!(graph.value_desc(graph.outputs[1]).unwrap().dtype, DType::Bf16);
+        assert_eq!(graph.value_desc(graph.outputs[2]).unwrap().dtype, DType::Bf16);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 24 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let plan = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
+                .unwrap_or_else(|e| panic!("time_embedder F32 plan on {target}: {e}"))
+                .primary()
+                .expect("tier 0")
+                .clone();
+            bind_cuda_plan(&graph, &plan)
+                .unwrap_or_else(|e| panic!("time_embedder F32 bind_cuda_plan on {target}: {e}"));
+            assert!(
+                plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "cublaslt_matmul_f32"),
+                "time_embedder linears must bind cublaslt_matmul_f32 on {target}"
+            );
+            assert!(
+                plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "cublaslt_matmul_bf16"),
+                "downstream norm_out/adaln_proj linears must bind cublaslt_matmul_bf16 on {target}"
+            );
+        }
+
+        // Also run `PrecomputedAdalnTables::compute_on_request` end-to-end on CPU!
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), store)
+            .unwrap()
+            .with_default_slot("model");
+        let mut harness = LocalRunHarness::new();
+        let req_t = [0.25_f32, 0.75_f32, 1.0_f32];
+        let req_pairs = [(0.25_f32, H3_VIDEO_TAG), (1.0_f32, H3_TEXT_TAG)];
+        let tables = {
+            let mut env = harness.env();
+            let arg = (&cfg, &req_t[..], &req_pairs[..]);
+            host.run_request_with(&mut env, 1, &arg, |req, (c, ts, pairs)| {
+                Box::pin(async move {
+                    PrecomputedAdalnTables::compute_on_request(
+                        req,
+                        "model",
+                        c,
+                        ts,
+                        pairs,
+                        DType::Bf16,
+                    )
+                    .await
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(tables.lookup_norm_out_row(0.25).unwrap().len(), 2 * h);
+        assert_eq!(tables.lookup_block_row(0, 0.25, H3_VIDEO_TAG).unwrap().len(), 6 * h);
+        assert!(tables.lookup_norm_out_row(0.25).unwrap().iter().all(|v| v.is_finite()));
     }
 }

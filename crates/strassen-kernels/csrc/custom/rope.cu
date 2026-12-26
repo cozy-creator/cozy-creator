@@ -554,4 +554,59 @@ STRASSEN_EXPORT int rope_nd(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int rope_nd_f16(
+    void* q,
+    void* k,
+    const float* cos_table,
+    const float* sin_table,
+    int batch,
+    int seq,
+    int num_suffix_tokens,
+    int heads,
+    int head_dim,
+    int rot_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int interleaved,
+    cudaStream_t stream) {
+    if (q == nullptr || cos_table == nullptr || sin_table == nullptr
+        || batch <= 0 || seq <= 0 || heads <= 0 || head_dim <= 0
+        || num_suffix_tokens < 0 || num_suffix_tokens > seq
+        || rot_dim <= 0 || rot_dim > head_dim || (rot_dim & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    if (q_seq_stride < 0 || (q_seq_stride > 0 && q_seq_stride < default_stride)
+        || (k != nullptr
+            && (k_seq_stride < 0 || (k_seq_stride > 0 && k_seq_stride < default_stride)))) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int rot_seq = seq - num_suffix_tokens;
+    if (rot_seq == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int half_rot = rot_dim >> 1;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
+    const int64_t total_pairs =
+        static_cast<int64_t>(batch) * rot_seq * heads * half_rot;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = grid_1d(total_pairs, kThreads);
+    rope_nd_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(q),
+        static_cast<__half*>(k),
+        cos_table,
+        sin_table,
+        batch,
+        seq,
+        rot_seq,
+        heads,
+        head_dim,
+        half_rot,
+        eff_q,
+        eff_k,
+        interleaved);
+    return static_cast<int>(cudaGetLastError());
+}
+
 }  // extern "C"

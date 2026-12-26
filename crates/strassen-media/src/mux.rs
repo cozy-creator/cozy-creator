@@ -1345,7 +1345,7 @@ impl Mp4StreamWriter {
         cmd.args([
             "-vf",
             &format!(
-                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709"
+                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:range={vf_range}"
             ),
             "-c:v",
             "libx264",

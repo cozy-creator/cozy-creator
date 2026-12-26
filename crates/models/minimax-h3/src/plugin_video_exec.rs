@@ -90,7 +90,7 @@ use crate::ref2va::{
     Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent, clip_pruning,
     clip_canvas_size, pack_ref2va_noised_latents, within_ratio,
 };
-pub use crate::ref2va::trim_stereo_audio_latent_ticks;
+pub use crate::ref2va::{slice_trailing_stereo_audio_latent_ticks, trim_stereo_audio_latent_ticks};
 use crate::runner::{
     H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
     canonical_f32_bits, denoise_h3_ref2va_on_request, denoise_h3_ref2va_resumable_on_request,
@@ -992,6 +992,8 @@ async fn resolve_adaln_source_on_request(
         .iter()
         .map(|&(b, tag)| (f32::from_bits(b), tag))
         .collect();
+    // `PrecomputedAdalnTables::compute_on_request` keeps `sinusoid -> linear_1 -> silu -> linear_2 -> silu`
+    // in strict F32 and casts `temb` to `DType::Bf16` only after the final `silu` (`cr-669`).
     let tables = PrecomputedAdalnTables::compute_on_request(
         req,
         "model",
@@ -2198,20 +2200,86 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
     )
 }
 
+/// Upstream causal lead-in duration (`_SOUND_LEAD_S = 5` seconds, `packages/minimax-h3/minimax_h3/official.py:142`)
+/// encoded before pickup/retake seams so the AudioVAE causal Transformer `pre_block` enters the
+/// join with warm context before slicing the trailing `AUDIO_TICKS` (40 ticks = 1.0 s) (`cr-669`).
+const H3_AUDIO_CARRIED_LEAD_IN_S: usize = 5;
+/// Canonical MiniMax-H3 AudioVAE hop length (`2 * 4 * 4 * 5 * 5 = 800` samples = 25 ms at 32 kHz).
+const H3_AUDIO_DEFAULT_HOP: usize = 800;
+
+/// Extract up to `_SOUND_LEAD_S = 5` seconds (`5 * 32_000 = 160_000` samples) of stereo PCM
+/// ending at `seam_sample`, aligned to an exact multiple of `hop` (`>= 1.0 s` = `32_000` samples)
+/// so the encoded trailing `AUDIO_TICKS` (40) ticks align cleanly to `seam_sample` with zero drift.
+fn extract_h3_carried_audio_lead_in(
+    left: &[f32],
+    right: &[f32],
+    seam_sample: isize,
+    hop: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let sr = H3_AUDIO_SAMPLING_RATE as usize;
+    let hop = hop.max(1);
+    let min_samples = sr.div_ceil(hop) * hop;
+    let max_samples = (H3_AUDIO_CARRIED_LEAD_IN_S * sr).div_ceil(hop) * hop;
+    let src_len = left.len().min(right.len()) as isize;
+    let avail = seam_sample.max(0).min(src_len) as usize;
+    let window_samples = avail.clamp(min_samples, max_samples).div_ceil(hop) * hop;
+    let start = seam_sample - window_samples as isize;
+    extract_stereo_audio_window(left, right, start, window_samples)
+}
+
+/// Decode up to `H3_AUDIO_CARRIED_LEAD_IN_S` (5 s) of stereo PCM ending at `end_s` directly from
+/// a staged video source (without decoding extra RGB video frames), returning `None` if the file
+/// has no audio track (`cr-669`).
+fn decode_video_audio_lead_in(
+    src: &MediaSource,
+    end_s: f64,
+    hop: usize,
+) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+    let path = match src {
+        MediaSource::Staged(path) => path,
+        MediaSource::Ref { field, value } => {
+            return Err(Error::Config(format!(
+                "input_not_staged: field `{field}` reference `{value}` was not staged"
+            )));
+        }
+        _ => return Ok(None),
+    };
+    let end_s = end_s.max(0.0);
+    let lead_s = H3_AUDIO_CARRIED_LEAD_IN_S as f64;
+    let from_s = (end_s - lead_s).max(0.0);
+    let dur_s = (end_s - from_s).max(0.0);
+    let sound = Mp4Reader::read_audio_stereo_f32(
+        path,
+        H3_AUDIO_SAMPLING_RATE,
+        Some(from_s),
+        Some(dur_s + 0.05),
+    )
+    .map_err(|e| Error::Config(format!("couldn't read carried lead-in audio {}: {e}", path.display())))?;
+    if sound.left.is_empty() || sound.right.is_empty() {
+        return Ok(None);
+    }
+    let seam_sample = (dur_s * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as isize;
+    Ok(Some(extract_h3_carried_audio_lead_in(
+        &sound.left,
+        &sound.right,
+        seam_sample,
+        hop,
+    )))
+}
+
 fn extract_h3_audio_window_at_frame(
     audio: &Option<(Vec<f32>, Vec<f32>)>,
     frame: usize,
-    backward_one_sec: bool,
+    backward_lead_in: bool,
 ) -> Option<(Vec<f32>, Vec<f32>)> {
     audio.as_ref().map(|(l, r)| {
         let sample = ((frame as f64 / f64::from(H3_FPS)) * f64::from(H3_AUDIO_SAMPLING_RATE))
             .round() as isize;
-        let start = if backward_one_sec {
-            sample - H3_AUDIO_SAMPLING_RATE as isize
+        if backward_lead_in {
+            extract_h3_carried_audio_lead_in(l, r, sample, H3_AUDIO_DEFAULT_HOP)
         } else {
-            sample
-        };
-        extract_stereo_audio_window(l, r, start, H3_AUDIO_SAMPLING_RATE as usize)
+            extract_stereo_audio_window(l, r, sample, H3_AUDIO_SAMPLING_RATE as usize)
+        }
     })
 }
 
@@ -2299,6 +2367,9 @@ struct RetakeExecutionPlan {
     /// The frames of the take around the redo, the first of them its frame `source_from`.
     source: DecodedRefMedia,
     source_from: usize,
+    /// Up to 5 s (`_SOUND_LEAD_S`) of stereo PCM ending at `plan.start` for warm causal AudioVAE
+    /// prefix encoding (`cr-669`).
+    prefix_audio_lead_in: Option<(Vec<f32>, Vec<f32>)>,
     prefix_frames: u32,
     replacement_frames: u32,
     sample_frames: u32,
@@ -2455,13 +2526,23 @@ fn prepare_or_resume_h3_inputs<'r>(
                 eff_req.retake_window(src_vid)?;
             let source_from = (plan.start as usize).saturating_sub(CONTEXT_FRAMES[2] as usize);
             let source_to = (plan.end + suffix_frames) as usize;
+            let want_retake_audio = eff_req.generate_audio || eff_req.hear_source_audio;
             let source = decode_video_source(
                 src_vid,
                 VideoFor::Take(eff_req.width, eff_req.height),
-                eff_req.generate_audio || eff_req.hear_source_audio,
+                want_retake_audio,
                 source_from as f64 / f64::from(H3_FPS),
                 source_to - source_from,
             )?;
+            let prefix_audio_lead_in = if want_retake_audio && source.audio_stereo.is_some() {
+                decode_video_audio_lead_in(
+                    src_vid,
+                    plan.start as f64 / f64::from(H3_FPS),
+                    H3_AUDIO_DEFAULT_HOP,
+                )?
+            } else {
+                None
+            };
             if decoded_last.is_none()
                 && let Some(anchor_f) = plan.last_frame_anchor
                 && source.num_frames > 0
@@ -2481,6 +2562,7 @@ fn prepare_or_resume_h3_inputs<'r>(
                 plan,
                 source,
                 source_from,
+                prefix_audio_lead_in,
                 prefix_frames,
                 replacement_frames,
                 sample_frames,
@@ -2623,6 +2705,10 @@ async fn prepare_and_encode_h3_conditions(
     struct PreparedContextVideo {
         visual: PreparedVisualCondition,
         audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
+        /// When `true`, slice the **trailing** `AUDIO_TICKS` (40) ticks after encoding up to 5 s
+        /// of causal lead-in audio (`retake_prefix` / `pickup_video`, `cr-669`); when `false`,
+        /// trim the leading `AUDIO_TICKS` (`retake_suffix`).
+        slice_trailing_audio: bool,
         provenance: &'static str,
     }
     struct PreparedGuideMedia {
@@ -2641,7 +2727,11 @@ async fn prepare_and_encode_h3_conditions(
         let (v_shape, v_lat) = finish_visual_condition_on_request(ctx_vid.visual, meta, req).await?;
         let carried_audio = if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
             let raw = encode_audio_condition_on_request(req, meta, l, r).await?;
-            let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
+            let a_data = if ctx_vid.slice_trailing_audio {
+                slice_trailing_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS)
+            } else {
+                trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS)
+            };
             Some(AVContextAudio {
                 shape: [a_data.len() / a_channels, a_channels],
                 data: a_data,
@@ -2769,10 +2859,13 @@ async fn prepare_and_encode_h3_conditions(
                 Some(PreparedContextVideo {
                     visual,
                     audio_pcm: if eff_req.generate_audio || eff_req.hear_source_audio {
-                        extract_h3_audio_window_at_frame(&rexec.source.audio_stereo, p_end, true)
+                        rexec.prefix_audio_lead_in.clone().or_else(|| {
+                            extract_h3_audio_window_at_frame(&rexec.source.audio_stereo, p_end, true)
+                        })
                     } else {
                         None
                     },
+                    slice_trailing_audio: true,
                     provenance: "retake_prefix",
                 }),
             )
@@ -2784,10 +2877,15 @@ async fn prepare_and_encode_h3_conditions(
             let before = pick.frames_before();
             let want_pickup_audio =
                 pick.carry_audio && (eff_req.generate_audio || eff_req.hear_source_audio);
+            let pickup_audio_lead_in = if want_pickup_audio {
+                decode_video_audio_lead_in(take_video, pick.start_s, meta.audio_cfg.hop_length())?
+            } else {
+                None
+            };
             let decoded = decode_video_source(
                 take_video,
                 VideoFor::Take(eff_req.width, eff_req.height),
-                want_pickup_audio,
+                want_pickup_audio && pickup_audio_lead_in.is_none(),
                 (pick.start_s - before as f64 / f64::from(H3_FPS)).max(0.0),
                 before,
             )?;
@@ -2824,10 +2922,13 @@ async fn prepare_and_encode_h3_conditions(
                 Some(PreparedContextVideo {
                     visual,
                     audio_pcm: if want_pickup_audio {
-                        extract_h3_audio_window_at_frame(&decoded.audio_stereo, end, true)
+                        pickup_audio_lead_in.or_else(|| {
+                            extract_h3_audio_window_at_frame(&decoded.audio_stereo, end, true)
+                        })
                     } else {
                         None
                     },
+                    slice_trailing_audio: true,
                     provenance: "pickup_video",
                 }),
             )
@@ -2859,6 +2960,7 @@ async fn prepare_and_encode_h3_conditions(
                 } else {
                     None
                 },
+                slice_trailing_audio: false,
                 provenance: "retake_suffix",
             })
         } else {
@@ -4498,6 +4600,27 @@ async fn prepare_h3_upscale_on_request<'r>(
     })
 }
 
+/// Resolve the per-step [`AttentionPolicy`] for a 1-evaluation multi-window upscale pass at
+/// global step `step_idx` of `total_steps` so Sol sparse attention runs on sparse steps instead
+/// of staying trapped at `s_idx = 0 < dense_first_steps` (`cr-669`).
+fn upscale_window_step_attention_policy(
+    base: &AttentionPolicy,
+    step_idx: usize,
+    total_steps: usize,
+) -> AttentionPolicy {
+    let mut step_policy = base.clone();
+    let in_sparse_window =
+        step_idx >= base.dense_first_steps && step_idx + base.dense_last_steps < total_steps;
+    if in_sparse_window {
+        step_policy.dense_first_steps = 0;
+        step_policy.dense_last_steps = 0;
+    } else {
+        step_policy.dense_first_steps = 1;
+        step_policy.dense_last_steps = 0;
+    }
+    step_policy
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_upscale_denoise_pass<'r>(
     req: &mut Request<'r>,
@@ -4571,12 +4694,13 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
             req.check_cancelled()?;
             let step_sched = H3DualSchedule::upscale_2k_step(&plan, step_idx)
                 .map_err(|e| invalid_op("H3DualSchedule::upscale_2k_step", e))?;
+            let step_policy = upscale_window_step_attention_policy(attn_policy, step_idx, total_steps);
             let mut win_outputs = Vec::with_capacity(plan.windows.len());
             for win in &plan.windows {
                 let (lo, hi) = (win.start_frame * frame_stride, (win.start_frame + win.num_frames) * frame_stride);
                 if let Some(out) = run_upscale_denoise_pass(
                     req, meta, adapters, &mut packed_plan,
-                    &step_sched, cur_rows[lo..hi].to_vec(), silent_audio_rows.clone(), &hs_dev, attn_policy, false,
+                    &step_sched, cur_rows[lo..hi].to_vec(), silent_audio_rows.clone(), &hs_dev, &step_policy, false,
                 ).await? {
                     win_outputs.push(out);
                 }
@@ -4966,6 +5090,7 @@ mod tests {
             temporal: Some(temporal),
             pixel_mean: [0.5; 3],
             pixel_std: [0.5; 3],
+            cell_equalizer_period: None,
         };
         let oom = TiledVaeOomPolicy {
             max_retries: 1,
@@ -5490,5 +5615,151 @@ mod tests {
         let r362 = h3_vae_latent_pixel_ranges(362, 107);
         assert_eq!(r362[105], (357, 358));
         assert_eq!(r362[106], (358, 362));
+    }
+
+    #[test]
+    fn carried_audio_5s_lead_in_alignment_and_trailing_40_tick_slicing() {
+        let sr = H3_AUDIO_SAMPLING_RATE as usize; // 32_000
+        let hop = H3_AUDIO_DEFAULT_HOP; // 800 (40 ticks/sec)
+        let a_ch = 32usize;
+
+        // 1. Source clip >= 5 s (8 s = 256_000 samples), seam at 6.5 s (208_000):
+        //    extracts exact 5.0 s (160_000 samples = 200 ticks) ending at 208_000.
+        let total = 8 * sr;
+        let left: Vec<f32> = (0..total).map(|i| i as f32).collect();
+        let right: Vec<f32> = (0..total).map(|i| -(i as f32)).collect();
+        let seam = (6 * sr + sr / 2) as isize; // 208_000
+        let (wl, wr) = extract_h3_carried_audio_lead_in(&left, &right, seam, hop);
+        assert_eq!(wl.len(), 5 * sr);
+        assert_eq!(wr.len(), 5 * sr);
+        assert_eq!(wl.len() / hop, 200);
+        assert_eq!(wl[0], (seam as usize - 5 * sr) as f32);
+        assert_eq!(*wl.last().unwrap(), (seam as usize - 1) as f32);
+        assert_eq!(*wr.last().unwrap(), -((seam as usize - 1) as f32));
+
+        // 2. Source clip < 5 s and > 1 s (2.5 s = 80_000 samples, exact multiple of hop):
+        //    extracts full 2.5 s (100 ticks) ending at seam.
+        let seam_25 = (2 * sr + sr / 2) as isize; // 80_000
+        let (wl25, _) = extract_h3_carried_audio_lead_in(&left[..80_000], &right[..80_000], seam_25, hop);
+        assert_eq!(wl25.len(), 80_000);
+        assert_eq!(wl25.len() / hop, 100);
+        assert_eq!(wl25[0], 0.0);
+        assert_eq!(*wl25.last().unwrap(), 79_999.0);
+
+        // 3. Non-hop-aligned seam (1.2625 s = 40_400 samples): left-pads 400 zeros to 40_800
+        //    (51 ticks) so the final sample lands at exact seam 40_399 with zero phase shift!
+        let seam_odd = 40_400isize;
+        let (wl_odd, _) = extract_h3_carried_audio_lead_in(&left[..40_400], &right[..40_400], seam_odd, hop);
+        assert_eq!(wl_odd.len(), 40_800);
+        assert_eq!(wl_odd.len() % hop, 0);
+        assert!(wl_odd[..400].iter().all(|&v| v == 0.0));
+        assert_eq!(wl_odd[400], 0.0);
+        assert_eq!(wl_odd[401], 1.0);
+        assert_eq!(*wl_odd.last().unwrap(), 40_399.0);
+
+        // 4. Short clip < 1 s (0.5 s = 16_000 samples): left-pads 16_000 zeros to 32_000 (40 ticks)
+        //    ending at seam 15_999.
+        let seam_short = (sr / 2) as isize;
+        let (wl_short, _) = extract_h3_carried_audio_lead_in(&left[..sr / 2], &right[..sr / 2], seam_short, hop);
+        assert_eq!(wl_short.len(), sr);
+        assert!(wl_short[..sr / 2].iter().all(|&v| v == 0.0));
+        assert_eq!(wl_short[sr / 2], 0.0);
+        assert_eq!(wl_short[sr / 2 + 1], 1.0);
+        assert_eq!(*wl_short.last().unwrap(), (sr / 2 - 1) as f32);
+
+        // 5. `slice_trailing_stereo_audio_latent_ticks` keeps exact trailing 40 ticks for BOTH L & R.
+        let src_ticks = 200usize;
+        let mut packed = Vec::with_capacity(2 * src_ticks * a_ch);
+        for ch in 0..2usize {
+            for t in 0..src_ticks {
+                for c in 0..a_ch {
+                    packed.push((ch * 10_000 + t * 100 + c) as f32);
+                }
+            }
+        }
+        let trailing = slice_trailing_stereo_audio_latent_ticks(packed, a_ch, AUDIO_TICKS);
+        assert_eq!(trailing.len(), 2 * AUDIO_TICKS * a_ch);
+        // Channel 0 first kept tick = 160, last kept tick = 199.
+        assert_eq!(trailing[0], (160 * 100) as f32);
+        assert_eq!(trailing[(AUDIO_TICKS - 1) * a_ch], (199 * 100) as f32);
+        // Channel 1 first kept tick = 160, last kept tick = 199.
+        let ch1 = AUDIO_TICKS * a_ch;
+        assert_eq!(trailing[ch1], (10_000 + 160 * 100) as f32);
+        assert_eq!(trailing[ch1 + (AUDIO_TICKS - 1) * a_ch], (10_000 + 199 * 100) as f32);
+    }
+
+    #[test]
+    fn multi_window_upscale_sol_step_policy_enables_sparse_steps_and_protects_outliers() {
+        use strassen::SmArch;
+        use crate::runner::H3DitBlockSpec;
+
+        let make_spec = |policy: AttentionPolicy| H3DitBlockSpec {
+            segments: Vec::new(),
+            // Multi-window upscale executes 1-evaluation passes (`s_idx = 0, total_steps = 1`).
+            step_idx: 0,
+            total_steps: 1,
+            global_seq_len: 133_200,
+            protected_prefix: 128,
+            attn_policy: policy,
+            outlier_key_blocks: vec![false; 50],
+            sequence_parallel: false,
+            ff_stripes: 1,
+            fold_norm_weights: false,
+        };
+
+        // Fast upscale (`1 + rest`): step 0 dense, steps 1 & 2 Sol block-sparse (with 0/1 dense,
+        // 45/48/49 Exact outlier-protected!).
+        let fast_base = AttentionPolicy::from_sparse_schedule(
+            h3_upscale_sparse_schedule(InferenceProfile::Fast),
+            InferenceProfile::Fast,
+            SmArch::Sm120,
+        );
+        let s0 = make_spec(upscale_window_step_attention_policy(&fast_base, 0, 3));
+        assert_eq!(s0.block_attention_approx(0), Approx::Int8Dense);
+        assert_eq!(s0.block_attention_approx(10), Approx::Int8Dense);
+        assert_eq!(s0.block_attention_approx(45), Approx::Exact);
+        assert_eq!(s0.block_attention_approx(48), Approx::Exact);
+        assert_eq!(s0.block_attention_approx(49), Approx::Exact);
+
+        for step_idx in [1usize, 2usize] {
+            let sp = make_spec(upscale_window_step_attention_policy(&fast_base, step_idx, 3));
+            assert_eq!(sp.block_attention_approx(0), Approx::Int8Dense);
+            assert_eq!(sp.block_attention_approx(1), Approx::Int8Dense);
+            assert_eq!(
+                sp.block_attention_approx(10),
+                Approx::sol_block_sparse(128, fast_base.tau),
+                "multi-window upscale Fast step {step_idx} must run Sol sparse on block 10"
+            );
+            assert_eq!(sp.block_attention_approx(45), Approx::Exact);
+            assert_eq!(sp.block_attention_approx(48), Approx::Exact);
+            assert_eq!(sp.block_attention_approx(49), Approx::Exact);
+        }
+
+        // Aggressive upscale (`0 + all, tau = 1.75`): ALL steps run Sol block-sparse!
+        let agg_base = AttentionPolicy::from_sparse_schedule(
+            h3_upscale_sparse_schedule(InferenceProfile::Aggressive),
+            InferenceProfile::Aggressive,
+            SmArch::Sm120,
+        );
+        for step_idx in 0..3 {
+            let sp = make_spec(upscale_window_step_attention_policy(&agg_base, step_idx, 3));
+            assert_eq!(
+                sp.block_attention_approx(10),
+                Approx::sol_block_sparse(128, agg_base.tau),
+                "multi-window upscale Aggressive step {step_idx} must run Sol sparse"
+            );
+            assert_eq!(sp.block_attention_approx(45), Approx::Exact);
+        }
+
+        // Quality upscale: stays Exact on all steps.
+        let qual_base = AttentionPolicy::from_sparse_schedule(
+            h3_upscale_sparse_schedule(InferenceProfile::Quality),
+            InferenceProfile::Quality,
+            SmArch::Sm120,
+        );
+        for step_idx in 0..3 {
+            let sp = make_spec(upscale_window_step_attention_policy(&qual_base, step_idx, 3));
+            assert_eq!(sp.block_attention_approx(10), Approx::Exact);
+        }
     }
 }

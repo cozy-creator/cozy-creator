@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use strassen::author::tile::log_tile_step_down;
 use strassen::prelude::*;
 use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
+use strassen_media::cell_equalizer::{CellEqualizer, denormalize_ncthw_to_rgb8_frames_equalized};
 use strassen_media::tiling::{
     CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
@@ -148,6 +149,10 @@ pub struct TiledVaePlan {
     pub temporal: Option<CausalTemporalDecodePlan>,
     pub pixel_mean: [f32; 3],
     pub pixel_std: [f32; 3],
+    /// Optional 2D cell-period equalizer period (e.g. `Some(16)` for MiniMax-H3 ViT VAE) applied
+    /// to decoded `[0, 1]` float frames right before RGB8 quantization (`cr-669`).
+    #[serde(default)]
+    pub cell_equalizer_period: Option<usize>,
 }
 
 impl TiledVaePlan {
@@ -786,6 +791,7 @@ fn emit_ncthw_f32_to_rgb8(
     rem: usize,
     mean: [f32; 3],
     std: [f32; 3],
+    equalizer: Option<&mut CellEqualizer>,
 ) -> AuthorResult<Option<Rgb8FrameChunk>> {
     if rem == 0 {
         return Ok(None);
@@ -797,7 +803,12 @@ fn emit_ncthw_f32_to_rgb8(
         slice_axis_f32(&piece.0, &piece.1, 2, 0, take).map_err(|e| tiled_err("slice_rgb8", e))?
     };
     let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
-    let data = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w, mean, std).map_err(|e| tiled_err("denorm_rgb8", e))?;
+    let data = match equalizer {
+        Some(eq) => denormalize_ncthw_to_rgb8_frames_equalized(&ready.0, t, h, w, mean, std, eq)
+            .map_err(|e| tiled_err("denorm_rgb8_equalized", e))?,
+        None => denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w, mean, std)
+            .map_err(|e| tiled_err("denorm_rgb8", e))?,
+    };
     Ok(Some(Rgb8FrameChunk { num_frames: t, height: h, width: w, data }))
 }
 
@@ -806,6 +817,7 @@ struct SliceFinish {
     head_f32: Option<(Vec<f32>, Vec<usize>)>,
     tail_chunks: Vec<Rgb8FrameChunk>,
     tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+    equalizer: Option<CellEqualizer>,
 }
 
 /// Stateful per-rank streaming assembler for [`CausalTemporalDecodePlan`] windows.
@@ -814,6 +826,7 @@ struct WindowSliceAssembler {
     slice: TemporalWindowSlice,
     pixel_mean: [f32; 3],
     pixel_std: [f32; 3],
+    equalizer: Option<CellEqualizer>,
     next_win: usize,
     trimmed0_len: usize,
     has_ov: bool,
@@ -822,9 +835,27 @@ struct WindowSliceAssembler {
 }
 
 impl WindowSliceAssembler {
-    fn new(plan: CausalTemporalDecodePlan, slice: TemporalWindowSlice, pixel_mean: [f32; 3], pixel_std: [f32; 3]) -> Self {
+    fn new(
+        plan: CausalTemporalDecodePlan,
+        slice: TemporalWindowSlice,
+        pixel_mean: [f32; 3],
+        pixel_std: [f32; 3],
+        cell_equalizer_period: Option<usize>,
+    ) -> Self {
         let (trimmed0_len, _, has_ov) = window_frame_geometry(&plan);
-        Self { plan, slice, pixel_mean, pixel_std, next_win: slice.window_start, trimmed0_len, has_ov, prev_ov: None, head_f32: None }
+        let equalizer = cell_equalizer_period.filter(|&p| p > 0).map(CellEqualizer::new);
+        Self {
+            plan,
+            slice,
+            pixel_mean,
+            pixel_std,
+            equalizer,
+            next_win: slice.window_start,
+            trimmed0_len,
+            has_ov,
+            prev_ov: None,
+            head_f32: None,
+        }
     }
 
     fn push_clip(&mut self, clip: Vec<f32>, clip_sh: Vec<usize>) -> AuthorResult<Vec<Rgb8FrameChunk>> {
@@ -856,7 +887,13 @@ impl WindowSliceAssembler {
                         let mid_len = trimmed.1[2].min(rem).saturating_sub(head_len);
                         if mid_len > 0 {
                             let mid = slice_axis_f32(&trimmed.0, &trimmed.1, 2, head_len, mid_len).map_err(|e| tiled_err("assembler", e))?;
-                            if let Some(ch) = emit_ncthw_f32_to_rgb8(mid, mid_len, self.pixel_mean, self.pixel_std)? {
+                            if let Some(ch) = emit_ncthw_f32_to_rgb8(
+                                mid,
+                                mid_len,
+                                self.pixel_mean,
+                                self.pixel_std,
+                                self.equalizer.as_mut(),
+                            )? {
                                 chunks.push(ch);
                             }
                         }
@@ -866,7 +903,13 @@ impl WindowSliceAssembler {
                         Some((ob, osh)) => blend_f32(&ob, &osh, &trimmed.0, &trimmed.1, self.plan.frame_overlap, -3).map_err(|e| tiled_err("assembler", e))?,
                         None => trimmed,
                     };
-                    if let Some(ch) = emit_ncthw_f32_to_rgb8(piece, rem, self.pixel_mean, self.pixel_std)? {
+                    if let Some(ch) = emit_ncthw_f32_to_rgb8(
+                        piece,
+                        rem,
+                        self.pixel_mean,
+                        self.pixel_std,
+                        self.equalizer.as_mut(),
+                    )? {
                         chunks.push(ch);
                     }
                 }
@@ -885,14 +928,25 @@ impl WindowSliceAssembler {
         if let Some(ov) = self.prev_ov.take() {
             if self.slice.window_end == self.plan.windows.len() {
                 let rem = self.plan.output_frames.saturating_sub(self.plan.windows.len().saturating_mul(self.trimmed0_len));
-                if let Some(ch) = emit_ncthw_f32_to_rgb8(ov, rem, self.pixel_mean, self.pixel_std)? {
+                if let Some(ch) = emit_ncthw_f32_to_rgb8(
+                    ov,
+                    rem,
+                    self.pixel_mean,
+                    self.pixel_std,
+                    self.equalizer.as_mut(),
+                )? {
                     tail_chunks.push(ch);
                 }
             } else if self.has_ov && self.plan.frame_overlap > 0 && self.plan.output_frames > self.slice.window_end.saturating_mul(self.trimmed0_len) {
                 tail_f32 = Some(ov);
             }
         }
-        Ok(SliceFinish { head_f32: self.head_f32.take(), tail_chunks, tail_f32 })
+        Ok(SliceFinish {
+            head_f32: self.head_f32.take(),
+            tail_chunks,
+            tail_f32,
+            equalizer: self.equalizer.take(),
+        })
     }
 }
 
@@ -900,6 +954,7 @@ struct SliceStitchOutput {
     emitted_rgb8_frames: usize,
     head_f32: Option<(Vec<f32>, Vec<usize>)>,
     tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+    equalizer: Option<CellEqualizer>,
 }
 
 enum SliceWorkerOut {
@@ -914,6 +969,7 @@ struct SliceStitchPipeline {
     emitted_rgb8_frames: usize,
     head_f32: Option<(Vec<f32>, Vec<usize>)>,
     tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+    equalizer: Option<CellEqualizer>,
 }
 
 impl Drop for SliceStitchPipeline {
@@ -927,6 +983,7 @@ impl Drop for SliceStitchPipeline {
 }
 
 impl SliceStitchPipeline {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         temporal: CausalTemporalDecodePlan,
         slice: TemporalWindowSlice,
@@ -935,11 +992,18 @@ impl SliceStitchPipeline {
         blend_mode: SpatialBlendMode,
         pixel_mean: [f32; 3],
         pixel_std: [f32; 3],
+        cell_equalizer_period: Option<usize>,
     ) -> Self {
         let (tx_in, rx_in) = std::sync::mpsc::sync_channel::<HostTensor>(1);
         let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<AuthorResult<SliceWorkerOut>>(2);
         let worker = std::thread::spawn(move || {
-            let mut asm = WindowSliceAssembler::new(temporal, slice, pixel_mean, pixel_std);
+            let mut asm = WindowSliceAssembler::new(
+                temporal,
+                slice,
+                pixel_mean,
+                pixel_std,
+                cell_equalizer_period,
+            );
             while let Ok(out_h) = rx_in.recv() {
                 let res = with_bounded_media_pool(world_size, || {
                     let (clip, sh) = stitch_host_tiles(&out_h, &grid, blend_mode)?;
@@ -952,7 +1016,15 @@ impl SliceStitchPipeline {
             }
             let _ = tx_out.send(with_bounded_media_pool(world_size, || Ok(SliceWorkerOut::Finished(asm.finish()?))));
         });
-        Self { tx_in: Some(tx_in), rx_out: Some(rx_out), worker: Some(worker), emitted_rgb8_frames: 0, head_f32: None, tail_f32: None }
+        Self {
+            tx_in: Some(tx_in),
+            rx_out: Some(rx_out),
+            worker: Some(worker),
+            emitted_rgb8_frames: 0,
+            head_f32: None,
+            tail_f32: None,
+            equalizer: None,
+        }
     }
 
     fn apply<S>(&mut self, item: AuthorResult<SliceWorkerOut>, st: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
@@ -961,6 +1033,7 @@ impl SliceStitchPipeline {
             SliceWorkerOut::Finished(fin) => {
                 self.head_f32 = fin.head_f32;
                 self.tail_f32 = fin.tail_f32;
+                self.equalizer = fin.equalizer;
                 fin.tail_chunks
             }
         };
@@ -995,7 +1068,12 @@ impl SliceStitchPipeline {
         if matches!(join, Some(Err(_))) {
             return Err(tiled_err("SliceStitchPipeline", "background stitch worker panicked"));
         }
-        Ok(SliceStitchOutput { emitted_rgb8_frames: self.emitted_rgb8_frames, head_f32: self.head_f32.take(), tail_f32: self.tail_f32.take() })
+        Ok(SliceStitchOutput {
+            emitted_rgb8_frames: self.emitted_rgb8_frames,
+            head_f32: self.head_f32.take(),
+            tail_f32: self.tail_f32.take(),
+            equalizer: self.equalizer.take(),
+        })
     }
 }
 
@@ -1015,7 +1093,12 @@ where
     F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
 {
     if slice.is_empty() {
-        return Ok(SliceStitchOutput { emitted_rgb8_frames: 0, head_f32: None, tail_f32: None });
+        return Ok(SliceStitchOutput {
+            emitted_rgb8_frames: 0,
+            head_f32: None,
+            tail_f32: None,
+            equalizer: None,
+        });
     }
     let z_pad = pad_temporal_latents_f32(z_denorm, &shape, temporal.windows[slice.window_end - 1].latent_end)
         .map_err(|e| tiled_err("pad_temporal", e))?;
@@ -1025,7 +1108,16 @@ where
 
     if let Some(grid) = pipelined {
         let ratio = plan.spatial_ratio;
-        let mut pipe = SliceStitchPipeline::spawn(temporal.clone(), slice, world_size, grid.clone(), plan.blend_mode, plan.pixel_mean, plan.pixel_std);
+        let mut pipe = SliceStitchPipeline::spawn(
+            temporal.clone(),
+            slice,
+            world_size,
+            grid.clone(),
+            plan.blend_mode,
+            plan.pixel_mean,
+            plan.pixel_std,
+            plan.cell_equalizer_period,
+        );
         for win in &temporal.windows[slice.window_start..slice.window_end] {
             req.check_cancelled()?;
             pipe.drain_ready(state, on_frames)?;
@@ -1052,7 +1144,13 @@ where
     }
 
     let mut emitted = 0usize;
-    let mut asm = WindowSliceAssembler::new(temporal.clone(), slice, plan.pixel_mean, plan.pixel_std);
+    let mut asm = WindowSliceAssembler::new(
+        temporal.clone(),
+        slice,
+        plan.pixel_mean,
+        plan.pixel_std,
+        plan.cell_equalizer_period,
+    );
     for win in &temporal.windows[slice.window_start..slice.window_end] {
         req.check_cancelled()?;
         let (zw, zwsh) = with_bounded_media_pool(world_size, || slice_axis_f32(zp, zpsh, 2, win.latent_start, win.latent_len()))
@@ -1068,7 +1166,12 @@ where
         emitted += ch.num_frames;
         on_frames(state, ch)?;
     }
-    Ok(SliceStitchOutput { emitted_rgb8_frames: emitted, head_f32: fin.head_f32, tail_f32: fin.tail_f32 })
+    Ok(SliceStitchOutput {
+        emitted_rgb8_frames: emitted,
+        head_f32: fin.head_f32,
+        tail_f32: fin.tail_f32,
+        equalizer: fin.equalizer,
+    })
 }
 
 // ============================================================================
@@ -1135,6 +1238,7 @@ fn gather_follower_slices<S>(
     win_plan: &TemporalWindowPlan,
     mut emitted: usize,
     mut prev_ov: Option<(Vec<f32>, Vec<usize>)>,
+    mut equalizer: Option<CellEqualizer>,
     state: &mut S,
     on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
 ) -> AuthorResult<usize> {
@@ -1152,7 +1256,13 @@ fn gather_follower_slices<S>(
             if let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
                 let blended = blend_f32(&prev.0, &prev.1, &head_f32, &head_sh, temporal.frame_overlap, -3)
                     .map_err(|e| tiled_err("blend_seam", e))?;
-                emit_ncthw_f32_to_rgb8(blended, temporal.output_frames.saturating_sub(emitted), plan.pixel_mean, plan.pixel_std)
+                emit_ncthw_f32_to_rgb8(
+                    blended,
+                    temporal.output_frames.saturating_sub(emitted),
+                    plan.pixel_mean,
+                    plan.pixel_std,
+                    equalizer.as_mut(),
+                )
             })? {
                 emitted += ch.num_frames;
                 on_frames(state, ch)?;
@@ -1177,7 +1287,13 @@ fn gather_follower_slices<S>(
     }
     if let Some(ov) = prev_ov.take()
         && let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
-            emit_ncthw_f32_to_rgb8(ov, temporal.output_frames.saturating_sub(emitted), plan.pixel_mean, plan.pixel_std)
+            emit_ncthw_f32_to_rgb8(
+                ov,
+                temporal.output_frames.saturating_sub(emitted),
+                plan.pixel_mean,
+                plan.pixel_std,
+                equalizer.as_mut(),
+            )
         })?
     {
         emitted += ch.num_frames;
@@ -1200,7 +1316,11 @@ struct DistributedTiledVaeMeta {
 }
 
 enum LocalSliceDone {
-    Leader { emitted_frames: usize, tail_overlap: Option<(Vec<f32>, Vec<usize>)> },
+    Leader {
+        emitted_frames: usize,
+        tail_overlap: Option<(Vec<f32>, Vec<usize>)>,
+        equalizer: Option<CellEqualizer>,
+    },
     Follower(FollowerSlicePayload),
     Idle,
 }
@@ -1337,7 +1457,11 @@ where
             }
             if is_leader {
                 let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, state, &mut on_frames, &mut decode_tile_batch).await?;
-                Ok(LocalSliceDone::Leader { emitted_frames: out.emitted_rgb8_frames, tail_overlap: out.tail_f32 })
+                Ok(LocalSliceDone::Leader {
+                    emitted_frames: out.emitted_rgb8_frames,
+                    tail_overlap: out.tail_f32,
+                    equalizer: out.equalizer,
+                })
             } else {
                 let layout = SliceFrameLayout::compute(&temporal, cur_plan.pix_h, cur_plan.pix_w, cur_plan.out_channels, &my_slice)?;
                 let (mut rgb8, mut rgb8_frames) = (Vec::with_capacity(layout.rgb8_bytes), 0usize);
@@ -1426,12 +1550,22 @@ where
             send_f32_p2p(req, &payload.tail_f32, &mut scratch)?;
             Ok(0)
         }
-        LocalSliceDone::Leader { emitted_frames, tail_overlap } => {
+        LocalSliceDone::Leader { emitted_frames, tail_overlap, equalizer } => {
             if !distributed_active {
                 debug_assert!(tail_overlap.is_none());
                 return Ok(emitted_frames);
             }
-            gather_follower_slices(req, &cur_plan, &temporal, &win_plan, emitted_frames, tail_overlap, state, &mut on_frames)
+            gather_follower_slices(
+                req,
+                &cur_plan,
+                &temporal,
+                &win_plan,
+                emitted_frames,
+                tail_overlap,
+                equalizer,
+                state,
+                &mut on_frames,
+            )
         }
     }
 }
@@ -1677,7 +1811,7 @@ mod tests {
         let base_2x2 = TiledVaePlan {
             pix_h: 960, pix_w: 960, out_channels: 3, spatial_ratio: 8, tile_size_px: Some(512),
             min_overlap_px: 64, blend_mode: SpatialBlendMode::FeatherAccum, tile_batch_size: 16,
-            temporal: None, pixel_mean: [0.5; 3], pixel_std: [0.5; 3],
+            temporal: None, pixel_mean: [0.5; 3], pixel_std: [0.5; 3], cell_equalizer_period: None,
         };
         assert_eq!(base_2x2.spatial_grid().unwrap().unwrap().num_tiles(), 4);
         let fixed = TiledVaeOomPolicy { min_tile_batch: 1, allow_tile_halving: false, min_tile_px: 128, max_retries: 3, ..Default::default() };
@@ -1710,7 +1844,7 @@ mod tests {
         let plan = TiledVaePlan {
             pix_h: 32, pix_w: 32, out_channels: 3, spatial_ratio: 2, tile_size_px: Some(32),
             min_overlap_px: 4, blend_mode: SpatialBlendMode::FeatherAccum, tile_batch_size: 1,
-            temporal: None, pixel_mean: [0.5; 3], pixel_std: [0.5; 3],
+            temporal: None, pixel_mean: [0.5; 3], pixel_std: [0.5; 3], cell_equalizer_period: None,
         };
         let oom = TiledVaeOomPolicy { min_tile_batch: 1, allow_tile_halving: true, min_tile_px: 8, max_retries: 3, ..Default::default() };
         let z = vec![0.25_f32; 3 * 16 * 16];
@@ -1763,6 +1897,7 @@ mod tests {
             pix_h: 20, pix_w: 28, out_channels: 3, spatial_ratio: 2, tile_size_px: Some(12),
             min_overlap_px: 4, blend_mode: SpatialBlendMode::EndpointRamp, tile_batch_size: 4,
             temporal: Some(temporal.clone()), pixel_mean: [0.485, 0.456, 0.406], pixel_std: [0.229, 0.224, 0.225],
+            cell_equalizer_period: None,
         };
         let oom = TiledVaeOomPolicy { min_tile_batch: 1, max_retries: 2, gather_ephemera_headroom_bytes: 0, vram_already_prepared: true, ..Default::default() };
 
@@ -1821,7 +1956,7 @@ mod tests {
         let plan = TiledVaePlan {
             pix_h: 8, pix_w: 8, out_channels: 3, spatial_ratio: 2, tile_size_px: None, min_overlap_px: 0,
             blend_mode: SpatialBlendMode::EndpointRamp, tile_batch_size: 1, temporal: Some(temporal.clone()),
-            pixel_mean: [0.5; 3], pixel_std: [0.5; 3],
+            pixel_mean: [0.5; 3], pixel_std: [0.5; 3], cell_equalizer_period: None,
         };
         let oom = TiledVaeOomPolicy { gather_ephemera_headroom_bytes: 0, ..Default::default() };
 
@@ -1860,7 +1995,7 @@ mod tests {
         let base_plan = TiledVaePlan {
             pix_h: 8, pix_w: 8, out_channels: 3, spatial_ratio: 2, tile_size_px: None, min_overlap_px: 0,
             blend_mode: SpatialBlendMode::EndpointRamp, tile_batch_size: 1, temporal: Some(temporal),
-            pixel_mean: [0.5; 3], pixel_std: [0.5; 3],
+            pixel_mean: [0.5; 3], pixel_std: [0.5; 3], cell_equalizer_period: None,
         };
         let oom = TiledVaeOomPolicy { max_retries: 2, gather_ephemera_headroom_bytes: 0, ..Default::default() };
 
