@@ -21,6 +21,25 @@ export function Did({ calls, working }: { calls: readonly Called[]; working: boo
   )
 }
 
+/** All that a chat changed on the canvas for the message that answer `question` was the first to, with one Undo for it. */
+export function Changed({ question }: { question: string }) {
+  const store = useCanvasStore()
+  const { history } = store
+  useSignal(history.moved)
+  useSignal(history.entries)
+  const edit = `chat:${question}`
+  const made = history.entryOf(edit)
+  if (!made) return null
+  const { words, undone, except } = made
+  const said = !undone ? words : except.length ? `Undone, except ${new Intl.ListFormat("en").format(except)}, which changed since` : `Undone: ${words}`
+  return (
+    <p className="chat-note">
+      {said}
+      <button type="button" className="tb canvas-control" onClick={() => (undone ? store.redo({ edit }) : store.undo({ edit }))}>{undone ? "Redo" : "Undo"}</button>
+    </p>
+  )
+}
+
 /** What answer `answer` of a chat asks its person before it does it: what that is and, of a render, where and what that costs. */
 export function Asks({ name, answer, asks, saying, changed }: { name: string; answer: string; asks: WorkAsks; saying: boolean; changed: boolean }) {
   const store = useCanvasStore()

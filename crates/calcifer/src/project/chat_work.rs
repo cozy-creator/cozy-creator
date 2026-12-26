@@ -331,7 +331,12 @@ async fn done(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, 
         Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
     };
     let kept = Kept { wanted: &wanted, came: &came, asked: None };
-    history::as_chat(name, format!("chat:{answer}:{}", call.id), doing.done(api, project, goes.unwrap_or_default(), kept)).await
+    // All that a person's message leads to is one step of the history, named by the answer that message got first.
+    let question = project.folder.reading_lock(|lock| {
+        let line = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)).unwrap_or_default();
+        line.iter().find(|(_, turn)| turn.asks()).map_or_else(|| answer.to_owned(), |(version, _)| version.id.clone())
+    })?;
+    history::as_chat(name, format!("chat:{question}"), doing.done(api, project, goes.unwrap_or_default(), kept)).await
 }
 
 /// Answer `answer` waits at this call, or no more.

@@ -176,7 +176,8 @@ fn said(did: &[Did]) -> Vec<(&str, bool)> {
     did.iter().map(|did| (did.said.as_str(), did.failed)).collect()
 }
 
-/// Its edits are ordinary ones under its name: Undo takes back exactly the one asked, and leaves a person's.
+/// Its edits are ordinary ones under its name, all those for one message one step: Undo takes that back but for what a person changed since,
+/// which stays, and is still the chat's to undo.
 #[test]
 fn an_edit_is_the_chats_own_to_undo() {
     deep(async {
@@ -199,17 +200,49 @@ fn an_edit_is_the_chats_own_to_undo() {
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!(chat.work(), []);
 
-        chat.edits("shot_3", json!({"fields": {"prompt": "A person's own words"}})).await;
         let by = By { via: "chat".into(), client: Some("chat".into()) };
-        let edits: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by == by).map(|entry| (entry.names, entry.edits)).collect();
-        assert_eq!(edits, [(vec!["shot_1".to_owned()], vec![format!("chat:{answer}:call_5")]), (vec!["shot_3".into()], vec![format!("chat:{answer}:call_3")]), (vec!["shot_2".into()], vec![format!("chat:{answer}:call_2")])]);
-        for call in [2, 5] {
-            let (status, undone) = chat.asks(reqwest::Method::POST, "history/undo", json!({"edit": format!("chat:{answer}:call_{call}")})).await;
-            assert_eq!(status, 200, "{undone}");
-        }
-        assert_eq!(chat.field("shot_2", "prompt"), "The fox sleeps");
-        assert_eq!(chat.field("shot_1", "prompt"), "A fox at dawn");
-        assert_eq!(chat.field("shot_3", "prompt"), "A person's own words");
+        chat.does("And a note", &[("write_box", json!({"name": "note", "text": "Three foxes"}))]).await;
+        let edits: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by == by).map(|entry| (entry.words, entry.edits)).collect();
+        let (first, second) = (format!("chat:{answer}"), format!("chat:{}", id_of(2)));
+        assert_eq!(edits, [("Added note".to_owned(), vec![second]), ("Deleted shot_1, made shot_3, changed shot_2".into(), vec![first.clone()])]);
+        let undo = json!({"edit": first});
+        let step = async |way: &str| chat.asks(reqwest::Method::POST, &format!("history/{way}"), undo.clone()).await;
+        assert_eq!(step("undo").await.0, 200);
+        let prompts = || ["shot_1", "shot_2", "shot_3"].map(|name| chat.field(name, "prompt"));
+        assert_eq!((prompts(), chat.field("note", "text")), ([json!("A fox at dawn"), json!("The fox sleeps"), Value::Null], json!("Three foxes")));
+        assert_eq!(step("redo").await.0, 200);
+        assert_eq!(prompts(), [Value::Null, json!("The fox sleeps in the dark"), json!("<shot_2>, waking")]);
+        chat.edits("shot_3", json!({"fields": {"prompt": "A person's own words"}})).await;
+        let (status, said) = step("undo").await;
+        assert_eq!((status, &said["lost"]), (200, &json!(["shot_3 changed since"])), "{said}");
+        assert_eq!(said["entries"][0]["undone"]["except"], json!(["shot_3"]));
+        assert_eq!(prompts(), [json!("A fox at dawn"), json!("The fox sleeps"), json!("A person's own words")]);
+        let words = async || chat.history().await.entries.into_iter().filter(|entry| entry.by == by).map(|entry| (entry.words, entry.undone.is_some())).collect::<Vec<_>>();
+        assert_eq!(words().await[1..], [("Deleted shot_1, made shot_3, changed shot_2".to_owned(), true), ("Added shot_3".into(), false)]);
+        assert_eq!(step("redo").await.0, 200);
+        assert_eq!(prompts(), [Value::Null, json!("The fox sleeps in the dark"), json!("A person's own words")]);
+        assert_eq!(words().await[1].0, "Deleted shot_1, changed shot_2");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Undo goes back to what a person wrote between two of a chat's edits for one message, and past that only after them.
+#[test]
+fn undo_goes_back_to_what_a_person_wrote_in_between() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let write = |prompt: &str| [("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "shot_2", "fields": {"prompt": prompt}}))];
+        chat.does("Darker", &write("Dark")).await;
+        chat.edits("shot_2", json!({"fields": {"prompt": "Mine"}})).await;
+        chat.does("", &write("Darker still")).await;
+        let undo = async |named: Value| {
+            let (status, said) = chat.asks(reqwest::Method::POST, "history/undo", named).await;
+            assert_eq!(status, 200, "{said}");
+            (chat.field("shot_2", "prompt"), said["entries"][0]["undone"]["except"].clone())
+        };
+        assert_eq!(undo(json!({"edit": format!("chat:{}", id_of(1))})).await, (json!("Mine"), json!(["shot_2"])));
+        assert_eq!(undo(json!({})).await, (json!("Dark"), Value::Null));
+        assert_eq!(undo(json!({})).await, (json!("The fox sleeps"), Value::Null));
         chat.api.down().await.unwrap();
     });
 }
@@ -241,7 +274,7 @@ fn a_restart_goes_on_after_the_last_call_done() {
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("Mine now"), json!("Two")));
         let made: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by.via == "chat").flat_map(|entry| entry.names).collect();
-        assert_eq!(made, ["note_2", "note_1"]);
+        assert_eq!(made, ["note_1", "note_2"], "one step for both");
         chat.api.down().await.unwrap();
     });
 }
@@ -266,7 +299,7 @@ fn a_project_moved_as_its_chat_works_goes_on_there() {
         chat.till(|chat| chat.went_on(&answer)).await;
         assert!(chat.project.folder.dir.ends_with("elsewhere") && !was.exists());
         let made: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by.via == "chat").flat_map(|entry| entry.names).collect();
-        assert_eq!(made, ["note_2", "note_1"]);
+        assert_eq!(made, ["note_1", "note_2"], "one step for both");
         assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("One"), json!("Two")));
         chat.api.down().await.unwrap();
 

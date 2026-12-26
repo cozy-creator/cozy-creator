@@ -175,7 +175,7 @@ Before a chat no longer fits its model, the model sums up the older messages and
 
 ## A chat that works on its project
 
-The model of every chat box, if it can call functions, has Cozy's: it reads, changes, looks at, deletes and renders the project's boxes (cl-1486, cl-1744). It's told where it is before the box's own System text, and the names and kinds of the boxes with a question, whenever they have changed since the last. Every render waits for its person's yes, every edit and deletion is undone like any other, and a chat changes no other chat's box. An app's own functions stand in the box's `tools: {functions: [...]}`, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
+The model of every chat box, if it can call functions, has Cozy's: it reads, changes, looks at, deletes and renders the project's boxes (cl-1486, cl-1744). It's told where it is before the box's own System text, and the names and kinds of the boxes with a question, whenever they have changed since the last. Every render waits for its person's yes, all it changes for one message is one step of Undo, and a chat changes no other chat's box. An app's own functions stand in the box's `tools: {functions: [...]}`, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
 
 ## Edits and frames
 

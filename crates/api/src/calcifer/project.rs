@@ -2046,6 +2046,9 @@ pub struct HistoryEntry {
 pub struct Undone {
     pub at_ms: i64,
     pub by: By,
+    /// The boxes in which something of it stayed, as it was changed since: a chat's edits go back without those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
 }
 
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.

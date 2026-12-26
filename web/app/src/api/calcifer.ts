@@ -4212,7 +4212,11 @@ to?: { [key in string]: string }, };
 /**
  * When a history entry was undone, and by whom.
  */
-export type Undone = { at_ms: number, by: By, };
+export type Undone = { at_ms: number, by: By,
+/**
+ * The boxes in which something of it stayed, as it was changed since: a chat's edits go back without those.
+ */
+except?: Array<string>, };
 
 /**
  * `DELETE /v1/packages/installed/{org}/{name}`: confirmation of an uninstalled `.wasm` package.
