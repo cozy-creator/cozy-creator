@@ -10808,6 +10808,7 @@ impl LiveExecBackend {
         let Some(state) = self.cuda_state.as_mut() else { return (0, 0) };
         let (removed, freed) = evict(&mut state.pinned);
         let count = removed.len();
+        if count > 0 { tracing::info!("cr-643 LEFT evict_pinned: {count} weights, {} MiB: {:?}\n{}", freed >> 20, removed.iter().take(40).collect::<Vec<_>>(), std::backtrace::Backtrace::force_capture()); }
         if !removed.is_empty() {
             let removed: BTreeSet<WeightKey> = removed.into_iter().collect();
             let retired = state.captured_plans.retire_referencing_keys(&removed);
@@ -10925,6 +10926,11 @@ impl LiveExecBackend {
 
         let before_pinned = self.resident_pinned_bytes();
         let before_count = self.resident_pinned_weight_count();
+        if let Some(victims) = cuda_victims.as_ref().filter(|victims| !victims.is_empty()) {
+            tracing::info!("cr-643 LEFT drain: target {} MiB, {} weights: {:?}\n{}", target >> 20, victims.len(), victims.iter().take(40).collect::<Vec<_>>(), std::backtrace::Backtrace::force_capture());
+        } else {
+            tracing::info!("cr-643 drain: clear_pinned {clear_pinned}, target {target}, {} MiB of weights before", before_pinned >> 20);
+        }
         self.declined_captures.clear();
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -12551,7 +12557,16 @@ impl LiveExecBackend {
                 || (!required_keys.contains(k)
                     && (!retains || (lacking > 0 && required_pinned.contains_key(k))))
         };
+        if missing_bytes > 0 || lacking > 0 {
+            let missing: Vec<_> = required_pinned.keys().filter(|key| !state.pinned.contains_key(key)).take(40).collect();
+            tracing::info!(
+                "cr-643 STEP {:?}: reads {} pinned weights, {} MiB missing: {missing:?}; held {} MiB, beside {} MiB (ring {}, scratch {}, tensors {}), arena {} MiB, limit {} MiB, lacking {} MiB, idle_first {idle_first:?}",
+                plan.residency_mode, required_pinned.len(), missing_bytes >> 20, state.pinned.total_bytes() >> 20, beside_weights >> 20, ring_slots_bytes >> 20, cur_scratch_bytes >> 20, tensor_bytes >> 20,
+                required_arena_bytes >> 20, usable_budget_bytes >> 20, lacking >> 20
+            );
+        }
         if state.pinned.keys_any(evicts) {
+            tracing::info!("cr-643 LEFT prepare: {} victims, without_copy {}: {:?}", victims.len(), without_copy.len(), victims.iter().take(40).collect::<Vec<_>>());
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_where(evicts);
