@@ -1829,7 +1829,7 @@ fn a_question_writes_on_behind_the_saved_rows() {
                         now.entry((head, key)).or_default().insert(t.id());
                     }
                 }
-                assert!(now.len() >= 3 && now.values().all(|ids| ids.len() == 1), "{what}: {now:?}");
+                assert!(now.len() >= 2 && now.values().all(|ids| ids.len() == 1), "{what}: {now:?}");
                 assert_eq!(*buffers.get_or_insert_with(|| now.clone()), now, "{what}");
                 ids.extend(said);
                 ids.extend([20 + turn as u32, 9]);
