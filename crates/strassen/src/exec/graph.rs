@@ -480,6 +480,13 @@ pub fn staged_weights_bytes(weights: &[WeightRef]) -> Option<u64> {
     Some(cursor)
 }
 
+/// The slot that `weights` and, behind them, a block's `inputs` take, laid out as `LiveExecBackend::weight_h2d` does.
+pub fn staged_bytes(weights: &[WeightRef], inputs: &[(ValId, u64)]) -> Option<u64> {
+    inputs.iter().try_fold(staged_weights_bytes(weights)?, |end, &(_, bytes)| {
+        end.checked_next_multiple_of(QUANT_PART_ALIGN)?.checked_add(bytes)
+    })
+}
+
 impl From<GgmlQuant> for WeightEncoding {
     fn from(quant: GgmlQuant) -> Self {
         match quant {
@@ -3601,8 +3608,14 @@ pub struct OpGraph {
     /// their room to others.
     #[serde(default)]
     pub leaving: BTreeSet<ValId>,
-    /// The GPU memory of `in_place` and `leaving`, if plans are to leave room for them beside their own. Language models'
-    /// graphs say nothing here: where their experts have slots, their session makes that room.
+    /// Those of `in_place` that only one block reads and of `leaving` that one makes, and its place in `blocks`. They're
+    /// on the card while the block's weights stay there. If a plan copies those in for each run, such an input is copied
+    /// with them from RAM, and such an output goes to RAM.
+    #[serde(default)]
+    pub travels: BTreeMap<ValId, usize>,
+    /// The GPU memory of the others in `in_place` and `leaving`, if plans are to leave room for them beside their own.
+    /// Language models' graphs say nothing here or in `travels`: where their experts have slots, their session makes that
+    /// room.
     #[serde(default)]
     pub beside: u64,
     pub states: Vec<StateDecl>,
@@ -3655,13 +3668,51 @@ impl OpGraph {
         self
     }
 
-    /// See [`Self::beside`].
+    /// See [`Self::travels`] and [`Self::beside`].
     pub fn with_room_beside(mut self) -> Self {
-        let held = self.in_place.iter().chain(&self.leaving);
+        self.travels = self.of_one_block(self.in_place.union(&self.leaving).copied().collect());
+        self.with_the_rest_beside()
+    }
+
+    /// This graph with nothing in [`Self::travels`]: all of it is on the card for the whole run.
+    pub(crate) fn with_all_beside(mut self) -> Self {
+        self.travels.clear();
+        self.with_the_rest_beside()
+    }
+
+    fn with_the_rest_beside(mut self) -> Self {
+        let held = self.in_place.union(&self.leaving).filter(|val| !self.travels.contains_key(*val));
         let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
         self.beside = taken.sum();
         self.fingerprint = self.compute_fingerprint();
         self
+    }
+
+    /// Those of `vals` that are inputs only one block reads, or outputs it makes, and its place in `blocks`.
+    pub(crate) fn of_one_block(&self, vals: BTreeSet<ValId>) -> BTreeMap<ValId, usize> {
+        let places: BTreeMap<BlockId, usize> = self.blocks.iter().enumerate().map(|(at, block)| (block.id, at)).collect();
+        let mut blocks: BTreeMap<ValId, BTreeSet<Option<usize>>> = BTreeMap::new();
+        for node in &self.nodes {
+            let read = node.inputs.iter().filter(|val| self.inputs.contains(val) && !self.outputs.contains(val));
+            let made = node.outputs.iter().filter(|val| self.outputs.contains(val));
+            for &val in read.chain(made).filter(|val| vals.contains(*val)) {
+                blocks.entry(val).or_default().insert(node.block.and_then(|id| places.get(&id).copied()));
+            }
+        }
+        let one = |(val, of): (ValId, BTreeSet<Option<usize>>)| Some((val, of.first().copied().flatten().filter(|_| of.len() == 1)?));
+        blocks.into_iter().filter_map(one).collect()
+    }
+
+    /// The inputs that travel with the block at `at`, and the bytes of each.
+    pub fn block_takes(&self, at: usize) -> Vec<(ValId, u64)> {
+        self.travelling(at).filter(|(val, _)| self.in_place.contains(val)).collect()
+    }
+
+    /// The inputs and outputs that travel with the block at `at`, and the bytes of each.
+    pub(crate) fn travelling(&self, at: usize) -> impl Iterator<Item = (ValId, u64)> + '_ {
+        let held = |val: &ValId| self.in_place.contains(val) || self.leaving.contains(val);
+        let of_block = self.travels.iter().filter(move |&(val, &block)| block == at && held(val));
+        of_block.filter_map(|(&val, _)| Some((val, self.value_desc(val)?.byte_len().ok()?)))
     }
 
     /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
@@ -3893,6 +3944,11 @@ impl OpGraph {
         h.write_usize(self.leaving.len());
         for &out in &self.leaving {
             h.write_u32(out.0);
+        }
+        h.write_usize(self.travels.len());
+        for (&val, &block) in &self.travels {
+            h.write_u32(val.0);
+            h.write_usize(block);
         }
         h.write_u64(self.beside);
 
@@ -4620,6 +4676,7 @@ impl GraphBuilder {
             growing: BTreeMap::new(),
             outputs: self.outputs,
             leaving: BTreeSet::new(),
+            travels: BTreeMap::new(),
             beside: 0,
             states: self.states,
             nodes: self.nodes,

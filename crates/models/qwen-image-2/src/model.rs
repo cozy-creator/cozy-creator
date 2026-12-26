@@ -659,16 +659,22 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_is_made_block_by_block_only_where_the_whole_has_no_plan() {
+    fn a_picture_is_made_whole_from_6_gib_on_however_large_its_keys_and_values_are() {
         const MIB: u64 = 1 << 20;
-        // What plans get of limits of 6, 8, 12 and 16 GiB, and of a whole card of 24 GB.
-        let rooms = [5728, 7680, 11776, 15872, 22488].map(|mib| mib * MIB);
-        for (references, megapixels, whole_from) in [(1, 1, 0), (2, 1, 0), (1, 4, 2), (5, 1, 3), (8, 1, 4)] {
+        // What plans get of limits of 4, 6, 8 and 12 GiB: 775 MiB less (measured at 6).
+        let rooms = [4, 6, 8, 12].map(|gib| (gib * 1024 - 775) * MIB);
+        for (references, megapixels) in [(1, 1), (2, 1), (1, 4), (5, 1), (8, 1)] {
             let (pass, step, kv) = graphs(WeightEncoding::Int8, megapixels, references);
             let graphs = held_once(pass, step).map(OpGraph::with_room_beside);
-            let whole = rooms.map(|room| graphs.iter().all(|graph| plans_in(graph, room).is_some()));
-            println!("{references} references at {megapixels} MP, {} MiB of keys and values: {whole:?}", kv / MIB);
-            assert_eq!(whole, std::array::from_fn(|i| i >= whole_from), "{references} references at {megapixels} MP");
+            println!("{references} references at {megapixels} MP, {} MiB of keys and values", kv / MIB);
+            for room in rooms {
+                let [pass, step] = [0, 1].map(|at| plans_in(&graphs[at], room).map(|plans| plans[0].clone()));
+                let of = |plan: &Option<CompiledPlan>| {
+                    plan.as_ref().map(|plan| (plan.residency_mode, plan.peak_total_vram_bytes / MIB, plan.bytes_moved_per_step / MIB))
+                };
+                println!("  {} MiB: the pass {:?}, a step {:?}", room / MIB, of(&pass), of(&step));
+                assert!(room < rooms[1] || pass.is_some() && step.is_some(), "{references} references at {megapixels} MP");
+            }
         }
     }
 }

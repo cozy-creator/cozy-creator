@@ -31,7 +31,7 @@ use crate::exec::planner::{
     ScheduleOp, SlotRef, VMM_PAGE_GRANULARITY_BYTES, tiled_tensor_desc,
 };
 use crate::exec::tensor_store::{
-    BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, TRAVELLING,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::{Memory, ShortAt, Shortage};
@@ -133,6 +133,11 @@ impl ExecError {
             *short = backend.measured(*short);
         }
         self
+    }
+
+    /// Whether RAM was short, not the card.
+    pub(crate) fn lacks_ram(&self) -> bool {
+        self.out_of_memory().is_some_and(|full| full.short.memory == Memory::Ram)
     }
 
     fn short_mut(&mut self) -> Option<&mut Shortage> {
@@ -512,11 +517,13 @@ pub trait ExecBackend {
     /// Copy an output tensor's bytes out of its planned arena slice after `TerminalJoin`.
     fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError>;
 
-    /// Execute an async H2D weight transfer into a pre-allocated staging/ring slot.
+    /// Execute an async H2D weight transfer into a pre-allocated staging/ring slot, with the block's `inputs` behind them
+    /// ([`OpGraph::travels`]).
     fn weight_h2d(
         &mut self,
         slot: SlotRef,
         weights: &[WeightRef],
+        inputs: &[(ValId, u64)],
         bytes: u64,
     ) -> Result<(), ExecError>;
 
@@ -583,8 +590,9 @@ pub trait ExecBackend {
         0
     }
 
-    /// What of [`Self::room`] stays taken beside a step that uses the tensors `in_use`.
-    fn kept_bytes(&self, _in_use: &BTreeSet<u64>) -> u64 {
+    /// What of [`Self::room`] stays taken beside a step that uses the tensors `in_use`. Its plans count those that are
+    /// `planned` themselves.
+    fn kept_bytes(&self, _in_use: &BTreeSet<u64>, _planned: &BTreeSet<u64>) -> u64 {
         0
     }
 
@@ -939,10 +947,11 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
             ScheduleOp::WeightH2D {
                 slot,
                 weights,
+                inputs,
                 bytes,
                 ..
             } => {
-                backend.weight_h2d(*slot, weights, *bytes)?;
+                backend.weight_h2d(*slot, weights, inputs, *bytes)?;
             }
             ScheduleOp::SignalCopyReady { event, slot, .. } => {
                 backend.signal_copy_ready(*event, *slot)?;
@@ -1458,7 +1467,7 @@ impl OomStepDownRunner {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> usize {
         let (in_use, surviving) = (tensors_of(inputs), surviving_bytes(graph, output_bindings));
-        let (room, kept) = self.count(ladder, backend, &in_use, surviving);
+        let (room, kept) = self.count(ladder, backend, &in_use, &planned_tensors(graph, inputs), surviving);
         let (counted, _) = self.start(ladder, room, kept);
         self.first_or(counted, ladder, backend, room, kept, &in_use).max(self.ram_rung(ladder))
     }
@@ -1470,6 +1479,7 @@ impl OomStepDownRunner {
         ladder: &PlanLadder,
         backend: &B,
         in_use: &InUse<'_>,
+        planned: &BTreeSet<u64>,
         surviving: u64,
     ) -> (u64, u64) {
         if self.first_plan_only {
@@ -1479,7 +1489,7 @@ impl OomStepDownRunner {
         let more = surviving.saturating_add(self.keep_free);
         let most = backend.tensor_bytes().saturating_add(more);
         let all_fit = self.all_fit(ladder, room, most);
-        (room, if all_fit { most } else { backend.kept_bytes(in_use).saturating_add(more) })
+        (room, if all_fit { most } else { backend.kept_bytes(in_use, planned).saturating_add(more) })
     }
 
     /// Whether the first plan has room beside `most` bytes, whatever its pages round up to.
@@ -1538,8 +1548,9 @@ impl OomStepDownRunner {
             let err = ExecError::past_limit("the smallest plan with its outputs".to_owned(), least, limit);
             return Err(err.measured_by(backend));
         }
-        let kept_by = |backend: &B| backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
-        let (room, kept) = self.count(ladder, backend, &in_use, surviving);
+        let planned = planned_tensors(graph, inputs);
+        let kept_by = |backend: &B| backend.kept_bytes(&in_use, &planned).saturating_add(surviving).saturating_add(self.keep_free);
+        let (room, kept) = self.count(ladder, backend, &in_use, &planned, surviving);
         let (counted, lacked_bytes) = self.start(ladder, room, kept);
         let first = self.first_or(counted, ladder, backend, room, kept, &in_use);
         let mut fit = Fit { rung: first, ram_rung: self.ram_rung(ladder), lacked_bytes, room_bytes: room };
@@ -1574,9 +1585,11 @@ impl OomStepDownRunner {
                 freed
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
+            // Each smaller plan sends more of what travels to RAM.
+            let no_ram_to_travel = matches!(&outcome, Err(ExecError::OutOfMemory { location, .. }) if location == TRAVELLING);
             // A smaller plan begins with the weights that are there: most of them are its own too. All of them
             // leave only before the smallest gives up.
-            if last_try && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
+            if last_try && !no_ram_to_travel && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
                 let lacked = err.to_string();
                 backend.drain_and_release_ephemeral();
                 outcome = attempt_releasing(backend, attempt, release);
@@ -1643,9 +1656,10 @@ impl OomStepDownRunner {
                 _ => ladder.last().min(rung + attempts.len()),
             };
             let next = next.max(counted);
-            let ends = self.first_plan_only || next <= rung;
+            let keeps_weights = self.first_plan_only || no_ram_to_travel;
+            let ends = keeps_weights || next <= rung;
             let short = backend.measured(short);
-            if ends && !self.first_plan_only {
+            if ends && !keeps_weights {
                 backend.drain_and_release_ephemeral();
             } else {
                 backend.drain_ephemeral_keep_pinned();
@@ -1686,6 +1700,15 @@ pub(crate) fn tensors_of<'a>(inputs: &'a BTreeMap<ValId, ExecInput<'_>>) -> InUs
         ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
     });
     LazyCell::new(Box::new(|| handles.collect()))
+}
+
+/// Those whose bytes are in the plans of `graph`, on the card or in a slot.
+pub(crate) fn planned_tensors(graph: &OpGraph, inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
+    let bound = graph.travels.keys().filter_map(|val| match inputs.get(val)? {
+        ExecInput::DeviceDirect(handle) => Some(handle.id()),
+        _ => None,
+    });
+    bound.collect()
 }
 
 pub(crate) fn surviving_bytes(graph: &OpGraph, bindings: &BTreeMap<ValId, ExecOutputBinding>) -> u64 {
@@ -2149,8 +2172,12 @@ impl ExecBackend for CpuRefBackend {
         &mut self,
         slot: SlotRef,
         weights: &[WeightRef],
+        inputs: &[(ValId, u64)],
         _bytes: u64,
     ) -> Result<(), ExecError> {
+        if let Some(&(val, _)) = inputs.first() {
+            return Err(ExecError::MissingInput(val));
+        }
         let staged = self.staged_slots.get_mut(&slot.slot).ok_or_else(|| ExecError::Backend {
             context: format!("weight_h2d({slot})"),
             detail: "staging slot was not pre-allocated in prepare()".to_owned(),
@@ -4841,9 +4868,10 @@ mod tests {
                 &mut self,
                 slot: SlotRef,
                 weights: &[WeightRef],
+                inputs: &[(ValId, u64)],
                 bytes: u64,
             ) -> Result<(), ExecError> {
-                self.inner.weight_h2d(slot, weights, bytes)
+                self.inner.weight_h2d(slot, weights, inputs, bytes)
             }
             fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
                 self.inner.signal_copy_ready(event, slot)
