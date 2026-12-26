@@ -269,6 +269,9 @@ export interface Hooks {
 }
 
 const project = (id: string) => `/v1/projects/${encodeURIComponent(id)}`
+const asset = (id: string, name: string) => `${project(id)}/assets/${encodeURIComponent(name)}`
+/** The key `patchAsset` of `body` goes under, as `action`. */
+export const saveKey = (id: string, name: string, body: AssetPatch, action: string) => keyOf("PATCH", asset(id, name), JSON.stringify(body), undefined, action)!
 /** A file's thumbnail and preview path, one spelling for one file (Calcifer reads either): one URL, so one cache entry and one asking. */
 const fileOf = (sha256: string) => sha256.replace(/^sha256:/i, "").toLowerCase()
 const vaultOperation = (id: string, operation: string) => `/v1/projects/${encodeURIComponent(id)}/vault/operations/${operation}`
@@ -770,7 +773,7 @@ export class Client {
   /** These inputs set. With `read`, only if its own lines are still what that read. */
   /** The fields it names, over whatever they hold: the rest stay as anyone left them. */
   patchAsset(id: string, name: string, body: AssetPatch, write: Write = {}): Promise<AssetPatched> {
-    return this.write("PATCH", `${project(id)}/assets/${encodeURIComponent(name)}`, body, undefined, write)
+    return this.write("PATCH", asset(id, name), body, undefined, write)
   }
 
   deleteAsset(id: string, name: string, write: Write = {}): Promise<AssetDeleted> {
