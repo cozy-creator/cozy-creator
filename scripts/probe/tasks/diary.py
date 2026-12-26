@@ -28,7 +28,7 @@ def ask(title, words):
     """`words` sent in the chat after its last answer, as its page does it, and all that came of it."""
     before = row(CHAT); last = max((one["number"] for one in before["prefixes"]), default=0); asked = {"names": [CHAT], "on": ["local"], "question": words}
     if last: asked["pickup"] = {"take": f"<{CHAT}.{last}>", "out_frame": 0}
-    began = time.time(); page("/runs", asked); waited, sums, first, run = False, set(), None, None
+    began = time.time(); page("/runs", asked); waited, sums, first, run, quiet = False, set(), None, None, None
     while True:
         now = row(CHAT); take = (now["takes"] or [{}])[0]; summing = take.get("summing"); waited |= bool(summing)
         sums |= {one["run"] for one in [*(now.get("sums") or []), summing or {}] if one.get("run")}
@@ -40,11 +40,12 @@ def ask(title, words):
         made = max(now["prefixes"], key=lambda one: one["number"], default=None)
         wants = next((work for work in now.get("work") or [] if work.get("asks")), None)
         if wants: page(f"/assets/{CHAT}/work", {"say": "refuse", "answer": wants["answer"], "call": wants["asks"]["call"]})
-        if not now["takes"] and not now.get("work") and made and made["number"] > last: break
+        over = made and made["number"] > last and not now["takes"] and not now.get("work"); quiet = (quiet or time.time()) if over else None
+        if over and ((made.get("main") or {}).get("text") or made.get("failure") or time.time() - quiet > 3): break
         time.sleep(0.05)
     record = show(made["run"]) if made.get("run") else {}; room = (record.get("result") or {}).get("context") or {}
     one = {"title": title, "asked": began, "first": first or time.time(), "answered": time.time(), "run": made.get("run"), "waited": waited, "sums": sorted(sums), "room": room, "usage": (record.get("result") or {}).get("usage"), "times": {key: value / 1000 for key, value in record.items() if key.endswith("_at_ms") and value},
-           "summary": (made.get("summary") or {}).get("text"), "failure": made.get("failure"), "question": words[-400:], "answer": (made.get("main") or {}).get("text")}
+           "summary": next((one["summary"].get("text") for one in now["prefixes"] if one["number"] > last and one.get("summary")), None), "failure": made.get("failure"), "question": words[-400:], "answer": (made.get("main") or {}).get("text")}
     kept["questions"].append(one); keep(); say(f"{title}: {room.get('tokens')} of {room.get('target')} tokens, first word after {one['first'] - began:.1f} s{'' if first else ' (not seen, so its end)'}, {'waited for a summary' if waited else 'no wait for one'}: {(one['answer'] or json.dumps(one['failure']) or '')[:300]!r}")
     assert not one["failure"], one["failure"]; return one
 

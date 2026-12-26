@@ -34,11 +34,13 @@ def ask(project, words):
     """`words` typed into the chat, and everything it did until it had no more to do."""
     last = max((one["number"] for one in project.chat()["prefixes"]), default=0); asked = {"names": ["chat"], "on": ["local"], "question": words}
     if last: asked["pickup"] = {"take": f"<chat.{last}>", "out_frame": 0}
-    began = time.time(); call("POST", f"{project.at}/runs", asked); asks, stuck = [], began
+    began = time.time(); call("POST", f"{project.at}/runs", asked); asks, stuck, quiet = [], began, None
     while True:
         now = project.chat(); wants = next((one for one in now["work"] if one.get("asks")), None)
         if wants: asks.append(wants["asks"]); call("POST", f"{project.at}/assets/chat/work", {"say": "agree", "answer": wants["answer"], "asked": wants["asks"], "on": ["local"]}); continue
-        if not now["takes"] and not now["work"] and any(one["number"] > last for one in now["prefixes"]): break
+        made = max((one for one in now["prefixes"] if one["number"] > last), key=lambda one: one["number"], default=None); over = made and not now["takes"] and not now["work"]; quiet = (quiet or time.time()) if over else None
+        # An answer that only calls is no end, unless nothing more comes.
+        if over and ((made.get("main") or {}).get("text") or made.get("failure") or time.time() - quiet > 3): break
         if time.time() - began > 240: call("POST", f"{project.at}/cancel", {"names": ["chat"]}); stuck = None; time.sleep(2); now = project.chat(); break
         time.sleep(0.2)
     turns = [{"n": one["number"], "run": one.get("run"), "said": (one.get("main") or {}).get("text"), "failure": one.get("failure"), "calls": [{key: call.get(key) for key in ("name", "arguments", "did", "failed")} for call in (one.get("chat") or one).get("calls") or []], "raw": one} for one in sorted(now["prefixes"], key=lambda one: one["number"]) if one["number"] > last]
@@ -64,7 +66,7 @@ def shows():
     """What the functions say of both projects, for a model that isn't here to write its calls after."""
     said = {}
     for of, task in (("main", {"id": "shown"}), ("one", {"id": "shown-one", "on": "one"})):
-        project = Project(task); do = lambda name, **arguments: call("POST", f"{project.at}/functions/{name}", {"arguments": arguments})["output"]; said["functions"] = call("GET", f"{project.at}/functions")
+        project = Project(task); do = lambda what, **arguments: call("POST", f"{project.at}/functions/{what}", {"arguments": arguments})["output"]; said["functions"] = call("GET", f"{project.at}/functions")
         said[of] = {"list_boxes": do("list_boxes")} | {f"read_box {name}": do("read_box", name=name) for name in project.boxes()}
         if of == "main":
             said["list_tools"] = {kind: do("list_tools", kind=kind) for kind in ("image", "video", "audio", "text")}; tools = {row["tool"] for listed in said["list_tools"].values() for row in json.loads(listed)["tools"]}
