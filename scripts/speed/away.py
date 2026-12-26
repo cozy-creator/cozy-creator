@@ -36,7 +36,7 @@ PRETEND = r"""() => { const send = window.fetch; window.fetch = async (what, how
   if (url.endsWith('/v1/rental-skus')) return reply({ rental_skus: [{ name: 'rtx-4090', accelerator_model: 'RTX 4090', base_worker_profile: 'cuda', compute_capability: '8.9', vram_gb: 24, widths: [{ accelerator_count: 1, price_usd_micros_per_hour: 400000, container_disk_gb: 100, expected_price: { hours: 1, download_gb: 1, gpu_usd_micros: 400000, disk_usd_micros: 0, download_usd_micros: 0, total_usd_micros: 400000 } }] }] })
   if (url.endsWith('/render-quotes')) return reply({ sku: 'rtx-4090', gpus: 1, quote: { usd_micros_per_hour: 400000, disk_gb: 100, expected_hours: 1, expected_download_gb: 1, expected_total_usd_micros: 400000, agreed: { usd_micros_per_hour: 400000 } } })
   const answer = await send(what, how); if (!answer.ok || !(/\/v1\/(status|machines)$/.test(url) || /\/v1\/projects\/[^/]+(\/read)?$/.test(url))) return answer
-  const said = await answer.clone().json(); if (url.endsWith('/status')) said.signed_in = true; else if (url.endsWith('/v1/machines')) said.signed_out = []; else if ('machines' in said) said.machines = []
+  const said = await answer.clone().json(); if (url.endsWith('/status')) Object.assign(said, { signed_in: true, local_usable: false }); else if (url.endsWith('/v1/machines')) said.signed_out = []; else if ('machines' in said) said.machines = []
   return new Response(JSON.stringify(said), { status: answer.status, headers: answer.headers }) } }"""
 with sync_playwright() as pw:
     g = Page(pw, h, profile=W/f"profile-away-{tag}"); g.p.on("dialog", lambda x: (print("DIALOG", x.type, flush=True), x.accept())); g.p.add_init_script(f"({PRETEND})(); window.__rent = {json.dumps(bool(os.environ.get('RENT')))}")
