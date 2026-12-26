@@ -204,8 +204,11 @@ pub fn validate_enhanced_output(
 }
 
 /// What `prompt` says in quotation marks, a line of speech or the words on a sign, stands in `rewritten` too, whatever the marks and capitals. A
-/// prompt that is one quotation asks for nothing in it.
+/// prompt that is one quotation asks for nothing in it, and one written as JSON quotes for its form.
 pub fn keeps_quoted(prompt: &str, rewritten: &str) -> Result<(), ValidationError> {
+    if serde_json::from_str::<serde_json::Value>(prompt).is_ok_and(|json| json.is_object() || json.is_array()) {
+        return Ok(());
+    }
     let letters = |words: &str| words.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let (held, chars) = (letters(rewritten), prompt.chars().collect::<Vec<_>>());
     let mut from = 0;
@@ -520,6 +523,7 @@ mod tests {
             ("A 5\" lens beside a 7\" screen", "A lens lies beside a small screen."),
             ("The dogs' bowl isn't in the cats' room, '90s style, the kids' toys", "A bowl on a tiled floor."),
             ("She says \"hello", "She greets him."),
+            (r#"{"subject": "a red fox", "style": "watercolor"}"#, "A fox in loose washes of color."),
         ] {
             assert_eq!(lost(prompt, rewritten), None, "{prompt}");
         }

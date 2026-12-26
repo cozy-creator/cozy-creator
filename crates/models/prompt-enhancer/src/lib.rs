@@ -430,12 +430,14 @@ const ONCE_MORE: &str = "Your last answer could not be used. Answer with the fin
 fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse) -> Result<String> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
+    // What was read is told in fields of the request, and one came back as a last line: `aspect_ratio: 9:16`.
+    let own = |line: &&str| !["aspect_ratio:", "edit_mode:"].iter().any(|field| line.trim_start().starts_with(field));
     let kept = |prompt: String| keeps_quoted(&canonical.prompt, &prompt).map(|()| prompt);
     let prompt = validate_enhanced_output(canonical, answer.raw_text()).and_then(kept).map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
         return Err(unusable("enhancer returned its notes on the way to a prompt".into()));
     }
-    Ok(prompt)
+    Ok(prompt.lines().filter(own).collect::<Vec<_>>().join("\n").trim_end().to_owned())
 }
 
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
@@ -1088,6 +1090,7 @@ mod tests {
         let system = second["payload"]["system"].as_str().unwrap().strip_suffix(ONCE_MORE).expect("told what counts").trim_end().to_owned();
         second["payload"]["system"] = json!(system);
         assert_eq!((calls.len(), &second), (2, &calls[0].payload));
+        assert_eq!(ask("A red moth.\nIt rests on velvet.\naspect_ratio: 9:16").0.unwrap(), "A red moth.\nIt rests on velvet.");
         let (prompt, calls) = ask(notes);
         assert!(prompt.is_err());
         assert_eq!(calls.len(), 2);

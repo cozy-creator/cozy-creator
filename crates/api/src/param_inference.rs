@@ -216,10 +216,13 @@ fn stands_in(said: &str, written: &str) -> bool {
     !said.is_empty() && written.match_indices(&said).any(|(at, _)| whole(at))
 }
 
+/// Seconds and minutes, as the languages written in Latin letters begin them.
+const UNITS_OF_TIME: [&str; 12] = ["sec", "sek", "seg", "min", "vteř", "saniye", "dakika", "giây", "phút", "detik", "menit", "perc"];
+
 /// Whether `said` has a digit or a unit of time in it. In another script than Latin, where the units aren't known here, any words do.
 fn names_a_time(said: &str) -> bool {
     let latin = |c: char| c < '\u{250}' || ('\u{1e00}'..='\u{1eff}').contains(&c);
-    said.chars().any(|c| c.is_ascii_digit() || c.is_alphabetic() && !latin(c)) || ["sec", "sek", "seg", "min"].iter().any(|unit| said.to_lowercase().contains(unit))
+    said.chars().any(|c| c.is_ascii_digit() || c.is_alphabetic() && !latin(c)) || UNITS_OF_TIME.iter().any(|unit| said.to_lowercase().contains(unit))
 }
 
 /// What a person asked a call for, as far as it decides what may be set without their words.
@@ -907,7 +910,7 @@ mod tests {
         for (value, said) in [(15, "Eine lange Kamerafahrt"), (5, "muted"), (15, "as long as possible")] {
             assert_eq!(settle(&length, json!(value), said, said), None, "{said} says no time");
         }
-        for (value, said) in [(8, "acht Sekunden"), (8, "ocho segundos"), (8, "huit secondes"), (15, "Half a minute"), (8, "八秒"), (8, "восемь секунд")] {
+        for (value, said) in [(8, "acht Sekunden"), (8, "ocho segundos"), (8, "huit secondes"), (15, "Half a minute"), (8, "八秒"), (8, "восемь секунд"), (8, "sekiz saniye")] {
             assert_eq!(settle(&length, json!(value), said, said).unwrap().1, said);
         }
         assert_eq!(settle(&length, json!(15), "60 seconds", "60 seconds of rain").unwrap().0, json!(15.0), "the longest it makes");
