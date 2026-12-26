@@ -87,13 +87,19 @@ export function runCozy(args: string[], cwd: string, input?: string): string {
   assertSafeEnvironment()
   const env = { ...process.env }
   delete env.COZY_HOME
-  return execFileSync(COZY_BIN, args, {
-    cwd,
-    env,
-    input,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-  })
+  try {
+    return execFileSync(COZY_BIN, args, {
+      cwd,
+      env,
+      input,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+  } catch (error) {
+    // With --json it says why on stdout.
+    const { stdout, stderr } = error as { stdout?: string; stderr?: string }
+    throw new Error(`cozy ${args.join(" ")}: ${[stdout, stderr].filter(Boolean).join("\n").trim() || error}`, { cause: error })
+  }
 }
 
 export interface ScratchProjectHandle {
