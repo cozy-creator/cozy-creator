@@ -376,6 +376,39 @@ async fn plain_words_name_no_box() {
     }
 }
 
+/// What a take left on a rental that's gone is done without: a run goes on from its video, as Render does. Only a pickup asks for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_goes_on_from_a_take_whose_rental_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    make(&api, &project, json!({"name": "shot", "exact": true, "kind": "video", "fields": {}})).await;
+    let film = root.path().join("film.mp4");
+    std::fs::write(&film, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+    let video = project.folder.keep(&film).unwrap();
+    let left = format!("sha256:{}", "c".repeat(64));
+    project.folder.update_lock(|lock| {
+        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        let (number, _) = lock.joined_import("shot", "video", [("video".into(), video.clone()), ("latents".into(), left.clone())].into());
+        let made = lock.assets.values_mut().flat_map(|asset| &mut asset.versions).find(|version| version.number == number).unwrap();
+        made.tool = Some("minimax-h3/generate@0.30.0".into());
+    }).unwrap();
+    let interface = api::builtins::find("minimax-h3").unwrap().interface();
+    let clips = crate::runs::clip::Clips { dir: root.path().join("clips"), home: api.machines.hubs.home().clone() };
+    for (function, field, asked, warned) in [
+        ("generate", "/pickup/take", json!({"pickup": {"take": "<shot.1>", "out_frame": 24}}), true),
+        ("retake", "/video", json!({"video": "<shot.1>", "start_s": 0.0, "end_s": 1.0}), false),
+    ] {
+        let callable = interface.callables.iter().find(|callable| callable.name == function).unwrap();
+        let holding = super::Holding::new(api.calcifer.clone(), project.folder.dir.clone());
+        let fields = asked.as_object().unwrap().clone();
+        let (payload, files, warnings, _) = holding.bound(function, "minimax-h3", "H3", callable, fields, &clips, &[], &[]).await.unwrap();
+        let take = Value::Object(payload).pointer(field).unwrap().clone();
+        assert_eq!((&take["file"], &take["latents"]), (&json!(video), &Value::Null), "{function}");
+        assert_eq!(files.len(), 1, "{function}");
+        assert_eq!(warnings.iter().any(|said| said.contains("ended-rental")), warned, "{function}: {warnings:?}");
+    }
+}
+
 /// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).
 pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();

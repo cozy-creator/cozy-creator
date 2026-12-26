@@ -234,6 +234,15 @@ impl PickupRequest {
         CONTEXT_FRAMES.into_iter().filter(|&c| c <= self.carry_frames && c as usize <= there).max()
     }
 
+    /// Whether a take's latents carry all that its video would: the picture at the size the pickup works at, and the sound where
+    /// it's to go on. An edit that keeps its source's sound leaves none.
+    fn holds_as_much(held: &AVContext, take: Option<&MediaSource>, sound: bool) -> bool {
+        let Some(take) = take else { return true };
+        let size = take.probe_video_dimensions().and_then(|(width, height)| clip_canvas_size(width, height).ok());
+        size.is_none_or(|size| held.canvas() == Some((size.height, size.width)))
+            && (!sound || held.audio.is_some() || take.probe_video_has_audio() == Some(false))
+    }
+
     /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
     /// take's end, so a pickup before it goes on from the video's own frames there.
     fn new(
@@ -248,17 +257,21 @@ impl PickupRequest {
         let (frames, fps) = (take_video.as_ref())
             .and_then(MediaSource::video_frames)
             .unwrap_or((out_frame as usize, f64::from(H3_FPS)));
-        let continuation = latents.filter(|_| out_frame as usize >= frames).map(|source| {
-            ContinuationRequest { source, carry_frames, carry_audio }
-        });
-        if let Some(ContinuationRequest { source: MediaSource::Staged(path), .. }) = &continuation {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ModelError::InvalidInput(format!("couldn't read the take's latents: {e}"))
-            })?;
-            carry_frames = AVContext::decode_safetensors(&bytes)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?
-                .carry()
-                .head_frames();
+        let mut continuation = None;
+        if let Some(source) = latents.filter(|_| out_frame as usize >= frames) {
+            let held = match &source {
+                MediaSource::Staged(path) => {
+                    let bytes = std::fs::read(path).map_err(|e| {
+                        ModelError::InvalidInput(format!("couldn't read the take's latents: {e}"))
+                    })?;
+                    Some(AVContext::decode_safetensors(&bytes).map_err(|e| ModelError::InvalidInput(e.to_string()))?)
+                }
+                _ => None,
+            };
+            if held.as_ref().is_none_or(|held| Self::holds_as_much(held, take_video.as_ref(), carry_audio)) {
+                carry_frames = held.map_or(carry_frames, |held| held.carry().head_frames());
+                continuation = Some(ContinuationRequest { source, carry_frames, carry_audio });
+            }
         }
         let start_s = (out_frame as usize).min(frames) as f64 / fps;
         if start_s * f64::from(H3_FPS) < 1.0 {
@@ -2286,7 +2299,7 @@ mod tests {
         writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 90], 90).unwrap();
         writer.finish().unwrap();
         let context = AVContext::new(
-            Some(AVContextVideo { shape: [1, 24, 12, 2, 2], data: vec![0.0; 24 * 12 * 4] }),
+            Some(AVContextVideo { shape: [1, 24, 12, 4, 4], data: vec![0.0; 24 * 12 * 16] }),
             None,
             Rational::from_int(0),
             r#"{"model_manifest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
@@ -2308,6 +2321,21 @@ mod tests {
         let (inside, context) = pickup(&take, 72);
         assert_eq!(context, None);
         assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
+
+        // Latents of another size than the pickup works at, or without the sound the video has, aren't gone on from.
+        let context = AVContext::decode_safetensors(&std::fs::read(&latents).unwrap()).unwrap();
+        let of = |name: &str, args: &[&str]| {
+            let made = dir.path().join(name);
+            let run = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i"]).args(args).arg(&made).status();
+            assert!(run.unwrap().success());
+            MediaSource::Staged(made)
+        };
+        let silent = of("silent.mp4", &["color=s=64x64:r=24:d=2"]);
+        assert!(PickupRequest::holds_as_much(&context, Some(&silent), true));
+        assert!(!PickupRequest::holds_as_much(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"])), true));
+        let heard = of("heard.mp4", &["color=s=64x64:r=24:d=2", "-f", "lavfi", "-i", "sine=d=2"]);
+        assert!(!PickupRequest::holds_as_much(&context, Some(&heard), true));
+        assert!(PickupRequest::holds_as_much(&context, Some(&heard), false));
 
         // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
         let phone = dir.path().join("phone.mp4");
