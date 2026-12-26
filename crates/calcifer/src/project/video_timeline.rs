@@ -85,7 +85,15 @@ use super::{format, written::Written};
 use api::calcifer::project::Runs;
 use serde_json::json;
 use std::path::PathBuf;
-use strassen_media::timeline::{Kind, Plan, Prepared};
+use strassen_media::{FrameGrid, timeline::{Goes, Kind, Plan, Prepared}};
+
+/// What `function` of the built-in `package` makes in one go.
+fn goes(package: &str, function: &str) -> Option<Goes> {
+    let interface = api::builtins::find(package)?.interface();
+    let goes = interface.callables.iter().find(|callable| callable.name == function)?.goes_on.as_ref()?;
+    let grid = FrameGrid::new(goes.every, goes.offset, goes.least, goes.most);
+    Goes::new(goes.fps, grid, goes.carries)
+}
 
 /// A single approved interval. Never publish a composite containing unrendered draft spans.
 fn one(draft: &Timeline, id: &str) -> Result<(Plan, usize), Error> {
@@ -97,7 +105,9 @@ fn one(draft: &Timeline, id: &str) -> Result<(Plan, usize), Error> {
     if id != span.id || span.prompt.trim().is_empty() {
         return Err(bad("Select the current interval and describe the edit."));
     }
-    let plan = draft.plan().map_err(bad)?;
+    // An edit makes the frames a new shot makes in one go.
+    let goes = goes("_/minimax-h3", "generate").ok_or_else(|| bad("H3 isn't among this Cozy's packages."))?;
+    let plan = draft.plan(&goes).map_err(bad)?;
     let index = plan
         .windows
         .iter()

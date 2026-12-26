@@ -1,7 +1,8 @@
 //! Exercise the real decoder and filter graph around two hard cuts. Use a
 //! lossless final pass to distinguish frame selection from delivery compression.
 use super::*;
-use crate::timeline::{Source, Span, Timeline};
+use crate::FrameGrid;
+use crate::timeline::{Goes, Source, Span, Timeline};
 
 #[test]
 fn edit_on_each_side_of_protected_footage() -> Result<()> {
@@ -63,7 +64,7 @@ fn edit_on_each_side_of_protected_footage() -> Result<()> {
             })
             .into(),
     };
-    let plan = timeline.plan()?;
+    let plan = timeline.plan(&Goes { fps: 24, grid: FrameGrid::new(17, 5, 124, 362), carries: 22 })?;
     let run = plan.prepare(Some(&source))?;
     run.materialize(3, &plate)?;
     let mut results = vec![Some(insert.clone()); 5];
