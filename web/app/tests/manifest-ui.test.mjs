@@ -124,6 +124,20 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
     assert.equal(audioGroup.variants[0].id, "acme/music/compose")
   })
 
+  it("lists a tool that makes text by its own name, and never one that isn't offered", () => {
+    const text = (name, overrides) => sampleTool({ id: `acme/${name}`, package: "acme", function: name, label: name, package_title: `Acme ${name}`, makes: "text", ...overrides })
+    const chat = text("Chat", { category: "chat", fields: [{ field: "messages", type: "json", label: "Messages", role: "chat_history" }] })
+    const caption = text("Caption", { category: "text_tool", hidden_in_palette: true })
+    const haiku = text("Haiku", { category: "text_tool" })
+    const rhyme = text("Rhyme")
+    const entry = (tools) => paletteEntries(tools).find(({ key }) => key === "text_tool")
+    assert.equal(entry([chat, caption]), undefined)
+    assert.equal(entry([chat, caption, haiku]).label, "Acme Haiku")
+    assert.deepEqual([entry([haiku, rhyme]).label, entry([haiku, rhyme]).variants.length], ["Text Tools", 2])
+    // A box that holds one already can change to another, not back.
+    assert.deepEqual(modelSwitcherOptions({ kind: "text", tool: caption.id }, [chat, caption, haiku]).map(({ id }) => id), [chat.id, haiku.id])
+  })
+
   it("looks up unified Calcifer cozy/auto descriptor per kind and falls back safely offline or on older Calcifer", () => {
     const unifiedAuto = sampleTool({
       id: "cozy/auto",

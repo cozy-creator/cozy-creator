@@ -15,8 +15,8 @@ export const OPERATIONS = [
   { key: "audio", label: "Audio", makes: "audio" },
   { key: "timeline", label: "Video Timeline", makes: "video" },
   { key: "chat", label: "Chat", makes: "text" },
-  { key: "llm", label: "LLM", makes: "text" },
   { key: "text", label: "Text", makes: "text" },
+  { key: "text_tool", label: "Text Tools", makes: "text" },
 ] as const
 
 const OPERATION_KEYS = new Set<string>(OPERATIONS.map((operation) => operation.key))
@@ -51,7 +51,7 @@ export function operationOf(tool: Tool): Operation | null {
   if (tool.id === TEXT_TOOL.id) return "text"
   if (tool.hidden_in_palette || isAutoTool(tool.id) || madeHere(tool.id)) return null
   if (tool.category && OPERATION_KEYS.has(tool.category)) return tool.category as Operation
-  if (tool.makes === "text") return chatField(tool) ? "chat" : "llm"
+  if (tool.makes === "text") return chatField(tool) ? "chat" : "text_tool"
   if (tool.makes === "audio") return "audio"
   if (tool.makes === "image") return tool.role === "upscale" ? "upscale_image" : "image"
   if (tool.makes === "video") return tool.role === "upscale" ? "upscale_video" : "video"
@@ -91,14 +91,19 @@ function inGroup(tools: Tool[]): { variants: Tool[]; labels: Map<string, string>
   return { variants: keyed.map(({ tool }) => tool), labels }
 }
 
+/** Listed only while there is a tool for them. */
+const ONLY_WITH_TOOLS = new Set<Operation>(["audio", "text_tool"])
+
 /** Stable operation rows; executable choices live in the node's model control. */
 export function paletteEntries(tools: Tool[]): PaletteEntry[] {
   const available = withBuiltIns(tools)
   const operations = new Map(available.map((tool) => [tool, operationOf(tool)]))
   return OPERATIONS.flatMap((operation) => {
     const { variants, labels } = inGroup(available.filter((tool) => operations.get(tool) === operation.key))
-    if (operation.key === "audio" && !variants.length) return []
-    return [{ ...operation, tool: variants[0], variants, labels }]
+    if (ONLY_WITH_TOOLS.has(operation.key) && !variants.length) return []
+    // A single tool that makes text says its own name: nobody knows what "Text Tools" would do.
+    const label = operation.key === "text_tool" && variants.length === 1 ? (labels.get(variants[0].id) ?? operation.label) : operation.label
+    return [{ ...operation, label, tool: variants[0], variants, labels }]
   })
 }
 
@@ -121,7 +126,7 @@ export interface ModelSwitcherOption {
 /**
  * Ordered choices for the Focus/node model selector dropdown:
  * - Exposes `"Auto"` (`cozy/auto`) as the top opt-in choice on generative image, video, and audio nodes
- *   (excluding Video Timeline editors and text/LLM nodes), sourced from Calcifer's `/v1/tools` descriptor.
+ *   (excluding Video Timeline editors and text nodes), sourced from Calcifer's `/v1/tools` descriptor.
  * - Lists every fitting concrete tool for `asset.kind` underneath, sorted cleanly without duplicate `cozy/auto` rows.
  */
 export function modelSwitcherOptions(
