@@ -528,10 +528,14 @@ pub(crate) enum H3ImageSampleOutcome {
 /// FP8 KV caching. Configurable on [`H3ImageKvPolicy`] so unit tests can set `0`.
 pub(crate) const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
+/// Whether H3-Image and P-H3-Image keep the K and V of the references between steps. Off in every profile: it saved a tenth of the time, and
+/// a pale second panel shone through under a menu that was to be kept (cr-612).
+const KEEPS_KV: bool = false;
+
 /// 3-tier [`strassen::KvCache`] conditioning-video prefix caching policy for `minimax-h3-image`
 /// and `p-h3-image` (`cr-612`):
 /// - `InferenceProfile::Exact`: disabled (100% unpruned + uncached bit-exact control).
-/// - `Quality` / `Fast`: FP8 E4M3FN 3-tier `KvCache` (`Auto` VRAM → PinnedHost → Disk) caching
+/// - `Quality` / `Fast`, where [`KEEPS_KV`]: FP8 E4M3FN 3-tier `KvCache` (`Auto` VRAM → PinnedHost → Disk) caching
 ///   ONLY strictly step-invariant conditioning reference tokens `U = [text_len..text_len+cond_len)`
 ///   (constant `t = 0.999`) while keeping step-varying text `P = [0..text_len)` live, with one
 ///   mid-loop refresh at `total_steps / 2` (guarded to `< total_steps - 1`) to refresh Step-0
@@ -567,7 +571,7 @@ impl H3ImageKvPolicy {
         match profile {
             InferenceProfile::Exact => Self::disabled(),
             InferenceProfile::Quality | InferenceProfile::Fast => Self {
-                enabled: true,
+                enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
                 encrypt_disk: false,
@@ -575,7 +579,7 @@ impl H3ImageKvPolicy {
                 refresh_step: mid_refresh,
             },
             InferenceProfile::Aggressive => Self {
-                enabled: true,
+                enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
                 encrypt_disk: false,
@@ -583,7 +587,7 @@ impl H3ImageKvPolicy {
                 refresh_step: None,
             },
             _ => Self {
-                enabled: true,
+                enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
                 encrypt_disk: false,
@@ -2674,15 +2678,15 @@ mod tests {
 
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,
-        //     and `min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS` (1024).
+        //     and `min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS` (1024). No profile has the cache on.
         let pol_exact = H3ImageKvPolicy::for_profile(InferenceProfile::Exact, H3_IMAGE_STEPS);
         assert!(!pol_exact.enabled && pol_exact.refresh_step.is_none());
         let pol_qual_6 = H3ImageKvPolicy::for_profile(InferenceProfile::Quality, H3_IMAGE_STEPS);
-        assert!(pol_qual_6.enabled && pol_qual_6.refresh_step == Some(3) && pol_qual_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
+        assert!(!pol_qual_6.enabled && pol_qual_6.refresh_step == Some(3) && pol_qual_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
         let pol_fast_8 = H3ImageKvPolicy::for_profile(InferenceProfile::Fast, PH3_IMAGE_STEPS);
-        assert!(pol_fast_8.enabled && pol_fast_8.refresh_step == Some(4) && pol_fast_8.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
+        assert!(!pol_fast_8.enabled && pol_fast_8.refresh_step == Some(4) && pol_fast_8.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
         let pol_aggr_6 = H3ImageKvPolicy::for_profile(InferenceProfile::Aggressive, H3_IMAGE_STEPS);
-        assert!(pol_aggr_6.enabled && pol_aggr_6.refresh_step.is_none() && pol_aggr_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
+        assert!(!pol_aggr_6.enabled && pol_aggr_6.refresh_step.is_none() && pol_aggr_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
         assert_eq!(H3ImageKvPolicy::for_profile(InferenceProfile::Quality, 2).refresh_step, None);
 
         // 3. `KvCache` BF16 single-step Capture-vs-Reuse numerical parity (with LIVE text `p_len=1`
@@ -2977,7 +2981,7 @@ mod tests {
         };
         let uncached_h3 = run_h3_with_policy(&mut host, H3ImageKvPolicy::disabled());
         // `min_cond_tokens = 1024` with `cond_len = 2` MUST fall back bit-identically to uncached!
-        let gated_h3 = run_h3_with_policy(&mut host, H3ImageKvPolicy::for_profile(InferenceProfile::Quality, H3_IMAGE_STEPS));
+        let gated_h3 = run_h3_with_policy(&mut host, H3ImageKvPolicy { enabled: true, ..H3ImageKvPolicy::for_profile(InferenceProfile::Quality, H3_IMAGE_STEPS) });
         assert_eq!(
             uncached_h3.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             gated_h3.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
