@@ -723,7 +723,7 @@ async fn sent_rewritten(api: &Arc<Api>, project: &Project, take: &str) -> folder
             let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
             for run in runs.into_iter().filter(|run| run.status.is_none() && run.target.contains("prompt-enhancer")) {
                 if ended.insert(run.number) {
-                    rewrite_ends(api, &store, &run, Ok(json!({"text": REWRITTEN})));
+                    rewrite_ends(api, &store, &run, Ok(json!({"prompt": REWRITTEN})));
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -801,7 +801,7 @@ fn takes_are_numbered_in_the_order_asked() {
 fn a_take_that_is_ready_waits_for_no_rewrite() {
     deep(async {
         for (end, words) in [
-            (Some(Ok(json!({"text": REWRITTEN}))), Some(REWRITTEN)),
+            (Some(Ok(json!({"prompt": REWRITTEN}))), Some(REWRITTEN)),
             (Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))), Some(WORDS)),
             (None, None),
         ] {
