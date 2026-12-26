@@ -10,7 +10,7 @@ v = W/"clips"
 if not v.exists():
     v.mkdir()
     for i in range(6): subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"mandelbrot=s=1920x1080:r=24:start_scale={0.6+i*0.3}", "-t", "5", "-vf", f"hue=h={i*60},noise=alls=3:allf=t", "-c:v", "libx264", "-preset", "fast", "-b:v", "16M", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(v/f"{i}.mp4")], check=True)
-    h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({"shots": {"kind": "video", "takes": [{"file": str(v/f"{i}.mp4")} for i in range(6)]}, **{f"draft_{p}": {"kind": "image", "flux.3-klein/image": {"prompt": f"a studio portrait for {p}"}} for p in ("base", "mine", "quick", "base2", "mine2")}})); time.sleep(12)
+    h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({"shots": {"kind": "video", "takes": [{"file": str(v/f"{i}.mp4")} for i in range(6)]}, **{f"draft_{p}": {"kind": "image", "flux.3-klein/image": {"prompt": f"a studio portrait for {p}"}} for p in ("base", "mine", "old", "base2", "mine2", "old2")}})); time.sleep(12)
 with sync_playwright() as pw:
     g = Page(pw, h, profile=W/f"profile-{tag}")
     def dbl(name): at = g.at(name); g.p.mouse.dblclick(at["x"], at["y"])
@@ -32,7 +32,7 @@ with sync_playwright() as pw:
         for k in keys: g.p.keyboard.press(k); g.p.wait_for_timeout(apart)
         g.wait(3000); w = g.js("() => { const s = window.__steps; window.__steps = null; return s }"); ids = {}
         out = [f"key {i+1}: " + (", ".join(f"{ids.setdefault(x.rsplit(' ', 1)[0] if 'first' not in x else x[:-12], len(ids))} {x.split(' ', 1)[1]} {t - k:.0f} ms" for t, x in w["seen"][1:] if k <= t < (w["keys"][i+1] if i + 1 < len(w["keys"]) else 1e12)) or "nothing new") for i, k in enumerate(w["keys"])]
-        print(f"STEPS {tag} {what}: " + " | ".join(out), flush=True)
+        print(f"STEPS {tag} {what}: " + " | ".join(out), flush=True); return out
     def videos():
         dbl("shots"); g.until(f"{V}?.readyState >= 2", 15000); g.wait(5000); g.shot(f"{tag}-video-open")
         def go(name, key, after=3500):
@@ -90,12 +90,32 @@ with sync_playwright() as pw:
         asked = [r["u"].split("?")[0][-70:] for r in g.reqs[n:] if "/models/" in r["u"]]; print("    details asked", len(asked), "for", len(set(asked)))
         words = g.js("() => window.__i().textOf ? null : document.querySelector('.focus-viewport [contenteditable]')?.innerText"); get = lambda: json.dumps(json.loads(h.cozy("get", me, "--json", cwd=small).stdout or "{}")); one = get(); check("the LoRAs are on the card at Calcifer", one.count('"ref"') >= 2, one.count('"ref"')); print("    prompt grew by", len(words or "") - len(f"a studio portrait for {tag}"))
         esc(); g.p.mouse.click(1500, 900); g.p.keyboard.press("Control+z"); g.wait(2500); two = get(); check("one Undo takes the last LoRA off, its words with it", two.count('"ref"') == one.count('"ref"') - 1 and len(two) < len(one), one.count('"ref"'), two.count('"ref"'))
+    def landed():
+        """A take that comes from elsewhere while its card is open: a step to it shows its first frame at once too."""
+        new = v/f"new-{tag}.mp4"; subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"mandelbrot=s=1920x1080:r=24:start_scale={1.1 + sum(map(ord, tag)) % 40 / 100}", "-t", "3", "-vf", f"hue=h={sum(map(ord, tag)) % 360},noise=alls=3:allf=t", "-c:v", "libx264", "-preset", "fast", "-b:v", "16M", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(new)], check=True)
+        count = lambda: g.js("() => document.querySelectorAll('.take[data-take]').length"); dbl("shots"); g.until(f"{V}?.readyState >= 2", 15000); rail(0); g.wait(5000); many = count()
+        o = h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({"shots": {"takes": [{"file": str(new)}]}})); print("a take from elsewhere", o.returncode, o.stderr[-200:]); g.until(f"document.querySelectorAll('.take[data-take]').length > {many}", 30000); g.wait(5000); check("it's in the list", count() == many + 1, many, count())
+        out = steps("a take that landed", ["ArrowRight"], 2500); check("a step to a take that landed beside the open one shows its first frame at once", "first frame" in out[0] and "empty" not in out[0], out); g.shot(f"{tag}-landed"); esc()
+    def early():
+        """A LoRA picked and its card closed before its model's card has come: its word comes all the same."""
+        me = f"early_{tag}"; h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({me: {"kind": "image", "flux.3-klein/image": {"prompt": "a quiet harbour"}}})); g.p.reload(); g.ready(); g.wait(2500); g.casting(); g.p.keyboard.press("f"); g.wait(2000)
+        dbl(me); g.wait(2500); g.p.locator("button[aria-label^='Models and LoRAs']").first.click(timeout=8000); g.wait(2500); g.p.locator(".model-picker button", has_text="Full model").first.click(timeout=8000); g.wait(1500); g.p.locator(".model-picker-tabs button", has_text="LoRAs").first.click(timeout=8000); g.wait(6000)
+        late = []; url = lambda u: "/models/" in u; g.p.route(url, late.append); g.p.locator(".model-picker-lora-option").first.click(timeout=8000); g.wait(400); esc(); closed = not g.js("() => !!document.querySelector('.focus-viewport')")
+        print("    held back", len(late)); g.p.unroute(url)
+        for one in late:
+            try: one.continue_()
+            except Exception as e: print("    gone already", type(e).__name__)
+        g.wait(6000); got = h.cozy("get", me, "--json", cwd=small).stdout; check("a LoRA picked and its card closed at once: it's on, and its word comes", closed and bool(late) and '"ref"' in got and "a quiet harbour" in got and '"a quiet harbour"' not in got, closed, len(late), [l for l in got.splitlines() if "harbour" in l][:2])
+    def restarted():
+        """Calcifer starts anew while another project is on the screen: the pictures of this one are asked for again, as it may have been locked."""
+        g.p.locator(".ptab", has_text="small").first.click(); g.wait(4000); subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--json").returncode); o = h.cozy("vault", "unlock", "--passphrase-file", W/"film.pass", cwd=film); print("unlock", o.returncode, o.stderr[-200:]); g.wait(8000)
+        n = len(g.reqs); g.p.locator(".ptab", has_text="film").first.click(); g.wait(8000); again = [r for r in g.reqs[n:] if "/thumbs/" in r["u"] and r.get("status") == 200]; g.shot(f"{tag}-restarted"); check("after a restart its pictures are asked for again", len(again) > 40, len(again))
     def locked():
         def held(): return g.js("async () => ({ caches: await caches.keys(), idb: (await indexedDB.databases()).map((d) => d.name), local: Object.entries({ ...localStorage }).filter(([k, v]) => v.length > 20000).map(([k]) => k) })")
         k = held(); check("the browser's own stores hold no pictures", not k["caches"] and not k["idb"] and not k["local"], k); disk = [(p.name, p.stat().st_size) for p in (W/f"profile-{tag}").rglob("*") if "blob_storage" in str(p) and p.is_file()]; check("nor do its files on the disk", not disk, disk[:4])
         n = len(g.reqs); o = h.cozy("lock", cwd=film); g.wait(3000); g.shot(f"{tag}-locked"); check("locked, the page shows nothing of it", o.returncode == 0 and "hero" not in g.js("() => document.body.innerText"))
         o = h.cozy("vault", "unlock", "--passphrase-file", W/"film.pass", cwd=film); print("unlock", o.returncode); g.wait(6000); again = [r for r in g.reqs[n:] if "/thumbs/" in r["u"] and r.get("status") == 200]; print("pictures asked for after the unlock", len(again)); check("unlocked, its pictures are asked for again: none was kept through the lock", len(again) > 20 or tag.startswith("base"), len(again)); g.shot(f"{tag}-unlocked")
-    g.open(small); g.wait(2500); g.p.keyboard.press("f"); g.wait(1200); g.casting(); part(videos); part(lora)
+    g.open(small); g.wait(2500); g.p.keyboard.press("f"); g.wait(1200); g.casting(); part(videos); part(landed); part(lora); part(early)
     g.open(film); g.wait(2500); g.p.keyboard.press("f"); g.wait(2500); g.casting()
-    for f in (far, pictures, tabs, assets, away, *(() if PLAIN else (locked,))): part(f)
+    for f in (far, pictures, tabs, assets, away, *(() if PLAIN else (locked, restarted))): part(f)
     bad = [(r["u"][:90], r["status"]) for r in g.reqs if r.get("status", 0) >= 500]; print("5xx", bad); print("console", g.bad[:12]); print("FAILS", tag, len(FAILS), FAILS, flush=True); g.close()
