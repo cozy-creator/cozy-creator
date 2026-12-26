@@ -36,6 +36,15 @@ pub struct Segment {
 pub struct Divided {
     pub same: Same,
     pub segments: Vec<Segment>,
+    /// What the person should know of these words, in sentences.
+    pub warnings: Vec<String>,
+}
+
+/// What the language model writes of it.
+#[derive(Deserialize)]
+struct Reply {
+    same: Same,
+    segments: Vec<Segment>,
 }
 
 /// What can be wrong with an answer that has the right form: told to the language model when it's asked again, and to the person if it stays.
@@ -87,8 +96,9 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
 /// The reply, and what's wrong with it.
 pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String]) -> std::result::Result<(Divided, Vec<&'static str>), String> {
     let text = api::think::strip_think_blocks(raw);
-    let mut divided: Divided = serde_json::from_str(api::param_inference::strip_markdown_fence(&text))
+    let Reply { same, segments } = serde_json::from_str(api::param_inference::strip_markdown_fence(&text))
         .map_err(|_| "the language model's reply isn't the form it was asked for".to_owned())?;
+    let mut divided = Divided { same, segments, warnings: vec![] };
     if divided.segments.len() != count {
         return Err(format!("the language model wrote {} segments, not {count}", divided.segments.len()));
     }

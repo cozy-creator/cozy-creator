@@ -483,9 +483,10 @@ pub mod ops {
                 break;
             }
         }
-        let Some((divided, wrong)) = best else { return Err(refused(&unread)) };
-        for wrong in wrong {
-            req.warn("prompt", format!("In the description as it's divided, {wrong}."));
+        let Some((mut divided, wrong)) = best else { return Err(refused(&unread)) };
+        divided.warnings = wrong.into_iter().map(|wrong| format!("In the description as it's divided, {wrong}.")).collect();
+        for warning in &divided.warnings {
+            req.warn("prompt", warning);
         }
         Ok(divided)
     }
