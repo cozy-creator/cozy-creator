@@ -7,7 +7,7 @@ use super::*;
 use crate::author::{CheckpointWeightStore, compile_plan_for};
 use crate::exec::cuda_backend::cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK;
 use crate::exec::expert_slots::{HEADER, SlotLayers};
-use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, mixture, noise};
+use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, graph_of, mixture, mixture_of, noise};
 
 thread_local! {
     /// After how many more copies a run stops, just before the next one: the table is changed by then.
@@ -85,6 +85,37 @@ fn slots_give_the_same(engine: &Arc<Engine>, slots: usize) {
     assert_eq!(picked as usize, picks);
     let least = if slots == SLOTS { 100 } else { slots as u32 };
     assert!(copied >= least && copied < picked, "{copied} copied of {picked}");
+}
+
+/// Few tokens go through ggml's matrix-vector kernel in the router, nine through cuBLASLt.
+#[test]
+fn a_router_of_either_type_picks_for_few_tokens_what_it_picks_for_many() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("a_router_of_either_type_picks_for_few_tokens_what_it_picks_for_many") else { return };
+    const WIDE: usize = 1024;
+    for router in [WeightEncoding::F32, WeightEncoding::Bf16] {
+        let (store, mut seed) = (mixture_of(WIDE, router), 31);
+        let mut be = backend(&engine, &store, true);
+        let mut run = |tokens: usize, x: &[u16]| -> Vec<f32> {
+            let g = graph_of(&store, tokens, WIDE, DType::Bf16);
+            let plan = compile_plan_for(&g, &be, &budget()).unwrap().plans.remove(0);
+            let x = x[..tokens * WIDE].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let out = be.execute_plan_with_graph_capture(&g, &plan, &BTreeMap::from([(g.inputs[0], x)])).unwrap();
+            let bytes = &out.outputs[&g.outputs[0]];
+            bytes.chunks_exact(2).map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()
+        };
+        for step in 0..4 {
+            let x: Vec<u16> =
+                (0..9 * WIDE).map(|_| f32_to_bf16_bits((noise(&mut seed) % 2001) as f32 / 1000.0 - 1.0)).collect();
+            let many = run(9, &x);
+            let largest = many.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(largest > 0.0);
+            for tokens in [1, 3, 7] {
+                let off = run(tokens, &x).iter().zip(&many).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(off <= largest * 0.03, "{router:?} router, {tokens} tokens, step {step}: {off} of {largest}");
+            }
+        }
+    }
 }
 
 /// Fails without the emptying in `begin_run`.

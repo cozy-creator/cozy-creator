@@ -1,5 +1,5 @@
 import { type QueryClient, queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
-import { type FormEvent, lazy, Suspense, useEffect, useRef, useState } from "react"
+import { type FormEvent, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react"
 import { ApiError, type Client, type VaultAsk, type VaultProgress, type VaultStatus } from "../api/client"
 import { useConnection } from "../app/Connection"
 import { CopyButton } from "../ui/Copyable"
@@ -340,6 +340,6 @@ export function VaultBody({ id }: { id: string }) {
   )
 }
 
-export function ProjectLocked({ id }: { id: string }) {
-  return <main className="gate"><section style={{ maxWidth: 520, width: "100%", textAlign: "left" }}><h1>Encrypted project</h1><VaultBody key={id} id={id} /></section></main>
+export function ProjectLocked({ id, children }: { id: string; children?: ReactNode }) {
+  return <main className="gate"><section style={{ maxWidth: 520, width: "100%", textAlign: "left" }}><h1>Encrypted project</h1>{children}<VaultBody key={id} id={id} /></section></main>
 }
