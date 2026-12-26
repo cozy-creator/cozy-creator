@@ -6,6 +6,11 @@ def held(): return subprocess.run(f"du -sm {W}/home | cut -f1", shell=True, capt
 def said(*args): o = h.cozy(*args, cwd=proj); return (o.stdout + o.stderr)[:1800].replace("\n", " | ")
 with sync_playwright() as pw:
     g = Page(pw, h); g.open(proj); g.wait(2500)
+    def heard(r):
+        if "enhance" not in r.url: return
+        try: print("ENHANCE", r.request.method, r.url.split("/v1")[-1], r.request.post_data, "->", r.status, r.text()[:500], flush=True)
+        except Exception as e: print("ENHANCE", r.url, r.status, "no body:", str(e)[:100], flush=True)
+    g.p.on("response", heard); g.p.on("request", lambda r: "enhance" in r.url and print("ENHANCE asked", r.url.split("/v1")[-1], r.post_data, flush=True)); g.p.on("requestfailed", lambda r: "enhance" in r.url and print("ENHANCE given up", r.url.split("/v1")[-1], r.failure, flush=True))
     def watch(what, seconds=40):
         for i in range(seconds // 5): g.wait(5000); print("MB", what, 5 * (i + 1), "s", held(), flush=True)
         g.shot("what-" + what); print("AFTER", what, "runs:", said("run", "ls"), "|| page:", [l for l in g.js("() => document.body.innerText").splitlines() if any(w in l for w in ("GPU", "ownload", "GB", "aiting", "nstall"))][:12], flush=True)
