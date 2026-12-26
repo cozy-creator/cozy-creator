@@ -810,17 +810,17 @@ pub fn preserve_unchanged_rgba8_masked(
 /// Puts the original back into its place on a picture painted around it (cr-629). `canvas` holds the source at its place, `mask` is 255 on
 /// the added sides. The whole painted picture first gets the original's colour: mean and spread of each channel, measured where both exist.
 /// What still differs along the source's edge runs out over the added sides, so that no step shows. Without `paste` the colour is all.
-/// Pixels of the original that aren't opaque stay as painted.
-pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8], paste: bool) -> Result<()> {
+/// Pixels of the original that aren't opaque stay as painted. `N`: the painted picture's channels, 3 or 4.
+pub fn paste_original<const N: usize>(painted: &mut [u8], canvas: &SourceImage, mask: &[u8], paste: bool) -> Result<()> {
     const BLOCK: usize = 32;
     const SOFT_EDGE: usize = 16;
     /// A larger difference is another shape, not another colour.
     const COLOUR: f32 = 24.0;
     validate_source_image(canvas)?;
     let (width, height, channels) = (canvas.width, canvas.height, canvas.channels);
-    if mask.len() != width * height || painted.len() != mask.len() * 4 {
+    if mask.len() != width * height || !matches!(N, 3 | 4) || painted.len() != mask.len() * N {
         return Err(MediaError::Geometry(format!(
-            "paste_original: {width}x{height} canvas, {} mask and {} RGBA bytes",
+            "paste_original: {width}x{height} canvas, {} mask and {} bytes of {N} channels",
             mask.len(),
             painted.len()
         )));
@@ -841,7 +841,7 @@ pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8
         let Some(o) = original(i) else { continue };
         count += 1.0;
         for c in 0..3 {
-            let (p, o) = (f64::from(painted[i * 4 + c]), f64::from(o[c]));
+            let (p, o) = (f64::from(painted[i * N + c]), f64::from(o[c]));
             for (sum, v) in sums[c].iter_mut().zip([p, p * p, o, o * o]) {
                 *sum += v;
             }
@@ -855,7 +855,7 @@ pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8
         let gain = ((oo - o * o + 1.0) / (pp - p * p + 1.0)).max(0.0).sqrt().clamp(0.8, 1.25);
         std::array::from_fn(|v| (gain * (v as f64 - p) + o).round().clamp(0.0, 255.0) as u8)
     });
-    for px in painted.as_chunks_mut::<4>().0 {
+    for px in painted.as_chunks_mut::<N>().0 {
         for c in 0..3 {
             px[c] = tables[c][usize::from(px[c])];
         }
@@ -870,7 +870,7 @@ pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8
         let i = y * width + x;
         let Some(o) = original(i) else { continue };
         for c in 0..3 {
-            let d = o[c] - f32::from(painted[i * 4 + c]);
+            let d = o[c] - f32::from(painted[i * N + c]);
             if d.abs() < COLOUR {
                 let sum = &mut left[(y - y0) / BLOCK * cols + (x - x0) / BLOCK][c];
                 *sum = (sum.0 + d, sum.1 + 1.0);
@@ -899,10 +899,12 @@ pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8
         let (out_y, in_y) = (beyond(y, y0, y1, height), (y0..y1).contains(&y));
         for x in 0..width {
             let i = y * width + x;
-            let px = &mut painted[i * 4..i * 4 + 4];
+            let px = &mut painted[i * N..i * N + N];
             let source = if in_y && (x0..x1).contains(&x) { original(i) } else { None };
             let keep = if source.is_some() { depth(x, x0, x1, width).min(depth(y, y0, y1, height)) } else { 0.0 };
-            px[3] = (f32::from(px[3]) + keep * f32::from(255 - px[3])).round() as u8;
+            if let Some(alpha) = px.get_mut(3) {
+                *alpha = (f32::from(*alpha) + keep * f32::from(255 - *alpha)).round() as u8;
+            }
             if keep >= 1.0 {
                 px[..3].copy_from_slice(&canvas.pixels[i * channels..][..3]);
                 continue;
@@ -1743,8 +1745,8 @@ mod tests {
             (sum / (3 * h) as f32).abs()
         };
         let mut coloured = painted.clone();
-        paste_original_rgba8(&mut coloured, &canvas, &mask, false).unwrap();
-        paste_original_rgba8(&mut painted, &canvas, &mask, true).unwrap();
+        paste_original::<4>(&mut coloured, &canvas, &mask, false).unwrap();
+        paste_original::<4>(&mut painted, &canvas, &mask, true).unwrap();
         for y in 0..h {
             for x in x0 + 16..x1 - 16 {
                 assert_eq!(painted[(y * w + x) * 4..][..3], canvas.pixels[(y * w + x) * 3..][..3], "{x},{y}");

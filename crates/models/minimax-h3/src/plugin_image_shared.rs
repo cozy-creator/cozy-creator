@@ -18,9 +18,7 @@ use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
     build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8, overlap_patches, prepare_edit_frame_with_options,
 };
-use strassen_media::edit_preserve::{
-    KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
-};
+use strassen_media::edit_preserve::{SourceImage, paste_original};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, flow_outpaint_tables, outpaint_early_clamp_steps, prepare_flow_outpaint_from_host,
@@ -167,11 +165,12 @@ pub(crate) fn validate_even_latent_grid(
     Ok((lat_h, lat_w))
 }
 
+/// The original on its canvas, where the picture is `extended` around it: it goes back at the end (`paste_original`).
 pub(crate) fn build_edit_preserve_source(
-    paste_allowed: bool,
+    extended: bool,
     ref_decoded: &[(u32, u32, Vec<u8>)],
 ) -> AuthorResult<Option<SourceImage>> {
-    if !paste_allowed {
+    if !extended {
         return Ok(None);
     }
     ref_decoded
@@ -1805,6 +1804,8 @@ pub(crate) async fn decode_and_finish_h3_image(
     latent: &[f32],
     raw_edit_source: Option<&SourceImage>,
     outpaint_mask: Option<&[u8]>,
+    // Whether the original's pixels go back, or only its colour.
+    paste: bool,
     spec: &H3ImageDecodeSpec<'_>,
 ) -> AuthorResult<Image> {
     req.stage("decoding");
@@ -1832,15 +1833,10 @@ pub(crate) async fn decode_and_finish_h3_image(
     .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
-    let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
-        preserve_unchanged_rgb8_masked(
-            src, Some(mask), &chunk.data, out_w as usize, out_h as usize, &KeepUnchangedConfig::default(),
-        )
-        .map_err(|e| invalid_op("preserve_unchanged_rgb8_masked", e))?
-        .0
-    } else {
-        chunk.data
-    };
+    let mut rgb = chunk.data;
+    if let (Some(canvas), Some(mask)) = (raw_edit_source, outpaint_mask) {
+        paste_original::<3>(&mut rgb, canvas, mask, paste).map_err(|e| invalid_op("paste_original", e))?;
+    }
     if req.tap_enabled() {
         let sample: Vec<f32> = rgb.iter().take(4096).map(|&b| f32::from(b) / 255.0).collect();
         req.tap_host_f32(spec.output_tap_name, None, vec![out_h as usize, out_w as usize, 3], &sample);

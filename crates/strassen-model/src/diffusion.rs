@@ -1138,7 +1138,7 @@ where
         let framed = prepare_conditioned_edit_frame_rgba_with_fill(
             rgba, src_dims, canvas_dims, cond_dims, &ef, policy.allow_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
         )?;
-        // A model that locks the latents takes the original's colour from it at any size (`paste_original_rgba8`).
+        // A model that locks the latents takes the original's colour from it at any size (`paste_original`).
         let edit_source = framed.edit_source.filter(|_| {
             policy.outpaint_blend == OutpaintBlendMode::LatentEarly
                 || outpaint_paste_allowed(framed.outpaint_mask.as_deref(), &ef, src_dims.0, src_dims.1, canvas_dims.0, canvas_dims.1)

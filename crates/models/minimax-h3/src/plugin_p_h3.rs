@@ -458,7 +458,6 @@ async fn run_ph3_entrypoint<'r>(
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let (target_width, target_height) =
             resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
-        let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
         let H3EditFrame { mask: outpaint_mask, patches, source } = if norm.upscale {
             H3EditFrame::default()
         } else {
@@ -468,14 +467,7 @@ async fn run_ph3_entrypoint<'r>(
                 interior_preserve,
             )?
         };
-        let paste_allowed = interior_preserve
-            && match (norm.edit_frame, picture1_dims) {
-                (Some(frame), Some((w, h))) if !norm.upscale => {
-                    outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, target_width, target_height)
-                }
-                _ => false,
-            };
-        let raw_edit_source = build_edit_preserve_source(paste_allowed, &ref_decoded)?;
+        let raw_edit_source = build_edit_preserve_source(interior_preserve && outpaint_mask.is_some(), &ref_decoded)?;
         req.check_cancelled()?;
 
         let (target_lat_h, target_lat_w) = validate_even_latent_grid(target_width, target_height, ratio, "p_h3_image")?;
@@ -744,6 +736,9 @@ async fn run_ph3_entrypoint<'r>(
         &latent_5d,
         raw_edit_source.as_ref(),
         outpaint_mask.as_deref(),
+        norm.edit_frame.zip(layout.references.first()).is_some_and(|(frame, first)| {
+            outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, first.src_width, first.src_height, target_width, target_height)
+        }),
         &H3ImageDecodeSpec {
             dec_cfg: &meta.dec_cfg,
             vae_decoder_dtype: meta.vae_decoder_dtype,

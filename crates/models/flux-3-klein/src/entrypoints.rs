@@ -25,7 +25,7 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
     is_pure_outpaint, outpaint_paste_allowed, patch_places, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::edit_preserve::{SourceImage, paste_original};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
@@ -1851,7 +1851,7 @@ async fn run_klein_entrypoint<'r>(
         let paste = outpaint_paste_allowed(
             Some(mask), frame, source.src_width, source.src_height, layout.width, layout.height,
         );
-        paste_original_rgba8(&mut rgba_full, canvas, mask, paste).map_err(|e| AuthorError::InvalidOp {
+        paste_original::<4>(&mut rgba_full, canvas, mask, paste).map_err(|e| AuthorError::InvalidOp {
             op: "flux3_klein::paste_original".into(),
             detail: e.to_string(),
         })?;
@@ -2816,7 +2816,7 @@ mod tests {
         assert!(dec4.len() == 8 * 8 * 4 && dec4.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
         let edit_src = SourceImage::rgba8(8, 8, rgba_half_alpha).unwrap();
         let mut pasted = dec4;
-        paste_original_rgba8(&mut pasted, &edit_src, &[0u8; 8 * 8], true).unwrap();
+        paste_original::<4>(&mut pasted, &edit_src, &[0u8; 8 * 8], true).unwrap();
         for (i, px) in pasted.chunks_exact(4).enumerate() {
             assert_eq!(px, [240, 20, 20, if i % 8 < 4 { 255 } else { 64 }]);
         }

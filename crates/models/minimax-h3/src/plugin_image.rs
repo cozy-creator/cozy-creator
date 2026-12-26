@@ -364,13 +364,6 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             (None, H3EditFrame::default())
         };
         let H3EditFrame { mask: outpaint_mask, patches: outpaint_overlap_tok_rect, source } = framed;
-        let paste_allowed = interior_preserve
-            && match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
-                (Some(frame), Some((w, h)), Some((tw, th))) => {
-                    outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
-                }
-                _ => false,
-            };
 
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
@@ -400,10 +393,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             && ref_vae_resized
                 .first()
                 .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
-        let raw_edit_source = build_edit_preserve_source(
-            paste_allowed && (H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste || !can_latent_blend),
-            &ref_decoded,
-        )?;
+        let raw_edit_source = build_edit_preserve_source(interior_preserve && outpaint_mask.is_some(), &ref_decoded)?;
         let (target_lat_h, target_lat_w) =
             validate_even_latent_grid(target_width, target_height, ratio, "minimax_h3_image::generate")?;
 
@@ -666,6 +656,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         &latent_4d,
         raw_edit_source.as_ref(),
         outpaint_mask.as_deref(),
+        norm.edit_frame.zip(layout.references.first()).is_some_and(|(frame, first)| {
+            outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, first.src_width, first.src_height, target_width, target_height)
+        }),
         &H3ImageDecodeSpec {
             dec_cfg: &cfg.vae_decoder,
             vae_decoder_dtype: meta.vae_decoder_dtype,
