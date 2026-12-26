@@ -398,10 +398,9 @@ pub(crate) fn register(
     }
 }
 
-/// Closes what a project had open in a folder it isn't in any more, on a thread of its own: that drive may never answer.
+/// Closes what a project had open in a folder it isn't in any more, on a thread of its own: that drive may never answer, not even as a lock
+/// there is let go of.
 fn closes(scope: Arc<Verified>) {
-    // On the same drive, its records in the new place are these.
-    if let Some(records) = scope.records.get() { records.leave(); }
     let _ = std::thread::Builder::new().name("project-closes".into()).spawn(move || drop(scope));
 }
 
@@ -940,10 +939,11 @@ pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
 pub(crate) mod tests {
     use super::*;
 
-    fn opened_in(dir: &std::path::Path) -> LocalPrivateStorage {
+    fn opened_in(dir: &std::path::Path) -> LocalPrivateStorage { opened_as(dir, false) }
+    fn opened_as(dir: &std::path::Path, ordinary: bool) -> LocalPrivateStorage {
         let was = platform::durable::canonical(dir).unwrap().join("was");
         fs::create_dir(&was).unwrap();
-        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: was.clone(), ordinary: false };
+        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: was.clone(), ordinary };
         let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
         fs::write(was.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
         register(&storage, &marker.token, "actor").unwrap();
@@ -1003,7 +1003,7 @@ pub(crate) mod tests {
     #[test]
     fn a_moved_projects_records_are_kept_where_it_is_now() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = opened_in(dir.path());
+        let storage = opened_as(dir.path(), true);
         records(&storage).unwrap().keep().unwrap();
         let _open = VERIFIED.lock().unwrap().get(&storage.project_id).cloned();
         let now = storage.view_root.with_file_name("now");

@@ -128,14 +128,6 @@ impl Records {
         }
     }
 
-    /// The project isn't in this folder any more: others may write here again, though this closes later. Not waited for: whoever is at
-    /// it may wait for a drive that never answers.
-    pub(crate) fn leave(&self) {
-        if let Some(Err(error)) = self.connection.try_lock().ok().and_then(|open| open.as_ref().map(sealed::let_go)) {
-            tracing::warn!("a moved project's records are still kept where it was: {}", crate::private_io::kind(&failed(error)));
-        }
-    }
-
     /// How many units kept the project so far.
     pub(crate) fn turn(&self) -> u64 {
         self.users().1
