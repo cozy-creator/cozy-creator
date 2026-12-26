@@ -3919,7 +3919,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             (true, true) => ItemStatus::Completed,
             (true, false) => ItemStatus::Incomplete,
         };
-        let stays = stays.iter().any(|entry| entry == "*" || entry == &name);
+        // Of no use to a person, like what stays, though it comes here for the run's next go.
+        let stays = name == api::calcifer::goes::LATENTS || stays.iter().any(|entry| entry == "*" || entry == &name);
         let label = sql_text(r, 6, &output_context(row.id.as_str(), &name, index, rev, "label"))?;
         let export_error = sql_optional_text(r, 9, &output_context(row.id.as_str(), &name, index, rev, "export_error"))?;
         let sha256: Option<api::ids::Digest> = (status == ItemStatus::Completed && checkpoint.is_none())

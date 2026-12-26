@@ -3850,12 +3850,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             (digest, snapshot, None)
         }
         (None, None) => {
-            let length = |tool: &str| {
-                let (_, _, function, interface) = vlm_routes::resolve_tool_interface(&api, tool)?;
-                interface.callables.into_iter().find(|callable| callable.name == function)?.goes_on.map(|goes| goes.length)
-            };
             for name in asked.names.iter().filter(|_| asked.pickup.is_none()) {
-                if let Ok(held) = written.get_mut(name) { video_timeline::shoot(held, length).map_err(Refusal)?; }
+                if let Ok(held) = written.get_mut(name) { video_timeline::shoot(&api, held).map_err(Refusal)?; }
             }
             let (digest, snapshot) = written.snapshot();
             (digest, snapshot, None)
@@ -4928,6 +4924,10 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         Err(e) => return Err(Unquotable::Not(format!("{with}: {}", e.message))),
     };
     let request = asked.and_then(|(asking, name)| asking.request(name, &package, &renderer.function));
+    // One of several goes is quoted by its first.
+    let several = package.callable(&renderer.function).zip(request.as_ref().and_then(Value::as_object)).and_then(|(callable, whole)| crate::runs::goes::of(&callable, whole, &[], false));
+    let goes = several.as_ref().map_or(1, |goes| goes.count() as u32);
+    let request = several.map(|goes| Value::Object(goes.go(false).0)).or(request);
     let models = crate::stages::stage("models", fit::checkpoints(&api, hub, &package, &renderer.function, &made, request.as_ref())).await;
     // Its size and cost as its function's estimate reads its render's request (cl-1286); its made fields guessed where none is known.
     let cost = match request.as_ref() {
@@ -4939,7 +4939,6 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         }
         None => None,
     };
-    let goes = package.callable(&renderer.function).map_or(1, |callable| crate::runs::goes::count(&callable, request.as_ref().and_then(Value::as_object).unwrap_or(&made)));
     let size = match cost.as_ref().filter(|cost| cost.sized()) {
         Some(cost) => cost.size.clone(),
         None => v1::JobSize::of(&Value::Object(made)),
@@ -4973,10 +4972,15 @@ pub(super) struct Asking {
 }
 
 impl Asking {
-    /// `folder` as it stands. None: it can't be read.
-    pub(super) fn of(folder: &Folder) -> Option<Self> {
-        let doc = Doc::load(folder).ok()?;
+    /// `folder` as it stands, each box as a render of it would be asked. None: it can't be read.
+    pub(super) fn of(api: &Api, folder: &Folder) -> Option<Self> {
         let lock = folder.lock().ok()?;
+        let mut written = folder.written().ok()?;
+        for held in &mut written.boxes {
+            // A timeline that can't be rendered yet leaves its box as it is.
+            let _ = video_timeline::shoot(api, held);
+        }
+        let doc = Doc::of(folder, &written, &lock).ok()?;
         let stand = doc.stand(&lock);
         Some(Self { doc, lock, stand })
     }

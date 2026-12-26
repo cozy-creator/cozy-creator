@@ -1424,6 +1424,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
         notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
+        // Its length, time and price are the whole shot's (`placement::Job::goes`).
+        let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
+        let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
+        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
     // for it, go where named, warned.
@@ -2750,7 +2754,7 @@ pub(crate) mod tests {
                     _ => {}
                 }
                 let ended = run_that(&api, &id, "ends with its film here", |row| {
-                    row.id == run && row.state == State::Settled && api.calcifer.record(row).unwrap().output.iter().all(|output| output.stays || output.path.is_some())
+                    row.id == run && row.state == State::Settled && api.calcifer.record(row).unwrap().output.iter().all(|output| output.name == "latents" || output.path.is_some())
                 }).await;
                 let ended = api.calcifer.record(&ended).unwrap();
                 assert_eq!(ended.status, ::api::calcifer::Status::Completed, "{ending}: {:?}", ended.reason);

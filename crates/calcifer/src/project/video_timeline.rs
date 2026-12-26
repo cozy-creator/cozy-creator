@@ -135,8 +135,12 @@ fn shot(value: &Value) -> Result<Option<(Timeline, Span)>, Error> {
 }
 
 /// A box with one shot on its timeline is rendered with that shot's words and length, whatever its own fields say.
-pub(super) fn shoot(held: &mut super::written::Boxed, length: impl Fn(&str) -> Option<String>) -> Result<(), Error> {
+pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> Result<(), Error> {
     let Some((draft, span)) = held.get(VIDEO_TIMELINE).map(shot).transpose()?.flatten() else { return Ok(()) };
+    let length = |tool: &str| {
+        let (_, _, function, interface) = super::vlm_routes::resolve_tool_interface(api, tool)?;
+        interface.callables.into_iter().find(|callable| callable.name == function)?.goes_on.map(|goes| goes.length)
+    };
     let Some(length) = held.get("tool").and_then(Value::as_str).and_then(length) else { return Ok(()) };
     let seconds = f64::from(span.end - span.start) * f64::from(draft.fps.den) / f64::from(draft.fps.num);
     held.set("prompt", json!(span.prompt));
