@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { pictureAt } from "../api/kept"
 import { type Asking, asking } from "../api/thumbs"
 import { useConnection } from "./Connection"
 
@@ -32,14 +33,9 @@ export function useAskedImage(project: string | null | undefined, sha256: string
       if (!current()) return
       const request = (fetching = new AbortController())
       void (async () => {
-        const response = await client.transport.fetch(path, { signal: request.signal })
-        if (!response.ok || response.status === 202) {
-          void response.body?.cancel()
-          if (current()) { if (response.status === 202) asked.pending(); else asked.failed() }
-          return
-        }
-        const blob = await response.blob()
+        const blob = await pictureAt(client.transport, project, path, { signal: request.signal })
         if (!current()) return
+        if (!blob) return asked.pending()
         if (url) URL.revokeObjectURL(url)
         url = URL.createObjectURL(blob)
         setFailed(undefined)

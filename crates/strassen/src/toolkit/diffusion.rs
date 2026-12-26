@@ -11,11 +11,13 @@ mod solvers;
 pub mod spatial_prune;
 
 pub use pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens, prune_static_video_tokens_2d,
+    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
+    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
 };
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    compress_spatial_ref_tokens, validate_compressed_ref_coords,
+    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
+    validate_compressed_ref_coords,
 };
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,

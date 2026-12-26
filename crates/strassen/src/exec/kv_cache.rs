@@ -41,9 +41,12 @@ use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::engine::Engine;
 use crate::exec::adapter_cache::{decode_e4m3_f32, encode_e4m3_nearest};
 use crate::exec::executor::ExecError;
+#[cfg(feature = "cuda")]
+use crate::exec::executor::map_strassen_err;
 use crate::exec::graph::{DType, TensorDesc};
 use crate::exec::tensor_store::{DeviceTensorId, DeviceTensorStore};
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::{Memory, ShortAt, Shortage};
 
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, PinnedHostBuf, SyncEvent};
@@ -1085,7 +1088,7 @@ fn cuda_encode_packed_on_gpu(
         layout.total_bytes.max(256)
     };
     let dst = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, stream)
-        .map_err(|e| map_cuda_kv_err("kv_gpu_encode_alloc", alloc_len as u64, e))?;
+        .map_err(|e| map_strassen_err("kv_gpu_encode_alloc", alloc_len as u64, e))?;
     if layout.total_bytes == 0 {
         return Ok(dst);
     }
@@ -1116,7 +1119,7 @@ fn cuda_encode_packed_on_gpu(
                     kl.layout_bhsd,
                     stream,
                 )
-                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_quantize_k", layout.k_data_len as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_fp8_quantize_k", layout.k_data_len as u64, e))?;
             cuda.ops()
                 .kv_quantize_fp8_e4m3(
                     v_buf.ptr(),
@@ -1130,17 +1133,17 @@ fn cuda_encode_packed_on_gpu(
                     vl.layout_bhsd,
                     stream,
                 )
-                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_quantize_v", layout.v_data_len as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_fp8_quantize_v", layout.v_data_len as u64, e))?;
         }
         KvStorageDType::Bf16 => {
             if k_desc.dtype == DType::Bf16 {
                 if layout.k_data_len > 0 {
                     cuda.dtod_async(dst.ptr() + layout.k_data_off as u64, k_buf.ptr(), layout.k_data_len)
-                        .map_err(|e| map_cuda_kv_err("kv_gpu_pack_bf16_k", layout.k_data_len as u64, e))?;
+                        .map_err(|e| map_strassen_err("kv_gpu_pack_bf16_k", layout.k_data_len as u64, e))?;
                 }
                 if layout.v_data_len > 0 {
                     cuda.dtod_async(dst.ptr() + layout.v_data_off as u64, v_buf.ptr(), layout.v_data_len)
-                        .map_err(|e| map_cuda_kv_err("kv_gpu_pack_bf16_v", layout.v_data_len as u64, e))?;
+                        .map_err(|e| map_strassen_err("kv_gpu_pack_bf16_v", layout.v_data_len as u64, e))?;
                 }
             } else {
                 let k_code = dtype_to_cuda_code(k_desc.dtype, "kv_gpu_cast_to_bf16(k)")?;
@@ -1149,10 +1152,10 @@ fn cuda_encode_packed_on_gpu(
                 let v_numel = v_desc.numel().unwrap_or(0) as i64;
                 cuda.ops()
                     .cast_dtype(k_buf.ptr(), dst.ptr() + layout.k_data_off as u64, k_numel, k_code, 1, stream)
-                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_to_bf16_k", layout.k_data_len as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_gpu_cast_to_bf16_k", layout.k_data_len as u64, e))?;
                 cuda.ops()
                     .cast_dtype(v_buf.ptr(), dst.ptr() + layout.v_data_off as u64, v_numel, v_code, 1, stream)
-                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_to_bf16_v", layout.v_data_len as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_gpu_cast_to_bf16_v", layout.v_data_len as u64, e))?;
             }
         }
     }
@@ -1177,9 +1180,9 @@ fn cuda_decode_packed_on_gpu(
     let k_alloc = if k_byte_len == 0 { 0 } else { k_byte_len.max(256) };
     let v_alloc = if v_byte_len == 0 { 0 } else { v_byte_len.max(256) };
     let k_out = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), k_alloc, stream)
-        .map_err(|e| map_cuda_kv_err("kv_gpu_decode_alloc_k", k_alloc as u64, e))?;
+        .map_err(|e| map_strassen_err("kv_gpu_decode_alloc_k", k_alloc as u64, e))?;
     let v_out = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), v_alloc, stream)
-        .map_err(|e| map_cuda_kv_err("kv_gpu_decode_alloc_v", v_alloc as u64, e))?;
+        .map_err(|e| map_strassen_err("kv_gpu_decode_alloc_v", v_alloc as u64, e))?;
     if k_byte_len == 0 && v_byte_len == 0 {
         return Ok((k_out, v_out));
     }
@@ -1210,7 +1213,7 @@ fn cuda_decode_packed_on_gpu(
                     kl.layout_bhsd,
                     stream,
                 )
-                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_dequantize_k", k_byte_len as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_fp8_dequantize_k", k_byte_len as u64, e))?;
             cuda.ops()
                 .kv_dequantize_fp8_e4m3(
                     src_ptr + layout.v_data_off as u64,
@@ -1224,27 +1227,27 @@ fn cuda_decode_packed_on_gpu(
                     vl.layout_bhsd,
                     stream,
                 )
-                .map_err(|e| map_cuda_kv_err("kv_gpu_fp8_dequantize_v", v_byte_len as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_fp8_dequantize_v", v_byte_len as u64, e))?;
         }
         KvStorageDType::Bf16 => {
             if k_desc.dtype == DType::Bf16 {
                 if k_byte_len > 0 {
                     cuda.dtod_async(k_out.ptr(), src_ptr + layout.k_data_off as u64, k_byte_len)
-                        .map_err(|e| map_cuda_kv_err("kv_gpu_unpack_bf16_k", k_byte_len as u64, e))?;
+                        .map_err(|e| map_strassen_err("kv_gpu_unpack_bf16_k", k_byte_len as u64, e))?;
                 }
                 if v_byte_len > 0 {
                     cuda.dtod_async(v_out.ptr(), src_ptr + layout.v_data_off as u64, v_byte_len)
-                        .map_err(|e| map_cuda_kv_err("kv_gpu_unpack_bf16_v", v_byte_len as u64, e))?;
+                        .map_err(|e| map_strassen_err("kv_gpu_unpack_bf16_v", v_byte_len as u64, e))?;
                 }
             } else {
                 let k_code = dtype_to_cuda_code(k_desc.dtype, "kv_gpu_cast_from_bf16(k)")?;
                 let v_code = dtype_to_cuda_code(v_desc.dtype, "kv_gpu_cast_from_bf16(v)")?;
                 cuda.ops()
                     .cast_dtype(src_ptr + layout.k_data_off as u64, k_out.ptr(), k_numel as i64, 1, k_code, stream)
-                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_from_bf16_k", k_byte_len as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_gpu_cast_from_bf16_k", k_byte_len as u64, e))?;
                 cuda.ops()
                     .cast_dtype(src_ptr + layout.v_data_off as u64, v_out.ptr(), v_numel as i64, 1, v_code, stream)
-                    .map_err(|e| map_cuda_kv_err("kv_gpu_cast_from_bf16_v", v_byte_len as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_gpu_cast_from_bf16_v", v_byte_len as u64, e))?;
             }
         }
     }
@@ -1270,27 +1273,27 @@ fn cuda_concat_on_gpu(
         alloc_len,
         cuda.compute_stream(),
     )
-    .map_err(|e| map_cuda_kv_err("kv_gpu_concat_alloc", alloc_len as u64, e))?;
+    .map_err(|e| map_strassen_err("kv_gpu_concat_alloc", alloc_len as u64, e))?;
     if out_bytes == 0 {
         return Ok((out_desc, out, 0));
     }
     if outer == 1 {
         if a_chunk > 0 {
             cuda.dtod_async(out.ptr(), a_ptr, a_chunk)
-                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_a", a_chunk as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_concat_a", a_chunk as u64, e))?;
         }
         if b_chunk > 0 {
             cuda.dtod_async(out.ptr() + a_chunk as u64, b_ptr, b_chunk)
-                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_b", b_chunk as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_concat_b", b_chunk as u64, e))?;
         }
     } else {
         if a_chunk > 0 {
             cuda.memcpy_2d_dtod_async(out.ptr(), out_row, 0, a_ptr, a_chunk, 0, a_chunk, outer)
-                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_2d_a", (a_chunk * outer) as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_concat_2d_a", (a_chunk * outer) as u64, e))?;
         }
         if b_chunk > 0 {
             cuda.memcpy_2d_dtod_async(out.ptr(), out_row, a_chunk, b_ptr, b_chunk, 0, b_chunk, outer)
-                .map_err(|e| map_cuda_kv_err("kv_gpu_concat_2d_b", (b_chunk * outer) as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_gpu_concat_2d_b", (b_chunk * outer) as u64, e))?;
         }
     }
     Ok((out_desc, out, out_bytes))
@@ -2289,7 +2292,7 @@ impl<'a> KvExecContext<'a> {
         Self {
             store,
             #[cfg(feature = "cuda")]
-            cuda: engine.cuda_inner().ok(),
+            cuda: engine.cuda_inner().ok().map(|cuda| &**cuda),
             vram_headroom_bytes,
         }
     }
@@ -2357,38 +2360,20 @@ impl<'a> KvExecContext<'a> {
         let len = bytes.len();
         let alloc_len = if len == 0 { 0 } else { len.max(256) };
         let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), alloc_len, cuda.compute_stream())
-            .map_err(|e| map_cuda_kv_err("kv_insert_cuda_alloc", alloc_len as u64, e))?;
+            .map_err(|e| map_strassen_err("kv_insert_cuda_alloc", alloc_len as u64, e))?;
         if len > 0 {
             buf.upload_sync(bytes, cuda.compute_stream())
-                .map_err(|e| map_cuda_kv_err("kv_insert_cuda_h2d", len as u64, e))?;
+                .map_err(|e| map_strassen_err("kv_insert_cuda_h2d", len as u64, e))?;
         }
         Ok(buf)
     }
 }
 
-#[cfg(feature = "cuda")]
-fn map_cuda_kv_err(location: &str, requested_bytes: u64, err: crate::Error) -> ExecError {
-    match err {
-        crate::Error::Cancelled => ExecError::Cancelled,
-        crate::Error::OutOfMemory(msg) => ExecError::OutOfMemory {
-            location: format!("{location}: {msg}"),
-            requested_bytes,
-            available_bytes: 0,
-        },
-        crate::Error::ForeignMemoryPressure {
-            requested_bytes: req,
-            available_driver_bytes,
-            ..
-        } => ExecError::OutOfMemory {
-            location: location.to_owned(),
-            requested_bytes: req as u64,
-            available_bytes: available_driver_bytes as u64,
-        },
-        other => ExecError::Backend {
-            context: location.to_owned(),
-            detail: other.to_string(),
-        },
-    }
+/// `memory` has only `free` bytes for a layer's `bytes`.
+fn no_room(memory: Memory, location: String, bytes: u64, free: u64) -> ExecError {
+    let at = if memory == Memory::Gpu { ShortAt::Step } else { ShortAt::HostRamTier };
+    let short = Shortage { asked: Some(bytes), free: Some(free), ..Shortage::of(memory, at) };
+    ExecError::OutOfMemory { location, requested_bytes: bytes, available_bytes: free, short }
 }
 
 /// General-purpose 3-tier per-layer KV cache engine (`VRAM` → `PinnedHost` → ephemeral `Disk`).
@@ -2693,11 +2678,7 @@ impl TieredKvStore {
         let try_vram = match self.config.policy {
             KvResidencyPolicy::ForceVram => {
                 if !vram_ok {
-                    return Err(ExecError::OutOfMemory {
-                        location: format!("kv_cache_vram_tier(layer={layer})"),
-                        requested_bytes: vram_accounted_bytes,
-                        available_bytes: vram_avail,
-                    });
+                    return Err(no_room(Memory::Gpu, format!("kv_cache_vram_tier(layer={layer})"), vram_accounted_bytes, vram_avail));
                 }
                 true
             }
@@ -2888,11 +2869,7 @@ impl TieredKvStore {
                     }
                     Ok(None) => {
                         if self.config.policy == KvResidencyPolicy::ForceHost {
-                            return Err(ExecError::OutOfMemory {
-                                location: format!("kv_cache_pinned_host_tier(layer={layer})"),
-                                requested_bytes: layout.total_bytes as u64,
-                                available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
-                            });
+                            return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_pinned_host_tier(layer={layer})"), layout.total_bytes, ctx.store.host_ram_budget()));
                         }
                     }
                     Err(ExecError::OutOfMemory { .. }) => {
@@ -2904,11 +2881,7 @@ impl TieredKvStore {
 
             if !gpu_encode_oom {
                 if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
-                    return Err(ExecError::OutOfMemory {
-                        location: format!("kv_cache_spill_disabled(layer={layer})"),
-                        requested_bytes: layout.total_bytes as u64,
-                        available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
-                    });
+                    return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_spill_disabled(layer={layer})"), layout.total_bytes, ctx.store.host_ram_budget()));
                 }
 
                 // Tier 2 Disk on CUDA: quantize on GPU first so only compact half-size payload crosses PCIe!
@@ -3015,11 +2988,7 @@ impl TieredKvStore {
         let mut try_vram = match self.config.policy {
             KvResidencyPolicy::ForceVram => {
                 if !vram_ok {
-                    return Err(ExecError::OutOfMemory {
-                        location: format!("kv_cache_vram_tier_append(layer={layer})"),
-                        requested_bytes: merged_vram_bytes,
-                        available_bytes: vram_avail,
-                    });
+                    return Err(no_room(Memory::Gpu, format!("kv_cache_vram_tier_append(layer={layer})"), merged_vram_bytes, vram_avail));
                 }
                 true
             }
@@ -3341,11 +3310,8 @@ impl TieredKvStore {
                     // without the cache. As a lack of memory it leads the model to the one without.
                     let has_to_be_there = self.config.policy == KvResidencyPolicy::ForceVram;
                     if has_to_be_there && !ctx.store.is_cuda_device(packed) {
-                        return Err(ExecError::OutOfMemory {
-                            location: format!("kv_read_layer: layer {layer} has left the card"),
-                            requested_bytes: layout.total_bytes as u64,
-                            available_bytes: 0,
-                        });
+                        let left = format!("kv_read_layer: layer {layer} has left the card");
+                        return Err(no_room(Memory::Gpu, left, layout.total_bytes as u64, 0));
                     }
                     let mut read = Self::expand_on_card(ctx, entry, packed, *layout);
                     if matches!(read, Err(ExecError::OutOfMemory { .. })) {
@@ -3574,11 +3540,7 @@ impl TieredKvStore {
             KvResidencyPolicy::ForceHost => {
                 let (ok, avail) = self.host_config_cap_allows(store, layer, needed);
                 if !ok {
-                    return Err(ExecError::OutOfMemory {
-                        location: format!("kv_cache_pinned_host_tier(layer={layer})"),
-                        requested_bytes: needed,
-                        available_bytes: avail,
-                    });
+                    return Err(no_room(Memory::Ram, format!("kv_cache_pinned_host_tier(layer={layer})"), needed, avail));
                 }
                 Ok(true)
             }
@@ -3642,7 +3604,7 @@ impl TieredKvStore {
         if let Some(cuda) = ctx.cuda {
             let Some(mut pinned) =
                 PinnedHostBuf::try_alloc_with_reservation(cuda.driver_arc(), len, reservation)
-                    .map_err(|e| map_cuda_kv_err("kv_host_pinned_alloc", len as u64, e))?
+                    .map_err(|e| map_strassen_err("kv_host_pinned_alloc", len as u64, e))?
             else {
                 return Ok(None);
             };
@@ -3687,7 +3649,7 @@ impl TieredKvStore {
                 layout.total_bytes,
                 reservation,
             )
-            .map_err(|e| map_cuda_kv_err("kv_host_pinned_alloc", layout.total_bytes as u64, e))?
+            .map_err(|e| map_strassen_err("kv_host_pinned_alloc", layout.total_bytes as u64, e))?
             else {
                 return Ok(None);
             };
@@ -3707,7 +3669,7 @@ impl TieredKvStore {
                             layout.k_data_len,
                             stream,
                         )
-                        .map_err(|e| map_cuda_kv_err("kv_host_d2h_bf16_k", layout.k_data_len as u64, e))?;
+                        .map_err(|e| map_strassen_err("kv_host_d2h_bf16_k", layout.k_data_len as u64, e))?;
                 }
                 if layout.v_data_len > 0 {
                     v_buf
@@ -3718,10 +3680,10 @@ impl TieredKvStore {
                             layout.v_data_len,
                             stream,
                         )
-                        .map_err(|e| map_cuda_kv_err("kv_host_d2h_bf16_v", layout.v_data_len as u64, e))?;
+                        .map_err(|e| map_strassen_err("kv_host_d2h_bf16_v", layout.v_data_len as u64, e))?;
                 }
                 cuda.sync_compute_stream()
-                    .map_err(|e| map_cuda_kv_err("kv_host_d2h_bf16_sync", 0, e))?;
+                    .map_err(|e| map_strassen_err("kv_host_d2h_bf16_sync", 0, e))?;
             } else {
                 // FP8 E4M3FN or cast BF16: quantize/cast ON GPU first, then ONE half-size D2H DMA!
                 let tmp_packed = cuda_encode_packed_on_gpu(
@@ -3737,7 +3699,7 @@ impl TieredKvStore {
                 )?;
                 tmp_packed
                     .download_at_to_pinned_sync(0, &mut pinned, layout.total_bytes, stream)
-                    .map_err(|e| map_cuda_kv_err("kv_host_d2h_packed", layout.total_bytes as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_host_d2h_packed", layout.total_bytes as u64, e))?;
             }
             PinnedHostPayload::CudaPinned(pinned)
         };
@@ -3826,7 +3788,7 @@ impl TieredKvStore {
                         packed
                             .download_at_to_pinned_sync(0, pinned, layout.total_bytes, stream)
                             .map_err(|e| {
-                                map_cuda_kv_err(
+                                map_strassen_err(
                                     "kv_host_d2h_packed_reuse",
                                     layout.total_bytes as u64,
                                     e,
@@ -3843,7 +3805,7 @@ impl TieredKvStore {
                                     stream,
                                 )
                                 .map_err(|e| {
-                                    map_cuda_kv_err(
+                                    map_strassen_err(
                                         "kv_host_d2h_bf16_k_reuse",
                                         layout.k_data_len as u64,
                                         e,
@@ -3864,7 +3826,7 @@ impl TieredKvStore {
                                             stream,
                                         )
                                         .map_err(|e| {
-                                            map_cuda_kv_err(
+                                            map_strassen_err(
                                                 "kv_host_d2h_bf16_v_reuse",
                                                 layout.v_data_len as u64,
                                                 e,
@@ -3876,7 +3838,7 @@ impl TieredKvStore {
                             })
                             .and_then(|()| {
                                 cuda.sync_compute_stream().map_err(|e| {
-                                    map_cuda_kv_err("kv_host_d2h_bf16_sync_reuse", 0, e)
+                                    map_strassen_err("kv_host_d2h_bf16_sync_reuse", 0, e)
                                 })
                             })
                     }
@@ -3984,12 +3946,12 @@ impl TieredKvStore {
             if layout.k_data_len > 0 {
                 k_buf
                     .download_sync(&mut out[layout.k_data_off..layout.k_data_off + layout.k_data_len], stream)
-                    .map_err(|e| map_cuda_kv_err("kv_disk_d2h_bf16_k", layout.k_data_len as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_disk_d2h_bf16_k", layout.k_data_len as u64, e))?;
             }
             if layout.v_data_len > 0 {
                 v_buf
                     .download_sync(&mut out[layout.v_data_off..layout.v_data_off + layout.v_data_len], stream)
-                    .map_err(|e| map_cuda_kv_err("kv_disk_d2h_bf16_v", layout.v_data_len as u64, e))?;
+                    .map_err(|e| map_strassen_err("kv_disk_d2h_bf16_v", layout.v_data_len as u64, e))?;
             }
             return Ok(out);
         }
@@ -4007,7 +3969,7 @@ impl TieredKvStore {
         let mut out = vec![0u8; layout.total_bytes];
         tmp_packed
             .download_sync(&mut out, stream)
-            .map_err(|e| map_cuda_kv_err("kv_disk_d2h_packed", layout.total_bytes as u64, e))?;
+            .map_err(|e| map_strassen_err("kv_disk_d2h_packed", layout.total_bytes as u64, e))?;
         Ok(out)
     }
 
@@ -4039,20 +4001,12 @@ impl TieredKvStore {
                 return Ok(KvTier::PinnedHost);
             }
             if self.config.policy == KvResidencyPolicy::ForceHost {
-                return Err(ExecError::OutOfMemory {
-                    location: format!("kv_cache_pinned_host_tier(layer={layer})"),
-                    requested_bytes: needed,
-                    available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
-                });
+                return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_pinned_host_tier(layer={layer})"), needed as usize, ctx.store.host_ram_budget()));
             }
         }
 
         if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
-            return Err(ExecError::OutOfMemory {
-                location: format!("kv_cache_spill_disabled(layer={layer})"),
-                requested_bytes: needed,
-                available_bytes: ctx.store.host_ram_budget().remaining_bytes() as u64,
-            });
+            return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_spill_disabled(layer={layer})"), needed as usize, ctx.store.host_ram_budget()));
         }
 
         let entry = self.build_disk_entry_from_packed(
@@ -4904,7 +4858,7 @@ impl TieredKvStore {
                 if let Some(ready_ev) = &slot.ready_event {
                     ready_ev
                         .wait_on(cuda.compute_stream())
-                        .map_err(|e| map_cuda_kv_err("kv_consume_wait_ready", 0, e))?;
+                        .map_err(|e| map_strassen_err("kv_consume_wait_ready", 0, e))?;
                 }
                 // B6: Move `(k_buf, v_buf)` zero-copy into `DeviceTensorStore` (ZERO D2D copy!).
                 let k_buf = slot.cuda_k_buf.take().ok_or_else(|| ExecError::Backend {
@@ -4952,7 +4906,7 @@ impl TieredKvStore {
                 if let Some(ready_ev) = &slot.ready_event {
                     ready_ev
                         .wait_on(compute_stream)
-                        .map_err(|e| map_cuda_kv_err("kv_consume_packed_wait_ready", 0, e))?;
+                        .map_err(|e| map_strassen_err("kv_consume_packed_wait_ready", 0, e))?;
                 }
                 let src_ptr = slot
                     .cuda_packed_buf
@@ -4965,7 +4919,7 @@ impl TieredKvStore {
                 if let Some(free_ev) = &slot.free_event {
                     free_ev
                         .record(compute_stream)
-                        .map_err(|e| map_cuda_kv_err("kv_consume_packed_record_free", 0, e))?;
+                        .map_err(|e| map_strassen_err("kv_consume_packed_record_free", 0, e))?;
                     slot.free_event_recorded = true;
                 }
                 let k_len = kd.byte_len().unwrap_or(0);
@@ -5029,13 +4983,13 @@ fn launch_cuda_slot_h2d_inner(
     if slot.ready_event.is_none() {
         slot.ready_event = Some(
             SyncEvent::new(cuda.driver_arc(), cuda.context_handle())
-                .map_err(|e| map_cuda_kv_err("kv_stage_ready_event", 0, e))?,
+                .map_err(|e| map_strassen_err("kv_stage_ready_event", 0, e))?,
         );
     }
     if slot.free_event.is_none() {
         slot.free_event = Some(
             SyncEvent::new(cuda.driver_arc(), cuda.context_handle())
-                .map_err(|e| map_cuda_kv_err("kv_stage_free_event", 0, e))?,
+                .map_err(|e| map_strassen_err("kv_stage_free_event", 0, e))?,
         );
     }
     if slot.free_event_recorded
@@ -5043,7 +4997,7 @@ fn launch_cuda_slot_h2d_inner(
     {
         free_ev
             .wait_on(copy_stream)
-            .map_err(|e| map_cuda_kv_err("kv_stage_wait_free", 0, e))?;
+            .map_err(|e| map_strassen_err("kv_stage_wait_free", 0, e))?;
         slot.free_event_recorded = false;
     }
 
@@ -5060,15 +5014,15 @@ fn launch_cuda_slot_h2d_inner(
             layout.v_data_len.max(256)
         };
         let k_buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), k_alloc, copy_stream)
-            .map_err(|e| map_cuda_kv_err("kv_stage_direct_k_alloc", k_alloc as u64, e))?;
+            .map_err(|e| map_strassen_err("kv_stage_direct_k_alloc", k_alloc as u64, e))?;
         let v_buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), v_alloc, copy_stream)
-            .map_err(|e| map_cuda_kv_err("kv_stage_direct_v_alloc", v_alloc as u64, e))?;
+            .map_err(|e| map_strassen_err("kv_stage_direct_v_alloc", v_alloc as u64, e))?;
         k_buf
             .record_stream(compute_stream)
-            .map_err(|e| map_cuda_kv_err("kv_stage_direct_k_rec_stream", 0, e))?;
+            .map_err(|e| map_strassen_err("kv_stage_direct_k_rec_stream", 0, e))?;
         v_buf
             .record_stream(compute_stream)
-            .map_err(|e| map_cuda_kv_err("kv_stage_direct_v_rec_stream", 0, e))?;
+            .map_err(|e| map_strassen_err("kv_stage_direct_v_rec_stream", 0, e))?;
 
         let pinned_opt = match src {
             CudaH2dSource::Pinned(p) => Some(p),
@@ -5086,7 +5040,7 @@ fn launch_cuda_slot_h2d_inner(
                         copy_stream,
                     )
                     .map_err(|e| {
-                        map_cuda_kv_err("kv_stage_direct_h2d_k", layout.k_data_len as u64, e)
+                        map_strassen_err("kv_stage_direct_h2d_k", layout.k_data_len as u64, e)
                     })?;
             }
             if layout.v_data_len > 0 {
@@ -5099,7 +5053,7 @@ fn launch_cuda_slot_h2d_inner(
                         copy_stream,
                     )
                     .map_err(|e| {
-                        map_cuda_kv_err("kv_stage_direct_h2d_v", layout.v_data_len as u64, e)
+                        map_strassen_err("kv_stage_direct_h2d_v", layout.v_data_len as u64, e)
                     })?;
             }
         } else if let CudaH2dSource::Fallback(raw) = src {
@@ -5111,7 +5065,7 @@ fn launch_cuda_slot_h2d_inner(
                         copy_stream,
                     )
                     .map_err(|e| {
-                        map_cuda_kv_err("kv_stage_direct_sync_k", layout.k_data_len as u64, e)
+                        map_strassen_err("kv_stage_direct_sync_k", layout.k_data_len as u64, e)
                     })?;
             }
             if layout.v_data_len > 0 {
@@ -5122,14 +5076,14 @@ fn launch_cuda_slot_h2d_inner(
                         copy_stream,
                     )
                     .map_err(|e| {
-                        map_cuda_kv_err("kv_stage_direct_sync_v", layout.v_data_len as u64, e)
+                        map_strassen_err("kv_stage_direct_sync_v", layout.v_data_len as u64, e)
                     })?;
             }
         }
         if let Some(ready_ev) = &slot.ready_event {
             ready_ev
                 .record(copy_stream)
-                .map_err(|e| map_cuda_kv_err("kv_stage_ready_rec", 0, e))?;
+                .map_err(|e| map_strassen_err("kv_stage_ready_rec", 0, e))?;
         }
         slot.cuda_k_buf = Some(k_buf);
         slot.cuda_v_buf = Some(v_buf);
@@ -5165,7 +5119,7 @@ fn launch_cuda_slot_h2d_inner(
                 layout.total_bytes.max(256),
                 copy_stream,
             )
-            .map_err(|e| map_cuda_kv_err("kv_stage_packed_alloc", layout.total_bytes as u64, e))?,
+            .map_err(|e| map_strassen_err("kv_stage_packed_alloc", layout.total_bytes as u64, e))?,
         );
     }
     if let Some(dst_buf) = slot.cuda_packed_buf.as_ref()
@@ -5173,7 +5127,7 @@ fn launch_cuda_slot_h2d_inner(
     {
         dst_buf
             .record_stream(compute_stream)
-            .map_err(|e| map_cuda_kv_err("kv_stage_packed_rec_stream", 0, e))?;
+            .map_err(|e| map_strassen_err("kv_stage_packed_rec_stream", 0, e))?;
         let pinned_opt = match src {
             CudaH2dSource::Pinned(p) => Some(p),
             CudaH2dSource::SlotPinned => slot.cuda_pinned_stage.as_ref(),
@@ -5183,19 +5137,19 @@ fn launch_cuda_slot_h2d_inner(
             dst_buf
                 .upload_at_from_pinned_async(0, pinned, 0, layout.total_bytes, copy_stream)
                 .map_err(|e| {
-                    map_cuda_kv_err("kv_stage_packed_h2d_async", layout.total_bytes as u64, e)
+                    map_strassen_err("kv_stage_packed_h2d_async", layout.total_bytes as u64, e)
                 })?;
         } else if let CudaH2dSource::Fallback(raw) = src {
             dst_buf
                 .upload_at_sync(0, &raw[..layout.total_bytes], copy_stream)
                 .map_err(|e| {
-                    map_cuda_kv_err("kv_stage_packed_h2d_sync", layout.total_bytes as u64, e)
+                    map_strassen_err("kv_stage_packed_h2d_sync", layout.total_bytes as u64, e)
                 })?;
         }
         if let Some(ready_ev) = &slot.ready_event {
             ready_ev
                 .record(copy_stream)
-                .map_err(|e| map_cuda_kv_err("kv_stage_ready_rec", 0, e))?;
+                .map_err(|e| map_strassen_err("kv_stage_ready_rec", 0, e))?;
         }
     }
     *host_to_device_bytes = host_to_device_bytes.saturating_add(layout.total_bytes as u64);

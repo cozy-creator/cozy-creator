@@ -81,7 +81,7 @@ pub(crate) mod vault_operation;
 pub(crate) mod vault_sync;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path as FsPath, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -195,6 +195,29 @@ struct Heard {
     package: Option<Arc<Package>>,
 }
 
+/// The ids a person canceled last, the newest last, and how many ever were: what is still being planned has no take yet for a cancel to
+/// find, so the write that begins it looks here (cl-1705).
+#[derive(Default)]
+struct Canceled {
+    ever: usize,
+    ids: VecDeque<String>,
+}
+
+impl Canceled {
+    const KEPT: usize = 256;
+
+    fn add(&mut self, ids: &[String]) {
+        self.ever += ids.len();
+        self.ids.extend(ids.iter().cloned());
+        self.ids.drain(..self.ids.len().saturating_sub(Self::KEPT));
+    }
+
+    /// Whether `id` was canceled after the first `since` were.
+    fn has(&self, id: &str, since: usize) -> bool {
+        self.ids.iter().rev().take(self.ever - since).any(|canceled| canceled == id)
+    }
+}
+
 pub(crate) struct Project {
     id: String,
     code: String,
@@ -229,6 +252,8 @@ pub(crate) struct Project {
     asked: Notify,
     /// Tells what's being sent that some of it was canceled.
     canceled: Notify,
+    /// What was canceled by its id.
+    canceled_ids: Mutex<Canceled>,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -594,6 +619,7 @@ impl Projects {
                     place,
                     asked: Notify::new(),
                     canceled: Notify::new(),
+                    canceled_ids: Mutex::default(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -717,6 +743,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
             let said = format!("{text} is a relative path, and Cozy can't tell which folder it starts from.");
             return Err(Error::new(Kind::Usage, "project_path", said).remedy("Use the project's name, id or code, or the absolute path of its folder."));
         }
+        let path = &vault::of_a_project(path)?;
         vault::recover_opening(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
             Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
@@ -1278,10 +1305,9 @@ fn identify_loaded(api: &Api, dir: &FsPath, folder: &Folder) -> Result<Identifie
 
 fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_code: Option<String>, kept_keys: Vec<String>, review: bool, mut keep: impl FnMut(Keep<'_>) -> Result<(), Error>) -> Result<Identified, Error> {
     let store = api.calcifer.store();
-    let logical = vault::logical(dir);
+    // Not a view whose project is locked: it would pass for a copy of it, and be given another id.
+    let logical = vault::of_a_project(dir)?;
     refuse_own_folder(&logical)?;
-    // It would pass for a copy of its own project, and be given another id.
-    if vault::in_a_view(&logical) { return Err(Error::new(Kind::NotFound, "project_gone", "Its folder moved while it was unlocked. Open it where it is now.")); }
     let encrypted = vault::encrypted(&logical);
     // An encrypted project's keybag's code: empty for one kept before codes were.
     let mut sealed = None;
@@ -2217,7 +2243,7 @@ fn create_new(api: &Api, dir: &FsPath, name: &str, starter: bool, passphrase: Op
 }
 
 fn refuse_encrypted_parent(dir: &FsPath) -> Result<(), Error> {
-    if vault::logical(dir).ancestors().any(vault::encrypted) {
+    if vault::encrypted_within(dir) {
         return Err(Error::new(Kind::Conflict, "vault_nested_project", "This folder is inside a locked project. Make the new project somewhere outside it."));
     }
     Ok(())
@@ -2247,9 +2273,8 @@ fn owning(path: &FsPath, source: bool) -> Result<PathBuf, Error> {
     let start = platform::durable::canonical(existing).map_err(|_| unavailable())?;
     let metadata=std::fs::metadata(&start).map_err(|_|unavailable())?;
     let start=if metadata.is_file() {start.parent().ok_or_else(unavailable)?.to_owned()} else if metadata.is_dir() {start} else {return Err(unavailable());};
-    for dir in start.ancestors() {
-        let logical = vault::logical(dir);
-        if logical != dir || vault::encrypted(dir) { return Ok(logical); }
+    for dir in vault::of_a_project(&start)?.ancestors() {
+        if vault::encrypted(dir) { return Ok(dir.to_owned()); }
         for marker in [project_vault::KEYBAG_FILE, db::DB, "project.canvas.yaml", "project.db.new"] {
             match std::fs::symlink_metadata(dir.join(marker)) {
                 Ok(_) if marker == project_vault::KEYBAG_FILE || marker == db::DB => return Ok(dir.to_owned()),
@@ -4013,6 +4038,10 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
+        let canceled: Vec<&Take> = {
+            let canceled = project.canceled_ids.lock().expect("canceled lock");
+            ask.takes.iter().filter(|take| canceled.has(&take.key, 0)).collect()
+        };
         project.folder.update_lock(|lock| {
             lost.set(lock.tombstone(|key| doc.find(key).is_some()));
             let mut ask = ask.clone();
@@ -4025,12 +4054,17 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
                 }
             }
+            // Canceled as it was planned, it's never there for a walk to take up.
+            ask.takes.retain(|take| !canceled.iter().any(|gone| gone.key == take.key));
             moved.replace(actions::moves(&mut lock.walk, &joins, &ask.target));
             if !moved.borrow().is_empty() { project.jobs.say_anew(); }
             if begun.is_some() {
                 lock.walk.asks.push(ask);
             }
         })?;
+        for take in &canceled {
+            keep_job(&project.folder, project.jobs.ended(Job { id: take.key.clone(), asset: take.asset.clone(), state: JobState::Canceled, why: Some("canceled".into()), ..Job::default() }));
+        }
         // Its answer is kept with it, in its transaction (cl-885), its board as the transaction knows it: what's going, and each take it
         // asks, next. What it queued behind, and the board the walk makes of it, its answer after says.
         let mut board = project.jobs.board();
@@ -4191,6 +4225,7 @@ async fn cancel(
     // One transaction: what the walk owes dropped, and its answer with its key (cl-885). Its runs are asked to end inside it, before it
     // commits: a resend of one that never committed asks them again, which ends nothing twice.
     let done = project.folder.act(|| {
+        project.canceled_ids.lock().expect("canceled lock").add(&asked.takes);
         let done = cancelled(&api, &project, &asked.names, &asked.takes, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
         keyed::answering(StatusCode::OK, &done);
         Ok(done)

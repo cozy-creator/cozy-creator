@@ -3117,7 +3117,8 @@ impl Folder {
             // Held by another program, it's said at once and not waited out: the bytes are kept, and a walk's landing lists them (cl-837).
             let held = (self.held_elsewhere() == Some(true)).then(|| db::held(&self.db()));
             if !valid_cas_file(&at) {
-                // `dest` is already SHA-256 verified and `durable::ordered` synced by `outputs.rs`,
+                // `dest` is already SHA-256 verified and `durable::ordered` synced by `outputs.rs`, or a second name of the
+                // engine's file, which was both when it was stored and is only checked by its length here,
                 // and `project::landed` removes `dest` right after `adopt`: atomic same-mount rename
                 // eliminates the 5.7+ MiB FUSE decrypt+re-encrypt copy fallback when `hard_link`
                 // isn't supported (e.g. `securefs-lite-v4`).

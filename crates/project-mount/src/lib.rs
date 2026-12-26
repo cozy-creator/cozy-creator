@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+use platform::durable::views::Behind;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -541,6 +542,7 @@ impl Provider {
             control,
             detached: false,
             retired: false,
+            behind: None,
         };
         let mut output = mounted
             .child
@@ -607,6 +609,7 @@ impl Provider {
             )?;
             mounted.state = state;
             mounted.helpers = helpers;
+            mounted.behind = Some(Behind::new(view, backing));
             return Ok(mounted);
         }
         Err(Error::NotReady)
@@ -687,6 +690,7 @@ impl Provider {
             "the adopted filesystem has no verified provider identity",
         )?;
         let mounted = Mounted {
+            behind: Some(Behind::new(&adopted.view, &adopted.backing)),
             provider: self.clone(),
             view: adopted.view,
             child: None,
@@ -796,6 +800,8 @@ pub struct Mounted {
     control: Option<detached::DetachedControl>,
     detached: bool,
     retired: bool,
+    /// Tells `platform::durable` where the encrypted files are, for as long as the view may be read.
+    behind: Option<Behind>,
 }
 
 /// Whether what serves a view is held up in the kernel, as by a slow disk: until that's over it can't end, not even if killed.
@@ -818,10 +824,6 @@ impl Mounted {
     /// Exact process birth of the mount supervisor (for persisting detached mount records).
     pub fn supervisor_birth(&self) -> &platform::process::Birth {
         self.owner.birth()
-    }
-    /// Where its view's directory is now, wherever its folder moved (Linux, macOS): None where that can't be known.
-    pub fn view_now(&self) -> Option<PathBuf> {
-        self.state.view_now(self.guard.as_ref())
     }
     /// What serves the view: the supervisor, whose exit is the mount's end (a lock, its provider dying, an unmount from outside), then
     /// what it runs, which may end a little after it.
@@ -1142,12 +1144,6 @@ pub fn detach_stale(view: &Path) {
 /// Whether something is mounted at `view`, by the mount table alone; a Windows view has no folder, so nothing else can be there.
 pub fn mounted(view: &Path) -> Result<bool> {
     sys::mounted(view)
-}
-
-/// Detaches the view mounted at `view` from where its project's folder is now, the folder having moved with it (Linux). What serves
-/// it sees that and ends. macOS and Windows end a moved view with what serves it.
-pub fn detach_moved(view: &Path) {
-    sys::detach_moved(view);
 }
 
 /// Takes away the view at `view`, which an ended process's supervisor still serves: [`Error::Busy`] if a program has a file open in it.

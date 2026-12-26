@@ -2123,6 +2123,7 @@ struct H3EncodedGuide {
     shape: [usize; 5],
     video: Vec<f32>,
     audio: Option<Vec<f32>>,
+    rgb_guide: Option<PcrgRgbVideoGuide>,
 }
 
 struct H3EncodedConditions {
@@ -2132,6 +2133,7 @@ struct H3EncodedConditions {
     suffix_context: Option<AVContext>,
     ref_entries: Vec<RefLayoutEntry>,
     owned_vis_conds: Vec<([usize; 5], Vec<f32>)>,
+    owned_vis_rgb_guides: Vec<Option<PcrgRgbVideoGuide>>,
     owned_aud_conds: Vec<Vec<f32>>,
     /// Clean (`t = 1.0`) target-aligned audio latents, and the tick after `target_video[0]` they start
     /// at, for [`Ref2VaPackedPlan::apply_locked_target_audio`]'s Q1 Exact Audio Lock
@@ -2422,12 +2424,44 @@ async fn encode_h3_prompt_conditioning<'r>(
 }
 
 /// Stage 3: Prepare CPU visual/audio conditioning inputs with `H3ReferenceMemo` and run any
+/// Exact per-latent-frame pixel ranges `[f0, f1)` for MiniMax-H3's causal 3D Video VAE
+/// (`clip_length = 17` frames -> `5` latents `[1, 4, 4, 4, 4]` per clip, padded with copies of
+/// the final pixel frame when `num_pixel_frames` is not a multiple of `17`, with trailing
+/// `token_drop = 3` already reflected in `num_latent_frames`; `cr-623`).
+fn h3_vae_latent_pixel_ranges(
+    num_pixel_frames: usize,
+    num_latent_frames: usize,
+) -> Vec<(usize, usize)> {
+    if num_pixel_frames == 0 || num_latent_frames == 0 {
+        return Vec::new();
+    }
+    if num_latent_frames == 1 {
+        return vec![(0, num_pixel_frames)];
+    }
+    let last_frame = num_pixel_frames - 1;
+    (0..num_latent_frames)
+        .map(|t| {
+            let base = (t / 5) * 17;
+            let r = t % 5;
+            let (raw_f0, raw_f1) = if r == 0 {
+                (base, base + 1)
+            } else {
+                (base + 1 + (r - 1) * 4, base + 1 + r * 4)
+            };
+            let f0 = raw_f0.min(last_frame);
+            let f1 = raw_f1.min(num_pixel_frames).max(f0 + 1);
+            (f0, f1)
+        })
+        .collect()
+}
+
 /// uncached Video VAE / Audio VAE conditioning encodes on the unified request.
 async fn prepare_and_encode_h3_conditions(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
     eff_req: &MinimaxH3Request,
     fresh: H3FreshDecodedInputs,
+    want_pcrg_rgb: bool,
 ) -> AuthorResult<(H3EncodedConditions, Option<RetakeExecutionPlan>)> {
     struct PreparedRefItem {
         kind: RefKind,
@@ -2811,8 +2845,11 @@ async fn prepare_and_encode_h3_conditions(
 
     let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
     let mut owned_vis_conds: Vec<([usize; 5], Vec<f32>)> = Vec::new();
+    let mut owned_vis_rgb_guides: Vec<Option<PcrgRgbVideoGuide>> = Vec::new();
     let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
     let mut owned_locked_audio: Option<(usize, Vec<f32>)> = None;
+    let patch_h = meta.model_cfg.patch_size[1] as usize;
+    let patch_w = meta.model_cfg.patch_size[2] as usize;
     let guide_has_audio = prep_guide.as_ref().is_some_and(|g| g.audio_pcm.is_some());
     let target_audio_ticks = audio_latent_num_frames(effective_num_frames) as usize;
 
@@ -2860,6 +2897,7 @@ async fn prepare_and_encode_h3_conditions(
                 .await?;
                 ref_entries.push(RefLayoutEntry::image(shape[3] as u32, shape[4] as u32));
                 owned_vis_conds.push((shape, latents));
+                owned_vis_rgb_guides.push(None);
             }
             RefKind::Video => {
                 let (shape, latents) = finish_visual_condition_on_request(
@@ -2868,6 +2906,25 @@ async fn prepare_and_encode_h3_conditions(
                     req,
                 )
                 .await?;
+                let rgb_guide = if want_pcrg_rgb && shape[2] >= 2 && dr.num_frames > 0 {
+                    let frame_h = shape[3] / patch_h;
+                    let frame_w = shape[4] / patch_w;
+                    let ranges = h3_vae_latent_pixel_ranges(dr.num_frames, shape[2]);
+                    Some(
+                        PcrgRgbVideoGuide::from_rgb8_with_frame_ranges(
+                            &dr.rgb_frames,
+                            dr.num_frames,
+                            dr.height as usize,
+                            dr.width as usize,
+                            frame_h,
+                            frame_w,
+                            &ranges,
+                        )
+                        .map_err(|e| invalid_op("PcrgRgbVideoGuide::from_rgb8_with_frame_ranges", e))?,
+                    )
+                } else {
+                    None
+                };
                 ref_entries.push(RefLayoutEntry::video(
                     shape[2] as u32,
                     shape[3] as u32,
@@ -2875,6 +2932,7 @@ async fn prepare_and_encode_h3_conditions(
                     audio_rows,
                 ));
                 owned_vis_conds.push((shape, latents));
+                owned_vis_rgb_guides.push(rgb_guide);
                 owned_aud_conds.extend(aud_rows_vec);
             }
             RefKind::Audio if dr.audio_stereo.is_none() => {
@@ -2901,6 +2959,7 @@ async fn prepare_and_encode_h3_conditions(
         ref_entries.push(RefLayoutEntry::context(vis_shape, aud_rows));
         if let Some(ref v) = extra_ctx.video {
             owned_vis_conds.push((v.shape, v.data.clone()));
+            owned_vis_rgb_guides.push(None);
         }
         if let Some(ref a) = extra_ctx.audio {
             owned_aud_conds.push(a.data.clone());
@@ -2909,6 +2968,39 @@ async fn prepare_and_encode_h3_conditions(
 
     let owned_guide = if let Some(g) = prep_guide {
         let (g_shape, g_lat) = finish_visual_condition_on_request(g.visual, meta, req).await?;
+        let g_rgb_guide = if want_pcrg_rgb
+            && g_shape[2] >= 2
+            && g.num_frames > 0
+            && let Some(ref dg) = decoded_guide
+        {
+            let fb = (dg.width as usize) * (dg.height as usize) * 3;
+            let actual_frames = dg
+                .rgb_frames
+                .len()
+                .checked_div(fb)
+                .map_or(0, |n| n.min(g.num_frames));
+            if actual_frames > 0 {
+                let frame_h = g_shape[3] / patch_h;
+                let frame_w = g_shape[4] / patch_w;
+                let ranges = h3_vae_latent_pixel_ranges(actual_frames, g_shape[2]);
+                Some(
+                    PcrgRgbVideoGuide::from_rgb8_with_frame_ranges(
+                        &dg.rgb_frames[..actual_frames * fb],
+                        actual_frames,
+                        dg.height as usize,
+                        dg.width as usize,
+                        frame_h,
+                        frame_w,
+                        &ranges,
+                    )
+                    .map_err(|e| invalid_op("PcrgRgbVideoGuide::from_rgb8_with_frame_ranges", e))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let g_aud = if let Some((ref l, ref r)) = g.audio_pcm {
             let enc = encode_audio_condition_on_request(req, meta, l, r).await?;
             Some(trim_stereo_audio_latent_ticks(
@@ -2923,6 +3015,7 @@ async fn prepare_and_encode_h3_conditions(
             shape: g_shape,
             video: g_lat,
             audio: g_aud,
+            rgb_guide: g_rgb_guide,
         })
     } else {
         None
@@ -2961,6 +3054,7 @@ async fn prepare_and_encode_h3_conditions(
             suffix_context,
             ref_entries,
             owned_vis_conds,
+            owned_vis_rgb_guides,
             owned_aud_conds,
             owned_locked_audio,
             owned_guide,
@@ -3101,16 +3195,27 @@ fn assemble_h3_denoise_plan<'r>(
             shape: g.shape,
             data: g.video.as_slice(),
         });
+        let guide_rgb = conds
+            .owned_guide
+            .as_ref()
+            .and_then(|g| g.rgb_guide.as_ref());
+        let vis_rgb_guides: Vec<Option<&PcrgRgbVideoGuide>> = conds
+            .owned_vis_rgb_guides
+            .iter()
+            .map(Option::as_ref)
+            .collect();
         let pcrg_summary = plan
-            .apply_pcrg_pruning(
+            .apply_pcrg_pruning_with_rgb_guides(
                 guide_clean.as_ref(),
+                guide_rgb,
                 &conds.ref_entries,
                 &vis_views,
+                &vis_rgb_guides,
                 anchor_rows,
                 guide_rows,
                 pcrg_cfg,
             )
-            .map_err(|e| invalid_op("apply_pcrg_pruning", e))?;
+            .map_err(|e| invalid_op("apply_pcrg_pruning_with_rgb_guides", e))?;
         if pcrg_summary.videos_pruned > 0 {
             tracing::info!(
                 videos_pruned = pcrg_summary.videos_pruned,
@@ -3118,6 +3223,7 @@ fn assemble_h3_denoise_plan<'r>(
                 kept_video_tokens = pcrg_summary.kept_video_tokens,
                 pruned_video_tokens = pcrg_summary.pruned_video_tokens,
                 kept_ratio = format_args!("{:.3}", pcrg_summary.kept_ratio()),
+                rgb_guided = pcrg_summary.rgb_guided,
                 mean_spatial_energy = format_args!("{:.4}", pcrg_summary.mean_spatial_energy),
                 spatial_floor_p30 = format_args!("{:.4}", pcrg_summary.spatial_floor_p30),
                 temporal_noise_p15 = format_args!("{:.4}", pcrg_summary.temporal_noise_p15),
@@ -3125,6 +3231,7 @@ fn assemble_h3_denoise_plan<'r>(
                 delta_p50 = format_args!("{:.4}", pcrg_summary.delta_p50),
                 delta_p75 = format_args!("{:.4}", pcrg_summary.delta_p75),
                 tile_size = pcrg_cfg.tile_size,
+                tile_score_quantile = format_args!("{:.2}", pcrg_cfg.tile_score_quantile),
                 kv_refresh_step = ?cond_opt.kv_refresh_step,
                 protected_prefix = plan.protected_prefix(),
                 total_tokens = plan.total_tokens(),
@@ -3547,8 +3654,14 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             cfg.text_dim as usize,
                         )
                         .await?;
-                        let (conds, retake_exec) =
-                            prepare_and_encode_h3_conditions(req, &meta, &h3_req, fresh).await?;
+                        let (conds, retake_exec) = prepare_and_encode_h3_conditions(
+                            req,
+                            &meta,
+                            &h3_req,
+                            fresh,
+                            cond_opt.pcrg.is_some(),
+                        )
+                        .await?;
                         // On low-VRAM GPUs (<= 8.5 GiB), eagerly release Video VAE encoder pins and
                         // ephemeral arenas before DiT denoising so the 2.5 GiB encoder does not eat
                         // into the DiT SingleSlot / activation budget.
@@ -4748,6 +4861,7 @@ mod tests {
                                     location: "h3_vit_tile_window_1".into(),
                                     requested_bytes: 512 << 20,
                                     available_bytes: 128 << 20,
+                                    short: strassen::Shortage::of(strassen::Memory::Gpu, strassen::ShortAt::Step),
                                 }));
                             }
                             let ot = sh[2] * 4;
@@ -4826,6 +4940,7 @@ mod tests {
                 location: "h3_image_tile".to_owned(),
                 requested_bytes: 512 << 20,
                 available_bytes: 128 << 20,
+                short: strassen::Shortage::of(strassen::Memory::Gpu, strassen::ShortAt::Step),
             },
         ));
         let ae = oom.into_author_error("h3_image_vae_decode");
@@ -5169,5 +5284,55 @@ mod tests {
         assert_eq!(dk.len(), 1);
         assert_eq!(dq[0].effective_scale, PlateMode::VfxEdit.default_strength() * 4.0);
         assert_eq!(dk[0].effective_scale, PlateMode::VfxEdit.default_strength() * 6.0);
+    }
+
+    #[test]
+    fn h3_vae_latent_pixel_ranges_aligns_to_17_frame_clips_and_stays_in_bounds() {
+        for (pix_n, lat_n, exact_full_cover) in [
+            (120usize, 37usize, true),
+            (124, 37, true),
+            (168, 47, false),
+            (288, 82, false),
+            (362, 107, true),
+        ] {
+            let ranges = h3_vae_latent_pixel_ranges(pix_n, lat_n);
+            assert_eq!(ranges.len(), lat_n);
+            for (t, &(f0, f1)) in ranges.iter().enumerate() {
+                assert!(
+                    f0 < f1 && f1 <= pix_n,
+                    "out-of-bounds range [{f0}, {f1}) at t={t} for {pix_n}->{lat_n}"
+                );
+                let base = (t / 5) * 17;
+                let r = t % 5;
+                if base + 17 <= pix_n {
+                    // Full unpadded 17-frame clip must hit exact `[1, 4, 4, 4, 4]` phase boundaries!
+                    let expected = if r == 0 {
+                        (base, base + 1)
+                    } else {
+                        (base + 1 + (r - 1) * 4, base + 1 + r * 4)
+                    };
+                    assert_eq!((f0, f1), expected, "exact 17-frame clip phase mismatch at t={t} for {pix_n}->{lat_n}");
+                }
+            }
+            // Spot-check clip-1 anchor reset at `t = 5` -> exact pixel frame `[17, 18)`.
+            assert_eq!(ranges[0], (0, 1));
+            assert_eq!(ranges[4], (13, 17));
+            assert_eq!(ranges[5], (17, 18));
+            assert_eq!(ranges[6], (18, 22));
+            if exact_full_cover {
+                assert_eq!(ranges[lat_n - 1].1, pix_n);
+            }
+        }
+        // Specific final-clip clamping check for padded `120 -> 37` (clip 7 starts at 119; t=36 padded with frame 119):
+        let r120 = h3_vae_latent_pixel_ranges(120, 37);
+        assert_eq!(r120[35], (119, 120));
+        assert_eq!(r120[36], (119, 120));
+        // Exact `17n + 5` partition checks for `124 -> 37` and `362 -> 107`:
+        let r124 = h3_vae_latent_pixel_ranges(124, 37);
+        assert_eq!(r124[35], (119, 120));
+        assert_eq!(r124[36], (120, 124));
+        let r362 = h3_vae_latent_pixel_ranges(362, 107);
+        assert_eq!(r362[105], (357, 358));
+        assert_eq!(r362[106], (358, 362));
     }
 }

@@ -595,6 +595,10 @@ mod tests {
         assert!(p_guess < p_prepare_need);
         assert!(p_prepare_need < p_prepare_extra);
         assert!(p_prepare_extra < p_behind);
+        // A list's item, numbered in memory, comes after every run of the journal's.
+        let (run, item) = (crate::run_table::turn(812), crate::run_table::turn(crate::run_table::FIRST_EPHEMERAL_CHILD_ID + 3));
+        assert!(priority::ahead(run, u32::MAX) < priority::ahead(item, 0) && priority::ahead(item, u32::MAX) < p_guess);
+        assert!(priority::guess(run, u32::MAX) < priority::guess(item, 0) && priority::guess(item, u32::MAX) < p_prepare_need);
 
         // Metadata / prefetch helpers stay intact across all SRDF bands.
         for band in 0..=priority::SIZE_BAND_MAX {

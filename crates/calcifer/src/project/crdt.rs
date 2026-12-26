@@ -143,6 +143,17 @@ fn materialize(doc: &AutoCommit, object: &ObjId, value: AmValue<'_>, path: &str,
     }
 }
 
+/// `materialize`, as it stood at `heads`.
+fn said_at(doc: &AutoCommit, object: &ObjId, value: AmValue<'_>, heads: &[ChangeHash]) -> Result<Value, Error> {
+    match value {
+        AmValue::Object(ObjType::Map | ObjType::Table) => doc.map_range_at(object, .., heads)
+            .map(|item| Ok((item.key.to_string(), said_at(doc, &item.id(), item.value.into_value(), heads)?))).collect::<Result<_, Error>>().map(Value::Object),
+        AmValue::Object(ObjType::List) => doc.list_range_at(object, .., heads).map(|item| said_at(doc, &item.id(), item.value.into_value(), heads)).collect::<Result<_, Error>>().map(Value::Array),
+        AmValue::Object(ObjType::Text) => doc.text_at(object, heads).map(Value::String).map_err(invalid),
+        AmValue::Scalar(value) => serde_json::to_value(value).map_err(invalid),
+    }
+}
+
 /// Visit selected map values in native order and inspect every retained alternative.
 fn read_map<T, M: FromIterator<(String, T)>>(
     doc: &AutoCommit,
@@ -755,18 +766,22 @@ impl Document {
             }
             return Ok(Some((place, together(now, then, text)?)));
         }
-        let base = words_of(&then, id, &steps)?;
-        let mut scratch = AutoCommit::new();
-        let text = scratch.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
-        scratch.splice_text(&text, 0, 0, &base).map_err(invalid)?;
-        let mut theirs = scratch.fork();
-        for splice in edits(&base, &current) {
-            splice_in(&mut theirs, &text, &splice)?;
+        Ok(Some((place, merged_words(&words_of(&then, id, &steps)?, &current, splices)?)))
+    }
+
+    /// The fields of box `id` as the document stood at `heads`: what a save made there was made from. None: it stands there still, or has no such
+    /// heads or no such box then. Read in place, since a fork writes the whole history again.
+    pub(super) fn fields_at(&self, id: &str, heads: &[String]) -> Result<Option<Value>, Error> {
+        let Ok(heads) = heads.iter().map(|head| head.parse::<ChangeHash>()).collect::<Result<Vec<_>, _>>() else { return Ok(None) };
+        if heads.iter().collect::<BTreeSet<_>>() == self.heads.iter().collect::<BTreeSet<_>>() {
+            return Ok(None);
         }
-        for splice in splices {
-            splice_in(&mut scratch, &text, splice)?;
+        let mut at = ROOT;
+        for step in ["boxes", id, "fields"] {
+            let Some((AmValue::Object(ObjType::Map), found)) = self.doc.get_at(&at, step, &heads).map_err(invalid)? else { return Ok(None) };
+            at = found;
         }
-        Ok(Some((place, together(scratch, theirs, &text)?)))
+        said_at(&self.doc, &at, AmValue::Object(ObjType::Map), &heads).map(Some)
     }
 
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
@@ -1652,10 +1667,10 @@ fn pair(held: &[Value], items: &[Value], from: usize, found: &mut [Option<usize>
     }
 }
 
-/// Whether `is` can be `was` with a change in it. Another `id` or `ref` is another item.
+/// Whether `is` can be `was` with a change in it. Another `id`, `ref` or `clip` is another item.
 fn alike(was: &Value, is: &Value) -> bool {
     match (was, is) {
-        (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
+        (Value::Object(was), Value::Object(is)) => ["id", "ref", "clip"].iter().all(|key| was.get(*key) == is.get(*key)),
         _ => std::mem::discriminant(was) == std::mem::discriminant(is),
     }
 }
@@ -1663,11 +1678,62 @@ fn alike(was: &Value, is: &Value) -> bool {
 /// `now` in `field` with the step from `found` to `wanted` taken where all is still as `found` has it: a whole text, an entry of a map, an item of a
 /// list. What was changed since stays, and so does a text with something new inside it.
 pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    step(prose, field, found, wanted, now, false)
+}
+
+/// What `field` says once `wanted`, made from `found`, is saved over `now`: what was written since stays, and where both changed the same, `wanted`
+/// stands, also in an item that was taken out since (cl-1684). A Character's photos and their pins are two lists in step, so they go as pairs.
+pub(super) fn saved_over(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
+    use super::character::{paired, unpaired};
+    let [found, wanted, now] = [found, wanted, now].map(whole);
+    if field != "character" {
+        return step(prose, field, &found, &wanted, &now, true);
+    }
+    unpaired(step(prose, field, &paired(&found), &paired(&wanted), &paired(&now), true))
+}
+
+/// `value` with each `1.0` in it as `1`: the page has one kind of number, and what differs only in that wasn't changed.
+fn whole(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|is| number.is_f64() && is.fract() == 0.0 && is.abs() < (1u64 << 53) as f64).map_or_else(|| value.clone(), |is| json!(is as i64)),
+        Value::Array(items) => items.iter().map(whole).collect(),
+        Value::Object(fields) => fields.iter().map(|(key, value)| (key.clone(), whole(value))).collect::<Map<_, _>>().into(),
+        _ => value.clone(),
+    }
+}
+
+/// `same_items`, each with whether it was moved: what that leaves over is the same item by itself, or else by its `id`, `ref` or `clip`, if
+/// either side has it over once. A plain value that differs is another item, so of two that each replaced one, both stay.
+fn same_or_moved(held: &[Value], items: &[Value]) -> Vec<Option<(usize, bool)>> {
+    let mut found: Vec<_> = same_items(held, items).into_iter().zip(items)
+        .map(|(at, item)| at.filter(|&at| item.is_object() || item.is_array() || held[at] == *item).map(|at| (at, false))).collect();
+    let name = |item: &Value| ["id", "ref", "clip"].map(|key| item.get(key).cloned());
+    for like in [&(|a: &Value, b: &Value| a == b) as &dyn Fn(&Value, &Value) -> bool, &|a, b| name(a).iter().any(Option::is_some) && name(a) == name(b)] {
+        let was: Vec<_> = (0..held.len()).filter(|at| !found.iter().flatten().any(|(was, _)| was == at)).collect();
+        let is: Vec<_> = (0..items.len()).filter(|&at| found[at].is_none()).collect();
+        for &at in &is {
+            let mut same = was.iter().filter(|&&was| like(&held[was], &items[at]));
+            if let (Some(&was), None) = (same.next(), same.next()) && is.iter().filter(|&&is| like(&held[was], &items[is])).count() == 1 {
+                found[at] = Some((was, true));
+            }
+        }
+    }
+    found
+}
+
+/// `taken_back`, or with `wins`, `saved_over`: what this step changed goes even where it was changed since.
+fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, wins: bool) -> Value {
     let fits = |value: &Value| value.is_null() || alike(value, now);
     let items = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let named = |item: &Value| item.get("id").or(item.get("ref")).is_some();
     match (now, found, wanted) {
         _ if now == found => wanted.clone(),
+        _ if wanted == found => now.clone(),
+        // Cleared since: what's added to it is all there is.
+        (Value::Null, ..) if wins && (found.is_array() && wanted.is_array()) => step(prose, field, found, wanted, &Value::Array(vec![]), wins),
+        (Value::String(text), Value::String(mine), Value::String(was)) if wins && prose.has(field) => {
+            merged_words(mine, text, &edits(mine, was)).map_or_else(|_| wanted.clone(), Value::String)
+        }
         (Value::String(text), Value::String(mine), Value::String(was)) if prose.has(field) => {
             // In a field that was empty before, another computer can have written the same words. And it can have put back what both took out.
             let unsure = was.is_empty() || text.find(mine) != text.rfind(mine) || was.contains(mine) && text.contains(was);
@@ -1677,31 +1743,77 @@ pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Val
             let mut is = held.clone();
             for key in [found, wanted].into_iter().filter_map(Value::as_object).flat_map(serde_json::Map::keys) {
                 let at = |of: &Value| of.get(key).cloned().unwrap_or_default();
-                match taken_back(prose, key, &at(found), &at(wanted), &at(now)) {
+                match step(prose, key, &at(found), &at(wanted), &at(now), wins) {
                     Value::Null => is.remove(key),
                     value => is.insert(key.clone(), value),
                 };
             }
-            is.into()
-        }
-        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
-            let (found, wanted) = (items(found), items(wanted));
-            let made = same_items(&wanted, &found);
-            let stands = |(item, mine): (&Value, Option<usize>)| match (mine.and_then(|mine| made[mine]), mine.is_some_and(|mine| found[mine] == *item)) {
-                (was, true) => was.map(|was| (Some(was), wanted[was].clone())),
-                (was, false) => Some((was, item.clone())),
-            };
-            let mut is: Vec<_> = held.iter().zip(same_items(&found, held)).filter_map(stands).collect();
-            for (at, item) in wanted.iter().enumerate().filter(|(at, _)| !made.contains(&Some(*at))) {
-                if !is.iter().any(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
-                    let after = is.iter().rposition(|(was, _)| was.is_some_and(|was| was < at)).map_or(0, |last| last + 1);
-                    is.insert(after, (Some(at), item.clone()));
+            // Where a clip begins and ends is one value: of two people, each can have set one end past the other's.
+            let ends = |of: &Value| ["in", "out", "frames"].map(|key| (key, of.get(key).cloned().unwrap_or_default()));
+            if wins && held.contains_key("clip") && ends(found) != ends(wanted) {
+                for (key, value) in ends(wanted) {
+                    if value.is_null() { is.remove(key); } else { is.insert(key.to_owned(), value); }
                 }
             }
+            if wins && wanted.is_null() && is.is_empty() { Value::Null } else { is.into() }
+        }
+        (Value::Array(held), ..) if fits(found) && fits(wanted) => {
+            let (emptied, found, wanted) = (wanted.is_null(), items(found), items(wanted));
+            let same = |held: &[Value], items: &[Value]| match wins {
+                true => same_or_moved(held, items),
+                false => same_items(held, items).into_iter().map(|at| at.map(|at| (at, false))).collect(),
+            };
+            let (made, there) = (same(&wanted, &found), same(&found, held));
+            let mut is: Vec<(Option<usize>, Value)> = vec![];
+            // What this step moved goes where it put it, as it is now.
+            let mut moved = BTreeMap::new();
+            for (item, mine) in held.iter().zip(&there) {
+                match *mine {
+                    Some((mine, _)) if wins || found[mine] == *item => if let Some((was, goes)) = made[mine] {
+                        let item = step(prose, "", &found[mine], &wanted[was], item, wins);
+                        if goes { moved.insert(was, item); } else { is.push((Some(was), item)); }
+                    },
+                    mine => is.push((mine.and_then(|(mine, _)| made[mine]).map(|(was, _)| was), item.clone())),
+                }
+            }
+            for (at, item) in wanted.iter().enumerate() {
+                let item = match (moved.remove(&at), made.iter().position(|is| is.is_some_and(|(is, _)| is == at))) {
+                    (Some(item), _) => item,
+                    // Changed here, and taken out since: the change keeps it.
+                    (None, Some(was)) => if wins && !there.iter().flatten().any(|(is, _)| *is == was) && found[was] != *item { item.clone() } else { continue },
+                    (None, None) => match is.iter_mut().find(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
+                        // Added by both.
+                        Some(both) => {
+                            if wins { *both = (Some(at), step(prose, "", &Value::Null, item, &both.1, wins)); }
+                            continue;
+                        }
+                        None => item.clone(),
+                    },
+                };
+                let after = is.iter().enumerate().filter_map(|(n, (was, _))| was.filter(|was| *was < at).map(|was| (was, n))).max().map_or(0, |(_, n)| n + 1);
+                is.insert(after, (Some(at), item));
+            }
+            if wins && emptied && is.is_empty() { return Value::Null; }
             is.into_iter().map(|(_, item)| item).collect()
         }
+        _ if wins => wanted.clone(),
         _ => now.clone(),
     }
+}
+
+/// `theirs` and `splices`, both made on `base`, as one.
+fn merged_words(base: &str, theirs: &str, splices: &[Splice]) -> Result<String, Error> {
+    let mut ours = AutoCommit::new();
+    let text = ours.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
+    ours.splice_text(&text, 0, 0, base).map_err(invalid)?;
+    let mut other = ours.fork();
+    for splice in edits(base, theirs) {
+        splice_in(&mut other, &text, &splice)?;
+    }
+    for splice in splices {
+        splice_in(&mut ours, &text, splice)?;
+    }
+    together(ours, other, &text)
 }
 
 /// Splits a dotted box-field path into traversal steps.

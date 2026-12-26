@@ -601,7 +601,6 @@ impl Calcifer {
     pub(crate) fn open(home: &Path) -> Result<Arc<Self>, Error> {
         let store = Store::open(&home.join("state.db"))?;
         let projects = Instant::now();
-        project::vault::sweep_runtime(home);
         project::vault::index_roots(store.project_roots()?);
         tracing::info!(target: "cozy.service_health", step = "store_projects", ms = projects.elapsed().as_millis() as u64, "started");
         // A run outside any project stages its inputs here; a project's run in the project (`private_io::input_root`).

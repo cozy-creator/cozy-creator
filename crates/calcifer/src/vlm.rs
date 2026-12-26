@@ -607,15 +607,12 @@ where
                 PrepareOutcome::Pending => {}
             },
             Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                if let Some(snapshot) = lookup_run(&run.id) {
-                    match classify_prepare_run(&snapshot) {
-                        PrepareOutcome::Completed => return Ok(()),
-                        PrepareOutcome::Failed(err) => return Err(err),
-                        PrepareOutcome::Pending => {}
-                    }
-                }
-            }
+            Err(broadcast::error::RecvError::Lagged(_)) => match lookup_run(&run.id).map(|now| classify_prepare_run(&now)) {
+                // No record of it: it ended, and was cleared away once a newer one had.
+                None | Some(PrepareOutcome::Completed) => return Ok(()),
+                Some(PrepareOutcome::Failed(err)) => return Err(err),
+                Some(PrepareOutcome::Pending) => {}
+            },
             Err(broadcast::error::RecvError::Closed) => {
                 if let Some(snapshot) = lookup_run(&run.id) {
                     match classify_prepare_run(&snapshot) {
@@ -1272,26 +1269,12 @@ mod tests {
         assert_eq!(err.kind, Kind::Unavailable);
         assert_eq!(err.code, "calcifer_stopping");
 
-        // 5. Broadcast lag recovers completion from the store lookup callback.
+        // 5. Broadcast lag recovers completion from the store lookup callback, or from there being no record any more.
         let (lag_tx, mut lag_tail) = broadcast::channel::<(RunId, Event)>(1);
-        let _ = lag_tx.send((
-            other_id.clone(),
-            Event::Log {
-                sequence_number: 1,
-                at_ms: 1_000,
-                level: "info".into(),
-                text: "msg 1".into(),
-            },
-        ));
-        let _ = lag_tx.send((
-            other_id,
-            Event::Log {
-                sequence_number: 2,
-                at_ms: 2_000,
-                level: "info".into(),
-                text: "msg 2".into(),
-            },
-        ));
+        let lag = || for n in 1..=2 {
+            let _ = lag_tx.send((other_id.clone(), Event::Log { sequence_number: n, at_ms: 1_000, level: "info".into(), text: "msg".into() }));
+        };
+        lag();
         let completed = test_prep_run_snapshot(
             "run-prep-live",
             "machine/update",
@@ -1306,6 +1289,9 @@ mod tests {
             .await
             .is_ok()
         );
+        lag();
+        let ended = wait_for_preparing_run(&queued, &mut lag_tail, &mut stop_rx, None, |_| None);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), ended).await.expect("it goes on waiting").is_ok());
 
         // 6. Broadcast channel closing recovers terminal completion/failure via snapshot lookup,
         // and returns an error when no terminal state is present.

@@ -191,6 +191,28 @@ pub(super) fn snapshot(
     Ok(())
 }
 
+/// A Character with each photo and its pin as one item, `{ref, pin}`, so that a merge keeps them together. Without a pin for each photo, as
+/// `cozy apply` writes it, none has one.
+pub(super) fn paired(character: &Value) -> Value {
+    let mut paired = character.clone();
+    if let Some(raws) = character["raws"].as_array() && let Some(fields) = paired.as_object_mut() {
+        let pins = character["rawPins"].as_array().filter(|pins| pins.len() == raws.len());
+        fields.remove("rawPins");
+        fields.insert("raws".to_owned(), raws.iter().enumerate().map(|(i, raw)| json!({"ref": raw, "pin": pins.map(|pins| &pins[i])})).collect());
+    }
+    paired
+}
+
+/// `paired`, back in two lists.
+pub(super) fn unpaired(mut character: Value) -> Value {
+    if character["rawPins"].is_null() && let Some(photos) = character["raws"].as_array().cloned() {
+        let pins = photos.iter().map(|photo| photo.get("pin").cloned().unwrap_or_default()).collect();
+        let raws = photos.into_iter().map(|photo| photo.get("ref").cloned().unwrap_or(photo)).collect();
+        (character["raws"], character["rawPins"]) = (raws, pins);
+    }
+    character
+}
+
 /// Generated takes belong to the project. A client can select a known take, never substitute
 /// a different face or body under an existing id. A write from an older tab may omit later takes.
 fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {

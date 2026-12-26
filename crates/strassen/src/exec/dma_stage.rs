@@ -4,7 +4,8 @@
 //! far apart they lie on disk and on the card, and is one job for a reader. Reader threads fill the
 //! pieces while the caller goes on (it makes the next tensor's memory on the card, say), and the
 //! caller's thread starts the copies in the order they were queued. So reading, copying and the
-//! caller's own work overlap.
+//! caller's own work overlap. What a weight needs on the card once it's there ([`DmaRing::then`])
+//! starts in that order too.
 
 #![forbid(unsafe_code)]
 
@@ -23,6 +24,8 @@ use crate::cuda_ffi::{
 };
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::executor::ExecError;
+#[cfg(feature = "cuda")]
+use crate::exec::executor::map_strassen_err;
 
 pub const DEFAULT_PINNED_DMA_SLOT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PINNED_DMA_STAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -67,6 +70,8 @@ pub(crate) struct DmaUploadOutcome {
 pub(crate) enum UploadSource {
     File(Arc<File>, u64),
     Bytes(Arc<dyn AsRef<[u8]> + Send + Sync>, usize),
+    /// Made by the reader, right in pinned memory: writes the bytes from the given offset on.
+    Made(Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, usize),
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -75,14 +80,15 @@ impl UploadSource {
         Self::Bytes(Arc::new(bytes), 0)
     }
 
-    fn skip(&self, n: usize) -> Self {
+    pub(super) fn skip(&self, n: usize) -> Self {
         match self {
             Self::File(file, at) => Self::File(Arc::clone(file), at + n as u64),
             Self::Bytes(bytes, at) => Self::Bytes(Arc::clone(bytes), at + n),
+            Self::Made(make, at) => Self::Made(Arc::clone(make), at + n),
         }
     }
 
-    fn read(&self, buf: &mut [u8]) -> Result<(), ExecError> {
+    pub(super) fn read(&self, buf: &mut [u8]) -> Result<(), ExecError> {
         let err = |detail: String| ExecError::Backend {
             context: "dma_ring_read".to_owned(),
             detail,
@@ -96,6 +102,10 @@ impl UploadSource {
                     err(format!("{} B at {at} exceed {} B", buf.len(), src.len()))
                 })?;
                 buf.copy_from_slice(part);
+                Ok(())
+            }
+            Self::Made(make, at) => {
+                make(*at, buf);
                 Ok(())
             }
         }
@@ -189,11 +199,16 @@ struct Piece<B: DmaRingBackend> {
     parts: Vec<CopyPart<B::Dst>>,
 }
 
+/// Puts work on the copy stream.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) type After = Box<dyn FnOnce() -> Result<(), ExecError> + Send>;
+
 /// A piece with a reader, which sends it back filled.
 #[cfg(any(feature = "cuda", test))]
 struct Reading<B: DmaRingBackend> {
     filled: mpsc::Receiver<(B::Slot, Result<(), ExecError>)>,
     parts: Vec<CopyPart<B::Dst>>,
+    then: Vec<After>,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -315,6 +330,34 @@ impl<B: DmaRingBackend> DmaRing<B> {
         Ok(())
     }
 
+    /// Runs `after` as soon as every copy queued so far has started, and before one queued later does. Only within [`Self::load`].
+    pub(crate) fn then(&mut self, after: After) -> Result<(), ExecError> {
+        self.dispatch();
+        match self.reading.back_mut() {
+            Some(last) => last.then.push(after),
+            None => after().inspect_err(|_| self.lost = true)?,
+        }
+        Ok(())
+    }
+
+    /// `alloc`, and once more if the card is full: by then what is queued has started, and `work`, which it used, is free.
+    /// Only within [`Self::load`].
+    pub(crate) fn making_room<W, T>(
+        &mut self,
+        work: &mut Option<W>,
+        alloc: impl Fn() -> Result<T, ExecError>,
+    ) -> Result<T, ExecError> {
+        match alloc() {
+            Err(ExecError::OutOfMemory { .. }) if work.is_some() => {
+                self.start_queued()?;
+                *work = None;
+                tracing::debug!("the card is full: a load gives back the memory its LoRA merges worked in");
+                alloc()
+            }
+            done => done,
+        }
+    }
+
     /// Without any pinned memory: read into ordinary memory and copy from there.
     fn queue_pageable(
         &mut self,
@@ -347,6 +390,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
         self.reading.push_back(Reading {
             filled,
             parts: piece.parts,
+            then: Vec::new(),
         });
         on_reader(Box::new(move || {
             let buf = slot.as_mut();
@@ -371,10 +415,10 @@ impl<B: DmaRingBackend> DmaRing<B> {
                 Err(mpsc::TryRecvError::Disconnected) => None,
             }
         };
-        let parts = self
+        let (parts, then) = self
             .reading
             .pop_front()
-            .map(|r| r.parts)
+            .map(|r| (r.parts, r.then))
             .unwrap_or_default();
         let Some((slot, read)) = filled else {
             self.lost = true;
@@ -392,6 +436,9 @@ impl<B: DmaRingBackend> DmaRing<B> {
         match self.backend.launch(slot, &parts, self.stream) {
             Ok(xfer) => {
                 self.copying.push_back(xfer);
+                then.into_iter()
+                    .try_for_each(|after| after())
+                    .inspect_err(|_| self.lost = true)?;
                 Ok(true)
             }
             Err(err) => {
@@ -490,16 +537,9 @@ impl<B: DmaRingBackend> Drop for DmaRing<B> {
 #[cfg(feature = "cuda")]
 fn map_dma_err(ctx: &str, bytes: u64, err: crate::Error) -> ExecError {
     match err {
-        crate::Error::Cancelled => ExecError::Cancelled,
-        crate::Error::OutOfMemory(m) => ExecError::OutOfMemory {
-            location: format!("{ctx}: {m}"),
-            requested_bytes: bytes,
-            available_bytes: 0,
-        },
-        other => ExecError::Backend {
-            context: ctx.to_owned(),
-            detail: other.to_string(),
-        },
+        // Another program's memory doesn't step this one's plan down.
+        crate::Error::ForeignMemoryPressure { .. } => ExecError::Backend { context: ctx.to_owned(), detail: err.to_string() },
+        err => map_strassen_err(ctx, bytes, err),
     }
 }
 
@@ -635,7 +675,7 @@ mod tests {
     }
 
     fn full() -> ExecError {
-        ExecError::OutOfMemory { location: "mock".into(), requested_bytes: 0, available_bytes: 0 }
+        ExecError::past_limit("mock".into(), 0, 0)
     }
 
     type Card = Rc<RefCell<Vec<u8>>>;
@@ -818,17 +858,31 @@ mod tests {
         let (first, second) = (weight(SLOT, 1), weight(SLOT, 2));
         let slow = UploadSource::Bytes(Arc::new(Later(Mutex::new(wait), first.clone())), 0);
         let mut ring = ring(Mock::default(), 64 * 1024);
-        let dst = card(2 * SLOT);
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let after = |n: u8| -> After {
+            let started = Arc::clone(&started);
+            Box::new(move || Ok(started.lock().unwrap().push(n)))
+        };
+        let dst = card(2 * SLOT + 1);
         ring.load(|ring| {
             ring.queue(&dst, 0, &slow, SLOT)?;
-            ring.queue(&dst, SLOT, &UploadSource::bytes(second.clone()), SLOT)?;
+            ring.then(after(1))?;
+            assert!(started.lock().unwrap().is_empty(), "its weight isn't there yet");
+            ring.queue(&dst, SLOT, &UploadSource::bytes(second.clone()), 1)?;
+            ring.then(after(2))?;
             go.send(()).unwrap();
+            // Both pieces are in use, so this one waits for the first copy and what follows it.
+            ring.queue(&dst, SLOT + 1, &UploadSource::bytes(second.clone()), SLOT)?;
+            assert_eq!(started.lock().unwrap()[0], 1);
             Ok(())
         })
         .unwrap();
-        assert_eq!(*ring.backend.log.borrow(), [Op::Start(0), Op::Start(1)]);
+        assert_eq!(*started.lock().unwrap(), [1, 2]);
+        ring.then(after(3)).unwrap();
+        assert_eq!(*started.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(ring.backend.log.borrow()[..2], [Op::Start(0), Op::Start(1)]);
         ring.drain().unwrap();
-        assert!(*dst.borrow() == [first, second].concat());
+        assert!(*dst.borrow() == [&first[..], &second[..1], &second[..]].concat());
     }
 
     /// `cr-444` P0-3: what is under way must still be waited for when a later copy can't start.
@@ -879,6 +933,33 @@ mod tests {
             let whole = cards.iter().zip(&all).all(|(dst, w)| *dst.borrow() == *w);
             assert_eq!((matches!(res, Ok(Err(_))), whole), (fail.is_none(), fail.is_none()), "failure at {fail:?}");
         }
+        // Work behind a copy that finds no memory has left its weight unfinished, whether it runs late or at once.
+        for copies in [0, 1] {
+            let (mut ring, dst, src) = (ring(Mock::default(), 64 * 1024), card(9), UploadSource::bytes(weight(9, 1)));
+            let res = ring.load_until_full(|ring| {
+                ring.queue(&dst, 0, &src, 9 * copies)?;
+                ring.then(Box::new(|| Err(full())))
+            });
+            assert!(matches!(res, Err(ExecError::OutOfMemory { .. })), "{copies} copies: {res:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_card_gets_back_what_queued_work_used() {
+        let (mut ring, dst, src) = (ring(Mock::default(), 64 * 1024), card(9), UploadSource::bytes(weight(9, 1)));
+        let memory = Arc::new(());
+        let mut work = Some(Arc::clone(&memory));
+        ring.load(|ring| {
+            ring.queue(&dst, 0, &src, 9)?;
+            let used = work.clone();
+            ring.then(Box::new(move || Ok(drop(used))))?;
+            ring.making_room(&mut work, || if Arc::strong_count(&memory) == 1 { Ok(()) } else { Err(full()) })?;
+            assert!(work.is_none());
+            // Nothing is left to give back.
+            assert!(matches!(ring.making_room(&mut work, || Err::<(), _>(full())), Err(ExecError::OutOfMemory { .. })));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

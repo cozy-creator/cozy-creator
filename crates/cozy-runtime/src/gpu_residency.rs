@@ -75,6 +75,8 @@ pub struct GpuResidencySnapshot {
     pub effective_capacity_bytes: u64,
     pub driver_overhead_bytes: u64,
     pub usable_capacity_bytes: u64,
+    /// What more is usable at most once the GPU's libraries are loaded.
+    pub unmeasured_reserve_bytes: u64,
     pub model_weight_vram_bytes: u64,
     pub reserved_vram_bytes: u64,
     pub accounted_used_vram_bytes: u64,
@@ -157,7 +159,9 @@ pub fn estimate_invoke_activation_working_set(
 /// `strassen::exec` + `varena` admission (zero `DryRun`, always non-zero working-set floor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAdmissionSpec {
+    /// All weights of the component the blocks belong to.
     pub total_weight_bytes: u64,
+    /// What every pass reads beside its blocks.
     pub pinned_weight_bytes: u64,
     pub block_vmm_bytes: Vec<u64>,
     pub peak_activation_bytes: u64,
@@ -297,6 +301,12 @@ impl DeviceResidencyState {
         let mut usable_capacity_bytes =
             effective_capacity_bytes.saturating_sub(driver_overhead_bytes);
 
+        #[cfg(feature = "cuda")]
+        let unmeasured_reserve_bytes =
+            varena::GpuMemoryManager::get(gpu_id).map_or(0, |mgr| mgr.unmeasured_reserve_bytes() as u64);
+        #[cfg(not(feature = "cuda"))]
+        let unmeasured_reserve_bytes = 0;
+
         // Single VRAM authority (`var-043` / `var-048`): reconcile capacity directly against the
         // live `varena::GpuMemoryManager` (including measured library baseline + external VRAM
         // debits + `--vram-cap`) so `GpuDeviceResidency` never diverges from `varena`.
@@ -368,6 +378,7 @@ impl DeviceResidencyState {
             effective_capacity_bytes,
             driver_overhead_bytes,
             usable_capacity_bytes,
+            unmeasured_reserve_bytes,
             model_weight_vram_bytes,
             reserved_vram_bytes,
             accounted_used_vram_bytes,
@@ -598,9 +609,33 @@ impl GpuDeviceResidency {
             });
         }
         let non_evictable = st.non_evictable_bytes(&snap, protected_models);
-        let available_bytes = snap.usable_capacity_bytes.saturating_sub(non_evictable);
         drop(st);
+        self.admit(spec, &snap, non_evictable)
+    }
 
+    /// The decision for a card in the state `snap`, of which `non_evictable` bytes can't leave.
+    pub(crate) fn admit(
+        &self,
+        spec: &LiveAdmissionSpec,
+        snap: &GpuResidencySnapshot,
+        non_evictable: u64,
+    ) -> std::result::Result<LiveAdmissionDecision, LiveAdmissionRefusal> {
+        let available = snap.usable_capacity_bytes.saturating_sub(non_evictable);
+        match self.admit_within(spec, snap, available) {
+            // The libraries are loaded only by a run that is let in, so nobody would ever learn what they leave free.
+            Err(_) if snap.unmeasured_reserve_bytes > 0 => {
+                self.admit_within(spec, snap, available + snap.unmeasured_reserve_bytes)
+            }
+            decided => decided,
+        }
+    }
+
+    fn admit_within(
+        &self,
+        spec: &LiveAdmissionSpec,
+        snap: &GpuResidencySnapshot,
+        available_bytes: u64,
+    ) -> std::result::Result<LiveAdmissionDecision, LiveAdmissionRefusal> {
         let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
         let pinned_vmm = vmm_align_saturating(spec.pinned_weight_bytes);
         let peak_act_vmm = vmm_align_saturating(spec.peak_activation_bytes).max(min_page);
@@ -622,6 +657,7 @@ impl GpuDeviceResidency {
         };
 
         let lookahead = strassen::exec::planner::select_lookahead_residency_mode(
+            vmm_align_saturating(spec.total_weight_bytes),
             pinned_vmm,
             &aligned_blocks,
             peak_act_vmm,
@@ -685,7 +721,7 @@ impl GpuDeviceResidency {
         let snap = st.snapshot(self.gpu_id);
         let effective_usable = snap.usable_capacity_bytes;
         let non_evictable = st.non_evictable_bytes(&snap, protected_models);
-        let available = effective_usable.saturating_sub(non_evictable);
+        let available = effective_usable.saturating_sub(non_evictable).saturating_add(snap.unmeasured_reserve_bytes);
         // Fail closed whenever capacity is unknown (`effective_capacity_bytes == 0`), zero usable
         // (`effective_usable == 0`), or insufficient (`bytes > available`) — never silently bypass
         // admission even for a 0-byte floor (`cr-415`, Codex #11).

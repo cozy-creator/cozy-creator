@@ -2951,7 +2951,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_routings_rental_is_the_card_and_count_asked_for() {
-        use axum::{Json, Router, routing::{get, post}};
+        use axum::{Json, Router, http::StatusCode, routing::{get, post}};
 
         let (quoted, mut quotes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
         let hub = Router::new()
@@ -2959,6 +2959,9 @@ pub(crate) mod tests {
             .route("/v1/rental-quotes", post(move |Json(ask): Json<serde_json::Value>| async move {
                 quoted.send(ask).unwrap();
                 Json(serde_json::json!({"price_usd_micros_per_hour": 1, "container_disk_gb": 300, "expected_price": {}}))
+            }))
+            .route("/v1/rentals", post(|| async {
+                (StatusCode::CONFLICT, Json(serde_json::json!({"error": {"kind": "conflict", "code": "rental.price_rose", "message": "rtx-5090 now costs $9.00/h"}})))
             }));
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
@@ -2982,6 +2985,14 @@ pub(crate) mod tests {
         api.machines.rent_for(&row, row.wants.strip_prefix("new:").unwrap());
         let ordered = tokio::time::timeout(std::time::Duration::from_secs(30), quotes.recv()).await.expect("no card was quoted").unwrap();
         assert_eq!((ordered["sku"].as_str(), ordered["accelerator_count"].as_i64()), (Some("rtx-5090"), Some(2)), "{ordered}");
+        // Refused, the run says the Hub's own code: a script tells a price above the one agreed from any other refusal (cl-1721).
+        let refused = async {
+            loop {
+                if let Some(reason) = store.recorded(&super::auto_route_run_key("size")).unwrap().unwrap().0.reason { break reason; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(30), refused).await.expect("the run wasn't refused").code, "rental.price_rose");
         server.abort();
     }
 
