@@ -1673,7 +1673,7 @@ struct AudioSourceProbe {
     /// When its picture starts on the file's own clock, which an MPEG file doesn't start at 0; its
     /// sound's start, if it has no picture.
     picture_at_s: f64,
-    has_picture: bool,
+    sound_at_s: f64,
     audio_channels: Option<u16>,
 }
 
@@ -1689,14 +1689,14 @@ impl AudioSourceProbe {
     }
 }
 
-/// The filters that put a sound where it is against its picture, from `from_s` of FFmpeg's clock on: silent
-/// until a track that starts later. With `-copyts` that's the file's own clock. Without, FFmpeg counts from
-/// the file's start, but an MPEG file from the first stream in use, wherever the others start.
+/// The filters that put a sound where it is against its picture, from `from_s` of `clock` on: silent until
+/// a track that starts later. `PTS` is the file's own clock with `-copyts` only: without, FFmpeg counts an
+/// MPEG file from the first stream in use, wherever the others start.
 #[cfg(feature = "ffmpeg")]
-fn placed(from_s: f64, end_s: Option<f64>) -> String {
+fn placed(clock: &str, from_s: f64, end_s: Option<f64>) -> String {
     let end = end_s.map_or(String::new(), |end| format!(":end={end:.6}"));
     // Cut before it's filled with silence: FFmpeg makes a whole pause at once, 3 GB for one of 90 minutes.
-    format!("asetpts=round(PTS-{from_s:.9}/TB),atrim=start=0{end},aresample=async=1:first_pts=0")
+    format!("asetpts=round({clock}-({from_s:.9})/TB),atrim=start=0{end},aresample=async=1:first_pts=0")
 }
 
 /// Probe an audio-bearing media file (video container or standalone audio file like WAV/MP3/FLAC/M4A/OGG)
@@ -1745,7 +1745,7 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
             has_audio: false,
             picture_from_s: 0.0,
             picture_at_s: 0.0,
-            has_picture: false,
+            sound_at_s: 0.0,
             audio_channels: None,
         });
     };
@@ -1754,7 +1754,8 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
             && s["disposition"]["attached_pic"].as_i64() != Some(1)
     });
     let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
-    let picture_at_s = video.and_then(starts).or_else(|| starts(audio)).unwrap_or(0.0);
+    let sound_at_s = starts(audio).unwrap_or(0.0);
+    let picture_at_s = video.and_then(starts).unwrap_or(sound_at_s);
     let picture_from_s = starts(&json["format"]).map_or(0.0, |file| (picture_at_s - file).max(0.0));
     let audio_channels = audio["channels"]
         .as_u64()
@@ -1764,7 +1765,7 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
         has_audio: true,
         picture_from_s,
         picture_at_s,
-        has_picture: video.is_some(),
+        sound_at_s,
         audio_channels,
     })
 }
@@ -1807,7 +1808,7 @@ pub fn mux_video_with_source_audio(
         return Ok(false);
     }
     let clean_start = if start_s.is_finite() && start_s > 0.0 { start_s } else { 0.0 };
-    let placed = placed(probe.picture_at_s + clean_start, Some(duration_s).filter(|s| s.is_finite() && *s > 0.0));
+    let placed = placed("PTS", probe.picture_at_s + clean_start, Some(duration_s).filter(|s| s.is_finite() && *s > 0.0));
     // Mixed as floats: FFmpeg turns a mix of whole numbers down, 5.1.4 by 10 dB.
     let stereo = format!("{placed},{},aformat=sample_fmts=fltp", probe.to_stereo());
     let mux = |filters: &str, codec: &[&str]| -> Result<bool> {
@@ -2518,9 +2519,10 @@ impl Mp4Reader {
         let whole = start_secs.is_none() && duration_secs.is_none();
         let placed = if whole {
             // Its frames are taken in a row. Where the clock of picture and sound jumps, as in two joined
-            // `.ts` files, nothing is missing: FFmpeg closes that if it counts itself.
+            // `.ts` files, nothing is missing: FFmpeg closes that if it counts itself. Only the sound is in
+            // use, as FFmpeg would take its distance from the picture in the file for a jump too.
             cmd.args(["-dts_delta_threshold", "0.1"]);
-            placed(probe.picture_from_s, None)
+            placed("PTS-STARTPTS", probe.picture_at_s - probe.sound_at_s, None)
         } else {
             let start = start_secs.unwrap_or(0.0);
             cmd.arg("-copyts");
@@ -2528,7 +2530,7 @@ impl Mp4Reader {
                 cmd.args(["-ss", &format!("{:.9}", probe.picture_from_s + start)]);
             }
             // `-t` cuts to the sample.
-            placed(probe.picture_at_s + start, duration_secs.map(|dur| dur + 1.0))
+            placed("PTS", probe.picture_at_s + start, duration_secs.map(|dur| dur + 1.0))
         };
         cmd.args(["-protocol_whitelist", "file,pipe", "-i"]).arg(&file_arg);
         if let Some(dur) = duration_secs {
@@ -2544,12 +2546,10 @@ impl Mp4Reader {
             "-f",
             "f32le",
             "pipe:1",
-        ]);
-        if whole && probe.has_picture {
-            // In use, so that FFmpeg counts from the file's start.
-            cmd.args(["-map", "0:V:0", "-c", "copy", "-f", "null", "-"]);
-        }
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
         let out = cmd.output().map_err(|e| {
             MediaError::Runtime(format!("failed to invoke ffmpeg audio decode: {e}"))

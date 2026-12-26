@@ -98,10 +98,11 @@ fn red(mean: [f64; 3]) -> bool {
     mean.iter().zip(RED).all(|(got, want)| (got - want).abs() < 4.0)
 }
 
-/// The largest step away from `SOUND`, in full scale. It is read from the picture's start on.
+/// The largest step away from `SOUND`, in full scale. It is read from the picture's start on, by the file's
+/// own clock: a whole read may be a sample off that.
 fn off_sound(video: &Path) -> f64 {
     let from_s = Mp4Reader::probe(video).unwrap().picture_from_s;
-    let heard = Mp4Reader::read_audio_stereo_f32(video, 48_000, None, None).unwrap().left;
+    let heard = Mp4Reader::read_audio_stereo_f32(video, 48_000, Some(0.0), None).unwrap().left;
     let edge = 2_400; // AAC starts and ends softly.
     heard[..heard.len() - edge]
         .iter()

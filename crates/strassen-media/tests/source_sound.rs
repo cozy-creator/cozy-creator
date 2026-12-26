@@ -141,6 +141,14 @@ fn a_model_hears_the_sound_where_it_is_against_the_picture() {
         }
     }
 
+    // An encoder fed with little sound: its packets lie far from the picture's of the same moment.
+    let sparse = dir.path().join("sparse.ts");
+    let beep = "0.5*sin(2*PI*880*t)*between(t,3,3.3)";
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=5", "-f", "lavfi", "-i", &format!("aevalsrc=exprs='{beep}|{beep}':s=48000:d=5"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"], &sparse);
+    let left = decode_video_file_packed_rgb8_with_audio(&sparse, Some(48_000)).unwrap().audio.unwrap().left;
+    let beeps = left.iter().position(|v| v.abs() > 0.1).unwrap() as f64 / 48_000.0;
+    assert!((beeps - 3.0).abs() < 0.015, "the beep comes at {beeps} s");
+
     // Two parts of 3 s in one file, the second's clock some seconds ahead: its frames come in a row, and so
     // does the sound. The second part starts with its encoder's lead-in.
     for jump_s in [30, 5] {
