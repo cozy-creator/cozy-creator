@@ -523,7 +523,10 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
                 if unfinished()? { records.keep()?; }
                 // Its last run may have ended, and let go, just before there was anything to let go.
                 let turn = records.turn();
-                if !unfinished()? { records.let_go(turn, 0); }
+                if !unfinished()? {
+                    records.clear_plans();
+                    records.let_go(turn, 0);
+                }
                 let runs = engine.read_journal(|journal| journal.unfinished_records(&descriptor.project_id))?;
                 for submission in crate::private_journal::keep_unfinished(runs).into_iter().filter(|run| !run.preparation_id.is_empty()) {
                     // Kept by the engine once read (`RunTable`); one that can't be is that run's own trouble.
