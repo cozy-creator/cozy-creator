@@ -3208,6 +3208,7 @@ impl Engine {
                 self.run_table.evict_flushed_top_level(&key);
                 self.ended(&record);
             }
+            self.let_go(&record);
         }
         flushed.map(|()| record)
     }

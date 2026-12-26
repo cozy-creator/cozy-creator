@@ -2280,8 +2280,11 @@ impl Runs {
             memo,
             answer,
         );
-        if let Err(error) = bound {
+        // Canceled before its context was there: nothing else lets go of it.
+        if bound.as_ref().map_or(true, |run| run.state.terminal()) {
             self.end(&self.service.engine.run_key(id));
+        }
+        if let Err(error) = bound {
             // The machine stops: its next start prepares the run again (`Engine::interrupted`).
             if !crate::journal::unwritten(&error) {
                 return Err(error.into());
@@ -4088,6 +4091,36 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// cl-1671: a run, or a call whose caller goes on, is canceled while it's prepared, after the last look at its stop. Its preparation ends
+    /// all the same, and nothing is held for it.
+    #[test]
+    fn a_run_canceled_as_it_was_prepared_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/qwen4");
+        let engine = &runs.service.engine;
+        let held = |id: &str| runs.contexts.lock().unwrap().contains_key(&engine.run_key(id));
+        let model = crate::storage::local(runs.publisher.store(), "local/other").unwrap().unwrap().header;
+        let spec = || {
+            let manifest = Some(stored::Ref { digest: crate::products::unhex(&model.sha256).unwrap(), length: model.length });
+            Spec { warm: false, ..asked_of("ask", json!({"prompt": "Hello"}), &[stored::ModelChoice { manifest, ..local_choice("model", "", &[]) }], (true, "")) }
+        };
+        let goes = prepare(&runs, spec()).unwrap();
+        assert!(held(&goes));
+
+        let caller = engine.get(&goes).unwrap();
+        let accepting = crate::journal::Accepting { id: "canceled", digest: "sha256:canceled", invocation: caller.invocation.clone(), objects: &[], spec: b"{}" };
+        let run = engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0;
+        let invocation = crate::journal::Invocation { parent: goes.clone(), root: goes.clone(), ..caller.invocation.clone() };
+        let call = engine.accept_child("actor", "call", "sha256:call", invocation, &caller, Some(crate::journal::PREPARING)).unwrap().0;
+        for id in [&run.id, &call.id] {
+            assert_eq!(engine.get(id).unwrap().waiting_reason.as_deref(), Some(crate::journal::PREPARING));
+            engine.cancel(id, "actor").unwrap();
+            runs.prepare("actor", id, spec(), &engine.stoppable("nobody stops it")).unwrap();
+            assert_eq!((engine.get(id).unwrap().state, held(id)), (crate::journal::State::Canceled, false));
+        }
+        assert!(held(&goes));
     }
 
     /// The same checkpoint with another of its parts chosen is another plan and another memo, however short ago the last run was.
