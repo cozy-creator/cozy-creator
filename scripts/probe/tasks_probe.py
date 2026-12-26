@@ -21,4 +21,13 @@ for one in done:
     if "error" in one: continue
     calls = [call["name"] for talk in one["talks"] for turn in talk["turns"] for call in turn["calls"]]; check(f"{one['id']}: looks, writes, renders, looks", calls == ["list_boxes", "explain_tool", "write_box", "render", "look_at"] * len(one["talks"]), calls)
     check(f"{one['id']}: its render is asked for and there", all(len(talk["asks"]) == 1 for talk in one["talks"]) and "made_1" in one["after"] and not any(call["failed"] for talk in one["talks"] for turn in talk["turns"] for call in turn["calls"]), [call for talk in one["talks"] for turn in talk["turns"] for call in turn["calls"]])
+# The rest of the card's scripts: what the functions say, a new chat's first word, and the diary, whose calls of functions the small model makes too.
+def script(name, *args, **more):
+    o = subprocess.run([sys.executable, "-I", HERE / "tasks" / name, *map(str, args)], env=env, text=True, capture_output=True, timeout=900); say(name, o.returncode, o.stdout[-2500:], o.stderr[-1500:]); return o
+short = json.loads((F / "tasks.json").read_text()); short["tasks"] = short["tasks"][:1]; G = T / "one-task"; shutil.copytree(F, G); (G / "tasks.json").write_text(json.dumps(short))
+script("tasks.py", h.dir, "journeys/small", T / "shown-out", G, "10"); shown = json.loads((T / "shown-out/shown.json").read_text()) if (T / "shown-out/shown.json").exists() else {}
+check("what the functions say is kept", len(shown.get("explain_tool", {})) > 5 and "picture_1" in shown["main"]["list_boxes"], str(shown)[:800]); say(str(shown.get("main"))[:3000])
+check("a new chat's first word", script("first.py", h.dir, "journeys/small", T / "first-out", "2").returncode == 0)
+o = script("diary.py", h.dir, p.dir, "journeys/small", T / "diary-out", "1"); told = json.loads((T / "diary-out/diary.json").read_text()) if (T / "diary-out/diary.json").exists() else {}
+check("the diary is summed up", o.returncode == 0 and any(one["summary"] for one in told.get("questions", [])), [one["title"] for one in told.get("questions", [])])
 finish()

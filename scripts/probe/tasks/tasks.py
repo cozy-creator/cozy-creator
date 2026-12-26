@@ -58,6 +58,19 @@ def shown(task, before, after, talks):
         return "gone" if name not in after else f"{'changed' if name in before else 'new'} {next((part for part, of in after[name].items() if isinstance(of, dict)), '')} {json.dumps(new, ensure_ascii=False)}"
     return "\n".join(lines + ["Boxes changed (a new one's with its tool's defaults):" if names else "No box changed.", *(f"- {name}: {now(name)}" for name in names), ""])
 
+def shows():
+    """What the functions say of both projects, for a model that isn't here to write its calls after."""
+    said = {}
+    for of, task in (("main", {"id": "shown"}), ("one", {"id": "shown-one", "on": "one"})):
+        project = Project(task); do = lambda name, **arguments: call("POST", f"{project.at}/functions/{name}", {"arguments": arguments})["output"]; said["functions"] = call("GET", f"{project.at}/functions")
+        said[of] = {"list_boxes": do("list_boxes")} | {f"read_box {name}": do("read_box", name=name) for name in project.boxes()}
+        if of == "main":
+            said["list_tools"] = {kind: do("list_tools", kind=kind) for kind in ("image", "video", "audio", "text")}; tools = {row["tool"] for listed in said["list_tools"].values() for row in json.loads(listed)["tools"]}
+            said["explain_tool"] = {tool: do("explain_tool", tool=tool) for tool in sorted(tools)}
+    (out / "shown.json").write_text(json.dumps(said, ensure_ascii=False, indent=1)); say(f"shown: {len(said['explain_tool'])} tools")
+if not only:
+    try: shows()
+    except Exception as why: say(f"not shown: {why!r}")
 (out / "tasks.md").write_text(""); wanted = [task for task in given["tasks"] if not only or task["id"] in only.split(",")]
 for task in wanted:
     if time.time() > END: say(f"{task['id']} and what follows left out: no time"); break
