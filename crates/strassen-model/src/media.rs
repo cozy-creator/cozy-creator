@@ -109,24 +109,25 @@ pub fn take_edit_references(
 }
 
 /// Takes each Character's body sheet out of `prompt` where it follows that Character's face sheet, for a model that gets the two as one
-/// picture (`strassen_media::character_picture`): it draws a person once for each picture (cm-016). They are found by the id of the face
-/// sheet's media. In the prompt's words both numbers become the one picture's.
-pub fn join_character_sheets(prompt: &mut PromptInput) -> BTreeMap<String, StagedMedia> {
-    let whose = |r: &PromptReference, which: &str| r.character_sheet.as_ref().filter(|s| s.sheet == which).map(|s| s.character.clone());
-    let (mut kept, mut number, mut bodies) = (Vec::<PromptReference>::new(), vec![], BTreeMap::new());
+/// picture (`strassen_media::character_picture`): it draws a person once for each picture (cm-016). Gives the body sheet of each reference
+/// that's left, in their order. The prompt's `<imageN>` tags follow; other words, such as "picture 3", stay.
+pub fn join_character_sheets(prompt: &mut PromptInput) -> Vec<Option<StagedMedia>> {
+    let whose = |r: &PromptReference, which: &str| r.character_sheet.as_ref().filter(|s| s.sheet == which).map(|s| s.character_id.clone());
+    let (mut kept, mut bodies, mut number) = (Vec::<PromptReference>::new(), Vec::<Option<StagedMedia>>::new(), vec![]);
     for reference in std::mem::take(&mut prompt.references) {
-        let face = kept.last().filter(|face| {
-            let body = whose(&reference, "body");
-            body.is_some() && body == whose(face, "face") && !bodies.contains_key(face.media.id())
-        });
-        match face {
-            Some(face) => _ = bodies.insert(face.media.id().to_owned(), reference.media),
-            None => kept.push(reference),
+        let body = whose(&reference, "body");
+        match (kept.last(), bodies.last_mut()) {
+            (Some(face), Some(slot)) if slot.is_none() && body.is_some() && body == whose(face, "face") => *slot = Some(reference.media),
+            _ => {
+                kept.push(reference);
+                bodies.push(None);
+            }
         }
         number.push(kept.len());
     }
-    if !bodies.is_empty() {
-        prompt.text = renumber_ref_labels(&prompt.text, number.len(), |n| number.get(n.wrapping_sub(1)).copied().unwrap_or(n));
+    if kept.len() < number.len() {
+        let tags = angle_ref_tags(&prompt.text);
+        prompt.text = renumber_angle_ref_tags(&prompt.text, &tags, |n| number.get(n - 1).copied().unwrap_or(n));
     }
     prompt.references = kept;
     bodies
@@ -198,7 +199,7 @@ pub fn renumber_promoted_angle_ref_labels(
         return prompt.to_owned();
     }
     let orig_1 = orig_edit_idx + 1;
-    renumber_ref_labels(prompt, ref_count, |n| {
+    let remap = |n: usize| {
         if n == orig_1 {
             1
         } else if n < orig_1 {
@@ -206,11 +207,7 @@ pub fn renumber_promoted_angle_ref_labels(
         } else {
             n
         }
-    })
-}
-
-/// `prompt` with the number of each `<imageN>` / `Picture N` from 1 to `ref_count` put through `remap`.
-fn renumber_ref_labels(prompt: &str, ref_count: usize, remap: impl Fn(usize) -> usize) -> String {
+    };
     let bytes = prompt.as_bytes();
     let (mut out, mut i) = (String::with_capacity(prompt.len()), 0usize);
     while i < bytes.len() {
@@ -262,12 +259,9 @@ fn renumber_ref_labels(prompt: &str, ref_count: usize, remap: impl Fn(usize) -> 
     out
 }
 
-/// Shift `<imageN>` tags by `+1` when an explicit source image is prepended as `<image1>`.
-pub fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
-    if extra_refs == 0 {
-        return prompt.to_owned();
-    }
-    let (mut spans, mut cursor, mut max_seen) = (Vec::new(), 0usize, 0usize);
+/// Where each `<imageN>` tag in `prompt` begins and ends, and its number.
+fn angle_ref_tags(prompt: &str) -> Vec<(usize, usize, usize)> {
+    let (mut tags, mut cursor) = (Vec::new(), 0usize);
     while let Some(rel_open) = prompt[cursor..].find('<') {
         let open = cursor + rel_open;
         let Some(rel_close) = prompt[open + 1..].find('>') else {
@@ -275,24 +269,33 @@ pub fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
         };
         let close = open + 1 + rel_close;
         if let Some((_, _, n)) = parse_angle_ref_parts(&prompt[open + 1..close]) {
-            max_seen = max_seen.max(n);
-            spans.push((open, close + 1, n));
+            tags.push((open, close + 1, n));
             cursor = close + 1;
         } else {
             cursor = open + 1;
         }
     }
-    if spans.is_empty() || max_seen > extra_refs {
-        return prompt.to_owned();
-    }
-    let (mut out, mut last) = (String::with_capacity(prompt.len() + spans.len()), 0usize);
-    for (s, e, n) in spans {
-        out.push_str(&prompt[last..s]);
-        out.push_str(&format!("<image{}>", n + 1));
-        last = e;
+    tags
+}
+
+fn renumber_angle_ref_tags(prompt: &str, tags: &[(usize, usize, usize)], number: impl Fn(usize) -> usize) -> String {
+    let (mut out, mut last) = (String::with_capacity(prompt.len() + tags.len()), 0usize);
+    for &(start, end, n) in tags {
+        out.push_str(&prompt[last..start]);
+        out.push_str(&format!("<image{}>", number(n)));
+        last = end;
     }
     out.push_str(&prompt[last..]);
     out
+}
+
+/// Shift `<imageN>` tags by `+1` when an explicit source image is prepended as `<image1>`.
+pub fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
+    let tags = angle_ref_tags(prompt);
+    if extra_refs == 0 || tags.iter().any(|&(_, _, n)| n > extra_refs) {
+        return prompt.to_owned();
+    }
+    renumber_angle_ref_tags(prompt, &tags, |n| n + 1)
 }
 
 /// Parse an optional `[width, height]` integer canvas override pair, refusing non-positive or

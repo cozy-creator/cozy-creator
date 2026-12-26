@@ -949,10 +949,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Which of a Character's sheets a reference is (`metadata`): whose, and `face` or `body`.
+/// Which of a Character's sheets a reference is: whose, and `face` or `body`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterSheet {
-    pub character: String,
+    pub character_id: String,
     pub sheet: String,
 }
 
@@ -974,7 +974,7 @@ pub struct PromptReference {
     pub use_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_owner: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "metadata", default, skip_serializing_if = "Option::is_none")]
     pub character_sheet: Option<CharacterSheet>,
 }
 
@@ -1343,8 +1343,8 @@ fn parse_prompt_reference_obj(
     match r_obj.remove("metadata") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
-            if let (Some(serde_json::Value::String(character)), Some(serde_json::Value::String(sheet))) = (meta.get("character_id"), meta.get("sheet")) {
-                character_sheet = Some(CharacterSheet { character: character.clone(), sheet: sheet.clone() });
+            if let (Some(serde_json::Value::String(character_id)), Some(serde_json::Value::String(sheet))) = (meta.get("character_id"), meta.get("sheet")) {
+                character_sheet = Some(CharacterSheet { character_id: character_id.clone(), sheet: sheet.clone() });
             }
             if asset_type.is_none()
                 && let Some(serde_json::Value::String(s)) = meta.get("asset_type")

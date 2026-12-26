@@ -186,8 +186,8 @@ pub struct ImageDitRequestInput {
     pub turbo: bool,
     pub upscale: bool,
     pub denoise: Option<f64>,
-    /// Characters' body sheets by their face sheets' media ids (`join_character_sheets`).
-    pub body_sheets: BTreeMap<String, StagedMedia>,
+    /// The body sheet of each reference that is a Character's face sheet, in the references' order (`join_character_sheets`).
+    pub body_sheets: Vec<Option<StagedMedia>>,
 }
 
 impl ImageDitRequestInput {
@@ -337,7 +337,7 @@ where
     let mut total_ref_tokens = 0u32;
     for (idx, media) in references.iter().enumerate() {
         let (mut src_w, mut src_h) = probe_staged_image_dims(media).unwrap_or(default_src);
-        let body = input.body_sheets.get(media.id());
+        let body = input.body_sheets.get(idx).and_then(Option::as_ref);
         if let Some(body) = body {
             (src_w, src_h) = character_picture_size((src_w, src_h), probe_staged_image_dims(body).unwrap_or(default_src));
         }
