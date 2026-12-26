@@ -1,4 +1,4 @@
-//! Request-branded 3-tier KV cache authoring handle (`strassen::KvCache`, `cr-577`).
+//! Request-branded KV cache authoring handle (`strassen::KvCache`, `cr-577`).
 //!
 //! Serves both:
 //! - **Diffusion clean-condition KV caching** (`qwen-image-2`, whose references never attend to
@@ -6,7 +6,7 @@
 //!   `prefetch_layer(l + 1)` with `read_layer(l)` + `ops.sdpa_with_kv_prefix(...)`.
 //! - **Autoregressive LLMs / VLMs** (`qwen-lm`, `strassen-model`): prefill & decode write/append
 //!   layered `(K, V)` with Tier 0 `DeviceDirect` zero-copy residency when VRAM fits and seamless
-//!   Tier 1 (`PinnedHost`) / Tier 2 (`Disk`) spillover under tight VRAM caps.
+//!   Tier 1 (`PinnedHost`) spillover under tight VRAM caps.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, invariant in `'r`, NOT `Clone`, and RAII-reclaimed on
 //! [`Drop`] (including on error or panic unwind).
@@ -63,12 +63,12 @@ impl KvCacheNeeds {
     }
 }
 
-/// Request-scoped 3-tier layered KV cache (`VRAM` → pinned `HostRamTier` → ephemeral `DiskTier`).
+/// Request-scoped layered KV cache, on the card and in pinned host RAM.
 ///
 /// Created via [`crate::author::Request::create_kv_cache`]. Intentionally NOT `Clone` and
 /// invariant in `'r` so handles cannot escape the owning request or accept tensors from another
-/// request. Dropping [`KvCache<'r>`] immediately frees all Tier 0 VRAM handles, Tier 1
-/// `varena::PinnedHostBudget` reservations, and Tier 2 ephemeral disk files.
+/// request. Dropping [`KvCache<'r>`] immediately frees all Tier 0 VRAM handles and Tier 1
+/// `varena::PinnedHostBudget` reservations.
 pub struct KvCache<'r> {
     host: SharedHost<'r>,
     request_id: u64,
@@ -139,7 +139,8 @@ impl<'r> KvCache<'r> {
 
     /// Write (or overwrite) the cached `(k, v)` tensors for `layer`.
     ///
-    /// Returns the physical [`KvTier`] (`Vram`, `PinnedHost`, or `Disk`) where `layer` was placed.
+    /// Returns the physical [`KvTier`] where `layer` was placed. If neither card nor RAM has room for it, that's an error
+    /// [`AuthorError::is_oom`] knows, and the layers written before stay: the model computes this one anew when it needs it.
     pub fn write_layer(
         &mut self,
         layer: usize,
@@ -182,7 +183,7 @@ impl<'r> KvCache<'r> {
     }
 
     /// Asynchronously prefetch `layer` into the next rotating VRAM staging slot (overlapped on
-    /// `copy_stream` on CUDA and background I/O + AES-256-GCM decryption for Tier 2 `Disk`).
+    /// `copy_stream` on CUDA).
     ///
     /// Call `kv.prefetch_layer(layer + 1)` while `compute_stream` executes `layer`.
     pub fn prefetch_layer(&mut self, layer: usize) -> AuthorResult<()> {
@@ -220,14 +221,14 @@ impl<'r> KvCache<'r> {
         Ok((k, v))
     }
 
-    /// Clear `layer` immediately, releasing its VRAM, pinned host RAM, or ephemeral disk file.
+    /// Clear `layer` immediately, releasing its VRAM or pinned host RAM.
     pub fn clear_layer(&mut self, layer: usize) -> AuthorResult<()> {
         self.host
             .borrow_mut()
             .kv_cache_clear_layer(self.cache_id, layer)
     }
 
-    /// Clear all layers immediately, releasing all VRAM, pinned host RAM, and ephemeral disk files.
+    /// Clear all layers immediately, releasing all VRAM and pinned host RAM.
     pub fn clear(&mut self) -> AuthorResult<()> {
         self.host.borrow_mut().kv_cache_clear(self.cache_id)
     }
@@ -243,7 +244,7 @@ impl<'r> KvCache<'r> {
         Ok(self.layer_info(layer)?.map(|i| i.tier))
     }
 
-    /// Aggregate occupancy, prefetch hit/miss, and transfer telemetry across all 3 tiers.
+    /// Aggregate occupancy, prefetch hit/miss, and transfer telemetry.
     pub fn stats(&self) -> AuthorResult<KvCacheStats> {
         self.host.borrow().kv_cache_stats(self.cache_id)
     }
@@ -251,9 +252,8 @@ impl<'r> KvCache<'r> {
 
 impl Drop for KvCache<'_> {
     fn drop(&mut self) {
-        // Eagerly destroy the cache on Drop so ephemeral disk scratch files and host/VRAM budgets
-        // are reclaimed immediately (including during panic unwind!). Fall back to the deferred
-        // queue only if the host RefCell is currently borrowed.
+        // Eagerly destroy the cache on Drop so host/VRAM budgets are reclaimed immediately (including
+        // during panic unwind!). Fall back to the deferred queue only if the host RefCell is currently borrowed.
         if let Ok(mut h) = self.host.try_borrow_mut() {
             h.destroy_kv_cache(self.cache_id);
         } else if let Ok(mut q) = self.kv_drop_queue.lock() {
@@ -332,12 +332,11 @@ mod tests {
     }
 
     #[test]
-    fn dit_clean_condition_kv_prefix_matches_joint_sdpa_across_all_three_tiers() {
+    fn dit_clean_condition_kv_prefix_matches_joint_sdpa_on_the_card_and_in_ram() {
         let cases = [
-            (KvResidencyPolicy::ForceVram, KvStorageDType::Bf16, false, 1e-4_f32),
-            (KvResidencyPolicy::ForceHost, KvStorageDType::Bf16, false, 1e-4_f32),
-            (KvResidencyPolicy::ForceDisk, KvStorageDType::Bf16, true, 1e-4_f32),
-            (KvResidencyPolicy::ForceDisk, KvStorageDType::Fp8E4m3, true, 0.08_f32),
+            (KvResidencyPolicy::ForceVram, KvStorageDType::Bf16, 1e-4_f32),
+            (KvResidencyPolicy::ForceHost, KvStorageDType::Bf16, 1e-4_f32),
+            (KvResidencyPolicy::ForceHost, KvStorageDType::Fp8E4m3, 0.08_f32),
         ];
 
         let heads = 2usize;
@@ -345,8 +344,7 @@ mod tests {
         let s_cond = 6usize;
         let s_tgt = 4usize;
 
-        for (policy, storage_dtype, encrypt_disk, tol) in cases {
-            let tmp = tempfile::tempdir().unwrap();
+        for (policy, storage_dtype, tol) in cases {
             let (mut session, budget) = make_session(4 * 1024 * 1024);
             let mut host = SessionRequestHost::new(&mut session);
 
@@ -359,9 +357,7 @@ mod tests {
 
                 let cfg = KvCacheConfig::new(2)
                     .with_storage_dtype(storage_dtype)
-                    .with_policy(policy)
-                    .with_encrypt_disk(encrypt_disk)
-                    .with_disk_dir(tmp.path());
+                    .with_policy(policy);
                 let mut kv = req.create_kv_cache(cfg)?;
 
                 // Step 0: write clean condition K/V for layers 0 and 1.
@@ -412,13 +408,8 @@ mod tests {
                 assert_eq!(stats.prefetch_hits, 1, "layer 0 prefetch must hit");
                 assert_eq!(stats.prefetch_misses, 0);
             }
-            // Drop of KvCache released all host budget and deleted ephemeral disk subdir.
+            // Drop of KvCache released all host budget.
             assert_eq!(budget.used_bytes(), 0);
-            assert_eq!(
-                std::fs::read_dir(tmp.path()).unwrap().count(),
-                0,
-                "ephemeral disk dir must be removed on KvCache drop"
-            );
         }
     }
 

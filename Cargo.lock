@@ -4132,7 +4132,6 @@ dependencies = [
 name = "strassen"
 version = "0.30.0-dev"
 dependencies = [
- "aws-lc-rs",
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",

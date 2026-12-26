@@ -230,9 +230,9 @@ async fn encode_klein_prompt<'r>(
 
 const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 
-/// Minimum conditioning reference token count required before engaging per-block 3-tier
+/// Minimum conditioning reference token count required before engaging per-block
 /// `strassen::KvCache` in FLUX.3 Klein Base (`cr-612`). Tiny single-reference runs stay on the
-/// monolithic CUDA-graphed sampler; larger / multi-reference runs engage 3-tier FP8 KV caching.
+/// monolithic CUDA-graphed sampler; larger / multi-reference runs engage FP8 KV caching.
 /// Configurable on [`KleinPrefixOptPolicy`] so unit tests can set `0`.
 pub const KLEIN_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
@@ -275,7 +275,7 @@ impl KleinKvRefreshSchedule {
     }
 }
 
-/// Modular prefix 3-tier `strassen::KvCache` (Base `cfg.flow_map == false` only) and pre-DiT
+/// Modular prefix `strassen::KvCache` (Base `cfg.flow_map == false` only) and pre-DiT
 /// spatial reference token compression (Base + Distilled `flow_map`) policy for FLUX.3 Klein
 /// (`cr-612`).
 ///
@@ -285,15 +285,13 @@ impl KleinKvRefreshSchedule {
 /// remain active on both Base and Distilled.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KleinPrefixOptPolicy {
-    /// Enable per-block 3-tier `strassen::KvCache` across `single_transformer_blocks` on Base
+    /// Enable per-block `strassen::KvCache` across `single_transformer_blocks` on Base
     /// (`!cfg.flow_map`) when `total_ref_tokens >= kv_min_cond_tokens`.
     pub kv_enabled: bool,
     /// Storage precision inside `strassen::KvCache` (`Bf16` for parity tests, `Fp8E4m3` default).
     pub kv_storage_dtype: KvStorageDType,
     /// Residency placement policy for `strassen::KvCache` (default `KvResidencyPolicy::Auto`).
     pub kv_policy: KvResidencyPolicy,
-    /// Encrypt Tier 2 ephemeral disk spills with AES-256-GCM (`aws-lc-rs`).
-    pub kv_encrypt_disk: bool,
     /// Minimum reference tokens required to engage `KvCache` (`KLEIN_DEFAULT_KV_MIN_COND_TOKENS`).
     pub kv_min_cond_tokens: usize,
     /// Number of initial live uncached warmup steps (`0..kv_warmup_steps`) run with full
@@ -323,7 +321,6 @@ impl KleinPrefixOptPolicy {
                 kv_enabled: false,
                 kv_storage_dtype: KvStorageDType::Bf16,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
                 kv_warmup_steps: 0,
                 kv_refresh_schedule: KleinKvRefreshSchedule::None,
@@ -333,7 +330,6 @@ impl KleinPrefixOptPolicy {
                 kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
                 kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::Half,
@@ -343,7 +339,6 @@ impl KleinPrefixOptPolicy {
                 kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
                 kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::OneThird,
@@ -353,7 +348,6 @@ impl KleinPrefixOptPolicy {
                 kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
                 kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::None,
@@ -363,7 +357,6 @@ impl KleinPrefixOptPolicy {
                 kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
                 kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::Half,
@@ -643,7 +636,7 @@ async fn run_klein_single_branch_blocks<'r>(
     }
 }
 
-/// Execute per-block FLUX.3 Klein Base (`cfg.flow_map == false`) denoising with 3-tier FP8/BF16
+/// Execute per-block FLUX.3 Klein Base (`cfg.flow_map == false`) denoising with FP8/BF16
 /// [`strassen::KvCache`] placed by [`Request::place_kv_cache`] (`cr-595`), caching strictly
 /// step-invariant `[txt + compressed refs]` K/V across all `single_transformer_blocks`, supporting:
 /// - Base unguided (`guidance_scale <= 1.0`),
@@ -715,7 +708,6 @@ async fn run_klein_kv_cache_denoise<'r>(
         cfg.num_single_blocks,
         policy.kv_storage_dtype,
         resolved_kv_policy,
-        policy.kv_encrypt_disk,
     );
     let (mut kv_cache, mut neg_kv_cache) = if dual_cfg {
         (
@@ -1211,11 +1203,10 @@ async fn run_klein_kv_cache_denoise<'r>(
         kv_storage = ?policy.kv_storage_dtype,
         vram_layers = kv_stats.as_ref().map_or(0, |s| s.vram_layers),
         host_layers = kv_stats.as_ref().map_or(0, |s| s.host_layers),
-        disk_layers = kv_stats.as_ref().map_or(0, |s| s.disk_layers),
         prefetch_hits = kv_stats.as_ref().map_or(0, |s| s.prefetch_hits),
         prefetch_misses = kv_stats.as_ref().map_or(0, |s| s.prefetch_misses),
         elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
-        "FLUX.3 Klein Base 3-tier KvCache denoising complete"
+        "FLUX.3 Klein Base KvCache denoising complete"
     );
 
     Ok(SampleOutcome::Completed(cur_latent))
@@ -1650,7 +1641,7 @@ async fn run_klein_entrypoint<'r>(
     //      are present (`total_ref_tokens >= policy.kv_min_cond_tokens`) AND
     //      `Request::place_kv_cache` confirms the 28 single blocks stay resident beside the cache
     //      (`cr-595` / `cr-612`), stream strictly step-invariant `[txt + compressed refs]` K/V
-    //      through 3-tier FP8 `strassen::KvCache`.
+    //      through FP8 `strassen::KvCache`.
     //    - For Distilled/Upscale (`cfg.flow_map == true`), `t_target_sin = sigma_next` varies on
     //      every step for BOTH `txt` and `refs`, so `KvCache` is intentionally disabled (while
     //      step-invariant `spatial_prune` + continuous 4D RoPE remain active!).
@@ -3356,7 +3347,7 @@ mod tests {
 
         // 4. B4: Multi-step (6-step) Base uncached vs `run_klein_kv_cache_denoise` parity
         //    (QuarterAndHalf refreshes at steps 1 and 3, BF16 + FP8, batched CFG AND unguided) +
-        //    3-tier (`ForceVram`, `ForceHost`, `ForceDisk` encrypted) bit-identical execution!
+        //    bit-identical execution on the card and in RAM (`ForceVram`, `ForceHost`)!
         let mut sampler = Sampler::new(
             SamplerKind::Euler,
             Grid::flow_match_shifted(6, FLUX3_ALPHA).unwrap(),
@@ -3436,7 +3427,6 @@ mod tests {
         let run_kv_base = |host: &mut HostAuthorSession,
                            dtype: KvStorageDType,
                            tier: KvResidencyPolicy,
-                           encrypt: bool,
                            with_cfg: bool,
                            use_diff_neg: bool,
                            warmup_steps: usize| -> Vec<f32> {
@@ -3469,7 +3459,6 @@ mod tests {
                         kv_enabled: true,
                         kv_storage_dtype: dtype,
                         kv_policy: tier,
-                        kv_encrypt_disk: encrypt,
                         kv_min_cond_tokens: 0,
                         kv_warmup_steps: warmup_steps,
                         kv_refresh_schedule: KleinKvRefreshSchedule::Half,
@@ -3494,24 +3483,22 @@ mod tests {
         let uncached_unguided = run_uncached_base(&mut host, false);
         // Verify BOTH `kv_warmup_steps = 0` AND `kv_warmup_steps = 2` (live early layout warmup)!
         for warmup in [0usize, 2] {
-            let kv_bf16_cfg = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, true, false, warmup);
-            let kv_bf16_unguided = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, false, false, warmup);
+            let kv_bf16_cfg = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, true, false, warmup);
+            let kv_bf16_unguided = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, false, warmup);
             let cfg_bf16_diff = uncached_cfg.iter().zip(kv_bf16_cfg.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
             let ung_bf16_diff = uncached_unguided.iter().zip(kv_bf16_unguided.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
             assert!(cfg_bf16_diff < 5e-2, "FLUX.3 Klein Base multi-step CFG BF16 KvCache (warmup={warmup}) must track uncached (max_diff={cfg_bf16_diff})");
             assert!(ung_bf16_diff < 5e-2, "FLUX.3 Klein Base multi-step unguided BF16 KvCache (warmup={warmup}) must track uncached (max_diff={ung_bf16_diff})");
         }
 
-        let vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false, true, false, 2);
-        let host_t = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false, true, false, 2);
-        let disk = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true, true, false, 2);
+        let vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, true, false, 2);
+        let host_t = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, true, false, 2);
         let cfg_fp8_diff = uncached_cfg.iter().zip(vram.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
         assert!(cfg_fp8_diff < 5e-2, "FLUX.3 Klein Base multi-step CFG FP8 KvCache (warmup=2) must track uncached (max_diff={cfg_fp8_diff})");
         assert_eq!(vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), host_t.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-        assert_eq!(vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), disk.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 
-        let dual_vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false, true, true, 2);
-        let dual_host = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false, true, true, 2);
+        let dual_vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, true, true, 2);
+        let dual_host = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, true, true, 2);
         assert_eq!(
             dual_vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             dual_host.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3597,7 +3584,6 @@ mod tests {
                         kv_enabled: true,
                         kv_storage_dtype: KvStorageDType::Fp8E4m3,
                         kv_policy: KvResidencyPolicy::ForceVram,
-                        kv_encrypt_disk: false,
                         kv_min_cond_tokens: 0,
                         kv_warmup_steps: 2,
                         kv_refresh_schedule: KleinKvRefreshSchedule::Half,

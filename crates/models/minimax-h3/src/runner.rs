@@ -380,7 +380,7 @@ fn forward_h3_swiglu_down<'g>(
 }
 
 /// Shared single-block MiniMax-H3 DiT forward pass (`Ops<'g>`) used by both full-sequence
-/// [`forward_h3_dit_blocks`] and H3-Image's per-layer 3-tier [`strassen::KvCache`] denoising.
+/// [`forward_h3_dit_blocks`] and H3-Image's per-layer [`strassen::KvCache`] denoising.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_h3_single_dit_block<'g>(
     ops: &Ops<'g>,

@@ -1,6 +1,6 @@
-//! General-purpose 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral `DiskTier`)
-//! with native OCP FP8 E4M3FN storage, AES-256-GCM encrypted disk spill (`aws-lc-rs`), and
-//! double-buffered rotating staging prefetch (`strassen::exec::kv_cache`, `cr-577`).
+//! General-purpose KV cache on the card and in RAM, with native OCP FP8 E4M3FN storage and double-buffered rotating
+//! staging prefetch (`strassen::exec::kv_cache`, `cr-577`). It writes no files (`cr-595`): where neither has room for a
+//! layer, the model computes it anew.
 //!
 //! Single-authority invariants:
 //! - **Tier 0 (`Vram`):** Backed directly by [`DeviceTensorStore`] (and `varena::GpuMemoryManager`
@@ -14,27 +14,13 @@
 //!   GPU before DMAing the half-size FP8+scale slab D2H/H2D asynchronously on `copy_stream` into
 //!   double-buffered rotating VRAM staging slots (`>= 2`), fenced with `SyncEvent` (`ready_event`
 //!   + `free_event`) and `record_stream(compute_stream)` with zero redundant D2D copies.
-//! - **Tier 2 (`Disk`):** Request-scoped ephemeral scratch files in a private atomic `0o700`
-//!   per-cache directory opened with `O_NOFOLLOW` on Unix and deleted unconditionally on [`Drop`]
-//!   (including on error or panic unwind). When `encrypt_disk == true`, every layer slab is sealed
-//!   with **AES-256-GCM via `aws-lc-rs`** using an ephemeral CSPRNG 256-bit key, strictly unique
-//!   96-bit nonces per layer write, and AAD binding `(cache_id, layer, write_seq, storage_dtype,
-//!   granularity, seq_axis, k_desc, v_desc)`. Any tampering, truncation, or layer swapping fails
-//!   loudly with [`ExecError::ValueLost`].
 //!
 //! Strictly `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
@@ -57,23 +43,6 @@ use crate::engine::CudaEngineInner;
 const FP8_E4M3_MAX: f32 = 448.0;
 /// Safe positive scale floor preventing `1.0 / scale` overflow to infinity on tiny/zero tensors.
 const FP8_SCALE_FLOOR: f32 = 1e-30;
-/// Plaintext KV disk slab magic (`SKV2` — 16-byte aligned packed layout with `seq_axis`).
-const DISK_PLAIN_MAGIC: [u8; 4] = *b"SKV2";
-/// Plaintext KV disk slab format version.
-const DISK_PLAIN_VERSION: u8 = 2;
-/// Plaintext header byte length (`magic(4) + ver(1) + storage(1) + gran(1) + seq_axis(1) + packed_len(8)`).
-const DISK_PLAIN_HEADER_LEN: usize = 16;
-/// Encrypted KV disk slab envelope magic (`SKVE`).
-const DISK_ENC_MAGIC: [u8; 4] = *b"SKVE";
-/// AES-256-GCM nonce length (96 bits).
-const GCM_NONCE_LEN: usize = 12;
-/// AES-256-GCM authentication tag length (128 bits).
-const GCM_TAG_LEN: usize = 16;
-/// Domain separation prefix bound as AAD for every encrypted Tier 2 slab.
-const DISK_AAD_DOMAIN: &[u8; 24] = b"strassen.kv_cache.diskv2";
-/// Bounded background worker count for async Tier 2 disk prefetch & decryption.
-const DISK_PREFETCH_WORKERS: usize = 4;
-
 static NEXT_KV_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
@@ -90,7 +59,7 @@ const fn default_seq_axis() -> usize {
     1
 }
 
-/// Storage precision for cached K/V tensors inside a 3-tier KV cache.
+/// Storage precision for cached K/V tensors inside a KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvStorageDType {
@@ -98,7 +67,7 @@ pub enum KvStorageDType {
     /// tensors are `BF16` and resident in Tier 0 VRAM).
     Bf16,
     /// Store K/V quantized to OCP FP8 E4M3FN (`1 B/elem` + `f32` scales), halving VRAM, pinned
-    /// host RAM, disk, and PCIe traffic.
+    /// host RAM, and PCIe traffic.
     Fp8E4m3,
 }
 
@@ -124,26 +93,22 @@ pub enum KvTier {
     /// Tier 1: Pinned host RAM governed by `varena::PinnedHostBudget` + `RS-10` host ledger,
     /// streamed via double-buffered async `copy_stream` prefetch.
     PinnedHost,
-    /// Tier 2: Request-scoped ephemeral scratch files on disk (auto-deleted on `Drop`, optional
-    /// AES-256-GCM encryption via `aws-lc-rs`).
-    Disk,
 }
 
-/// Residency placement policy for a 3-tier KV cache.
+/// Residency placement policy for a KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvResidencyPolicy {
-    /// Automatic 3-tier waterfall (`Vram` → `PinnedHost` → `Disk` if `allow_disk_spill`).
+    /// The card within `vram_budget_bytes`, then RAM, then the card within `vram_budget_without_ram`. A layer that fits
+    /// nowhere fails with `OutOfMemory`, and those written stay.
     Auto,
     /// Require Tier 0 (`Vram`) residency for every layer; fail loudly with `OutOfMemory` on exhaustion.
     ForceVram,
     /// Require Tier 1 (`PinnedHost`) residency for every layer; fail loudly with `OutOfMemory` on exhaustion.
     ForceHost,
-    /// Require Tier 2 (`Disk`) residency for every layer (deterministic spill testing & ultra-low RAM/VRAM).
-    ForceDisk,
 }
 
-/// Configuration for creating a request-scoped 3-tier KV cache.
+/// Configuration for creating a request-scoped KV cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvCacheConfig {
     /// Number of transformer layers (`0..num_layers`).
@@ -156,29 +121,22 @@ pub struct KvCacheConfig {
     /// `[B, H, S, D]` so `PerHead` FP8 scaling selects the true head dimension).
     #[serde(default = "default_seq_axis")]
     pub seq_axis: usize,
-    /// Residency placement policy (`Auto`, `ForceVram`, `ForceHost`, `ForceDisk`).
+    /// Residency placement policy (`Auto`, `ForceVram`, `ForceHost`).
     pub policy: KvResidencyPolicy,
     /// Optional explicit VRAM cap in bytes for Tier 0 slabs (applied in addition to live `varena` headroom).
     pub vram_budget_bytes: Option<u64>,
     /// Optional explicit host-RAM cap in bytes for Tier 1 slabs + pinned staging buffers (applied
     /// in addition to `varena::PinnedHostBudget`).
     pub host_budget_bytes: Option<u64>,
-    /// Whether `KvResidencyPolicy::Auto` may spill cold slabs to Tier 2 ephemeral disk when Tier 0
-    /// and Tier 1 are full. When `false`, exhaustion fails loudly with [`ExecError::OutOfMemory`].
-    pub allow_disk_spill: bool,
-    /// Encrypt every Tier 2 disk slab with AES-256-GCM via `aws-lc-rs` (ephemeral CSPRNG key +
-    /// unique nonce per layer write).
-    pub encrypt_disk: bool,
-    /// Base directory for Tier 2 ephemeral scratch files (populated automatically from the host's
-    /// request-scoped `work_dir` by `Request::create_kv_cache`). Required when spilling to disk.
-    pub disk_dir: Option<PathBuf>,
+    /// What the cache may take of the card where RAM has no room: weights make way for it, as they can be read again.
+    pub vram_budget_without_ram: Option<u64>,
     /// Number of rotating VRAM staging slots for double-buffered async prefetch (minimum `2`).
     pub staging_slots: usize,
 }
 
 impl KvCacheConfig {
-    /// Default configuration for `num_layers` (`Bf16`, `PerHead`, `seq_axis = 1`, `Auto`, disk
-    /// spill enabled, 2 rotating staging slots).
+    /// Default configuration for `num_layers` (`Bf16`, `PerHead`, `seq_axis = 1`, `Auto`, 2
+    /// rotating staging slots).
     pub fn new(num_layers: usize) -> Self {
         Self {
             num_layers,
@@ -188,34 +146,29 @@ impl KvCacheConfig {
             policy: KvResidencyPolicy::Auto,
             vram_budget_bytes: None,
             host_budget_bytes: None,
-            allow_disk_spill: true,
-            encrypt_disk: false,
-            disk_dir: None,
+            vram_budget_without_ram: None,
             staging_slots: 2,
         }
     }
 
-    /// Convenience constructor for 8-bit (`Fp8E4m3`, `PerHead`) storage with `Auto` 3-tier waterfall.
+    /// Convenience constructor for 8-bit (`Fp8E4m3`, `PerHead`) storage with `Auto`.
     pub fn fp8(num_layers: usize) -> Self {
         Self::new(num_layers).with_storage_dtype(KvStorageDType::Fp8E4m3)
     }
 
-    /// Standard diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`, disk spill
-    /// enabled, 2 rotating staging slots) paired with [`crate::author::Request::place_kv_cache`]
+    /// Standard diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`, 2 rotating
+    /// staging slots) paired with [`crate::author::Request::place_kv_cache`]
     /// (`cr-595` / `cr-612`).
     pub fn for_diffusion_prefix(
         num_layers: usize,
         storage_dtype: KvStorageDType,
         policy: KvResidencyPolicy,
-        encrypt_disk: bool,
     ) -> Self {
         Self::new(num_layers)
             .with_storage_dtype(storage_dtype)
             .with_scale_granularity(KvScaleGranularity::PerHead)
             .with_seq_axis(1)
             .with_policy(policy)
-            .with_disk_spill(true)
-            .with_encrypt_disk(encrypt_disk)
             .with_staging_slots(2)
     }
 
@@ -256,20 +209,8 @@ impl KvCacheConfig {
     }
 
     #[inline]
-    pub fn with_disk_spill(mut self, allow: bool) -> Self {
-        self.allow_disk_spill = allow;
-        self
-    }
-
-    #[inline]
-    pub fn with_encrypt_disk(mut self, encrypt: bool) -> Self {
-        self.encrypt_disk = encrypt;
-        self
-    }
-
-    #[inline]
-    pub fn with_disk_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.disk_dir = Some(dir.into());
+    pub fn with_vram_budget_without_ram(mut self, bytes: u64) -> Self {
+        self.vram_budget_without_ram = Some(bytes);
         self
     }
 
@@ -280,7 +221,7 @@ impl KvCacheConfig {
     }
 }
 
-/// Snapshot of one populated layer's metadata inside a 3-tier KV cache.
+/// Snapshot of one populated layer's metadata inside a KV cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvLayerInfo {
     pub layer: usize,
@@ -288,7 +229,7 @@ pub struct KvLayerInfo {
     pub storage_dtype: KvStorageDType,
     pub k_desc: TensorDesc,
     pub v_desc: TensorDesc,
-    /// Actual stored payload bytes across K + V (including FP8 scales + alignment or disk AEAD overhead).
+    /// Actual stored payload bytes across K + V (including FP8 scales + alignment).
     pub stored_bytes: u64,
     /// Logical uncompressed K + V compute bytes (`k_desc.byte_len() + v_desc.byte_len()`).
     pub logical_bytes: u64,
@@ -299,23 +240,19 @@ pub struct KvLayerInfo {
     pub device_direct_eligible: bool,
 }
 
-/// Aggregate occupancy and transfer telemetry across all 3 tiers of a KV cache.
+/// Aggregate occupancy and transfer telemetry of a KV cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvCacheStats {
     pub num_layers: usize,
     pub populated_layers: usize,
     pub vram_layers: usize,
     pub host_layers: usize,
-    pub disk_layers: usize,
     pub vram_bytes: u64,
     /// Total pinned host RAM bytes held across Tier 1 layers AND active pinned staging buffers.
     pub host_bytes: u64,
-    pub disk_bytes: u64,
     pub prefetch_hits: u64,
     pub prefetch_misses: u64,
     pub host_to_device_bytes: u64,
-    pub disk_read_bytes: u64,
-    pub disk_write_bytes: u64,
     pub staging_slot_count: usize,
 }
 
@@ -377,7 +314,7 @@ struct Fp8ScaleLayout {
 }
 
 /// 16-byte-aligned single-slab layout for a `(K, V)` pair shared identically across Tier 0
-/// `EncodedCuda`, Tier 1 `PinnedHost`, Tier 2 `Disk`, and CUDA async staging slots.
+/// `EncodedCuda`, Tier 1 `PinnedHost`, and CUDA async staging slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PackedKvLayout {
     k_data_off: usize,
@@ -532,20 +469,6 @@ fn dtype_to_cuda_code(dtype: DType, context: &str) -> Result<i32, ExecError> {
             context: context.to_owned(),
             detail: format!("unsupported KV float dtype {other}"),
         }),
-    }
-}
-
-#[inline]
-fn dtype_tag_u8(dtype: DType) -> u8 {
-    match dtype {
-        DType::F32 => 0,
-        DType::Bf16 => 1,
-        DType::Fp16 => 2,
-        DType::Fp8E4m3 => 3,
-        DType::I8 => 4,
-        DType::I32 => 5,
-        DType::I64 => 6,
-        DType::U8 => 7,
     }
 }
 
@@ -1300,438 +1223,7 @@ fn cuda_concat_on_gpu(
 }
 
 // ============================================================================
-// Tier 2 Ephemeral Disk Spill + `aws-lc-rs` AES-256-GCM AEAD + Unix O_NOFOLLOW
-// ============================================================================
-
-struct DiskEncryptionState {
-    key: Arc<LessSafeKey>,
-    cache_id: u64,
-    nonce_salt: [u8; 4],
-    next_counter: u64,
-}
-
-impl DiskEncryptionState {
-    fn new(cache_id: u64) -> Result<Self, ExecError> {
-        let rng = SystemRandom::new();
-        let mut raw_key = [0u8; 32];
-        rng.fill(&mut raw_key).map_err(|_| ExecError::Backend {
-            context: "kv_disk_keygen".to_owned(),
-            detail: "OS CSPRNG failed while generating ephemeral AES-256-GCM key".to_owned(),
-        })?;
-        let mut nonce_salt = [0u8; 4];
-        rng.fill(&mut nonce_salt).map_err(|_| ExecError::Backend {
-            context: "kv_disk_keygen".to_owned(),
-            detail: "OS CSPRNG failed while generating nonce salt".to_owned(),
-        })?;
-        let unbound = UnboundKey::new(&AES_256_GCM, &raw_key).map_err(|_| ExecError::Backend {
-            context: "kv_disk_keygen".to_owned(),
-            detail: "failed to construct AES-256-GCM key".to_owned(),
-        })?;
-        // Scrub ephemeral stack key bytes immediately after wrapping in BoringSSL/AWS-LC key.
-        raw_key.fill(0);
-        Ok(Self {
-            key: Arc::new(LessSafeKey::new(unbound)),
-            cache_id,
-            nonce_salt,
-            next_counter: 0,
-        })
-    }
-
-    fn next_nonce(&mut self) -> Result<[u8; GCM_NONCE_LEN], ExecError> {
-        self.next_counter = self.next_counter.checked_add(1).ok_or_else(|| ExecError::Backend {
-            context: "kv_disk_nonce".to_owned(),
-            detail: "AES-256-GCM nonce counter exhausted".to_owned(),
-        })?;
-        let mut nonce = [0u8; GCM_NONCE_LEN];
-        nonce[..4].copy_from_slice(&self.nonce_salt);
-        nonce[4..].copy_from_slice(&self.next_counter.to_le_bytes());
-        Ok(nonce)
-    }
-}
-
-/// Build authenticated AAD binding cache/layer/write identity, storage encoding, `seq_axis`,
-/// and exact `k_desc` + `v_desc` dtype and shape into the AES-256-GCM tag.
-#[allow(clippy::too_many_arguments)]
-fn build_disk_aad(
-    cache_id: u64,
-    layer: usize,
-    write_seq: u64,
-    storage_dtype: KvStorageDType,
-    granularity: KvScaleGranularity,
-    seq_axis: usize,
-    k_desc: &TensorDesc,
-    v_desc: &TensorDesc,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(
-        DISK_AAD_DOMAIN.len()
-            + 24
-            + 4
-            + 10
-            + (k_desc.shape.len() + v_desc.shape.len()) * 8,
-    );
-    aad.extend_from_slice(DISK_AAD_DOMAIN);
-    aad.extend_from_slice(&cache_id.to_le_bytes());
-    aad.extend_from_slice(&(layer as u64).to_le_bytes());
-    aad.extend_from_slice(&write_seq.to_le_bytes());
-    aad.push(match storage_dtype {
-        KvStorageDType::Bf16 => 0,
-        KvStorageDType::Fp8E4m3 => 1,
-    });
-    aad.push(match granularity {
-        KvScaleGranularity::PerHead => 0,
-        KvScaleGranularity::PerTensor => 1,
-    });
-    aad.push(u8::try_from(seq_axis).unwrap_or(255));
-    aad.push(dtype_tag_u8(k_desc.dtype));
-    aad.extend_from_slice(&(k_desc.shape.len() as u32).to_le_bytes());
-    for &d in &k_desc.shape {
-        aad.extend_from_slice(&(d as u64).to_le_bytes());
-    }
-    aad.push(dtype_tag_u8(v_desc.dtype));
-    aad.extend_from_slice(&(v_desc.shape.len() as u32).to_le_bytes());
-    for &d in &v_desc.shape {
-        aad.extend_from_slice(&(d as u64).to_le_bytes());
-    }
-    aad
-}
-
-fn serialize_plain_packed_slab(
-    storage_dtype: KvStorageDType,
-    granularity: KvScaleGranularity,
-    seq_axis: usize,
-    packed: &[u8],
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(DISK_PLAIN_HEADER_LEN + packed.len() + GCM_TAG_LEN);
-    buf.extend_from_slice(&DISK_PLAIN_MAGIC);
-    buf.push(DISK_PLAIN_VERSION);
-    buf.push(match storage_dtype {
-        KvStorageDType::Bf16 => 0,
-        KvStorageDType::Fp8E4m3 => 1,
-    });
-    buf.push(match granularity {
-        KvScaleGranularity::PerHead => 0,
-        KvScaleGranularity::PerTensor => 1,
-    });
-    buf.push(u8::try_from(seq_axis).unwrap_or(255));
-    buf.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    buf.extend_from_slice(packed);
-    buf
-}
-
-fn open_disk_slab_readonly(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn read_and_authenticate_disk_packed_slab<'a>(
-    path: &Path,
-    cache_id: u64,
-    layer: usize,
-    write_seq: u64,
-    expected_storage: KvStorageDType,
-    expected_granularity: KvScaleGranularity,
-    expected_seq_axis: usize,
-    k_desc: &TensorDesc,
-    v_desc: &TensorDesc,
-    expected_packed_len: usize,
-    encryption: Option<(Arc<LessSafeKey>, [u8; GCM_NONCE_LEN])>,
-    storage_buf: &'a mut Vec<u8>,
-) -> Result<(&'a [u8], u64), ExecError> {
-    let lost = |reason: String| ExecError::ValueLost {
-        tensor_id: layer as u64,
-        handle_generation: write_seq,
-        live_generation: write_seq,
-        reason,
-    };
-    let mut file = open_disk_slab_readonly(path)
-        .map_err(|e| lost(format!("failed to open disk KV slab for layer {layer}: {e}")))?;
-    storage_buf.clear();
-    file.read_to_end(storage_buf)
-        .map_err(|e| lost(format!("failed to read disk KV slab for layer {layer}: {e}")))?;
-    let read_bytes = storage_buf.len() as u64;
-
-    let plaintext: &[u8] = if let Some((key, expected_nonce)) = encryption {
-        let min_len = DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + GCM_TAG_LEN;
-        if storage_buf.len() < min_len {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} truncated ({} B < {min_len} B)",
-                storage_buf.len()
-            )));
-        }
-        if storage_buf[..4] != DISK_ENC_MAGIC {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} has invalid envelope magic"
-            )));
-        }
-        let stored_nonce: [u8; GCM_NONCE_LEN] = storage_buf[4..4 + GCM_NONCE_LEN]
-            .try_into()
-            .expect("12-byte slice");
-        if stored_nonce != expected_nonce {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} nonce mismatch (possible replay or swap)"
-            )));
-        }
-        let aad = build_disk_aad(
-            cache_id,
-            layer,
-            write_seq,
-            expected_storage,
-            expected_granularity,
-            expected_seq_axis,
-            k_desc,
-            v_desc,
-        );
-        key.open_in_place(
-            Nonce::assume_unique_for_key(stored_nonce),
-            Aad::from(aad.as_slice()),
-            &mut storage_buf[4 + GCM_NONCE_LEN..],
-        )
-        .map_err(|_| {
-            lost(format!(
-                "encrypted disk KV slab for layer {layer} failed AES-256-GCM authentication (corrupted or tampered)"
-            ))
-        })?
-    } else {
-        storage_buf.as_slice()
-    };
-
-    if plaintext.len() < DISK_PLAIN_HEADER_LEN {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} truncated: {} B < {DISK_PLAIN_HEADER_LEN} B header",
-            plaintext.len()
-        )));
-    }
-    if plaintext[0..4] != DISK_PLAIN_MAGIC || plaintext[4] != DISK_PLAIN_VERSION {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} has invalid magic/version"
-        )));
-    }
-    let storage = match plaintext[5] {
-        0 => KvStorageDType::Bf16,
-        1 => KvStorageDType::Fp8E4m3,
-        other => {
-            return Err(lost(format!(
-                "disk KV slab for layer {layer} has unknown storage tag {other}"
-            )));
-        }
-    };
-    let granularity = match plaintext[6] {
-        0 => KvScaleGranularity::PerHead,
-        1 => KvScaleGranularity::PerTensor,
-        other => {
-            return Err(lost(format!(
-                "disk KV slab for layer {layer} has unknown scale granularity tag {other}"
-            )));
-        }
-    };
-    let seq_axis = plaintext[7] as usize;
-    if storage != expected_storage
-        || granularity != expected_granularity
-        || seq_axis != expected_seq_axis
-    {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} metadata mismatch"
-        )));
-    }
-    let packed_len = usize::try_from(u64::from_le_bytes(plaintext[8..16].try_into().unwrap()))
-        .map_err(|_| lost("packed_len overflow".into()))?;
-    if packed_len != expected_packed_len || plaintext.len() != DISK_PLAIN_HEADER_LEN + packed_len {
-        return Err(lost(format!(
-            "disk KV slab for layer {layer} length mismatch: expected {expected_packed_len} B payload, got {} B",
-            plaintext.len().saturating_sub(DISK_PLAIN_HEADER_LEN)
-        )));
-    }
-    Ok((&plaintext[DISK_PLAIN_HEADER_LEN..], read_bytes))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn read_and_decode_disk_slab_cpu(
-    path: &Path,
-    cache_id: u64,
-    layer: usize,
-    write_seq: u64,
-    storage_dtype: KvStorageDType,
-    granularity: KvScaleGranularity,
-    seq_axis: usize,
-    k_desc: &TensorDesc,
-    v_desc: &TensorDesc,
-    layout: PackedKvLayout,
-    encryption: Option<(Arc<LessSafeKey>, [u8; GCM_NONCE_LEN])>,
-) -> Result<(Vec<u8>, Vec<u8>, u64), ExecError> {
-    let mut raw = Vec::new();
-    let (packed, read_bytes) = read_and_authenticate_disk_packed_slab(
-        path,
-        cache_id,
-        layer,
-        write_seq,
-        storage_dtype,
-        granularity,
-        seq_axis,
-        k_desc,
-        v_desc,
-        layout.total_bytes,
-        encryption,
-        &mut raw,
-    )?;
-    let (k_bytes, v_bytes) = layout
-        .decode_pair(packed, storage_dtype, granularity, seq_axis, k_desc, v_desc)
-        .map_err(|e| ExecError::ValueLost {
-            tensor_id: layer as u64,
-            handle_generation: write_seq,
-            live_generation: write_seq,
-            reason: format!("layer {layer} decode failed: {e}"),
-        })?;
-    Ok((k_bytes, v_bytes, read_bytes))
-}
-
-/// RAII owner of a request-scoped private ephemeral directory for Tier 2 KV disk spills.
-/// Creates the directory atomically with mode `0o700` on Unix and deletes every created slab file
-/// AND the directory unconditionally on [`Drop`].
-struct EphemeralDiskDir {
-    dir: PathBuf,
-    files: BTreeSet<PathBuf>,
-}
-
-impl EphemeralDiskDir {
-    fn create(base_dir: Option<&Path>, cache_id: u64) -> Result<Self, ExecError> {
-        let parent = base_dir.map(Path::to_path_buf).ok_or_else(|| ExecError::Backend {
-            context: "kv_disk_dir".to_owned(),
-            detail: "Tier 2 KV disk spill requires a request-scoped work_dir (KvCacheConfig::disk_dir)"
-                .to_owned(),
-        })?;
-        fs::create_dir_all(&parent).map_err(|e| ExecError::Backend {
-            context: "kv_disk_dir".to_owned(),
-            detail: format!("failed to ensure base dir '{}': {e}", parent.display()),
-        })?;
-
-        let rng = SystemRandom::new();
-        let mut suffix_bytes = [0u8; 8];
-        rng.fill(&mut suffix_bytes).map_err(|_| ExecError::Backend {
-            context: "kv_disk_dir".to_owned(),
-            detail: "OS CSPRNG failed while creating ephemeral KV scratch dir".to_owned(),
-        })?;
-        let suffix = u64::from_le_bytes(suffix_bytes);
-        let dir_name = format!(
-            "strassen-kv-{}-{cache_id}-{suffix:016x}",
-            std::process::id()
-        );
-        let dir = parent.join(dir_name);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|e| ExecError::Backend {
-                    context: "kv_disk_dir".to_owned(),
-                    detail: format!("failed to create private scratch dir '{}': {e}", dir.display()),
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir(&dir).map_err(|e| ExecError::Backend {
-                context: "kv_disk_dir".to_owned(),
-                detail: format!("failed to create scratch dir '{}': {e}", dir.display()),
-            })?;
-        }
-        Ok(Self {
-            dir,
-            files: BTreeSet::new(),
-        })
-    }
-
-    fn write_slab_file(
-        &mut self,
-        layer: usize,
-        write_seq: u64,
-        bytes: &[u8],
-    ) -> Result<PathBuf, ExecError> {
-        let path = self.dir.join(format!("layer_{layer:04}_seq_{write_seq}.kv"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(&path).map_err(|e| ExecError::Backend {
-            context: "kv_disk_write".to_owned(),
-            detail: format!("failed to create slab '{}': {e}", path.display()),
-        })?;
-        if let Err(e) = file.write_all(bytes) {
-            let _ = fs::remove_file(&path);
-            return Err(ExecError::Backend {
-                context: "kv_disk_write".to_owned(),
-                detail: format!("failed to write slab '{}': {e}", path.display()),
-            });
-        }
-        self.files.insert(path.clone());
-        Ok(path)
-    }
-
-    fn remove_slab_file(&mut self, path: &Path) {
-        self.files.remove(path);
-        let _ = fs::remove_file(path);
-    }
-
-    #[inline]
-    fn path(&self) -> &Path {
-        &self.dir
-    }
-}
-
-impl Drop for EphemeralDiskDir {
-    fn drop(&mut self) {
-        for path in &self.files {
-            let _ = fs::remove_file(path);
-        }
-        self.files.clear();
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-type DiskPrefetchJob = Box<dyn FnOnce() + Send>;
-
-fn spawn_disk_prefetch(job: DiskPrefetchJob) {
-    static JOBS: OnceLock<Option<mpsc::Sender<DiskPrefetchJob>>> = OnceLock::new();
-    let sender = JOBS.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<DiskPrefetchJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        let started = (0..DISK_PREFETCH_WORKERS)
-            .filter(|i| {
-                let rx = Arc::clone(&rx);
-                std::thread::Builder::new()
-                    .name(format!("kv-disk-prefetch-{i}"))
-                    .spawn(move || loop {
-                        let Ok(job) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else {
-                            return;
-                        };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    })
-                    .is_ok()
-            })
-            .count();
-        (started > 0).then_some(tx)
-    });
-    match sender {
-        Some(tx) => {
-            if let Err(mpsc::SendError(job)) = tx.send(job) {
-                job();
-            }
-        }
-        None => job(),
-    }
-}
-
-// ============================================================================
-// Per-Layer 3-Tier Backing & Rotating Double-Buffered Staging Ring
+// Per-Layer Backing & Rotating Double-Buffered Staging Ring
 // ============================================================================
 
 enum VramBacking {
@@ -1791,16 +1283,9 @@ struct HostBacking {
     layout: PackedKvLayout,
 }
 
-struct DiskBacking {
-    path: PathBuf,
-    layout: PackedKvLayout,
-    expected_nonce: Option<[u8; GCM_NONCE_LEN]>,
-}
-
 enum LayerBacking {
     Vram(VramBacking),
     PinnedHost(HostBacking),
-    Disk(DiskBacking),
 }
 
 struct LayerEntry {
@@ -1821,7 +1306,6 @@ impl LayerEntry {
         match &self.backing {
             LayerBacking::Vram(_) => KvTier::Vram,
             LayerBacking::PinnedHost(_) => KvTier::PinnedHost,
-            LayerBacking::Disk(_) => KvTier::Disk,
         }
     }
 
@@ -1845,44 +1329,8 @@ impl LayerEntry {
     }
 }
 
-type CpuDiskPrefetchResult = Result<(Vec<u8>, Vec<u8>, u64), ExecError>;
-
-#[cfg(feature = "cuda")]
-struct CudaDiskPrefetchDone {
-    pinned: Option<PinnedHostBuf>,
-    fallback_packed: Option<Vec<u8>>,
-    read_bytes: u64,
-}
-
-#[cfg(feature = "cuda")]
-struct CudaDiskPrefetchPacket {
-    result: Result<CudaDiskPrefetchDone, ExecError>,
-    /// On error, still return any lent `PinnedHostBuf` so the slot reclaims or drops it cleanly.
-    returned_on_err: Option<PinnedHostBuf>,
-}
-
 enum SlotPayload {
     Empty,
-    PendingDiskCpu {
-        layer: usize,
-        write_seq: u64,
-        k_desc: TensorDesc,
-        v_desc: TensorDesc,
-        rx: mpsc::Receiver<CpuDiskPrefetchResult>,
-    },
-    #[cfg(feature = "cuda")]
-    PendingDiskCuda {
-        layer: usize,
-        write_seq: u64,
-        k_desc: TensorDesc,
-        v_desc: TensorDesc,
-        storage_dtype: KvStorageDType,
-        granularity: KvScaleGranularity,
-        seq_axis: usize,
-        layout: PackedKvLayout,
-        lent_pinned_bytes: u64,
-        rx: mpsc::Receiver<CudaDiskPrefetchPacket>,
-    },
     StagedCpu {
         layer: usize,
         write_seq: u64,
@@ -1930,8 +1378,6 @@ struct StagingSlot {
     #[cfg(feature = "cuda")]
     cuda_v_buf: Option<DeviceBuf>,
     #[cfg(feature = "cuda")]
-    cuda_pinned_stage: Option<PinnedHostBuf>,
-    #[cfg(feature = "cuda")]
     ready_event: Option<SyncEvent>,
     #[cfg(feature = "cuda")]
     free_event: Option<SyncEvent>,
@@ -1951,8 +1397,6 @@ impl StagingSlot {
             #[cfg(feature = "cuda")]
             cuda_v_buf: None,
             #[cfg(feature = "cuda")]
-            cuda_pinned_stage: None,
-            #[cfg(feature = "cuda")]
             ready_event: None,
             #[cfg(feature = "cuda")]
             free_event: None,
@@ -1961,42 +1405,9 @@ impl StagingSlot {
         }
     }
 
-    fn pinned_host_bytes(&self) -> u64 {
-        #[cfg(feature = "cuda")]
-        {
-            let resident = self.cuda_pinned_stage.as_ref().map_or(0, |b| b.len() as u64);
-            let lent = match &self.payload {
-                SlotPayload::PendingDiskCuda {
-                    lent_pinned_bytes, ..
-                } => *lent_pinned_bytes,
-                _ => 0,
-            };
-            resident.saturating_add(lent)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            0
-        }
-    }
-
     fn observable_state(&self) -> StagingSlotState {
         match &self.payload {
             SlotPayload::Empty => StagingSlotState::Empty,
-            SlotPayload::PendingDiskCpu {
-                layer, write_seq, ..
-            } => StagingSlotState::Prefetching {
-                layer: *layer,
-                write_seq: *write_seq,
-                generation: self.generation,
-            },
-            #[cfg(feature = "cuda")]
-            SlotPayload::PendingDiskCuda {
-                layer, write_seq, ..
-            } => StagingSlotState::Prefetching {
-                layer: *layer,
-                write_seq: *write_seq,
-                generation: self.generation,
-            },
             SlotPayload::StagedCpu {
                 layer,
                 write_seq,
@@ -2044,17 +1455,6 @@ impl StagingSlot {
     fn matches_live(&self, layer: usize, write_seq: u64) -> bool {
         match &self.payload {
             SlotPayload::Empty => false,
-            SlotPayload::PendingDiskCpu {
-                layer: l,
-                write_seq: s,
-                ..
-            } => *l == layer && *s == write_seq,
-            #[cfg(feature = "cuda")]
-            SlotPayload::PendingDiskCuda {
-                layer: l,
-                write_seq: s,
-                ..
-            } => *l == layer && *s == write_seq,
             SlotPayload::StagedCpu {
                 layer: l,
                 write_seq: s,
@@ -2080,38 +1480,17 @@ impl StagingSlot {
     fn cached_layer(&self) -> Option<usize> {
         match &self.payload {
             SlotPayload::Empty => None,
-            SlotPayload::PendingDiskCpu { layer, .. } | SlotPayload::StagedCpu { layer, .. } => {
-                Some(*layer)
-            }
+            SlotPayload::StagedCpu { layer, .. } => Some(*layer),
             #[cfg(feature = "cuda")]
-            SlotPayload::PendingDiskCuda { layer, .. }
-            | SlotPayload::StagedCudaDirect { layer, .. }
+            SlotPayload::StagedCudaDirect { layer, .. }
             | SlotPayload::StagedCudaPacked { layer, .. } => Some(*layer),
         }
     }
 
-    /// Synchronize any in-flight async I/O or CUDA `copy_stream`/`compute_stream` work and clear
+    /// Synchronize any in-flight CUDA `copy_stream`/`compute_stream` work and clear
     /// this slot's payload (retaining reusable staging buffers for subsequent layers).
     fn drain_and_clear(&mut self) {
-        let prev = std::mem::replace(&mut self.payload, SlotPayload::Empty);
-        match prev {
-            SlotPayload::PendingDiskCpu { rx, .. } => {
-                let _ = rx.recv();
-            }
-            #[cfg(feature = "cuda")]
-            SlotPayload::PendingDiskCuda { rx, .. } => {
-                if let Ok(pkt) = rx.recv() {
-                    if let Ok(done) = pkt.result {
-                        if let Some(buf) = done.pinned {
-                            self.cuda_pinned_stage = Some(buf);
-                        }
-                    } else if let Some(buf) = pkt.returned_on_err {
-                        self.cuda_pinned_stage = Some(buf);
-                    }
-                }
-            }
-            _ => {}
-        }
+        self.payload = SlotPayload::Empty;
         #[cfg(feature = "cuda")]
         {
             if let Some(ev) = &self.ready_event {
@@ -2137,7 +1516,6 @@ impl StagingSlot {
             self.cuda_packed_buf = None;
             self.cuda_k_buf = None;
             self.cuda_v_buf = None;
-            self.cuda_pinned_stage = None;
         }
     }
 }
@@ -2162,12 +1540,6 @@ impl StagingSlotRing {
         self.slots
             .iter()
             .position(|s| s.matches_live(layer, write_seq))
-    }
-
-    fn pinned_host_bytes(&self) -> u64 {
-        self.slots
-            .iter()
-            .fold(0u64, |acc, s| acc.saturating_add(s.pinned_host_bytes()))
     }
 
     /// Pick a rotating slot without clobbering an unconsumed prefetched layer when an `Empty` or
@@ -2245,7 +1617,7 @@ impl Drop for StagingSlotRing {
 }
 
 // ============================================================================
-// Execution Context & 3-Tier `TieredKvStore`
+// Execution Context & `TieredKvStore`
 // ============================================================================
 
 /// Execution context borrowing the single authoritative [`DeviceTensorStore`] (and CUDA engine
@@ -2376,39 +1748,31 @@ fn no_room(memory: Memory, location: String, bytes: u64, free: u64) -> ExecError
     ExecError::OutOfMemory { location, requested_bytes: bytes, available_bytes: free, short }
 }
 
-/// General-purpose 3-tier per-layer KV cache engine (`VRAM` → `PinnedHost` → ephemeral `Disk`).
+/// General-purpose per-layer KV cache engine (`VRAM`, `PinnedHost`).
 pub struct TieredKvStore {
-    // CRITICAL (B5): `staging` is declared FIRST (before `layers` and `disk_dir`) AND explicitly
-    // drained in `Drop::drop` so every in-flight CUDA `copy_stream` event and background disk
-    // prefetch thread completes BEFORE any `PinnedHostBuf` in `layers` or file in `disk_dir`
-    // is freed!
+    // CRITICAL (B5): `staging` is declared FIRST (before `layers`) AND explicitly drained in `Drop::drop` so every
+    // in-flight CUDA `copy_stream` event completes BEFORE any `PinnedHostBuf` in `layers` is freed!
     staging: StagingSlotRing,
     cache_id: u64,
     config: KvCacheConfig,
     layers: Vec<Option<LayerEntry>>,
     layer_write_seqs: Vec<u64>,
-    disk_crypto: Option<DiskEncryptionState>,
-    disk_dir: Option<EphemeralDiskDir>,
     vram_bytes: u64,
     host_bytes: u64,
-    disk_bytes: u64,
     prefetch_hits: u64,
     prefetch_misses: u64,
     host_to_device_bytes: u64,
-    disk_read_bytes: u64,
-    disk_write_bytes: u64,
 }
 
 impl Drop for TieredKvStore {
     fn drop(&mut self) {
-        // B5: Guarantee every in-flight `copy_stream` DMA event and background disk worker thread
-        // finishes BEFORE `self.layers` (`PinnedHostBuf`s) and `self.disk_dir` are dropped!
+        // B5: Guarantee every in-flight `copy_stream` DMA event finishes BEFORE `self.layers` (`PinnedHostBuf`s) drop!
         self.staging.release_all_buffers();
     }
 }
 
 impl TieredKvStore {
-    /// Create a new 3-tier KV cache store governed by `config`.
+    /// Create a new KV cache store governed by `config`.
     pub fn new(mut config: KvCacheConfig) -> Result<Self, ExecError> {
         if config.num_layers == 0 {
             return Err(ExecError::InvalidTensorBinding {
@@ -2418,11 +1782,6 @@ impl TieredKvStore {
         }
         config.staging_slots = config.staging_slots.max(2);
         let cache_id = next_kv_cache_id();
-        let disk_crypto = if config.encrypt_disk {
-            Some(DiskEncryptionState::new(cache_id)?)
-        } else {
-            None
-        };
         let num_layers = config.num_layers;
         let staging_slots = config.staging_slots;
         Ok(Self {
@@ -2431,16 +1790,11 @@ impl TieredKvStore {
             config,
             layers: (0..num_layers).map(|_| None).collect(),
             layer_write_seqs: vec![0; num_layers],
-            disk_crypto,
-            disk_dir: None,
             vram_bytes: 0,
             host_bytes: 0,
-            disk_bytes: 0,
             prefetch_hits: 0,
             prefetch_misses: 0,
             host_to_device_bytes: 0,
-            disk_read_bytes: 0,
-            disk_write_bytes: 0,
         })
     }
 
@@ -2462,21 +1816,6 @@ impl TieredKvStore {
     #[inline]
     pub fn staging_slot_states(&self) -> Vec<StagingSlotState> {
         self.staging.states()
-    }
-
-    /// Active ephemeral disk directory path if any layer has spilled to Tier 2 `Disk`.
-    #[inline]
-    pub fn disk_dir_path(&self) -> Option<&Path> {
-        self.disk_dir.as_ref().map(EphemeralDiskDir::path)
-    }
-
-    /// Disk file path for `layer` if `layer` currently resides in Tier 2 `Disk`.
-    pub fn disk_layer_path(&self, layer: usize) -> Option<&Path> {
-        let entry = self.layers.get(layer)?.as_ref()?;
-        match &entry.backing {
-            LayerBacking::Disk(d) => Some(d.path.as_path()),
-            _ => None,
-        }
     }
 
     fn check_layer(&self, layer: usize, context: &str) -> Result<(), ExecError> {
@@ -2557,7 +1896,7 @@ impl TieredKvStore {
         (true, avail)
     }
 
-    /// Check ONLY `config.host_budget_bytes` (including staging pinned bytes, B11) and
+    /// Check ONLY `config.host_budget_bytes` and
     /// `PinnedHostBudget::limit_bytes()`. Intentionally does NOT short-circuit on
     /// `remaining_bytes()` so `reserve_kv_host_budget` always gets a chance to run
     /// `host_ram_reclaim` (B8)!
@@ -2570,7 +1909,6 @@ impl TieredKvStore {
         let existing_host = self.old_layer_tier_bytes(layer, KvTier::PinnedHost);
         let total_host_without_layer = self
             .host_bytes
-            .saturating_add(self.staging.pinned_host_bytes())
             .saturating_sub(existing_host);
         let limit = store.host_ram_budget().limit_bytes() as u64;
         let mut avail = limit;
@@ -2585,19 +1923,6 @@ impl TieredKvStore {
             return (false, avail);
         }
         (true, avail)
-    }
-
-    #[cfg(feature = "cuda")]
-    fn staging_host_cap_allows(&self, old_slot_pinned: u64, needed: u64) -> bool {
-        if let Some(cap) = self.config.host_budget_bytes {
-            let total_without_slot = self
-                .host_bytes
-                .saturating_add(self.staging.pinned_host_bytes())
-                .saturating_sub(old_slot_pinned);
-            total_without_slot.saturating_add(needed) <= cap
-        } else {
-            true
-        }
     }
 
     fn release_layer_entry(&mut self, store: &mut DeviceTensorStore, entry: LayerEntry) {
@@ -2621,26 +1946,37 @@ impl TieredKvStore {
             LayerBacking::PinnedHost(_) => {
                 self.host_bytes = self.host_bytes.saturating_sub(entry.stored_bytes);
             }
-            LayerBacking::Disk(disk) => {
-                self.disk_bytes = self.disk_bytes.saturating_sub(entry.stored_bytes);
-                if let Some(dir) = &mut self.disk_dir {
-                    dir.remove_slab_file(&disk.path);
-                }
-            }
         }
     }
 
-    fn ensure_disk_dir(&mut self) -> Result<&mut EphemeralDiskDir, ExecError> {
-        if self.disk_dir.is_none() {
-            let created = EphemeralDiskDir::create(self.config.disk_dir.as_deref(), self.cache_id)?;
-            self.disk_dir = Some(created);
-        }
-        Ok(self.disk_dir.as_mut().expect("initialized above"))
-    }
-
-    /// Write (or overwrite) `(k, v)` into `layer`, placing the slab in Tier 0 (`Vram`), Tier 1
-    /// (`PinnedHost`), or Tier 2 (`Disk`) according to `config.policy` and live `varena` budgets.
+    /// Write (or overwrite) `(k, v)` into `layer`, placing the slab in Tier 0 (`Vram`) or Tier 1
+    /// (`PinnedHost`) according to `config.policy` and live `varena` budgets.
     pub fn write_layer(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+        k: &DeviceTensorId,
+        v: &DeviceTensorId,
+    ) -> Result<KvTier, ExecError> {
+        let placed = self.place_layer(ctx, layer, k, v);
+        let Err(ExecError::OutOfMemory { requested_bytes, .. }) = &placed else { return placed };
+        if self.config.policy != KvResidencyPolicy::Auto || !self.may_take_the_card(layer, *requested_bytes) {
+            return placed;
+        }
+        let budget = std::mem::replace(&mut self.config.vram_budget_bytes, self.config.vram_budget_without_ram);
+        self.config.policy = KvResidencyPolicy::ForceVram;
+        let placed = self.place_layer(ctx, layer, k, v);
+        (self.config.policy, self.config.vram_budget_bytes) = (KvResidencyPolicy::Auto, budget);
+        placed
+    }
+
+    /// Whether weights make way for `bytes` of a layer that RAM has no room for.
+    fn may_take_the_card(&self, layer: usize, bytes: u64) -> bool {
+        let others = self.vram_bytes - self.old_layer_tier_bytes(layer, KvTier::Vram);
+        self.config.vram_budget_without_ram.is_some_and(|budget| others.saturating_add(bytes) <= budget)
+    }
+
+    fn place_layer(
         &mut self,
         ctx: &mut KvExecContext<'_>,
         layer: usize,
@@ -2683,7 +2019,7 @@ impl TieredKvStore {
                 true
             }
             KvResidencyPolicy::Auto => vram_ok,
-            KvResidencyPolicy::ForceHost | KvResidencyPolicy::ForceDisk => false,
+            KvResidencyPolicy::ForceHost => false,
         };
 
         if try_vram {
@@ -2828,7 +2164,7 @@ impl TieredKvStore {
             }
         }
 
-        // Tier 1 (`PinnedHost`) or Tier 2 (`Disk`).
+        // Tier 1 (`PinnedHost`).
         // On CUDA with device-resident inputs, Tier 1 quantizes on GPU and DMAs compact payload
         // directly into `PinnedHostBuf` with ZERO CPU `Vec<u8>` or CPU FP8 quant (B1 + B2)!
         // If GPU scratch allocation OOMs under tight VRAM (e.g. 20+ GiB model weights or 6 GiB
@@ -2867,11 +2203,7 @@ impl TieredKvStore {
                         self.commit_layer_entry(ctx.store, layer, next_seq, entry);
                         return Ok(KvTier::PinnedHost);
                     }
-                    Ok(None) => {
-                        if self.config.policy == KvResidencyPolicy::ForceHost {
-                            return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_pinned_host_tier(layer={layer})"), layout.total_bytes, ctx.store.host_ram_budget()));
-                        }
-                    }
+                    Ok(None) => {}
                     Err(ExecError::OutOfMemory { .. }) => {
                         gpu_encode_oom = true;
                     }
@@ -2880,30 +2212,7 @@ impl TieredKvStore {
             }
 
             if !gpu_encode_oom {
-                if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
-                    return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_spill_disabled(layer={layer})"), layout.total_bytes, ctx.store.host_ram_budget()));
-                }
-
-                // Tier 2 Disk on CUDA: quantize on GPU first so only compact half-size payload crosses PCIe!
-                match self.cuda_download_packed_slab(ctx, k, v, &k_desc, &v_desc, layout) {
-                    Ok(packed_bytes) => {
-                        let entry = self.build_disk_entry_from_packed(
-                            layer,
-                            next_seq,
-                            &k_desc,
-                            &v_desc,
-                            layout,
-                            &packed_bytes,
-                            logical_bytes,
-                        )?;
-                        self.commit_layer_entry(ctx.store, layer, next_seq, entry);
-                        return Ok(KvTier::Disk);
-                    }
-                    Err(ExecError::OutOfMemory { .. }) => {
-                        self.staging.release_all_buffers();
-                    }
-                    Err(err) => return Err(err),
-                }
+                return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_pinned_host_tier(layer={layer})"), layout.total_bytes, ctx.store.host_ram_budget()));
             }
         }
 
@@ -2919,7 +2228,7 @@ impl TieredKvStore {
             granularity,
             seq_axis,
         )?;
-        self.write_packed_to_host_or_disk(
+        self.write_packed_to_host(
             ctx,
             layer,
             next_seq,
@@ -2934,7 +2243,7 @@ impl TieredKvStore {
     /// Append `(k_new, v_new)` along `seq_axis` onto `layer` (or initialize `layer` if empty).
     ///
     /// **B4 invariant:** Never pushes a full merged tensor into CUDA VRAM when the target tier is
-    /// Tier 1 (`PinnedHost`) or Tier 2 (`Disk`). When staying in Tier 0 (`Vram`) on CUDA,
+    /// Tier 1 (`PinnedHost`). When staying in Tier 0 (`Vram`) on CUDA,
     /// concatenates and quantizes strictly on GPU with zero D2H/H2D round-trips!
     pub fn append_layer(
         &mut self,
@@ -2993,7 +2302,7 @@ impl TieredKvStore {
                 true
             }
             KvResidencyPolicy::Auto => vram_ok,
-            KvResidencyPolicy::ForceHost | KvResidencyPolicy::ForceDisk => false,
+            KvResidencyPolicy::ForceHost => false,
         };
 
         // Fast GPU-native append when old layer AND new delta are both on CUDA and merged fits in VRAM!
@@ -3097,7 +2406,7 @@ impl TieredKvStore {
                         && self.config.policy == KvResidencyPolicy::Auto =>
                 {
                     // Live VRAM allocator refused; skip redundant VRAM retry on host-merge fallback
-                    // and spill cleanly to Tier 1/2!
+                    // and go to RAM!
                     try_vram = false;
                 }
                 Err(err) => return Err(err),
@@ -3202,7 +2511,7 @@ impl TieredKvStore {
             }
         }
 
-        // Write directly into Tier 1 (`PinnedHost`) or Tier 2 (`Disk`) with ZERO merged VRAM alloc!
+        // Write directly into Tier 1 (`PinnedHost`) with ZERO merged VRAM alloc!
         let (_, packed_bytes) = encode_kv_pair_packed(
             &k_merged_bytes,
             &k_merged_desc,
@@ -3212,7 +2521,7 @@ impl TieredKvStore {
             granularity,
             cfg_seq_axis,
         )?;
-        self.write_packed_to_host_or_disk(
+        self.write_packed_to_host(
             ctx,
             layer,
             next_seq,
@@ -3230,8 +2539,6 @@ impl TieredKvStore {
     /// - Tier 1 (`PinnedHost`): launches async `copy_stream` H2D of the compact (`Fp8E4m3` or
     ///   `Bf16`) slab directly from `PinnedHostBuf` into a rotating staging `DeviceBuf` (zero CPU
     ///   decode, zero host stall).
-    /// - Tier 2 (`Disk`): dispatches background `O_NOFOLLOW` disk read + AES-256-GCM decrypt
-    ///   directly into a slot-owned `PinnedHostBuf` on CUDA (or decoded bytes on CPU).
     pub fn prefetch_layer(
         &mut self,
         ctx: &mut KvExecContext<'_>,
@@ -3255,7 +2562,7 @@ impl TieredKvStore {
         }
 
         let slot_idx = self.staging.pick_victim_slot();
-        match self.stage_layer_into_slot(ctx, layer, slot_idx, true) {
+        match self.stage_layer_into_slot(ctx, layer, slot_idx) {
             Ok(()) => Ok(()),
             Err(ExecError::OutOfMemory { .. }) => {
                 // Best-effort prefetch: under tight VRAM (e.g. 6 GiB cap or while the current
@@ -3272,7 +2579,7 @@ impl TieredKvStore {
     ///
     /// - Tier 0 (`Vram` native `Bf16`): zero-copy handle retention (`DeviceDirect` compatible).
     /// - Tier 0 (`Vram` `Fp8E4m3` / cast): on-GPU dequantize/cast (`compute_stream`, zero PCIe).
-    /// - Tier 1 (`PinnedHost`) / Tier 2 (`Disk`): consumes any matching prefetched staging slot
+    /// - Tier 1 (`PinnedHost`): consumes any matching prefetched staging slot
     ///   (fencing `compute_stream` behind `copy_stream` on CUDA with zero host stall and zero
     ///   redundant D2D copy) or stages on demand on a prefetch miss.
     ///
@@ -3357,7 +2664,7 @@ impl TieredKvStore {
             }
         }
 
-        // Tier 1 (`PinnedHost`) or Tier 2 (`Disk`): check double-buffered rotating staging ring.
+        // Tier 1 (`PinnedHost`): check double-buffered rotating staging ring.
         let write_seq = entry.write_seq;
         let first_attempt = if let Some(hit_idx) = self.staging.find_matching(layer, write_seq) {
             self.prefetch_hits = self.prefetch_hits.saturating_add(1);
@@ -3365,7 +2672,7 @@ impl TieredKvStore {
         } else {
             self.prefetch_misses = self.prefetch_misses.saturating_add(1);
             let victim = self.staging.pick_victim_slot();
-            self.stage_layer_into_slot(ctx, layer, victim, false)
+            self.stage_layer_into_slot(ctx, layer, victim)
                 .and_then(|()| self.consume_staged_slot(ctx, victim))
         };
         match first_attempt {
@@ -3376,7 +2683,7 @@ impl TieredKvStore {
                 self.staging.release_all_buffers();
                 let victim = self.staging.pick_victim_slot();
                 let read = self
-                    .stage_layer_into_slot(ctx, layer, victim, false)
+                    .stage_layer_into_slot(ctx, layer, victim)
                     .and_then(|()| self.consume_staged_slot(ctx, victim));
                 if matches!(read, Err(ExecError::OutOfMemory { .. })) {
                     self.staging.release_all_buffers();
@@ -3460,7 +2767,7 @@ impl TieredKvStore {
         }
     }
 
-    /// Clear a single layer, freeing its VRAM, pinned host RAM, or ephemeral disk slab immediately.
+    /// Clear a single layer, freeing its VRAM or pinned host RAM immediately.
     pub fn clear_layer(
         &mut self,
         store: &mut DeviceTensorStore,
@@ -3474,8 +2781,8 @@ impl TieredKvStore {
         Ok(())
     }
 
-    /// Clear every layer AND free all CUDA device & pinned host staging buffers (B11), reclaiming
-    /// all VRAM, host RAM, and ephemeral disk files immediately.
+    /// Clear every layer AND free all CUDA staging buffers (B11), reclaiming all VRAM and host RAM
+    /// immediately.
     pub fn clear(&mut self, store: &mut DeviceTensorStore) {
         self.staging.release_all_buffers();
         for slot in 0..self.layers.len() {
@@ -3483,12 +2790,6 @@ impl TieredKvStore {
                 self.release_layer_entry(store, old);
             }
         }
-    }
-
-    /// Release all handles, drain & free all staging buffers, and delete ephemeral disk files.
-    pub fn release_all(&mut self, store: &mut DeviceTensorStore) {
-        self.clear(store);
-        self.disk_dir = None;
     }
 
     /// Query metadata for `layer`, or `None` if unpopulated.
@@ -3503,21 +2804,15 @@ impl TieredKvStore {
         Ok(self.layers[layer].as_ref().map(LayerEntry::tier))
     }
 
-    /// Aggregate tier occupancy and prefetch telemetry (B11: `host_bytes` includes active staging
-    /// pinned host buffers!).
+    /// Aggregate tier occupancy and prefetch telemetry.
     pub fn stats(&self) -> KvCacheStats {
         let mut s = KvCacheStats {
             num_layers: self.layers.len(),
             vram_bytes: self.vram_bytes,
-            host_bytes: self
-                .host_bytes
-                .saturating_add(self.staging.pinned_host_bytes()),
-            disk_bytes: self.disk_bytes,
+            host_bytes: self.host_bytes,
             prefetch_hits: self.prefetch_hits,
             prefetch_misses: self.prefetch_misses,
             host_to_device_bytes: self.host_to_device_bytes,
-            disk_read_bytes: self.disk_read_bytes,
-            disk_write_bytes: self.disk_write_bytes,
             staging_slot_count: self.staging.slots.len(),
             ..KvCacheStats::default()
         };
@@ -3526,7 +2821,6 @@ impl TieredKvStore {
             match entry.tier() {
                 KvTier::Vram => s.vram_layers += 1,
                 KvTier::PinnedHost => s.host_layers += 1,
-                KvTier::Disk => s.disk_layers += 1,
             }
         }
         s
@@ -3551,7 +2845,6 @@ impl TieredKvStore {
                 Ok(true)
             }
             KvResidencyPolicy::Auto => Ok(self.host_config_cap_allows(store, layer, needed).0),
-            KvResidencyPolicy::ForceDisk => Ok(false),
             KvResidencyPolicy::ForceVram => unreachable!("handled before host tier"),
         }
     }
@@ -3930,57 +3223,8 @@ impl TieredKvStore {
         }
     }
 
-    #[cfg(feature = "cuda")]
-    fn cuda_download_packed_slab(
-        &self,
-        ctx: &KvExecContext<'_>,
-        k: &DeviceTensorId,
-        v: &DeviceTensorId,
-        k_desc: &TensorDesc,
-        v_desc: &TensorDesc,
-        layout: PackedKvLayout,
-    ) -> Result<Vec<u8>, ExecError> {
-        let cuda = ctx.cuda.expect("CUDA engine checked by caller");
-        if layout.total_bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let k_buf = ctx.store.cuda_device_buf(k, "kv_disk_cuda(k)")?;
-        let v_buf = ctx.store.cuda_device_buf(v, "kv_disk_cuda(v)")?;
-        let stream = cuda.compute_stream();
-        if self.config.storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16 {
-            let mut out = vec![0u8; layout.total_bytes];
-            if layout.k_data_len > 0 {
-                k_buf
-                    .download_sync(&mut out[layout.k_data_off..layout.k_data_off + layout.k_data_len], stream)
-                    .map_err(|e| map_strassen_err("kv_disk_d2h_bf16_k", layout.k_data_len as u64, e))?;
-            }
-            if layout.v_data_len > 0 {
-                v_buf
-                    .download_sync(&mut out[layout.v_data_off..layout.v_data_off + layout.v_data_len], stream)
-                    .map_err(|e| map_strassen_err("kv_disk_d2h_bf16_v", layout.v_data_len as u64, e))?;
-            }
-            return Ok(out);
-        }
-        let tmp_packed = cuda_encode_packed_on_gpu(
-            cuda,
-            k_buf,
-            k_desc,
-            v_buf,
-            v_desc,
-            self.config.storage_dtype,
-            self.config.scale_granularity,
-            self.config.seq_axis,
-            layout,
-        )?;
-        let mut out = vec![0u8; layout.total_bytes];
-        tmp_packed
-            .download_sync(&mut out, stream)
-            .map_err(|e| map_strassen_err("kv_disk_d2h_packed", layout.total_bytes as u64, e))?;
-        Ok(out)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn write_packed_to_host_or_disk(
+    fn write_packed_to_host(
         &mut self,
         ctx: &mut KvExecContext<'_>,
         layer: usize,
@@ -4006,26 +3250,8 @@ impl TieredKvStore {
                 self.commit_layer_entry(ctx.store, layer, next_seq, entry);
                 return Ok(KvTier::PinnedHost);
             }
-            if self.config.policy == KvResidencyPolicy::ForceHost {
-                return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_pinned_host_tier(layer={layer})"), needed as usize, ctx.store.host_ram_budget()));
-            }
         }
-
-        if self.config.policy == KvResidencyPolicy::Auto && !self.config.allow_disk_spill {
-            return Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_spill_disabled(layer={layer})"), needed as usize, ctx.store.host_ram_budget()));
-        }
-
-        let entry = self.build_disk_entry_from_packed(
-            layer,
-            next_seq,
-            k_desc,
-            v_desc,
-            layout,
-            packed_bytes,
-            logical_bytes,
-        )?;
-        self.commit_layer_entry(ctx.store, layer, next_seq, entry);
-        Ok(KvTier::Disk)
+        Err(ExecError::out_of_ram(ShortAt::HostRamTier, format!("kv_cache_pinned_host_tier(layer={layer})"), needed as usize, ctx.store.host_ram_budget()))
     }
 
     /// B9: Atomic Tier 1 overwrite from packed bytes — reuses an existing same-size host buffer
@@ -4172,78 +3398,6 @@ impl TieredKvStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_disk_entry_from_packed(
-        &mut self,
-        layer: usize,
-        write_seq: u64,
-        k_desc: &TensorDesc,
-        v_desc: &TensorDesc,
-        layout: PackedKvLayout,
-        packed: &[u8],
-        logical_bytes: u64,
-    ) -> Result<LayerEntry, ExecError> {
-        let mut buf = serialize_plain_packed_slab(
-            self.config.storage_dtype,
-            self.config.scale_granularity,
-            self.config.seq_axis,
-            packed,
-        );
-        let (on_disk_bytes, expected_nonce) = if let Some(crypto) = self.disk_crypto.as_mut() {
-            let nonce = crypto.next_nonce()?;
-            let aad = build_disk_aad(
-                crypto.cache_id,
-                layer,
-                write_seq,
-                self.config.storage_dtype,
-                self.config.scale_granularity,
-                self.config.seq_axis,
-                k_desc,
-                v_desc,
-            );
-            crypto
-                .key
-                .seal_in_place_append_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad.as_slice()),
-                    &mut buf,
-                )
-                .map_err(|_| ExecError::Backend {
-                    context: "kv_disk_encrypt".to_owned(),
-                    detail: format!("AES-256-GCM seal failed for layer {layer}"),
-                })?;
-            let mut env = Vec::with_capacity(DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + buf.len());
-            env.extend_from_slice(&DISK_ENC_MAGIC);
-            env.extend_from_slice(&nonce);
-            env.extend_from_slice(&buf);
-            (env, Some(nonce))
-        } else {
-            (buf, None)
-        };
-
-        let file_bytes = on_disk_bytes.len() as u64;
-        let path = self
-            .ensure_disk_dir()?
-            .write_slab_file(layer, write_seq, &on_disk_bytes)?;
-        self.disk_write_bytes = self.disk_write_bytes.saturating_add(file_bytes);
-
-        Ok(LayerEntry {
-            k_desc: k_desc.clone(),
-            v_desc: v_desc.clone(),
-            storage_dtype: self.config.storage_dtype,
-            scale_granularity: self.config.scale_granularity,
-            seq_axis: self.config.seq_axis,
-            stored_bytes: file_bytes,
-            logical_bytes,
-            write_seq,
-            backing: LayerBacking::Disk(DiskBacking {
-                path,
-                layout,
-                expected_nonce,
-            }),
-        })
-    }
-
     fn commit_layer_entry(
         &mut self,
         store: &mut DeviceTensorStore,
@@ -4273,7 +3427,6 @@ impl TieredKvStore {
             KvTier::PinnedHost => {
                 self.host_bytes = self.host_bytes.saturating_add(entry.stored_bytes)
             }
-            KvTier::Disk => self.disk_bytes = self.disk_bytes.saturating_add(entry.stored_bytes),
         }
         self.layer_write_seqs[layer] = next_seq;
         self.layers[layer] = Some(entry);
@@ -4332,63 +3485,7 @@ impl TieredKvStore {
                 )?;
                 Ok((k, v, k_desc, v_desc))
             }
-            LayerBacking::Disk(disk) => {
-                let encryption = match (&self.disk_crypto, disk.expected_nonce) {
-                    (Some(c), Some(n)) => Some((Arc::clone(&c.key), n)),
-                    _ => None,
-                };
-                let (k, v, read_bytes) = read_and_decode_disk_slab_cpu(
-                    &disk.path,
-                    self.cache_id,
-                    layer,
-                    entry.write_seq,
-                    entry.storage_dtype,
-                    entry.scale_granularity,
-                    entry.seq_axis,
-                    &k_desc,
-                    &v_desc,
-                    disk.layout,
-                    encryption,
-                )?;
-                self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
-                Ok((k, v, k_desc, v_desc))
-            }
         }
-    }
-
-    #[cfg(feature = "cuda")]
-    fn take_or_alloc_slot_pinned_stage(
-        &mut self,
-        ctx: &KvExecContext<'_>,
-        slot_idx: usize,
-        bytes: usize,
-    ) -> Option<PinnedHostBuf> {
-        if bytes == 0 {
-            return None;
-        }
-        let cuda = ctx.cuda?;
-        // Wait for any previous copy_stream H2D reading this slot's pinned stage before reusing it.
-        if let Some(ev) = &self.staging.slots[slot_idx].ready_event {
-            let _ = ev.synchronize();
-        }
-        let existing_len = self.staging.slots[slot_idx]
-            .cuda_pinned_stage
-            .as_ref()
-            .map_or(0, PinnedHostBuf::len);
-        if existing_len >= bytes {
-            return self.staging.slots[slot_idx].cuda_pinned_stage.take();
-        }
-        // B11: Strictly enforce `config.host_budget_bytes` before allocating staging pinned RAM!
-        if !self.staging_host_cap_allows(existing_len as u64, bytes as u64) {
-            return None;
-        }
-        // Drop smaller existing staging buffer first so its reservation returns to `PinnedHostBudget`.
-        self.staging.slots[slot_idx].cuda_pinned_stage = None;
-        // N1: `_host_pin` drops immediately after `cuMemHostAlloc` commits pages into `now.held`.
-        let (reservation, _host_pin) = ctx.store.reserve_kv_host_budget(bytes)?;
-        PinnedHostBuf::try_alloc_with_reservation(cuda.driver_arc(), bytes, reservation)
-            .ok()
-            .flatten()
     }
 
     fn stage_layer_into_slot(
@@ -4396,7 +3493,6 @@ impl TieredKvStore {
         ctx: &KvExecContext<'_>,
         layer: usize,
         slot_idx: usize,
-        allow_async_disk: bool,
     ) -> Result<(), ExecError> {
         #[cfg(not(feature = "cuda"))]
         let _ = ctx;
@@ -4413,29 +3509,10 @@ impl TieredKvStore {
         let granularity = entry.scale_granularity;
         let seq_axis = entry.seq_axis;
 
-        // Drain any prior in-flight disk prefetch on this slot (on CUDA, keep `free_event` intact
-        // so `copy_stream` can wait on it without host-stalling!).
+        // On CUDA, `free_event` stays, so `copy_stream` can wait on it without host-stalling.
         {
             let slot = &mut self.staging.slots[slot_idx];
-            let prev = std::mem::replace(&mut slot.payload, SlotPayload::Empty);
-            match prev {
-                SlotPayload::PendingDiskCpu { rx, .. } => {
-                    let _ = rx.recv();
-                }
-                #[cfg(feature = "cuda")]
-                SlotPayload::PendingDiskCuda { rx, .. } => {
-                    if let Ok(pkt) = rx.recv() {
-                        if let Ok(done) = pkt.result {
-                            if let Some(buf) = done.pinned {
-                                slot.cuda_pinned_stage = Some(buf);
-                            }
-                        } else if let Some(buf) = pkt.returned_on_err {
-                            slot.cuda_pinned_stage = Some(buf);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            slot.payload = SlotPayload::Empty;
             slot.generation = slot.generation.saturating_add(1);
         }
 
@@ -4489,209 +3566,6 @@ impl TieredKvStore {
                 };
                 Ok(())
             }
-            LayerBacking::Disk(disk) => {
-                let path = disk.path.clone();
-                let layout = disk.layout;
-                let cache_id = self.cache_id;
-                let encryption = match (&self.disk_crypto, disk.expected_nonce) {
-                    (Some(c), Some(n)) => Some((Arc::clone(&c.key), n)),
-                    _ => None,
-                };
-
-                // B3: On CUDA, read & decrypt the compact FP8/BF16 slab directly into a slot-owned
-                // `PinnedHostBuf` (zero CPU FP8 decode, zero 670 MB Vec clones!) and stream H2D on
-                // `copy_stream`!
-                #[cfg(feature = "cuda")]
-                if let Some(cuda) = ctx.cuda {
-                    let mut pinned_stage =
-                        self.take_or_alloc_slot_pinned_stage(ctx, slot_idx, layout.total_bytes);
-                    if allow_async_disk {
-                        let lent_pinned_bytes =
-                            pinned_stage.as_ref().map_or(0, |b| b.len() as u64);
-                        let (tx, rx) = mpsc::sync_channel(1);
-                        let k_desc_bg = k_desc.clone();
-                        let v_desc_bg = v_desc.clone();
-                        spawn_disk_prefetch(Box::new(move || {
-                            let mut raw = Vec::new();
-                            let auth_res = read_and_authenticate_disk_packed_slab(
-                                &path,
-                                cache_id,
-                                layer,
-                                write_seq,
-                                storage_dtype,
-                                granularity,
-                                seq_axis,
-                                &k_desc_bg,
-                                &v_desc_bg,
-                                layout.total_bytes,
-                                encryption,
-                                &mut raw,
-                            );
-                            let pkt = match auth_res {
-                                Ok((packed, read_bytes)) => {
-                                    if let Some(mut pbuf) = pinned_stage.take() {
-                                        pbuf.as_mut_slice()[..layout.total_bytes]
-                                            .copy_from_slice(packed);
-                                        CudaDiskPrefetchPacket {
-                                            result: Ok(CudaDiskPrefetchDone {
-                                                pinned: Some(pbuf),
-                                                fallback_packed: None,
-                                                read_bytes,
-                                            }),
-                                            returned_on_err: None,
-                                        }
-                                    } else {
-                                        CudaDiskPrefetchPacket {
-                                            result: Ok(CudaDiskPrefetchDone {
-                                                pinned: None,
-                                                fallback_packed: Some(packed.to_vec()),
-                                                read_bytes,
-                                            }),
-                                            returned_on_err: None,
-                                        }
-                                    }
-                                }
-                                Err(err) => CudaDiskPrefetchPacket {
-                                    result: Err(err),
-                                    returned_on_err: pinned_stage,
-                                },
-                            };
-                            let _ = tx.send(pkt);
-                        }));
-                        self.staging.slots[slot_idx].payload = SlotPayload::PendingDiskCuda {
-                            layer,
-                            write_seq,
-                            k_desc,
-                            v_desc,
-                            storage_dtype,
-                            granularity,
-                            seq_axis,
-                            layout,
-                            lent_pinned_bytes,
-                            rx,
-                        };
-                        return Ok(());
-                    }
-
-                    // On-demand synchronous Tier 2 Disk miss on CUDA: decrypt straight into
-                    // `PinnedHostBuf` and launch async `copy_stream` H2D!
-                    let mut raw = Vec::new();
-                    let auth = read_and_authenticate_disk_packed_slab(
-                        &path,
-                        cache_id,
-                        layer,
-                        write_seq,
-                        storage_dtype,
-                        granularity,
-                        seq_axis,
-                        &k_desc,
-                        &v_desc,
-                        layout.total_bytes,
-                        encryption,
-                        &mut raw,
-                    );
-                    let (packed_slice, read_bytes) = match auth {
-                        Ok(ok) => ok,
-                        Err(err) => {
-                            if let Some(buf) = pinned_stage {
-                                self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
-                            }
-                            return Err(err);
-                        }
-                    };
-                    self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
-                    if let Some(mut pbuf) = pinned_stage {
-                        pbuf.as_mut_slice()[..layout.total_bytes].copy_from_slice(packed_slice);
-                        self.staging.slots[slot_idx].cuda_pinned_stage = Some(pbuf);
-                        return launch_cuda_slot_h2d_inner(
-                            cuda,
-                            &mut self.staging.slots[slot_idx],
-                            &mut self.host_to_device_bytes,
-                            layer,
-                            write_seq,
-                            k_desc,
-                            v_desc,
-                            storage_dtype,
-                            granularity,
-                            seq_axis,
-                            layout,
-                            CudaH2dSource::SlotPinned,
-                        );
-                    }
-                    return launch_cuda_slot_h2d_inner(
-                        cuda,
-                        &mut self.staging.slots[slot_idx],
-                        &mut self.host_to_device_bytes,
-                        layer,
-                        write_seq,
-                        k_desc,
-                        v_desc,
-                        storage_dtype,
-                        granularity,
-                        seq_axis,
-                        layout,
-                        CudaH2dSource::Fallback(packed_slice),
-                    );
-                }
-
-                // CPU path for Tier 2 Disk:
-                if allow_async_disk {
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let k_desc_bg = k_desc.clone();
-                    let v_desc_bg = v_desc.clone();
-                    spawn_disk_prefetch(Box::new(move || {
-                        let res = read_and_decode_disk_slab_cpu(
-                            &path,
-                            cache_id,
-                            layer,
-                            write_seq,
-                            storage_dtype,
-                            granularity,
-                            seq_axis,
-                            &k_desc_bg,
-                            &v_desc_bg,
-                            layout,
-                            encryption,
-                        );
-                        let _ = tx.send(res);
-                    }));
-                    self.staging.slots[slot_idx].payload = SlotPayload::PendingDiskCpu {
-                        layer,
-                        write_seq,
-                        k_desc,
-                        v_desc,
-                        rx,
-                    };
-                    Ok(())
-                } else {
-                    let (k_bytes, v_bytes, read_bytes) = read_and_decode_disk_slab_cpu(
-                        &path,
-                        cache_id,
-                        layer,
-                        write_seq,
-                        storage_dtype,
-                        granularity,
-                        seq_axis,
-                        &k_desc,
-                        &v_desc,
-                        layout,
-                        encryption,
-                    )?;
-                    self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
-                    self.host_to_device_bytes = self
-                        .host_to_device_bytes
-                        .saturating_add((k_bytes.len() + v_bytes.len()) as u64);
-                    self.staging.slots[slot_idx].payload = SlotPayload::StagedCpu {
-                        layer,
-                        write_seq,
-                        k_desc,
-                        v_desc,
-                        buffers: Some((k_bytes, v_bytes)),
-                        consumed_seq: None,
-                    };
-                    Ok(())
-                }
-            }
             LayerBacking::Vram(_) => Ok(()),
         }
     }
@@ -4701,120 +3575,6 @@ impl TieredKvStore {
         ctx: &mut KvExecContext<'_>,
         slot_idx: usize,
     ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
-        // 1. Resolve any in-flight background CPU disk read.
-        if matches!(
-            self.staging.slots[slot_idx].payload,
-            SlotPayload::PendingDiskCpu { .. }
-        ) {
-            let SlotPayload::PendingDiskCpu {
-                layer,
-                write_seq,
-                k_desc,
-                v_desc,
-                rx,
-            } = std::mem::replace(&mut self.staging.slots[slot_idx].payload, SlotPayload::Empty)
-            else {
-                unreachable!()
-            };
-            let (k_bytes, v_bytes, read_bytes) = rx.recv().map_err(|_| ExecError::ValueLost {
-                tensor_id: layer as u64,
-                handle_generation: write_seq,
-                live_generation: write_seq,
-                reason: "disk KV prefetch worker disconnected unexpectedly".to_owned(),
-            })??;
-            self.disk_read_bytes = self.disk_read_bytes.saturating_add(read_bytes);
-            self.host_to_device_bytes = self
-                .host_to_device_bytes
-                .saturating_add((k_bytes.len() + v_bytes.len()) as u64);
-            self.staging.slots[slot_idx].payload = SlotPayload::StagedCpu {
-                layer,
-                write_seq,
-                k_desc,
-                v_desc,
-                buffers: Some((k_bytes, v_bytes)),
-                consumed_seq: None,
-            };
-        }
-
-        // 2. Resolve any in-flight background CUDA disk read -> async `copy_stream` H2D.
-        #[cfg(feature = "cuda")]
-        if matches!(
-            self.staging.slots[slot_idx].payload,
-            SlotPayload::PendingDiskCuda { .. }
-        ) {
-            let SlotPayload::PendingDiskCuda {
-                layer,
-                write_seq,
-                k_desc,
-                v_desc,
-                storage_dtype,
-                granularity,
-                seq_axis,
-                layout,
-                rx,
-                ..
-            } = std::mem::replace(&mut self.staging.slots[slot_idx].payload, SlotPayload::Empty)
-            else {
-                unreachable!()
-            };
-            let pkt = rx.recv().map_err(|_| ExecError::ValueLost {
-                tensor_id: layer as u64,
-                handle_generation: write_seq,
-                live_generation: write_seq,
-                reason: "CUDA disk KV prefetch worker disconnected unexpectedly".to_owned(),
-            })?;
-            let done = match pkt.result {
-                Ok(done) => done,
-                Err(err) => {
-                    if let Some(buf) = pkt.returned_on_err {
-                        self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
-                    }
-                    return Err(err);
-                }
-            };
-            self.disk_read_bytes = self.disk_read_bytes.saturating_add(done.read_bytes);
-            let cuda = ctx.cuda.ok_or_else(|| ExecError::Backend {
-                context: "kv_consume_disk_cuda".to_owned(),
-                detail: "CUDA disk prefetch consumed without active CUDA engine".to_owned(),
-            })?;
-            if let Some(buf) = done.pinned {
-                self.staging.slots[slot_idx].cuda_pinned_stage = Some(buf);
-                launch_cuda_slot_h2d_inner(
-                    cuda,
-                    &mut self.staging.slots[slot_idx],
-                    &mut self.host_to_device_bytes,
-                    layer,
-                    write_seq,
-                    k_desc,
-                    v_desc,
-                    storage_dtype,
-                    granularity,
-                    seq_axis,
-                    layout,
-                    CudaH2dSource::SlotPinned,
-                )?;
-            } else {
-                let src = match done.fallback_packed.as_deref() {
-                    Some(raw) => CudaH2dSource::Fallback(raw),
-                    None => CudaH2dSource::Empty,
-                };
-                launch_cuda_slot_h2d_inner(
-                    cuda,
-                    &mut self.staging.slots[slot_idx],
-                    &mut self.host_to_device_bytes,
-                    layer,
-                    write_seq,
-                    k_desc,
-                    v_desc,
-                    storage_dtype,
-                    granularity,
-                    seq_axis,
-                    layout,
-                    src,
-                )?;
-            }
-        }
-
         let cseq = self.staging.next_consumed_seq();
         let slot = &mut self.staging.slots[slot_idx];
         match &mut slot.payload {
@@ -4940,14 +3700,9 @@ impl TieredKvStore {
                 };
                 Ok((k_id, v_id))
             }
-            SlotPayload::Empty | SlotPayload::PendingDiskCpu { .. } => Err(ExecError::Backend {
+            SlotPayload::Empty => Err(ExecError::Backend {
                 context: "kv_consume_staged_slot".to_owned(),
                 detail: "staging slot was unexpectedly empty".to_owned(),
-            }),
-            #[cfg(feature = "cuda")]
-            SlotPayload::PendingDiskCuda { .. } => Err(ExecError::Backend {
-                context: "kv_consume_staged_slot".to_owned(),
-                detail: "CUDA disk staging slot was unexpectedly unresolved".to_owned(),
             }),
         }
     }
@@ -4956,7 +3711,6 @@ impl TieredKvStore {
 #[cfg(feature = "cuda")]
 enum CudaH2dSource<'a> {
     Pinned(&'a PinnedHostBuf),
-    SlotPinned,
     Fallback(&'a [u8]),
     Empty,
 }
@@ -5032,7 +3786,6 @@ fn launch_cuda_slot_h2d_inner(
 
         let pinned_opt = match src {
             CudaH2dSource::Pinned(p) => Some(p),
-            CudaH2dSource::SlotPinned => slot.cuda_pinned_stage.as_ref(),
             CudaH2dSource::Fallback(_) | CudaH2dSource::Empty => None,
         };
         if let Some(pinned) = pinned_opt {
@@ -5136,7 +3889,6 @@ fn launch_cuda_slot_h2d_inner(
             .map_err(|e| map_strassen_err("kv_stage_packed_rec_stream", 0, e))?;
         let pinned_opt = match src {
             CudaH2dSource::Pinned(p) => Some(p),
-            CudaH2dSource::SlotPinned => slot.cuda_pinned_stage.as_ref(),
             CudaH2dSource::Fallback(_) | CudaH2dSource::Empty => None,
         };
         if let Some(pinned) = pinned_opt {
@@ -5190,6 +3942,7 @@ mod tests {
     use super::*;
     use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
 
     fn make_tensor_bf16(
         store: &mut DeviceTensorStore,
@@ -5249,7 +4002,7 @@ mod tests {
         let before = read(&mut store);
         assert!(before.iter().all(|(on_card, _)| *on_card));
         // As a step that lacks room does it, with the tensors nobody has used for longest.
-        let none = BTreeSet::new();
+        let none = std::collections::BTreeSet::new();
         for idle in store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none) {
             assert!(store.evict_to_host_ram_cuda(cuda, &idle).unwrap() > 0);
         }
@@ -5342,22 +4095,16 @@ mod tests {
     }
 
     #[test]
-    fn all_three_tiers_round_trip_bf16_exact_and_encrypted_disk_cleanup() {
+    fn what_is_written_is_read_back_exactly_from_the_card_and_from_ram() {
         let policies = [
-            (KvResidencyPolicy::ForceVram, false, KvTier::Vram),
-            (KvResidencyPolicy::ForceHost, false, KvTier::PinnedHost),
-            (KvResidencyPolicy::ForceDisk, false, KvTier::Disk),
-            (KvResidencyPolicy::ForceDisk, true, KvTier::Disk),
+            (KvResidencyPolicy::ForceVram, KvTier::Vram),
+            (KvResidencyPolicy::ForceHost, KvTier::PinnedHost),
         ];
 
-        for (policy, encrypt_disk, expected_tier) in policies {
-            let tmp = tempfile::tempdir().unwrap();
+        for (policy, expected_tier) in policies {
             let budget = varena::PinnedHostBudget::with_limit(16 * 1024 * 1024);
             let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
-            let cfg = KvCacheConfig::new(4)
-                .with_policy(policy)
-                .with_encrypt_disk(encrypt_disk)
-                .with_disk_dir(tmp.path());
+            let cfg = KvCacheConfig::new(4).with_policy(policy);
             let mut kv = TieredKvStore::new(cfg).unwrap();
 
             let mut expected = Vec::new();
@@ -5379,14 +4126,6 @@ mod tests {
                 expected.push((k_vals, v_vals));
             }
 
-            let disk_dir_snapshot = kv.disk_dir_path().map(Path::to_path_buf);
-            if expected_tier == KvTier::Disk {
-                let d = disk_dir_snapshot.as_ref().expect("disk dir created");
-                assert!(d.exists());
-            } else {
-                assert!(disk_dir_snapshot.is_none());
-            }
-
             for (l, (k_exp, v_exp)) in expected.iter().enumerate() {
                 let (k_got_id, v_got_id) = kv
                     .read_layer(&mut KvExecContext::cpu(&mut store), l)
@@ -5397,108 +4136,11 @@ mod tests {
                 store.release_tensor(&v_got_id).unwrap();
             }
 
-            // Dropping the store releases host budget & deletes ephemeral disk scratch directory.
-            kv.release_all(&mut store);
+            // Dropping the store releases host budget.
+            kv.clear(&mut store);
             drop(kv);
             assert_eq!(budget.used_bytes(), 0);
-            if let Some(d) = disk_dir_snapshot {
-                assert!(!d.exists(), "ephemeral disk dir must be deleted on Drop");
-            }
         }
-    }
-
-    #[test]
-    fn encrypted_disk_tamper_detection_and_panic_drop_cleanup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut store = DeviceTensorStore::new();
-        let cfg = KvCacheConfig::new(2)
-            .with_policy(KvResidencyPolicy::ForceDisk)
-            .with_encrypt_disk(true)
-            .with_disk_dir(tmp.path());
-        let mut kv = TieredKvStore::new(cfg).unwrap();
-
-        let (k0, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 10, 1.0);
-        let (v0, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 11, 1.0);
-        let (k1, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 12, 1.0);
-        let (v1, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 13, 1.0);
-        kv.write_layer(&mut KvExecContext::cpu(&mut store), 0, &k0, &v0)
-            .unwrap();
-        kv.write_layer(&mut KvExecContext::cpu(&mut store), 1, &k1, &v1)
-            .unwrap();
-
-        let p0 = kv.disk_layer_path(0).unwrap().to_path_buf();
-        let p1 = kv.disk_layer_path(1).unwrap().to_path_buf();
-        let orig0 = fs::read(&p0).unwrap();
-        let orig1 = fs::read(&p1).unwrap();
-
-        // 1. Flip a byte inside the ciphertext -> AES-256-GCM tag must fail loudly with ValueLost!
-        let mut flipped = orig0.clone();
-        let mid = flipped.len() / 2;
-        flipped[mid] ^= 0x01;
-        fs::write(&p0, &flipped).unwrap();
-        let err = kv
-            .read_layer(&mut KvExecContext::cpu(&mut store), 0)
-            .unwrap_err();
-        assert!(
-            matches!(err, ExecError::ValueLost { .. }),
-            "ciphertext bitflip must fail loudly with ValueLost, got {err:?}"
-        );
-
-        // 2. Flip a byte in the auth tag -> ValueLost!
-        let mut flipped_tag = orig0.clone();
-        let last = flipped_tag.len() - 1;
-        flipped_tag[last] ^= 0x80;
-        fs::write(&p0, &flipped_tag).unwrap();
-        assert!(matches!(
-            kv.read_layer(&mut KvExecContext::cpu(&mut store), 0),
-            Err(ExecError::ValueLost { .. })
-        ));
-
-        // 3. Swap layer 1's valid ciphertext into layer 0's file -> nonce + AAD mismatch -> ValueLost!
-        fs::write(&p0, &orig1).unwrap();
-        assert!(matches!(
-            kv.read_layer(&mut KvExecContext::cpu(&mut store), 0),
-            Err(ExecError::ValueLost { .. })
-        ));
-
-        // 4. Truncate file -> ValueLost!
-        fs::write(&p0, &orig0[..10]).unwrap();
-        assert!(matches!(
-            kv.read_layer(&mut KvExecContext::cpu(&mut store), 0),
-            Err(ExecError::ValueLost { .. })
-        ));
-
-        // 5. On Unix, symlink replacement in disk dir must be rejected via O_NOFOLLOW!
-        #[cfg(unix)]
-        {
-            let dec = tmp.path().join("decoy.kv");
-            fs::write(&dec, &orig0).unwrap();
-            fs::remove_file(&p0).unwrap();
-            std::os::unix::fs::symlink(&dec, &p0).unwrap();
-            assert!(
-                matches!(
-                    kv.read_layer(&mut KvExecContext::cpu(&mut store), 0),
-                    Err(ExecError::ValueLost { .. })
-                ),
-                "symlink slab must be rejected by O_NOFOLLOW"
-            );
-            fs::remove_file(&p0).unwrap();
-        }
-
-        // Restore valid layer 0 and verify Drop during a panic unwind still deletes the directory!
-        fs::write(&p0, &orig0).unwrap();
-        let dir_path = kv.disk_dir_path().unwrap().to_path_buf();
-        assert!(dir_path.exists());
-
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = kv;
-            panic!("simulated request crash");
-        }));
-        assert!(unwind.is_err());
-        assert!(
-            !dir_path.exists(),
-            "ephemeral disk dir MUST be cleaned up even on panic unwind"
-        );
     }
 
     #[test]
@@ -5675,38 +4317,32 @@ mod tests {
 
     #[test]
     fn auto_waterfall_and_budget_exhaustion_fail_loudly() {
-        let tmp = tempfile::tempdir().unwrap();
         // Each layer [1, 8, 2, 8] BF16 = 256 B per tensor -> 512 B per (K, V) pair (already 16B aligned).
         let host_budget = varena::PinnedHostBudget::with_limit(512);
         let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&host_budget));
 
-        // 1. Auto 3-tier waterfall: 1 layer fits in VRAM (512 B), 1 fits in PinnedHost (512 B),
-        //    3rd automatically spills to encrypted Disk!
-        let cfg = KvCacheConfig::new(3)
+        // 1. Auto: 1 layer fits in VRAM (512 B), 1 fits in PinnedHost (512 B), and weights make way for a 3rd on the
+        //    card. The 4th has no room, and those written stay.
+        let cfg = KvCacheConfig::new(4)
             .with_policy(KvResidencyPolicy::Auto)
             .with_vram_budget(512)
-            .with_disk_spill(true)
-            .with_encrypt_disk(true)
-            .with_disk_dir(tmp.path());
+            .with_vram_budget_without_ram(1024);
         let mut kv = TieredKvStore::new(cfg).unwrap();
 
         let mut tiers = Vec::new();
-        for l in 0..3 {
+        for l in 0..4 {
             let (k, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], l + 1, 1.0);
             let (v, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], l + 10, 1.0);
-            tiers.push(
-                kv.write_layer(&mut KvExecContext::cpu(&mut store), l, &k, &v)
-                    .unwrap(),
-            );
+            tiers.push(kv.write_layer(&mut KvExecContext::cpu(&mut store), l, &k, &v).ok());
             store.release_tensor(&k).unwrap();
             store.release_tensor(&v).unwrap();
         }
-        assert_eq!(tiers, vec![KvTier::Vram, KvTier::PinnedHost, KvTier::Disk]);
+        assert_eq!(tiers, [Some(KvTier::Vram), Some(KvTier::PinnedHost), Some(KvTier::Vram), None]);
         let st = kv.stats();
-        assert_eq!((st.vram_layers, st.host_layers, st.disk_layers), (1, 1, 1));
+        assert_eq!((st.vram_layers, st.host_layers, st.populated_layers), (2, 1, 3));
         assert_eq!(host_budget.used_bytes(), 512);
 
-        kv.release_all(&mut store);
+        kv.clear(&mut store);
         assert_eq!(host_budget.used_bytes(), 0);
 
         // 2. ForceHost fails loudly with OutOfMemory when varena::PinnedHostBudget is exhausted!
@@ -5736,27 +4372,26 @@ mod tests {
             "unwritten layer must fail loudly with ValueLost, got {read_err:?}"
         );
 
-        // 4. Auto with allow_disk_spill=false fails loudly when both VRAM and Host are full!
-        kv_host.release_all(&mut store);
-        let mut kv_no_disk = TieredKvStore::new(
+        // 4. Auto without a budget for weights to make way fails loudly when both VRAM and Host are full!
+        kv_host.clear(&mut store);
+        let mut kv_full = TieredKvStore::new(
             KvCacheConfig::new(3)
                 .with_policy(KvResidencyPolicy::Auto)
-                .with_vram_budget(512)
-                .with_disk_spill(false),
+                .with_vram_budget(512),
         )
         .unwrap();
-        kv_no_disk
+        kv_full
             .write_layer(&mut KvExecContext::cpu(&mut store), 0, &k0, &v0)
             .unwrap();
-        kv_no_disk
+        kv_full
             .write_layer(&mut KvExecContext::cpu(&mut store), 1, &k0, &v0)
             .unwrap();
-        let err_no_disk = kv_no_disk
+        let err_full = kv_full
             .write_layer(&mut KvExecContext::cpu(&mut store), 2, &k0, &v0)
             .unwrap_err();
-        assert!(matches!(err_no_disk, ExecError::OutOfMemory { .. }));
+        assert!(matches!(err_full, ExecError::OutOfMemory { .. }));
 
-        kv_no_disk.release_all(&mut store);
+        kv_full.clear(&mut store);
         store.release_tensor(&k0).unwrap();
         store.release_tensor(&v0).unwrap();
     }
@@ -5765,7 +4400,7 @@ mod tests {
     fn host_ram_reclaim_is_invoked_before_failing_and_overwrites_are_atomic_b8_b9() {
         // B8: Register an external reservation occupying the entire 512 B host budget + a reclaim
         // callback that frees it on demand. `write_layer` MUST invoke `host_ram_reclaim` instead
-        // of short-circuiting to Disk / OutOfMemory!
+        // of short-circuiting to OutOfMemory!
         let budget = varena::PinnedHostBudget::with_limit(512);
         let external_pin = Arc::new(Mutex::new(budget.try_reserve(512)));
         assert_eq!(budget.remaining_bytes(), 0);
@@ -5814,7 +4449,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_bf16_f32(&store, &k_after), k0_vals);
 
-        kv.release_all(&mut store);
+        kv.clear(&mut store);
         assert_eq!(budget.used_bytes(), 0);
         store.release_tensor(&k0).unwrap();
         store.release_tensor(&v0).unwrap();
@@ -5870,7 +4505,7 @@ mod tests {
         );
         assert!(!kv.layer_info(1).unwrap().unwrap().device_direct_eligible);
 
-        kv.release_all(&mut store);
+        kv.clear(&mut store);
         store.release_tensor(&k_res).unwrap();
         store.release_tensor(&v_res).unwrap();
         store.release_tensor(&k_host_handle).unwrap();
@@ -5879,16 +4514,13 @@ mod tests {
 
     #[test]
     fn fp8_host_budget_accounting_includes_scales_and_append_spills_without_vram_headroom_b4_b11() {
-        let tmp = tempfile::tempdir().unwrap();
         // Shape [1, 8, 2, 8] FP8 PerHead: k_data = 128 B, v_data = 128 B, k_scales = 8 B (padded to 16 B),
         // v_scales = 8 B -> layout.total_bytes = 280 B! Verify PinnedHostBudget charges exact 280 B
         // matching `stats().host_bytes` and `layer_info().stored_bytes`.
         let host_budget = varena::PinnedHostBudget::with_limit(4096);
         let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&host_budget));
         let mut kv = TieredKvStore::new(
-            KvCacheConfig::fp8(2)
-                .with_policy(KvResidencyPolicy::ForceHost)
-                .with_disk_dir(tmp.path()),
+            KvCacheConfig::fp8(2).with_policy(KvResidencyPolicy::ForceHost),
         )
         .unwrap();
 
@@ -5939,7 +4571,7 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(k_err < 0.25 && v_err < 0.25, "k_err={k_err}, v_err={v_err}");
 
-        kv.release_all(&mut store);
+        kv.clear(&mut store);
         assert_eq!(host_budget.used_bytes(), 0);
         store.release_tensor(&k1).unwrap();
         store.release_tensor(&v1).unwrap();
@@ -5951,15 +4583,13 @@ mod tests {
 
     #[test]
     fn append_layer_grows_sequence_and_spills_automatically_when_vram_fills() {
-        let tmp = tempfile::tempdir().unwrap();
         // Each [1, 4, 2, 8] BF16 K/V pair = 256 B. VRAM cap = 300 B -> initial 4 tokens fit in
         // VRAM, appending 4 more tokens (512 B total) spills automatically to PinnedHost!
         let host_budget = varena::PinnedHostBudget::with_limit(4096);
         let mut store = DeviceTensorStore::with_host_ram_budget(None, host_budget);
         let cfg = KvCacheConfig::new(1)
             .with_policy(KvResidencyPolicy::Auto)
-            .with_vram_budget(300)
-            .with_disk_dir(tmp.path());
+            .with_vram_budget(300);
         let mut kv = TieredKvStore::new(cfg).unwrap();
 
         let (k1, k1_vals) = make_tensor_bf16(&mut store, &[1, 4, 2, 8], 1, 1.0);
@@ -5990,7 +4620,7 @@ mod tests {
         assert_eq!(read_bf16_f32(&store, &k_out), expected_k);
         assert_eq!(read_bf16_f32(&store, &v_out), expected_v);
 
-        kv.release_all(&mut store);
+        kv.clear(&mut store);
         store.release_tensor(&k1).unwrap();
         store.release_tensor(&v1).unwrap();
         store.release_tensor(&k2).unwrap();
@@ -6049,7 +4679,7 @@ mod tests {
         assert_eq!(read_bf16_f32(&store, &k_out), k2_vals);
         assert_eq!(read_bf16_f32(&store, &v_out), v2_vals);
 
-        kv.release_all(&mut store);
+        kv.clear(&mut store);
         store.release_tensor(&k1).unwrap();
         store.release_tensor(&v1).unwrap();
         store.release_tensor(&k2).unwrap();

@@ -279,7 +279,7 @@ enum KleinBlockKvMode<'g> {
 /// Uniform FLUX.3 Klein parallel block (`KleinBlock`, 8 zero-bias weights):
 /// exact F32 AdaLN (`ops.modulate`), consecutive Q/K/V linears (enabling 1× INT8 Hadamard-quantize
 /// reuse across Q/K/V), FP32 Q/K RMSNorm + 4D interleaved RoPE, parallel SwiGLU (`gate_first=true`),
-/// and exact F32 gated residual (`ops.gate_residual`), with optional 3-tier KV cache capture/reuse.
+/// and exact F32 gated residual (`ops.gate_residual`), with optional KV cache capture/reuse.
 #[allow(clippy::too_many_arguments)]
 fn klein_parallel_block_kv<'g>(
     blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
@@ -460,7 +460,7 @@ pub fn flux3_klein_conditions_forward<'g>(
 
 /// Per-step target image prologue (`x_embedders.image` + `mode_blocks.image` + image/final
 /// AdaLN modulations) returning `[img_h, single_mod_img, mod_final]` for FLUX.3 Klein Base
-/// (`cfg.flow_map == false`) per-block 3-tier [`strassen::KvCache`] denoising (`cr-612`).
+/// (`cfg.flow_map == false`) per-block [`strassen::KvCache`] denoising (`cr-612`).
 ///
 /// Only valid for Base (`flow_map == false`) where `[txt, refs]` share a strictly step-invariant
 /// `cond_act(t_zero, None)`; Distilled (`flow_map == true`) varies `t_target_sin = sigma_next` on
@@ -492,7 +492,7 @@ pub fn flux3_klein_step_image_prologue<'g>(
 
 /// Single-block capture pass for `single_transformer_blocks.{idx}` over full `[img, txt, (refs)]`
 /// (either `batch = 1` or batched `batch = 2` CFG when `neg_mod_txt` is `Some`), capturing
-/// post-RoPE `[batch, txt_tokens + ref_tokens, H, HD]` `(k_prefix, v_prefix)` into 3-tier
+/// post-RoPE `[batch, txt_tokens + ref_tokens, H, HD]` `(k_prefix, v_prefix)` into
 /// [`strassen::KvCache`] (`cr-612`).
 ///
 /// Modulation is expanded from compact `[1, 3 * D]` rows inside the block so Strassen Pass E
@@ -556,7 +556,7 @@ pub fn flux3_klein_single_block_capture<'g>(
 
 /// Single-block cached reuse pass for `single_transformer_blocks.{idx}` running ONLY live target
 /// image tokens (`[batch * img_tokens, D]`) attending over `[k_prefix, k_live]` streamed from
-/// 3-tier [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`] (`cr-612`).
+/// [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`] (`cr-612`).
 ///
 /// Uses zero-copy `Rows::PerBatch` modulation and skips all `[txt, refs]` QKV + FFN projections.
 #[allow(clippy::too_many_arguments)]
