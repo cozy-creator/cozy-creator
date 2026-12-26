@@ -732,6 +732,13 @@ pub struct LiveBackendStats {
     pub host_ram_restored_bytes_total: u64,
 }
 
+impl LiveBackendStats {
+    /// Bytes of weights copied to the device so far, to stay or for one run.
+    pub(crate) fn weights_copied(&self) -> u64 {
+        self.pinned_bytes_uploaded_total.saturating_add(self.streamed_bytes_h2d_total)
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl LiveBackendStats {
     /// Counts what a load queued, and says which way it went.

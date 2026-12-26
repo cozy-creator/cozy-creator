@@ -6169,6 +6169,8 @@ pub struct SessionRequestHost<'a> {
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
+    /// Weights copied to the card in all, as of the last step of a sampler.
+    weights_copied: u64,
     resume_checkpoint: Option<Arc<[u8]>>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
@@ -6248,6 +6250,7 @@ impl<'a> SessionRequestHost<'a> {
             .backend()
             .process_group()
             .map(|pg| pg.enter_invoke());
+        let weights_copied = session.backend().stats().weights_copied();
         Self {
             session,
             encoder_parent: None,
@@ -6258,6 +6261,7 @@ impl<'a> SessionRequestHost<'a> {
             child_dispatcher: None,
             wait_permit: None,
             yield_gate: None,
+            weights_copied,
             resume_checkpoint: None,
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
@@ -8492,6 +8496,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        let copied = self.session.backend().stats().weights_copied();
+        let weights_mib = copied.saturating_sub(std::mem::replace(&mut self.weights_copied, copied)) >> 20;
+        if weights_mib > 0 {
+            tracing::info!(step, total, weights_mib, "weights were copied to the card since the last step");
+        }
         if let Some(cb) = self.step_cb.as_mut().or(self.progress_cb.as_mut()) {
             cb(step, total, message);
         }
