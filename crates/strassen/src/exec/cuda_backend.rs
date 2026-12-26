@@ -1539,6 +1539,8 @@ pub struct LiveExecBackend {
     /// Whether the session chose which experts stay, so that all steps of its model fit. What leaves of its weights is read
     /// again then.
     pub(crate) model_fits: bool,
+    /// Whether the step's plan leaves room for what is loaded that only other steps of its model read, as they come next.
+    pub(crate) others_stay: bool,
     /// The least bytes of tensors that the whole model had no room beside when it was tried.
     pub(crate) refused_beside: Option<u64>,
     /// Whether layers are streamed for now whose experts are to come back.
@@ -1669,6 +1671,7 @@ impl LiveExecBackend {
             running: BTreeSet::new(),
             left_behind: BTreeSet::new(),
             model_fits: false,
+            others_stay: false,
             refused_beside: None,
             #[cfg(feature = "cuda")]
             experts_streamed: false,
@@ -1924,6 +1927,17 @@ impl LiveExecBackend {
             return Ok(bytes.saturating_add(scratch));
         }
         Ok(bytes)
+    }
+
+    /// What is loaded of the models of `graph` that it doesn't read, but for `counted`.
+    pub(crate) fn loaded_beside(&self, graph: &OpGraph, counted: &[WeightKey]) -> u64 {
+        let mut reads = graph.weight_bytes(true);
+        reads.extend(counted.iter().map(|key| (key.clone(), 0)));
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            return state.pinned.bytes_beside(&reads);
+        }
+        self.cpu_pinned.bytes_beside(&reads)
     }
 
     pub(crate) fn has_weights(&self, keys: &[WeightKey]) -> bool {
@@ -2299,7 +2313,7 @@ impl LiveExecBackend {
             // Beside tensors that pass the limit by themselves, no weight helps.
             let tensors = self.tensor_store.resident_tensor_bytes().saturating_add(len);
             if self.memory_limit().is_none_or(|limit| tensors <= limit) {
-                let freed = self.idle_weights_leave(lacking, |_| false);
+                let freed = self.idle_weights_leave(lacking, None, |_| false);
                 if freed > 0 {
                     tracing::info!("{freed} B of weights left the card, as {len} B of live state had no room");
                     continue;
@@ -2314,14 +2328,20 @@ impl LiveExecBackend {
     }
 
     /// Weights leave, those needed last first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
-    fn idle_weights_leave(&mut self, bytes: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
+    /// `reads` is what the step for which they do reads, if its plan leaves room for what only others of its model read.
+    fn idle_weights_leave(
+        &mut self,
+        bytes: u64,
+        reads: Option<&BTreeMap<WeightKey, u64>>,
+        stays: impl Fn(&WeightKey) -> bool,
+    ) -> u64 {
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_ref() {
-            let victims = state.pinned.idle_victims(bytes, stays);
+            let victims = state.pinned.idle_victims_for(bytes, reads, stays);
             let (removed, freed) = self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
             return self.count_evicted(removed, freed);
         }
-        let victims = self.cpu_pinned.idle_victims(bytes, stays);
+        let victims = self.cpu_pinned.idle_victims_for(bytes, reads, stays);
         let (removed, freed) = self.cpu_pinned.evict_where(|key| victims.contains(key));
         self.count_evicted(removed.len(), freed)
     }
@@ -9550,20 +9570,20 @@ impl ExecBackend for LiveExecBackend {
         // plan VRAM exceed the GPU cap (zero disk I/O, zero post-Ready allocations).
         self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes, 0, &BTreeSet::new())?;
 
-        // Where the experts that stay were chosen, idle tensors make way for what the step lacks before the weights of the
-        // model's other steps do.
+        // Where the experts that stay were chosen, or the plan leaves them room, the weights of the model's other steps stay, and
+        // idle tensors make way for what the step lacks.
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let idle_first = self.cuda_state.as_ref().and_then(|state| {
                 let slots = experts::beside_slots(&state.pinned, &required_pinned);
-                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits))?;
+                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits || self.others_stay))?;
                 // Beside slots at least what the plan counts, which has the small buffers in it that are still to be made.
                 let counted = plan.peak_total_vram_bytes + others + self.tensor_store.resident_tensor_bytes();
                 Some(self.memory_limit().filter(|_| slots).map_or(0, |limit| counted.saturating_sub(limit)))
             });
             return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes, idle_first);
         }
-        let idle_first = self.model_fits && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
+        let idle_first = (self.model_fits || self.others_stay) && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
 
         // CPU execution path mirrors CUDA: hold exactly this plan's arena and pinned weights.
         let arena_len =
@@ -9593,7 +9613,8 @@ impl ExecBackend for LiveExecBackend {
             }
             lacking = lacking.saturating_sub(moved);
         }
-        let victims = self.cpu_pinned.idle_victims(lacking, |key| required_pinned.contains_key(key));
+        let reads = self.others_stay.then(|| graph.weight_bytes(true));
+        let victims = self.cpu_pinned.idle_victims_for(lacking, reads.as_ref(), |key| required_pinned.contains_key(key));
         if !victims.is_empty() {
             let (evicted, freed_bytes) = self.cpu_pinned.evict_where(|key| victims.contains(key));
             self.stats.pinned_weights_evicted_total = self
@@ -10389,7 +10410,8 @@ impl ExecBackend for LiveExecBackend {
             stays == Stays::RunningAndModel && of_its_slot.next().is_some_and(|((slot, _), _)| *slot == key.0)
         };
         let stays = |key: &WeightKey| read.contains_key(key) || of_its_model(key);
-        moved + self.idle_weights_leave(lacking - moved, stays)
+        let reads = self.others_stay.then(|| graph.weight_bytes(true));
+        moved + self.idle_weights_leave(lacking - moved, reads.as_ref(), stays)
     }
 
     fn measured(&self, short: Shortage) -> Shortage {
@@ -12967,8 +12989,9 @@ impl LiveExecBackend {
 
         // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, those needed last first;
         //    without cross-plan retention all of them do (#5331).
+        let reads = self.others_stay.then(|| graph.weight_bytes(true));
         let victims = match retains {
-            true => state.pinned.idle_victims(lacking, |key| required_pinned.contains_key(key)),
+            true => state.pinned.idle_victims_for(lacking, reads.as_ref(), |key| required_pinned.contains_key(key)),
             false => BTreeSet::new(),
         };
         let evicts = |k: &WeightKey| {

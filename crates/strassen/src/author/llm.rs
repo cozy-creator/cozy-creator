@@ -6308,6 +6308,8 @@ struct Step<'a, 'r> {
     next: Option<usize>,
     /// Whether it reads a prompt, so that nobody has seen a word of the answer yet.
     prompt: bool,
+    /// Whether that prompt ends with it or with the next step, which reads what the answer's steps do.
+    ends_prompt: bool,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
     logits: bool,
@@ -7069,7 +7071,7 @@ fn keep_step<'r>(
         Some(bytes) => (bytes, Vec::new()),
         None => {
             let capture = n <= SHORT_STEP;
-            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, drafted)?
+            host.run_lm_graph(graph, &inputs, step.logits, step.ends_prompt, capture, step.next, drafted)?
         }
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
@@ -8154,6 +8156,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             room,
                             next,
                             prompt: true,
+                            ends_prompt: steps.len() < 2,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             round_cost: drafting.then_some(round_cost),
