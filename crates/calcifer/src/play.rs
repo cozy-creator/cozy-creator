@@ -126,7 +126,7 @@ pub(crate) async fn play(
     // the machine reads there while this Calcifer has it open, as it does again here. A rental keeps them in its own store.
     let (scope, generation) = match api.calcifer.row_owner(&row).map_err(Refusal::from)? {
         Some(owner) if name == "local" => {
-            let scope = crate::private_io::scope_for_project(owner.project_id(), owner.root()).map_err(Refusal)?;
+            let scope = crate::private_io::scope_for_project(&owner.located()).map_err(Refusal)?;
             let held = (scope.storage.project_id.clone(), scope.storage.generation);
             let link = api.calcifer.link(&name).ok().flatten().ok_or_else(|| unavailable(format!("{name} isn't reachable.")))?;
             link.with_private(scope).probe_private().await

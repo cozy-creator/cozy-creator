@@ -431,9 +431,8 @@ const AHEAD: Carry = Carry {
 /// A file a box's guess reads (cl-1123), carried ahead to the machine its render would go to (`Calcifer::carry_ahead`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AheadFile {
-    /// Its project's id and root: the execution scope it lands in there, as its run's inputs do (`private_io::execution_link`).
-    pub project: String,
-    pub root: PathBuf,
+    /// Its project: the execution scope it lands in there, as its run's inputs do (`private_io::execution_link`).
+    pub project: project::Located,
     /// Its project's folder and the boxes whose guesses read it, as what's said of it names them.
     pub folder: String,
     pub boxes: Vec<String>,
@@ -471,7 +470,7 @@ impl Drop for Carrying<'_> {
 
 /// What a machine's guesses read, by project and file: what a change of it is.
 fn ahead_keys(files: &[AheadFile]) -> HashSet<(&str, Digest)> {
-    files.iter().map(|file| (file.project.as_str(), file.input.digest)).collect()
+    files.iter().map(|file| (file.project.id.as_str(), file.input.digest)).collect()
 }
 
 /// Whether `held` is all `length` bytes: an empty object's ranges can't say so, so it is always sent (one empty PUT).
@@ -520,6 +519,8 @@ enum Stop {
 
 /// What a run says whose project's folder is gone for a moment.
 const FOLDER_AWAY: &str = "waiting for its project's files";
+/// Why a run waits whose project was let go, as its folder isn't where it was open.
+const LET_GO: &str = "waiting until its project is opened";
 
 impl Stop {
     /// What `error` means for a run whose project's files it's about: a folder that's gone, if only for a moment, is waited for.
@@ -1007,7 +1008,7 @@ impl Calcifer {
         drop(store);
         if ended {
             if let Some(row) = row && !has_stays {
-                self.purge_local_settled_run(&row, Some((owner.project_id().to_owned(), owner.root().to_path_buf())));
+                self.purge_local_settled_run(&row, Some(owner.located()));
             }
             lock(&self.run_owners).remove(id.as_str());
         }
@@ -1120,12 +1121,11 @@ impl Calcifer {
         match self.row_owner(row)? { Some(owner)=>owner.store().map(store::RunStore::Project),None=>Ok(store::RunStore::Maintenance(self.maintenance_store())) }
     }
 
-    fn run_scope(&self,id:&str)->Result<Option<private_io::Scope>,::api::error::Error> {
-        let owner=lock(&self.run_owners).get(id).cloned().ok_or_else(||::api::error::Error::new(::api::error::Kind::Conflict,"run_owner_required","The project this run belongs to isn't open right now. Try again in a moment."))?;
-        owner.map(|owner| {
-            let _admission=owner.store().map_err(|error|match error {StoreError::Locked(code)=>::api::error::Error::new(::api::error::Kind::Conflict,code,"The project is being updated right now. Try again in a moment."),error=>api::Refusal::from(Error::from(error)).0})?;
-            private_io::scope_for_project(owner.project_id(),owner.root())
-        }).transpose()
+    /// The scope of a run of `owner`'s project. What's wrong in a folder that isn't the project's any more is nothing of the run's.
+    fn run_scope(owner:&project::RunOwner)->Result<private_io::Scope,::api::error::Error> {
+        let store=owner.store().map_err(|error|match error {StoreError::Locked(code)=>::api::error::Error::new(::api::error::Kind::Conflict,code,"The project is being updated right now. Try again in a moment."),error=>api::Refusal::from(Error::from(error)).0});
+        store.and_then(|_admission|private_io::scope_for_project(&owner.located()))
+            .map_err(|error|if owner.in_place() { error } else { private_io::moved_away("The project's folder isn't where it was open.") })
     }
 
     /// `run_scope`, asked again while the project's folder is gone for a moment. None: the project is let go, or the run has ended.
@@ -1133,7 +1133,11 @@ impl Calcifer {
         let mut pause = Pause::default();
         loop {
             if self.waits_for_folder(id) { return None; }
-            match self.run_scope(id.as_str()) {
+            let owner = lock(&self.run_owners).get(id.as_str()).cloned()?;
+            let said = owner.map(|owner| Self::run_scope(&owner)).transpose();
+            // Let go of meanwhile (`retire_project`), it ends here, and says nothing more of the run.
+            tokio::task::yield_now().await;
+            match said {
                 Err(error) if error.code == private_io::MOVED_AWAY => self.waiting(id, FOLDER_AWAY.into()),
                 said => {
                     self.not_waiting(id);
@@ -1284,10 +1288,17 @@ impl Calcifer {
     }
 
 
-    /// `project`'s folder isn't where its runs began (`moved_from_under`).
+    /// `project`'s folder isn't where its runs began (`moved_from_under`): it's let go (`retire_project`). Whoever follows one of them
+    /// hears what it waits for, said last: the driver that goes on with it takes that back (`scope_there`).
     pub(crate) fn folder_moved(&self, project: &str) {
-        let now = store::now_ms();
-        lock(&self.left_behind).extend(self.routed(project).into_iter().map(|id| (id, now)));
+        let (now, runs) = (store::now_ms(), self.routed(project));
+        let driven: Vec<RunId> = {
+            let drivers = lock(&self.drivers);
+            runs.iter().filter(|id| drivers.contains_key(*id)).cloned().collect()
+        };
+        lock(&self.left_behind).extend(runs.into_iter().map(|id| (id, now)));
+        self.retire_project(project);
+        for id in &driven { self.waiting(id, LET_GO.into()); }
     }
 
     /// Refused once run `id`'s project isn't where it's open. Asked before its folder is: a copy on its way there takes nothing written into
@@ -1735,12 +1746,12 @@ impl Calcifer {
         let machine = self.machine_name_now(&machine);
         let Ok(Some(link)) = self.link(&machine) else { return };
         if self.still_there(id.as_str()).is_err() { return; }
-        let scope = match self.run_store(id.as_str()) {
-            Ok(store::RunStore::Project(store)) => Some((store.project_id().to_owned(), store.execution_scope().1.to_owned())),
+        let project = match self.run_store(id.as_str()) {
+            Ok(store::RunStore::Project(store)) => Some(store.located()),
             _ => None,
         };
-        let link = match scope {
-            Some((project, root)) => match private_io::existing_run_link(&project, &root, &machine, &link).await {
+        let link = match project {
+            Some(project) => match private_io::existing_run_link(&project, &machine, &link).await {
                 Ok(link) => link,
                 Err(_) => return,
             },
@@ -2325,7 +2336,8 @@ impl Calcifer {
 
     /// What the Calcifer before this one heard `id` say, for whoever reads it before its machine says it again, or never does.
     fn recall(&self, id: &RunId) {
-        match self.with_run_store(id.as_str(), |store| store.words(id.as_str())) {
+        // Its folder is asked for in its turn there: this may open the journal anew.
+        match self.with_run_store(id.as_str(), |store| if self.still_there(id.as_str()).is_ok() { store.words(id.as_str()) } else { Ok(Default::default()) }) {
             Ok((_, words)) if words.is_empty() => {}
             Ok((attempt, words)) => {
                 let mut live = lock(&self.live);
@@ -2712,7 +2724,9 @@ impl Calcifer {
                     return;
                 }
             };
-            private_io::context(scope,async { me.recall(&id); me.follow_to_end(&id,&wake).await }).await;
+            private_io::context(scope,async { me.recall(&id); if !me.waits_for_folder(&id) { me.follow_to_end(&id,&wake).await } }).await;
+            // Let go of meanwhile (`retire_project`), it ends here: what the run waits for stands until it goes on.
+            tokio::task::yield_now().await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
             me.driver_done(&id);
@@ -3355,25 +3369,22 @@ impl Calcifer {
     ) -> Result<(), Stop> {
         let project_scope = {
             match self.run_store(run.id.as_str())? {
-                store::RunStore::Project(store) => {
-                    let (id, root) = store.execution_scope();
-                    Some((id.to_owned(), root.to_owned()))
-                }
+                store::RunStore::Project(store) => Some(store.located()),
                 store::RunStore::Maintenance(_) => None,
             }
         };
         let unopened = |error| Stop::unopened(error, "project_execution");
         let mut placed: Option<crate::placement::Placed> = None;
         let private = match &project_scope {
-            Some((id, root)) => {
+            Some(project) => {
                 self.still_there(run.id.as_str())?;
                 let link_res = if run.state == State::Accepted {
                     // Already accepted before any encryption cutover: stay on its machine.
-                    private_io::existing_run_link(id, root, machine, link).await
+                    private_io::existing_run_link(project, machine, link).await
                 } else {
-                    match crate::placement::verify_project_machine(&self.store, id, root, machine) {
+                    match crate::placement::verify_project_machine(&self.store, &project.id, &project.root, machine) {
                         Ok(token) => {
-                            let res = private_io::execution_link(id, root, &token, link).await;
+                            let res = private_io::execution_link(project, &token, link).await;
                             placed = Some(token);
                             res
                         }
@@ -3392,7 +3403,7 @@ impl Calcifer {
                 return Ok(token.clone());
             }
             match &project_scope {
-                Some((id, root)) => crate::placement::verify_project_machine(&self.store, id, root, machine).map_err(unopened),
+                Some(project) => crate::placement::verify_project_machine(&self.store, &project.id, &project.root, machine).map_err(unopened),
                 None => Ok(crate::placement::verify_maintenance_machine(machine)),
             }
         };
@@ -3553,19 +3564,11 @@ impl Calcifer {
         mut carried: Vec<v1::CarriedObject>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
-        let own_scope = if machine == "local" { private_io::of_output(&run.out_dir).map_err(|error| Stop::unopened(error, "private_storage"))?.map(|scope| scope.storage.project_id) } else { None };
+        if machine == "local" && let store::RunStore::Project(store) = self.run_store(run.id.as_str())? {
+            private_io::scope_for_project(&store.located()).map_err(|error| Stop::unopened(error, "private_storage"))?;
+        }
         for row in self.with_run_store(run.id.as_str(), |store| store.batched(run.id.as_str()))? {
             let own = row.id == run.id;
-            if machine == "local" {
-                let candidate = match private_io::of_output(&row.out_dir) {
-                    Ok(scope) => scope.map(|scope| scope.storage.project_id),
-                    Err(error) if own => return Err(Stop::unopened(error, "private_storage")),
-                    // A different project's unavailable view must neither spill into this
-                    // batch nor prevent an unrelated authorized batch from progressing.
-                    Err(_) => continue,
-                };
-                if candidate != own_scope { continue }
-            }
             if own && row.state != run.state {
                 return Ok(None);
             }
@@ -4274,7 +4277,7 @@ impl Calcifer {
     /// what `machine` lacks of it, landed as a guess's files are (`ahead_to`), behind every run's carry (`behind_runs`). `project`: the
     /// encrypted project whose own code it is, which goes through that project's check as its files do (Paul, 11-18). Tagged as
     /// background so speculative carries do not reset a rental's idle clock.
-    pub(crate) async fn ship(&self, machine: &str, project: Option<(&str, &Path)>, inputs: &[StagedInput]) -> Result<(), String> {
+    pub(crate) async fn ship(&self, machine: &str, project: Option<&project::Located>, inputs: &[StagedInput]) -> Result<(), String> {
         let inputs: Vec<&StagedInput> = inputs.iter().collect();
         let inputs = &inputs;
         self.behind_runs(machine, move || async move { self.ahead_to(machine, project, inputs).await.map(drop) }).await
@@ -4285,14 +4288,14 @@ impl Calcifer {
     /// them to (`ahead_link`); a `project`'s own goes through the check its run passes there (`private_io::execution_link`, as `step`
     /// calls it), into that project's execution scope, the store its run's inputs land in (`write_inputs`). Answers the ones it sent,
     /// each with the bytes the machine held of it before: what a carry cut earlier had landed.
-    async fn ahead_to<'a>(&self, machine: &str, project: Option<(&str, &Path)>, inputs: &[&'a StagedInput]) -> Result<Vec<(&'a StagedInput, u64)>, String> {
-        let encrypted = project.is_some_and(|(_, root)| crate::project::vault::encrypted_within(root));
+    async fn ahead_to<'a>(&self, machine: &str, project: Option<&project::Located>, inputs: &[&'a StagedInput]) -> Result<Vec<(&'a StagedInput, u64)>, String> {
+        let encrypted = project.is_some_and(|project| crate::project::vault::encrypted_within(&project.root));
         let base = self.ahead_link(machine, encrypted)?;
         let link = match project {
-            Some((id, root)) => {
-                let placed = crate::placement::verify_project_machine(&self.store, id, root, machine)
+            Some(project) => {
+                let placed = crate::placement::verify_project_machine(&self.store, &project.id, &project.root, machine)
                     .map_err(|e| e.into_message())?;
-                private_io::execution_link(id, root, &placed, &base).await.map_err(|e| e.into_message())?
+                private_io::execution_link(project, &placed, &base).await.map_err(|e| e.into_message())?
             }
             None => base,
         };
@@ -4425,21 +4428,21 @@ impl Calcifer {
     /// finds them held and sends nothing more. Said once for each box whose files landed, with what a carry cut earlier had landed
     /// of them; an encrypted project's said so. Err: the first project's that didn't go, after every other's went.
     async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> Result<(), String> {
-        let mut projects: Vec<(&str, &Path)> = vec![];
+        let mut projects: Vec<&project::Located> = vec![];
         for file in files {
-            if !projects.iter().any(|(id, _)| *id == file.project) {
-                projects.push((file.project.as_str(), file.root.as_path()));
+            if !projects.contains(&&file.project) {
+                projects.push(&file.project);
             }
         }
         let mut failed = None;
-        for (project, root) in projects {
-            let of: Vec<&AheadFile> = files.iter().filter(|file| file.project == project).collect();
+        for project in projects {
+            let of: Vec<&AheadFile> = files.iter().filter(|file| file.project == *project).collect();
             let inputs: Vec<&StagedInput> = of.iter().copied().map(|file| &file.input).collect();
             let began = Instant::now();
             // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. What failed
             // is said in Calcifer's log, which names nothing of an encrypted project (`prefetch::say`).
             let encrypted = of.iter().any(|file| file.encrypted);
-            let sent = match self.ahead_to(machine, Some((project, root)), &inputs).await {
+            let sent = match self.ahead_to(machine, Some(project), &inputs).await {
                 Ok(sent) => sent,
                 Err(why) => {
                     failed.get_or_insert(if encrypted { "an encrypted project's files didn't go".to_owned() } else { why });

@@ -78,7 +78,7 @@ async fn working(api: &Arc<Api>, root: &FsPath) -> Result<(String, crate::link::
     api.machines.local_up().await?;
     let link = api.calcifer.link("local").unwrap().expect("this computer's machine");
     let placed = crate::placement::verify_project_machine(api.calcifer.store(), &id, root, "local")?;
-    Ok((id.clone(), crate::private_io::execution_link(&id, root, &placed, &link).await?))
+    Ok((id.clone(), crate::private_io::execution_link(&Located::named(&id, root), &placed, &link).await?))
 }
 
 async fn sent(link: &crate::link::Link, said: &str) -> Result<(), crate::link::LinkError> {
@@ -335,6 +335,16 @@ fn waits(api: &Arc<Api>, id: &crate::RunId) -> Option<String> {
     crate::lock(&api.calcifer.live).get(id).and_then(|live| live.waiting.clone())
 }
 
+/// Run `id`'s driver begins: it has seen the project's folder where it is, and waits for its turn there until what this returns is dropped.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn late(api: &Arc<Api>, root: &FsPath, id: &crate::RunId) -> vault::ProjectTransition {
+    let gate = (0..).find_map(|_| { std::thread::yield_now(); vault::try_transition(root) }).unwrap();
+    api.calcifer.drive(id.clone());
+    until(|| crate::lock(&api.calcifer.driving).contains_key(id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    gate
+}
+
 #[track_caller]
 fn until(there: impl Fn() -> bool) -> impl Future<Output = ()> {
     let (began, asked) = (Instant::now(), std::panic::Location::caller());
@@ -381,9 +391,9 @@ async fn a_project_moved_while_it_works_goes_on_where_it_is() {
     }
 }
 
-/// A project whose folder is gone for a moment as a run needs it answers `project_moved`, and is back before anything else asks. Here its
-/// `project.db` can't be read while `away`, so each look says so with the folder in its place. No run fails for that: each waits, and goes
-/// on by itself.
+/// A project's folder is gone just as a run needs it, though its driver has seen it there, and is back before anything else asks. No run
+/// fails for that: each waits, and goes on by itself.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_gone_for_a_moment_fails_no_run() {
     use crate::store::State;
@@ -392,59 +402,46 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     let api = computer(temp.path());
     let (_, link) = working(&api, &root).await.unwrap();
     let open = api.projects.open(&api, &root).unwrap();
-    let store = RunOwner::of(&open, &api.calcifer).store().unwrap();
-    let stands = |id: &crate::RunId| store.run(id.as_str()).unwrap().map(|run| (run.state, run.reason.map(|reason| reason.code))).unwrap();
-    let conn = db::open(&root.join(db::DB)).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    let away = |away: bool| conn.pragma_update(None, "user_version", if away { 0 } else { version }).unwrap();
-    let waits_for_it = async |id: &crate::RunId| until(|| stands(id).0 == State::Settled || waits(&api, id).is_some_and(|why| why.contains("project"))).await;
-
-    // As a machine's run begins.
+    let owner = RunOwner::of(&open, &api.calcifer);
+    let run = |id: &crate::RunId| owner.store().unwrap().run(id.as_str()).unwrap().unwrap();
+    let away = root.with_file_name("away");
     let turn = api.calcifer.machine("local").unwrap().3.lock_owned().await;
     let (going, canceled) = (asked(&api, &root).await, asked(&api, &root).await);
-    let own = async |key: &str| {
-        let hub = Default::default();
-        let made = api.calcifer.here(Some(&open.id), key, "digest", "test/own".into(), Default::default(), &hub, vec![], |_| std::future::pending()).await.unwrap();
-        crate::RunId::try_from(made.run.id.clone()).unwrap()
-    };
-    api.calcifer.attach_project(&store).unwrap();
-    // Calcifer's own run, as an earlier Calcifer left it.
-    let left_here = own("left").await;
-    for (_, driver) in crate::lock(&api.calcifer.drivers).drain() { driver.task.abort(); }
-    until(|| crate::lock(&api.calcifer.driving).is_empty()).await;
-    // The project's store reads by a connection that's idle, and opens another if none is: refused while it's away. The test's own looks
-    // go by it too, so there are enough from before.
-    fn reads_at_once(store: &ProjectStore, reads: usize) {
-        store.read(|_| { if reads > 1 { reads_at_once(store, reads - 1); } Ok(()) }).unwrap();
-    }
-    reads_at_once(&store, 8);
-    away(true);
-    api.calcifer.attach_project(&store).unwrap();
-    waits_for_it(&going).await;
-    waits_for_it(&canceled).await;
-    assert_eq!((stands(&going), stands(&canceled)), ((State::Queued, None), (State::Queued, None)));
-    // One canceled meanwhile has ended.
-    store.request_cancel(canceled.as_str()).unwrap();
-    api.calcifer.wake(&canceled);
-    until(|| !crate::lock(&api.calcifer.driving).contains_key(&canceled)).await;
-    assert_eq!((stands(&canceled).0, waits(&api, &canceled)), (State::Settled, None));
+    for id in [&going, &canceled] { crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone())); }
 
     // As it's sent.
-    let run = store.run(going.as_str()).unwrap().unwrap();
     let placed = crate::placement::verify_project_machine(&api.calcifer.store, &open.id, &root, "local").unwrap();
-    let sent = api.calcifer.deliver(&run, "local", &link, &placed, vec![]).await;
+    let sending = run(&going);
+    std::fs::rename(&root, &away).unwrap();
+    let sent = api.calcifer.deliver(&sending, "local", &link, &placed, vec![]).await;
+    std::fs::rename(&away, &root).unwrap();
     assert!(matches!(&sent, Err(crate::Stop::Waiting(_))), "{:?}", sent.err());
 
-    // As Calcifer's own is taken up again.
-    api.calcifer.here_again(left_here.clone(), |_| async { Ok(serde_json::json!("done")) });
-    waits_for_it(&left_here).await;
-    assert_ne!(stands(&left_here).0, State::Settled);
-
-    away(false);
+    // As it begins.
+    for id in [&canceled, &going] {
+        let mut heard = api.calcifer.subscribe();
+        let gate = late(&api, &root, id).await;
+        std::fs::rename(&root, &away).unwrap();
+        drop(gate);
+        let waits_for_it = async {
+            while !matches!(heard.recv().await.unwrap(), (its, ::api::calcifer::Event::Waiting { reason, .. }) if its == *id && reason == crate::FOLDER_AWAY) {}
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), waits_for_it).await.unwrap();
+        std::fs::rename(&away, &root).unwrap();
+        assert_eq!(stands(&api, &root, id), (State::Queued, None));
+        if id == &canceled {
+            // One canceled meanwhile has ended.
+            owner.store().unwrap().request_cancel(id.as_str()).unwrap();
+            api.calcifer.wake(id);
+            until(|| !crate::lock(&api.calcifer.driving).contains_key(id)).await;
+            assert_eq!((run(id).state, waits(&api, id)), (State::Settled, None));
+        }
+    }
     drop(turn);
-    until(|| stands(&going).0 == State::Settled && stands(&left_here).0 == State::Settled).await;
+    until(|| run(&going).state == State::Settled).await;
     // Its machine had it: it names no package.
-    assert_eq!((stands(&going).1.as_deref(), stands(&left_here).1), (Some("invalid_source"), None));
+    assert_eq!(run(&going).reason.unwrap().code, "invalid_source");
+    assert!(api.projects.left.lock().unwrap().is_empty());
 
     // Gone between two looks at it is gone too. A marker that can't be read for what's in it is a refusal.
     let look = |at: &FsPath| crate::private_io::descriptor_for_mounted(at, "another", 1).unwrap_err().code.clone();
@@ -453,8 +450,6 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     std::fs::create_dir(&damaged).unwrap();
     std::fs::write(damaged.join(::api::machine::LOCAL_PRIVATE_MARKER), "{").unwrap();
     assert_eq!(look(&damaged), "private_storage_unavailable");
-
-    drop(store);
     off(&api).await;
 }
 
@@ -731,6 +726,79 @@ async fn a_copy_on_its_way_to_where_a_project_was_is_left_alone() {
     until(|| stands(&api, &moved, &going).0 == crate::store::State::Settled).await;
     assert_eq!(stands(&api, &moved, &going).1.as_deref(), Some("invalid_source"));
     assert_ne!(api.projects.open(&api, &root).unwrap().id, id);
+    off(&api).await;
+}
+
+/// A run's driver has its turn in its project's folder only once that was moved, with a copy on its way there and the project open where it
+/// is: nothing is opened or written in the copy, and a file half copied there is nothing of the run's, which goes on with the project.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_driver_takes_nothing_from_a_copy_where_its_project_was() {
+    for half in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("late-driver-{half}");
+        let root = project(&temp.path().join("film"), &id);
+        let api = computer(temp.path());
+        working(&api, &root).await.unwrap();
+        let was = api.projects.open(&api, &root).unwrap();
+        let turn = api.calcifer.machine("local").unwrap().3.lock_owned().await;
+        let going = asked(&api, &root).await;
+        crate::lock(&api.calcifer.run_owners).insert(going.to_string(), Some(RunOwner::of(&was, &api.calcifer)));
+        let drivers = |many: usize| crate::lock(&api.calcifer.driving).get(&going).copied().unwrap_or_default() == many;
+        let gate = late(&api, &root, &going).await;
+        let moved = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::copy(moved.join(db::DB), root.join(db::DB)).unwrap();
+        if half { std::fs::write(root.join(::api::machine::LOCAL_PRIVATE_MARKER), "").unwrap(); }
+        let there = || std::fs::read_dir(&root).unwrap().map(|file| file.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let copied = there();
+        let heard = api.calcifer.subscribe();
+        assert_eq!(api.projects.open(&api, &moved).unwrap().id, id);
+        until(|| drivers(2)).await;
+        drop(gate);
+        until(|| drivers(1)).await;
+        assert_eq!(there(), copied, "{half}");
+        goes_on_in(&api, &moved, (turn, going.clone())).await;
+        waited_until_it_opened(heard, &going);
+        off(&api).await;
+    }
+}
+
+/// Whoever followed run `id` heard that it waits until its project is opened, and then that it waits no more.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[track_caller]
+fn waited_until_it_opened(mut heard: tokio::sync::broadcast::Receiver<(crate::RunId, ::api::calcifer::Event)>, id: &crate::RunId) {
+    let mut waited = vec![];
+    while let Ok((its, event)) = heard.try_recv() {
+        if let (true, ::api::calcifer::Event::Waiting { reason, .. }) = (its == *id, event) { waited.push(reason); }
+    }
+    assert!(waited.iter().skip_while(|reason| *reason != crate::LET_GO).any(String::is_empty), "{waited:?}");
+}
+
+/// A run's driver finds by itself that the project's folder was moved, as the run is sent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_says_that_it_waits_until_its_moved_project_is_opened() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "says-it-waits");
+    let api = computer(temp.path());
+    working(&api, &root).await.unwrap();
+    let was = api.projects.open(&api, &root).unwrap();
+    let (turn, going) = at_work_in(&api, &was).await;
+    let heard = api.calcifer.subscribe();
+    let moved = root.with_file_name("elsewhere");
+    std::fs::rename(&root, &moved).unwrap();
+    drop(turn);
+    until(|| !crate::lock(&api.calcifer.driving).contains_key(&going)).await;
+    assert_eq!(waits(&api, &going).as_deref(), Some(crate::LET_GO));
+
+    let open = api.projects.open(&api, &moved).unwrap();
+    until(|| stands(&api, &moved, &going).0 == crate::store::State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!(stands(&api, &moved, &going).1.as_deref(), Some("invalid_source"));
+    until(|| open.folder.walk_now().unwrap().walk.asks.is_empty()).await;
+    waited_until_it_opened(heard, &going);
     off(&api).await;
 }
 
