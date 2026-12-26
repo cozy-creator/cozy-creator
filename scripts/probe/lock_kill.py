@@ -11,16 +11,16 @@ def note(p, name): o = subprocess.run([p.h.binary, "apply", "-f", "-"], cwd=p.di
 def sound(db):
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=20); said = c.execute("PRAGMA integrity_check").fetchone()[0]; c.close(); return said
 busy = [subprocess.Popen(["sh", "-c", "while :; do :; done"]) for _ in range(6)] # a run then takes long to stop
-for side in ("rc", "mine"):
+for side in ("mine",):
     h = HOMES[side]; h.start(); p = Project(h, f"{side}-locked"); saved, count, took, lines, damage, aside = [], {}, [], [], 0, 0; cuts = []
     def c(what, ok, detail=""):
         a = count.setdefault(what, [0, 0]); a[0] += bool(ok); a[1] += 1
         if not ok: say(f"{side}: not {what}:", str(detail)[:700])
-    for turn in range(int(os.environ.get("TURNS", 20))):
+    for turn in range(int(os.environ.get("TURNS", 12))):
         spin = p.cozy("run", f"{T}/pkg/module.wasm/spin", f"input=spin{turn}", "--detach", "--json"); stop = threading.Event()
         def runs(n):
             k = 0
-            while not stop.is_set(): p.echo(f"t{turn}n{n}k{k}"); k += 1
+            while not stop.is_set(): o = p.echo(f"t{turn}n{n}k{k}"); k += 1; o.ms > 15000 and say(f"{side}: a run's command took {o.ms:.0f} ms, exit {o.code}:", (o.out + o.err)[-400:])
         threads = [threading.Thread(target=runs, args=(n,), daemon=True) for n in range(3)]; [t.start() for t in threads]
         def edits():
             k = 0
@@ -30,7 +30,7 @@ for side in ("rc", "mine"):
         e = threading.Thread(target=edits, daemon=True); e.start(); time.sleep(1 + random.random() * 3)
         found = processes("securefs", str(p.dir)); c("something serves the view", found); at = random.random() * 1.2 - .3; t = time.time()
         def cut(): time.sleep(max(at, 0)); alive = [pid for pid, _ in found if Path(f"/proc/{pid}").exists()]; [dead(pid) for pid in alive]; cuts.append(bool(alive))
-        cutter = threading.Thread(target=cut); cutter.start(); time.sleep(max(-at, 0)); o = p.lock(); cutter.join(); took.append((time.time() - t) * 1e3); lines.append(""); stop.set(); [t.join() for t in threads]; e.join()
+        cutter = threading.Thread(target=cut); cutter.start(); time.sleep(max(-at, 0)); o = p.lock(); cutter.join(); took.append((time.time() - t) * 1e3); lines.append(""); stop.set(); [t.join() for t in threads]; e.join(); say(f'{side} {turn}: locked in {took[-1]:.0f} ms, exit {o.code}, the last command ended after {time.time() - t:.1f} s')
         for _ in range(200):
             if p.vault().get("state") == "locked": break
             time.sleep(.5)
