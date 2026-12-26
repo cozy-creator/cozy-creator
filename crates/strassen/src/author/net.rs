@@ -2079,8 +2079,8 @@ impl<'p> Net<'p> {
     }
 
     /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
-    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `edges` mirrored pixels
-    /// to the left, right, top and bottom, and the sum with `residual` after it.
+    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `front` zero frames ahead,
+    /// `edges` mirrored pixels to the left, right, top and bottom, and the sum with `residual` after it.
     #[allow(clippy::too_many_arguments)]
     pub fn causal_conv3d(
         &self,
@@ -2089,6 +2089,7 @@ impl<'p> Net<'p> {
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
+        front: usize,
         edges: [usize; 4],
         pre_norm: Option<PreNorm<'_>>,
         residual: Option<Value<'p>>,
@@ -2096,8 +2097,8 @@ impl<'p> Net<'p> {
         let op_name = self.scoped_op_name(name);
         let refuse = |detail: String| AuthorError::InvalidShape { op: op_name.clone(), detail };
         let x_desc = self.desc(x)?;
-        let shape = causal_conv3d_shape(&x_desc.shape, out_channels, kernel, stride, edges)
-            .ok_or_else(|| refuse(format!("causal_conv3d can't take {:?} with {edges:?} around it", x_desc.shape)))?;
+        let shape = causal_conv3d_shape(&x_desc.shape, out_channels, kernel, stride, front, edges)
+            .ok_or_else(|| refuse(format!("causal_conv3d can't take {:?} with {front} frames ahead and {edges:?} around it", x_desc.shape)))?;
         let in_channels = x_desc.shape[4];
         let norm = pre_norm
             .map(|PreNorm { name, groups, eps }| {
@@ -2125,7 +2126,7 @@ impl<'p> Net<'p> {
         let prec = self.precision.unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
         let outs = self.sink.push_op(
             op_name.clone(),
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias },
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias },
             std::iter::once(x).chain(residual).map(|value| value.id).collect(),
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
