@@ -547,12 +547,7 @@ impl Runs {
         self.projection.at(&self.service.engine.run_key(&record.id), || self.make_terminal(record))
     }
     fn make_terminal(&self, record: &Execution) -> Result<stored::LogPage, Error> {
-        if let Some(held) = self
-            .service
-            .engine
-            .public_terminal(&record.id)
-            .map_err(problem)?
-        {
+        if let Some(held) = self.service.engine.kept_outcome(&record.id).map_err(problem)? {
             return stored::decode::<stored::LogPage>(&held)
                 .map_err(|_| Error::internal("custody_corrupt", "The saved run history on this machine could not be read."));
         }

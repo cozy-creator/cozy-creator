@@ -508,7 +508,8 @@ unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
                 // A checkpoint also copies what another program saved.
                 let own = ends || index(database).is_some_and(|index| log.is_own(&index));
                 let flushed = log.flush(own);
-                flushed.or_else(|why| match index(database).filter(|_| !ends) {
+                let again = !ends && !log.is_waited_for();
+                flushed.or_else(|why| match index(database).filter(|_| again) {
                     Some(index) => log.again(&index, false),
                     None => Err(why),
                 })
@@ -541,14 +542,16 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
         let own = &*(*ours(file)).own;
         let lock = own.xShmLock.expect("it locks");
         // The log can't begin anew while this holds a reader's lock, and nobody writes to it with the other one. That one may be with a
-        // connection of this process: it writes next, and does what is left (`Log::again`).
+        // connection of this process: it writes next, and does what is left (`Log::again`). Where saves go on, none waits for this.
         let turn = log.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let alone = lock(
-            file,
-            WRITES,
-            1,
-            ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_EXCLUSIVE,
-        ) == ffi::SQLITE_OK;
+        let alone = !log.is_waited_for()
+            && lock(
+                file,
+                WRITES,
+                1,
+                ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_EXCLUSIVE,
+            ) == ffi::SQLITE_OK;
+        let turn = alone.then_some(turn);
         let (which, how) = match alone {
             true => (WRITES, ffi::SQLITE_SHM_EXCLUSIVE),
             false => (READS, ffi::SQLITE_SHM_SHARED),
@@ -595,6 +598,19 @@ thread_local!(pub(super) static FLUSHES: std::cell::RefCell<[u32; 2]> = const { 
 /// From now on `durable` says what the disk refuses of `database`, which only reads so far (`Durable::refused`).
 pub fn watched_by(database: &Connection, durable: &Durable) -> rusqlite::Result<()> {
     durable.of(log_of(database)?);
+    Ok(())
+}
+
+/// From now on `database` takes saves though the disk refused some, as long as those can still be written once more. They count as saved
+/// only once all before them are on the disk (`Durable::wait`). Not in an encrypted folder: a log that an earlier process left may be written
+/// once more to its place, and a power loss could tear it.
+pub fn goes_on(database: &Connection) -> rusqlite::Result<()> {
+    // Its log is open once it was read.
+    database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))?;
+    if let Some(log) = log_of(database)? {
+        // SAFETY: an open file of this module's.
+        log.goes_on(unsafe { index(file(database)?) });
+    }
     Ok(())
 }
 

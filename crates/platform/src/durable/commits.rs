@@ -1,4 +1,4 @@
-//! Which commits of a SQLite database in WAL mode are on disk. Its connection commits without a sync (`synchronous=NORMAL`), and
+//! Which commits of a SQLite database in WAL mode are on disk. Its connection commits without a flush (`sealed::flushed_by`), and
 //! whoever needs a commit to outlive a power loss waits for it, with no lock of the database held: one flush covers every commit
 //! made before it. A commit nobody waits for is kept by the next flush or checkpoint, always after the commits before it.
 use crate::durable::{sync_dir, DiskClass};
@@ -56,11 +56,6 @@ impl Durable {
         self.wal_enabled.load(Ordering::Acquire)
     }
 
-    /// The `PRAGMA synchronous` its database's own connection takes.
-    pub fn synchronous(&self) -> &'static str {
-        if self.flushes() { "NORMAL" } else { "OFF" }
-    }
-
     /// Updates whether WAL group-commit flushing is enabled and resets parent-directory sync state
     /// so the next WAL flush syncs the directory after a fresh open or reopen.
     pub fn set_wal(&self, enabled: bool) {
@@ -99,6 +94,13 @@ impl Durable {
     #[cfg(feature = "sqlite")]
     pub fn refused(&self) -> Option<io::Error> {
         self.log()?.refused()
+    }
+
+    /// For tests: from now on the disk refuses its log, or no more.
+    #[cfg(all(feature = "sqlite", feature = "refusing"))]
+    pub fn refuse(&self, refuses: bool) {
+        let log = self.log().expect("a log that `sealed` flushes");
+        log.refusing.store(refuses, Ordering::SeqCst);
     }
 
     /// Flushes the log through the one file that is asked for every error of it. False if no connection has it open.

@@ -11127,15 +11127,13 @@ mod option_b_pool_tests {
     fn what_is_written_and_not_flushed_still_happens() {
         let machine = OneGpu::new();
         let engine = &machine.service.engine;
-        engine.with_journal(|journal| { journal.committed().0.set_wal(true); Ok(()) }).unwrap();
-        let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
-        let away = log.with_extension("away");
+        let disk = engine.with_journal(|journal| Ok(journal.committed().0)).unwrap();
+        disk.set_wal(true);
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
         let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: &[] }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
         let (bound, stopped) = (accept("bound"), accept("stopped"));
         let stop = engine.run_stop(&stopped);
-        fs::rename(&log, &away).unwrap();
-        fs::create_dir(&log).unwrap();
+        disk.refuse(true);
         assert!(engine.cancel(&stopped, "u").is_err(), "said to be on disk");
         assert!(stop.is_cancelled(), "the run never heard of its stop");
         engine.bind_prepared(&bound, invocation.clone(), "", Default::default(), None).unwrap();
@@ -11145,11 +11143,11 @@ mod option_b_pool_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         engine.accept_runs("u", vec![crate::journal::Accepting { id: "late", digest: "sha256:late", invocation: invocation.clone(), objects: &[], spec: b"{}" }], true).unwrap();
-        fs::remove_dir(&log).unwrap();
-        fs::rename(&away, &log).unwrap();
+        disk.refuse(false);
+        assert_eq!(engine.cancel(&stopped, "u").unwrap().state, State::Canceled);
     }
 
-    /// cl-1474: a run whose end is written and can't be flushed is told of once it can.
+    /// cl-1474, cl-1659: a run whose end is written and can't be flushed is told of once it can, and not as it's tried again.
     #[cfg(unix)]
     #[test]
     fn a_run_whose_end_was_not_flushed_is_told_of_once_it_is() {
@@ -11165,15 +11163,12 @@ mod option_b_pool_tests {
         // Its start is on disk before the log goes: what can't be flushed is its end.
         let (disk, started) = machine.service.engine.with_journal(|journal| Ok(journal.committed())).unwrap();
         disk.wait(started).unwrap();
-        let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
-        let away = log.with_extension("away");
-        fs::rename(&log, &away).unwrap();
-        fs::create_dir(&log).unwrap();
+        disk.refuse(true);
         drop(answer);
         machine.comes_to(&run, State::Completed);
-        assert!(told.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "told of before its end was on disk");
-        fs::remove_dir(&log).unwrap();
-        fs::rename(&away, &log).unwrap();
+        // Dispatch tries again each second.
+        assert!(told.recv_timeout(std::time::Duration::from_millis(2500)).is_err(), "told of before its end was on disk");
+        disk.refuse(false);
         assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), run);
     }
 

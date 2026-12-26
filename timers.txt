@@ -166,7 +166,6 @@ crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT |
 crates/engine/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
 crates/engine/src/journal.rs | Journal::accept_runs_kept | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
-crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
 crates/engine/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
 crates/engine/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
 crates/engine/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download

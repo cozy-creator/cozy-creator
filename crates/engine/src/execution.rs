@@ -1365,7 +1365,7 @@ impl Engine {
         // before entering `with_journal` so zero async writes can land after `retire_project`.
         let _retiring = self.enter_retiring_project(project_id);
         self.flush_project(Some(project_id));
-        self.with_journal(|j| {
+        let ((), flush) = self.with_journal_deferred(|j| {
             if self.run_table.has_active_for_project(project_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
@@ -1384,6 +1384,8 @@ impl Engine {
             self.private_roots.lock().unwrap().remove(project_id);
             j.retire_project(project_id)
         })?;
+        // A disk that refuses it keeps no project open.
+        flush.wait_or_say("that a project's records are gone here");
         self.empty_wal();
         Ok(())
     }
@@ -2031,6 +2033,14 @@ impl Engine {
     /// None yet for who asks no folder, if it's in one (`private_journal::for_all`): the run ended since they read it.
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id)).or_else(|error| if crate::private_journal::lacks(&error) { Ok(None) } else { Err(error) })
+    }
+    /// The same, for who goes by it: once it's on the disk, which may have refused it.
+    pub(crate) fn kept_outcome(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let held = self.public_terminal(id)?;
+        if held.is_some() && self.backend.sealed_vault.is_none() {
+            self.with_journal(|_| Ok(()))?;
+        }
+        Ok(held)
     }
     pub(crate) fn bind_native_output_for(
         &self,
@@ -5283,7 +5293,7 @@ impl Engine {
             return Ok(false);
         }
         match record.invocation.parent.as_str() {
-            "" => Ok(self.public_terminal(id)?.is_some()),
+            "" => Ok(self.kept_outcome(id)?.is_some()),
             parent => Ok(self.get(parent).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |parent| parent.state.terminal())),
         }
     }
@@ -5757,6 +5767,29 @@ pub(crate) mod tests {
         let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
         fs::create_dir(base.join("was")).unwrap();
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
+    }
+
+    /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. A project
+    /// locks all the same.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_the_disk_refused_is_not_told() {
+        let (_dir, engine, project, at, _) = a_project_to_move();
+        let storage = project_open(&project, &at, 1);
+        let run = goes_in_none(&engine, "run");
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+        engine.finish(&run, Outcome::Completed(result)).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap_err()));
+        for _ in 0..3 {
+            assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        }
+        assert!(engine.result_copies_spent(&run).is_err());
+        engine.close_private_storage(&storage.project_id).unwrap();
+        disk.refuse(false);
+        assert_eq!(engine.kept_outcome(&run).unwrap().as_deref(), Some(b"outcome".as_slice()));
     }
 
     /// cr-571: a result of an ordinary project is one file with two names, the store's and the project's. Any other is read instead.

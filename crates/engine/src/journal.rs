@@ -743,7 +743,7 @@ struct Unrecorded {
 }
 const HELD: &str = "waiting for another program, which has this machine's records open";
 const FULL: &str = "waiting for room: the disk is full";
-const FAILING: &str = "waiting for the disk, which can't be written to now";
+const FAILING: &str = "waiting for the disk, which can't be written to now. If it stays so though the disk is all right again, restart Cozy";
 impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)
@@ -1122,6 +1122,11 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
 const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
     ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
 
+/// A connection to the journal's file in `root`, which waits a moment for another's lock.
+fn connect(root: &Path) -> io::Result<Connection> {
+    platform::durable::sealed::open(&root.join(FILE), rusqlite::OpenFlags::default(), std::time::Duration::from_secs(5)).map_err(db_error)
+}
+
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`).
     pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
@@ -1130,17 +1135,25 @@ impl Journal {
 
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
+        let connection = connect(root)?;
         // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
         platform::durable::set_mode(&root.join(FILE), 0o600)?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
+        // While the disk refuses it, a stop still reaches its run, and nothing that needs the disk counts as done.
+        platform::durable::sealed::goes_on(&connection).map_err(db_error)?;
+        // What a torn log leaves beside it is no use to anybody, and would keep rows of a project that locks later (`retire_project`).
+        for kept in platform::durable::torn::kept(&root.join(FILE)) {
+            for file in [kept.database, kept.log] {
+                if let Err(error) = fs::remove_file(file) { tracing::warn!("a damaged copy of the machine journal stays: {error}"); }
+            }
+        }
         let workspace_id = init_schema(&connection)?;
         reopened(&connection)?;
         platform::durable::sync_dir(root)?;
         let durable = platform::durable::Durable::on_disk(root.join(FILE));
-        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
+        platform::durable::sealed::flushed_by(&connection, &durable).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,
@@ -1545,8 +1558,7 @@ impl Journal {
     /// writer's (`Engine::with_journal`); one misplaced here waits on the writer's lock like any second writer, as SQLite allows
     /// (cl-1225). Opened after `open`, which made the schema.
     pub(crate) fn open_reader(root: &Path) -> io::Result<Self> {
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+        let connection = connect(root)?;
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
