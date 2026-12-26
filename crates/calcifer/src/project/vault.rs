@@ -3944,18 +3944,11 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let id = opened.id.clone();
             let store = api.projects.transition_store(api, &id, transition)?;
             drop(opened);
-            // What a disk that refuses each save has of the project can still be read.
-            let saves = match progress.admit_receipt(&store) {
-                Err(why) if why.code == super::folder::DISK_FAILED => {
-                    unfinished.get_or_insert_with(|| format!("The project is unlocked, but it can't save anything now: {}", why.message));
-                    false
-                }
-                admitted => admitted.map(|()| true)?,
-            };
+            let saves = opens_unsaved(progress.admit_receipt(&store), &mut unfinished)?;
             if unfinished.is_none() && receipt_path(root).is_file() { opens_all_the_same(finish_conversion(root), &mut unfinished)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
             crate::events::project_vault(&id, if held(root).is_some() { "unlocked" } else { "plain" });
-            if saves { progress.finish_receipt(&store, "completed")?; }
+            if saves { opens_unsaved(progress.finish_receipt(&store, "completed"), &mut unfinished)?; }
         }
         "lock" => {
             if !encrypted(root) { return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked")); }
@@ -4017,6 +4010,18 @@ fn opens_all_the_same(cleaned_up: Result<(), Error>, unfinished: &mut Option<Str
             Ok(())
         }
         cleaned_up => cleaned_up,
+    }
+}
+
+/// What a disk that refuses each save has of the project can still be read, so an unlock goes on without its record. Whether that's saved.
+fn opens_unsaved(recorded: Result<(), Error>, unfinished: &mut Option<String>) -> Result<bool, Error> {
+    match recorded {
+        Err(why) if why.code == super::folder::DISK_FAILED => {
+            let said = unfinished.take().map(|said| format!("{}. It also", said.trim_end_matches('.')));
+            *unfinished = Some(format!("{} can't save anything now: {}", said.as_deref().unwrap_or("The project is unlocked, but it"), why.message));
+            Ok(false)
+        }
+        recorded => recorded.map(|()| true),
     }
 }
 
@@ -5699,7 +5704,7 @@ pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
             Some(0) => "Nothing is missing".to_owned(),
             Some(1) => "At most one save is missing".to_owned(),
             Some(saves) => format!("At most {saves} saves are missing"),
-            None => "How many saves are missing isn't known".to_owned(),
+            None => "The last saves may be missing, and it can't be told how many".to_owned(),
         };
         format!(
             "A power loss or a full disk damaged the end of {what}. {missing}. The database and its log as they were are in {} and {}. Cozy doesn't delete them: check the project, then delete both.",
