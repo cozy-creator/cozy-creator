@@ -182,6 +182,24 @@ pub(super) fn meter(pid: u32) -> Option<(u64, u64)> {
     Some((cpu, moved.unwrap_or(0)))
 }
 
+/// The switch is a process's own and passed on at `exec`, so this one has it for as long as the start takes. Set in the child instead, the
+/// start would need a `fork`, which copies this process's page tables, and a worker's are large.
+pub(super) fn spawn_without_huge_pages(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: both calls take and give numbers only.
+    let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } != 0;
+    let switch = |off: libc::c_ulong| unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, off, 0, 0, 0) };
+    if !off {
+        switch(1);
+    }
+    let child = cmd.spawn();
+    if !off {
+        switch(0);
+    }
+    child
+}
+
 /// `rchar`.
 pub(super) fn written_bytes(pid: u32) -> Option<u64> {
     fs::read_to_string(format!("/proc/{pid}/io"))

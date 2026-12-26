@@ -390,6 +390,15 @@ pub fn meter(pid: u32) -> Option<(u64, u64)> {
     sys::meter(pid)
 }
 
+/// Starts `cmd` with huge pages switched off for it and for what it starts. Asking for them can take the kernel minutes where free memory is
+/// in small pieces, and it clears room for them at once (cr-656). Only Linux has the switch.
+pub fn spawn_without_huge_pages(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    #[cfg(target_os = "linux")]
+    return sys::spawn_without_huge_pages(cmd);
+    #[cfg(not(target_os = "linux"))]
+    return cmd.spawn();
+}
+
 /// The bytes a process has written: what an install lands (its downloads, unpacked wheels).
 /// `None`: unreadable.
 pub fn written_bytes(pid: u32) -> Option<u64> {
@@ -690,6 +699,18 @@ pub fn spawn_staged_command(cmd: &mut Command) -> io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn huge_pages_are_off_for_what_is_started_and_not_for_this_process() {
+        let of = |status: &str| status.lines().find_map(|line| line.strip_prefix("THP_enabled:")).unwrap().trim().to_owned();
+        let own = || of(&std::fs::read_to_string("/proc/self/status").unwrap());
+        let before = own();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "grep THP_enabled /proc/self/status; true"]).stdout(std::process::Stdio::piped());
+        let out = spawn_without_huge_pages(&mut cmd).unwrap().wait_with_output().unwrap();
+        assert_eq!((of(&String::from_utf8(out.stdout).unwrap()), own()), ("0".to_owned(), before));
+    }
 
     #[test]
     fn retry_on_etxtbsy_recovers_transient_busy_and_bounds_exhaustion() {
