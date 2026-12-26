@@ -400,7 +400,7 @@ pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
     }
     let target = target(&api, said.on).map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
-    let message = Message { key: said.take, of: box_of(&project, &name).map_err(Refusal)?, text: said.text, after: said.after, returned: said.returned, target, goes: Goes::Next, failure: None };
+    let mut message = Message { key: said.take, of: box_of(&project, &name).map_err(Refusal)?, text: said.text, after: said.after, returned: said.returned, target, goes: Goes::Next, failure: None };
     let now = project.folder.act(|| {
         // Sent again, or taken back before it came.
         let there = project.canceled_ids.lock().expect("canceled lock").has(&message.key, 0) || {
@@ -408,7 +408,12 @@ pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
             takes_held(&lock).contains(message.key.as_str()) || lock.walk.messages.iter().any(|held| held.key == message.key)
         };
         if !there {
-            follows(&project.folder.walk_now()?.walk.messages, &message.key, message.after.as_ref())?;
+            let line = project.folder.walk_now()?.walk.messages;
+            // Another page put one there first: it goes after that one.
+            while let Some(first) = line.iter().find(|held| held.of == message.of && held.goes != Goes::Held && held.after.is_some() && held.after == message.after) {
+                message.after = Some(first.key.clone());
+            }
+            follows(&line, &message.key, message.after.as_ref())?;
             project.folder.update_walk(|walk| walk.walk.messages.push(message.clone()))?;
         }
         let now = answers(&project, &message.of)?;

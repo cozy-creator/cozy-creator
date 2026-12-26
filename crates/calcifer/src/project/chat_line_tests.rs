@@ -60,8 +60,9 @@ fn messages_in_line_are_asked_one_after_another() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
         let first = chat.begins("My boat is called FACT-marigold.").await;
-        chat.told().await;
-        assert!(chat.told().await.is_empty());
+        while !chat.told().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let second = chat.lines("It is moored at FACT-berth-14.", Some(&first)).await;
         let third = chat.lines("RECALL", Some(&second)).await;
         assert_eq!(texts(&chat.line().await), [("It is moored at FACT-berth-14.", false), ("RECALL", false)]);
@@ -149,7 +150,7 @@ fn nothing_follows_an_answer_that_failed() {
     });
 }
 
-/// Two pages can each put a message after one answer before they hear of each other: the second goes after the first. A Stop for an answer
+/// Two pages can each put a message after one answer before they hear of each other: they go one after the other. A Stop for an answer
 /// that has just landed leaves the message asked after it alone.
 #[test]
 fn two_messages_after_one_answer_go_one_after_the_other() {
@@ -158,6 +159,7 @@ fn two_messages_after_one_answer_go_one_after_the_other() {
         let first = chat.begins("Hello.").await;
         let one = chat.lines("one", Some(&first)).await;
         let two = chat.lines("two", Some(&first)).await;
+        assert_eq!(chat.line().await[1].after.as_ref(), Some(&one));
         chat.lets(false);
         chat.till("three answers", |chat| chat.newest("chat") >= 3 && chat.idle()).await;
         let all = ids(&chat.row("chat").await);

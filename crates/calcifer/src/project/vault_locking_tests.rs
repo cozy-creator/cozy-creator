@@ -485,7 +485,15 @@ fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::stor
 
 /// `vault` locked as a person does it, whatever goes on there, and opened again.
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
-    assert_eq!(operated(api, vault, "lock", None).unwrap().vault.state, "locked");
+    let until = Instant::now() + Duration::from_secs(20);
+    // Its runs end first.
+    let locked = loop {
+        match operated(api, vault, "lock", None) {
+            Err(busy) if busy.code == "project_busy" && Instant::now() < until => tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(50))),
+            done => break done.unwrap(),
+        }
+    };
+    assert_eq!(locked.vault.state, "locked");
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
     hold(api, &vault.root, &vault.mount.view, keybag, secret);
