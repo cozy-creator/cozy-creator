@@ -3388,6 +3388,7 @@ impl From<&MachineRow> for Machine {
             rc: None,
             held: None,
             unheld: None,
+            operations: vec![],
         }
     }
 }

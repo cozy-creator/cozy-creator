@@ -4398,7 +4398,8 @@ p.warn.slow {
   width: calc(15px * var(--ui));
   height: calc(15px * var(--ui));
 }
-.mark.download {
+.mark.download,
+.mark.upload {
   color: #2f8fe0;
   animation: glow 1.4s ease-in-out infinite;
 }

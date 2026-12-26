@@ -1,17 +1,17 @@
 import { useQuery } from "@tanstack/react-query"
 import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
-import type { ClientRun, Machine, Operation, Readied, Run } from "../../api/calcifer"
+import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
 import { holdWords } from "./words"
 
-/** One thing a machine is doing: a package installing, weights arriving, a run, a run of another project or of the open one while it's
+/** One thing a machine is doing, or Calcifer with it: an operation (`KINDS`), a run, a run of another project or of the open one while it's
  *  locked (`own`; its state alone), a locked project's run (`locked`: Calcifer says nothing more of it, cl-1130), a run another computer
  *  sent (`client`, as the machine says it, cl-1193), what holds it up with no job (`hold`: an SSH session, a keepalive), or the machine
  *  coming up. */
 export type Doing =
-  | { kind: "install" | "download"; key: string; operation: Operation }
+  | { kind: "operation"; key: string; operation: Operation }
   | { kind: "run"; key: string; run: Run; on?: Operation; gpus?: number[] }
   | { kind: "other"; key: string; state: string; own?: boolean; locked?: boolean; gpus?: number[] }
   | { kind: "client"; key: string; other: ClientRun }
@@ -211,9 +211,35 @@ export function segmentByGpu<T>(
 /** A package as a box says it: this computer's own without its `local/`, the Hub's own without its `_/`. */
 export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
-/** Human-readable name for a download or install operation, computed once by Calcifer (`operation.display_label`). */
-export const operationName = (operation: Operation) =>
-  operation.display_label || (operation.kind === "download" ? operation.subject : packageWords(operation.subject))
+/** Every kind of operation in its row (cl-1761): its mark, its word, and what it's called to one who may not know what it's about. A kind
+ *  that `OperationKind` gets has none until it's here, which the compiler says. */
+export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "install"; word: string; nameless: string }> = {
+  download: { mark: "download", word: "Download", nameless: "A model" },
+  install: { mark: "install", word: "Install", nameless: "A package" },
+  result: { mark: "download", word: "Result", nameless: "Another project's result" },
+  send: { mark: "upload", word: "Upload", nameless: "Another project's files" },
+  encrypt: { mark: "install", word: "Encrypting", nameless: "A project" },
+  decrypt: { mark: "install", word: "Decrypting", nameless: "A project" },
+  update: { mark: "install", word: "Update", nameless: "Cozy" },
+  other: { mark: "install", word: "Working", nameless: "This machine" },
+}
+
+/** An operation's name, computed once by Calcifer (`operation.display_label`); a result's, its box's where the open project has it. */
+export const operationName = (operation: Operation, boxes?: Map<number, string>) => {
+  if (operation.kind === "result") return boxes?.get(operation.runs[0]) ?? operation.names[0] ?? KINDS.result.nameless
+  return operation.display_label || (operation.kind === "download" ? operation.subject : packageWords(operation.subject)) || KINDS[operation.kind].nameless
+}
+
+const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
+/** How far an operation is and whom it's for, its row's line under its name; empty: there's no more to say. */
+export function operationWords(operation: Operation): string {
+  const { kind } = operation
+  if (kind === "download") return `${fetchedWords(operation)} · for ${waitersWords(operation)}`
+  if (kind === "install") return `${sentence(operation.stage || "installing")} · for ${waitersWords(operation)}`
+  const moved = operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : ""
+  return [moved, sentence(operation.stage ?? ""), kind === "send" && operation.subject ? "ahead of your render" : ""].filter(Boolean).join(" · ")
+}
 
 /** An active speculative preload (`PUT /v1/prepare`): shown in the machine card dropdown
  *  without counting as an active user run or extending the rental's idle timer. */
@@ -243,10 +269,10 @@ function isActiveSpeculativeAhead(item: Readied): boolean {
 
 export const waits = (run: Run) => run.status === "queued" || run.machine_state === "queued"
 
-/** What a machine does that `project`'s views see: what it installs and downloads, whichever runs wait on it (cl-1205, cl-1218), naming
+/** What a machine does that `project`'s views see, and Calcifer with it: what it installs and downloads, whichever runs wait on it (cl-1205, cl-1218), naming
  *  this computer's own runs and that project's (another project's it only counts, and one naming another shown project's isn't here). */
 export const ownActivity = (machine: Machine | undefined, project: string | null | undefined) =>
-  (machine?.status?.activity ?? []).filter((operation) => !operation.project || operation.project === project)
+  [...(machine?.operations ?? []), ...(machine?.status?.activity ?? [])].filter((operation) => !operation.project || operation.project === project)
 
 /** Active (user-initiated / non-speculative) installs and downloads visible to `project`. */
 export const activeActivity = (machine: Machine | undefined, project: string | null | undefined) =>
@@ -455,7 +481,7 @@ export function doingOf(machine: Machine, project: string | null, locked = false
   const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: machine.boot ?? "booting" }] : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
-    .map((operation) => ({ kind: operation.kind as "install" | "download", key: operation.id, operation }))
+    .map((operation) => ({ kind: "operation", key: operation.id, operation }))
   const runs: Doing[] = (machine.status?.runs ?? []).flatMap(({ id = "", state, run, locked: sealed, gpus }, at): Doing[] => {
     const activeGpus = gpus?.length ? gpus : undefined
     if (sealed) return [{ kind: "other", key: `locked ${at}`, state, locked: true, gpus: activeGpus }]
@@ -533,7 +559,8 @@ export function runCancelTarget(run: Run): CancelTarget | null {
 
 /** Unsettled runs owned by `operation` that this client can cancel via Calcifer's run cancel API. */
 export function operationCancelTargets(operation: Operation, doing: Doing[]): CancelTarget[] {
-  if (!operation.runs.length) return []
+  // A result's run has ended.
+  if (!operation.runs.length || (operation.kind !== "download" && operation.kind !== "install")) return []
   const targets: CancelTarget[] = []
   const seen = new Set<string>()
   const opProject = operation.project ?? null

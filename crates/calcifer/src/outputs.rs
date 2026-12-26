@@ -817,6 +817,8 @@ impl Calcifer {
         tokio::pin!(work);
         // Its bytes as they come, each second: the run's record says them, and its followers hear them.
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+        // Its machine's queue has it (`results_from`).
+        let mut listed = false;
         let done = loop {
             let told = tokio::select! {
                 done = &mut work => break done,
@@ -825,6 +827,8 @@ impl Calcifer {
                     let ended = matches!(self.row_store(run).and_then(|store|store.run(run.id.as_str())), Ok(Some(now)) if now.state == crate::store::State::Settled);
                     if ended && let Some(progress) = self.arriving(&run.id) {
                         let _ = self.events.send((run.id.clone(), Event::Arriving { progress }));
+                        listed = true;
+                        self.machine_changed();
                     }
                     continue;
                 }
@@ -861,6 +865,9 @@ impl Calcifer {
             }
         };
         drop(coming);
+        if listed {
+            self.machine_changed();
+        }
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -915,6 +922,21 @@ impl Calcifer {
             at_ms: crate::store::now_ms(),
             ..Default::default()
         })
+    }
+
+    /// The runs that have ended on `machine`, not this computer's own, and whose results are on their way here, with how far those are.
+    pub(crate) fn results_from(&self, machine: &str) -> Vec<(RunRow, ::api::calcifer::Progress)> {
+        if machine.eq_ignore_ascii_case("local") {
+            return vec![];
+        }
+        let runs: std::collections::HashSet<RunId> = lock(&self.exports.moving).keys().map(|(id, ..)| id.clone()).collect();
+        let mut coming: Vec<_> = (runs.into_iter())
+            .filter_map(|id| self.active_run(id.as_str()))
+            .filter(|run| run.state == crate::store::State::Settled && run.machine.as_deref().is_some_and(|on| self.machine_name_now(on) == machine))
+            .filter_map(|run| self.arriving(&run.id).map(|progress| (run, progress)))
+            .collect();
+        coming.sort_by_key(|(run, _)| run.settled_at_ms);
+        coming
     }
 
     /// What's measured of a revision about to land, a picture, video or sound, once, as its project measures its files: the run's record
@@ -2241,6 +2263,32 @@ mod security_tests {
         std::fs::write(&downloaded, "ffconcat version 1.0\nfile marker.mp4\n").unwrap();
         let measured = crate::project::measured(dir.path(), &downloaded, "video/mp4");
         assert!(measured.is_none(), "a downloaded playlist is not measured as a media file");
+    }
+
+    /// A result is on its way once its run has ended, until then the run says what it does; and only from another machine (cl-1761).
+    #[tokio::test]
+    async fn a_result_comes_home_once_its_run_has_ended() {
+        use crate::{Calcifer, store::{self, NewRun, RunJournal as _}};
+        use ::api::{calcifer::OperationKind, ids::RunId, machine as v1};
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        for (byte, machine) in [(1, "pod"), (2, "local")] {
+            let id = RunId::mint([byte; 12]);
+            calcifer.store.submit(machine, machine, NewRun {
+                project: None, id: id.clone(), kind: ::api::calcifer::Kind::Call, target: "ltx-2.5/generate".into(),
+                hub: None, machine: Some(machine.into()), pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(machine),
+                warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: store::Task::None,
+            }).unwrap();
+            assert!(calcifer.store.mark_sent(id.as_str(), machine).unwrap());
+            calcifer.store.accept(id.as_str(), machine, &v1::RunState { id: id.to_string(), number: byte.into(), state: "running".into(), ..Default::default() }).unwrap();
+            let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(12));
+            crate::lock(&calcifer.exports.moving).insert((id.clone(), "video".into(), 0), (moved, 40));
+            assert!(calcifer.operations_with(machine, &[]).is_empty());
+            calcifer.store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+        }
+        let coming = calcifer.operations_with("pod", &[]);
+        assert_eq!((coming.len(), coming[0].kind, coming[0].bytes_done, coming[0].bytes_total), (1, OperationKind::Result, 12, 40));
+        assert!(calcifer.operations_with("local", &[]).is_empty());
     }
 
     #[test]

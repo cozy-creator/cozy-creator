@@ -61,7 +61,7 @@ registerHooks({
   },
 })
 
-const { doingGpus, doingOf, gpuLabel, resolvedRunGpus, segmentByGpu } = await import(
+const { doingGpus, doingOf, gpuLabel, operationCancelTargets, operationName, operationWords, resolvedRunGpus, segmentByGpu } = await import(
   "../src/panels/machines/activity.ts"
 )
 
@@ -433,6 +433,28 @@ describe("segmentByGpu", () => {
         { label: "GPU 1", detail: "RTX 3090", idle: true },
       ],
     )
+  })
+})
+
+describe("what Calcifer does itself (cl-1761)", () => {
+  const does = (kind, more = {}) => ({ id: kind, kind, subject: "", display_label: "", bytes_done: 0, bytes_total: 0, bytes_here: 0, started_at_ms: 1, runs: [], names: [], ...more })
+  const result = does("result", { project: "alpha", runs: [11], names: ["ALPHA-11"], bytes_done: 12e6, bytes_total: 40e6 })
+
+  it("is among what a machine does, before the machine says anything", () => {
+    const machine = { name: "local", kind: "local", state: "stopped", running: 0, queued: 0, unverified: false, operations: [does("encrypt"), result] }
+    const seen = (project) => doingOf(machine, project).map((one) => one.operation.kind)
+    assert.deepEqual([seen("alpha"), seen("beta")], [["encrypt", "result"], ["encrypt"]])
+  })
+
+  it("is named as its view may know it", () => {
+    assert.deepEqual([operationName(result, new Map([[11, "fox"]])), operationName(result), operationName(does("result", { unnamed: 1 }))], ["fox", "ALPHA-11", "Another project's result"])
+    assert.deepEqual([operationWords(result), operationWords(does("result", { unnamed: 1 })), operationWords(does("encrypt"))], ["12MB of 40MB", "", ""])
+    assert.equal(operationWords(does("send", { subject: "Files for fox", bytes_done: 1e6, bytes_total: 2e6 })), "1.0MB of 2.0MB · ahead of your render")
+  })
+
+  it("offers no cancel for a result, whose run has ended", () => {
+    assert.deepEqual(operationCancelTargets(result, []), [])
+    assert.equal(operationCancelTargets({ ...result, kind: "download" }, []).length, 1)
   })
 })
 
