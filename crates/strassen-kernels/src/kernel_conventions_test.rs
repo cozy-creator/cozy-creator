@@ -303,8 +303,8 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
         .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
         .count();
     assert_eq!(
-        sig_assert_count, 254,
-        "generated kernel_table.hpp must emit 254 per-kernel signature static_asserts"
+        sig_assert_count, 240,
+        "generated kernel_table.hpp must emit 240 per-kernel signature static_asserts"
     );
 
     let mock_cuda = concat!(

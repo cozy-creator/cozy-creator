@@ -1924,8 +1924,6 @@ mod tests {
             assert!(linux_syms.contains(&"rms_norm_adaln_quantize_int8"));
             assert!(win_syms.contains(&"rms_norm_adaln_quantize_int8"));
             // cr-403 / audit-kernels.md: 0-caller dead kernels are omitted from required symbols.
-            assert!(!linux_syms.contains(&"ck_conv3d_fp16"));
-            assert!(!win_syms.contains(&"ck_conv3d_fp16"));
             assert!(!linux_syms.contains(&"ck_gemm_int8_mma"));
             assert!(!win_syms.contains(&"ck_gemm_int8_mma"));
             assert!(!linux_syms.contains(&"gemm_nvfp4_tcgen05"));

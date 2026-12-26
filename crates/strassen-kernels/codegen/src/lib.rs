@@ -3167,7 +3167,7 @@ STRASSEN_BUNDLE_END()
             .expect("crates/strassen-kernels/csrc/include/strassen_kernels_abi.h must parse cleanly");
         assert_eq!(real_spec.abi_version, 4);
         assert_eq!(real_spec.structs.len(), 13);
-        assert_eq!(real_spec.kernels.len(), 254);
+        assert_eq!(real_spec.kernels.len(), 240);
         assert_eq!(real_spec.bundles.len(), 8);
         let real_hash = compute_schema_hash(&real_spec);
         assert_ne!(real_hash, 0);
@@ -3181,8 +3181,8 @@ STRASSEN_BUNDLE_END()
             .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
             .count();
         assert_eq!(
-            sig_assert_count, 254,
-            "kernel_table.hpp must emit one C++20 signature static_assert per kernel slot (254)"
+            sig_assert_count, 240,
+            "kernel_table.hpp must emit one C++20 signature static_assert per kernel slot (240)"
         );
         let real_cu_sm89 =
             generate_cpp_source(&real_spec, "sm89", "linux").expect("generate sm89 kernel_table.cu");

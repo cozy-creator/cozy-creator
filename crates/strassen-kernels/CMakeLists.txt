@@ -232,7 +232,7 @@ set(TABLE_DEFINES "")
 
 # 1. sk_exact: IEEE-754 exact custom kernels (NEVER pass --use_fast_math)
 set(EXACT_SOURCES "")
-foreach(_u norm adaln rope residual activation sampling flash_attention window_attention
+foreach(_u norm adaln rope residual activation flash_attention window_attention
     conv1d conv2d conv3d resample elementwise layout
     gemm_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
@@ -342,7 +342,7 @@ if(MSVC)
 endif()
 set(_ck_fast_opts ${_ck_exact_opts} --use_fast_math)
 
-# Omit 0-caller `cutlass_conv3d_fp16.cu` and `cutlass_gemm_int8.cu` (~30% compile time savings; `adapted/gemm_int8_mma.cu` is canonical).
+# Omit 0-caller `cutlass_gemm_int8.cu` (compile time; `adapted/gemm_int8_mma.cu` is canonical).
 set(_ck_exact_units "${KITCHEN_CUDA}/ops/adaln.cu")
 set(_ck_fast_units "${KITCHEN_CUDA}/ops/na3d.cu" "${KITCHEN_CUDA}/ops/group_norm_pad3d.cu")
 set(_ck_shim_defs STRASSEN_HAVE_COMFY_KITCHEN_NA3D STRASSEN_HAVE_COMFY_KITCHEN_ADALN
