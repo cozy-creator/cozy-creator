@@ -185,13 +185,6 @@ impl MinimaxH3Error {
         match self {
             Self::Author(ae) => ae,
             Self::Strassen(strassen::Error::Cancelled) => strassen::author::AuthorError::Cancelled,
-            Self::Strassen(strassen::Error::OutOfMemory(detail)) => {
-                strassen::author::AuthorError::Exec(strassen::exec::ExecError::OutOfMemory {
-                    location: format!("{op}: {detail}"),
-                    requested_bytes: 0,
-                    available_bytes: 0,
-                })
-            }
             Self::Strassen(err) => strassen::author::AuthorError::Strassen(err),
             other => strassen::author::AuthorError::InvalidOp {
                 op: op.to_owned(),
@@ -203,32 +196,17 @@ impl MinimaxH3Error {
     /// Convert into [`strassen_model::ModelError`] while preserving typed OOM, cancellation,
     /// and Strassen errors (`#5415` review #2).
     pub fn into_model_error(self) -> strassen_model::ModelError {
+        if let Self::Author(err) = &self
+            && let Some(full) = err.out_of_memory()
+        {
+            return strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(full));
+        }
         match self {
             Self::Author(strassen::author::AuthorError::Cancelled)
             | Self::Author(strassen::author::AuthorError::Exec(
                 strassen::exec::ExecError::Cancelled,
             ))
             | Self::Strassen(strassen::Error::Cancelled) => strassen_model::ModelError::Cancelled,
-            Self::Author(strassen::author::AuthorError::Exec(
-                strassen::exec::ExecError::OutOfMemory {
-                    location,
-                    requested_bytes,
-                    available_bytes,
-                },
-            )) => strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(format!(
-                "{location} (requested={requested_bytes}, available={available_bytes})"
-            ))),
-            Self::Author(strassen::author::AuthorError::Exec(
-                strassen::exec::ExecError::LadderExhausted {
-                    attempted,
-                    last_error,
-                },
-            )) => strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(format!(
-                "residency ladder exhausted after {attempted} tiers: {last_error}"
-            ))),
-            Self::Author(strassen::author::AuthorError::ResourceExhausted(detail)) => {
-                strassen_model::ModelError::Strassen(strassen::Error::OutOfMemory(detail))
-            }
             Self::Author(strassen::author::AuthorError::Strassen(err)) | Self::Strassen(err) => {
                 strassen_model::ModelError::Strassen(err)
             }
