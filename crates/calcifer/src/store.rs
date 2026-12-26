@@ -2212,6 +2212,10 @@ impl Store {
         writer.execute_batch(crate::project::journal::ROUTES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
         writer.execute_batch(crate::state::TABLES)?;
+        // One made before a clean-up named its project.
+        if !writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('machine_owed') WHERE name = 'project')", [], |row| row.get(0))? {
+            writer.execute_batch("ALTER TABLE machine_owed ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
+        }
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;

@@ -208,7 +208,7 @@ pub mod path {
     /// does, at once or as the last of its runs here ends: 204. 409 while a folder still holds it.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
     /// `POST` a [`super::ViewGone`] by this computer's controller: what a lock that couldn't reach this machine owes it (cl-1064).
-    /// Every project it ran in that vault view has its runs cancelled and its records retired, as a lock's close would have. 204.
+    /// The project's runs in that vault view are cancelled and its records retired, as a lock's close would have. 204 once none is left.
     pub const PROJECT_GONE_AT: &str = "/v1/project-gone";
     /// `POST` a [`super::RunRequest`] of [`super::RunKind::Update`], the one request a controller of
     /// another release sends; `GET` a [`super::RunList`], `?before=<number>&limit=`.
@@ -278,10 +278,11 @@ pub mod path {
 /// A preview's step, `<position>/<total>` (`path::PREVIEW`).
 pub const PREVIEW_STEP: &str = "cozy-preview-step";
 
-/// A vault view a lock ended while this machine didn't answer (cl-1064): the path it was mounted at, new at each unlock.
+/// A project's vault view that a lock ended while this machine didn't answer (cl-1064): the path it was mounted at, new at each unlock.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ViewGone {
+    pub project: String,
     pub view: std::path::PathBuf,
 }
 

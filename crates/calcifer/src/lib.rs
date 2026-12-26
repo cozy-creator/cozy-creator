@@ -1180,6 +1180,11 @@ impl Calcifer {
         f(&store)
     }
 
+    /// The project run `id` is of. An owner kept meanwhile would keep the project open.
+    fn project_of(&self, id: &RunId) -> Option<String> {
+        let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
+        owner.map(|owner| owner.project_id().to_owned())
+    }
     fn active_run_ids(&self) -> Vec<String> { lock(&self.run_owners).keys().cloned().collect() }
 
     pub(crate) fn each_store<T>(&self, mut read: impl FnMut(&store::RunStore<'_>) -> store::Result<T>) -> store::Result<Vec<T>> {
@@ -3019,7 +3024,7 @@ impl Calcifer {
                 && name == "local"
                 && let Some(machines) = self.machines()
                 && machines.maybe_owed()
-                && lock(&self.run_owners).get(id.as_str()).cloned().flatten().is_some_and(|owner| machines.owes(owner.root()))
+                && self.project_of(id).is_some_and(|project| machines.owed_projects().contains(&project))
                 && !machines.pay_owed().await
             {
                 self.waiting(id, "waiting for local to finish a locked project's clean-up".into());

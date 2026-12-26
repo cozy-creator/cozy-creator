@@ -588,15 +588,15 @@ impl Lists {
         let mut guessed: Vec<Guess> = lock(&self.guessed).values().flatten().cloned().collect();
         // Nothing of a project a lock owes local a clean-up for is warmed on local until it's paid (cl-1064): its clean-up would
         // end that warm-up again, and the project's own runs there wait for it as well. Other machines' lists are as planned.
-        let owed = machines.owed_folders();
+        let owed = machines.owed_projects();
         let mut planned_local = planned.clone();
         if !owed.is_empty() {
             for lists in planned_local.values_mut() {
                 for listed in lists.values_mut() {
-                    listed.retain(|item| !owed.iter().any(|folder| *folder == item.project.folder_root()));
+                    listed.retain(|item| !owed.iter().any(|owed| owed == item.project.id()));
                 }
             }
-            guessed.retain(|guess| guess.machine != "local" || guess.project.upgrade().is_none_or(|project| !owed.iter().any(|folder| *folder == project.folder_root())));
+            guessed.retain(|guess| guess.machine != "local" || guess.project.upgrade().is_none_or(|project| !owed.iter().any(|owed| owed == project.id())));
         }
         // The box touched last is the likeliest rendered next (cl-1278): each machine's guesses go newest first, the rest as they stood.
         guessed.sort_by_key(|guess| std::cmp::Reverse(guess.touched));

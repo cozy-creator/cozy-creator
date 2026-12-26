@@ -1394,7 +1394,8 @@ impl Engine {
     /// record of it goes. None of them can settle: their view is gone and its workspace locked, and Calcifer settled them as the lock
     /// ended them. Their threads end first: one still unwinding would write rows keyed by the project, or take this machine's own root
     /// for custody once its record is gone. Refused while they don't within `ENDED_WAIT` (Calcifer asks again), and while another
-    /// folder holds the project: `view`'s sealed mount point, which refuses every read, isn't counted as holding it.
+    /// folder holds the project: `view`'s sealed mount point, which refuses every read, isn't counted as holding it. Refused too if
+    /// anything here names the project after that.
     pub(crate) fn end_project(&self, project_id: &str, view: &std::path::Path) -> io::Result<()> {
         if one_holds(&self.read_journal(|j| ran_in(j, project_id))?, project_id, Some(view)) {
             return Err(project_held());
@@ -1415,6 +1416,9 @@ impl Engine {
         if !self.erase_project(project_id, Some(view))? {
             return Err(project_held());
         }
+        if self.read_journal(|j| j.project_roots())?.contains_key(project_id) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the project has records here still"));
+        }
         if !runs.is_empty() { tracing::warn!("a view a lock ended: {} run(s) there stopped and ended; its records retired", runs.len()); }
         Ok(())
     }
@@ -1423,12 +1427,6 @@ impl Engine {
         let mut ids = journal.private_active_ids(project_id)?;
         ids.extend(self.run_table.active_ids_for_project(project_id));
         Ok(ids.iter().map(|id| self.run_key(id)).collect())
-    }
-    /// The projects journaled here as having run in vault view `view` (cl-1064).
-    pub(crate) fn projects_at(&self, view: &std::path::Path) -> io::Result<Vec<String>> {
-        let projects = self.read_journal(|j| j.project_roots())?;
-        let digest = crate::private_io::unplaced(&api::machine::LocalPrivateStorage { project_id: String::new(), generation: 0, view_root: view.to_owned(), ordinary: false }).view_root;
-        Ok(projects.into_iter().filter(|(_, roots)| roots.contains(view) || roots.contains(&digest)).map(|(project, _)| project).collect())
     }
     /// Every record of a project whose folder is gone goes, unless a run of it goes: one whose thread hasn't ended it. The others
     /// can't end, as their records are in the folder, and one in line is sent again if the project comes back. Whether a folder
@@ -1509,8 +1507,8 @@ impl Engine {
     }
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it. The journal doesn't say where an encrypted one
-    /// is (`private_io::unplaced`): those are only looked at with `gone`, which tells. A folder may never answer, so each project is
-    /// looked at in its own thread.
+    /// is (`private_io::unplaced`), or one without a run here: those are only looked at with `gone`, which tells. A folder may never
+    /// answer, so each project is looked at in its own thread.
     pub(crate) fn forget_gone_projects(self: &Arc<Self>, gone: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>) {
         if self.backend.sealed_vault.is_some() {
             return;
@@ -1520,7 +1518,7 @@ impl Engine {
             Err(error) => return tracing::warn!("the projects journaled here could not be read: {error}"),
         };
         for (project, roots) in projects {
-            if roots.iter().any(|root| root.is_relative()) != gone.is_some() { continue; }
+            if (roots.is_empty() || roots.iter().any(|root| root.is_relative())) != gone.is_some() { continue; }
             let (engine, gone) = (Arc::clone(self), gone.clone());
             self.threads.add(Some(project.clone()), move || {
                 if roots.iter().any(|root| root.is_absolute() && holds_project(root, &project)) || gone.is_some_and(|gone| !gone(&project)) { return; }
@@ -6897,7 +6895,7 @@ pub(crate) mod tests {
         assert_eq!(shown().0, 1);
     }
 
-    fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    pub(crate) fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let mut canary_hits = Vec::new();
         let mut sqlite_hits = Vec::new();
         if !root.exists() {

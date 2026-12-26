@@ -11418,7 +11418,7 @@ mod option_b_pool_tests {
         drop(answer);
         machine.comes_to(&run.id, State::Completed);
         nothing("completed");
-        assert_eq!(engine.projects_at(&storage.view_root).unwrap(), [storage.project_id]);
+        assert!(engine.read_journal(|journal| journal.project_roots()).unwrap().contains_key(&storage.project_id));
     }
 
     /// cl-1564, cl-1518: a call of a run is recorded though another program holds the journal, or its project's records, as it's asked for.

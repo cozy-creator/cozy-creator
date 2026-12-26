@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use api::calcifer::tool::ToolList;
+use api::machine::ViewGone;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest as _, Sha256};
 
@@ -34,6 +35,7 @@ pub(crate) const TABLES: &str = "
         view TEXT NOT NULL,
         folder TEXT NOT NULL,
         ended INTEGER NOT NULL DEFAULT 0,
+        project TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (machine, view)
     ) STRICT;
     CREATE TABLE IF NOT EXISTS purge_due (
@@ -551,20 +553,20 @@ impl Store {
         self.stands_in(id, &path, None)
     }
 
-    /// A machine's clean-up a lock owes (cl-1064): the lock couldn't reach `machine`, so what it held of the project at `folder`,
-    /// mounted at `view` (a path new at each unlock), is cancelled and retired when it next answers. Nothing else of the project.
-    pub(crate) fn owe(&self, machine: &str, view: &Path, folder: &Path, ended: u32) -> Result<()> {
+    /// A machine's clean-up a lock owes (cl-1064): the lock couldn't reach `machine`, so what it held of `gone`'s project at `folder`,
+    /// mounted at its view (a path new at each unlock), is cancelled and retired when it next answers. Nothing else of the project.
+    pub(crate) fn owe(&self, machine: &str, gone: &ViewGone, folder: &Path, ended: u32) -> Result<()> {
         self.write(|tx| {
-            tx.execute("INSERT OR REPLACE INTO machine_owed (machine, view, folder, ended) VALUES (?1, ?2, ?3, ?4)", params![machine, view.to_string_lossy(), folder.to_string_lossy(), ended])?;
+            tx.execute("INSERT OR REPLACE INTO machine_owed (machine, view, folder, ended, project) VALUES (?1, ?2, ?3, ?4, ?5)", params![machine, gone.view.to_string_lossy(), folder.to_string_lossy(), ended, gone.project])?;
             Ok(())
         })
     }
 
     /// What `machine` is owed: each view and its project's folder.
-    pub(crate) fn owed_to(&self, machine: &str) -> Result<Vec<(PathBuf, PathBuf)>> {
+    pub(crate) fn owed_to(&self, machine: &str) -> Result<Vec<(ViewGone, PathBuf)>> {
         self.read(|conn| {
-            let mut statement = conn.prepare("SELECT view, folder FROM machine_owed WHERE machine = ?1 ORDER BY view")?;
-            let rows = statement.query_map([machine], |row| Ok((PathBuf::from(row.get::<_, String>(0)?), PathBuf::from(row.get::<_, String>(1)?))))?;
+            let mut statement = conn.prepare("SELECT view, folder, project FROM machine_owed WHERE machine = ?1 ORDER BY view")?;
+            let rows = statement.query_map([machine], |row| Ok((ViewGone { project: row.get(2)?, view: row.get::<_, String>(0)?.into() }, PathBuf::from(row.get::<_, String>(1)?))))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
