@@ -190,7 +190,7 @@ fn blocks_take_their_own_along_where_all_of_it_fits_only_by_the_count() {
     let [_, graph] = graphs("model");
     let want = { let (mut large, inputs) = session(64, 26 << 20, 0); step(&mut large, &graph, &inputs).unwrap().0 };
     let idle = 24 << 20;
-    let (mut card, inputs) = session(64, idle + (4 << 20) + 4 * ROW, 3 * BLOCKS);
+    let (mut card, inputs) = session(64, idle + (4 << 20) + 4 * ROW, 4 * BLOCKS);
     let idles = card.import_tensor(TensorDesc::contiguous([idle as usize / 4], DType::F32), &vec![0; idle as usize]).unwrap();
     for _ in 0..2 {
         let (made, away) = step(&mut card, &graph, &inputs).unwrap();
