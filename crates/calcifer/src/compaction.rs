@@ -75,7 +75,7 @@ const MARKS: [&str; 8] = ["yourownsummary", "endofyoursummary", "endofpart", "fi
 
 /// How long a conversation is as the next question sends it again, its last answer too, the longest that fits the GPU where it ran, and
 /// the longest it's best to let it get there, all in tokens as that answer's run said (`context` in its result). A longer one is read too,
-/// slowly if it must be, up to what its model reads.
+/// slowly if it must be, up to what its model reads and has any room for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Room {
     pub tokens: u64,
@@ -93,7 +93,7 @@ impl Room {
         Self::deserialize(result?.get("context")?).ok().filter(|room| room.target > 0)
     }
 
-    /// As a refusal `code` says: "the conversation is 50000 tokens and this model reads at most 40960".
+    /// As a refusal `code` says: "the conversation is 50000 tokens and this model reads at most 40960 on this GPU".
     pub(crate) fn refused(code: &str, message: &str) -> Option<Self> {
         let after = |said: &str| -> Option<u64> { message.split_once(said)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok() };
         let fits = after("at most ")?;
@@ -111,9 +111,9 @@ impl Room {
         self.tokens + share(self.target, ANSWER).min(most.unwrap_or(u64::MAX)) <= self.target
     }
 
-    /// Whether it's longer than fits its GPU, so that answers can be slow.
+    /// Whether it has no room on its GPU even alone, so that answers can be slow: `fits` leaves some for a question while it's summed up.
     pub(crate) fn over(self) -> bool {
-        self.tokens > self.fits
+        self.tokens > self.fits.saturating_mul(2)
     }
 
     /// Whether it's noticeably longer than when it was `tokens` long.
