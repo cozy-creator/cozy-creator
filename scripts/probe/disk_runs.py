@@ -76,6 +76,8 @@ for side in SIDES:
         say(f"{tag}: refused for {refuses} s, {len(hit)} errors in the kernel's log; {len(during)} runs came back meanwhile, {len(got)} in all, not well: {[(c, (o.json() or {}).get("reason"), o.err[-200:]) for _, c, _, o in got if c][:3]}")
         if not check(f"{tag}: the disk refused a write", bool(hit)): h.kill(); disk.off(); continue
         last = p.echo("last"); check(f"{tag}: a run answers afterwards", last.code == 0, last); time.sleep(0.5)
+        while any(r.get("status") in ("queued", "in_progress") for r in p.runs()) and time.time() < healed + 90: time.sleep(0.2)
+        say(f"{tag}: every run is over {time.time() - healed:.1f} s after the disk is all right again")
         done = {r.get("number"): r.get("status") for r in p.runs()}; h.kill(); was_sound, was, why = listed(db, T / "was"); disk.off(); disk.mount(); sound, now, why = listed(db, T / "now")
         gone = {t: (len(rows), len(now.get(t, [])), len(set(rows) ^ set(now.get(t, [])))) for t, rows in was.items() if rows != now.get(t, [])}
         say(f"{tag}: before the computer goes off the list is sound {was_sound}, {sum(map(len, was.values()))} rows; after it sound {sound} {why}, {sum(map(len, now.values()))} rows; tables that differ (rows before, after, how many aren't in both): {gone}; log {ending(log)}")
