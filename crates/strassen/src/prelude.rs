@@ -261,10 +261,11 @@ pub use crate::exec::graph::{
 };
 pub use crate::tokenizer::Tokenizer;
 pub use crate::toolkit::diffusion::pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens,
+    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens, prune_static_video_tokens_2d,
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
-    SpatialRefCompressResult, SpatialRefPruneConfig, compress_spatial_ref_tokens,
+    CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
+    compress_spatial_ref_tokens, validate_compressed_ref_coords,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

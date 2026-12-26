@@ -158,7 +158,7 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
     field,
     frames: field === "image" ? Math.round(STILL_S * fps) : undefined,
     sha256: shown?.sha256,
-    path: shown?.path,
+    path: shown?.path || store.files.get(shown?.sha256)?.plays,
     width: shown?.width,
     height: shown?.height,
     holds: field === "video" && (shown?.frames || shown?.duration_ms) ? framesIn(shown, fps) : undefined,

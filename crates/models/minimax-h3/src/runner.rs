@@ -282,7 +282,7 @@ impl H3DitBlockSpec {
 
 /// Per-block KV cache execution mode for [`forward_h3_single_dit_block`].
 #[derive(Clone, Copy)]
-enum H3BlockKvMode<'g> {
+pub(crate) enum H3BlockKvMode<'g> {
     /// Standard full-sequence attention over `[0..s_r)`.
     None,
     /// Full-sequence attention returning post-RoPE `(K_U, V_U)` sliced at `[u_start..u_start+u_len)`.
@@ -382,7 +382,7 @@ fn forward_h3_swiglu_down<'g>(
 /// Shared single-block MiniMax-H3 DiT forward pass (`Ops<'g>`) used by both full-sequence
 /// [`forward_h3_dit_blocks`] and per-layer 3-tier [`strassen::KvCache`] denoising.
 #[allow(clippy::too_many_arguments)]
-fn forward_h3_single_dit_block<'g>(
+pub(crate) fn forward_h3_single_dit_block<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
@@ -711,7 +711,7 @@ pub fn forward_h3_dit_blocks<'g>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn project_h3_modality_velocity_f32<'g>(
+pub(crate) fn project_h3_modality_velocity_f32<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     hidden_rows: Value<'g>,
@@ -912,7 +912,7 @@ fn collect_target_output_spans(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pack_h3_ref2va_step_inputs<'g>(
+pub(crate) fn pack_h3_ref2va_step_inputs<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     pack_runs: &[H3PackRun],
@@ -4423,6 +4423,273 @@ mod tests {
                 .kernel_choices
                 .iter()
                 .any(|k| k.kernel_id == "block_sparse_attention_int8_mma")
+        );
+
+        // Case 3 (`cr-623`): Step-4 mid-loop KV refresh (`H3BlockKvMode::Capture` + `SolBlockSparse`
+        // returning `[h_out, k_u, v_u]` via `Ops::record_multi`, matching `req.compute_many` at the
+        // dense→sparse boundary on `InferenceProfile::Fast`).
+        let spec_cap = H3DitBlockSpec {
+            segments: vec![
+                H3PackedSegment { start: 0, len: 128, t_slot: 0, tag: H3_TEXT_TAG },
+                H3PackedSegment { start: 128, len: 512, t_slot: 0, tag: H3_VIDEO_TAG },
+                H3PackedSegment { start: 640, len: 256, t_slot: 0, tag: H3_VIDEO_TAG },
+            ],
+            step_idx: 4,
+            total_steps: 8,
+            global_seq_len: 896,
+            protected_prefix: 128,
+            attn_policy: spec_p.attn_policy.clone(),
+            outlier_key_blocks: vec![false; 3],
+            sequence_parallel: false,
+            ff_stripes: 1,
+            fold_norm_weights: true,
+        };
+        let g_cap = Ops::record_multi(
+            &[
+                ("x", TensorDesc::contiguous(vec![896, 256], DType::Bf16)),
+                ("adaln", TensorDesc::contiguous(vec![3, 3, 6, 256], DType::Bf16)),
+                ("cos", TensorDesc::contiguous(vec![896, 48], DType::F32)),
+                ("sin", TensorDesc::contiguous(vec![896, 48], DType::F32)),
+            ],
+            &r,
+            |ops, xs| {
+                let (h_out, kv_opt) = forward_h3_single_dit_block(
+                    ops,
+                    &cfg,
+                    &spec_cap,
+                    2,
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    xs[3],
+                    H3BlockKvMode::Capture {
+                        u_start: 128,
+                        u_len: 512,
+                    },
+                )?;
+                let (k_u, v_u) = kv_opt.expect("Capture mode returns (k_u, v_u)");
+                Ok(vec![h_out, k_u, v_u])
+            },
+        )
+        .unwrap();
+        assert_eq!(g_cap.outputs.len(), 3, "Capture graph must return [h_out, k_u, v_u]");
+        assert!(
+            g_cap.nodes.iter().any(|n| matches!(
+                n.op,
+                OpKind::Attention(ref p)
+                    if matches!(
+                        p.mask,
+                        AttentionMask::SolBlockSparse {
+                            block_size: 64,
+                            sink_tokens: 128,
+                            sink_q_tokens: None,
+                            ..
+                        }
+                    )
+            )),
+            "expected symmetric SolBlockSparse(sink_tokens=128, sink_q_tokens=None) on Step-4 Capture"
+        );
+        let ladder_cap =
+            compile_plan_ladder_prepared(&g_cap, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
+                .unwrap();
+        let plan_cap = ladder_cap.primary().unwrap();
+        bind_cuda_plan(&g_cap, plan_cap)
+            .expect("Step-4 H3BlockKvMode::Capture + SolBlockSparse binds on Sm120");
+        assert!(
+            plan_cap
+                .arena
+                .kernel_choices
+                .iter()
+                .any(|k| k.kernel_id == "block_sparse_attention_int8_mma")
+        );
+    }
+
+    #[test]
+    fn kv_cache_mid_loop_refresh_overwrites_and_reuses_refreshed_kv_across_three_steps() {
+        use crate::ref2va::RefLayoutEntry;
+
+        let cfg = tiny_dit_cfg_for_kv_tests();
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let t_dim = cfg.text_dim as usize;
+        let patch = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+        // 3 denoising steps (0, 1, 2) with `kv_refresh_step = Some(1)` so:
+        // - Step 0 captures initial KV via `write_layer`
+        // - Step 1 (`s_idx == 1`, `s_idx + 1 < 3`) runs full bidirectional capture AND overwrites
+        //   cached KV via `write_layer`
+        // - Step 2 reuses the overwritten Step-1 KV via `read_layer`.
+        let schedule = H3DualSchedule::build(3, false).unwrap();
+
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        let refs = vec![
+            RefLayoutEntry::image(2, 2),
+            RefLayoutEntry::video(3, 4, 4, 0),
+        ];
+        let mut plan =
+            Ref2VaPackedPlan::build(&text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
+        plan.set_latents(
+            det_vec(plan.video_indices.len() * v_dim, 501, 0.5),
+            det_vec(plan.audio_indices.len() * a_dim, 502, 0.5),
+        )
+        .unwrap();
+        assert_eq!(plan.unprotect_reference_videos(&refs, 0).unwrap(), 12);
+        plan.build_timestep_plan(&schedule).unwrap();
+
+        let text_ht = HostTensor::from_f32_as(
+            &det_vec(text_tags.len() * t_dim, 503, 0.5),
+            vec![text_tags.len(), t_dim],
+            DType::Bf16,
+        )
+        .unwrap();
+        let text_bytes = text_ht.bytes().to_vec();
+        let adaln_src = build_synthetic_adaln_source(&cfg, &plan, &schedule);
+        let attn_policy = AttentionPolicy::auto();
+        let outliers = vec![false; cfg.num_layers];
+        let mut host = build_tiny_dit_host(&cfg);
+        let norm_weights = load_h3_block_norm_weights_from_store(
+            host.store(),
+            "model",
+            cfg.num_layers,
+            cfg.hidden_size as usize,
+        )
+        .unwrap();
+        let mut harness = LocalRunHarness::new();
+
+        let run_3step = |host: &mut HostAuthorSession,
+                         harness: &mut LocalRunHarness,
+                         opt: &H3CondOptConfig|
+         -> H3DenoiseOutput {
+            let mut env = harness.env();
+            let arg = (
+                &cfg,
+                &plan,
+                &schedule,
+                text_bytes.as_slice(),
+                &adaln_src,
+                &attn_policy,
+                &outliers,
+                Some(norm_weights.as_slice()),
+                opt,
+            );
+            let out = host
+                .run_request_with(&mut env, 1, &arg, |r, (c, p, s, tb, ad, ap, ol, nw_opt, co)| {
+                    Box::pin(async move {
+                        let out = denoise_h3_ref2va_resumable_on_request(
+                            r,
+                            c,
+                            p,
+                            s,
+                            H3TextCondInput::HostBf16(tb),
+                            None,
+                            ad,
+                            ap,
+                            ol,
+                            *nw_opt,
+                            co,
+                            true,
+                            0,
+                            true,
+                        )
+                        .await?;
+                        let H3DenoiseOutcome::Completed(out) = out else {
+                            panic!("rank 0 output");
+                        };
+                        Ok(out)
+                    })
+                })
+                .unwrap();
+            assert_eq!(std::mem::take(&mut harness.sink.steps), [(1, 3), (2, 3), (3, 3)]);
+            out
+        };
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        let baseline = run_3step(&mut host, &mut harness, &H3CondOptConfig::disabled());
+        let no_refresh = run_3step(
+            &mut host,
+            &mut harness,
+            &H3CondOptConfig {
+                pcrg: None,
+                kv_cache_enabled: true,
+                kv_storage_dtype: KvStorageDType::Bf16,
+                kv_policy: KvResidencyPolicy::ForceVram,
+                kv_refresh_step: None,
+                kv_min_cond_tokens: 1,
+                kv_min_vram_bytes: 0,
+            },
+        );
+        let refresh_vram = run_3step(
+            &mut host,
+            &mut harness,
+            &H3CondOptConfig {
+                pcrg: None,
+                kv_cache_enabled: true,
+                kv_storage_dtype: KvStorageDType::Bf16,
+                kv_policy: KvResidencyPolicy::ForceVram,
+                kv_refresh_step: Some(1),
+                kv_min_cond_tokens: 1,
+                kv_min_vram_bytes: 0,
+            },
+        );
+        let refresh_host = run_3step(
+            &mut host,
+            &mut harness,
+            &H3CondOptConfig {
+                pcrg: None,
+                kv_cache_enabled: true,
+                kv_storage_dtype: KvStorageDType::Bf16,
+                kv_policy: KvResidencyPolicy::ForceHost,
+                kv_refresh_step: Some(1),
+                kv_min_cond_tokens: 1,
+                kv_min_vram_bytes: 0,
+            },
+        );
+        let refresh_fp8 = run_3step(
+            &mut host,
+            &mut harness,
+            &H3CondOptConfig {
+                pcrg: None,
+                kv_cache_enabled: true,
+                kv_storage_dtype: KvStorageDType::Fp8E4m3,
+                kv_policy: KvResidencyPolicy::ForceVram,
+                kv_refresh_step: Some(1),
+                kv_min_cond_tokens: 1,
+                kv_min_vram_bytes: 0,
+            },
+        );
+
+        assert_eq!(
+            refresh_vram.target_video_f32, refresh_host.target_video_f32,
+            "mid-loop refresh overwrite + Step-2 reuse must be bit-identical across Tier 0 and Tier 1"
+        );
+        assert_eq!(
+            refresh_vram.target_audio_f32, refresh_host.target_audio_f32,
+            "mid-loop refresh overwrite + Step-2 audio must be bit-identical across Tier 0 and Tier 1"
+        );
+        let vs_stale = max_diff(&refresh_vram.target_video_f32, &no_refresh.target_video_f32);
+        assert!(
+            vs_stale > 0.0,
+            "Step-1 KV refresh overwrite must change Step-2 reuse output relative to unrefreshed Step-0 KV"
+        );
+        let vs_baseline = max_diff(&baseline.target_video_f32, &refresh_vram.target_video_f32);
+        assert!(
+            vs_baseline < 5e-2,
+            "3-step mid-loop refresh+reuse drifted excessively from uncached baseline ({vs_baseline})"
+        );
+        let fp8_err = max_diff(&refresh_vram.target_video_f32, &refresh_fp8.target_video_f32);
+        assert!(
+            fp8_err < 1e-2,
+            "FP8 mid-loop refresh overwrite+reuse diverged from BF16 ({fp8_err})"
         );
     }
 

@@ -687,7 +687,7 @@ pub fn orbit_metadata_json() -> serde_json::Value {
     })
 }
 
-/// Build a silent all-intra (`keyframe_interval = 1`) 24 fps BT.709 [`Mp4StreamWriterConfig`]
+/// Build an all-intra (`keyframe_interval = 1`) 24 fps BT.709 [`Mp4StreamWriterConfig`]
 /// with the exact `{"orbit": {"degrees": 360, "direction": "cw", "loops": true}}` metadata JSON
 /// attached in the MP4 `"comment"` container tag.
 pub fn orbit_mp4_config(
@@ -696,7 +696,7 @@ pub fn orbit_mp4_config(
     height: u32,
 ) -> Mp4StreamWriterConfig {
     let json_str = orbit_metadata_json().to_string();
-    Mp4StreamWriterConfig::orbit_silent(output_path, width, height)
+    Mp4StreamWriterConfig::all_intra(output_path, width, height)
         .with_metadata_tag("comment", json_str)
 }
 

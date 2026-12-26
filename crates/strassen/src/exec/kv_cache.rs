@@ -197,6 +197,25 @@ impl KvCacheConfig {
         Self::new(num_layers).with_storage_dtype(KvStorageDType::Fp8E4m3)
     }
 
+    /// Standard diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`, disk spill
+    /// enabled, 2 rotating staging slots) paired with [`crate::author::Request::place_kv_cache`]
+    /// (`cr-595` / `cr-612`).
+    pub fn for_diffusion_prefix(
+        num_layers: usize,
+        storage_dtype: KvStorageDType,
+        policy: KvResidencyPolicy,
+        encrypt_disk: bool,
+    ) -> Self {
+        Self::new(num_layers)
+            .with_storage_dtype(storage_dtype)
+            .with_scale_granularity(KvScaleGranularity::PerHead)
+            .with_seq_axis(1)
+            .with_policy(policy)
+            .with_disk_spill(true)
+            .with_encrypt_disk(encrypt_disk)
+            .with_staging_slots(2)
+    }
+
     #[inline]
     pub fn with_storage_dtype(mut self, storage_dtype: KvStorageDType) -> Self {
         self.storage_dtype = storage_dtype;
@@ -1750,6 +1769,16 @@ impl PinnedHostPayload {
             Self::CudaPinned(buf) => buf.as_slice(),
             Self::BudgetedHost { bytes, .. } => bytes.as_slice(),
             Self::Empty => &[],
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::CudaPinned(buf) => buf.as_mut_slice(),
+            Self::BudgetedHost { bytes, .. } => bytes.as_mut_slice(),
+            Self::Empty => &mut [],
         }
     }
 }
@@ -3726,9 +3755,11 @@ impl TieredKvStore {
         }))
     }
 
-    /// B9: Atomic CUDA Tier 1 write/overwrite — attempts reservation before freeing old layer,
-    /// snapshots old bytes if exact-fit replacement requires freeing old first, and restores old
-    /// layer cleanly on failure so a failed overwrite NEVER destroys a valid layer!
+    /// B9: Atomic CUDA Tier 1 write/overwrite — reuses an existing same-size `PinnedHostBuf`
+    /// in-place on mid-loop refreshes (zero `cuMemHostAlloc` + page-fault zero-touch churn!),
+    /// otherwise attempts fresh reservation before freeing old layer, snapshots old bytes if
+    /// exact-fit replacement requires freeing old first, and restores old layer cleanly on failure
+    /// so a failed overwrite NEVER destroys a valid layer!
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn try_write_host_cuda_from_handles_atomic(
@@ -3743,6 +3774,139 @@ impl TieredKvStore {
         logical_bytes: u64,
         write_seq: u64,
     ) -> Result<Option<LayerEntry>, ExecError> {
+        // Fast in-place overwrite when `layer` is ALREADY `PinnedHost` backed by a `PinnedHostBuf`
+        // of the exact same `layout.total_bytes`: encode on GPU FIRST (so GPU OOM leaves the old
+        // layer 100% untouched for retry/rollback), synchronize & invalidate any staging slot
+        // reading `layer`, then DMA straight into the existing `PinnedHostBuf` with ZERO
+        // `cuMemHostAlloc` / zero-touch / `PinnedHostBudget` churn!
+        let can_reuse_in_place = layout.total_bytes > 0
+            && matches!(
+                self.layers[layer].as_ref().map(|e| &e.backing),
+                Some(LayerBacking::PinnedHost(HostBacking {
+                    payload: PinnedHostPayload::CudaPinned(buf),
+                    ..
+                })) if buf.len() == layout.total_bytes
+            );
+        if can_reuse_in_place {
+            let cuda = ctx.cuda.expect("CUDA engine checked by caller");
+            let k_buf = ctx.store.cuda_device_buf(k, "kv_write_host_cuda(k)")?;
+            let v_buf = ctx.store.cuda_device_buf(v, "kv_write_host_cuda(v)")?;
+            let stream = cuda.compute_stream();
+            let native_bf16 =
+                self.config.storage_dtype == KvStorageDType::Bf16 && k_desc.dtype == DType::Bf16;
+            // Perform GPU-side FP8/cast encoding BEFORE touching `self.layers[layer]` so any GPU
+            // OOM preserves the existing valid Tier 1 layer atomically.
+            let tmp_packed = if native_bf16 {
+                None
+            } else {
+                Some(cuda_encode_packed_on_gpu(
+                    cuda,
+                    k_buf,
+                    k_desc,
+                    v_buf,
+                    v_desc,
+                    self.config.storage_dtype,
+                    self.config.scale_granularity,
+                    self.config.seq_axis,
+                    layout,
+                )?)
+            };
+
+            // Sync any in-flight `copy_stream` H2D prefetch reading from `pinned` before writing.
+            self.staging.invalidate_layer(layer);
+            let mut entry = self.layers[layer].take().expect("checked above");
+            self.host_bytes = self.host_bytes.saturating_sub(entry.stored_bytes);
+
+            let dma_res = match &mut entry.backing {
+                LayerBacking::PinnedHost(HostBacking {
+                    payload: PinnedHostPayload::CudaPinned(pinned),
+                    ..
+                }) => {
+                    if let Some(ref packed) = tmp_packed {
+                        packed
+                            .download_at_to_pinned_sync(0, pinned, layout.total_bytes, stream)
+                            .map_err(|e| {
+                                map_cuda_kv_err(
+                                    "kv_host_d2h_packed_reuse",
+                                    layout.total_bytes as u64,
+                                    e,
+                                )
+                            })
+                    } else {
+                        let k_res = if layout.k_data_len > 0 {
+                            k_buf
+                                .download_at_to_pinned_offset_async(
+                                    0,
+                                    pinned,
+                                    layout.k_data_off,
+                                    layout.k_data_len,
+                                    stream,
+                                )
+                                .map_err(|e| {
+                                    map_cuda_kv_err(
+                                        "kv_host_d2h_bf16_k_reuse",
+                                        layout.k_data_len as u64,
+                                        e,
+                                    )
+                                })
+                        } else {
+                            Ok(())
+                        };
+                        k_res
+                            .and_then(|()| {
+                                if layout.v_data_len > 0 {
+                                    v_buf
+                                        .download_at_to_pinned_offset_async(
+                                            0,
+                                            pinned,
+                                            layout.v_data_off,
+                                            layout.v_data_len,
+                                            stream,
+                                        )
+                                        .map_err(|e| {
+                                            map_cuda_kv_err(
+                                                "kv_host_d2h_bf16_v_reuse",
+                                                layout.v_data_len as u64,
+                                                e,
+                                            )
+                                        })
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .and_then(|()| {
+                                cuda.sync_compute_stream().map_err(|e| {
+                                    map_cuda_kv_err("kv_host_d2h_bf16_sync_reuse", 0, e)
+                                })
+                            })
+                    }
+                }
+                _ => unreachable!("checked above"),
+            };
+
+            match dma_res {
+                Ok(()) => {
+                    entry.k_desc = k_desc.clone();
+                    entry.v_desc = v_desc.clone();
+                    entry.storage_dtype = self.config.storage_dtype;
+                    entry.scale_granularity = self.config.scale_granularity;
+                    entry.seq_axis = self.config.seq_axis;
+                    entry.stored_bytes = layout.total_bytes as u64;
+                    entry.logical_bytes = logical_bytes;
+                    entry.write_seq = write_seq;
+                    if let LayerBacking::PinnedHost(host) = &mut entry.backing {
+                        host.layout = layout;
+                    }
+                    return Ok(Some(entry));
+                }
+                Err(err) => {
+                    self.host_bytes = self.host_bytes.saturating_add(entry.stored_bytes);
+                    self.layers[layer] = Some(entry);
+                    return Err(err);
+                }
+            }
+        }
+
         if let Some(entry) = self.try_build_host_entry_cuda_from_handles(
             ctx,
             k,
@@ -3904,7 +4068,8 @@ impl TieredKvStore {
         Ok(KvTier::Disk)
     }
 
-    /// B9: Atomic Tier 1 overwrite from packed bytes.
+    /// B9: Atomic Tier 1 overwrite from packed bytes — reuses an existing same-size host buffer
+    /// in-place on mid-loop refreshes (zero realloc / `cuMemHostAlloc` / budget churn).
     #[allow(clippy::too_many_arguments)]
     fn try_write_host_from_packed_atomic(
         &mut self,
@@ -3917,6 +4082,31 @@ impl TieredKvStore {
         logical_bytes: u64,
         write_seq: u64,
     ) -> Result<Option<LayerEntry>, ExecError> {
+        let can_reuse_in_place = !packed_bytes.is_empty()
+            && matches!(
+                self.layers[layer].as_ref().map(|e| &e.backing),
+                Some(LayerBacking::PinnedHost(HostBacking { payload, .. }))
+                    if payload.as_slice().len() == packed_bytes.len()
+            );
+        if can_reuse_in_place {
+            self.staging.invalidate_layer(layer);
+            let mut entry = self.layers[layer].take().expect("checked above");
+            self.host_bytes = self.host_bytes.saturating_sub(entry.stored_bytes);
+            if let LayerBacking::PinnedHost(host) = &mut entry.backing {
+                host.payload.as_mut_slice().copy_from_slice(packed_bytes);
+                host.layout = layout;
+            }
+            entry.k_desc = k_desc.clone();
+            entry.v_desc = v_desc.clone();
+            entry.storage_dtype = self.config.storage_dtype;
+            entry.scale_granularity = self.config.scale_granularity;
+            entry.seq_axis = self.config.seq_axis;
+            entry.stored_bytes = layout.total_bytes as u64;
+            entry.logical_bytes = logical_bytes;
+            entry.write_seq = write_seq;
+            return Ok(Some(entry));
+        }
+
         if let Some(payload) = self.try_alloc_host_payload_from_packed(ctx, packed_bytes)? {
             return Ok(Some(LayerEntry {
                 k_desc: k_desc.clone(),
@@ -5836,6 +6026,65 @@ mod tests {
         expected_v.extend_from_slice(&v2_vals);
         assert_eq!(read_bf16_f32(&store, &k_out), expected_k);
         assert_eq!(read_bf16_f32(&store, &v_out), expected_v);
+
+        kv.release_all(&mut store);
+        store.release_tensor(&k1).unwrap();
+        store.release_tensor(&v1).unwrap();
+        store.release_tensor(&k2).unwrap();
+        store.release_tensor(&v2).unwrap();
+        store.release_tensor(&k_out).unwrap();
+        store.release_tensor(&v_out).unwrap();
+    }
+
+    #[test]
+    fn host_tier_same_size_overwrite_reuses_existing_buffer_in_place_under_exact_fit_budget() {
+        // Exact-fit pinned host budget: enough for ONE [1, 8, 2, 8] BF16 layer (512 B) with 0 B
+        // headroom left. Mid-loop refresh overwrite MUST reuse the existing allocation in-place
+        // (identical pointer, zero realloc, exact updated payload, exact host_bytes accounting).
+        let host_budget = varena::PinnedHostBudget::with_limit(512);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, host_budget);
+        let cfg = KvCacheConfig::new(1)
+            .with_storage_dtype(KvStorageDType::Bf16)
+            .with_policy(KvResidencyPolicy::ForceHost);
+        let mut kv = TieredKvStore::new(cfg).unwrap();
+
+        let (k1, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 11, 1.0);
+        let (v1, _) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 12, 1.0);
+        let (k2, k2_vals) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 21, 1.0);
+        let (v2, v2_vals) = make_tensor_bf16(&mut store, &[1, 8, 2, 8], 22, 1.0);
+
+        assert_eq!(
+            kv.write_layer(&mut KvExecContext::cpu(&mut store), 0, &k1, &v1)
+                .unwrap(),
+            KvTier::PinnedHost
+        );
+        let ptr_before = match &kv.layers[0].as_ref().unwrap().backing {
+            LayerBacking::PinnedHost(h) => h.payload.as_slice().as_ptr() as usize,
+            _ => panic!("expected PinnedHost"),
+        };
+        assert_eq!(kv.stats().host_bytes, 512);
+        assert_eq!(store.host_ram_budget().remaining_bytes(), 0);
+
+        // Overwrite with new values of identical size -> MUST reuse buffer in-place!
+        assert_eq!(
+            kv.write_layer(&mut KvExecContext::cpu(&mut store), 0, &k2, &v2)
+                .unwrap(),
+            KvTier::PinnedHost
+        );
+        let ptr_after = match &kv.layers[0].as_ref().unwrap().backing {
+            LayerBacking::PinnedHost(h) => h.payload.as_slice().as_ptr() as usize,
+            _ => panic!("expected PinnedHost"),
+        };
+        assert_eq!(
+            ptr_before, ptr_after,
+            "same-size Tier 1 refresh must reuse the existing host buffer in-place"
+        );
+        assert_eq!(kv.stats().host_bytes, 512);
+        let (k_out, v_out) = kv
+            .read_layer(&mut KvExecContext::cpu(&mut store), 0)
+            .unwrap();
+        assert_eq!(read_bf16_f32(&store, &k_out), k2_vals);
+        assert_eq!(read_bf16_f32(&store, &v_out), v2_vals);
 
         kv.release_all(&mut store);
         store.release_tensor(&k1).unwrap();

@@ -4,7 +4,7 @@ import type { NavigateFunction } from "react-router-dom"
 import { saveViewport } from "../../app/view"
 import type { Board } from "../board/Board"
 import type { Viewport } from "../board/Camera"
-import { type CanvasStore, placingOf } from "../CanvasStore"
+import type { CanvasStore } from "../CanvasStore"
 import { focusedAssetPath } from "../focusedRename"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, HEAD, shownOf, takingOf } from "../shown"
@@ -355,7 +355,7 @@ export function useFocusCameraController({
       closingAddress.current = null
       if (store.inPlace?.name === name) return
       const view = store.get(name)
-      if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
+      if (!view?.asset || view.ui.draftName !== undefined) return
       const hasTravel = !options?.immediate && Boolean(store.poseOf(name))
       dispatch({
         type: "enter_focus",
@@ -372,7 +372,7 @@ export function useFocusCameraController({
   const openHere = useCallback(
     (name: string) => {
       const view = store.get(name)
-      if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
+      if (!view?.asset || view.ui.draftName !== undefined) return
       writeHere(name)
       navigate(to(focusedAssetPath(name)))
     },

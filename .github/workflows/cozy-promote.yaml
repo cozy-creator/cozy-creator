@@ -1,7 +1,7 @@
 name: cozy-promote
 # A cozy candidate (cozy-publish.yaml) is a GitHub prerelease, which `cozy update`, the tensorhub.com installer and
 # Homebrew don't follow. Once journeys.yaml (and optional cozy-eval) runs pass on a trusted branch, verify checks every
-# run ID, confirms canonical receipt.json files bind complete unfiltered cell coverage (J1–J7b + UI-1–UI-5) to the
+# run ID, confirms canonical receipt.json files bind complete unfiltered cell coverage (J1–J8 + UI-1–UI-5) to the
 # EXACT candidate release binary SHA-256 and release commit SHA, verifies cozy.rb against SHA256SUMS, and promote
 # (behind the `promote` approval environment) makes it Latest and updates Homebrew's formula (xs-249, xs-275, xs-278).
 #   gh workflow run cozy-promote.yaml -R cozy-creator/cozy-creator -f tag=v0.29.0 -f journey_runs=<journeys.yaml run id(s)> [-f eval_runs=<cozy-eval run id(s)>]
@@ -253,8 +253,8 @@ jobs:
           [ "$bench_judges_verified" -gt 0 ] || { echo "::error::No verified bench-judge.json warm-perf reports found"; exit 1; }
           [ "$ledger_files_verified" -gt 0 ] || { echo "::error::No verified benchmark ledger.jsonl files found"; exit 1; }
 
-          # 4. Require COMPLETE cell coverage across J1–J7b AND UI-1–UI-5 before promotion!
-          required_cells=(J1 J2 J3 J4 J5 J6a J6b J7a J7b UI-1 UI-2 UI-3 UI-4 UI-5)
+          # 4. Require COMPLETE cell coverage across J1–J8 AND UI-1–UI-5 before promotion!
+          required_cells=(J1 J2 J3 J4 J5 J6a J6b J7a J7b J8 UI-1 UI-2 UI-3 UI-4 UI-5)
           missing_cells=()
           for cell in "${required_cells[@]}"; do
             if [ -z "${verified_cells[$cell]:-}" ]; then

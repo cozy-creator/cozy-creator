@@ -1392,9 +1392,7 @@ impl Machines {
                 prewarm_paused: false,
             });
         }
-        self.lists.clear_machine(&row.name);
-        let _ = link.upcoming(&v1::Upcoming { jobs: vec![] }).await;
-        let _ = link.prepare(&v1::Prepare { items: vec![] }).await;
+        self.lists.empty_machine(&row.name, &link).await;
         let evicted = link.evict().await.map_err(|e| refusal(&row.name, e))?;
         if let Ok(frame) = link.status().await {
             self.observe(&row.name, frame);
@@ -1555,6 +1553,7 @@ impl Machines {
         for name in self.lock_scopes(resolved, timeout).await {
             if let Some((_, _, task)) = lock(&self.watching).remove(&name) {
                 task.abort();
+                self.lists.unfollowed(&name);
             }
             if let Ok(Some(row)) = self.store().machine(&name) {
                 self.watch(&row);
@@ -2177,6 +2176,7 @@ impl Machines {
             last.insert(row.name.as_str(), self.calcifer.cut_link(&row.name));
             if let Some((_, _, task)) = lock(&self.watching).remove(&row.name) {
                 task.abort();
+                self.lists.unfollowed(&row.name);
             }
         }
         // Read after the cut.
@@ -2228,6 +2228,7 @@ impl Machines {
             if !closing {
                 let streamed = self.status_frames(&name, &mut pause).await;
                 self.stream_closed(&name);
+                self.lists.unfollowed(&name);
                 let error = match streamed {
                     Ok(()) if kind == MachineKind::Local => {
                         let me = self.clone();
@@ -2835,7 +2836,13 @@ impl Machines {
                 self.rent_for(&run, run.wants.strip_prefix("new:").unwrap_or_default());
                 continue;
             }
-            let set = Box::pin(crate::project::queue_set(&api, &run)).await;
+            let set = match crate::project::queue_set(&api, &run) {
+                Ok(set) => set,
+                Err(e) => {
+                    self.calcifer.waiting(&run.id, format!("waiting for its project's machines: {}", e.message));
+                    continue;
+                }
+            };
             let placed = match run.kind {
                 wire::Kind::Call => Box::pin(crate::project::queued_on(&api, &set, &run)).await.map(|offer| (offer.machine.clone(), Some(offer), None)),
                 _ => match Box::pin(crate::placement::takes(&api, &set, &[], None)).await {

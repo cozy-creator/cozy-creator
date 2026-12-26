@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use strassen::adapter::InferenceProfile;
 use strassen::prelude::{
-    KvResidencyPolicy, KvStorageDType, PcrgPruneConfig, prune_static_video_tokens,
+    KvResidencyPolicy, KvStorageDType, PcrgPruneConfig, prune_static_video_tokens_2d,
 };
 use strassen_media::fit::{
     cap_reference_video_size, clamp_aspect_dims, sample_uniform_video_frames,
@@ -64,18 +64,11 @@ pub struct H3CondOptConfig {
 impl Default for H3CondOptConfig {
     fn default() -> Self {
         Self {
-            pcrg: Some(PcrgPruneConfig {
-                anchor_every_frames: 8,
-                l2_rel_threshold: 0.08,
-                min_keep_ratio: 0.25,
-                max_keep_ratio: 0.40,
-                preserve_first_frame: true,
-                preserve_last_frame: false,
-            }),
+            pcrg: None,
             kv_cache_enabled: true,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
             kv_policy: KvResidencyPolicy::Auto,
-            kv_refresh_step: None,
+            kv_refresh_step: Some(4),
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
             kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
         }
@@ -96,44 +89,96 @@ impl H3CondOptConfig {
         }
     }
 
-    /// Derive the default conditioning optimization policy for an [`InferenceProfile`]:
+    /// Derive the default conditioning optimization policy for an [`InferenceProfile`] (`cr-623`):
     /// - `Exact`: disabled (exact unpruned/uncached baseline control)
-    /// - `Quality`: conservative PCRG (`l2_rel_threshold = 0.05`, `min_keep_ratio = 0.35`,
-    ///   `max_keep_ratio = 0.55`, `preserve_last_frame = true`) + FP8 `KvCache` with 1 mid-loop
-    ///   refresh at `sol_dense_steps`
-    /// - `Fast` / `Aggressive`: default PCRG (`0.08` / `min 0.25` / `max 0.40`, >=60% pruning) +
-    ///   FP8 `KvCache` with 0 refreshes
+    /// - `Quality` (`quality=full`, Dense attention — NO Sol): conservative self-calibrating
+    ///   2D `8×8` tile-coherent PCRG (`anchor_every_frames = 6`, `l2_rel_threshold = 0.05`,
+    ///   `auto_noise_floor_multiplier = 1.35`, `max_auto_threshold = 0.42`,
+    ///   `min_keep_ratio = 0.35`, `max_keep_ratio = 1.0`, `spatial_detail_sensitivity = 4.0`,
+    ///   `spatial_flat_floor = 0.06`, `tile_size = 8`, `preserve_last_frame = true`) + FP8
+    ///   `KvCache` with 1 mid-loop refresh at `sol_dense_steps`
+    /// - `Fast` (`quality=standard`, `Int8Mma + Sol 4+4`): `pcrg: None` (zero token dropping under
+    ///   Sol block-sparse attention so stationary untouched-cast textures stay 10/10 exact) + FP8
+    ///   `KvCache` with 1 mid-loop refresh at `sol_dense_steps`
+    /// - `Aggressive` (`quality=fast`, explicit max-speed opt-in): `8×8` tile-coherent PCRG
+    ///   (`l2_rel_threshold = 0.08`, `auto_noise_floor_multiplier = 1.90`,
+    ///   `max_auto_threshold = 0.65`, `min_keep_ratio = 0.20`, `max_keep_ratio = 0.65`,
+    ///   `spatial_detail_sensitivity = 1.5`, `spatial_flat_floor = 0.10`, `tile_size = 8`,
+    ///   `preserve_last_frame = false`) + FP8 `KvCache` with 0 refreshes
     pub fn for_profile(profile: InferenceProfile, sol_dense_steps: usize) -> Self {
+        let refresh = (sol_dense_steps > 0).then_some(sol_dense_steps);
         match profile {
             InferenceProfile::Exact => Self::disabled(),
             InferenceProfile::Quality => Self {
                 pcrg: Some(PcrgPruneConfig {
-                    anchor_every_frames: 8,
+                    anchor_every_frames: 6,
                     l2_rel_threshold: 0.05,
                     min_keep_ratio: 0.35,
-                    max_keep_ratio: 0.55,
+                    max_keep_ratio: 1.0,
                     preserve_first_frame: true,
                     preserve_last_frame: true,
+                    spatial_detail_sensitivity: 4.0,
+                    spatial_flat_floor: 0.06,
+                    auto_noise_floor_multiplier: 1.35,
+                    max_auto_threshold: 0.42,
+                    tile_size: 8,
                 }),
-                kv_cache_enabled: true,
-                kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_refresh_step: (sol_dense_steps > 0).then_some(sol_dense_steps),
-                kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
+                kv_refresh_step: refresh,
+                ..Self::default()
             },
-            _ => Self::default(),
+            InferenceProfile::Aggressive => Self {
+                pcrg: Some(PcrgPruneConfig {
+                    anchor_every_frames: 8,
+                    l2_rel_threshold: 0.08,
+                    min_keep_ratio: 0.20,
+                    max_keep_ratio: 0.65,
+                    preserve_first_frame: true,
+                    preserve_last_frame: false,
+                    spatial_detail_sensitivity: 1.5,
+                    spatial_flat_floor: 0.10,
+                    auto_noise_floor_multiplier: 1.90,
+                    max_auto_threshold: 0.65,
+                    tile_size: 8,
+                }),
+                kv_refresh_step: None,
+                ..Self::default()
+            },
+            // `InferenceProfile::Fast` (`quality=standard`, Sol 4+4) and any future non-exhaustive profiles:
+            // disable PCRG under Sol so stationary untouched-cast textures stay 10/10 exact.
+            _ => Self {
+                pcrg: None,
+                kv_refresh_step: refresh,
+                ..Self::default()
+            },
         }
     }
 }
 
 /// Summary of PCRG static-patch pruning applied to conditioning video latents in [`Ref2VaPackedPlan`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct H3PcrgSummary {
     pub videos_pruned: usize,
     pub total_video_tokens: usize,
     pub kept_video_tokens: usize,
     pub pruned_video_tokens: usize,
+    /// Token-weighted mean local 4-neighbor spatial gradient energy across pruned videos (`cr-623`).
+    #[serde(default)]
+    pub mean_spatial_energy: f32,
+    /// Token-weighted clip-adaptive 30th-percentile spatial gradient baseline (`p30(g)`).
+    #[serde(default)]
+    pub spatial_floor_p30: f32,
+    /// Token-weighted 15th-percentile frame-to-frame temporal noise floor (`p15`).
+    #[serde(default)]
+    pub temporal_noise_p15: f32,
+    /// Token-weighted effective base temporal threshold used after auto-calibration.
+    #[serde(default)]
+    pub effective_threshold: f32,
+    /// Token-weighted median (`p50`) frame-to-frame temporal relative-L2 delta.
+    #[serde(default)]
+    pub delta_p50: f32,
+    /// Token-weighted 75th-percentile (`p75`) frame-to-frame temporal relative-L2 delta.
+    #[serde(default)]
+    pub delta_p75: f32,
 }
 
 impl H3PcrgSummary {
@@ -1137,38 +1182,87 @@ impl Ref2VaPackedPlan {
                 self.token_tags.len()
             )));
         }
-        let mut new_pos = vec![0usize; keep.len()];
-        let mut cursor = 0usize;
-        for (old_idx, &k) in keep.iter().enumerate() {
-            new_pos[old_idx] = cursor;
-            if k {
-                cursor += 1;
+        let ordered: Vec<usize> = keep
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &k)| k.then_some(i))
+            .collect();
+        self.select_and_reorder_rows(&ordered)
+    }
+
+    /// Compact and/or reorder the packed sequence to the exact sequence of unique old packed row
+    /// indices `ordered_packed_indices`, preserving 1-to-1 correspondence across `video_indices`,
+    /// `video_latents`, `audio_indices`, `audio_latents`, `text_indices`, `position_ids`,
+    /// `token_tags`, `row_timestep_plan`, `protected_prefix`, and `num_condition_video_rows`.
+    ///
+    /// Kept unprotected conditioning video rows (`old_packed >= old_prefix`) are reordered inside
+    /// `video_indices` and `video_latents` to match their ascending new packed order so `runner.rs`
+    /// coalesces tile-major `U` into a single contiguous `H3StaticRun::CondVideo` slice (`cr-623`).
+    pub fn select_and_reorder_rows(&mut self, ordered_packed_indices: &[usize]) -> Result<()> {
+        let old_total = self.token_tags.len();
+        let mut new_pos: Vec<Option<usize>> = vec![None; old_total];
+        for (new_idx, &old_idx) in ordered_packed_indices.iter().enumerate() {
+            if old_idx >= old_total || new_pos[old_idx].is_some() {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "select_and_reorder_rows index {old_idx} is out of bounds or duplicated (total_tokens={old_total})"
+                )));
             }
+            new_pos[old_idx] = Some(new_idx);
         }
+
         let old_prefix = self.protected_prefix();
         let old_cond_v = self.num_condition_video_rows;
         let dropped_unprotected_cond_v = self.video_indices[..old_cond_v]
             .iter()
-            .filter(|&&idx| idx >= old_prefix && !keep[idx])
+            .filter(|&&idx| idx >= old_prefix && new_pos[idx].is_none())
             .count();
 
-        let video_kept: Vec<bool> = self.video_indices.iter().map(|&i| keep[i]).collect();
-        let audio_kept: Vec<bool> = self.audio_indices.iter().map(|&i| keep[i]).collect();
-        let text_kept: Vec<bool> = self.text_indices.iter().map(|&i| keep[i]).collect();
+        // Partition kept condition video slots into protected (kept in original logical order) and
+        // unprotected (sorted by ascending `new_packed_idx` so tile-major `U` coalesces into one
+        // contiguous `CondVideo` run while keeping `video_indices` and `video_latents` 1-to-1).
+        let mut kept_unprot_cond_v: Vec<(usize, usize)> = Vec::new();
+        for (old_slot, &old_p) in self.video_indices[..old_cond_v].iter().enumerate() {
+            if let Some(np) = new_pos[old_p]
+                && old_p >= old_prefix
+            {
+                kept_unprot_cond_v.push((np, old_slot));
+            }
+        }
+        kept_unprot_cond_v.sort_unstable_by_key(|&(np, _)| np);
+        let mut unprot_iter = kept_unprot_cond_v.into_iter();
 
-        self.num_condition_video_rows = video_kept[..old_cond_v]
-            .iter()
-            .filter(|&&k| k)
-            .count();
+        let mut new_video_indices = Vec::with_capacity(self.video_indices.len());
+        let mut new_video_old_slots = Vec::with_capacity(self.video_indices.len());
+        for (old_slot, &old_p) in self.video_indices[..old_cond_v].iter().enumerate() {
+            if let Some(np) = new_pos[old_p] {
+                if old_p < old_prefix {
+                    new_video_indices.push(np);
+                    new_video_old_slots.push(old_slot);
+                } else {
+                    let (sorted_np, sorted_old_slot) =
+                        unprot_iter.next().expect("unprotected slot count matches");
+                    new_video_indices.push(sorted_np);
+                    new_video_old_slots.push(sorted_old_slot);
+                }
+            }
+        }
+        let new_cond_v = new_video_indices.len();
+        for (offset, &old_p) in self.video_indices[old_cond_v..].iter().enumerate() {
+            if let Some(np) = new_pos[old_p] {
+                new_video_indices.push(np);
+                new_video_old_slots.push(old_cond_v + offset);
+            }
+        }
+
+        let audio_kept: Vec<bool> = self.audio_indices.iter().map(|&i| new_pos[i].is_some()).collect();
+        let text_kept: Vec<bool> = self.text_indices.iter().map(|&i| new_pos[i].is_some()).collect();
+
+        self.num_condition_video_rows = new_cond_v;
         self.num_condition_audio_rows = audio_kept[..self.num_condition_audio_rows]
             .iter()
             .filter(|&&k| k)
             .count();
-        // Every unprotected condition video row sits at packed index `>= old_prefix` and contributes
-        // 1 to the sum `carried_video_rows + guide_video_rows + ref_video_rows`, which is used
-        // solely as a combined subtraction inside `protected_prefix()`. Decrementing the dropped
-        // unprotected count across these counters preserves `protected_prefix()` exactly across
-        // mixed unprotected categories (e.g. PCRG pruning of guide/ref/carried rows).
+
         if dropped_unprotected_cond_v > 0 {
             let mut rem = dropped_unprotected_cond_v;
             for counter in [
@@ -1182,47 +1276,47 @@ impl Ref2VaPackedPlan {
             }
         }
 
+        if !self.video_latents.is_empty() {
+            let mut gathered = Vec::with_capacity(new_video_old_slots.len() * self.video_patch_dim);
+            for &old_slot in &new_video_old_slots {
+                let start = old_slot * self.video_patch_dim;
+                gathered.extend_from_slice(&self.video_latents[start..start + self.video_patch_dim]);
+            }
+            self.video_latents = gathered;
+        }
+        self.video_indices = new_video_indices;
+
         let remap = |indices: &[usize], kept: &[bool]| -> Vec<usize> {
             indices
                 .iter()
                 .zip(kept.iter())
-                .filter_map(|(&old, &k)| k.then_some(new_pos[old]))
+                .filter_map(|(&old, &k)| k.then(|| new_pos[old].expect("kept row has new_pos")))
                 .collect()
         };
-        self.video_indices = remap(&self.video_indices, &video_kept);
         self.audio_indices = remap(&self.audio_indices, &audio_kept);
         self.text_indices = remap(&self.text_indices, &text_kept);
 
-        self.position_ids = self
-            .position_ids
+        if !self.audio_latents.is_empty() {
+            self.audio_latents = filter_packed_rows(
+                &self.audio_latents,
+                &audio_kept,
+                self.audio_in_channels,
+                self.audio_indices.len(),
+            );
+        }
+
+        self.position_ids = ordered_packed_indices
             .iter()
-            .zip(keep.iter())
-            .filter_map(|(&p, &k)| k.then_some(p))
+            .map(|&old| self.position_ids[old])
             .collect();
-        self.token_tags = self
-            .token_tags
+        self.token_tags = ordered_packed_indices
             .iter()
-            .zip(keep.iter())
-            .filter_map(|(&t, &k)| k.then_some(t))
+            .map(|&old| self.token_tags[old])
             .collect();
-        self.video_latents = filter_packed_rows(
-            &self.video_latents,
-            &video_kept,
-            self.video_patch_dim,
-            self.video_indices.len(),
-        );
-        self.audio_latents = filter_packed_rows(
-            &self.audio_latents,
-            &audio_kept,
-            self.audio_in_channels,
-            self.audio_indices.len(),
-        );
         for step in &mut self.row_timestep_plan {
-            step.timestep_indices = step
-                .timestep_indices
+            step.timestep_indices = ordered_packed_indices
                 .iter()
-                .zip(keep.iter())
-                .filter_map(|(&ti, &k)| k.then_some(ti))
+                .map(|&old| step.timestep_indices[old])
                 .collect();
         }
         Ok(())
@@ -1351,7 +1445,7 @@ impl Ref2VaPackedPlan {
     /// Apply modular PCRG static-patch pruning (`strassen::diffusion::pcrg`) orthogonally to clean
     /// conditioning video latents for BOTH Alissonerdx (`guide_video`) AND Akatz
     /// (`RefKind::Video` with `is_public == true`, i.e. `<Video 1>`..`<Video k>`), compacting the
-    /// packed sequence via [`Self::select_rows`] while preserving exact 3D RoPE `position_ids`,
+    /// packed sequence via [`Self::select_and_reorder_rows`] while preserving exact 3D RoPE `position_ids`,
     /// `token_tags`, `video_indices`, `audio_indices`, and `protected_prefix()` (`cr-577` / `cr-578`).
     ///
     /// Never prunes target latents, text, keyframe anchors, reference images, carried continuation
@@ -1386,7 +1480,8 @@ impl Ref2VaPackedPlan {
         struct PruneTarget<'a> {
             logical_offset: usize,
             frames: usize,
-            patches_per_frame: usize,
+            frame_height: usize,
+            frame_width: usize,
             channels: usize,
             height: usize,
             width: usize,
@@ -1408,7 +1503,9 @@ impl Ref2VaPackedPlan {
                     g.shape, self.patch_size, self.video_patch_dim
                 )));
             }
-            let per_frame = (lh / patch_h as usize) * (lw / patch_w as usize);
+            let frame_height = lh / patch_h as usize;
+            let frame_width = lw / patch_w as usize;
+            let per_frame = frame_height * frame_width;
             if f * per_frame != guide_rows {
                 return Err(MinimaxH3Error::Geometry(format!(
                     "guide clean latent rows ({}) != guide_rows ({guide_rows})",
@@ -1419,7 +1516,8 @@ impl Ref2VaPackedPlan {
                 targets.push(PruneTarget {
                     logical_offset: anchor_rows,
                     frames: f,
-                    patches_per_frame: per_frame,
+                    frame_height,
+                    frame_width,
                     channels: c,
                     height: lh,
                     width: lw,
@@ -1444,7 +1542,9 @@ impl Ref2VaPackedPlan {
             })?;
             vis_idx += 1;
 
-            let per_frame = ((lh / patch_h) as usize) * ((lw / patch_w) as usize);
+            let frame_height = (lh / patch_h) as usize;
+            let frame_width = (lw / patch_w) as usize;
+            let per_frame = frame_height * frame_width;
             let total_rows = (tf as usize) * per_frame;
             if offset + total_rows > self.num_condition_video_rows {
                 return Err(MinimaxH3Error::Geometry(
@@ -1458,6 +1558,8 @@ impl Ref2VaPackedPlan {
                     || f != tf as usize
                     || vh != lh as usize
                     || vw != lw as usize
+                    || !vh.is_multiple_of(patch_h as usize)
+                    || !vw.is_multiple_of(patch_w as usize)
                 {
                     return Err(MinimaxH3Error::Geometry(format!(
                         "reference video clean latent shape {:?} disagrees with layout [{tf}, {lh}, {lw}]",
@@ -1467,7 +1569,8 @@ impl Ref2VaPackedPlan {
                 targets.push(PruneTarget {
                     logical_offset: offset,
                     frames: f,
-                    patches_per_frame: per_frame,
+                    frame_height: vh / patch_h as usize,
+                    frame_width: vw / patch_w as usize,
                     channels: c,
                     height: vh,
                     width: vw,
@@ -1488,33 +1591,96 @@ impl Ref2VaPackedPlan {
             return Ok(H3PcrgSummary::default());
         }
 
-        let mut keep_packed = vec![true; self.total_tokens()];
+        let old_total = self.total_tokens();
         let mut summary = H3PcrgSummary::default();
+        let mut weighted_spatial_energy_sum = 0.0_f64;
+        let mut weighted_spatial_p30_sum = 0.0_f64;
+        let mut weighted_temporal_p15_sum = 0.0_f64;
+        let mut weighted_eff_thresh_sum = 0.0_f64;
+        let mut weighted_delta_p50_sum = 0.0_f64;
+        let mut weighted_delta_p75_sum = 0.0_f64;
+
+        // Per-target replacement span `(packed_start, packed_len, ordered_kept_packed_indices)`.
+        let mut span_replacements: Vec<(usize, usize, Vec<usize>)> =
+            Vec::with_capacity(targets.len());
         for t in targets {
             let clean_packed =
                 patchify_video_latents(t.clean_data, t.channels, t.frames, t.height, t.width)?;
-            let res = prune_static_video_tokens(
+            let res = prune_static_video_tokens_2d(
                 &clean_packed,
                 t.frames,
-                t.patches_per_frame,
+                t.frame_height,
+                t.frame_width,
                 self.video_patch_dim,
                 None,
                 cfg,
             )?;
+            let w_tok = res.total_tokens as f64;
             summary.videos_pruned += 1;
             summary.total_video_tokens += res.total_tokens;
             summary.kept_video_tokens += res.kept_tokens;
             summary.pruned_video_tokens += res.pruned_tokens;
-            for (local_idx, &keep) in res.keep_mask.iter().enumerate() {
-                if !keep {
-                    let packed_idx = self.video_indices[t.logical_offset + local_idx];
-                    keep_packed[packed_idx] = false;
-                }
+            weighted_spatial_energy_sum += f64::from(res.mean_spatial_energy) * w_tok;
+            weighted_spatial_p30_sum += f64::from(res.spatial_floor_p30) * w_tok;
+            weighted_temporal_p15_sum += f64::from(res.temporal_noise_p15) * w_tok;
+            weighted_eff_thresh_sum += f64::from(res.effective_threshold) * w_tok;
+            weighted_delta_p50_sum += f64::from(res.delta_p50) * w_tok;
+            weighted_delta_p75_sum += f64::from(res.delta_p75) * w_tok;
+
+            let span_slice = &self.video_indices[t.logical_offset..t.logical_offset + res.total_tokens];
+            let span_start = span_slice[0];
+            if !span_slice
+                .iter()
+                .enumerate()
+                .all(|(i, &p)| p == span_start + i)
+            {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "PCRG target video at logical_offset={} is not contiguous in packed order",
+                    t.logical_offset
+                )));
             }
+            let ordered_packed: Vec<usize> = res
+                .kept_indices_ordered()
+                .into_iter()
+                .map(|local_idx| self.video_indices[t.logical_offset + local_idx])
+                .collect();
+            span_replacements.push((span_start, res.total_tokens, ordered_packed));
+        }
+        if summary.total_video_tokens > 0 {
+            let denom = summary.total_video_tokens as f64;
+            summary.mean_spatial_energy = (weighted_spatial_energy_sum / denom) as f32;
+            summary.spatial_floor_p30 = (weighted_spatial_p30_sum / denom) as f32;
+            summary.temporal_noise_p15 = (weighted_temporal_p15_sum / denom) as f32;
+            summary.effective_threshold = (weighted_eff_thresh_sum / denom) as f32;
+            summary.delta_p50 = (weighted_delta_p50_sum / denom) as f32;
+            summary.delta_p75 = (weighted_delta_p75_sum / denom) as f32;
         }
 
-        if summary.pruned_video_tokens > 0 {
-            self.select_rows(&keep_packed)?;
+        // Preserve `[0..protected_prefix)`, emit each pruned video's retained rows in
+        // `kept_indices_ordered()` (tile-major 8x8 order even when `pruned == 0` to sharpen Sol
+        // block-mean keys), and preserve target video/audio/carried rows in exact order.
+        span_replacements.sort_unstable_by_key(|&(start, _, _)| start);
+        let mut ordered_packed_indices = Vec::with_capacity(old_total);
+        let mut cursor = 0usize;
+        for (span_start, span_len, replacement) in span_replacements {
+            if span_start < cursor {
+                return Err(MinimaxH3Error::Geometry(
+                    "overlapping PCRG video spans in packed sequence".into(),
+                ));
+            }
+            ordered_packed_indices.extend(cursor..span_start);
+            ordered_packed_indices.extend(replacement);
+            cursor = span_start + span_len;
+        }
+        ordered_packed_indices.extend(cursor..old_total);
+
+        let changed = ordered_packed_indices.len() != old_total
+            || ordered_packed_indices
+                .iter()
+                .enumerate()
+                .any(|(i, &p)| i != p);
+        if changed {
+            self.select_and_reorder_rows(&ordered_packed_indices)?;
         }
         Ok(summary)
     }
@@ -2350,5 +2516,197 @@ mod tests {
         assert!((locked_t - akatz_target_t).abs() < 1e-9);
         assert!(ref_vid_aud_t < akatz_target_t);
         assert!(plan_b.audio_indices.iter().all(|&i| i < plan_b.protected_prefix()));
+    }
+
+    #[test]
+    fn cond_opt_for_profile_enforces_cr623_adaptive_pcrg_and_kv_refresh_invariants() {
+        let exact = H3CondOptConfig::for_profile(InferenceProfile::Exact, 4);
+        assert_eq!(exact, H3CondOptConfig::disabled());
+        assert!(exact.pcrg.is_none());
+        assert!(!exact.kv_cache_enabled);
+        assert_eq!(exact.kv_refresh_step, None);
+
+        let quality = H3CondOptConfig::for_profile(InferenceProfile::Quality, 4);
+        let q_pcrg = quality.pcrg.as_ref().expect("Quality must enable adaptive PCRG");
+        assert_eq!(q_pcrg.anchor_every_frames, 6);
+        assert!((q_pcrg.l2_rel_threshold - 0.05).abs() < 1e-6);
+        assert!((q_pcrg.auto_noise_floor_multiplier - 1.35).abs() < 1e-6);
+        assert!((q_pcrg.max_auto_threshold - 0.42).abs() < 1e-6);
+        assert!((q_pcrg.min_keep_ratio - 0.35).abs() < 1e-6);
+        assert_eq!(q_pcrg.max_keep_ratio, 1.0);
+        assert!(q_pcrg.preserve_first_frame && q_pcrg.preserve_last_frame);
+        assert!((q_pcrg.spatial_detail_sensitivity - 4.0).abs() < 1e-6);
+        assert!((q_pcrg.spatial_flat_floor - 0.06).abs() < 1e-6);
+        assert_eq!(q_pcrg.tile_size, 8);
+        assert!(quality.kv_cache_enabled);
+        assert_eq!(quality.kv_refresh_step, Some(4));
+
+        // Fast (`quality=standard`, Sol 4+4) & Default: ZERO PCRG token dropping under Sol +
+        // FP8 KvCache with 1 mid-loop refresh at `sol_dense_steps`.
+        let fast = H3CondOptConfig::for_profile(InferenceProfile::Fast, 4);
+        assert_eq!(fast, H3CondOptConfig::default());
+        assert!(fast.pcrg.is_none());
+        assert!(fast.kv_cache_enabled);
+        assert_eq!(fast.kv_policy, KvResidencyPolicy::Auto);
+        assert_eq!(fast.kv_min_vram_bytes, H3_DEFAULT_KV_MIN_VRAM_BYTES);
+        assert_eq!(fast.kv_refresh_step, Some(4));
+        assert_eq!(
+            H3CondOptConfig::for_profile(InferenceProfile::Fast, 0).kv_refresh_step,
+            None
+        );
+
+        let aggressive = H3CondOptConfig::for_profile(InferenceProfile::Aggressive, 2);
+        let a_pcrg = aggressive.pcrg.as_ref().expect("Aggressive must enable PCRG");
+        assert!((a_pcrg.l2_rel_threshold - 0.08).abs() < 1e-6);
+        assert!((a_pcrg.auto_noise_floor_multiplier - 1.90).abs() < 1e-6);
+        assert!((a_pcrg.max_auto_threshold - 0.65).abs() < 1e-6);
+        assert!((a_pcrg.min_keep_ratio - 0.20).abs() < 1e-6);
+        assert!((a_pcrg.max_keep_ratio - 0.65).abs() < 1e-6);
+        assert!((a_pcrg.spatial_detail_sensitivity - 1.5).abs() < 1e-6);
+        assert!((a_pcrg.spatial_flat_floor - 0.10).abs() < 1e-6);
+        assert_eq!(a_pcrg.tile_size, 8);
+        assert!(!a_pcrg.preserve_last_frame);
+        assert!(aggressive.kv_cache_enabled);
+        assert_eq!(aggressive.kv_refresh_step, None);
+    }
+
+    #[test]
+    fn apply_pcrg_pruning_plumbs_2d_grid_to_keep_textured_regions_and_prune_flat_bg() {
+        let cfg = MinimaxH3Config::ref2va();
+        let patch = [1u32, 2, 2];
+        let v_ch = cfg.in_channels as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+
+        // 16 latent frames on a NON-SQUARE 16x32 latent grid (= 8x16 patched 2D grid, TWO full 8x8
+        // Sol-aligned tiles side-by-side, 128 patches/frame, 2048 tokens) so any transposed
+        // `(height, width)` regression is caught immediately!
+        // Left 8x8 tile (`px < 8`): flat studio wall; right 8x8 tile (`px >= 8`): checkerboard subject.
+        // Identical subtle alternating motion (`delta = 0.025 < base 0.06`) across both halves.
+        let (frames, lh, lw) = (16usize, 16usize, 32usize);
+        let (ph, pw) = (lh / 2, lw / 2);
+        let mut clip_data = vec![0.0_f32; v_ch * frames * lh * lw];
+        let base_norm_detail = (132.0_f32).sqrt();
+        for ch in 0..v_ch {
+            for t in 0..frames {
+                let odd_frame = t % 2 == 1;
+                for r in 0..lh {
+                    let py = r / 2;
+                    for c in 0..lw {
+                        let px = c / 2;
+                        let idx = ((ch * frames + t) * lh + r) * lw + c;
+                        clip_data[idx] = if px < 8 {
+                            match ch {
+                                0 => 10.0,
+                                3 => if odd_frame { 0.25 } else { 0.0 },
+                                _ => 0.0,
+                            }
+                        } else {
+                            let sign = if (py + px).is_multiple_of(2) { 1.0 } else { -1.0 };
+                            match ch {
+                                0 => 10.0,
+                                1 => 4.0 * sign,
+                                2 => -4.0 * sign,
+                                3 => if odd_frame { 0.025 * base_norm_detail } else { 0.0 },
+                                _ => 0.0,
+                            }
+                        };
+                    }
+                }
+            }
+        }
+
+        let refs = vec![RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0)];
+        let mut plan = Ref2VaPackedPlan::build(
+            &vec![H3_TEXT_TAG; 4],
+            &refs,
+            64,
+            64,
+            5,
+            patch,
+            v_dim,
+            a_dim,
+        )
+        .unwrap();
+        let vis = [VisualConditionLatent {
+            shape: [1, v_ch, frames, lh, lw],
+            data: &clip_data,
+        }];
+        let mut rng = DeterministicNormalRng::new(7);
+        pack_ref2va_noised_latents(&mut plan, &mut rng, &vis, &[], None, &[], v_ch).unwrap();
+        plan.unprotect_reference_videos(&refs, 0).unwrap();
+        let prefix_before = plan.protected_prefix();
+        let orig_pos_before = plan.position_ids.clone();
+        let orig_v_latents_before = plan.video_latents.clone();
+        let orig_target_pos: Vec<_> = plan.video_indices[plan.num_condition_video_rows..]
+            .iter()
+            .map(|&p| plan.position_ids[p])
+            .collect();
+        let orig_prefix_pos = plan.position_ids[..prefix_before].to_vec();
+
+        let summary = plan
+            .apply_pcrg_pruning(None, &refs, &vis, 0, 0, &PcrgPruneConfig::adaptive())
+            .unwrap();
+        assert_eq!(summary.videos_pruned, 1);
+        assert_eq!(summary.total_video_tokens, frames * ph * pw);
+        assert!(summary.mean_spatial_energy > 0.40);
+        // Left 8x8 flat tile keeps only anchors {0, 8, 15} (3 * 64 = 192 tokens);
+        // Right 8x8 high-detail tile survives 100% across all 16 frames (16 * 64 = 1024 tokens)
+        // -> total kept = 19 whole 8x8 tiles = 1216 / 2048!
+        // (If `(height, width)` were transposed to 16x8, every 8x8 tile would be 50% textured and
+        // all 2048 tokens would be kept instead.)
+        assert_eq!(summary.kept_video_tokens, 1216);
+        assert_eq!(summary.pruned_video_tokens, 2048 - 1216);
+        assert_eq!(plan.protected_prefix(), prefix_before);
+        assert_eq!(plan.position_ids[..prefix_before], orig_prefix_pos);
+        let new_target_pos: Vec<_> = plan.video_indices[plan.num_condition_video_rows..]
+            .iter()
+            .map(|&p| plan.position_ids[p])
+            .collect();
+        assert_eq!(new_target_pos, orig_target_pos);
+
+        // Verify `U` packs all 19 retained 8x8 tiles contiguously in tile-major order, with
+        // strictly sequential `video_indices` (so `runner.rs` coalesces `U` into 1 CondVideo slice)
+        // and exact 1-to-1 `(position_id, video_latent)` preservation!
+        let u_packed_slice = &plan.video_indices[..plan.num_condition_video_rows];
+        assert_eq!(u_packed_slice.len(), 1216);
+        for (i, &packed_idx) in u_packed_slice.iter().enumerate() {
+            assert_eq!(packed_idx, prefix_before + i, "U must stay contiguous right after protected_prefix");
+        }
+        // Build expected tile-major order of the 19 retained tiles:
+        // frames {0, 8, 15} emit tile (0,0) then (0,1); all other frames emit only tile (0,1).
+        let mut expected_local = Vec::with_capacity(1216);
+        for t in 0..frames {
+            let kept_txs: &[usize] = if matches!(t, 0 | 8 | 15) { &[0, 1] } else { &[1] };
+            for &tx in kept_txs {
+                for ly in 0..8 {
+                    for lx in 0..8 {
+                        expected_local.push(t * (ph * pw) + ly * pw + (tx * 8 + lx));
+                    }
+                }
+            }
+        }
+        assert_eq!(expected_local.len(), 1216);
+        for (new_slot, &orig_local) in expected_local.iter().enumerate() {
+            let new_packed = plan.video_indices[new_slot];
+            let orig_packed = prefix_before + orig_local;
+            assert_eq!(
+                plan.position_ids[new_packed], orig_pos_before[orig_packed],
+                "3D RoPE must match exact tile-major token at slot {new_slot}"
+            );
+            assert_eq!(
+                &plan.video_latents[new_slot * v_dim..(new_slot + 1) * v_dim],
+                &orig_v_latents_before[orig_local * v_dim..(orig_local + 1) * v_dim],
+                "packed video_latents must move 1-to-1 with tile-major video_indices at slot {new_slot}"
+            );
+        }
+        // Every 64-token Sol block inside U shares one single frame timestamp `pos_t`!
+        for chunk in plan.position_ids[prefix_before..prefix_before + 1216].chunks_exact(64) {
+            let t0 = chunk[0][0];
+            assert!(
+                chunk.iter().all(|p| (p[0] - t0).abs() < 1e-12),
+                "every 64-token 8x8 tile in U must belong to a single latent frame"
+            );
+        }
     }
 }

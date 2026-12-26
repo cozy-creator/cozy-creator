@@ -101,6 +101,39 @@ export const chipWords = (name: string, fields?: readonly ToolField[]) => {
 /** The names `<like this>` in `text`, once each, in order. */
 export const mentionsIn = (text: string): string[] => [...new Set(withMentions(text).filter((part) => part.mention).map((part) => part.text.slice(1, -1)))]
 
+/** `value` with each of its mentions as `to` says it. Null leaves it out: with the space before it, its place in a list, its clip. */
+export function mentionsSaid(value: unknown, to: (mention: string) => string | null): unknown {
+  if (typeof value === "string") {
+    let text = ""
+    let left = false
+    for (const part of withMentions(value)) {
+      const said = part.mention ? to(part.text.slice(1, -1)) : part.text
+      if (said === null) {
+        left = true
+        text = text.replace(/ $/, "")
+      } else text += part.mention ? `<${said}>` : left && !text ? said.trimStart() : said
+    }
+    return left && !text ? null : text
+  }
+  const clip = (item: unknown) => (item as { clip?: unknown } | null)?.clip
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => {
+      const said = mentionsSaid(item, to)
+      return (said === null && item !== null) || (clip(item) && clip(said) === null) ? [] : [said]
+    })
+  }
+  if (!value || typeof value !== "object") return value
+  const { raws, rawPins } = value as { raws?: unknown; rawPins?: unknown }
+  return Object.fromEntries(
+    Object.entries(value).map(([field, item]) => {
+      // A Character's photos and their pins are two lists in step.
+      if (field === "rawPins" && Array.isArray(raws) && Array.isArray(rawPins)) return [field, rawPins.filter((_, i) => mentionsSaid(raws[i], to) !== null)]
+      const said = mentionsSaid(item, to)
+      return [field, field === "prompt" && said === null && item !== null ? "" : said]
+    }),
+  )
+}
+
 /** Every text under `value`, where Calcifer finds mentions. */
 export const textsIn = (value: unknown): string[] => (typeof value === "string" ? [value] : typeof value === "object" && value !== null ? Object.values(value).flatMap(textsIn) : [])
 

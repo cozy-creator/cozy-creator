@@ -1,5 +1,5 @@
 import type { Renderer, Text } from "pixi.js"
-import { placingOf, type CanvasStore } from "../CanvasStore"
+import type { CanvasStore } from "../CanvasStore"
 import type { Box } from "../graph"
 import { HEAD } from "../shown"
 import type { Board } from "./Board"
@@ -51,7 +51,7 @@ export function inspection(o: Sources) {
       chips: card.drawn.chips.map((chip) => ({ text: chip.text, missing: chip.struck, struck: chip.struck, ...screen(chip.box, origin, scale)! })),
       controls: card.drawn.controls.map((control) => ({ part: control.part, ...screen(control.box, origin, scale)! })),
       stateDot: screen(card.drawn.dot, origin, scale), unseenDot: screen(card.drawn.unseen, origin, scale), meter: screen(card.drawn.meter, origin, scale), orbit: screen(card.drawn.orbit, origin, scale),
-      parts: Object.fromEntries([...card.drawn.parts].map(([part, box]) => [part, { ...screen(box, origin, scale)!, ...(part === "delete" ? { icon: "trash" } : part === "cancel" && placingOf(held.node!.view) ? { icon: "close" } : {}) }])),
+      parts: Object.fromEntries([...card.drawn.parts].map(([part, box]) => [part, { ...screen(box, origin, scale)!, ...(part === "delete" ? { icon: "trash" } : {}) }])),
       ring: o.scene()?.ringOf(name) ?? null,
       preview: card.previewing, latent: card.latentShown,
       references: card.referencesShown.map((reference) => ({ key: reference.key, ready: reference.ready, ...screen(reference.box, origin, scale)!, ...(reference.sha ? { sha: reference.sha } : {}) })),
@@ -101,7 +101,7 @@ export function inspection(o: Sources) {
       const view = o.store.get(node.data.name)
       const held = o.scene()?.viewOf(node.data.name)
       const hover = o.interaction()?.state().hover
-      return { name: node.data.name, shownName: view ? (placingOf(view) ? o.store.shownName(node.data.name) : view.localName) : node.data.name, selected: Boolean(node.selected), hovered: hover?.name === node.data.name,
+      return { name: node.data.name, shownName: view?.localName ?? node.data.name, selected: Boolean(node.selected), hovered: hover?.name === node.data.name,
         state: held?.show?.state ?? null, progress: held?.show?.progress ?? null, drawn: Boolean(held), ...card(node.data.name)! }
     }),
     pointFor: (name: string, part: Part) => {

@@ -1,14 +1,15 @@
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
 import { fieldsOf } from "./controls"
-import { faceOf, hexOf, makes, makingRun, orbitOf, shownOf, valuesOf, watched, type Orbit, type Shown } from "./shown"
-import { clearWatchOverlay, glimpseOf, isOnItsWay, placingOf, type GlimpseFrame, type NodeRecord } from "./state"
+import { onlyHere, type PageFiles } from "./pageFiles"
+import { faceOf, makes, makingRun, orbitOf, shownOf, valuesOf, watched, type Orbit, type Shown } from "./shown"
+import { clearWatchOverlay, glimpseOf, isOnItsWay, type GlimpseFrame, type NodeRecord } from "./state"
 import { lineOf } from "./text"
 
 export { orbitOf as readOrbitMeta, type Orbit as OrbitMeta }
 
-/** What a click plays: a file here over Range, or from the machine that has it or is still making it. */
-export type Source = { readonly path: string } | { readonly run: number; readonly output: string }
+/** What a click plays: a file here over Range, one the page has itself, or from the machine that has it or is still making it. */
+export type Source = { readonly path: string } | { readonly url: string } | { readonly run: number; readonly output: string }
 
 /** Active playable media kinds handled by `Player`. */
 export type MediaField = "video" | "audio"
@@ -39,9 +40,9 @@ export const absentStorageNote = (machine?: string | null): string =>
 export const downloadable = (file: Pick<MainFile, "path" | "absent">): boolean => !file.absent && FILE.test(file.path)
 
 /** Resolves the playable source for a card's video/audio output, or null when unplayable or handled by a video glimpse. */
-export function sourceOf(view: NodeRecord, shown: Shown | null): Source | null {
+export function sourceOf(view: NodeRecord, shown: Shown | null, files?: Pick<PageFiles, "get">): Source | null {
   const asset = view.asset
-  if (!asset || placingOf(view)) return null
+  if (!asset) return null
   if (!shown && asset.kind === "video") {
     const run = watched(view)?.run ?? (view.ui.viewed === undefined ? asset.making?.[0] : undefined)
     const glimpse = glimpseOf(view)
@@ -49,6 +50,8 @@ export function sourceOf(view: NodeRecord, shown: Shown | null): Source | null {
     if (run) return glimpse?.media === "video" && glimpse.number === run ? null : { run, output: "video" }
   }
   if (shown?.field !== "video" && shown?.field !== "audio") return null
+  const url = files?.get(shown.sha256)?.plays
+  if (url) return { url }
   if (!shown.absent) return FILE.test(shown.path) ? { path: shown.path } : null
   return shown.machine && shown.run ? { run: shown.run, output: shown.output } : null
 }
@@ -83,14 +86,11 @@ export type MediaPrimaryState =
       readonly player?: ActivePlayerParams
       readonly imageBuffer?: BufferedImageData
     }
-  | { readonly kind: "local_preview"; readonly url: string }
   | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: Orbit }
   | ({ readonly kind: "active_player" } & ActivePlayerParams)
   | {
       readonly kind: "buffered_image"
       readonly drawn: Shown | null
-      /** The dropped file `drawn` is a cut of: its own bytes, until the project's file is drawn. */
-      readonly own?: string
       readonly near: Shown
       readonly neighbors: string[]
       readonly neighborPaths: Record<string, string>
@@ -128,6 +128,7 @@ export interface MediaStateInput {
   readonly writing?: string
   readonly playhead?: Playhead | null
   readonly fileUrl?: (projectId: string, path: string) => string
+  readonly files?: Pick<PageFiles, "get">
 }
 
 function imageBufferFor(asset: NodeRecord["asset"], nearImage: Shown | null, drawnImage: Shown | null): BufferedImageData | undefined {
@@ -157,8 +158,6 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   const { view, projectId, tools, arriving, writing, playhead } = input
   const formatFileUrl = input.fileUrl ?? ((_pid: string, path: string) => path)
   const { asset } = view
-  const placing = placingOf(view)
-  const preview = view.ui.preview
   const isFocused = Boolean(view.ui.here)
   const isEditingWords = Boolean(view.ui.hereWords)
   const writingInFocus = isFocused && isEditingWords
@@ -174,15 +173,15 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
 
   // Drawn: only the take shown once its file is here; never another in its place (cl-942).
   const nearImage = isImage ? (shown ?? shownOf({ ...view, render: clearWatchOverlay(view.render) })) : null
-  const drawnImage = isImage && shown && (!shown.absent || shown.cut) ? shown : null
-  // A dropped picture shows its own bytes for as long as it shows that file.
-  const ownUrl = preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256) ? preview.url : undefined
-  const ownPreviewUrl = shown?.cut ? undefined : ownUrl
-  const field = shown?.field ?? placing?.media ?? asset?.kind
+  const drawnImage = isImage && shown && !shown.absent ? shown : null
+  const field = shown?.field ?? asset?.kind
   const here = shown && !shown.absent ? shown : null
-  const isAbsentStored = Boolean(shown?.absent && !shown.cut && arriving === undefined)
+  const isAbsentStored = Boolean(shown?.absent && arriving === undefined)
+  const pageFile = here ? input.files?.get(here.sha256) : undefined
+  // Nothing of it to draw or play before it's saved.
+  const onlyComing = Boolean(here && onlyHere(here.sha256) && !pageFile?.picture && !pageFile?.plays && !pageFile?.of)
 
-  const source = sourceOf(view, shown)
+  const source = sourceOf(view, shown, input.files)
   const making = asset?.standing === "making"
   const onItsWay = isOnItsWay(view)
   const busy = onItsWay && (watchingPending || !shown)
@@ -203,8 +202,8 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   // A video whose file says `orbit` turns, not plays: open, a drag turns it from the file here.
   const orbit = field === "video" ? orbitOf(shown) : null
   const orbitVideo =
-    open && orbit && here && source && "path" in source && projectId
-      ? { path: formatFileUrl(projectId, source.path), shown: here, orbit }
+    open && orbit && here && FILE.test(here.path) && projectId
+      ? { path: formatFileUrl(projectId, here.path), shown: here, orbit }
       : null
 
   const words = lineOf(valuesOf(view), asset ? fieldsOf(asset, tools) : [])
@@ -213,9 +212,9 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   const firstClip = clips?.find((clip) => clip.sha256 && !clip.missing)?.sha256 ?? undefined
   const hasTimeline = Boolean(asset?.timeline)
   const canMake = makes(view)
-  const blank = !preview && !shown && !firstClip
+  const blank = !shown && !firstClip
   const slid = view.ui.slid !== undefined && view.ui.slid === shown?.number
-  const imageBuffer = field === "image" && !ownPreviewUrl ? imageBufferFor(asset, nearImage, drawnImage) : undefined
+  const imageBuffer = field === "image" ? imageBufferFor(asset, nearImage, drawnImage) : undefined
 
   // An image or video being made at rest says what it's made from (cl-940, cl-947);
   // open on a take of it being made too (cl-945).
@@ -240,15 +239,15 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   const buildPlayerParams = (): ActivePlayerParams | undefined => {
     if (!open || !source || (field !== "video" && field !== "audio") || !projectId) return undefined
     const audioHere = field === "audio" ? here : null
-    const isFileSource = "path" in source
+    const path = "url" in source ? source.url : "path" in source ? formatFileUrl(projectId, source.path) : undefined
     return {
       projectId,
       field,
       source,
-      path: isFileSource ? formatFileUrl(projectId, source.path) : undefined,
-      machine: isFileSource ? undefined : { ...source, project: projectId },
-      sound: audioHere ? { project: projectId, sha256: audioHere.sha256 } : undefined,
-      playsOn: isFileSource && here?.run !== undefined && playhead?.run === here.run ? playhead.at : undefined,
+      path,
+      machine: "run" in source ? { ...source, project: projectId } : undefined,
+      sound: audioHere && !("url" in source) ? { project: projectId, sha256: audioHere.sha256 } : undefined,
+      playsOn: path && here?.run !== undefined && playhead?.run === here.run ? playhead.at : undefined,
       backdrop: audioHere ?? undefined,
       backdropOpen: isFocused,
       absentNote: isAbsentStored ? absentStorageNote(shown?.machine) : undefined,
@@ -257,7 +256,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   }
 
   // Strict mutually-exclusive primary state precedence:
-  // glimpse > local_preview > orbit_video > active_player > buffered_image > frame_picture > text_answer > absent_file > timeline_cover > blank_words > blank_empty
+  // glimpse > orbit_video > active_player > buffered_image > frame_picture > text_answer > absent_file > timeline_cover > blank_words > blank_empty
   let primary: MediaPrimaryState
   if (activeGlimpse) {
     // When a making/arriving video has an image glimpse, <Glimpse> does not attach a playback controller,
@@ -271,8 +270,8 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       ...(player ? { player } : {}),
       ...(imageBuffer ? { imageBuffer } : {}),
     }
-  } else if (ownPreviewUrl) {
-    primary = { kind: "local_preview", url: ownPreviewUrl }
+  } else if (onlyComing) {
+    primary = { kind: "blank_empty", note: "Uploading the file" }
   } else if (orbitVideo) {
     primary = { kind: "orbit_video", ...orbitVideo }
   } else {
@@ -280,7 +279,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     if (playerParams) {
       primary = { kind: "active_player", ...playerParams }
     } else if (imageBuffer && !isAbsentStored) {
-      primary = { kind: "buffered_image", drawn: drawnImage, own: shown?.cut && ownUrl, ...imageBuffer }
+      primary = { kind: "buffered_image", drawn: drawnImage, ...imageBuffer }
     } else if (here && field !== "video" && field !== "image" && field !== "text") {
       primary = { kind: "frame_picture", shown: here, open: isFocused }
     } else if (field === "text" && asset?.tool && (isWriting ? !isFocused : Boolean(here))) {

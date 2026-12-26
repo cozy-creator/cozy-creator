@@ -166,16 +166,6 @@ function makeEditTarget(overrides = {}) {
   }
 }
 
-function makePlacingOverlay(media = "image", stage = "sending") {
-  return {
-    kind: "creating",
-    tempId: asNodeId("node-1"),
-    stage: "placing",
-    seq: Number.POSITIVE_INFINITY,
-    placing: { media, stage, stem: "upload", abort: new AbortController() },
-  }
-}
-
 function makeFailedVersion(number = 2, overrides = {}) {
   return {
     number,
@@ -204,23 +194,7 @@ function classesOf(vm) {
 }
 
 describe("cardViewModel pure helpers", () => {
-  it("kindOf classifies placing, landed, cozy/* madeHere, auto, imported, and tool assets", () => {
-    assert.equal(kindOf(makeNode({ asset: undefined, overlay: makePlacingOverlay("video") })), "file")
-    assert.equal(
-      kindOf(
-        makeNode({
-          asset: undefined,
-          overlay: {
-            kind: "creating",
-            tempId: asNodeId("node-1"),
-            stage: "submitting",
-            seq: 1,
-            landedFile: { sha256: `sha256:${HASH_A}`, field: "image" },
-          },
-        }),
-      ),
-      "file",
-    )
+  it("kindOf classifies cozy/* madeHere, auto, imported, and tool assets", () => {
     assert.equal(kindOf(makeNode({ asset: undefined })), "")
     assert.equal(kindOf(makeNode({ asset: makeAsset({ kind: "video", tool: "cozy/edit" }) })), "edit")
     assert.equal(kindOf(makeNode({ asset: makeAsset({ kind: "image", tool: "cozy/frame" }) })), "frame")
@@ -252,7 +226,7 @@ describe("cardViewModel pure helpers", () => {
     assert.equal(canCropOwnImage(editImg), false)
     assert.equal(canResolveEditTarget(editImg), true)
 
-    // Absent, missing dimensions, non-image, failed, placing, timeline, or rest all return false
+    // Absent, missing dimensions, non-image, failed, timeline, or rest all return false
     const absentImg = makeNode({
       asset: makeAsset({
         kind: "image",
@@ -326,7 +300,7 @@ describe("cardViewModel pure helpers", () => {
   })
 })
 
-describe("deriveCardViewModel: all 12 CardSurfaceMode variants", () => {
+describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
   it("1. video_editor handles timeline cuts with and without tool settings", () => {
     const cut = makeNode({
       asset: makeAsset({
@@ -349,24 +323,6 @@ describe("deriveCardViewModel: all 12 CardSurfaceMode variants", () => {
 
     const restCut = derive(makeNode({ asset: cut.asset, ui: { here: false } }))
     assert.deepEqual(restCut.surface, { kind: "video_editor", showSettings: false })
-  })
-
-  it("2. placing handles files being uploaded before landing", () => {
-    const node = makeNode({
-      asset: undefined,
-      overlay: makePlacingOverlay("video", "reading"),
-    })
-    const vm = derive(node)
-    assert.deepEqual(vm.surface, { kind: "placing", media: "video", stage: "reading" })
-    assert.equal(vm.kind, "file")
-    assert.equal(vm.plays, false)
-    assert.equal(vm.canCrop, false)
-    assert.equal(vm.showFocusActions, false)
-    assert.equal(vm.showToolLine, false)
-    assert.equal(vm.showTakeDetails, false)
-    assert.equal(vm.showCorner, false)
-    assert.equal(vm.showTakesRail, false)
-    assert.equal(vm.footerRoom, 0)
   })
 
   it("3. failed_take surfaces failed take panel, hides media/footer, and preserves TakeDetails version", () => {
@@ -717,7 +673,7 @@ describe("deriveCardViewModel: all 12 CardSurfaceMode variants", () => {
 })
 
 describe("deriveCardViewModel: strict mode precedence and guards", () => {
-  it("video_editor takes highest precedence even if placing, cropping, or failed version flags are set", () => {
+  it("video_editor takes highest precedence even if cropping or failed version flags are set", () => {
     const node = makeNode({
       asset: makeAsset({
         kind: "video",
@@ -725,24 +681,9 @@ describe("deriveCardViewModel: strict mode precedence and guards", () => {
         timeline: { tracks: [{ clips: [] }] },
         prefixes: [makeFailedVersion(1)],
       }),
-      overlay: makePlacingOverlay("video"),
       ui: { here: true, viewed: 1 },
     })
     assert.equal(derive(node, { cropping: true }).surface.kind, "video_editor")
-  })
-
-  it("placing takes precedence over failed_take, image/video surfaces, and suppresses plays", () => {
-    const node = makeNode({
-      asset: makeAsset({
-        kind: "video",
-        prefixes: [makeFailedVersion(1)],
-      }),
-      overlay: makePlacingOverlay("video", "adding"),
-      ui: { here: true, viewed: 1 },
-    })
-    const vm = derive(node, { cropping: true })
-    assert.deepEqual(vm.surface, { kind: "placing", media: "video", stage: "adding" })
-    assert.equal(vm.plays, false)
   })
 
   it("failed_take takes precedence over crop_own_image and media viewing even when cropping=true", () => {

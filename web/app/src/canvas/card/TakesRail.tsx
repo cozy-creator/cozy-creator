@@ -8,10 +8,11 @@ import { useCanvasStore, useDraftTakes } from "../context"
 import { fieldsOf, mainText } from "../controls"
 import { useDragScroll } from "../dragScroll"
 import type { DraftTake } from "../draftTakes"
+import { onlyHere } from "../pageFiles"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { activeTakeOf, cutBox, makingShape, type Shown, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
+import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
 import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
@@ -39,15 +40,12 @@ function taken(
 }
 
 /** A take on the row: a video's preview plays while the pointer rests on it; a version of words, its first ones. */
-function TakeThumb({ main, width, onShown }: { main: Shown; width: number; onShown?: () => void }) {
-  const { on, hover } = usePreview(main.field === "video")
-  // A crop being saved is drawn from the picture it cuts, which stays under its own thumbnail until that has faded in.
-  const [cropped, setCropped] = useState(main.cut && main)
+function TakeThumb({ main, width }: { main: MainFile; width: number }) {
+  const { on, hover } = usePreview(main.field === "video" && !onlyHere(main.sha256))
   if (main.field === "text") return <span className="take-words">{main.text ?? ""}</span>
   return (
-    <span className="take-thumb" onAnimationEnd={() => !main.cut && setCropped(undefined)} {...hover}>
-      {cropped?.cut && <span style={{ position: "absolute", ...cutBox(cropped.cut.rect) }}><Thumb sha256={cropped.sha256} cardWidth={width} /></span>}
-      {!main.cut && <Thumb sha256={main.sha256} cardWidth={width} onShown={onShown} />}
+    <span className="take-thumb" {...hover}>
+      <Thumb sha256={main.sha256} cardWidth={width} />
       {on && <Preview sha256={main.sha256} />}
     </span>
   )
@@ -126,9 +124,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     lift(pressed) {
       const from = pressed.closest<HTMLElement>(".take[data-take]")
       const version = from && asset.prefixes?.find((held) => held.number === Number(from.dataset.take))
-      const main: Shown | null | undefined = version && version.main
-      // A crop being saved has no file of its own yet, only that of the picture it cuts.
-      return from && version && main && !main.cut ? { load: { take: taken(store, name, asset, { ...version, main }) }, from } : null
+      return from && version?.main && !onlyHere(version.main.sha256) ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
     },
   })
   const { look } = takeScope(view)
@@ -165,7 +161,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
     : undefined
   const comingTile = comingRatio !== undefined ? tileOf(comingRatio) : undefined
   const comingPortrait = comingRatio !== undefined && isPortraitRatio(comingRatio)
-  const hasNonDraftTakes = Boolean(items.some((item) => item.kind !== "draft") || asset.sha256 || view.ui.joining)
+  const hasNonDraftTakes = Boolean(items.some((item) => item.kind !== "draft") || asset.sha256)
   const pick = (number: number) => {
     store.pickTake(name, number)
     if (watch) store.clearWatch(name)
@@ -367,7 +363,6 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
             )
           }
           const approved = look ? Boolean(version.id && version.id === look.approved) : asset.pinned && version.number === asset.approved
-          const main: Shown | null | undefined = version.main
           const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
           return (
             <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
@@ -392,8 +387,8 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
                   store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
                 }}
               >
-                {main && (!main.absent || main.cut) ? (
-                  <TakeThumb main={main} width={width} />
+                {version.main && !version.main.absent ? (
+                  <TakeThumb main={version.main} width={width} />
                 ) : null}
                 {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
               </button>
@@ -403,11 +398,6 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
             </span>
           )
         })}
-        {Array.from({ length: view.ui.joining ?? 0 }, (_, i) => (
-          <span key={i} className="take making">
-            …
-          </span>
-        ))}
       </div>
     </div>
     </>
