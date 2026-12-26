@@ -684,16 +684,47 @@ fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResul
     if ops.dtype(v)? != target { ops.cast(v, target) } else { Ok(v) }
 }
 
+/// On short-step image models (`num_steps <= 12`, i.e., 6-step `minimax-h3-image` and 8-step
+/// `p-h3-image`), allocating & zero-touching multi-GiB pinned host RAM (`ForceHost`) across
+/// capture + refresh steps costs more than running the monolithic whole-step CUDA Graph with
+/// `spatial_prune` (RTX 5090 4-ref empirical A/B: 61.9 s ForceHost vs 34.9 s Base). Therefore
+/// automatic placement only engages `KvCache` on short-step image models when all layers fit on
+/// the card (`Some(KvResidencyPolicy::ForceVram)`).
+const H3_IMAGE_SHORT_STEP_VRAM_ONLY_MAX_STEPS: usize = 12;
+
+fn resolve_h3_image_kv_place(
+    place: Option<KvResidencyPolicy>,
+    num_steps: usize,
+    policy_override: KvResidencyPolicy,
+) -> Option<KvResidencyPolicy> {
+    if policy_override != KvResidencyPolicy::Auto {
+        return place.map(|_| policy_override);
+    }
+    if num_steps <= H3_IMAGE_SHORT_STEP_VRAM_ONLY_MAX_STEPS
+        && place != Some(KvResidencyPolicy::ForceVram)
+    {
+        return None;
+    }
+    place
+}
+
 /// Decide whether and where (`ForceVram`, `ForceHost`, or `None`) the H3 image conditioning KV
 /// cache fits beside a whole DiT step via Strassen's unified [`Request::place_kv_cache`] planner
 /// (`cr-595`, mirrors `runner.rs::h3_kv_cache_place` with zero manual weight-byte heuristics).
+///
+/// Under `KvResidencyPolicy::Auto`, short-step image runs (`num_steps <= 12`) ONLY accept
+/// `Some(KvResidencyPolicy::ForceVram)` and return `None` if `place_kv_cache` falls back to
+/// `ForceHost`, preserving fast whole-step CUDA Graphs + `spatial_prune` on 4+ ref sheets.
+#[allow(clippy::too_many_arguments)]
 fn h3_image_kv_cache_place(
     req: &mut Request<'_>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
     total_tokens: usize,
     u_len: usize,
+    num_steps: usize,
     dtype: KvStorageDType,
+    policy_override: KvResidencyPolicy,
 ) -> AuthorResult<Option<KvResidencyPolicy>> {
     let (h, layers) = (cfg.hidden_size as usize, cfg.num_layers);
     let values = 2 * u_len as u64 * cfg.attn_inner_dim() as u64;
@@ -714,9 +745,19 @@ fn h3_image_kv_cache_place(
         ("cos", rope.clone()),
         ("sin", rope),
     ];
-    req.place_kv_cache(&inputs, needs, |ops, v| {
+    let place = req.place_kv_cache(&inputs, needs, |ops, v| {
         forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3])
-    })
+    })?;
+    let resolved = resolve_h3_image_kv_place(place, num_steps, policy_override);
+    if place.is_some() && resolved.is_none() {
+        tracing::info!(
+            num_steps,
+            ?place,
+            cached_cond_tokens = u_len,
+            "H3-Image skipping ForceHost KvCache on short-step image model; keeping monolithic whole-step CUDA Graph + spatial_prune"
+        );
+    }
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1453,20 +1494,17 @@ pub(crate) async fn sample_h3_image_dit<'r>(
             params.cond_len,
         )
         && let Some(ref static_dev) = static_packed
-        && let Some(place) = h3_image_kv_cache_place(
+        && let Some(resolved_kv_policy) = h3_image_kv_cache_place(
             req,
             params.dit_cfg,
             &whole_step,
             params.total_tokens,
             params.cond_len,
+            num_steps,
             params.kv_policy.storage_dtype,
+            params.kv_policy.policy,
         )?
     {
-        let resolved_kv_policy = if params.kv_policy.policy == KvResidencyPolicy::Auto {
-            place
-        } else {
-            params.kv_policy.policy
-        };
         return sample_h3_image_dit_with_kv_cache(
             req,
             refined_text,
@@ -3284,10 +3322,14 @@ mod tests {
             "H3-Image KvCache cr-497 pause/resume with ref_compressed_coords must closely track uncached (max_diff={kv_resume_diff})"
         );
 
-        // 3e. `cr-595` `Request::place_kv_cache` integration: 6 MiB card (above the 4 MiB floor so
-        //     whole steps run, below `whole + beside + 2*layer` so `place_kv_cache` returns `None`)
-        //     declines the cache cleanly and matches uncached whole steps bit-for-bit, while an
-        //     8 MiB card fits the cache on the card (`ForceVram`), matching `runner.rs:4022-4030`!
+        // 3e. `cr-595` + Fix 1A short-step `ForceVram`-only policy invariants + 6 MiB tight-card
+        //     fallback (matches `runner.rs:4022-4030`)!
+        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 6, KvResidencyPolicy::Auto), None);
+        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 8, KvResidencyPolicy::Auto), None);
+        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceVram), 6, KvResidencyPolicy::Auto), Some(KvResidencyPolicy::ForceVram));
+        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 16, KvResidencyPolicy::Auto), Some(KvResidencyPolicy::ForceHost));
+        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 6, KvResidencyPolicy::ForceHost), Some(KvResidencyPolicy::ForceHost));
+        assert_eq!(resolve_h3_image_kv_place(None, 6, KvResidencyPolicy::ForceVram), None);
         {
             let mut tight_harness = LocalRunHarness::new().with_engine(
                 strassen::engine::Engine::cpu_with_vram_budget(strassen::SmArch::Sm120, 6 << 20),
@@ -3321,7 +3363,10 @@ mod tests {
                             fold_norm_weights: true,
                         };
                         assert_eq!(
-                            h3_image_kv_cache_place(req, &cfg_c, &whole_spec, 5, 2, KvStorageDType::Fp8E4m3)?,
+                            h3_image_kv_cache_place(
+                                req, &cfg_c, &whole_spec, 5, 2, H3_IMAGE_STEPS,
+                                KvStorageDType::Fp8E4m3, KvResidencyPolicy::Auto,
+                            )?,
                             None,
                             "6 MiB card must decline H3-Image KvCache via place_kv_cache"
                         );

@@ -241,33 +241,33 @@ const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 pub const KLEIN_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
 /// Mid-loop KV refresh cadence for FLUX.3 Klein Base (`cfg.flow_map == false`), where
-/// `cond_act(t_zero, None)` is strictly step-invariant while Step-0 bidirectional attention sees
-/// pure Gaussian noise target latents.
+/// `cond_act(t_zero, None)` is strictly step-invariant while early steps form global layout via
+/// live warmup (`kv_warmup_steps`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KleinKvRefreshSchedule {
     /// Zero mid-loop refreshes (`Aggressive`).
     None,
     /// One refresh at `total_steps / 3` (`Fast`).
     OneThird,
-    /// Two refreshes at `total_steps / 4` and `total_steps / 2` (`Quality`).
-    QuarterAndHalf,
+    /// One mid-loop refresh at `total_steps / 2` (`Quality`, paired with `kv_warmup_steps = 4`).
+    Half,
 }
 
 impl KleinKvRefreshSchedule {
-    /// Resolve valid refresh step indices strictly in `(start_step .. total_steps - 1)`.
-    /// Always safe even when `start_step + 2 >= total_steps` (never clamps an inverted range).
-    pub fn resolve(self, start_step: usize, total_steps: usize) -> Vec<usize> {
-        if start_step.saturating_add(2) >= total_steps {
+    /// Resolve valid refresh step indices strictly in `(first_capture_step .. total_steps - 1)`.
+    /// Always safe even when `first_capture_step + 2 >= total_steps` (never clamps an inverted range).
+    pub fn resolve(self, first_capture_step: usize, total_steps: usize) -> Vec<usize> {
+        if first_capture_step.saturating_add(2) >= total_steps {
             return Vec::new();
         }
         let candidates: &[usize] = match self {
             Self::None => &[],
             Self::OneThird => &[total_steps / 3],
-            Self::QuarterAndHalf => &[total_steps / 4, total_steps / 2],
+            Self::Half => &[total_steps / 2],
         };
         let mut steps = Vec::with_capacity(candidates.len());
         for &rs in candidates {
-            if rs > start_step && rs + 1 < total_steps && !steps.contains(&rs) {
+            if rs > first_capture_step && rs + 1 < total_steps && !steps.contains(&rs) {
                 steps.push(rs);
             }
         }
@@ -296,6 +296,10 @@ pub struct KleinPrefixOptPolicy {
     pub kv_encrypt_disk: bool,
     /// Minimum reference tokens required to engage `KvCache` (`KLEIN_DEFAULT_KV_MIN_COND_TOKENS`).
     pub kv_min_cond_tokens: usize,
+    /// Number of initial live uncached warmup steps (`0..kv_warmup_steps`) run with full
+    /// bidirectional `[img, txt, refs]` attention so global composition & subject count lock in
+    /// before capturing static `[txt, refs]` K/V at `first_capture_step = kv_warmup_steps.max(start_step)`.
+    pub kv_warmup_steps: usize,
     /// Mid-loop KV refresh schedule for Base (`!cfg.flow_map`).
     pub kv_refresh_schedule: KleinKvRefreshSchedule,
     /// Optional pre-DiT Spatial-PCRG + 2×2 centroid pooling applied to reference image latents.
@@ -311,11 +315,12 @@ impl Default for KleinPrefixOptPolicy {
 impl KleinPrefixOptPolicy {
     /// Derive the default FLUX.3 Klein spatial-prune + 3-tier `KvCache` policy for `profile`:
     /// - `Exact`: 100% unpruned + uncached bit-exact control.
-    /// - `Quality`: conservative `spatial_prune` + FP8 3-tier Base `KvCache` (`QuarterAndHalf`
-    ///   refreshes at `total_steps / 4` and `total_steps / 2`).
-    /// - `Fast`: default `spatial_prune` + FP8 3-tier Base `KvCache` (`OneThird` refresh at
-    ///   `total_steps / 3`).
-    /// - `Aggressive`: aggressive `spatial_prune` + FP8 3-tier Base `KvCache` (0 refreshes).
+    /// - `Quality`: conservative `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 4`,
+    ///   capture at Step 4, 1 mid-loop refresh at `total_steps / 2`).
+    /// - `Fast`: default `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 2`,
+    ///   capture at Step 2, 1 refresh at `total_steps / 3`).
+    /// - `Aggressive`: aggressive `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 0`,
+    ///   0 refreshes).
     pub fn for_profile(profile: InferenceProfile) -> Self {
         let spatial_prune = SpatialRefPruneConfig::for_profile(profile);
         match profile {
@@ -325,6 +330,7 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
+                kv_warmup_steps: 0,
                 kv_refresh_schedule: KleinKvRefreshSchedule::None,
                 spatial_prune: None,
             },
@@ -334,7 +340,8 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_refresh_schedule: KleinKvRefreshSchedule::QuarterAndHalf,
+                kv_warmup_steps: 4,
+                kv_refresh_schedule: KleinKvRefreshSchedule::Half,
                 spatial_prune,
             },
             InferenceProfile::Fast => Self {
@@ -343,6 +350,7 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
+                kv_warmup_steps: 2,
                 kv_refresh_schedule: KleinKvRefreshSchedule::OneThird,
                 spatial_prune,
             },
@@ -352,6 +360,7 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
+                kv_warmup_steps: 0,
                 kv_refresh_schedule: KleinKvRefreshSchedule::None,
                 spatial_prune,
             },
@@ -361,7 +370,8 @@ impl KleinPrefixOptPolicy {
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_refresh_schedule: KleinKvRefreshSchedule::QuarterAndHalf,
+                kv_warmup_steps: 4,
+                kv_refresh_schedule: KleinKvRefreshSchedule::Half,
                 spatial_prune,
             },
         }
@@ -759,11 +769,13 @@ async fn run_klein_kv_cache_denoise<'r>(
         Ok(())
     };
 
-    let refresh_steps = policy.kv_refresh_schedule.resolve(start_step, total_steps);
+    let first_capture_step = policy.kv_warmup_steps.max(start_step);
+    let refresh_steps = policy.kv_refresh_schedule.resolve(first_capture_step, total_steps);
     let clamp_steps = outpaint_early_clamp_steps(total_steps);
 
     let t_run = std::time::Instant::now();
     let (mut caches, mut kv_populated) = (true, false);
+    let mut warmup_steps = 0usize;
     let mut capture_steps = 0usize;
     let mut cached_steps = 0usize;
 
@@ -771,8 +783,12 @@ async fn run_klein_kv_cache_denoise<'r>(
     while s_idx < total_steps {
         let st = &steps_vec[s_idx];
         req.check_cancelled()?;
-        let is_capture = !kv_populated || refresh_steps.contains(&s_idx);
-        let mut write_kv = caches && is_capture && s_idx + 1 < total_steps;
+        let is_warmup = s_idx < first_capture_step;
+        let is_capture = is_warmup || !kv_populated || refresh_steps.contains(&s_idx);
+        let mut write_kv = caches && !is_warmup && is_capture && s_idx + 1 < total_steps;
+        if is_warmup {
+            warmup_steps += 1;
+        }
 
         let t_sin_dev = req
             .import(timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels)?)
@@ -810,7 +826,9 @@ async fn run_klein_kv_cache_denoise<'r>(
         let next_latent = if batched_cfg {
             // Batched `B = 2` CFG (cond + uncond share ONE `[2, prefix_len, H, HD]` KvCache!).
             let both_img = if is_capture {
-                capture_steps += 1;
+                if !is_warmup {
+                    capture_steps += 1;
+                }
                 let (pos_txt, pos_mod_txt, ref_h, ref_mod) = &base_pos_cond;
                 let (neg_txt, neg_mod_txt) = base_neg_cond.as_ref().expect("base_neg_cond");
                 let joint_seq = img_tokens + pos_seq + total_ref_tokens;
@@ -1021,7 +1039,9 @@ async fn run_klein_kv_cache_denoise<'r>(
                 Err(err) => return Err(err),
             };
             if is_capture {
-                capture_steps += 1;
+                if !is_warmup {
+                    capture_steps += 1;
+                }
                 if write_kv && !uncond_ok {
                     kv_cache.clear()?;
                     (caches, kv_populated) = (false, false);
@@ -1093,7 +1113,9 @@ async fn run_klein_kv_cache_denoise<'r>(
                 Err(err) => return Err(err),
             };
             if is_capture {
-                capture_steps += 1;
+                if !is_warmup {
+                    capture_steps += 1;
+                }
                 if write_kv && !branch_ok {
                     (caches, kv_populated) = (false, false);
                 } else if write_kv {
@@ -1161,6 +1183,8 @@ async fn run_klein_kv_cache_denoise<'r>(
         batched_cfg,
         dual_cfg,
         kv_policy = ?resolved_kv_policy,
+        warmup_steps,
+        first_capture_step,
         capture_steps,
         cached_steps,
         refresh_steps = ?refresh_steps,
@@ -1594,12 +1618,13 @@ async fn run_klein_entrypoint<'r>(
     //      runs, or tight cards where `place_kv_cache` returns `None`, run the monolithic
     //      resumable `req.sample_resumable(...)` path.
     req.stage(STAGE_DENOISING);
+    let first_capture_step = policy.kv_warmup_steps.max(start_step);
     let resolved_kv_policy = if !cfg.flow_map
         && policy.kv_enabled
         && total_ref_tokens > 0
         && total_ref_tokens >= policy.kv_min_cond_tokens
         && cfg.num_single_blocks > 0
-        && start_step.saturating_add(2) <= steps_vec.len()
+        && first_capture_step.saturating_add(1) < steps_vec.len()
         && ref_latents.is_some()
     {
         flux3_klein_kv_cache_place(
@@ -2970,20 +2995,27 @@ mod tests {
         use strassen::yield_gate::StepYieldGate;
         use strassen_model::{HostAuthorSession, InvokeMeta, LocalRunHarness};
 
-        // 1. Policy & refresh-schedule invariants (B3, B4, M2, M4):
+        // 1. Policy, warmup & refresh-schedule invariants (B3, B4, M2, M4, Fix 2):
         let exact = KleinPrefixOptPolicy::for_profile(InferenceProfile::Exact);
-        assert!(!exact.kv_enabled && exact.spatial_prune.is_none() && exact.kv_refresh_schedule == KleinKvRefreshSchedule::None);
+        assert!(
+            !exact.kv_enabled
+                && exact.spatial_prune.is_none()
+                && exact.kv_warmup_steps == 0
+                && exact.kv_refresh_schedule == KleinKvRefreshSchedule::None
+        );
         let quality = KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality);
         assert!(
             quality.kv_enabled
                 && quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
-                && quality.kv_refresh_schedule == KleinKvRefreshSchedule::QuarterAndHalf
+                && quality.kv_warmup_steps == 4
+                && quality.kv_refresh_schedule == KleinKvRefreshSchedule::Half
                 && quality.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
         let fast = KleinPrefixOptPolicy::for_profile(InferenceProfile::Fast);
         assert!(
             fast.kv_enabled
                 && fast.spatial_prune == Some(SpatialRefPruneConfig::default())
+                && fast.kv_warmup_steps == 2
                 && fast.kv_refresh_schedule == KleinKvRefreshSchedule::OneThird
                 && fast.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
@@ -2991,18 +3023,20 @@ mod tests {
         assert!(
             aggr.kv_enabled
                 && aggr.spatial_prune == Some(SpatialRefPruneConfig::aggressive())
+                && aggr.kv_warmup_steps == 0
                 && aggr.kv_refresh_schedule == KleinKvRefreshSchedule::None
                 && aggr.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
-        // Refresh schedule bounds (always strictly `> start_step` and `< total_steps - 1`, never panics!).
-        assert_eq!(KleinKvRefreshSchedule::QuarterAndHalf.resolve(0, 50), vec![12, 25]);
-        assert_eq!(KleinKvRefreshSchedule::OneThird.resolve(0, 50), vec![16]);
+        // Refresh schedule bounds (always strictly `> first_capture_step` and `< total_steps - 1`, never panics!).
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(4, 50), vec![25]);
+        assert_eq!(KleinKvRefreshSchedule::OneThird.resolve(2, 50), vec![16]);
         assert_eq!(KleinKvRefreshSchedule::None.resolve(0, 50), Vec::<usize>::new());
-        assert_eq!(KleinKvRefreshSchedule::QuarterAndHalf.resolve(15, 50), vec![25]);
-        assert_eq!(KleinKvRefreshSchedule::QuarterAndHalf.resolve(0, 1), Vec::<usize>::new());
-        assert_eq!(KleinKvRefreshSchedule::QuarterAndHalf.resolve(0, 2), Vec::<usize>::new());
-        assert_eq!(KleinKvRefreshSchedule::QuarterAndHalf.resolve(4, 5), Vec::<usize>::new());
-        assert_eq!(KleinKvRefreshSchedule::QuarterAndHalf.resolve(5, 5), Vec::<usize>::new());
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(15, 50), vec![25]);
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(25, 50), Vec::<usize>::new());
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(0, 1), Vec::<usize>::new());
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(0, 2), Vec::<usize>::new());
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(4, 5), Vec::<usize>::new());
+        assert_eq!(KleinKvRefreshSchedule::Half.resolve(5, 5), Vec::<usize>::new());
 
         let make_store = |cfg: &Flux3KleinConfig| -> Arc<CheckpointWeightStore> {
             let store = Arc::new(CheckpointWeightStore::new());
@@ -3328,7 +3362,8 @@ mod tests {
                            tier: KvResidencyPolicy,
                            encrypt: bool,
                            with_cfg: bool,
-                           use_diff_neg: bool| -> Vec<f32> {
+                           use_diff_neg: bool,
+                           warmup_steps: usize| -> Vec<f32> {
             let mut harness = LocalRunHarness::new();
             let mut env = harness.env().with_work_dir(work_dir.path());
             let (cfg_c, rp_c, rn_c, sv_c) = (base_cfg.clone(), rope_pos.clone(), rope_neg_diff.clone(), steps_vec.clone());
@@ -3360,7 +3395,8 @@ mod tests {
                         kv_policy: tier,
                         kv_encrypt_disk: encrypt,
                         kv_min_cond_tokens: 0,
-                        kv_refresh_schedule: KleinKvRefreshSchedule::QuarterAndHalf,
+                        kv_warmup_steps: warmup_steps,
+                        kv_refresh_schedule: KleinKvRefreshSchedule::Half,
                         spatial_prune: None,
                     };
                     let SampleOutcome::Completed(fin) = run_klein_kv_cache_denoise(
@@ -3380,23 +3416,26 @@ mod tests {
 
         let uncached_cfg = run_uncached_base(&mut host, true);
         let uncached_unguided = run_uncached_base(&mut host, false);
-        let kv_bf16_cfg = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, true, false);
-        let kv_bf16_unguided = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, false, false);
-        let cfg_bf16_diff = uncached_cfg.iter().zip(kv_bf16_cfg.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-        let ung_bf16_diff = uncached_unguided.iter().zip(kv_bf16_unguided.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-        assert!(cfg_bf16_diff < 5e-2, "FLUX.3 Klein Base multi-step CFG BF16 KvCache must track uncached (max_diff={cfg_bf16_diff})");
-        assert!(ung_bf16_diff < 5e-2, "FLUX.3 Klein Base multi-step unguided BF16 KvCache must track uncached (max_diff={ung_bf16_diff})");
+        // Verify BOTH `kv_warmup_steps = 0` AND `kv_warmup_steps = 2` (live early layout warmup)!
+        for warmup in [0usize, 2] {
+            let kv_bf16_cfg = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, true, false, warmup);
+            let kv_bf16_unguided = run_kv_base(&mut host, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, false, false, warmup);
+            let cfg_bf16_diff = uncached_cfg.iter().zip(kv_bf16_cfg.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let ung_bf16_diff = uncached_unguided.iter().zip(kv_bf16_unguided.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            assert!(cfg_bf16_diff < 5e-2, "FLUX.3 Klein Base multi-step CFG BF16 KvCache (warmup={warmup}) must track uncached (max_diff={cfg_bf16_diff})");
+            assert!(ung_bf16_diff < 5e-2, "FLUX.3 Klein Base multi-step unguided BF16 KvCache (warmup={warmup}) must track uncached (max_diff={ung_bf16_diff})");
+        }
 
-        let vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false, true, false);
-        let host_t = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false, true, false);
-        let disk = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true, true, false);
+        let vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false, true, false, 2);
+        let host_t = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false, true, false, 2);
+        let disk = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true, true, false, 2);
         let cfg_fp8_diff = uncached_cfg.iter().zip(vram.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-        assert!(cfg_fp8_diff < 5e-2, "FLUX.3 Klein Base multi-step CFG FP8 KvCache must track uncached (max_diff={cfg_fp8_diff})");
+        assert!(cfg_fp8_diff < 5e-2, "FLUX.3 Klein Base multi-step CFG FP8 KvCache (warmup=2) must track uncached (max_diff={cfg_fp8_diff})");
         assert_eq!(vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), host_t.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         assert_eq!(vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), disk.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 
-        let dual_vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false, true, true);
-        let dual_host = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false, true, true);
+        let dual_vram = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceVram, false, true, true, 2);
+        let dual_host = run_kv_base(&mut host, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceHost, false, true, true, 2);
         assert_eq!(
             dual_vram.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             dual_host.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3484,7 +3523,8 @@ mod tests {
                         kv_policy: KvResidencyPolicy::ForceVram,
                         kv_encrypt_disk: false,
                         kv_min_cond_tokens: 0,
-                        kv_refresh_schedule: KleinKvRefreshSchedule::QuarterAndHalf,
+                        kv_warmup_steps: 2,
+                        kv_refresh_schedule: KleinKvRefreshSchedule::Half,
                         spatial_prune: None,
                     };
                     let neg_pair = (neg_dev.clone(), neg_seq_eq);
