@@ -2292,7 +2292,7 @@ impl<'a> KvExecContext<'a> {
         Self {
             store,
             #[cfg(feature = "cuda")]
-            cuda: engine.cuda_inner().ok(),
+            cuda: engine.cuda_inner().ok().map(|cuda| &**cuda),
             vram_headroom_bytes,
         }
     }

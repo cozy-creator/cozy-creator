@@ -406,7 +406,7 @@ impl fmt::Debug for MetalEngineInner {
 pub(crate) enum EngineBackend {
     Cpu,
     #[cfg(feature = "cuda")]
-    Cuda(Box<CudaEngineInner>),
+    Cuda(Arc<CudaEngineInner>),
     #[cfg(feature = "metal")]
     Metal(Box<MetalEngineInner>),
 }
@@ -570,7 +570,7 @@ impl Engine {
                 sm_count,
                 vram_budget_bytes,
                 signs,
-                backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
+                backend: EngineBackend::Cuda(Arc::new(CudaEngineInner {
                     cublas_workspace,
                     capturing: AtomicBool::new(false),
                     graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
@@ -899,7 +899,7 @@ impl Engine {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn cuda_inner(&self) -> Result<&CudaEngineInner> {
+    pub(crate) fn cuda_inner(&self) -> Result<&Arc<CudaEngineInner>> {
         match &self.backend {
             EngineBackend::Cuda(c) => Ok(c),
             _ => Err(Error::CudaUnavailable(
