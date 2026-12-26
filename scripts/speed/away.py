@@ -3,7 +3,7 @@
 # as a project from before answers were kept in its document has it; what it asks its person then is Calcifer's own. For the rental the browser is told
 # of a sign-in, a card and its price; the yes itself goes to Calcifer.
 from lib import *
-import sqlite3, re
+import hashlib, sqlite3, re
 h = Home(); tag = os.environ.get("PAGE", "x") + ("rent" if os.environ.get("RENT") else ""); proj = h.project(f"away-{tag}", plain=True); FAILS = [];
 def check(what, ok, *more):
     print("CHECK", "ok  " if ok else "FAIL", tag, what, *[str(m)[:1500] for m in more], flush=True)
@@ -20,9 +20,11 @@ picture_ = lambda said: {"kind": "image", "rewriter": "off", "flux.3-klein/image
 o = h.cozy("apply", "-f", "-", cwd=proj, stdin=json.dumps({**{l: picture_("a lamp") for l in lamps.values()}, card_: picture_("a kite"), **{c: {"kind": "text", "qwen3.5/write": {"prompt": "", "tools": {"functions": ["render"]}}} for c in chats}})); say("made", o.returncode, o.stdout[-300:])
 down(); db = sqlite3.connect(proj/"project.db"); ids = dict(db.execute("SELECT name, id FROM boxes")); meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN ('id', 'code')")); me = next(p for p in (h.dir/".cozy").rglob("id") if "calcifer" in str(p)).read_text().strip()
 answers = {c: f"{i:02x}" * 16 for i, c in enumerate(chats, 161)}
+(proj/"files").mkdir(exist_ok=True)
 for c in chats:
+    words = f"I'll render {lamps[c]} for you.".encode(); sha = hashlib.sha256(words).hexdigest(); (proj/"files"/f"{sha}.txt").write_bytes(words); db.execute("INSERT OR REPLACE INTO lock_files (sha256, record) VALUES (?, ?)", (f"sha256:{sha}", json.dumps(dict(ext=".txt"))))
     db.execute("INSERT OR REPLACE INTO lock_assets (key, record) VALUES (?, ?)", (c, json.dumps(dict(id=ids[c], name=c, kind="text", numbered=1))))
-    db.execute("INSERT OR REPLACE INTO versions (key, number, discarded, record) VALUES (?, 1, 0, ?)", (c, json.dumps(dict(id=answers[c], number=1, inputs="", tool="qwen3.5/write", fields=dict(prompt=f"Render {lamps[c]}, please."), turn=dict(prompt=dict(text=f"Render {lamps[c]}, please."), functions=["render"], calls=[dict(id="c1", name="render", arguments=json.dumps(dict(names=[lamps[c]])), own=True)])))))
+    db.execute("INSERT OR REPLACE INTO versions (key, number, discarded, record) VALUES (?, 1, 0, ?)", (c, json.dumps(dict(id=answers[c], number=1, inputs="", files=dict(text=f"sha256:{sha}"), tool="qwen3.5/write", fields=dict(prompt=f"Render {lamps[c]}, please."), turn=dict(prompt=dict(text=f"Render {lamps[c]}, please."), functions=["render"], calls=[dict(id="c1", name="render", arguments=json.dumps(dict(names=[lamps[c]])), own=True)])))))
 walk = db.execute("SELECT record FROM walk").fetchone(); walk = json.loads(walk[0]) if walk else {}; walk["bound"] = dict(project=meta["id"], calcifer=me); walk.setdefault("walk", {})["works"] = {answers[c]: dict(name=c, target=dict(on=[], hub="", any=True)) for c in chats}
 db.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?)", (json.dumps(walk),)); db.commit(); db.close(); up()
 def record(): 
@@ -59,7 +61,9 @@ with sync_playwright() as pw:
     def went(n, path): return [w for w in writes(n) if ("/" + w[0]).endswith("/" + path.strip("/")) and isinstance(w[2], int)]
     def back(n, what):
         up(); check(f"{what}: once Calcifer is back, the cancel reaches it", soon(lambda: any(w[2] == 200 for w in went(n, "cancel")), 90000), writes(n)); g.wait(9000)
-    start(); r = record(); say("what Calcifer made of the answers", r); check("each chat asks to render", soon(lambda: sorted(record()["works"]) == sorted(chats), 5000), r); g.shot(f"{tag}-0-canvas")
+    start(); r = record(); say("what Calcifer made of the answers", r); check("each chat asks to render", soon(lambda: sorted(record()["works"]) == sorted(chats), 5000), r); g.shot(f"{tag}-0-canvas"); dbl(chats[0]); print("a chat", json.dumps(next((a for a in g.js("async () => (await fetch(`/v1/projects/${location.pathname.split('/')[2]}`)).json()")["assets"] if a["name"] == chats[0]), None))[:1500])
+    if not soon(lambda: "wants to" in text(), 8000): g.shot(f"{tag}-0-asks-nothing"); raise SystemExit(f"the chat asks nothing: {text()[-300:]}")
+    esc()
     # 1: with a rental, or on this computer. 2: the same with words in the message field.
     for chat, words in ((chats[0], ""), (chats[1], "and a hat")):
         rent = bool(os.environ.get("RENT")); label = f"{'with a rental' if rent else 'here'}{', with words in the message field' if words else ''}"; dbl(chat); say("the chat", text()[-400:]); n = len(g.reqs)
