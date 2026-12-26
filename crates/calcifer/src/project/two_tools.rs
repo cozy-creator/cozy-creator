@@ -83,20 +83,20 @@ pub(super) enum Put {
     /// box's tool, which says what in it is prose.
     Anew(ObjId, String, Value, Option<String>),
     Gone(ObjId, Prop),
-    /// Nothing: two values, of which the merge's stands and the other is told of.
-    Left(ObjId, Prop),
+    /// A single value that more than one side set anew, and what each said: it's left as it is and told of, if the merge says one of these.
+    Left(ObjId, Prop, Vec<Value>),
 }
 
 impl Put {
     /// Where it is.
     fn place(&self) -> String {
         match self {
-            Put::Value(parent, prop, _) | Put::Gone(parent, prop) | Put::Left(parent, prop) => format!("{parent} {prop}"),
+            Put::Value(parent, prop, _) | Put::Gone(parent, prop) | Put::Left(parent, prop, _) => format!("{parent} {prop}"),
             Put::Anew(parent, key, ..) => format!("{parent} {key}"),
         }
     }
 
-    /// What the field says with it. None: it's left as it is.
+    /// What the field says with it. None: that isn't decided.
     fn value(&self) -> Option<Value> {
         match self {
             Put::Value(.., value) | Put::Anew(_, _, value, _) => Some(value.clone()),
@@ -234,9 +234,26 @@ impl Document {
                 }
             }
             for put in others.all.into_iter().flatten() {
-                if puts.get(&put.place()).is_none_or(|held| matches!(held, Put::Left(..))) { puts.set(put) }
+                if puts.get(&put.place()).is_none() { puts.set(put) }
             }
-            all.extend(puts.all.into_iter().flatten().filter(|put| !matches!(put, Put::Left(..))));
+            for put in puts.all.into_iter().flatten() {
+                let Put::Left(parent, prop, values) = put else {
+                    all.push(put);
+                    continue;
+                };
+                let is = self.doc.get(&parent, prop.clone()).map_err(invalid)?.map(|(value, id)| materialize(&self.doc, &id, value, "", None)).transpose()?.unwrap_or_default();
+                if values.contains(&is) {
+                    continue;
+                }
+                // The merge says what another side has, or what stood before.
+                let mut values = values.into_iter().filter(|value| !value.is_null());
+                let Some(value) = values.next() else { continue };
+                for value in values.filter(|_| parent == now) {
+                    let had = Apart { id: id.clone(), other: Map::from_iter([(prop.to_string(), value)]), stands: Map::new() };
+                    apart.insert(had.key(), had);
+                }
+                all.push(Put::Value(parent, prop, value));
+            }
         }
         Ok((all, apart))
     }
@@ -467,9 +484,16 @@ impl Settings<'_> {
     fn field(&self, now: &ObjId, key: &str, held: &Held, sides: &[Held; 3], stands: bool, puts: &mut Puts) -> Result<Option<Value>, Error> {
         let any = |of: fn(&AmValue<'static>) -> bool| held.iter().chain(sides.iter().flatten()).any(|(value, _)| of(value));
         let single = !any(|value| matches!(value, AmValue::Object(_)));
-        let left = Put::Left(now.clone(), Prop::Map(key.to_owned()));
-        let decided = puts.get(&left.place()).cloned();
-        if any(|value| matches!(value, AmValue::Object(ObjType::Text))) || decided.as_ref() == Some(&left) {
+        let decided = puts.get(&format!("{now} {}", Prop::Map(key.to_owned()))).cloned();
+        if any(|value| matches!(value, AmValue::Object(ObjType::Text))) {
+            return Ok(None);
+        }
+        if let Some(Put::Left(parent, prop, mut values)) = decided {
+            let (was, other) = (self.value(0, key, &sides[0])?, self.value(2, key, &sides[2])?);
+            if single && other != was && !values.contains(&other) {
+                values.push(other);
+                puts.set(Put::Left(parent, prop, values));
+            }
             return Ok(None);
         }
         let object = |held: &Held| held.as_ref().and_then(|(value, id)| match value {
@@ -495,7 +519,7 @@ impl Settings<'_> {
             _ if one == other || other == was => one,
             _ if one == was => other,
             _ if single && !stands => {
-                puts.set(left);
+                puts.set(Put::Left(now.clone(), Prop::Map(key.to_owned()), vec![one, other]));
                 return Ok(None);
             }
             _ if single => one,

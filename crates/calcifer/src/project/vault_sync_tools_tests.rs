@@ -381,6 +381,49 @@ async fn three_that_meet_at_once() {
     }
 }
 
+/// Two with the model that stands both change the format, and a third state meets them: one with another model, whose format the merge would take or
+/// not, or one that put the old format again as it decided. One of the two formats stands, and all others are told of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_formats_of_one_model_and_a_third_state() {
+    // Which of the three is the first goes by hashes, so each a few times.
+    for third in ["late", "early", "decided"] {
+        for _ in 0..3 {
+            let f = Fixture::new().await;
+            set(&f.a, "shot", json!({"tool": KLEIN, "aspect_ratio": "1:1", "seed": 1}));
+            f.replicas().await;
+            let c = f.home.path().join("C");
+            f.clone_to(&c).await;
+            (0..9).for_each(|step| set(&f.a, "shot", json!({"seed": 100 + step})));
+            set(&f.a, "shot", json!({"tool": H3, "aspect_ratio": "21:9"}));
+            if third != "late" {
+                set(&f.b, "shot", json!({"tool": QWEN, "aspect_ratio": "9:16"}));
+            }
+            f.sync(&f.a).await;
+            f.sync(&c).await;
+            let mut others = vec!["2:3", "3:2"];
+            match third {
+                // B has the older model still, and the highest number.
+                "late" => {
+                    (0..40).for_each(|step| set(&f.b, "shot", json!({"seed": 200 + step})));
+                    set(&f.b, "shot", json!({"aspect_ratio": "4:5"}));
+                    others.push("4:5");
+                }
+                "early" => others.push("9:16"),
+                _ => drop(f.sync(&f.b).await),
+            }
+            set(&f.a, "shot", json!({"aspect_ratio": "2:3"}));
+            set(&c, "shot", json!({"aspect_ratio": "3:2"}));
+            let doc = merged(&[&f.a, &f.b, &c]);
+            assert_eq!(doc.heads(), merged(&[&c, &f.a, &f.b]).heads());
+            let is = doc.written_at(&doc.heads()).unwrap().boxes.iter().find(|held| held.name == "shot").unwrap().map();
+            let ratio = is["aspect_ratio"].as_str().unwrap();
+            assert!(is["tool"] == json!(H3) && ["2:3", "3:2"].contains(&ratio), "{third}: {is:?}");
+            let told = doc.conflicts().join("\n");
+            assert!(others.iter().all(|other| *other == ratio || told.contains(other)), "{third}, {ratio}: {told}");
+        }
+    }
+}
+
 /// Each makes a Character, and each a cut, in a box that had none: one of the two stands whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_cuts_made_apart_one_stands() {
