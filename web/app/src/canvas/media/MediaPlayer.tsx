@@ -45,6 +45,8 @@ export interface PlayerProps {
   auto?: boolean
   from?: number
   onTime?(seconds: number): void
+  /** Its first picture is drawn. */
+  onDrawn?(video: HTMLVideoElement): void
   /** The page's own file can't be read any more. */
   onLost?(): void
   controller?: VideoPlayback
@@ -53,7 +55,7 @@ export interface PlayerProps {
 /** Played on click, or at once with `auto`: a file Calcifer serves, by its API path, asked of it in pieces (cl-1220), or one straight from a machine. */
 /** `controller`: in Focus, the one transport and track drive it (cl-965), so it has no controls of its own, and a file opens at once to show
  *  its own frame at its own size, not the poster's small one stretched over it (cl-1080; Paul, 11-16). */
-export function Player({ field, path, machine, sound, seek, auto, from, onTime, onLost, controller }: PlayerProps) {
+export function Player({ field, path, machine, sound, seek, auto, from, onTime, onDrawn, onLost, controller }: PlayerProps) {
   const { client, stream } = useConnection()
   const [state, setState] = useState<"idle" | "waiting" | "playing" | "unplayable">("idle")
   const [why, setWhy] = useState("This browser can't play it")
@@ -238,7 +240,10 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
         playsInline={field === "video"}
         preload={shows ? "auto" : "none"}
         data-drawn={drawn || undefined}
-        onLoadedData={() => setDrawn(true)}
+        onLoadedData={(event) => {
+          setDrawn(true)
+          if (field === "video") onDrawn?.(event.currentTarget)
+        }}
         onEmptied={() => setDrawn(false)}
         onTimeUpdate={(event) => onTime?.(event.currentTarget.currentTime)}
         onSeeked={(event) => onTime?.(event.currentTarget.currentTime)}

@@ -72,6 +72,8 @@ export interface ActivePlayerParams {
   readonly playsOn?: number
   readonly backdrop?: Shown
   readonly backdropOpen: boolean
+  /** Open, the videos of the takes beside it, the likeliest stepped to first. */
+  readonly beside?: string[]
   readonly absentNote?: string
   readonly fps: number
 }
@@ -147,6 +149,17 @@ function imageBufferFor(asset: NodeRecord["asset"], nearImage: Shown | null, dra
     if (main) neighborPaths[main.sha256] = main.path
   }
   return { near: nearImage, neighbors, neighborPaths }
+}
+
+/** The videos of the takes beside `here`, the likeliest stepped to first. */
+function besideOf(asset: NodeRecord["asset"], here: Shown | null, pathOf: (main: MainFile) => string | undefined): string[] {
+  const takes = (asset?.prefixes ?? []).filter((take) => take.main?.field === "video" && !take.main.absent)
+  const at = takes.findIndex((take) => take.main?.sha256 === here?.sha256)
+  if (at < 0) return []
+  return [1, -1, 2, -2].flatMap((by) => {
+    const main = takes[at + by]?.main
+    return (main && pathOf(main)) || []
+  })
 }
 
 /**
@@ -247,6 +260,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       path,
       machine: "run" in source ? { ...source, project: projectId } : undefined,
       sound: audioHere && !("url" in source) ? { project: projectId, sha256: audioHere.sha256 } : undefined,
+      beside: open && field === "video" ? besideOf(asset, here, (main) => input.files?.get(main.sha256)?.plays ?? (FILE.test(main.path) ? formatFileUrl(projectId, main.path) : undefined)) : undefined,
       playsOn: path && here?.run !== undefined && playhead?.run === here.run ? playhead.at : undefined,
       backdrop: audioHere ?? undefined,
       backdropOpen: isFocused,
