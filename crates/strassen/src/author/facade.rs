@@ -1604,7 +1604,11 @@ pub(crate) trait RequestHost {
     fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()>;
     fn dense_attention(&self) -> DenseAttention;
     fn inference_profile(&self) -> crate::adapter::InferenceProfile;
-    fn set_request_loras(&mut self, loras: Arc<crate::adapter::LoraSet>) -> AuthorResult<()>;
+    fn request_loras(&self) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>>;
+    fn swap_request_loras(
+        &mut self,
+        stack: Vec<(String, crate::author::AdapterOverlay)>,
+    ) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>>;
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value);
     fn push_warning(&mut self, warning: serde_json::Value);
     fn record_encoded_video_meta(
@@ -2677,23 +2681,62 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().memory_phase(phase)
     }
 
-    /// Temporarily replace the active request LoRA set for a sub-stage (for example Orbit's
-    /// adapter-free 5 s FL2VA bridge shot), unconditionally restoring `restore_loras` before
-    /// returning so the session's warm adapter cache stays coherent.
-    pub async fn with_temporary_loras<T>(
+    /// Temporarily filter the active request LoRA stack for a sub-stage (for example Orbit's
+    /// ORB360-free 5 s bridge shot), capturing the live stack directly from the session
+    /// (preserving caller LoRAs without sharing `ResolvedRequestAdapters::loras`) and
+    /// unconditionally restoring the exact previous stack before returning.
+    pub async fn with_filtered_loras<T>(
         &mut self,
-        temp_loras: Arc<crate::adapter::LoraSet>,
-        restore_loras: Arc<crate::adapter::LoraSet>,
+        mut keep: impl FnMut(&crate::adapter::LoraAdapter) -> bool,
         f: impl AsyncFnOnce(&mut Self) -> AuthorResult<T>,
     ) -> AuthorResult<T> {
-        self.host.borrow_mut().set_request_loras(temp_loras)?;
-        let res = f(self).await;
-        let restore_res = self.host.borrow_mut().set_request_loras(restore_loras);
-        match (res, restore_res) {
-            (Ok(val), Ok(())) => Ok(val),
-            (Err(err), _) => Err(err),
-            (Ok(_), Err(restore_err)) => Err(restore_err),
+        let current = self.host.borrow().request_loras()?;
+        let mut changed = false;
+        let mut filtered_stack = Vec::with_capacity(current.len());
+        for (name, ov) in &current {
+            let total = ov.loras.len();
+            let kept: Vec<_> = ov
+                .loras
+                .adapters()
+                .iter()
+                .filter(|ad| keep(ad))
+                .cloned()
+                .collect();
+            if kept.len() == total {
+                filtered_stack.push((name.clone(), ov.clone()));
+            } else {
+                changed = true;
+                if !kept.is_empty() {
+                    let mut set = crate::adapter::LoraSet::empty();
+                    for ad in kept {
+                        set.push(ad);
+                    }
+                    filtered_stack.push((
+                        name.clone(),
+                        crate::author::AdapterOverlay {
+                            loras: Arc::new(set),
+                            slot: ov.slot.clone(),
+                        },
+                    ));
+                }
+            }
         }
+        if !changed {
+            return f(self).await;
+        }
+        let prev = self.host.borrow_mut().swap_request_loras(filtered_stack)?;
+        let res = f(self).await;
+        if let Err(restore_err) = self.host.borrow_mut().swap_request_loras(prev) {
+            tracing::error!(
+                error = %restore_err,
+                "failed to restore previous request LoRA stack after scoped filter"
+            );
+            return match res {
+                Err(err) => Err(err),
+                Ok(_) => Err(restore_err),
+            };
+        }
+        res
     }
 
     /// Look up a typed host-owned immutable session/request resource by key.
@@ -7002,19 +7045,19 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn set_request_loras(&mut self, loras: Arc<crate::adapter::LoraSet>) -> AuthorResult<()> {
-        let is_empty =
-            loras.is_empty() || crate::exec::compute_lora_set_digest(&loras) == [0u8; 32];
-        let stack = if is_empty {
-            Vec::new()
-        } else {
-            vec![(
-                "__ctx_loras__".to_owned(),
-                crate::author::AdapterOverlay::from_lora_set(loras),
-            )]
-        };
-        self.session.set_adapter_stack(stack)?;
-        Ok(())
+    fn request_loras(&self) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>> {
+        Ok(self.session.adapter_stack())
+    }
+
+    fn swap_request_loras(
+        &mut self,
+        stack: Vec<(String, crate::author::AdapterOverlay)>,
+    ) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>> {
+        let prev = self.session.adapter_stack();
+        if self.session.weights().is_some() {
+            self.session.set_adapter_stack(stack)?;
+        }
+        Ok(prev)
     }
 
     fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {

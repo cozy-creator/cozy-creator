@@ -561,17 +561,30 @@ pub fn plan_pinned_loop(
     })
 }
 
-/// Build the exact 5 s FL2VA bridge prompt used in [`OrbitLoopMode::Bridged`].
+/// Build the 5 s silent Ref2VA `[keyframe completion]` bridge prompt used in
+/// [`OrbitLoopMode::Bridged`] (executed on the mounted `transformer_ref` trunk without ORB360 LoRA).
 pub fn build_orbit_bridge_prompt(arc_degrees: u32) -> String {
     format!(
-        "[Shot 1] The camera continues a slow, smooth clockwise orbit around the completely \
+        "subject_definitions:\n\
+         The completely stationary rigid subject and surrounding scene shown in the first frame \
+         and last frame of [Shot 1].\n\n\
+         summary:\n\
+         [keyframe completion] A slow, smooth clockwise orbit continuing from the first frame to \
+         the last frame over about {arc_degrees} degrees of arc, frozen in time.\n\n\
+         retention_analysis:\n\
+         First frame and last frame of [Shot 1]: fully_preserved - the rigid subject, geometry, \
+         materials, colors, lighting, and surrounding scene remain unchanged between the two keyframes.\n\n\
+         detailed_description:\n\
+         [Shot 1] The camera continues a slow, smooth clockwise orbit around the completely \
          stationary subject, moving from the first frame's viewpoint to the last frame's viewpoint: \
          about {arc_degrees} degrees of arc over the whole shot, at constant angular speed, constant \
          radius, constant elevation and constant focal length, without pausing or reversing. The \
          subject and the whole scene stay frozen in time and perfectly rigid. No zoom, dolly, \
          camera roll, cuts, lighting changes or scene changes.\n\n\
-         overall_soundscape:\nN/A\n\n\
-         non_diegetic_music:\nN/A"
+         overall_soundscape:\n\
+         N/A\n\n\
+         non_diegetic_music:\n\
+         N/A"
     )
 }
 

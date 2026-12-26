@@ -1553,8 +1553,9 @@ impl MinimaxH3Request {
         })
     }
 
-    /// Build the 5 s silent FL2VA bridge shot (`first_frame = frame[bridge_start_frame]`,
-    /// `last_frame = frame[0]`, zero references, zero audio, run WITHOUT ORB360 LoRA) matching
+    /// Build the 5 s silent Ref2VA `[keyframe completion]` bridge shot (`first_frame` =
+    /// `frame[bridge_start_frame]`, `last_frame` = `frame[0]`, zero extra image references, zero
+    /// audio, run WITHOUT ORB360 LoRA on the mounted `transformer_ref` trunk) matching
     /// `orbit/__init__.py:173-179`.
     #[allow(clippy::too_many_arguments)]
     pub fn for_orbit_bridge(
@@ -1576,8 +1577,19 @@ impl MinimaxH3Request {
         } else {
             H3_DEFAULT_FULL_STEPS
         };
-        let raw_fl2va = h3_prompt::fl2va_prompt(bridge_prompt, true, true, f64::from(duration_s));
-        let effective_prompt = h3_prompt::enforce_silent_audio_sections(true, &raw_fl2va);
+        let ref2va_source = if h3_prompt::starts_with_section_header(bridge_prompt) {
+            h3_prompt::normalize_prompt_headers(bridge_prompt)
+        } else {
+            let trimmed = bridge_prompt.trim();
+            format!(
+                "summary:\n[keyframe completion] Smooth clockwise orbit continuing between keyframes.\n\n\
+                 detailed_description:\n{trimmed}"
+            )
+        };
+        let effective_prompt = h3_prompt::enforce_silent_audio_sections(
+            false,
+            &h3_prompt::encoder_prompt(false, &ref2va_source),
+        );
         Ok(Self {
             prompt: bridge_prompt.to_owned(),
             effective_prompt,
@@ -1594,7 +1606,9 @@ impl MinimaxH3Request {
             }),
             plate: None,
             guide_video: None,
-            has_ref_anchor: false,
+            // Run on the mounted `transformer_ref` (`Ref2VA`) trunk with native 6-section
+            // `[keyframe completion]` prompt format (never FL2VA `integrated_multimodal_description:`).
+            has_ref_anchor: true,
             continuation: None,
             pickup: None,
             retake: None,
@@ -3082,7 +3096,8 @@ mod tests {
         assert!(!pinned_req.generate_audio && !pinned_req.export_av_context);
         assert_eq!(pinned_req.profile, InferenceProfile::Aggressive);
 
-        // 5 s FL2VA bridge request for Bridged mode: zero references, first+last keyframes, silent, caller profile.
+        // 5 s Ref2VA `[keyframe completion]` bridge request for Bridged mode: zero extra refs,
+        // first+last keyframes, silent, caller profile, matching mounted `transformer_ref` trunk!
         let bridge_plan = OrbitBridgedLoopPlan {
             turn_frame: 356,
             bridge_start_frame: 326,
@@ -3097,23 +3112,57 @@ mod tests {
         let bridge_req = build_orbit_bridge_h3_request(
             &orbit_req,
             &bridge_plan,
-            frame_a,
-            frame_0,
+            frame_a.clone(),
+            frame_0.clone(),
             64,
             64,
             None,
         )
         .expect("bridge req");
-        assert!(bridge_req.references.is_empty(), "bridge shot must have zero Ref2VA refs");
-        assert_eq!(bridge_req.execution_mode(), H3ExecutionMode::Fl2va);
-        assert_eq!(bridge_req.qwen3vl_mode_str(), "fl2va");
+        assert!(bridge_req.references.is_empty(), "bridge shot must have zero extra Ref2VA refs");
+        assert!(bridge_req.has_ref_anchor);
+        assert_eq!(bridge_req.execution_mode(), H3ExecutionMode::Ref2va);
+        assert_eq!(bridge_req.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert_eq!(bridge_req.qwen3vl_mode_str(), "ref2va");
         assert!(bridge_req.first_frame.is_some() && bridge_req.last_frame.is_some());
         assert_eq!(bridge_req.duration_s, 5);
         assert_eq!(bridge_req.num_frames, H3_MIN_FRAMES);
         assert!(!bridge_req.generate_audio && !bridge_req.export_av_context && !bridge_req.needs_audio_vae());
         assert_eq!(bridge_req.profile, InferenceProfile::Quality);
+        assert!(bridge_req.effective_prompt.contains("subject_definitions:"));
+        assert!(bridge_req.effective_prompt.contains("summary:\n[keyframe completion]"));
+        assert!(bridge_req.effective_prompt.contains("retention_analysis:"));
+        assert!(bridge_req.effective_prompt.contains("detailed_description:\n[Shot 1]"));
         assert!(bridge_req.effective_prompt.contains("about 30 degrees of arc"));
-        assert!(bridge_req.effective_prompt.contains("overall_soundscape: N/A"));
-        assert!(bridge_req.effective_prompt.contains("non_diegetic_music: N/A"));
+        assert!(bridge_req.effective_prompt.contains("overall_soundscape:\nN/A"));
+        assert!(bridge_req.effective_prompt.contains("non_diegetic_music:\nN/A"));
+        assert!(
+            !bridge_req.effective_prompt.contains("integrated_multimodal_description:"),
+            "Ref2VA bridge prompt must NOT emit FL2VA integrated_multimodal_description"
+        );
+        assert!(
+            !bridge_req.effective_prompt.contains("How the reference pictures align"),
+            "Ref2VA bridge prompt must NOT emit FL2VA keyframe alignment instruction"
+        );
+
+        // Bare-text fallback also wraps cleanly into Ref2VA section headers.
+        let bare_bridge = MinimaxH3Request::for_orbit_bridge(
+            "[Shot 1] Continue clockwise orbit smoothly.",
+            frame_a,
+            frame_0,
+            64,
+            64,
+            5,
+            99,
+            true,
+            InferenceProfile::Fast,
+        )
+        .expect("bare bridge req");
+        assert_eq!(bare_bridge.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert!(bare_bridge.effective_prompt.contains("summary:\n[keyframe completion]"));
+        assert!(bare_bridge.effective_prompt.contains("detailed_description:\n[Shot 1] Continue clockwise orbit smoothly."));
+        assert!(bare_bridge.effective_prompt.contains("overall_soundscape:\nN/A"));
+        assert!(bare_bridge.effective_prompt.contains("non_diegetic_music:\nN/A"));
+        assert!(!bare_bridge.effective_prompt.contains("integrated_multimodal_description:"));
     }
 }

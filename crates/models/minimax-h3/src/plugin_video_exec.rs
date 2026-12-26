@@ -585,18 +585,21 @@ pub(crate) struct H3RequestAdapterBundle {
     pub pdd8_manifest_sha256: Option<String>,
     pub applied_names: Vec<String>,
     pub plate_adapter_receipt: Option<Value>,
-    /// Full active Orbit turn LoRA stack (`PDD-8 Turbo` + `orb360`), retained so
-    /// `OrbitLoopMode::Bridged` can swap to an ORB360-free stack for the 5 s bridge shot and
-    /// restore the turn stack unconditionally afterward.
-    pub orbit_turn_loras: Option<Arc<LoraSet>>,
 }
 
-/// Strip every `orb360:*` adapter from an Orbit turn [`LoraSet`] while keeping any PDD-8 Turbo
-/// overlay intact for `OrbitLoopMode::Bridged`'s 5 s FL2VA bridge shot (`orbit/__init__.py:175`).
+/// Predicate returning `true` for every adapter kept during `OrbitLoopMode::Bridged`'s 5 s
+/// bridge shot (preserves PDD-8 Turbo and any caller LoRAs while stripping `orb360:*`).
+#[inline]
+pub(crate) fn is_orbit_bridge_kept_adapter(adapter: &strassen::adapter::LoraAdapter) -> bool {
+    !adapter.name.starts_with("orb360:") && adapter.name != "orb360"
+}
+
+/// Strip every `orb360:*` adapter from a [`LoraSet`] while preserving PDD-8 Turbo and caller LoRAs.
+#[cfg(test)]
 pub(crate) fn orbit_bridge_loras_without_orb360(turn_loras: &LoraSet) -> Arc<LoraSet> {
     let mut out = LoraSet::empty();
     for adapter in turn_loras.adapters() {
-        if !adapter.name.starts_with("orb360:") && adapter.name != "orb360" {
+        if is_orbit_bridge_kept_adapter(adapter) {
             out.push(adapter.clone());
         }
     }
@@ -815,7 +818,6 @@ pub(crate) fn resolve_h3_request_adapters(
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
                     plate_adapter_receipt,
-                    orbit_turn_loras: None,
                 },
             )
         }
@@ -859,17 +861,19 @@ pub(crate) fn resolve_h3_request_adapters(
             applied_names.push(loaded_orb.name.clone());
             loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
             stack.push(loaded_orb);
-            let turn_loras = Arc::new(stack.into_lora_set());
+            // Keep `ResolvedRequestAdapters.loras` unshared (Arc refcount == 1) so
+            // `cozy-runtime::lora_slots::append_caller_loras` can push caller LoRAs via
+            // `Arc::get_mut`; Bridged pass 2 filters the live session stack via
+            // `Request::with_filtered_loras`.
             finish_h3_adapter_resolution(
                 fingerprint,
-                Arc::clone(&turn_loras),
+                Arc::new(stack.into_lora_set()),
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
                     adaln_tables: pdd8_meta.adaln_tables,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
                     plate_adapter_receipt: None,
-                    orbit_turn_loras: Some(turn_loras),
                 },
             )
         }
@@ -2529,6 +2533,24 @@ struct H3DecodedMuxResult {
     w_lat: usize,
 }
 
+/// Step-boundary resume & yield policy for [`execute_minimax_h3_with_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct H3ResumePolicy {
+    pub allow_resume: bool,
+    pub allow_yield: bool,
+}
+
+impl H3ResumePolicy {
+    pub(crate) const RESUMABLE: Self = Self {
+        allow_resume: true,
+        allow_yield: true,
+    };
+    pub(crate) const NON_RESUMABLE: Self = Self {
+        allow_resume: false,
+        allow_yield: false,
+    };
+}
+
 /// Stage 1: Either restore a `cr-497` step-boundary resume checkpoint (skipping Stages 2–4)
 /// or decode public references, anchors, and retake plan on rank 0.
 fn prepare_or_resume_h3_inputs<'r>(
@@ -2536,8 +2558,11 @@ fn prepare_or_resume_h3_inputs<'r>(
     eff_req: &MinimaxH3Request,
     profile: InferenceProfile,
     text_dim: usize,
+    allow_resume: bool,
 ) -> AuthorResult<H3InputPreparation<'r>> {
-    if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    if allow_resume
+        && let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec())
+    {
         let (plan, schedule, hidden_states_bf16, start_step, post_meta_opt) =
             unpack_h3_step_checkpoint(&resume_bytes).map_err(|e| {
                 AuthorError::InvalidOp {
@@ -4120,6 +4145,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
     turbo: bool,
     attention_backend: Option<AttentionBackend>,
     output_mode: H3VideoOutputMode,
+    resume_policy: H3ResumePolicy,
     prepare_req: impl FnOnce() -> AuthorResult<Cow<'a, MinimaxH3Request>>,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
     req.check_cancelled()?;
@@ -4156,6 +4182,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     &h3_req,
                     attn_policy.profile,
                     cfg.text_dim as usize,
+                    resume_policy.allow_resume,
                 )? {
                     H3InputPreparation::Resumed(state) => state,
                     H3InputPreparation::Fresh(fresh) => {
@@ -4270,7 +4297,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     meta.block_norm_weights.as_deref(),
                     is_leader,
                     start_step,
-                    true,
+                    resume_policy.allow_yield,
                 )
                 .await?
                 {
@@ -4450,6 +4477,7 @@ pub async fn execute_minimax_h3_on_request(
         h3_req.turbo,
         h3_req.attention_backend,
         H3VideoOutputMode::MuxMp4,
+        H3ResumePolicy::RESUMABLE,
         || Ok(Cow::Borrowed(h3_req)),
     )
     .await
@@ -5152,8 +5180,9 @@ pub async fn execute_minimax_h3_upscale_on_request<'r>(
 ///
 /// Decodes raw RGB8 frames directly (zero AudioVAE decode, zero intermediate MP4 round-trip),
 /// closes the 360° loop via either [`OrbitLoopMode::Pinned`] or [`OrbitLoopMode::Bridged`]
-/// (running the 5 s silent FL2VA bridge shot without ORB360 LoRA and splicing cleanly onto
-/// `0..bridge_start_frame`), and performs ONE single all-intra H.264 encode (standard preset).
+/// (running the 5 s silent Ref2VA `[keyframe completion]` bridge shot without ORB360 LoRA and
+/// splicing cleanly onto `0..bridge_start_frame`), and performs ONE single all-intra H.264 encode
+/// (standard preset).
 pub async fn execute_orbit_on_request(
     req: &mut Request<'_>,
     orbit_req: &OrbitRequest,
@@ -5171,6 +5200,7 @@ pub async fn execute_orbit_on_request(
         orbit_req.turbo,
         None,
         H3VideoOutputMode::RawRgb8,
+        H3ResumePolicy::RESUMABLE,
         || {
             let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
             let h3_req = build_orbit_h3_request(
@@ -5229,91 +5259,88 @@ pub async fn execute_orbit_on_request(
                     turn_raw: Vec<u8>,
                     turn_frames: usize,
                     bridge_plan: OrbitBridgedLoopPlan,
-                    start_frame_rgb: Vec<u8>,
-                    first_frame_rgb: Vec<u8>,
                     turn_warnings: Vec<String>,
                 }
-                let mut leader_bridge = if h3_out.follower_completed {
-                    None
-                } else {
-                    let turn_raw = h3_out.raw_rgb8_frames.ok_or_else(|| {
-                        invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn")
-                    })?;
-                    let (w, h) = (h3_out.width, h3_out.height);
-                    let frame_bytes = (w as usize) * (h as usize) * 3;
-                    let turn_frames =
-                        (h3_out.num_frames as usize).min(turn_raw.len() / frame_bytes.max(1));
-                    if turn_frames < 2 {
-                        return Err(invalid_op(
-                            "orbit",
-                            format!("orbit expected >= 2 generated frames, got {turn_frames}"),
-                        ));
-                    }
-                    let frame_slices: Vec<&[u8]> = (0..turn_frames)
-                        .map(|i| &turn_raw[i * frame_bytes..(i + 1) * frame_bytes])
-                        .collect();
-                    let bridge_plan =
-                        plan_bridged_loop(&frame_slices, w as usize, h as usize)
-                            .map_err(|e| invalid_op("plan_bridged_loop", e))?;
-                    let s = bridge_plan.bridge_start_frame;
-                    let start_frame_rgb =
-                        turn_raw[s * frame_bytes..(s + 1) * frame_bytes].to_vec();
-                    let first_frame_rgb = turn_raw[..frame_bytes].to_vec();
-                    tracing::info!(
-                        turn_frame = bridge_plan.turn_frame,
-                        bridge_start_frame = bridge_plan.bridge_start_frame,
-                        bridge_span_frames = bridge_plan.bridge_span_frames,
-                        arc_degrees = bridge_plan.arc_degrees,
-                        tail_psnr_db = format_args!("{:.2}", bridge_plan.tail_psnr_db),
-                        "orbit bridged loop running 5s FL2VA bridge shot without ORB360 LoRA"
-                    );
-                    Some(BridgeLeaderState {
-                        width: w,
-                        height: h,
-                        turn_raw,
-                        turn_frames,
-                        bridge_plan,
-                        start_frame_rgb,
-                        first_frame_rgb,
-                        turn_warnings: h3_out.warnings,
-                    })
-                };
+                // Defer ALL fallible rank-0 turn-frame checks & `plan_bridged_loop` into Pass 2's
+                // `prepare_req` closure (inside `leader_prepare_then_run`) so multi-GPU (`W > 1`)
+                // followers receive `LeaderPrepWire::LeaderFailed` instead of deadlocking!
+                let pass1_follower = h3_out.follower_completed;
+                let mut pass1_for_leader = (!pass1_follower).then_some(h3_out);
 
-                let turn_loras = req
-                    .host_resource::<H3RequestAdapterBundle>(H3_ADAPTER_BUNDLE_RESOURCE_KEY)
-                    .and_then(|b| b.orbit_turn_loras.clone())
-                    .unwrap_or_else(LoraSet::empty_arc);
-                let bridge_loras = orbit_bridge_loras_without_orb360(&turn_loras);
-
-                let bridge_req_slot = &mut leader_bridge;
-                let bridge_out = req
-                    .with_temporary_loras(bridge_loras, turn_loras, async move |req| {
-                        execute_minimax_h3_with_request(
+                let (bridge_out, leader_bridge) = req
+                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async move |req| {
+                        let mut leader_bridge: Option<BridgeLeaderState> = None;
+                        let bridge_out = execute_minimax_h3_with_request(
                             req,
                             orbit_req.turbo,
                             None,
                             H3VideoOutputMode::RawRgb8,
+                            // Pass 2 must NOT re-consume Pass 1's resume checkpoint or yield
+                            // mid-bridge and discard Pass 1's already-decoded turn RGB8 frames.
+                            H3ResumePolicy::NON_RESUMABLE,
                             || {
-                                let st = bridge_req_slot.as_mut().ok_or_else(|| {
-                                    invalid_op("execute_orbit_bridge", "missing rank-0 bridge state")
+                                let turn_out = pass1_for_leader.take().ok_or_else(|| {
+                                    invalid_op("execute_orbit_bridge", "missing rank-0 turn output")
                                 })?;
+                                let turn_raw = turn_out.raw_rgb8_frames.ok_or_else(|| {
+                                    invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn")
+                                })?;
+                                let (w, h) = (turn_out.width, turn_out.height);
+                                let frame_bytes = (w as usize) * (h as usize) * 3;
+                                let turn_frames = (turn_out.num_frames as usize)
+                                    .min(turn_raw.len() / frame_bytes.max(1));
+                                if turn_frames < 2 {
+                                    return Err(invalid_op(
+                                        "orbit",
+                                        format!(
+                                            "orbit expected >= 2 generated frames, got {turn_frames}"
+                                        ),
+                                    ));
+                                }
+                                let frame_slices: Vec<&[u8]> = (0..turn_frames)
+                                    .map(|i| &turn_raw[i * frame_bytes..(i + 1) * frame_bytes])
+                                    .collect();
+                                let bridge_plan =
+                                    plan_bridged_loop(&frame_slices, w as usize, h as usize)
+                                        .map_err(|e| invalid_op("plan_bridged_loop", e))?;
+                                let s = bridge_plan.bridge_start_frame;
+                                let start_frame_rgb =
+                                    turn_raw[s * frame_bytes..(s + 1) * frame_bytes].to_vec();
+                                let first_frame_rgb = turn_raw[..frame_bytes].to_vec();
+                                tracing::info!(
+                                    turn_frame = bridge_plan.turn_frame,
+                                    bridge_start_frame = bridge_plan.bridge_start_frame,
+                                    bridge_span_frames = bridge_plan.bridge_span_frames,
+                                    arc_degrees = bridge_plan.arc_degrees,
+                                    tail_psnr_db = format_args!("{:.2}", bridge_plan.tail_psnr_db),
+                                    "orbit bridged loop running 5s Ref2VA bridge shot without ORB360 LoRA"
+                                );
                                 let bridge_req = build_orbit_bridge_h3_request(
                                     orbit_req,
-                                    &st.bridge_plan,
-                                    std::mem::take(&mut st.start_frame_rgb),
-                                    std::mem::take(&mut st.first_frame_rgb),
-                                    st.width,
-                                    st.height,
+                                    &bridge_plan,
+                                    start_frame_rgb,
+                                    first_frame_rgb,
+                                    w,
+                                    h,
                                     Some(effective_profile),
                                 )?;
+                                leader_bridge = Some(BridgeLeaderState {
+                                    width: w,
+                                    height: h,
+                                    turn_raw,
+                                    turn_frames,
+                                    bridge_plan,
+                                    turn_warnings: turn_out.warnings,
+                                });
                                 Ok(Cow::Owned(bridge_req))
                             },
                         )
-                        .await
+                        .await?;
+                        Ok((bridge_out, leader_bridge))
                     })
                     .await?;
 
-                if h3_out.follower_completed || bridge_out.follower_completed {
+                if pass1_follower || bridge_out.follower_completed {
                     return Ok(Video::follower_noop());
                 }
                 let st = leader_bridge.ok_or_else(|| {
@@ -6387,7 +6414,7 @@ mod tests {
         }
         assert_eq!(seam_psnr_db, 99.0, "exact closing frame match with frame 0 yields 99 dB PSNR");
 
-        // 2. ORB360 LoRA stripping for bridge shot: preserves PDD-8 Turbo, removes orb360:*.
+        // 2. ORB360 LoRA stripping for bridge shot: preserves PDD-8 Turbo AND caller LoRAs, removes orb360:*.
         let mk_adapter = |name: &str| {
             LoraAdapter::from_layers(
                 name,
@@ -6409,10 +6436,14 @@ mod tests {
         };
         let turn_loras = LoraSet::empty()
             .with_adapter(mk_adapter("minimax-h3-pdd8-ref2va:abc123"))
-            .with_adapter(mk_adapter("orb360:deadbeef"));
+            .with_adapter(mk_adapter("orb360:deadbeef"))
+            .with_adapter(mk_adapter("caller:cafebabe:style"));
         let bridge_loras = orbit_bridge_loras_without_orb360(&turn_loras);
-        assert_eq!(bridge_loras.len(), 1);
-        assert_eq!(bridge_loras.adapters()[0].name, "minimax-h3-pdd8-ref2va:abc123");
+        let bridge_names: Vec<&str> = bridge_loras.adapters().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            bridge_names,
+            vec!["minimax-h3-pdd8-ref2va:abc123", "caller:cafebabe:style"]
+        );
 
         // 3. Single-pass Orbit MP4 config uses standard `"medium"` preset (NOT `"ultrafast"`),
         //    GOP=1 all-intra, and exact Orbit metadata JSON.
@@ -6423,5 +6454,293 @@ mod tests {
             cfg.metadata.get("comment").map(String::as_str),
             Some(r#"{"orbit":{"degrees":360,"direction":"cw","loops":true}}"#)
         );
+    }
+
+    #[test]
+    fn orbit_bridged_keeps_unshared_lora_set_preserves_caller_loras_and_skips_resume_on_pass2() {
+        use cozy_model_catalog::models::orbit::OrbitInput;
+        use cozy_plugin_spec::ModelInputs as _;
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+        use strassen_model::{EntrypointPrepareHints, HostAuthorSession, InvokeMeta, LocalRunHarness};
+        use tensorfs::format::{
+            Body, COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_DIT, ClassRef, Component, ComponentV2,
+            Config, Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata,
+            Tensor,
+        };
+        use tensorfs::store::Store;
+
+        use crate::plugin_video_req::prepare_orbit_request;
+
+        // 1. `resolve_h3_request_adapters` for Orbit MUST return an unshared `Arc<LoraSet>`
+        //    (strong_count == 1) so `cozy-runtime::lora_slots::append_caller_loras` (`Arc::get_mut`)
+        //    succeeds when a caller passes custom LoRAs.
+        let dir = tempfile::tempdir().unwrap();
+        let tfs_store = Store::shared(dir.path().join("store")).unwrap();
+        let make_ck = |name: &str, arch: &str, config: Value, tensors: &[(&str, &[u64])]| {
+            let config: Config = serde_json::from_value(config).unwrap();
+            let mut sorted: Vec<(&str, &[u64])> = tensors.to_vec();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let (mut bytes, mut listed) = (Vec::new(), Vec::new());
+            for (key, shape) in sorted {
+                let length = 4 * shape.iter().product::<u64>();
+                let at = Location { chunk: 0, offset: bytes.len() as u64, length };
+                bytes.resize(bytes.len() + (length as usize).next_multiple_of(4096), 0u8);
+                listed.push(Tensor {
+                    key: key.into(),
+                    dtype: Dtype::F32,
+                    shape: shape.to_vec(),
+                    body: Body::Data(at),
+                });
+            }
+            let n_tensors = listed.len();
+            let comp = Component {
+                name: name.into(),
+                class: ClassRef::new("test", "1", name),
+                config,
+                tensors: listed,
+                ..Default::default()
+            };
+            let chunk = tfs_store.put_bytes(&bytes).unwrap();
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk.length,
+                },
+            )]);
+            let hdr = Header::new_v2(
+                vec![chunk],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: arch.into(),
+                    groups,
+                    tensor_groups: vec![GROUP_PINNED_SHARED; n_tensors],
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let id = tfs_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(tfs_store.checkpoint_by_digest(&id.sha256).unwrap())
+        };
+        let cfg_val = serde_json::to_value(MinimaxH3Config {
+            num_layers: 1,
+            hidden_size: 4,
+            attention_head_dim: 8,
+            num_attention_heads: 1,
+            rope_freq_dim: 1,
+            ..MinimaxH3Config::ref2va()
+        })
+        .unwrap();
+        let ref_trunk = make_ck(
+            "transformer_ref",
+            COZY_ARCH_MINIMAX_H3_DIT,
+            cfg_val,
+            &[("transformer_blocks.0.attn.to_q.weight", &[8, 4])],
+        );
+        let ref_turbo = make_ck(
+            "ref2va_turbo",
+            COZY_ARCH_LORA,
+            json!({}),
+            &[
+                ("proj_out.weight", &[8, 2, 4]),
+                ("proj_out.bias", &[8, 2]),
+                ("audio_proj_out.weight", &[8, 2, 4]),
+                ("audio_proj_out.bias", &[8, 2]),
+                ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+                ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+            ],
+        );
+        let orb_lora = make_ck(
+            "lora",
+            COZY_ARCH_LORA,
+            json!({}),
+            &[
+                ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+                ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+            ],
+        );
+        let mut wslots = WeightSlots::new();
+        wslots.insert_checkpoint("primary", ref_trunk, None);
+        wslots.insert_checkpoint("pdd8", ref_turbo, None);
+        wslots.insert_checkpoint("invoke_source.lora", orb_lora, None);
+        let orbit_in = OrbitInput::from_wire_value(json!({
+            "prompt": {
+                "text": "<hero>",
+                "references": [{ "key": "hero", "type": "image", "file": "sha256:hero" }]
+            },
+            "loop_mode": "bridged"
+        }))
+        .unwrap();
+        let prep = prepare_orbit_request(&orbit_in, (None, None)).unwrap();
+        let hints = EntrypointPrepareHints::typed("orbit").with_prepared_state(prep);
+        let mut resolved = resolve_h3_request_adapters(&hints, &wslots, None)
+            .expect("resolve orbit adapters")
+            .expect("fresh resolution");
+        assert_eq!(
+            Arc::strong_count(&resolved.loras),
+            1,
+            "ResolvedRequestAdapters.loras must have strong_count == 1 for append_caller_loras Arc::get_mut"
+        );
+        assert!(
+            Arc::get_mut(&mut resolved.loras).is_some(),
+            "Arc::get_mut on Orbit resolved LoraSet must succeed"
+        );
+
+        // 2. Live `Request::with_filtered_loras` / `swap_request_loras` strips ONLY `orb360:*`,
+        //    preserves both PDD-8 Turbo AND caller LoRAs during Pass 2, and unconditionally
+        //    restores the original 3-adapter stack on both `Ok` and `Err`.
+        let weight_store = Arc::new(CheckpointWeightStore::new());
+        weight_store
+            .insert_f32("model", "transformer_blocks.0.attn.to_q.weight", [4, 4], &[0.0f32; 16])
+            .unwrap();
+        let mk_ad = |name: &str| {
+            LoraAdapter::from_layers(
+                name,
+                LoraFormat::DiffusersLora,
+                1.0,
+                vec![LoraLayerDelta::new(
+                    "transformer_blocks.0.attn.to_q",
+                    4,
+                    4,
+                    1,
+                    1.0,
+                    vec![0.1; 4],
+                    vec![0.1; 4],
+                    None,
+                    LoraFormat::DiffusersLora,
+                )
+                .unwrap()],
+            )
+        };
+        let initial_set = Arc::new(
+            LoraSet::empty()
+                .with_adapter(mk_ad("minimax-h3-pdd8-ref2va:abc123"))
+                .with_adapter(mk_ad("orb360:deadbeef"))
+                .with_adapter(mk_ad("caller:cafebabe:style")),
+        );
+        let mut harness = LocalRunHarness::new();
+        let mut host = HostAuthorSession::open_cpu(
+            Arc::clone(&harness.engine),
+            Arc::clone(&weight_store),
+        )
+        .unwrap();
+        let mut env = harness
+            .env()
+            .with_loras(initial_set)
+            .with_invoke_meta(InvokeMeta {
+                resume_checkpoint: Some(Arc::from(vec![0xDE, 0xAD, 0xBE, 0xEF])),
+                ..Default::default()
+            });
+
+        let active_names = |store: &CheckpointWeightStore| -> Vec<String> {
+            store
+                .adapter_stack()
+                .into_iter()
+                .flat_map(|(_, ov)| {
+                    ov.loras
+                        .adapters()
+                        .iter()
+                        .map(|a| a.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let full_expected = vec![
+            "minimax-h3-pdd8-ref2va:abc123".to_owned(),
+            "orb360:deadbeef".to_owned(),
+            "caller:cafebabe:style".to_owned(),
+        ];
+        let bridge_expected = vec![
+            "minimax-h3-pdd8-ref2va:abc123".to_owned(),
+            "caller:cafebabe:style".to_owned(),
+        ];
+
+        let store_ref = Arc::clone(&weight_store);
+        let full_expected_inner = full_expected.clone();
+        let bridge_expected_inner = bridge_expected.clone();
+        host.run_request(&mut env, 1, move |req| {
+            Box::pin(async move {
+                assert_eq!(active_names(&store_ref), full_expected_inner);
+
+                // 2a. Ok path: strips orb360, keeps PDD-8 + caller LoRA, then restores full stack.
+                let seen_ok = req
+                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async |_| {
+                        Ok(active_names(&store_ref))
+                    })
+                    .await
+                    .expect("with_filtered_loras Ok");
+                assert_eq!(seen_ok, bridge_expected_inner);
+                assert_eq!(active_names(&store_ref), full_expected_inner);
+
+                // 2b. Err path: restores full stack unconditionally even when bridge fails.
+                let mut seen_err_inner = Vec::new();
+                let err = req
+                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async |_| {
+                        seen_err_inner = active_names(&store_ref);
+                        Err::<(), _>(invalid_op("synthetic_bridge_failure", "boom"))
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("boom"));
+                assert_eq!(seen_err_inner, bridge_expected_inner);
+                assert_eq!(active_names(&store_ref), full_expected_inner);
+
+                // 3. `H3ResumePolicy::NON_RESUMABLE` (`allow_resume = false, allow_yield = false`):
+                //    Pass 1 (`allow_resume = true`) attempts to unpack `req.resume_checkpoint()`,
+                //    while Pass 2 (`allow_resume = false`) ignores Pass 1's checkpoint and decodes fresh!
+                assert!(!H3ResumePolicy::NON_RESUMABLE.allow_resume);
+                assert!(!H3ResumePolicy::NON_RESUMABLE.allow_yield);
+                assert!(H3ResumePolicy::RESUMABLE.allow_resume);
+                assert!(H3ResumePolicy::RESUMABLE.allow_yield);
+
+                let bridge_req = MinimaxH3Request::for_orbit_bridge(
+                    &crate::orbit::build_orbit_bridge_prompt(30),
+                    vec![10u8; 64 * 64 * 3],
+                    vec![200u8; 64 * 64 * 3],
+                    64,
+                    64,
+                    5,
+                    99,
+                    true,
+                    InferenceProfile::Fast,
+                )
+                .unwrap();
+                let pass1_resume_err = prepare_or_resume_h3_inputs(
+                    req,
+                    &bridge_req,
+                    InferenceProfile::Fast,
+                    4,
+                    H3ResumePolicy::RESUMABLE.allow_resume,
+                )
+                .err()
+                .expect("allow_resume=true must read invalid resume_checkpoint bytes");
+                assert!(
+                    pass1_resume_err.to_string().contains("unpack_h3_step_checkpoint"),
+                    "unexpected error: {pass1_resume_err}"
+                );
+                let pass2_prep = prepare_or_resume_h3_inputs(
+                    req,
+                    &bridge_req,
+                    InferenceProfile::Fast,
+                    4,
+                    H3ResumePolicy::NON_RESUMABLE.allow_resume,
+                )
+                .expect("allow_resume=false must ignore Pass 1 resume_checkpoint and prepare fresh");
+                match pass2_prep {
+                    H3InputPreparation::Fresh(fresh) => {
+                        assert!(fresh.decoded_first.is_some());
+                        assert!(fresh.decoded_last.is_some());
+                        assert!(fresh.decoded_refs.is_empty());
+                    }
+                    H3InputPreparation::Resumed(_) => {
+                        panic!("Pass 2 with allow_resume=false must never enter Resumed state");
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("HostAuthorSession run_request must succeed");
+        assert_eq!(active_names(&weight_store), full_expected);
     }
 }
