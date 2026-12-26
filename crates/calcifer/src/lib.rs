@@ -4530,13 +4530,20 @@ impl Calcifer {
     }
 
     /// The spec as the machine is sent it, under the machine's send lock: a warm set merged into
-    /// what the machine reported after the runs sent before it, then the access minted for it.
-    async fn sent_spec(&self, run: &RunRow, _machine: &str) -> Result<v1::RunSpec, Stop> {
+    /// what the machine reported after the runs sent before it, then the access minted for it. `batch` only goes to an engine that says
+    /// it knows it: an older one refuses every run sent with it. There it's `normal`.
+    async fn sent_spec(&self, run: &RunRow, machine: &str) -> Result<v1::RunSpec, Stop> {
         let mut spec = run.spec.clone();
         if let Some(machine) = &run.machine
             && let Some(warm) = lock(&self.warm).get_mut(&(run.project_root.as_ref().map(|_|run.owner.clone()),machine.clone()))
         {
             machines::merge_warm(warm, &mut spec);
+        }
+        if spec.priority == v1::Priority::Batch {
+            let frame = self.machines().and_then(|machines| machines.live_frame(machine));
+            if !frame.is_some_and(|frame| frame.node.has_capability(v1::node_cap::PRIORITIES_V1)) {
+                spec.priority = v1::Priority::Normal;
+            }
         }
         let access = self.access(run, &spec).await?;
         self.finish_spec(run, &mut spec, access);
@@ -5133,6 +5140,34 @@ mod tests {
             calcifer.store.settle(id.as_str(), &outcome, 1).unwrap();
             let row = calcifer.store.run(id.as_str()).unwrap().unwrap();
             assert_eq!(calcifer.record(&row).unwrap().gpu_width, expected, "case {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_engine_that_knows_batch_is_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &Default::default(), false);
+        calcifer.store.put_machine(&MachineRow {
+            name: "pod".into(), kind: ::api::calcifer::MachineKind::Rental, trust: store::Trust::Own,
+            hub: String::new(), rental_id: None, endpoint: None, key: dir.path().join("pod.key"),
+            state: ::api::calcifer::MachineState::Ready, served: true, reason: None, tier: None,
+        }).unwrap();
+        let (run, _) = calcifer.store.submit("ahead", "ahead", NewRun {
+            project: None, id: RunId::mint([1; 12]), kind: ::api::calcifer::Kind::Call, target: "qwen4/ask".into(),
+            hub: None, machine: Some("pod".into()), pinned: false, spec: v1::RunSpec { priority: v1::Priority::Batch, ..Default::default() },
+            out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+            batch: String::new(), job: None, task: store::Task::None,
+        }).unwrap();
+        let sent = async || calcifer.sent_spec(&run, "pod").await.unwrap_or_else(|_| panic!("it isn't sent")).priority;
+        assert_eq!(sent().await, v1::Priority::Normal, "nothing was heard of its engine");
+        for (says, priority) in [(vec![], v1::Priority::Normal), (vec![v1::node_cap::PRIORITIES_V1.into()], v1::Priority::Batch)] {
+            let mut frame = v1::StatusFrame::default();
+            frame.node.capabilities = says;
+            machines.stream_test_frame("pod", frame);
+            assert_eq!(sent().await, priority);
         }
     }
 
