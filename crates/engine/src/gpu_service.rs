@@ -795,6 +795,8 @@ struct RunFiles {
     store: Option<PathBuf>,
     memo: Option<Arc<crate::memo::Memo>>,
     inputs: Staged,
+    /// What its sender installed, which it may call.
+    installed: Vec<crate::journal::Installation>,
     /// Free on the disk that its outputs go to.
     free: u64,
 }
@@ -4971,6 +4973,7 @@ impl Pool {
             api::interface::weights_outputs(&entry).all(|(_, max_bytes)| max_bytes.is_none()) && !entrypoint_declares_binary_output(&entry)
         });
         let pool = Arc::downgrade(self);
+        let actor = record.submission.as_ref().map(|sent| sent.actor.clone()).unwrap_or_default();
         move |engine, id| {
             // However long it waited for its place: a host may begin to swap at any time.
             if engine.files_may_leave() {
@@ -4988,6 +4991,7 @@ impl Pool {
                         (Some(scope), Some(pool)) => Some(pool.memo_for_private(scope)?),
                         _ => None,
                     },
+                    installed: crate::private_io::within(private.clone(), || engine.installations(&actor))?,
                     store: private.map(|_| store.root().to_path_buf()),
                     inputs: stage_inputs(engine, id, &spool.0, &inputs)?,
                     free: crate::reclaim::measure(if inline { engine.run_data_root() } else { &spool.0 }).map_or(0, |disk| disk.free()),
@@ -5198,7 +5202,6 @@ impl Pool {
             .as_ref()
             .map(|s| s.actor.clone())
             .unwrap_or_default();
-        let installed_for_actor = engine.installations(&actor).unwrap_or_default();
         let interface_path = held.interface_file()?;
         let wasm = held
             .record
@@ -5209,11 +5212,7 @@ impl Pool {
             devices: "0".into(),
             application: held.record.application.clone(),
             package_interface: interface_path.clone(),
-            call_interfaces: crate::calls::call_interfaces_for(
-                held,
-                Some(plan.entrypoint.as_str()),
-                &installed_for_actor,
-            ),
+            call_interfaces: crate::calls::call_interfaces_for(held, Some(plan.entrypoint.as_str()), &files.installed),
             constructions: constructions(plan),
             memo: self.memo.as_ref().map(|_| executor_api::MemoSettings {
                 process_bytes: -1,
@@ -5390,7 +5389,7 @@ impl Pool {
         }
 
         // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
-        let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
+        let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool, &files.installed)));
         let mut beginning = crate::calls::Seen::beginning(engine, id);
         beginning.times = std::mem::take(times);
         let seen = Arc::new(Mutex::new(beginning));
@@ -6134,21 +6133,13 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
-        let installed_for_actor = engine
-            .get(id)
-            .ok()
-            .and_then(|r| r.submission.map(|s| s.actor))
-            .and_then(|actor| engine.installations(&actor).ok())
-            .unwrap_or_default();
+        // What's only loaded ahead took no files.
+        let installed = files.as_ref().map(|files| files.installed.as_slice()).unwrap_or_default();
         let desired_start = Start {
             devices: if degree > 0 { "0".into() } else { String::new() },
             application: held.record.application.clone(),
             package_interface: interface_path.clone(),
-            call_interfaces: crate::calls::call_interfaces_for(
-                held,
-                Some(plan.entrypoint.as_str()),
-                &installed_for_actor,
-            ),
+            call_interfaces: crate::calls::call_interfaces_for(held, Some(plan.entrypoint.as_str()), installed),
             constructions: constructions(plan),
             memo: worker.executor.memo_settings(),
             gpu_memory_limit: self.config.gpu_memory_limit,
@@ -6374,11 +6365,11 @@ impl Pool {
         let weights: BTreeMap<String, u64> = api::interface::weights_outputs(&entry)
             .filter_map(|(output, max_bytes)| Some((output.to_owned(), max_bytes?)))
             .collect();
-        let RunFiles { spool, scratch, store, inputs, free, .. } = files.ok_or_else(|| io::Error::other("a call without its files"))?;
+        let RunFiles { spool, scratch, store, inputs, installed, free, .. } = files.ok_or_else(|| io::Error::other("a call without its files"))?;
         let spool = spool.0.clone();
         if let Some(scratch) = &scratch { worker.executor.scratch_call(scratch); }
         callbacks.spool = (!spool.as_os_str().is_empty()).then(|| spool.clone());
-        let caller = calls.map(|c| c.caller(&record, held, document, &spool));
+        let caller = calls.map(|c| c.caller(&record, held, document, &spool, &installed));
         callbacks.caller = caller.as_ref();
         let operation = crate::call_memo::operation(
             &held.record,
@@ -10491,7 +10482,7 @@ mod option_b_pool_tests {
         fn project(&self, name: &str) -> LocalPrivateStorage {
             let view = self.dir.path().join(name);
             fs::create_dir(&view).unwrap();
-            let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+            let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: false };
             let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
             fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
             assert!(crate::private_io::admit(&self.service.engine, &storage, &marker.token, "u").unwrap());
@@ -11483,9 +11474,12 @@ mod option_b_pool_tests {
         let invocation = crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, inputs: vec![input], local_private: Some(storage.clone()), ..Default::default() };
         let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "run", digest: "sha256:run", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
         let plan = Plan { id: "p".into(), construction: "c".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+        let own = crate::journal::Installation { actor: "u".into(), alias: "own".into(), generation: "o".repeat(32), package: "local/own".into(), interface: b"{}".to_vec(), ..Default::default() };
+        crate::private_io::within(Some(storage.clone()), || engine.bind_installation(own.clone())).unwrap();
         let takes = || pool.takes(&run, &held, &plan, false)(engine, &run.id).unwrap();
         let clip = |files: &RunFiles| fs::read(&files.inputs.inputs["clip"].local).ok();
         let (first, second) = (takes(), takes());
+        assert!(first.installed.contains(&own), "it may call its project's own packages");
         assert_ne!(first.spool.0, second.spool.0);
         let left = first.spool.0.clone();
         drop(first);

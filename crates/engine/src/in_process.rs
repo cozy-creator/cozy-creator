@@ -3577,9 +3577,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let opts = || local_options(dir.path(), 19);
             let mut host = InProcessMachine::boot_local(opts()).await.unwrap();
-            let (mut project, token, _) = project(dir.path());
-            project.ordinary = false;
-            at(&mut project, &token, &dir.path().join("project"));
+            // An encrypted one's package would be in it, and its row with it.
+            let (project, token, _) = project(dir.path());
             let machine = host.machine().with_private(project.clone(), token);
             send_own(&machine, &project, "run").await;
             trapped(&machine, "run").await;
@@ -3616,10 +3615,19 @@ mod tests {
         let opts = || local_options(dir.path(), 14);
         let mut host = InProcessMachine::boot_local(opts()).await.unwrap();
         let shared = host.live().unwrap().runs.service.catalog.root().to_path_buf();
-        // Copies it to where all packages are, for whoever has it now.
-        let for_all = |own: &Path| {
+        // As an earlier build had it: the package where all are, its row in the machine's journal, and none of a project closed since.
+        let for_all = |own: &Path, had: &[(&v1::LocalPrivateStorage, bool)]| {
             let records = rusqlite::Connection::open(shared.with_file_name("execution/executions.sqlite3")).unwrap();
-            records.execute("UPDATE installations SET record=json_remove(record,'$.in_project')", []).unwrap();
+            for (project, closed) in had {
+                let its = rusqlite::Connection::open(project.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+                let mut find = its.prepare("DELETE FROM installations RETURNING actor,alias,record").unwrap();
+                let rows: Vec<[String; 3]> = find.query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?])).unwrap().map(Result::unwrap).collect();
+                assert_eq!(rows.len(), 1);
+                for [actor, alias, record] in rows.into_iter().filter(|_| !closed) {
+                    let actor = format!("local-private:{}:{}:{actor}", project.project_id.len(), project.project_id);
+                    records.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", [actor, alias, record]).unwrap();
+                }
+            }
             let to = shared.join(own.file_name().unwrap());
             std::fs::create_dir(&to).unwrap();
             for file in ["module.wasm", "release.json", ".hold"] {
@@ -3643,7 +3651,13 @@ mod tests {
         second.ordinary = false;
         at(&mut second, &second_token, &dir.path().join("second/project"));
         let second_packages = second.view_root.join(".vault-machine/generations");
-        for id in ["here", "moved", "two-have-it", "one-was-closed", "unnamed"] {
+        for id in ["here", "moved", "two-have-it", "one-was-closed", "packages-gone", "unnamed"] {
+            // As after the project's key changed: what's installed is still said, and is installed again.
+            if id == "packages-gone" {
+                stop(host);
+                std::fs::remove_dir_all(view.join(".vault-machine/generations")).unwrap();
+                host = InProcessMachine::boot_local(opts()).await.unwrap();
+            }
             if id == "moved" {
                 let elsewhere = dir.path().join("elsewhere");
                 std::fs::rename(&view, &elsewhere).unwrap();
@@ -3665,7 +3679,7 @@ mod tests {
                 stop(host);
                 let own = only(&packages);
                 std::fs::remove_dir_all(only(&second_packages)).unwrap();
-                for_all(&own);
+                for_all(&own, &[(&project, false), (&second, closed)]);
                 std::fs::remove_dir_all(&own).unwrap();
                 host = InProcessMachine::boot_local(opts()).await.unwrap();
                 assert_eq!(std::fs::read(only(&shared).join("module.wasm")).unwrap(), wasm, "its project isn't open yet");
@@ -3701,7 +3715,7 @@ mod tests {
             }
             if id == "unnamed" {
                 stop(host);
-                for_all(&own);
+                for_all(&own, &[(&project, true)]);
                 host = InProcessMachine::boot_local(opts()).await.unwrap();
             }
             let mut folders = vec![dir.path().to_path_buf()];
