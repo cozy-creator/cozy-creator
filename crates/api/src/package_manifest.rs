@@ -363,6 +363,8 @@ pub enum NativeUserFormatConfig {
     },
     MediaHeaderPrefix {
         item_template: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_prefix: Option<String>,
     },
 }
 
@@ -384,11 +386,13 @@ impl From<cozy_plugin_spec::NativeUserFormat> for NativeUserFormatConfig {
                     sep: sep.to_owned(),
                 }
             }
-            cozy_plugin_spec::NativeUserFormat::MediaHeaderPrefix { item_template } => {
-                Self::MediaHeaderPrefix {
-                    item_template: item_template.to_owned(),
-                }
-            }
+            cozy_plugin_spec::NativeUserFormat::MediaHeaderPrefix {
+                item_template,
+                draft_prefix,
+            } => Self::MediaHeaderPrefix {
+                item_template: item_template.to_owned(),
+                draft_prefix: draft_prefix.map(str::to_owned),
+            },
         }
     }
 }
@@ -409,6 +413,7 @@ pub enum NativeOutputUnwrapConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ratio_follow_key: Option<String>,
     },
+    Ph3Upsampler,
 }
 
 impl From<cozy_plugin_spec::NativeOutputUnwrapSpec> for NativeOutputUnwrapConfig {
@@ -427,6 +432,7 @@ impl From<cozy_plugin_spec::NativeOutputUnwrapSpec> for NativeOutputUnwrapConfig
                 aspect_key: aspect_key.map(str::to_owned),
                 ratio_follow_key: ratio_follow_key.map(str::to_owned),
             },
+            cozy_plugin_spec::NativeOutputUnwrapSpec::Ph3Upsampler => Self::Ph3Upsampler,
         }
     }
 }

@@ -567,12 +567,43 @@ pub mod ops {
         let has_images = !capped_images.is_empty();
         let inferable_specs = parse_inferable_params(&input.inferable_params);
 
+        // When callers pass raw `images` without a `media` list, synthesize unlabeled image slots
+        // for official inline `<Picture {n}>: <__media__>` formatting without imposing fake label
+        // requirements on `validate_enhanced_output`.
+        let official_canonical = if has_images
+            && !canonical
+                .media
+                .iter()
+                .any(|m| m.kind.eq_ignore_ascii_case("image"))
+        {
+            let mut with_slots = canonical.clone();
+            with_slots.media = capped_images
+                .iter()
+                .enumerate()
+                .map(|(idx, asset)| CanonicalMedia {
+                    slot: idx + 1,
+                    role: if idx == 0 {
+                        "edit".to_owned()
+                    } else {
+                        "reference".to_owned()
+                    },
+                    kind: "image".to_owned(),
+                    label: String::new(),
+                    asset: asset.clone(),
+                    description: None,
+                })
+                .collect();
+            Some(with_slots)
+        } else {
+            None
+        };
+
         // Owner decision (2026-12-25 / cl-1629): `official` uses the pipeline's declared native
         // rewriter when present and falls back cleanly to `qwen4` otherwise.
         let official_plan = match input.mode {
             prompt_enhancer::EnhancerMode::Official => resolve_official_plan(
                 input.target_model.as_deref(),
-                &canonical,
+                official_canonical.as_ref().unwrap_or(&canonical),
                 has_images,
                 input.checkpoint.as_deref(),
                 &input.loras,
@@ -635,7 +666,24 @@ pub mod ops {
                     detail: "enhancer returned an unclosed <think> block".into(),
                 });
             }
-            let unwrapped = unwrap_native_output_structured(plan.unwrap, raw);
+            let unwrapped = match plan.unwrap {
+                cozy_plugin_spec::NativeOutputUnwrapSpec::Ph3Upsampler => {
+                    let validated =
+                        cozy_plugin_spec::ph3_upsampler::validate_ph3_upsampler_output(
+                            raw, has_images,
+                        )
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "enhance_invalid".into(),
+                            detail: "P-H3-Image upsampler output is not in the form P-H3-Image reads"
+                                .into(),
+                        })?;
+                    NativeUnwrapResult {
+                        prompt: validated,
+                        aspect_ratio: None,
+                    }
+                }
+                other => unwrap_native_output_structured(other, raw),
+            };
             let prompt = validate_enhanced_output(&canonical, &unwrapped.prompt).map_err(|why| {
                 AuthorError::InvalidOp {
                     op: "enhance_invalid".into(),
@@ -1242,6 +1290,119 @@ mod tests {
             serde_json::from_value(ok_locked.expect("official locked succeeds")).unwrap();
         assert_eq!(out_locked.prompt, "A sweeping panoramic neon skyline.");
         assert!(out_locked.params.is_empty());
+    }
+
+    #[test]
+    fn enhance_official_ph3_i2i_formats_inline_and_validates_with_parse_ph3_upsampler_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "change the coat in <Picture 1> to deep emerald velvet",
+            "mode": "official",
+            "target_model": "p-h3-image/generate",
+            "media": [{
+                "slot": 1,
+                "role": "edit",
+                "kind": "image",
+                "label": "<Picture 1>",
+                "asset": "sha256:1111"
+            }]
+        });
+
+        // 1. Valid post-thinking edit paragraph (as emitted by qwen3.5/ask after splitting Part::Thinking).
+        let (ok_single, calls) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["Edit <Picture 1>. Replace the coat with deep emerald velvet tailored cleanly to the torso. Keep the pose, facial expression, background, and soft lighting unchanged."],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok_single.expect("valid ph3 edit must succeed")).unwrap();
+        assert_eq!(out.rewriter, "official");
+        assert!(out.prompt.starts_with("Edit <Picture 1>."));
+        assert_eq!(
+            calls[0].payload["payload"]["prompt"],
+            json!("<Picture 1>: <__media__>Edit <Picture 1>. change the coat in <Picture 1> to deep emerald velvet")
+        );
+
+        // 2. Valid raw `<think>...</think>` + 6-section brief also succeeds.
+        let six_section = "<think>Preserve subject identity and replace coat.</think>\n\
+subject_definitions:\n\
+<Picture 1> is the portrait subject.\n\
+summary:\n\
+[keyframe completion] Replace the coat on <Picture 1> with emerald velvet.\n\
+retention_analysis:\n\
+<Picture 1> (subject): fully_preserved - Keep face, pose, and lighting unchanged.\n\
+detailed_description:\n\
+The subject wears a deep emerald velvet coat while everything else stays identical.\n\
+overall_soundscape:\n\
+N/A\n\
+non_diegetic_music:\n\
+N/A";
+        let (ok_brief, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [six_section], "finish_reason": "stop" }),
+        );
+        let out_brief: EnhanceOutput =
+            serde_json::from_value(ok_brief.expect("valid 6-section ph3 brief must succeed")).unwrap();
+        assert!(out_brief.prompt.starts_with("subject_definitions:"));
+
+        // 3. Invalid edit forms (missing "Keep", wrong prefix, too short, multiline non-section)
+        //    must fail with `enhance_invalid` so Calcifer falls back cleanly to the raw prompt.
+        for bad in [
+            "Edit <Picture 1>. Replace the coat with deep emerald velvet.",
+            "Replace the coat on <Picture 1> with deep emerald velvet. Keep pose identical.",
+            "Edit <Picture 1>. Change coat.\nKeep the rest unchanged.",
+            "Edit <Picture 1>. Keep.",
+            "<think>a</think>extra</think>Edit <Picture 1>. Keep everything else unchanged here.",
+        ] {
+            let (err, _) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [bad], "finish_reason": "stop" }),
+            );
+            assert!(
+                err.is_err(),
+                "malformed P-H3 upsampler edit output must be rejected for fallback: {bad:?}"
+            );
+        }
+
+        // 4. Raw `images` without explicit `media` still emits inline `<Picture 1>: <__media__>Edit <Picture 1>. `.
+        let raw_img_path = dir.path().join("raw.webp");
+        let tiny_webp = strassen_media::encode_webp_rgba(&vec![180u8; 32 * 32 * 4], 32, 32).unwrap();
+        std::fs::write(&raw_img_path, &tiny_webp).unwrap();
+        let raw_digest = format!("sha256:{}", hex::encode(Sha256::digest(&tiny_webp)));
+        let mut raw_staged = StagedInputs::new();
+        raw_staged.insert(ResolvedStagedMedia::from_path(
+            raw_digest.clone(),
+            MediaKind::Image,
+            raw_img_path,
+        ));
+        let raw_images_req = json!({
+            "prompt": "make it snowy winter",
+            "mode": "official",
+            "target_model": "p-h3-image/generate",
+            "images": [raw_digest]
+        });
+        let (ok_raw_imgs, raw_calls) = run_enhance_with_mock(
+            raw_images_req,
+            raw_staged,
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["Edit <Picture 1>. Add gentle winter snow across the scene. Keep the subject and framing identical."],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(ok_raw_imgs.is_ok(), "{ok_raw_imgs:?}");
+        assert_eq!(
+            raw_calls[0].payload["payload"]["prompt"],
+            json!("<Picture 1>: <__media__>Edit <Picture 1>. make it snowy winter")
+        );
     }
 
     #[test]
