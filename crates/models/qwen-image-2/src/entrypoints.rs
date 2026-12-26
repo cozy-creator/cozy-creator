@@ -516,15 +516,6 @@ fn step_timestep(sigmas: &[f64], step: &StepInfo) -> f32 {
     qwen2_model_timestep(sigmas.get(step.index()).copied().unwrap_or_else(|| f64::from(step.sigma())))
 }
 
-/// What a step computes anew because the cache has room only for the blocks before it.
-struct Anew<'r> {
-    first: usize,
-    /// The rows of prompt and references before that block.
-    rows: Tensor<'r>,
-    /// Holds one block's keys and values at a time, so that they are the ones a cache would have given.
-    as_stored: KvCache<'r>,
-}
-
 /// The rows of prompt and references before the first block, and what modulates them in all blocks.
 async fn prefix_embed<'r>(
     req: &mut Request<'r>,
@@ -559,6 +550,8 @@ async fn prefix_block<'r>(
     (mods, cos, sin): (&Tensor<'r>, &Tensor<'r>, &Tensor<'r>),
 ) -> Result<(Option<Tensor<'r>>, Tensor<'r>, Tensor<'r>)> {
     req.check_cancelled()?;
+    #[cfg(test)]
+    tests::compute_block()?;
     let segments = &joint.token_metadata.prefix_segments;
     let has_next = idx + 1 < cfg.num_layers;
     let mut outs = req
@@ -690,27 +683,34 @@ async fn denoise_by_block<'r>(
         kv_cfg = kv_cfg.with_vram_budget(0).with_host_budget(0).with_vram_budget_without_ram(most);
     }
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
-    let mut anew: Option<Anew<'r>> = None;
-    let mut rows = Some(first_rows);
-    for idx in 0..cfg.num_layers {
-        let before = rows.take().expect("rows before a block");
-        let (next, k, v) = prefix_block(req, cfg, joint, idx, &before, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
-        // Free the rows before the block BEFORE quantizing and writing its keys and values, so VRAM headroom is
-        // reclaimed immediately, unless the cache may be full.
-        let before = Some(before).filter(|_| most.saturating_sub(kv_cache.stats().map_or(0, |s| s.vram_bytes)) < 2 * layer_bytes);
-        match (kv_cache.write_layer(idx, &k, &v), before) {
-            (Ok(_), _) => rows = next,
-            (Err(err), Some(rows)) if err.is_oom() => {
-                tracing::info!(kept = idx, "neither card nor RAM has room for more keys and values, so each step computes the others anew: {err}");
-                drop((next, k, v));
-                anew = Some(Anew { first: idx, rows, as_stored: req.create_kv_cache(one_layer.clone())? });
-                break;
+    // Holds one block's keys and values at a time, so that those computed anew are the ones a cache would have given.
+    let mut as_stored = req.create_kv_cache(one_layer)?;
+    // Each step computes the blocks from `kept` on anew, from the rows of prompt and references before it.
+    let mut kept = 0;
+    let mut rows_before_kept: Option<Tensor<'r>> = None;
+    let passed: Result<()> = async {
+        let mut rows = Some(first_rows);
+        for idx in 0..cfg.num_layers {
+            let before = rows.take().expect("rows before a block");
+            let (next, k, v) = prefix_block(req, cfg, joint, idx, &before, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
+            // Free the rows before the block BEFORE quantizing and writing its keys and values, so VRAM headroom is
+            // reclaimed immediately, unless the cache may be full.
+            let before = Some(before).filter(|_| most.saturating_sub(kv_cache.stats().map_or(0, |s| s.vram_bytes)) < 2 * layer_bytes);
+            if let Err(err) = kv_cache.write_layer(idx, &k, &v) {
+                rows_before_kept = before;
+                return Err(err);
             }
-            (Err(err), _) => return Err(err),
+            (kept, rows) = (idx + 1, next);
         }
+        Ok(())
     }
-    drop(rows);
-    let mut kept = anew.as_ref().map_or(cfg.num_layers, |anew| anew.first);
+    .await;
+    match passed {
+        Err(err) if err.is_oom() && policy.kv_policy == KvResidencyPolicy::Auto => {
+            tracing::info!(kept, "neither card nor RAM has room for more keys and values, so each step computes the others anew: {err}");
+        }
+        passed => passed?,
+    }
     req.sync_compute()?;
     let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
 
@@ -732,6 +732,14 @@ async fn denoise_by_block<'r>(
 
         cur_latent = loop {
             let made: Result<Tensor<'r>> = async {
+                if kept < cfg.num_layers && rows_before_kept.is_none() {
+                    let (mut rows, _) = prefix_embed(req, cfg, joint, prompt_embeds, ref_latents).await?;
+                    for idx in 0..kept {
+                        let block = prefix_block(req, cfg, joint, idx, &rows, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
+                        rows = block.0.expect("rows before a block");
+                    }
+                    rows_before_kept = Some(rows);
+                }
                 let mut step_outs = req
                     .compute_many(&(&cur_latent, &t_sin_dev), |ops, (x, t_sin)| {
                         forward_step_embed(ops, x, t_sin, cfg)
@@ -744,26 +752,27 @@ async fn denoise_by_block<'r>(
                 if kept > 0 {
                     kv_cache.prefetch_layer(0)?;
                 }
-                let mut rows = anew.as_ref().map(|anew| anew.rows.clone());
+                let mut rows = rows_before_kept.clone();
                 for idx in 0..cfg.num_layers {
-                    let (k_p, v_p) = match &mut anew {
-                        Some(anew) if idx >= anew.first => {
-                            let before = rows.take().expect("rows before a block");
-                            let (next, k, v) =
-                                prefix_block(req, cfg, joint, idx, &before, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
-                            rows = next;
-                            drop(before);
-                            anew.as_stored.write_layer(0, &k, &v)?;
-                            drop((k, v));
-                            let read = anew.as_stored.read_layer(0)?;
-                            anew.as_stored.clear_layer(0)?;
-                            read
-                        }
-                        _ => kv_cache.read_layer(idx)?,
+                    let (k_p, v_p) = if idx < kept {
+                        kv_cache.read_layer(idx)?
+                    } else {
+                        let before = rows.take().expect("rows before a block");
+                        let (next, k, v) =
+                            prefix_block(req, cfg, joint, idx, &before, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
+                        rows = next;
+                        drop(before);
+                        as_stored.write_layer(0, &k, &v)?;
+                        drop((k, v));
+                        let read = as_stored.read_layer(0)?;
+                        as_stored.clear_layer(0)?;
+                        read
                     };
                     if idx + 1 < kept {
                         kv_cache.prefetch_layer(idx + 1)?;
                     }
+                    #[cfg(test)]
+                    tests::compute_block()?;
                     let next_h = req
                         .compute(
                             &((&h, &step_mods), (&cos_target, &sin_target), (&k_p, &v_p)),
@@ -797,26 +806,21 @@ async fn denoise_by_block<'r>(
                     .await
             }
             .await;
-            #[cfg(test)]
-            let made = if tests::STEPS_WITHOUT_ROOM.get() > 0 {
-                tests::STEPS_WITHOUT_ROOM.set(tests::STEPS_WITHOUT_ROOM.get() - 1);
-                Err(AuthorError::ResourceExhausted("a test".into()))
-            } else {
-                made
-            };
             match made {
-                // Less is free than was counted, or by now: a run without room keeps fewer, it doesn't end.
-                Err(err) if err.is_oom() && kv_cache.stats()?.vram_layers > 0 && policy.kv_policy == KvResidencyPolicy::Auto => {
-                    kept -= kept.div_ceil(4);
-                    tracing::info!(kept, "the card has no room for a step beside the keys and values it keeps, so it keeps fewer: {err}");
-                    drop(anew.take());
-                    (kept..cfg.num_layers).try_for_each(|idx| kv_cache.clear_layer(idx))?;
-                    let (mut rows, _) = prefix_embed(req, cfg, joint, prompt_embeds, ref_latents).await?;
+                // Less is free than was counted, or by now: a run without room keeps a quarter less on the card, it doesn't end.
+                Err(err) if err.is_oom() && policy.kv_policy == KvResidencyPolicy::Auto => {
+                    let mut on_card = Vec::new();
                     for idx in 0..kept {
-                        let block = prefix_block(req, cfg, joint, idx, &rows, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
-                        rows = block.0.expect("rows before a block");
+                        if kv_cache.layer_tier(idx)? == Some(strassen::KvTier::Vram) {
+                            on_card.push(idx);
+                        }
                     }
-                    anew = Some(Anew { first: kept, rows, as_stored: req.create_kv_cache(one_layer.clone())? });
+                    let Some(&first) = on_card.get(on_card.len() - on_card.len().div_ceil(4)) else { return Err(err) };
+                    tracing::info!(kept, keeps = first, "the card has no room for a step beside the keys and values it keeps: {err}");
+                    kept = first;
+                    drop(rows_before_kept.take());
+                    as_stored.clear_layer(0)?;
+                    (kept..cfg.num_layers).try_for_each(|idx| kv_cache.clear_layer(idx))?;
                 }
                 made => break made?,
             }
@@ -825,7 +829,7 @@ async fn denoise_by_block<'r>(
 
         req.sampled(s_idx + 1, total_steps, STAGE_DENOISING, true);
         if matches!(req.check_yield_at_step(s_idx, total_steps)?, YieldCheck::YieldNow) {
-            drop((kv_cache, anew));
+            drop((kv_cache, as_stored, rows_before_kept));
             return Ok(Qwen2DenoiseOutcome::Paused {
                 latent: cur_latent,
                 whole: false,
@@ -839,7 +843,7 @@ async fn denoise_by_block<'r>(
     let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
     let kv_stats = kv_cache.stats().ok();
     // Release all Tier 0 VRAM / Tier 1 pinned host RAM immediately BEFORE VAE decode.
-    drop((kv_cache, anew));
+    drop((kv_cache, as_stored, rows_before_kept));
     Ok(Qwen2DenoiseOutcome::Completed {
         latent: cur_latent,
         whole: false,
@@ -1549,8 +1553,16 @@ mod tests {
     thread_local! {
         /// The layers a cache has room for on the card, where RAM has none.
         pub(super) static ROOM_WITHOUT_RAM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-        /// How many times a step finds no room.
-        pub(super) static STEPS_WITHOUT_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The blocks computed so far, of the pass and of steps, and which of them find no room.
+        static BLOCKS: std::cell::RefCell<(usize, &'static [usize])> = const { std::cell::RefCell::new((0, &[])) };
+    }
+
+    /// Before each block of the pass or a step.
+    pub(super) fn compute_block() -> super::Result<()> {
+        BLOCKS.with_borrow_mut(|(computed, without_room)| {
+            *computed += 1;
+            if without_room.contains(computed) { Err(AuthorError::ResourceExhausted("a test".into())) } else { Ok(()) }
+        })
     }
 
     use std::sync::Arc;
@@ -2699,16 +2711,20 @@ mod tests {
         assert_eq!(st_fp8_host.host_layers, 2);
         assert!(st_fp8_host.prefetch_hits >= 6 && st_fp8_host.prefetch_misses == 0);
         assert_eq!(fp8_vram, fp8_host, "FP8 Tier 1 Host must be bit-exact to Tier 0 VRAM");
-        // Without RAM: both blocks' on the card, one's, none. The others are computed anew in each step. If a step finds no
-        // room, one less is kept.
+        // Without RAM: both blocks' on the card, one's, none. The others are computed anew in each step.
+        // Where a block finds no room, one less is kept: the pass's second, a step's second, that and the rows made again
+        // for it, a step's first one computed anew.
+        let cases: [(usize, &'static [usize], usize); 8] =
+            [(2, &[], 2), (1, &[], 1), (0, &[], 0), (2, &[2], 1), (2, &[1], 0), (2, &[4], 1), (2, &[4, 5], 0), (1, &[4], 0)];
         for (storage, picture) in [(KvStorageDType::Bf16, &bf16_vram), (KvStorageDType::Fp8E4m3, &fp8_vram)] {
-            for (room, without_room) in [(2, 0), (1, 0), (0, 0), (2, 1), (2, 2), (1, 1)] {
+            for (room, without_room, kept) in cases {
                 ROOM_WITHOUT_RAM.set(Some(room));
-                STEPS_WITHOUT_ROOM.set(without_room);
+                BLOCKS.set((0, without_room));
                 let (same, stats) = run_case(&mut host, true, storage, KvResidencyPolicy::Auto);
-                assert_eq!((stats.vram_layers, stats.populated_layers), (room - without_room, room - without_room));
-                assert_eq!(&same, picture, "{storage:?} with room for {room}, {without_room} times too little");
+                assert_eq!((stats.vram_layers, stats.populated_layers), (kept, kept), "room for {room}, none at {without_room:?}");
+                assert_eq!(&same, picture, "{storage:?}, room for {room}, none at {without_room:?}");
             }
+            BLOCKS.set((0, &[]));
             ROOM_WITHOUT_RAM.set(None);
         }
         let max_fp8_diff = fp8_vram
