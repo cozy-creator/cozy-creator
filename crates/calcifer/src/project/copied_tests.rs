@@ -774,7 +774,8 @@ async fn a_late_driver_takes_nothing_from_a_copy_where_its_project_was() {
         while let Ok((id, event)) = heard.try_recv() {
             if let (true, ::api::calcifer::Event::Waiting { reason, .. }) = (id == going, event) { waited.push(reason); }
         }
-        assert!(waited.iter().any(|reason| reason == crate::LET_GO), "{waited:?}");
+        // It waited until the project was opened, and that was taken back.
+        assert!(waited.iter().skip_while(|reason| *reason != crate::LET_GO).any(String::is_empty), "{waited:?}");
         off(&api).await;
     }
 }

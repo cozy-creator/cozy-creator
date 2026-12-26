@@ -1288,13 +1288,17 @@ impl Calcifer {
     }
 
 
-    /// `project`'s folder isn't where its runs began (`moved_from_under`). Whoever follows one of them hears what it waits for.
+    /// `project`'s folder isn't where its runs began (`moved_from_under`): it's let go (`retire_project`). Whoever follows one of them
+    /// hears what it waits for, said last: the driver that goes on with it takes that back (`scope_there`).
     pub(crate) fn folder_moved(&self, project: &str) {
         let (now, runs) = (store::now_ms(), self.routed(project));
-        for id in &runs {
-            if lock(&self.drivers).contains_key(id) { self.waiting(id, LET_GO.into()); }
-        }
+        let driven: Vec<RunId> = {
+            let drivers = lock(&self.drivers);
+            runs.iter().filter(|id| drivers.contains_key(*id)).cloned().collect()
+        };
         lock(&self.left_behind).extend(runs.into_iter().map(|id| (id, now)));
+        self.retire_project(project);
+        for id in &driven { self.waiting(id, LET_GO.into()); }
     }
 
     /// Refused once run `id`'s project isn't where it's open. Asked before its folder is: a copy on its way there takes nothing written into

@@ -1446,7 +1446,6 @@ pub(crate) fn left(api: &Api, id: &str) {
     }
     crate::runs::files::leave(id, None);
     api.calcifer.folder_moved(id);
-    api.calcifer.retire_project(id);
 }
 
 /// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
