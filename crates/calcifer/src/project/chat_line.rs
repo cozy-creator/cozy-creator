@@ -107,6 +107,14 @@ pub(super) fn next(lock: &Lock, answer: &str) -> bool {
     lock.walk.messages.iter().any(|message| message.goes != Goes::Held && message.after.as_deref() == Some(answer))
 }
 
+/// Of `messages`, each that `which` names and that goes on from no other one waits for its person: those behind it wait for it.
+fn hold(messages: &mut [Message], which: impl Fn(&Message) -> bool) {
+    let line: BTreeSet<String> = messages.iter().map(|message| message.key.clone()).collect();
+    for message in messages.iter_mut().filter(|message| message.after.as_ref().is_none_or(|after| !line.contains(after)) && which(message)) {
+        message.holds(None);
+    }
+}
+
 /// How the turn before a message stands.
 enum Before {
     Going,
@@ -278,10 +286,8 @@ pub(super) fn stopped(project: &Project, lock: &Lock, takes: &[String], wanted: 
             while let Some(gone) = message.after.as_ref().and_then(|after| back.iter().find(|gone| gone.key == *after)) {
                 message.after.clone_from(&gone.after);
             }
-            if over.contains(&message.key) {
-                message.holds(None);
-            }
         }
+        hold(&mut walk.walk.messages, |message| over.contains(&message.key));
     })
 }
 
@@ -306,19 +312,19 @@ pub(super) fn locked(project: &Project) -> Result<(), Error> {
         }
         project.folder.update_walk(|walk| {
             for message in &mut walk.walk.messages {
-                message.goes = Goes::Held;
                 if let Some((_, first)) = message.after.as_ref().and_then(|after| kept.iter().find(|(was, _)| was == after)) {
                     message.after = Some(first.key.clone());
                 }
             }
             walk.walk.messages.splice(..0, kept.into_iter().map(|(_, message)| message));
+            hold(&mut walk.walk.messages, |_| true);
         })
     })
 }
 
 /// `messages` in a copy of their project, or in one another Calcifer had: they stay, for a person to send.
 pub(super) fn elsewhere(mut messages: Vec<Message>) -> Vec<Message> {
-    messages.iter_mut().for_each(|message| message.holds(None));
+    hold(&mut messages, |_| true);
     messages
 }
 

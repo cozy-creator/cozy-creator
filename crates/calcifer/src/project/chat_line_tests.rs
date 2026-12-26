@@ -127,36 +127,46 @@ fn nothing_follows_an_answer_that_failed() {
     });
 }
 
-/// A restart goes on with the line. In a copy of the project it waits for a person.
+/// A restart goes on with the line.
 #[test]
-fn a_restart_goes_on_with_the_line_and_a_copy_does_not() {
+fn a_restart_goes_on_with_the_line() {
     deep(async {
-        for copied in [false, true] {
-            let mut chat = Chat::new(SMALL, 8_192).await;
-            super::bind_calcifer(chat.root.path()).unwrap();
-            let first = chat.begins("My boat is called FACT-marigold.").await;
-            chat.lines("RECALL", Some(&first)).await;
-            let id = chat.project.id.clone();
-            let (root, model) = chat.down().await;
-            if copied {
-                // Another Calcifer's by now.
-                std::fs::remove_file(root.path().join("id")).unwrap();
-                super::bind_calcifer(root.path()).unwrap();
-            }
-            let api = build_test_api(root.path());
-            drop(api.projects.store(&api, &id).await.unwrap());
-            let project = api.projects.open(&api, &root.path().join("project")).unwrap();
-            *model.holds.lock().unwrap() = false;
-            chat = Chat::open(root, api, project, model).await;
-            if copied {
-                chat.till("nothing", Chat::idle).await;
-                assert_eq!(texts(&chat.line().await), [("RECALL", true)]);
-            } else {
-                chat.till("both answers", |chat| chat.newest("chat") == 2 && chat.idle()).await;
-                assert_eq!((chat.shown("chat").await.pop().unwrap().2.as_str(), chat.line().await.len()), ("FACT-marigold", 0));
-            }
-            chat.down().await;
-        }
+        let chat = Chat::new(SMALL, 8_192).await;
+        super::bind_calcifer(chat.root.path()).unwrap();
+        let first = chat.begins("My boat is called FACT-marigold.").await;
+        chat.lines("RECALL", Some(&first)).await;
+        let id = chat.project.id.clone();
+        let (root, model) = chat.down().await;
+        let api = build_test_api(root.path());
+        drop(api.projects.store(&api, &id).await.unwrap());
+        let project = api.projects.open(&api, &root.path().join("project")).unwrap();
+        *model.holds.lock().unwrap() = false;
+        let chat = Chat::open(root, api, project, model).await;
+        chat.till("both answers", |chat| chat.newest("chat") == 2 && chat.idle()).await;
+        assert_eq!((chat.shown("chat").await.pop().unwrap().2.as_str(), chat.line().await.len()), ("FACT-marigold", 0));
+        chat.down().await;
+    });
+}
+
+/// In a copy of the project the line stays for a person to send, and in the project itself it goes on.
+#[test]
+fn a_copy_keeps_the_line_for_its_person() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        super::bind_calcifer(chat.root.path()).unwrap();
+        let first = chat.begins("My boat is called FACT-marigold.").await;
+        chat.lines("RECALL", Some(&first)).await;
+        let beside = super::copied_tests::copy(&chat.root.path().join("project"), &chat.root.path().join("beside"));
+        let copy = chat.api.projects.open(&chat.api, &beside).unwrap();
+        drop(chat.api.projects.store(&chat.api, &copy.id).await.unwrap());
+        assert_ne!(copy.id, chat.project.id);
+        let there = || super::chat_line::messages_now(&copy.folder.walk_now().unwrap()).into_values().flatten().collect::<Vec<_>>();
+        assert_eq!(texts(&there()), [("RECALL", true)]);
+        chat.lets(false);
+        chat.till("both answers", |chat| chat.newest("chat") == 2 && chat.idle()).await;
+        assert_eq!((chat.line().await.len(), texts(&there())), (0, vec![("RECALL", true)]));
+        drop(copy);
+        chat.down().await;
     });
 }
 
@@ -184,12 +194,12 @@ fn a_lock_keeps_what_was_not_sent() {
         chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
         chat.answering = answering(chat.api.clone(), id, chat.model.clone());
         let line = chat.line().await;
-        assert_eq!(texts(&line), [("Remember FACT-marigold.", true), ("RECALL", true)]);
+        assert_eq!(texts(&line), [("Remember FACT-marigold.", true), ("RECALL", false)]);
         assert_eq!((line[1].after.as_ref(), chat.model.heard().len()), (Some(&line[0].take), 0));
 
         assert_eq!(chat.says_send(&line[0].take, None).await, 200);
-        chat.till("its answer", |chat| chat.newest("chat") == 1 && chat.idle()).await;
-        assert_eq!(texts(&chat.line().await), [("RECALL", true)]);
+        chat.till("both answers", |chat| chat.model.heard().len() == 2 && chat.idle()).await;
+        assert_eq!((texts(&chat.line().await), chat.shown("chat").await.pop().unwrap().2.as_str()), (vec![], "FACT-marigold"));
         chat.down().await;
     });
 }

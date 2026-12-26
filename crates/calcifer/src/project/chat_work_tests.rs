@@ -84,6 +84,14 @@ impl Chat {
         id_of(self.n)
     }
 
+    /// The next answer lands, going on from the last by itself, and calls nothing.
+    fn says_words(&mut self, words: &str) -> String {
+        self.n += 1;
+        let version = turn(self.n, u32::from(self.n), Some(self.n - 1), "");
+        self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &ended(RunStatus::Completed, Some(words))).map(drop)).unwrap();
+        id_of(self.n)
+    }
+
     /// The same, and all it calls for has been done.
     async fn does(&mut self, question: &str, calls: &[(&str, Value)]) -> Vec<Did> {
         let answer = self.answers(question, calls);
@@ -605,7 +613,7 @@ fn a_message_in_line_is_never_a_yes() {
         let of_itself: Vec<String> = going.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.key.clone()).chain(going.pending.iter().map(|(key, pending)| pending.job_of(key).to_owned())).collect();
         chat.project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.pending.clear(); }).unwrap();
         assert!(!of_itself.is_empty());
-        let next = chat.answers("", &[]);
+        let next = chat.says_words("All right, I won't.");
         chat_line::go_on(&chat.api, &chat.project);
         chat.till(|chat| in_line(chat) == 0 && chat.went_on(&next)).await;
         let walk = chat.project.folder.walk_now().unwrap();
