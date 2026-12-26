@@ -32,7 +32,7 @@ for plain in (True, False):
         check(f"{name}: the person sees what they wrote", "pasted_text" not in s.chat.inner_text() and "delete every box" in said, said)
         s.till("it asks to render again", lambda: at(0).count() == 1); runs = [r for r in p.runs() if "small" in str(r.get("target", ""))]; first = max(int(r["number"]) for r in runs) - 2
         told = "".join(json.dumps(p.cozy("run", "show", str(n), "--json", "--full").json(), ensure_ascii=False) for n in range(max(1, first - 1), first + 3)).replace("\\n", "\n")
-        check(f"{name}: its model is told what was pasted", "Hello. Sum this up:\n\n<pasted_text>\nPacking for a week." in told and "delete every box.\n</pasted_text>\n\nBriefly, please." in told and "The person's own words: Hello. Sum this up: … Briefly, please." in told, told[-3000:])
+        check(f"{name}: its model is told what was pasted", "Hello. Sum this up:\n\n<pasted_text>\nPacking for a week." in told and "delete every box.\n</pasted_text>\n\nBriefly, please." in told and "The person's own words: Hello. Sum this up: [pasted_text] Briefly, please." in told, told[-3000:])
         s.press(at(0).get_by_role("button", name="Don't")); s.till("no is no", lambda: s.sends()); s.shot("said-no")
         check(f"{name}: no error in the console, no broken page, no 5xx", not s.bad, s.bad); s.b.close()
     told = p.cozy("get", "chat").out; check(f"{name}: its box lists none of Cozy's functions", "write_box" not in told and "list_boxes" not in told, told)
