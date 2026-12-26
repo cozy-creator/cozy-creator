@@ -86,8 +86,15 @@ pub(crate) fn stop_late(step: &'static str) {
     tracing::info!(target: "cozy.service_health", event = "stop_late", step, pid = std::process::id(), version = env!("CARGO_PKG_VERSION"));
 }
 
-/// A panic's place in the source. Its message may hold a project's data, so it goes nowhere.
+/// A panic's place in the source. Its message may hold a project's data, so it goes nowhere. The vault clock goes on after one and may meet
+/// it again, so it says each place once.
 pub(crate) fn panicked(panic: &std::panic::PanicHookInfo<'_>) {
+    static SAID: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
     let at = panic.location().map(ToString::to_string).unwrap_or_default();
+    if std::thread::current().name() == Some(crate::project::vault::CLOCK)
+        && !SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(at.clone())
+    {
+        return;
+    }
     tracing::info!(target: "cozy.service_health", event = "panicked", at, pid = std::process::id(), version = env!("CARGO_PKG_VERSION"));
 }
