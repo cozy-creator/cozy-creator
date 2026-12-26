@@ -1392,6 +1392,7 @@ mod tests {
         }
         let segment = |start, len, tag| crate::runner::H3PackedSegment { start, len, t_slot: 0, tag };
         let policy = AttentionPolicy::from_sparse_schedule(h3_turbo_sparse_schedule(InferenceProfile::Fast), InferenceProfile::Fast, SmArch::Sm89);
+        let mut all = Vec::new();
         // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
         for (step_idx, kernel, on_a_card) in [
             (0, "attention_int8_mma", [10_358, 6_996, 5_500, 5_126]),
@@ -1465,6 +1466,9 @@ mod tests {
             let whole = plans(&g, false, 60 << 30) >> 20;
             let calculated = [whole, in_groups(2), in_groups(4), in_groups(8)];
             eprintln!("15 s, {kernel}: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
+            all.push((calculated, on_a_card));
+        }
+        for (calculated, on_a_card) in all {
             assert!(calculated.iter().zip(on_a_card).all(|(&calculated, card): (&u64, u64)| calculated.abs_diff(card) <= 4), "{calculated:?} for {on_a_card:?}");
         }
     }

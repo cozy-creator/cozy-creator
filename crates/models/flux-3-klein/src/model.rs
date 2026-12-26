@@ -877,9 +877,9 @@ mod tests {
         for groups in [2, 8] {
             let cut = strassen::exec::heads::in_groups(&whole, groups).unwrap();
             let (all, least) = plans(&cut, true, 64 << 30);
-            // Once for each group, and once more for the MLP that reads it too. The text's two blocks are too short to cut.
+            // 4 times by rows for each group, and once more for the MLP that reads it too. The text's two blocks are too short to cut.
             for merged in all.into_iter().chain(plans(&cut, true, least).0) {
-                assert_eq!(merged, in_the_whole + (2 * 2 + 3) * groups);
+                assert_eq!(merged, in_the_whole + (2 * 2 + 3) * 4 * groups);
             }
         }
     }
