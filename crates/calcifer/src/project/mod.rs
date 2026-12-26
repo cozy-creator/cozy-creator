@@ -8038,7 +8038,7 @@ impl Walk {
             Some((name, inputs, run)) => (Some(name), Some(inputs), Some(run)),
             None => (None, None, None),
         };
-        let landed = async {
+        let landed: Result<Option<(RunId, Option<Coming>)>, Error> = async {
             let Some(run) = self.host.sent(&key)? else { return Ok(None) };
             let interval = self.folder().walk_now()?.pending.get(&key)
                 .is_some_and(|pending| pending.interval().is_some());

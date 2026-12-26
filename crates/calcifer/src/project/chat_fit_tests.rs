@@ -333,7 +333,7 @@ impl Chat {
         crate::trace(format!("down of api {}", Arc::as_ptr(&self.api) as usize % 100_000));
         self.answering.abort();
         self.api.down().await.unwrap();
-        crate::trace(format!("stop: {:?}", tokio::task::block_in_place(|| super::stop(&self.api, &self.project)).map_err(|e| e.code)));
+        crate::trace(format!("stop: {:?}", tokio::task::block_in_place(|| super::stop(&self.api, &self.project)).map_err(|e| e.code.clone())));
         crate::trace("is down".into());
         (self.root, self.model)
     }
