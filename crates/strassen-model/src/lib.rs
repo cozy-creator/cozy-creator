@@ -113,8 +113,8 @@ pub use crate::geometry::{
     should_apply_in_place_edit_snapback,
 };
 pub use crate::staged_media::{
-    decode_staged_video_rgb8, emit_mp4_video, parse_sha256_bytes, resolve_work_dir,
-    staged_media_digest,
+    decode_staged_video_rgb8, decode_video_range_resampled_rgb8, emit_mp4_video,
+    parse_sha256_bytes, probe_video_resampled_frame_count, resolve_work_dir, staged_media_digest,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
@@ -132,8 +132,9 @@ pub use crate::text_encoder::{
 };
 pub use crate::tiled_vae::{
     DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
-    SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
-    decode_tiled_distributed, feather_1d, probe_and_prepare_vram, stitch_host_tiles,
+    DistributedMp4Sink, SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan,
+    decode_spatial_tiled_with_oom_retry, decode_tiled_distributed, decode_tiled_distributed_to_mp4,
+    feather_1d, probe_and_prepare_vram, stitch_host_tiles,
 };
 /// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
 /// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
