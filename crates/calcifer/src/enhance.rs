@@ -384,7 +384,7 @@ impl EnhancerService {
             Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
             // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
             Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-            Err(fail) if fail.error.code == vlm::NONE_FREE => Ok(EnhanceOutcome::Skipped { note: fail.error.message, later: true }),
+            Err(fail) if fail.error.code == vlm::NONE_FREE => Ok(EnhanceOutcome::Skipped { note: fail.error.message.clone(), later: true }),
             Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, later: false }),
         }
     }
