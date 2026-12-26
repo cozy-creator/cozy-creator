@@ -1349,12 +1349,19 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| err(path, e))
 }
 
-/// What the WAL holds moved into the database, from a connection of its own, as far as readers let it: writes go on meanwhile.
-pub(crate) fn checkpoint(path: &Path) {
-    let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
-    if let Err(error) = done {
-        tracing::warn!("a project: checkpoint: {}", error.code);
-    }
+/// What the WAL holds moved into the database, as far as readers let it: writes go on meanwhile. How many of its pages are there now.
+pub(super) fn checkpoint(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(2))
+}
+
+/// How long the project's writes wait at most on those who still read what the WAL held before its last page (`begin_wal_anew`).
+const READERS: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The rest of the WAL moved into the database once nobody reads an older state, while the caller holds up the writes: the next one begins
+/// the WAL anew. False if somebody still read.
+pub(super) fn begin_wal_anew(conn: &Connection) -> bool {
+    let done = conn.busy_timeout(READERS).and_then(|()| conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| row.get::<_, i64>(0)));
+    done.is_ok_and(|busy| busy == 0)
 }
 
 /// Canonical project state read for zero-knowledge vault sync.

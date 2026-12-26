@@ -47,6 +47,7 @@ crates/calcifer/src/prefetch.rs | Lists::send | elapsed_cmp | PINNED | n | prefe
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait | a | restore SQLite busy_timeout after guard exits
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
+crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
 crates/calcifer/src/project/fit.rs | checkpoint | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
 crates/calcifer/src/project/fit.rs | checkpoint | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback

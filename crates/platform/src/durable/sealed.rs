@@ -722,9 +722,11 @@ unsafe extern "C" fn copy(
             // now, and no save refused. The next checkpoint copies it, and has the index made anew if nobody writes it. Not `SQLITE_BUSY`:
             // SQLite makes a checkpoint that ends with that one a success, and the last to close the database then empties the log.
             let Some(index) = index(file) else {
+                eprintln!("MET: a half written index, nothing copied");
                 return ffi::SQLITE_BUSY_RECOVERY;
             };
             if !whole(log, &index) {
+                eprintln!("CAUSE: not whole by {index:?}; once more: {}, by a new one: {}", whole(log, &index), self::index(file).is_some_and(|index| whole(log, &index)));
                 let why = io::Error::other("a part of it isn't on the disk as it was written");
                 (*ours(log)).shared.as_ref().expect("a log").refuse(why);
                 return ffi::SQLITE_IOERR_READ;
