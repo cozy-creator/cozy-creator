@@ -34,9 +34,7 @@ use strassen_model::diffusion::{
     resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
 };
 use strassen_model::geometry::validate_megapixels;
-use strassen_model::media::{
-    renumber_promoted_angle_ref_labels, shift_angle_ref_labels, take_edit_references,
-};
+use strassen_model::staged_media::take_edit_references;
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
     BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
@@ -1328,6 +1326,137 @@ fn resolve_ref_dims(
         return QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", src_w, src_h, canvas_mp);
     }
     Ok(calculate_qwen2_reference_dimensions(src_w, src_h)?)
+}
+
+fn parse_angle_ref_parts(inner: &str) -> Option<(usize, usize, usize)> {
+    let trimmed = inner.trim();
+    let start = inner.find(trimmed)?;
+    let end = start + trimmed.len();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_len = if lower.starts_with("image") {
+        5
+    } else if lower.starts_with("picture") {
+        7
+    } else {
+        return None;
+    };
+    let bytes = inner.as_bytes();
+    let mut d_start = start + prefix_len;
+    while d_start < end && matches!(bytes[d_start], b' ' | b'_') {
+        d_start += 1;
+    }
+    if d_start >= end || !bytes[d_start..end].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = inner[d_start..end]
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v >= 1)?;
+    Some((d_start, end, n))
+}
+
+/// Renumber `<imageN>` / `Picture N` prompt tags after promoting an edit reference from
+/// `orig_edit_idx` (`0`-based) to index `0`.
+fn renumber_promoted_angle_ref_labels(
+    prompt: &str,
+    orig_edit_idx: usize,
+    ref_count: usize,
+) -> String {
+    if orig_edit_idx == 0 || orig_edit_idx >= ref_count || prompt.is_empty() {
+        return prompt.to_owned();
+    }
+    let orig_1 = orig_edit_idx + 1;
+    let remap = |n: usize| {
+        if n == orig_1 {
+            1
+        } else if n < orig_1 {
+            n + 1
+        } else {
+            n
+        }
+    };
+    let bytes = prompt.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(prompt.len()), 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(rel_close) = prompt[i + 1..].find('>')
+        {
+            let close = i + 1 + rel_close;
+            let inner = &prompt[i + 1..close];
+            if !inner.contains('<')
+                && let Some((ds, de, n)) = parse_angle_ref_parts(inner)
+                && n <= ref_count
+            {
+                out.push('<');
+                out.push_str(&inner[..ds]);
+                out.push_str(&remap(n).to_string());
+                out.push_str(&inner[de..]);
+                out.push('>');
+                i = close + 1;
+                continue;
+            }
+        } else if (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+            && bytes.len() - i > 8
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"picture")
+            && bytes[i + 7] == b' '
+        {
+            let mut ds = i + 7;
+            while ds < bytes.len() && bytes[ds] == b' ' {
+                ds += 1;
+            }
+            let mut de = ds;
+            while de < bytes.len() && bytes[de].is_ascii_digit() {
+                de += 1;
+            }
+            if de > ds
+                && (de == bytes.len() || !bytes[de].is_ascii_alphanumeric())
+                && let Ok(n) = prompt[ds..de].parse::<usize>()
+                && (1..=ref_count).contains(&n)
+            {
+                out.push_str(&prompt[i..ds]);
+                out.push_str(&remap(n).to_string());
+                i = de;
+                continue;
+            }
+        }
+        let ch = prompt[i..].chars().next().expect("valid utf-8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Shift `<imageN>` tags by `+1` when an explicit source image is prepended as `<image1>`.
+fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
+    if extra_refs == 0 {
+        return prompt.to_owned();
+    }
+    let (mut spans, mut cursor, mut max_seen) = (Vec::new(), 0usize, 0usize);
+    while let Some(rel_open) = prompt[cursor..].find('<') {
+        let open = cursor + rel_open;
+        let Some(rel_close) = prompt[open + 1..].find('>') else {
+            break;
+        };
+        let close = open + 1 + rel_close;
+        if let Some((_, _, n)) = parse_angle_ref_parts(&prompt[open + 1..close]) {
+            max_seen = max_seen.max(n);
+            spans.push((open, close + 1, n));
+            cursor = close + 1;
+        } else {
+            cursor = open + 1;
+        }
+    }
+    if spans.is_empty() || max_seen > extra_refs {
+        return prompt.to_owned();
+    }
+    let (mut out, mut last) = (String::with_capacity(prompt.len() + spans.len()), 0usize);
+    for (s, e, n) in spans {
+        out.push_str(&prompt[last..s]);
+        out.push_str(&format!("<image{}>", n + 1));
+        last = e;
+    }
+    out.push_str(&prompt[last..]);
+    out
 }
 
 fn build_qwen2_layout(

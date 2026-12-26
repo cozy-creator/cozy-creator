@@ -23,9 +23,9 @@ pub mod geometry;
 pub mod llm_arch;
 pub mod llm_entrypoint;
 pub mod llm_worker;
-pub mod media;
 pub mod native_llm;
 pub mod prepare;
+pub mod staged_media;
 pub mod step_checkpoint;
 pub mod text_encoder;
 pub mod tiled_vae;
@@ -107,11 +107,9 @@ pub use crate::geometry::{
     prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgb_as_rgba8,
     preserve_outpaint_rgba8,
 };
-pub use crate::media::{
-    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
-    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
-    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
-    validate_time_range,
+pub use crate::staged_media::{
+    decode_staged_video_rgb8, emit_mp4_video, parse_sha256_bytes, resolve_work_dir,
+    staged_media_digest,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,

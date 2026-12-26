@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cozy_plugin_spec::{
-    ImageFormat as PluginImageFormat, MediaKind, ModelSpec, ResolvedStagedMedia, SchemaError,
+    ImageFormat, MediaKind, ModelSpec, ResolvedStagedMedia, SchemaError,
     StagedInputs as PluginStagedInputs,
 };
+use executor_api::{StagedInputError, parse_sha256_digest};
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, ModelWorkload};
 use strassen::author::CheckpointWeightStore;
@@ -41,13 +42,9 @@ use tensorfs::format::{
 use thiserror::Error;
 
 use crate::host_binding::{
-    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, LoadCtx,
-    PrepareMeta as HostPrepareMeta, ResolvePreparedError, RunCtx as HostRunCtx,
+    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, BoundReference, LoadCtx,
+    PrepareMeta as HostPrepareMeta, ReferenceRole, ResolvePreparedError, RunCtx as HostRunCtx,
     strip_unconsumed_host_fields_with_adjustments,
-};
-use crate::media_io::{
-    BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
-    parse_sha256_digest,
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
@@ -1264,14 +1261,14 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 }
 
 /// Host [`VramReliever`] adapter forwarding pre-decode / OOM VRAM relief through
-/// `cozy-runtime::media_io` while evicting cached fallback native TE weights when VRAM is tight.
+/// `cozy-runtime::gpu_residency` while evicting cached fallback native TE weights when VRAM is tight.
 struct HostVramReliever<'a> {
     native_te_cache: Option<&'a SharedNativeTeCache>,
 }
 
 impl VramReliever for HostVramReliever<'_> {
     fn release_ephemera(&self, engine: &Engine) {
-        crate::media_io::release_engine_ephemera_only(engine);
+        crate::gpu_residency::release_engine_ephemera_only(engine);
     }
 
     fn relieve_for_decode(&self, engine: &Engine, min_free_bytes: u64, force_aggressive: bool) {
@@ -1289,7 +1286,7 @@ impl VramReliever for HostVramReliever<'_> {
                 );
             }
         }
-        crate::media_io::reclaim_vram_for_vae_decode(engine, min_free_bytes, force_aggressive);
+        crate::gpu_residency::reclaim_vram_for_vae_decode(engine, min_free_bytes, force_aggressive);
     }
 }
 
@@ -1399,14 +1396,6 @@ pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
         ModelError::OracleMismatch(msg)
         | ModelError::InvalidInput(msg)
         | ModelError::Execution(msg) => Error::Config(msg),
-    }
-}
-
-fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
-    match fmt {
-        PluginImageFormat::Png => RuntimeImageFormat::Png,
-        PluginImageFormat::Webp => RuntimeImageFormat::Webp,
-        PluginImageFormat::Jpeg => RuntimeImageFormat::Jpeg,
     }
 }
 
@@ -2750,8 +2739,8 @@ fn convert_entrypoint_output(
         }
         let format = emitted_images
             .first()
-            .map(|i| map_plugin_image_format(i.artifact.format))
-            .unwrap_or(RuntimeImageFormat::Webp);
+            .map(|i| i.artifact.format)
+            .unwrap_or(ImageFormat::Webp);
         let out_w = emitted_images.first().map_or(meta.width, |i| i.artifact.width);
         let out_h = emitted_images.first().map_or(meta.height, |i| i.artifact.height);
         let prompt = if !meta.prompt.is_empty() {
@@ -3625,15 +3614,13 @@ mod tests {
     #[test]
     fn plugin_image_format_preserves_png_jpeg_and_webp_media_types() {
         let cases = [
-            (PluginImageFormat::Png, RuntimeImageFormat::Png, "image/png"),
-            (PluginImageFormat::Jpeg, RuntimeImageFormat::Jpeg, "image/jpeg"),
-            (PluginImageFormat::Webp, RuntimeImageFormat::Webp, "image/webp"),
+            (ImageFormat::Png, "image/png"),
+            (ImageFormat::Jpeg, "image/jpeg"),
+            (ImageFormat::Webp, "image/webp"),
         ];
 
-        for (plugin_fmt, expected_runtime_fmt, expected_mime) in cases {
-            let mapped = map_plugin_image_format(plugin_fmt);
-            assert_eq!(mapped, expected_runtime_fmt);
-            assert_eq!(mapped.media_type(), expected_mime);
+        for (plugin_fmt, expected_mime) in cases {
+            assert_eq!(plugin_fmt.media_type(), expected_mime);
 
             let make_image = || EmittedImage {
                 artifact: cozy_plugin_spec::ImageArtifact {
@@ -3701,7 +3688,7 @@ mod tests {
             .expect("generated images output");
             match generated {
                 AppOutputs::GeneratedImages { format, .. } => {
-                    assert_eq!(format, expected_runtime_fmt);
+                    assert_eq!(format, plugin_fmt);
                     assert_eq!(format.media_type(), expected_mime);
                 }
                 other => panic!("expected GeneratedImages, got {other:?}"),

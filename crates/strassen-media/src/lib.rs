@@ -105,13 +105,15 @@ pub use fit::{
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
     PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
-    check_finite_rgb, check_pixel_limit, composite_rgba8_over_white,
+    check_finite_rgb, check_pixel_limit, composite_channel_over_white, composite_rgba8_over_white,
     composite_rgba8_over_white_in_place, decode_webp_lossless_header, decode_webp_lossless_rgba,
     encode_image_rgb, encode_image_rgba, encode_png_rgb, encode_png_rgba, encode_png_rgba_auto,
     encode_ppm_rgb, encode_webp_rgb, encode_webp_rgba, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8,
-    merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, plane_extrema_u8, probe_bytes, probe_file,
-    probe_jpeg_orientation_file, rgb8_to_nchw_f32, rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1,
-    rgb8_to_rgba8, rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8,
+    merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, planar_bf16_neg1_pos1_to_rgba8,
+    plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file, rgb8_to_nchw_f32,
+    rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
+    rgba8_to_rgb8,
     split_rgba8_to_rgb_and_alpha, try_decode_ppm_p6, write_image_rgb,
 };
 #[cfg(feature = "ffmpeg")]

@@ -34,15 +34,14 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, ReadOnlyStore};
 
 use cozy_plugin_spec::{
-    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, LlmUnavailable, ModelSpec,
-    RuntimeKind,
+    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, ImageFormat, LlmUnavailable,
+    ModelSpec, RuntimeKind,
 };
 use crate::host_binding::{
     AppBinding, AppOutputs, BoundSlot, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
     RunPolicies, SlotRole, checkpoint_has_any_vae_component, checkpoint_has_bundled_vae,
     is_explicit_vae_slot_name,
 };
-use crate::media_io::ImageFormat;
 use crate::plugin_host::{
     NativeTeEligibility, NativeTeUnavailableReason, PluginRegistry, ResolvedCheckpoint, TeBinding,
     evaluate_te_binding_load, resolve_checkpoint_for_binding,
@@ -3546,7 +3545,7 @@ impl ExecutorSession {
         let request_json = serde_json::to_string(&payload_val)
             .unwrap_or_else(|_| "{}".to_owned());
 
-        let allowed_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+        let allowed_inputs = executor_api::StagedInputs::from_invoke(&invoke.inputs);
         let deadline = invoke
             .deadline_s
             .filter(|d| d.is_finite() && *d > 0.0)
@@ -3634,7 +3633,7 @@ impl ExecutorSession {
             fallback_call_index: AtomicU64,
             spool: PathBuf,
             request_id: String,
-            allowed_inputs: crate::media_io::StagedInputs,
+            allowed_inputs: executor_api::StagedInputs,
             max_output_bytes: usize,
             grant_artifacts: HashMap<String, strassen::author::ChildByteGrant>,
             granted_inputs: HashMap<String, GrantedBytes>,
@@ -4088,7 +4087,7 @@ impl ExecutorSession {
                 .is_some_and(|dl| *dl > now);
 
         let caller_entrypoint = entrypoint.clone();
-        let backend_allowed_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+        let backend_allowed_inputs = executor_api::StagedInputs::from_invoke(&invoke.inputs);
         let max_output_read_bytes = usize::try_from(if invoke.max_output_bytes > 0 {
             invoke
                 .max_output_bytes
@@ -9107,7 +9106,7 @@ fn write_invoke_outputs_with_format(
     seed: u64,
     images: &[GeneratedImage],
     format: ImageFormat,
-    references: &[crate::media_io::BoundReference],
+    references: &[crate::host_binding::BoundReference],
     extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     if !invoke.spool.as_os_str().is_empty() {
@@ -11739,7 +11738,7 @@ fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, String> {
 
 fn input_not_staged_invoke_frame(
     request_id: String,
-    err: &crate::media_io::StagedInputError,
+    err: &executor_api::StagedInputError,
     t0: Instant,
 ) -> Frame {
     Frame {

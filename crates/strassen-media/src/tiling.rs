@@ -1651,10 +1651,7 @@ pub fn denormalize_bf16_ncthw_bytes_to_rgb8_frames(
         );
     }
     if pixel_mean == [0.5, 0.5, 0.5] && pixel_std == [0.5, 0.5, 0.5] {
-        static NEG1_1_LUT: OnceLock<Vec<u8>> = OnceLock::new();
-        let lut = NEG1_1_LUT.get_or_init(|| {
-            (0..=u16::MAX).map(|b| bf16_bits_to_rgb8(b, 0.5, 0.5)).collect()
-        });
+        let lut = crate::image::bf16_neg1_1_to_u8_lut();
         return Ok(map_bf16_ncthw_bytes(
             raw_bf16,
             frames,

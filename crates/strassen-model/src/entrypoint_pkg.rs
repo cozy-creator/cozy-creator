@@ -509,8 +509,8 @@ impl StagedMediaRegistration {
         artifact_id: impl Into<String>,
         media: &cozy_plugin_spec::StagedMedia,
     ) -> Result<(Self, String)> {
-        let path = crate::media::staged_image_path(media)?.to_path_buf();
-        let digest = crate::media::staged_media_digest(media);
+        let path = crate::staged_media::staged_image_path(media)?.to_path_buf();
+        let digest = crate::staged_media::staged_media_digest(media);
         let media_type = media
             .resolved()
             .map(|r| r.media_type.as_str())
@@ -671,7 +671,7 @@ impl EntrypointPrepareHints {
         if !is_staged {
             return Ok((None, String::new()));
         }
-        let dims = crate::media::probe_staged_image_dims(media);
+        let dims = crate::staged_media::probe_staged_image_dims(media);
         let (reg, digest) = StagedMediaRegistration::from_staged_image(artifact_id, media)?;
         if !digest.is_empty() {
             self.staged_media_digests

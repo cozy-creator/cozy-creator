@@ -13,7 +13,6 @@ use strassen::prelude::{PcrgPruneConfig, PcrgRgbVideoGuide, prune_static_video_t
 use strassen_media::fit::{
     cap_reference_video_size, clamp_aspect_dims, sample_uniform_video_frames,
 };
-use strassen_model::MultimodalRefLimits;
 
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
@@ -95,6 +94,52 @@ impl H3PcrgSummary {
     }
 }
 
+/// Declarative per-modality and total reference limits for MiniMax-H3 multimodal requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MultimodalRefLimits {
+    max_images: usize,
+    max_videos: usize,
+    max_audios: usize,
+    max_total: usize,
+    require_visual_with_audio: bool,
+}
+
+impl MultimodalRefLimits {
+    fn validate(&self, model: &str, images: usize, videos: usize, audios: usize) -> Result<()> {
+        let total = images + videos + audios;
+        if images > self.max_images {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "{model} accepts at most {} image references, got {images}",
+                self.max_images
+            )));
+        }
+        if videos > self.max_videos {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "{model} accepts at most {} video references, got {videos}",
+                self.max_videos
+            )));
+        }
+        if audios > self.max_audios {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "{model} accepts at most {} audio references, got {audios}",
+                self.max_audios
+            )));
+        }
+        if !(1..=self.max_total).contains(&total) {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "{model} needs 1..={} references, got {total}",
+                self.max_total
+            )));
+        }
+        if self.require_visual_with_audio && audios == total {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "audio-only {model} requests are refused: an audio reference must be paired with at least one image or video reference"
+            )));
+        }
+        Ok(())
+    }
+}
+
 const H3_REF_LIMITS: MultimodalRefLimits = MultimodalRefLimits {
     max_images: H3_MAX_IMAGE_REFERENCES,
     max_videos: H3_MAX_VIDEO_REFERENCES,
@@ -131,9 +176,7 @@ pub fn validate_reference_policy(kinds: &[RefKind]) -> Result<RefPolicyFacts> {
     let images = kinds.iter().filter(|&&k| k == RefKind::Image).count();
     let videos = kinds.iter().filter(|&&k| k == RefKind::Video).count();
     let audios = kinds.iter().filter(|&&k| k == RefKind::Audio).count();
-    H3_REF_LIMITS
-        .validate("MiniMax-H3", images, videos, audios)
-        .map_err(|e| MinimaxH3Error::InvalidRequest(e.to_string()))?;
+    H3_REF_LIMITS.validate("MiniMax-H3", images, videos, audios)?;
     Ok(RefPolicyFacts {
         images,
         videos,
@@ -2838,5 +2881,13 @@ mod tests {
         assert!(!sum_mixed.rgb_guided, "mixed RGB+latent run must not falsely report rgb_guided=true");
         assert_eq!(sum_mixed.effective_threshold, 0.0);
         assert_eq!(sum_mixed.delta_p50, 0.0);
+    }
+
+    #[test]
+    fn multimodal_ref_limits_enforces_modality_caps_and_visual_pairing() {
+        assert!(H3_REF_LIMITS.validate("H3", 1, 0, 1).is_ok());
+        assert!(H3_REF_LIMITS.validate("H3", 0, 0, 1).is_err());
+        assert!(H3_REF_LIMITS.validate("H3", 0, 0, 0).is_err());
+        assert!(H3_REF_LIMITS.validate("H3", 10, 0, 0).is_err());
     }
 }

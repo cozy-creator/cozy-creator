@@ -36,7 +36,7 @@ use strassen_model::diffusion::{
     prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
     validate_text_hidden_seq,
 };
-use strassen_model::media::order_edit_reference;
+use strassen_model::staged_media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,

@@ -29,12 +29,11 @@ fn map_bf16_ncthw(t: usize, h: usize, w: usize, luts: [&[u8]; 3], read_u16: impl
     Ok(out)
 }
 
-/// Convert `[-1, 1]` BF16 `[1, 3, T, H, W]` bits to packed `[T, H, W, 3]` RGB8 via 65,536-entry LUT.
+/// Convert `[-1, 1]` BF16 `[1, 3, T, H, W]` bits to packed `[T, H, W, 3]` RGB8 via shared 65,536-entry LUT.
 pub fn bf16_ncthw_to_rgb8(bf16_bits: &[u16], t: usize, h: usize, w: usize) -> Result<Vec<u8>> {
-    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
     let thw = t.checked_mul(h).and_then(|n| n.checked_mul(w)).ok_or_else(|| MediaError::Geometry("overflow".into()))?;
     if bf16_bits.len() != thw.saturating_mul(3) { return Err(MediaError::Geometry("bf16_ncthw_to_rgb8 length mismatch".into())); }
-    let l = LUT.get_or_init(|| build_bf16_lut(0.5, 0.5)).as_slice();
+    let l = crate::image::bf16_neg1_1_to_u8_lut().as_slice();
     map_bf16_ncthw(t, h, w, [l, l, l], |c, idx| bf16_bits[c * thw + idx])
 }
 

@@ -11,7 +11,7 @@ use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy,
     QuantPreference,
 };
-use strassen::diffusion::{SpatialRgbGuide, f32_to_bf16_bits};
+use strassen::diffusion::SpatialRgbGuide;
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
@@ -536,15 +536,6 @@ pub fn compute_aspect_snapped_size(
     Ok((snap(raw_w), snap(raw_h)))
 }
 
-#[inline]
-fn composite_channel_over_white(c: u8, a: u8) -> u8 {
-    match a {
-        255 => c,
-        0 => 255,
-        _ => ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a)) + 127) / 255) as u8,
-    }
-}
-
 /// Convert RGB8 (`3`) or straight RGBA8 (`4`) directly to planar `[dst_channels, H, W]` BF16
 /// little-endian bytes in `[-1, 1]`, preserving FP32 normalization before BF16 rounding with ZERO
 /// intermediate RGBA or FP32 full-image allocations (`#5301`).
@@ -555,56 +546,13 @@ pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>> {
-    require_dims("rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1", width, height)?;
-    if !matches!(src_channels, 3 | 4) || !matches!(dst_channels, 3 | 4) {
-        return Err(ModelError::InvalidInput(format!(
-            "planar BF16 expects channels in {{3, 4}}, got {src_channels} -> {dst_channels}"
-        )));
-    }
-    let hw = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| ModelError::InvalidInput("planar BF16 pixel overflow".into()))?;
-    let expected_in = hw
-        .checked_mul(src_channels)
-        .ok_or_else(|| ModelError::InvalidInput("planar BF16 input byte overflow".into()))?;
-    let out_bytes = hw
-        .checked_mul(dst_channels)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| ModelError::InvalidInput("planar BF16 output byte overflow".into()))?;
-    if pixels.len() != expected_in {
-        return Err(ModelError::InvalidInput(format!(
-            "planar BF16 {width}x{height}x{src_channels} expects {expected_in} bytes, got {}",
-            pixels.len()
-        )));
-    }
-    let (mut out, plane) = (vec![0u8; out_bytes], hw * 2);
-    let to_bf16 = |b: u8| f32_to_bf16_bits(f32::from(b) / 127.5 - 1.0).to_le_bytes();
-    let one = f32_to_bf16_bits(1.0).to_le_bytes();
-    for i in 0..hw {
-        let p = &pixels[i * src_channels..i * src_channels + src_channels];
-        let (r, g, b) = if src_channels == 4 && dst_channels == 3 {
-            (
-                composite_channel_over_white(p[0], p[3]),
-                composite_channel_over_white(p[1], p[3]),
-                composite_channel_over_white(p[2], p[3]),
-            )
-        } else {
-            (p[0], p[1], p[2])
-        };
-        let o = i * 2;
-        out[o..o + 2].copy_from_slice(&to_bf16(r));
-        out[plane + o..plane + o + 2].copy_from_slice(&to_bf16(g));
-        out[2 * plane + o..2 * plane + o + 2].copy_from_slice(&to_bf16(b));
-        if dst_channels == 4 {
-            let a_bytes = if src_channels == 4 {
-                to_bf16(p[3])
-            } else {
-                one
-            };
-            out[3 * plane + o..3 * plane + o + 2].copy_from_slice(&a_bytes);
-        }
-    }
-    Ok(out)
+    Ok(strassen_media::image::rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
+        pixels,
+        src_channels,
+        dst_channels,
+        width,
+        height,
+    )?)
 }
 
 /// Convert planar `[channels, H, W]` (`channels` in `{3, 4}`) FP32 in `[-1, 1]` to RGBA8.
@@ -626,72 +574,19 @@ pub fn planar_f32_neg1_pos1_to_rgba8(
 }
 
 /// Fast single-pass planar `[-1, 1]` BF16 CHW (`[C, H, W]` little-endian bytes) to packed RGBA8
-/// conversion via a 64 KiB LUT (avoids allocating and scanning an intermediate `Vec<f32>`).
+/// conversion via the shared 64 KiB LUT in `strassen-media`.
 pub fn planar_bf16_neg1_pos1_to_rgba8(
     raw_bf16: &[u8],
     channels: usize,
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>> {
-    require_dims("planar_bf16_neg1_pos1_to_rgba8", width, height)?;
-    if channels < 3 {
-        return Err(ModelError::Execution(format!("decoded BF16 expects >= 3 channels, got {channels}")));
-    }
-    let plane = (width as usize).saturating_mul(height as usize);
-    let need_bytes = channels.saturating_mul(plane).saturating_mul(2);
-    if raw_bf16.len() < need_bytes {
-        return Err(ModelError::Execution(format!(
-            "decoded BF16 byte length {} < expected {need_bytes} ({channels}x{height}x{width})",
-            raw_bf16.len()
-        )));
-    }
-    static BF16_TO_U8: std::sync::OnceLock<[u8; 65536]> = std::sync::OnceLock::new();
-    let lut = BF16_TO_U8.get_or_init(|| {
-        let mut t = [0u8; 65536];
-        for (bits, slot) in t.iter_mut().enumerate() {
-            let f = f32::from_bits((bits as u32) << 16);
-            *slot = if f.is_finite() {
-                (((f.clamp(-1.0, 1.0) + 1.0) * 127.5).round()) as u8
-            } else {
-                0
-            };
-        }
-        t
-    });
-    let plane_bytes = plane * 2;
-    let r_plane = &raw_bf16[..plane_bytes];
-    let g_plane = &raw_bf16[plane_bytes..2 * plane_bytes];
-    let b_plane = &raw_bf16[2 * plane_bytes..3 * plane_bytes];
-    let a_plane = (channels >= 4).then(|| &raw_bf16[3 * plane_bytes..4 * plane_bytes]);
-    let mut non_finite = 0usize;
-    let mut rgba = vec![255u8; plane * 4];
-    for i in 0..plane {
-        let off = i * 2;
-        let rb = u16::from_le_bytes([r_plane[off], r_plane[off + 1]]);
-        let gb = u16::from_le_bytes([g_plane[off], g_plane[off + 1]]);
-        let bb = u16::from_le_bytes([b_plane[off], b_plane[off + 1]]);
-        let ab = a_plane.map(|p| u16::from_le_bytes([p[off], p[off + 1]]));
-        if (rb & 0x7f80) == 0x7f80
-            || (gb & 0x7f80) == 0x7f80
-            || (bb & 0x7f80) == 0x7f80
-            || ab.is_some_and(|v| (v & 0x7f80) == 0x7f80)
-        {
-            non_finite += 1;
-        }
-        let dst = i * 4;
-        rgba[dst] = lut[rb as usize];
-        rgba[dst + 1] = lut[gb as usize];
-        rgba[dst + 2] = lut[bb as usize];
-        if let Some(v) = ab {
-            rgba[dst + 3] = lut[v as usize];
-        }
-    }
-    if non_finite > 0 {
-        return Err(ModelError::Execution(format!(
-            "decoded BF16 RGBA has {non_finite}/{plane} non-finite pixels"
-        )));
-    }
-    Ok(rgba)
+    Ok(strassen_media::image::planar_bf16_neg1_pos1_to_rgba8(
+        raw_bf16,
+        channels,
+        width,
+        height,
+    )?)
 }
 
 // ---- 3. InvocationEnv Host Convenience ----
@@ -1220,6 +1115,7 @@ where
 mod tests {
     use super::*;
     use crate::LocalRunHarness;
+    use strassen::diffusion::f32_to_bf16_bits;
     use strassen::{Engine, SmArch};
 
     #[test]
@@ -1377,7 +1273,7 @@ mod tests {
         media
             .resolve("ref", cozy_plugin_spec::MediaKind::Image, &staged)
             .unwrap();
-        assert_eq!(crate::media::staged_media_digest(&media), "sha256:abcd1234");
+        assert_eq!(crate::staged_media::staged_media_digest(&media), "sha256:abcd1234");
     }
 
     #[test]
