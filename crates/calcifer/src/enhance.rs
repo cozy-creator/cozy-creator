@@ -1870,7 +1870,7 @@ mod tests {
         };
         assert_eq!(
             chosen(json!({"duration_s": {"said": "15 second", "value": 15}, "generate_audio": {"said": "silent", "value": false}, "aspect_ratio": null})).await,
-            json!({"duration_s": {"said": "15 second", "value": 15}, "generate_audio": {"said": "silent", "value": false}})
+            json!({"duration_s": {"said": "15 second", "value": 15.0}, "generate_audio": {"said": "silent", "value": false}})
         );
         // A longer video that nobody asked for, a setting it wasn't asked about, and a sound that nobody turned off.
         assert_eq!(chosen(json!({"duration_s": {"said": "a long shot", "value": 15}, "turbo": {"said": "", "value": false}, "generate_audio": {"said": "", "value": false}})).await, json!({}));

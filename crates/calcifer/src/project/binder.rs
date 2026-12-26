@@ -5852,7 +5852,7 @@ mod tests {
             assert!(!sent.payload.contains_key("turbo"));
             // What a person set stays, a default they picked on purpose too.
             let mut set = fields.as_object().unwrap().clone();
-            set.extend(names.iter().map(|name| ((*name).to_owned(), callable.field(name).unwrap().default.clone().unwrap_or(json!("1:1")))));
+            set.extend(names.iter().map(|name| ((*name).to_owned(), callable.field(name).unwrap().default.clone().filter(|usual| !usual.is_null()).unwrap_or(json!("1:1")))));
             let sent = bound(&callable, Value::Object(set.clone()), every.clone());
             assert!(sent.chosen.is_empty(), "{package}/{function}: {:?}", sent.chosen);
             for name in &names {

@@ -857,12 +857,15 @@ mod tests {
             let callable = callable(package, function);
             InferableParamSpec::from_interface_field(name, callable.field(name).unwrap()).unwrap()
         };
-        let settle = |spec: &InferableParamSpec, value: Value, said: &str, written: &str| spec.settle(&value, said, written).map(|chosen| (chosen.value, chosen.said));
+        // A number as a number, whichever way JSON writes it.
+        let settle = |spec: &InferableParamSpec, value: Value, said: &str, written: &str| {
+            spec.settle(&value, said, written).map(|chosen| (chosen.value.as_f64().map_or(chosen.value, |number| json!(number)), chosen.said))
+        };
         let length = spec("minimax-h3", "generate", "duration_s");
         let shot = "A silent 15 Second shot of a lighthouse";
-        assert_eq!(settle(&length, json!(15), "15 second", shot), Some((json!(15), "15 second".into())));
-        assert_eq!(settle(&length, json!(15), "fünfzehn  Sekunden", "ein Leuchtturm, fünfzehn Sekunden lang").unwrap().0, json!(15));
-        assert_eq!(settle(&length, json!(10), "10秒", "灯塔的10秒镜头").unwrap().0, json!(10));
+        assert_eq!(settle(&length, json!(15), "15 second", shot), Some((json!(15.0), "15 second".into())));
+        assert_eq!(settle(&length, json!(15), "fünfzehn  Sekunden", "ein Leuchtturm, fünfzehn Sekunden lang").unwrap().0, json!(15.0));
+        assert_eq!(settle(&length, json!(10), "10秒", "灯塔的10秒镜头").unwrap().0, json!(10.0));
         // Words that aren't there, no words, and part of another word or number.
         for (said, written) in [("a long shot", shot), ("", shot), ("5 s", "15 shots of a lighthouse"), ("ten", "often a lighthouse")] {
             assert_eq!(settle(&length, json!(15), said, written), None, "{said:?} in {written:?}");
@@ -877,12 +880,12 @@ mod tests {
             for unasked in [1, 4] {
                 assert_eq!(settle(&size, json!(unasked), "", "a cat"), None, "{package}/{function}: {unasked}");
             }
-            assert_eq!(settle(&size, json!(2), "", "a cat").unwrap().0, json!(2), "{package}/{function}");
-            assert_eq!(settle(&size, json!(1), "tiny", "a tiny picture of a cat").unwrap().0, json!(1), "{package}/{function}");
+            assert_eq!(settle(&size, json!(2), "", "a cat").unwrap().0, json!(2.0), "{package}/{function}");
+            assert_eq!(settle(&size, json!(1), "tiny", "a tiny picture of a cat").unwrap().0, json!(1.0), "{package}/{function}");
         }
         let size = spec("qwen-image-2", "image", "megapixels");
         assert_eq!(settle(&size, json!(12), "", "a cat"), None);
-        assert_eq!(settle(&size, json!(12), "for a large poster", "a cat for a large poster").unwrap().0, json!(12));
+        assert_eq!(settle(&size, json!(12), "for a large poster", "a cat for a large poster").unwrap().0, json!(12.0));
         // A switch isn't turned without words either.
         let sound = spec("minimax-h3", "generate", "generate_audio");
         assert_eq!(settle(&sound, json!(false), "silent", shot), Some((json!(false), "silent".into())));
