@@ -2098,13 +2098,13 @@ impl MinimaxH3PreparedRequest {
             Self::Orbit(_) => false,
         };
         let geometry = geometry.with_length_counts(length_counts);
-        // An upscale by windows computes each step by itself, and then none is late.
+        // An upscale has two or three steps, by windows too, and only the first is dense.
         let sol_steps = match self {
             Self::Standard(r) => {
                 let schedule = if r.turbo { h3_turbo_sparse_schedule } else { h3_regular_sparse_schedule };
                 r.steps > schedule(profile).dense_first_steps
             }
-            Self::Upscale(_) => false,
+            Self::Upscale(_) => true,
             Self::Orbit(_) => true,
         };
         match rows.map(|(fewest, most)| (u32::try_from(fewest), u32::try_from(most))) {
@@ -2281,10 +2281,11 @@ mod tests {
         upscale.resolution = UpscaleResolution::R1440p;
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale.clone()).denoise_geometry(None);
         assert!(geometry.beside_steps_bytes > 0 && !geometry.length_counts, "{geometry:?}");
+        assert!(geometry.sol_steps, "all its steps but the first use Sol");
         // Those of 15 s need more than any window, and a shorter video has fewer.
         upscale.video = MediaSource::Staged(dir.path().join("take-362.mp4"));
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
-        assert!(geometry.beside_steps_bytes > 5 << 30 && geometry.length_counts, "{geometry:?}");
+        assert!(geometry.beside_steps_bytes > 5 << 30 && geometry.length_counts && geometry.sol_steps, "{geometry:?}");
         // 5 s is the shortest video, so only its clip can be shorter.
         let shorter = |req: &MinimaxH3Request| MinimaxH3PreparedRequest::Standard(Box::new(req.clone())).denoise_geometry(None).length_counts;
         assert!(!shorter(&plain) && shorter(&with_clip));
