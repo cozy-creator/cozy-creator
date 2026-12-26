@@ -4782,6 +4782,25 @@ fn planned_room(cap: usize) -> usize {
     cap.next_power_of_two().max(SHORT_CHAT)
 }
 
+/// The room that the rows of a state with `cap` have addresses for, which take no memory. A chat grows where it is up to
+/// [`LONGEST_CHAT`]. A longer one is copied at each power of two: then its rows are on the card twice, for as long as a saved
+/// prompt has the old ones.
+fn reserved_room(cap: usize) -> usize {
+    planned_room(cap).max(LONGEST_CHAT)
+}
+
+/// From 32,768 tokens on a chat's rows didn't fit in the addresses reserved for them, and were copied (`qwen4-35b-a3b`, 865 MB). The
+/// weights that left for it were loaded again before the first word.
+#[test]
+fn a_chat_grows_past_32768_tokens_in_its_buffers() {
+    let rows = Keep::Rows { axis: 0, tokens: 1 };
+    let bytes = |room| rows.with_room(&TensorDesc::contiguous([1, 512], DType::Bf16), room).byte_len().unwrap();
+    let reserved = bytes(reserved_room(kv_bucket_capacity(6_800)));
+    for tokens in [13_927, 28_515, 35_852, 65_537, LONGEST_CHAT] {
+        assert!(bytes(kv_bucket_capacity(tokens)) <= reserved, "{tokens} tokens");
+    }
+}
+
 fn import_i32_vec(
     host: &mut (dyn RequestHost + '_),
     shape: Vec<usize>,
@@ -6541,7 +6560,7 @@ fn ready_state<'r>(
             }
         }
         fresh = true;
-        let reserve = k.with_room(planned_room(cap)).byte_len()?;
+        let reserve = k.with_room(reserved_room(cap)).byte_len()?;
         let own = private_copy(host, &desc, reserve, now, wrap)?;
         state.kept.insert(k.key, (k.keep, own));
     }
@@ -6562,7 +6581,7 @@ fn bring_back<'r>(host: &mut (dyn RequestHost + '_), session: &mut Session<'r>, 
     let mut kept = session.copies.values().map(|copy| (copy.handle_id(), 0)).collect::<Vec<_>>();
     let state = session.state_read_by(head)?;
     for (keep, value) in state.kept.values().filter(|(_, value)| is_own(host, value)) {
-        kept.push((value.handle_id(), keep.with_room(value.desc(), planned_room(state.cap)).byte_len()?));
+        kept.push((value.handle_id(), keep.with_room(value.desc(), reserved_room(state.cap)).byte_len()?));
     }
     host.bring_back(&kept)
 }

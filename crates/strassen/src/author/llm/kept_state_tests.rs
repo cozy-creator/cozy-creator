@@ -1683,8 +1683,8 @@ fn an_answer_goes_on_while_its_state_grows() {
 #[test]
 fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
     everywhere(|host, model| {
-        // On a card only what takes more than 1 MiB has pages of its own, and can grow.
-        let room = if host.is_cuda_host() { 12_288 } else { 256 };
+        // On a card only what takes more than 1 MiB has pages of its own, and can grow. This is past where a longer plan begins.
+        let room = if host.is_cuda_host() { 32_768 } else { 256 };
         let ids = with_request(host, |req| nearly_full_of(room, model, req));
         let start = ids.len() - 50;
         for draft in [DraftPolicy::Off, DraftPolicy::Force(3)] {
