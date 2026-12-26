@@ -128,6 +128,11 @@ impl DenoiseGeometry {
         self
     }
 
+    pub const fn with_length_counts(mut self, length_counts: bool) -> Self {
+        self.length_counts = length_counts;
+        self
+    }
+
     /// Packed image/video latent token count for a given spatial patch stride (e.g. 16 for FLUX.2).
     pub fn latent_tokens(&self, patch_px: u32) -> usize {
         let rows = (self.height / patch_px.max(1)) as usize;

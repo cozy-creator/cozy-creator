@@ -58,7 +58,7 @@ pub struct Shortage {
     /// A shorter video, or a shorter clip to go by, needs less.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_length: bool,
-    /// The GPU itself has enough, and only the limit on it doesn't.
+    /// The GPU could give the run what it needs now, if it weren't for the limit on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_limit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
