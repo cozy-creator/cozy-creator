@@ -1414,7 +1414,7 @@ impl AuthorSession {
         if fit.layers.is_empty() {
             return Ok(false);
         }
-        fit.within_answer = only_due;
+        (fit.within_answer, fit.grows) = (only_due, more);
         if fit.can_come_back(limits, state) {
             let idle = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(kept);
             fit.count_copies(self.backend.expert_bytes_copied(&fit.layers), idle);
@@ -1432,6 +1432,7 @@ impl AuthorSession {
     pub(crate) fn keep_running(&mut self, tensors: impl Iterator<Item = u64>) {
         let store = self.backend.tensor_store();
         self.backend.running = tensors.filter(|&id| !store.is_saved(id)).collect();
+        self.backend.model_fits = self.expert_fit.resident && !self.expert_fit.layers.is_empty();
         #[cfg(feature = "cuda")]
         {
             self.backend.experts_streamed = !self.expert_fit.resident && !self.expert_fit.layers.is_empty();
@@ -1991,6 +1992,7 @@ impl AuthorSession {
     fn forget_request(&mut self) {
         self.backend.running.clear();
         self.backend.left_behind.clear();
+        self.backend.model_fits = false;
         let plans = &self.plan_cache.entries;
         self.fits.retain(|key, fit| {
             fit.ram_rung = 0;
@@ -2620,6 +2622,26 @@ mod tests {
             assert_eq!(session.tensor_store().is_in_host_ram_tier(&chat).unwrap(), !stay);
             assert_eq!(session.stats().pinned_weights_evicted_total > 0, stay, "blocks left instead");
         }
+    }
+
+    /// A model and its draft head take turns beside a saved chat. The head reads only a block, and the others left for the room that the
+    /// saved chat took, to be loaded again for the model's next step.
+    #[test]
+    fn an_idle_chat_leaves_before_weights_that_the_next_step_reads() {
+        let (mut session, [graph, head], [all, _]) = eight_blocks();
+        let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+        let [chat, saved] = [(); 2].map(|()| session.import_tensor(state.clone(), &vec![0; BLOCK as usize]).unwrap());
+        for limit in [None, Some(all + 3 * BLOCK / 2)] {
+            session.backend_mut().config_mut().oom_limit_bytes = limit;
+            for graph in [&head, &graph, &head, &graph] {
+                session.keep_running([chat.id()].into_iter());
+                session.backend_mut().model_fits = true;
+                let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(chat.clone()))]);
+                session.execute_graph_with_bindings_capture(graph, &inputs, &BTreeMap::new(), false).unwrap();
+            }
+        }
+        let away = [&chat, &saved].map(|tensor| session.tensor_store().is_in_host_ram_tier(tensor).unwrap());
+        assert_eq!((away, session.stats().pinned_weights_evicted_total), ([false, true], 0));
     }
 
     /// The plan of a drafted step has already left the head its room, so from the second round on it seemed to cost
