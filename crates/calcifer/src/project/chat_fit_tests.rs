@@ -426,6 +426,35 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
     });
 }
 
+/// Past its target a chat that still fits its card goes on with all of it: no question waits for the summary under way, and what is asked
+/// once that's there goes on from it.
+#[test]
+fn past_its_target_a_chat_that_fits_is_answered_at_once() {
+    deep(async {
+        let chat = Chat::new(SMALL, 16_384).await;
+        *chat.model.target.lock().unwrap() = Some(8_192);
+        chat.talks(5).await;
+        chat.model.sums(Sums::Later);
+        for (after, question) in [(6, filler("Point 6.")), (7, long("RECALL")), (8, long("RECALL"))] {
+            chat.sends("chat", &question, Some(after), 1).await;
+            chat.till("an answer at once", |chat| chat.newest("chat") == after + 1 && chat.rests()).await;
+        }
+        let shown = chat.shown("chat").await;
+        assert!(shown.iter().all(|(_, _, _, summary, failure)| summary.is_none() && failure.is_none()));
+        assert_eq!((shown[8].2.as_str(), chat.model.heard().pop().unwrap().messages().len()), (FACTS, 16));
+        chat.till("its summary's run", |chat| chat.keyed_now("compact-") == 1).await;
+        let (sums, runs) = (chat.row("chat").await.sums, chat.runs().await);
+        assert_eq!((sums.len(), &sums[0].answer, runs.len(), runs[0].spec.priority), (1, &chat.id_of(7), 1, v1::Priority::Batch));
+
+        chat.model.sums(Sums::Well);
+        chat.till("its summary", |chat| chat.idle()).await;
+        chat.asks("RECALL").await;
+        let (_, _, answer, summary, _) = chat.shown("chat").await.pop().unwrap();
+        assert_eq!((answer.as_str(), summary.is_some(), chat.model.summaries()), (FACTS, true, 1));
+        chat.down().await;
+    });
+}
+
 /// A summary made ahead of time is called off when another run waits its turn on that machine, and asked for again once that ended.
 #[test]
 fn a_summary_makes_way_for_other_runs() {
