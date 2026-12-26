@@ -20572,37 +20572,41 @@ impl LiveExecBackend {
                     (iq_dst, ik_dst)
                 };
 
-                let (d_kv_pos_ptr, active_n_pools) = if *has_scatter_pos {
-                    (in_ptr(7)?, max_pools)
-                } else {
-                    let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
-                        let val_id = input_slices[idx].0;
-                        if let Ok(guard) = state.cached_i64_scalars.lock()
-                            && let Some(&cached) = guard.get(&val_id)
-                        {
-                            return usize::try_from(cached).map_err(|_| ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: format!("qsa_index_blocks negative scalar {cached}"),
-                            });
-                        }
-                        let mut raw = [0u8; 8];
-                        arena
-                            .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 8, e))?;
-                        let v = i64::from_le_bytes(raw);
-                        if let Ok(mut guard) = state.cached_i64_scalars.lock() {
-                            guard.insert(val_id, v);
-                        }
-                        usize::try_from(v).map_err(|_| ExecError::Backend {
+                let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
+                    let val_id = input_slices[idx].0;
+                    if let Ok(guard) = state.cached_i64_scalars.lock()
+                        && let Some(&cached) = guard.get(&val_id)
+                    {
+                        return usize::try_from(cached).map_err(|_| ExecError::Backend {
                             context: node.name.clone(),
-                            detail: format!("qsa_index_blocks negative scalar {v}"),
-                        })
-                    };
-                    let (prefix_len, valid_q_len) = if *has_cache {
-                        (read_i64_scalar(3)?.min(kv_cap), read_i64_scalar(4)?.min(seq_q))
-                    } else {
-                        (0usize, read_i64_scalar(3)?.min(seq_q))
-                    };
+                            detail: format!("qsa_index_blocks negative scalar {cached}"),
+                        });
+                    }
+                    let mut raw = [0u8; 8];
+                    arena
+                        .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                    let v = i64::from_le_bytes(raw);
+                    if let Ok(mut guard) = state.cached_i64_scalars.lock() {
+                        guard.insert(val_id, v);
+                    }
+                    usize::try_from(v).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("qsa_index_blocks negative scalar {v}"),
+                    })
+                };
+                // A step short enough to be captured is replayed while its text grows, so it scores the whole room.
+                let (prefix_len, valid_q_len) = if *has_scatter_pos && seq_q <= 8 {
+                    (kv_cap, 0)
+                } else if *has_cache {
+                    (read_i64_scalar(3)?.min(kv_cap), read_i64_scalar(4)?.min(seq_q))
+                } else {
+                    (0, read_i64_scalar(3)?.min(seq_q))
+                };
+                let active_n_pools = ((prefix_len + valid_q_len) / (*kpool)).clamp(1, max_pools);
+                let d_kv_pos_ptr = if *has_scatter_pos {
+                    in_ptr(7)?
+                } else {
                     let (dpos_off, dpos_ptr) = bump_off(seq_q * 4);
                     let mut pos_bytes = Vec::with_capacity(seq_q * 4);
                     for t in 0..seq_q {
@@ -20616,8 +20620,7 @@ impl LiveExecBackend {
                     arena
                         .upload_at_sync(ws.offset as usize + dpos_off, &pos_bytes, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    let np = ((prefix_len + valid_q_len) / (*kpool)).max(1).min(max_pools);
-                    (dpos_ptr, np)
+                    dpos_ptr
                 };
 
                 let (kc_ptr, pk_ptr) = if *has_cache {
@@ -32426,6 +32429,96 @@ mod cr444_runtime_safety_tests {
                 (1, true, 0),
                 "{pools} pools: a graph was captured and replayed"
             );
+        }
+    }
+
+    /// On the card, a piece of a prompt, which scores only what has been read, picks the same pools as steps of 8 tokens,
+    /// which score the whole room.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_piece_of_a_prompt_picks_the_same_pools_as_short_steps() {
+        const HEADS: usize = 4;
+        const DIM: usize = 128;
+        const KPOOL: usize = 4;
+        const TOP: usize = 512;
+        const PIECE: usize = 520;
+        const ROOM: usize = 32_768;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_piece_of_a_prompt_picks_the_same_pools_as_short_steps: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut seed = 1_u32;
+        let mut noise = |n: usize| -> Vec<f32> {
+            std::iter::repeat_with(|| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .take(n)
+            .collect()
+        };
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.insert_f32("model", "k_norm.weight", [DIM], &[1.0; DIM]).unwrap();
+        let record = |rows: usize| {
+            let f32_rows = |shape: Vec<usize>| TensorDesc::contiguous(shape, DType::F32);
+            let inputs = [
+                ("iq", f32_rows(vec![1, rows, HEADS, DIM])),
+                ("ik", f32_rows(vec![rows, DIM])),
+                ("pos", TensorDesc::contiguous(vec![rows], DType::I32)),
+                ("prefix", TensorDesc::contiguous(vec![], DType::I64)),
+                ("valid", TensorDesc::contiguous(vec![], DType::I64)),
+                ("key_cache", f32_rows(vec![ROOM, DIM])),
+                ("pool_keys", f32_rows(vec![ROOM / KPOOL, DIM])),
+            ];
+            Net::record(&inputs, store.as_ref(), |net, x| {
+                let (norm, mrope) = ("k_norm.weight", [0; 4]);
+                let (blocks, _) = net.qsa_index_blocks(
+                    "qsa", x[0], x[1], x[2], Some(x[3]), x[4], Some(x[5]), Some(x[6]), Some(x[2]), norm, HEADS, DIM, KPOOL, TOP,
+                    0, false, 10_000.0, mrope, 1e-6, false, true,
+                )?;
+                Ok(blocks)
+            })
+            .unwrap()
+        };
+        let graphs = [PIECE, 8].map(|rows| (rows, record(rows)));
+        let (iq, pools) = (noise(PIECE * HEADS * DIM), noise(ROOM / KPOOL * DIM));
+        for read in [PIECE, 2_048, 2_052, 3_700, 30_001, ROOM] {
+            let start = read - PIECE;
+            // The piece's own tokens have empty keys, so the pools that a step completes are the same in both.
+            let mut pools = pools.clone();
+            pools[start / KPOOL * DIM..].fill(0.0);
+            let pools = f32s(&pools);
+            let [whole, short] = graphs.each_ref().map(|(rows, graph)| {
+                let mut gpu = LiveExecBackend::new(Arc::clone(&engine));
+                gpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                let ladder = compile_plan_for(graph, &gpu, &budget).unwrap();
+                let mut step = |iq: &[f32], at: usize| {
+                    let inputs = [
+                        f32s(iq),
+                        vec![0; rows * DIM * 4],
+                        (at..at + rows).flat_map(|p| (p as i32).to_le_bytes()).collect(),
+                        (at as i64).to_le_bytes().to_vec(),
+                        (*rows as i64).to_le_bytes().to_vec(),
+                        vec![0; ROOM * DIM * 4],
+                        pools.clone(),
+                    ];
+                    let inputs = graph.inputs.iter().copied().zip(inputs).collect();
+                    let got = execute_plan(graph, ladder.primary().unwrap(), &mut gpu, &inputs).unwrap();
+                    got.outputs[&graph.outputs[0]].clone()
+                };
+                iq.chunks(rows * HEADS * DIM).zip((start..read).step_by(*rows)).flat_map(|(iq, at)| step(iq, at)).collect::<Vec<u8>>()
+            });
+            let row = (TOP + 2) * 4;
+            let wrong = whole.chunks(row).zip(short.chunks(row)).position(|(a, b)| a != b);
+            assert_eq!((whole.len(), wrong), (PIECE * row, None), "{read} tokens read: the first token with other pools");
         }
     }
 
