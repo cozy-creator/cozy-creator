@@ -2504,11 +2504,10 @@ impl Calcifer {
     /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says,
     /// scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`).
     fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec) -> Option<eta::Prior> {
-        let input: serde_json::Map<String, serde_json::Value> =
-            spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-        let steps = input.get("steps").and_then(serde_json::Value::as_u64);
+        let asked = eta::Asked::of(spec);
+        let steps = asked.input.get("steps").and_then(serde_json::Value::as_u64);
         let limit = self.memory_limit_of(machine);
-        eta::Prior::of(&self.history_for(target, limit), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
+        eta::Prior::of(&self.history_like(target, limit, &asked), machine, &self.gpu_of(machine), megapixels(&asked.input)).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
@@ -2534,14 +2533,14 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on one GPU of each card it ran on away from this computer, by those runs: each card's
     /// name as its machine said it, and ms (cl-897).
     pub(crate) fn away_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, f64)> {
-        let away: Vec<eta::Took> = self.history_for(target, 0).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
+        let away: Vec<eta::Took> = self.history_like(target, 0, &eta::Asked { input: input.clone(), files: None }).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
         let mut cards: Vec<String> = away.iter().filter(|took| !took.gpu.is_empty()).map(|took| took.gpu.clone()).collect();
         cards.sort();
         cards.dedup();
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
         (cards.into_iter())
             .filter_map(|gpu| {
-                let ms = eta::Prior::of(&away, "", &gpu, megapixels(input))?.with_steps(steps).total_ms(steps);
+                let ms = eta::Prior::of(&away, "", &gpu, megapixels(input))?.with_steps(steps).total_ms();
                 Some((gpu, ms))
             })
             .collect()
@@ -2550,8 +2549,8 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on this computer, by its own runs of it.
     pub(crate) fn here_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let prior = eta::Prior::of(&self.history_for(target, self.memory_limit_of("local")), "local", "", megapixels(input))?;
-        (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms(steps))
+        let prior = eta::Prior::of(&self.history_like(target, self.memory_limit_of("local"), &eta::Asked { input: input.clone(), files: None }), "local", "", megapixels(input))?;
+        (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms())
     }
 
     /// Completed runs of `target` executed under the matching GPU VRAM cap regime (`0`: uncapped, `cl-1452`).
@@ -2560,6 +2559,13 @@ impl Calcifer {
             .into_iter()
             .filter(|took| took.memory_limit_bytes == memory_limit_bytes)
             .collect()
+    }
+
+    /// Those of them that time a run asked `asked` (`eta::Asked::scales`).
+    fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
+        let mut history = self.history_for(target, memory_limit_bytes);
+        history.retain(|took| asked.scales(&took.asked, took.megapixels.is_some()));
+        history
     }
 
     /// The completed runs of `target`, whatever its release, newest first, each by its phases.
@@ -2577,9 +2583,9 @@ impl Calcifer {
                 let made = result.as_ref().and_then(|result| Some(result.get("width")?.as_f64()? * result.get("height")?.as_f64()? / 1e6));
                 let took = eta::Took::of(row.machine.as_deref()?, &outcome.gpu, row.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), made)?;
                 // Its size as its machine kept it, its function's own variables (cl-1286); else as its input is guessed.
-                let input: serde_json::Value = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-                let size = if took.size.values.is_empty() { v1::JobSize::of(&input) } else { took.size.clone() };
-                Some(eta::Took { size, ..took })
+                let asked = eta::Asked::of(&row.spec);
+                let size = if took.size.values.is_empty() { v1::JobSize::of(&serde_json::Value::Object(asked.input.clone())) } else { took.size.clone() };
+                Some(eta::Took { size, asked, ..took })
             })
             .collect()
     }

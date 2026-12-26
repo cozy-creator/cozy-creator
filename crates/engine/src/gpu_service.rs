@@ -5022,10 +5022,12 @@ impl Pool {
         let active_job_id = Arc::new(std::sync::atomic::AtomicU64::new(grant.job_id.0));
         let mut pre_invoke_retries = 0u8;
         let mut registered_birth: Option<Birth> = None;
+        // Of all its parts, if it's paused in between.
+        let mut times = crate::stage_times::StageTimes::default();
         loop {
             match self.execute_permanent_gang_once(
                 engine, id, &held, &plan, grant, calls, files, &active_job_id,
-                pre_invoke_retries, &mut registered_birth,
+                pre_invoke_retries, &mut registered_birth, &mut times,
             ) {
                 Ok(PermanentGangStep::Done(out)) => return Ok(out),
                 Ok(PermanentGangStep::Paused(resume_rx)) => {
@@ -5084,6 +5086,7 @@ impl Pool {
         self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: &HeldGeneration, base_plan: &Plan,
         grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>, files: &RunFiles,
         active_job_id: &Arc<std::sync::atomic::AtomicU64>, attempt: u8, registered_birth: &mut Option<Birth>,
+        times: &mut crate::stage_times::StageTimes,
     ) -> io::Result<PermanentGangStep> {
         let has_gpu = crate::private_journal::HasGpu::now();
         let job_id = grant.job_id;
@@ -5360,7 +5363,9 @@ impl Pool {
 
         // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
         let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
-        let seen = Arc::new(Mutex::new(crate::calls::Seen::beginning(engine, id)));
+        let mut beginning = crate::calls::Seen::beginning(engine, id);
+        beginning.times = std::mem::take(times);
+        let seen = Arc::new(Mutex::new(beginning));
         let on_progress: crate::scheduler::shell::ProgressFn = {
             let engine = Arc::clone(engine);
             let pool = Arc::clone(self);
@@ -5518,6 +5523,9 @@ impl Pool {
         let reply = match exec_outcome {
             Ok(GangExecOutcome::Paused { next_step, total_steps, resume_rx }) => {
                 drop(driver);
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.times.pause(crate::machine::lifecycle::now_ms() as u64);
+                *times = std::mem::take(&mut seen.times);
                 let _ = engine.append_log(
                     id,
                     "info",
@@ -5658,7 +5666,7 @@ impl Pool {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
-        record_measurements(engine, id, plan, &reply, &used);
+        record_measurements(engine, id, plan, &reply, &used, &mut seen.lock().unwrap_or_else(|e| e.into_inner()));
         crate::slowed::ran(engine, id, &used, replayed, true);
         if reply.attention_applied {
             let _ = engine.apply_attention(id);
@@ -6492,7 +6500,7 @@ impl Pool {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
-        record_measurements(engine, id, plan, &reply, &used);
+        record_measurements(engine, id, plan, &reply, &used, &mut callbacks.seen);
         crate::slowed::ran(engine, id, &used, replayed, true);
         if reply.attention_applied {
             let _ = engine.apply_attention(id);
@@ -7899,7 +7907,7 @@ fn refused(error: &io::Error) -> Option<&Refused> {
 /// tracks, its ranks' execution records, its kernel observations (the attention and GEMM
 /// kernels that served, Sol's dense and sparse calls), its residency (graph counters) and the
 /// models it ran, as resolved.
-pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply: &Frame, driver: &[platform::gpu::Used]) {
+pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply: &Frame, driver: &[platform::gpu::Used], seen: &mut crate::calls::Seen) {
     let run = engine.get(id).ok();
     // What the machine had of its weights and what it fetched for it (`journal::Account`, cl-1102).
     let weights = run.as_ref().and_then(|run| run.needs);
@@ -7911,6 +7919,9 @@ pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply:
         .map_or(0, |executor| executor.memory_limit_bytes);
     let software = run.and_then(|run| run.executor.map(|executor| executor.software(run.attempt)));
     let mut measurements = measured(plan, reply, software, call_memory(reply, driver));
+    if let Some(times) = seen.times.ended(crate::machine::lifecycle::now_ms() as u64) {
+        measurements["attribution"] = times;
+    }
     if let Some(weights) = weights {
         measurements["weights"] = serde_json::json!(weights);
     }
@@ -7979,7 +7990,7 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
     let kernels: Vec<&serde_json::Value> = (reply.observations.as_array().into_iter().flatten())
         .filter(|row| row["name"].as_str().is_some_and(kept))
         .collect();
-    let mut out = serde_json::json!({"attribution": reply.attribution, "software": software, "execution": reply.execution,
+    let mut out = serde_json::json!({"software": software, "execution": reply.execution,
         "observations": kernels, "memory": memory, "residency": reply.residency, "models": plan.models()});
     if let Some(planned) = reply.metrics.as_ref().map(|m| &m.planned_kernel_counts).filter(|m| !m.is_empty()) {
         out["planned_kernel_counts"] = serde_json::json!(planned);
@@ -10214,6 +10225,8 @@ mod option_b_pool_tests {
         cached: Arc<Mutex<u64>>,
         /// The projects it was told to forget.
         forgot: Arc<Mutex<Vec<String>>>,
+        /// What the next run shows before its answer, 20 ms after each other.
+        shows: Arc<Mutex<Vec<executor_api::Frame>>>,
     }
     #[cfg(unix)]
     impl crate::scheduler::shell::WorkerSpawner for MockObsSpawner {
@@ -10225,7 +10238,7 @@ mod option_b_pool_tests {
             let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
             let worker_root = self.root.join(format!("w-{inc}"));
             fs::create_dir_all(&worker_root)?;
-            let (births, fault, cached, forgot) = (Arc::clone(&self.births), Arc::clone(&self.fault), Arc::clone(&self.cached), Arc::clone(&self.forgot));
+            let (births, fault, cached, forgot, shows) = (Arc::clone(&self.births), Arc::clone(&self.fault), Arc::clone(&self.cached), Arc::clone(&self.forgot), Arc::clone(&self.shows));
             let (loads, released, scopes, ignore, free_map, short, g) = (Arc::clone(&self.loads), Arc::clone(&self.released), Arc::clone(&self.scopes), Arc::clone(&self.ignore_release), Arc::clone(&self.nvml_free), Arc::clone(&self.short), gpu.clone());
             std::thread::spawn(move || {
                 let (mut reader, mut active) = (crate::seam::FrameReader::default(), BTreeMap::<String, Vec<String>>::new());
@@ -10273,6 +10286,10 @@ mod option_b_pool_tests {
                                 });
                                 continue;
                             }
+                            for shown in std::mem::take(&mut *shows.lock().unwrap()) {
+                                let _ = send(&executor_api::Frame { event: Some(executor_api::Event::Progress), kind: executor_api::Kind::Progress, request_id: inv.request_id.clone(), ..shown });
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
                             let body = br#"{"outputs":{}}"#;
                             // As the real one does (`finalize_spool_result`): it writes into the run's folder itself, and says what the system told it.
                             let wrote = if inv.spool.as_os_str().is_empty() { Ok(()) } else { fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body) };
@@ -10308,6 +10325,7 @@ mod option_b_pool_tests {
         short: Arc<Mutex<Vec<(u64, u64)>>>,
         fault: Arc<Mutex<Option<String>>>,
         forgot: Arc<Mutex<Vec<String>>>,
+        shows: Arc<Mutex<Vec<executor_api::Frame>>>,
         loads: Arc<Mutex<Vec<(PhysicalGpuId, String)>>>,
         cached: Arc<Mutex<u64>>,
         released: Arc<Mutex<Vec<(PhysicalGpuId, Vec<String>)>>>,
@@ -10369,9 +10387,9 @@ mod option_b_pool_tests {
             cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: gpu.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
             let worker = worker.spawn().unwrap();
             let birth = Birth::of(worker.id()).unwrap();
-            let spawner = Arc::new(MockObsSpawner { cached: Default::default(), inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))), short: Default::default(), fault: Default::default(), forgot: Default::default() });
+            let spawner = Arc::new(MockObsSpawner { cached: Default::default(), inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))), short: Default::default(), fault: Default::default(), forgot: Default::default(), shows: Default::default() });
             let scopes = spawner.scopes.clone();
-            let (answers, short, fault, forgot, loads, cached, released) = (spawner.nvml_free.clone(), spawner.short.clone(), spawner.fault.clone(), spawner.forgot.clone(), spawner.loads.clone(), spawner.cached.clone(), spawner.released.clone());
+            let (answers, short, fault, forgot, shows, loads, cached, released) = (spawner.nvml_free.clone(), spawner.short.clone(), spawner.fault.clone(), spawner.forgot.clone(), spawner.shows.clone(), spawner.loads.clone(), spawner.cached.clone(), spawner.released.clone());
             let bin = dir.path().join("stub-runtime");
             fs::write(&bin, if rental.is_some() { "#!/bin/sh\n[ \"$2\" != --connect ] || exec sleep 600\nexit 1\n" } else { "stub" }).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -10395,7 +10413,7 @@ mod option_b_pool_tests {
             }
             pool.scheduler().short_of_ram();
             service.configure_pool(pool).unwrap();
-            Self { dir, service, answers, short, fault, forgot, loads, cached, released, scopes, worker }
+            Self { dir, service, answers, short, fault, forgot, shows, loads, cached, released, scopes, worker }
         }
         fn asks(&self, id: &str, generation: &str) -> String {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
@@ -11427,6 +11445,31 @@ mod option_b_pool_tests {
         }
     }
 
+    /// cr-627: no runtime says how long its stages took, so the time a run takes was known only as a whole, whatever its size and steps.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_keeps_how_long_its_stages_and_steps_took() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let step = |step: u64, ms: f64| Frame { stage: "denoising".into(), position: Some(step), total: Some(3), step_ms: Some(ms), advance: step, ..Default::default() };
+        let stage = |stage: &str| Frame { stage: stage.into(), step_ms: Some(0.0), ..Default::default() };
+        *machine.shows.lock().unwrap() = vec![stage("encoding prompt"), stage("denoising"), step(1, 25.0), step(2, 15.0), step(3, 16.0), stage("decoding")];
+        let run = machine.asks("run", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Completed);
+        let measured: serde_json::Value = serde_json::from_slice(&engine.measurements(&run).unwrap().unwrap()).unwrap();
+        let times = &measured["attribution"];
+        let names: Vec<&str> = times["stages"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(names, ["decoding", "denoising", "encoding prompt"]);
+        let of = |stage: &str, what: &str| times["stages"][stage][what].as_f64().unwrap();
+        assert!(names.iter().all(|stage| of(stage, "total_ms") == of(stage, "ended_unix_ms") - of(stage, "started_unix_ms")), "{times}");
+        assert_eq!((of("encoding prompt", "ended_unix_ms"), of("denoising", "ended_unix_ms")), (of("denoising", "started_unix_ms"), of("decoding", "started_unix_ms")));
+        let steps = &times["steps"]["denoising"];
+        assert_eq!((steps["count"].as_u64(), steps["first_ms"].as_f64(), steps["last_ms"].as_f64()), (Some(3), Some(25.0), Some(16.0)));
+        let run = engine.get(&run).unwrap();
+        let (began, ended) = (times["stages"]["encoding prompt"]["started_unix_ms"].as_u64().unwrap(), times["stages"]["decoding"]["ended_unix_ms"].as_u64().unwrap());
+        assert!(run.started_at_ms <= began && began <= ended && ended <= run.finished_at_ms, "{} {began} {ended} {}", run.started_at_ms, run.finished_at_ms);
+    }
+
     /// cr-592: the worker a paused run goes on with counts from 0, and nothing of it showed until it had counted as much as the first.
     #[cfg(unix)]
     #[test]
@@ -11844,7 +11887,7 @@ mod option_b_pool_tests {
             crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: g0.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
             crate::machine::receipt::Gpu { device_index: 1, device_name: "G1".into(), device_uuid: g1.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 * GIB, pci_bus_id: "0000:02:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
         ];
-        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), 12 * GIB), (g1.clone(), 12 * GIB)]))), births: Default::default(), short: Default::default(), fault: Default::default(), forgot: Default::default() });
+        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), 12 * GIB), (g1.clone(), 12 * GIB)]))), births: Default::default(), short: Default::default(), fault: Default::default(), forgot: Default::default(), shows: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         pool.set_store_writer(Arc::clone(&writer));
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
@@ -11926,7 +11969,7 @@ mod option_b_pool_tests {
         let store = crate::storage::open(&dir.path().join("store")).expect("store");
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
         cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-a21-0".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
-        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default(), short: Default::default(), fault: Default::default(), forgot: Default::default() });
+        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default(), short: Default::default(), fault: Default::default(), forgot: Default::default(), shows: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).expect("engine");
         let vault = engine.sealed_vault().expect("sealed vault");
@@ -12118,7 +12161,7 @@ mod option_b_pool_tests {
             crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: g0.0.clone(), driver_version: "570.0".into(), memory_bytes: 24 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
             crate::machine::receipt::Gpu { device_index: 1, device_name: "G1".into(), device_uuid: g1.0.clone(), driver_version: "570.0".into(), memory_bytes: 24 * GIB, pci_bus_id: "0000:02:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
         ];
-        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), live_birth.clone())]))), short: Default::default(), fault: Default::default(), forgot: Default::default() });
+        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), live_birth.clone())]))), short: Default::default(), fault: Default::default(), forgot: Default::default(), shows: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         pool.host_budget.set_budget_bytes(128 * GIB);
         let dl = Instant::now() + std::time::Duration::from_secs(4);
