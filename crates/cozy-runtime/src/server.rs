@@ -1628,6 +1628,17 @@ impl ExecutorSession {
         self.vram_cap_bytes.filter(|&cap| cap <= self.vram_budget_bytes)
     }
 
+    fn short_at_admission(&self, gpu_id: i32, [asked, free, shortfall]: [u64; 3], geometry: Option<DenoiseGeometry>) -> Shortage {
+        Shortage {
+            asked: Some(asked),
+            free: Some(free),
+            limit: self.own_vram_limit(),
+            by_length: geometry.is_some_and(|geometry| geometry.length_counts),
+            by_limit: could_have(&self.worker_state, gpu_id).is_some_and(|(has, limit)| only_the_limit(has, shortfall, limit)),
+            ..Shortage::of(Memory::Gpu, ShortAt::Admission)
+        }
+    }
+
     pub fn loaded_construction_count(&self) -> usize {
         self.constructions.len() + self.wasm_constructions.len()
     }
@@ -6026,7 +6037,7 @@ impl ExecutorSession {
                             } => {
                                 let needs = needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes);
                                 let [required_bytes, available_bytes, shortfall_bytes] = refused_for(required_bytes, shortfall_bytes);
-                                let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit());
+                                let short = self.short_at_admission(gpu_id, [required_bytes, available_bytes, shortfall_bytes], prepared_app.geometry);
                                 let detail = format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
                                 );
@@ -6081,7 +6092,7 @@ impl ExecutorSession {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     let [required_bytes, available_bytes, shortfall_bytes] = refused_for(insuff.needed_bytes, insuff.shortfall_bytes);
-                    let short = short_at_admission(required_bytes, available_bytes, self.own_vram_limit());
+                    let short = self.short_at_admission(insuff.gpu_id, [required_bytes, available_bytes, shortfall_bytes], prepared_app.geometry);
                     let detail = format!(
                         "insufficient VRAM on gpu={}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)",
                         insuff.gpu_id
@@ -7359,10 +7370,6 @@ fn map_varena_reclaim_invoke_err(err: varena::Error) -> InvokeError {
 fn refused_for(required: u64, shortfall: u64) -> [u64; 3] {
     let [required, shortfall] = [required, shortfall].map(executor_api::whole_mib);
     [required, required.saturating_sub(shortfall), shortfall]
-}
-
-fn short_at_admission(asked: u64, free: u64, limit: Option<u64>) -> Shortage {
-    Shortage { asked: Some(asked), free: Some(free), limit, ..Shortage::of(Memory::Gpu, ShortAt::Admission) }
 }
 
 fn out_of_memory(OutOfMemory { short, detail }: OutOfMemory) -> InvokeError {
@@ -10218,9 +10225,19 @@ fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) 
 
 /// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for.
 fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
+    could_have(worker_state, gpu_id).map(|(has, limit)| needs_in_all(has, shortfall_bytes, limit))
+}
+
+/// What `gpu_id` has free and this worker can give back, and the limit on it.
+fn could_have(worker_state: &WorkerState, gpu_id: i32) -> Option<(u64, u64)> {
     let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
     let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
-    (!poisoned && free > 0).then(|| needs_in_all(free.saturating_add(reclaimable), shortfall_bytes, limit))
+    (!poisoned && free > 0).then(|| (free.saturating_add(reclaimable), limit))
+}
+
+/// Whether a GPU that `has` so much could give a request what it needs, if it weren't for `limit`.
+fn only_the_limit(has: u64, shortfall: u64, limit: u64) -> bool {
+    has >= needs_in_all(has, shortfall, limit)
 }
 
 /// What a request needs that had `has` and lacked `shortfall`: at least 64 MiB more than it had, in whole MiB. What fits `limit`
@@ -17307,6 +17324,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!([limit - 64 * MIB, limit - 65 * MIB].map(|has| needs_in_all(has, 0, limit)), [limit, 12 << 30]);
         assert_eq!(needs_in_all(limit - 64 * MIB + 1, 0, limit), (12 << 30) + MIB, "it was too much before it was rounded");
         assert_eq!(refused_for(300 * MIB, 99 * MIB + 1), [300 * MIB, 200 * MIB, 100 * MIB]);
+        // A higher limit than 8 GiB helps on a GPU of 24, unless others hold 18 of them, and never where there's no limit.
+        let raise = |has: u64, limit| only_the_limit(has << 30, 200 * MIB, limit);
+        assert_eq!([raise(24, 8 << 30), raise(6, 8 << 30), raise(8, 8 << 30), raise(24, u64::MAX)], [true, false, false, false]);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -17357,7 +17377,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(outcome.code, "device_out_of_memory");
         let required_bytes = refused.fields["required_bytes"].as_u64().unwrap_or(0);
         let available_bytes = refused.fields["available_bytes"].as_u64().unwrap_or(0);
-        assert_eq!(refused.short, Some(short_at_admission(required_bytes, available_bytes, Some(768 * MIB))));
+        let sizes = [required_bytes, available_bytes, required_bytes - available_bytes];
+        assert_eq!(refused.short, Some(tight_sess.short_at_admission(0, sizes, None)));
         assert!(outcome.message.contains("768 MiB is Cozy's limit"), "{}", outcome.message);
         let min_act_bytes = refused.fields["min_activation_bytes"].as_u64().unwrap_or(0);
         assert!(

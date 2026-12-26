@@ -2043,6 +2043,10 @@ impl MinimaxH3PreparedRequest {
                 r.step_rows(profile).ok(),
             ),
         };
+        // An upscale computes its windows one by one, an orbit always has the same length, and 5 s is the shortest video.
+        let length_counts = matches!(self, Self::Standard(r)
+            if r.num_frames > H3_MIN_FRAMES || r.references.iter().any(|reference| matches!(reference.kind, RefKind::Video)));
+        let geometry = geometry.with_length_counts(length_counts);
         // An upscale by windows computes each step by itself, and then none is late.
         let sol_steps = match self {
             Self::Standard(r) => {
@@ -2170,6 +2174,7 @@ mod tests {
 
         // Beside the clip's own rows cr-595 measured 38,228: the same but for the prompt's words.
         req.references.truncate(1);
+        let with_clip = req.clone();
         assert_eq!(tokens(&req) - 12 * clip_rows, 38_278);
 
         // A context counts with the frames its file holds, here 39, whatever was asked for.
@@ -2183,6 +2188,7 @@ mod tests {
         .unwrap();
         std::fs::write(&context, held.encode_safetensors().unwrap()).unwrap();
         req.references.clear();
+        let plain = req.clone();
         let alone = tokens(&req);
         req.continuation = Some(ContinuationRequest {
             source: MediaSource::Staged(context),
@@ -2217,6 +2223,10 @@ mod tests {
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
         let window = 17 * clip_rows as u32;
         assert_eq!(geometry.sequence_tokens, Some((window, window)));
+        assert!(!geometry.length_counts, "a shorter video has the same windows");
+        // 5 s is the shortest video, so only its clip can be shorter.
+        let shorter = |req: &MinimaxH3Request| MinimaxH3PreparedRequest::Standard(Box::new(req.clone())).denoise_geometry(None).length_counts;
+        assert!(!shorter(&plain) && shorter(&with_clip));
     }
 
     #[test]

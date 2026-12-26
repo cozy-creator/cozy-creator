@@ -26,6 +26,9 @@ pub struct DenoiseGeometry {
     /// Whether some of its steps come late enough for Sol, if its attention has that.
     #[serde(default)]
     pub sol_steps: bool,
+    /// Whether a step has fewer tokens if the video, or a clip it goes by, is shorter. The model says so.
+    #[serde(default)]
+    pub length_counts: bool,
 }
 
 impl DenoiseGeometry {
@@ -47,6 +50,7 @@ impl DenoiseGeometry {
             reference_tokens,
             sequence_tokens: None,
             sol_steps: false,
+            length_counts: false,
         }
     }
 
@@ -61,6 +65,7 @@ impl DenoiseGeometry {
             reference_tokens: 0,
             sequence_tokens: None,
             sol_steps: false,
+            length_counts: false,
         }
     }
 
@@ -75,6 +80,7 @@ impl DenoiseGeometry {
             reference_tokens: 0,
             sequence_tokens: None,
             sol_steps: false,
+            length_counts: false,
         }
     }
 
@@ -119,6 +125,11 @@ impl DenoiseGeometry {
 
     pub const fn with_sol_steps(mut self, sol_steps: bool) -> Self {
         self.sol_steps = sol_steps;
+        self
+    }
+
+    pub const fn with_length_counts(mut self, length_counts: bool) -> Self {
+        self.length_counts = length_counts;
         self
     }
 
