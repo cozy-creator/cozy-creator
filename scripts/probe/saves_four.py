@@ -26,6 +26,7 @@ for n, p in PS.items(): there = set(boxes(p)[0] or []); gone = [x for x in confi
 for n, p in PS.items():
     c = sqlite3.connect(f"file:{p.dir / 'project.db'}?mode=ro", uri=True, timeout=20); say(n, "pages", c.execute("PRAGMA page_count").fetchone(), "free", c.execute("PRAGMA freelist_count").fetchone(), "largest:", c.execute("SELECT name, SUM(pgsize) s FROM dbstat GROUP BY name ORDER BY s DESC LIMIT 6").fetchall() if "ENABLE_DBSTAT_VTAB" in str(c.execute("PRAGMA compile_options").fetchall()) else ""); c.close()
 for n, h in FOUR.items(): t = sorted(all[n]); say(f"{n}: median {statistics.median(t):.2f} ms, p90 {t[int(len(t) * .9)]:.1f}, mean {statistics.mean(t):.2f}; Calcifer's processor time {(cpu(h) - before[n]) / len(t):.2f} ms an edit")
+for n in FOUR: t = sorted(all[n]); say(f"{n}: p99 {t[len(t) * 99 // 100]:.1f} ms, the longest {', '.join(f'{x:.0f}' for x in t[-6:])}")
 def pairs(a, b): d = [y / x - 1 for x, y in zip(a, b)]; m, w = statistics.mean(d) * 100, 1.98 * statistics.stdev(d) / math.sqrt(len(d)) * 100; return f"{m:+.1f}% [{m - w:+.1f}, {m + w:+.1f}], median pair {statistics.median(d) * 100:+.1f}%"
 for a, b in (("rc", "rc2"), ("mine", "mine2"), ("rc", "mine"), ("rc2", "mine2"), ("rc", "mine2"), ("rc2", "mine")): say(f"{a} to {b}: {pairs(took[a], took[b])}")
 say("both of the RC to both of mine:", pairs([(x + y) / 2 for x, y in zip(took["rc"], took["rc2"])], [(x + y) / 2 for x, y in zip(took["mine"], took["mine2"])]))
