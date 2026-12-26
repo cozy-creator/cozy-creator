@@ -2149,7 +2149,7 @@ mod tests {
         )
         .unwrap()
         .total_tokens();
-        for profile in [InferenceProfile::Exact, InferenceProfile::Fast] {
+        for profile in [InferenceProfile::Exact, InferenceProfile::Quality, InferenceProfile::Fast] {
             req.profile = profile;
             assert_eq!(tokens(&req), laid_out);
         }
@@ -2160,15 +2160,13 @@ mod tests {
             MinimaxH3PreparedRequest::Standard(req).denoise_geometry(None).sol_steps
         };
         assert_eq!([has_sol(true, 8), has_sol(true, 4), has_sol(false, 10), has_sol(false, 11)], [true, false, false, true]);
-        // `full` keeps at least 35 % of a clip, however little moves in it.
-        req.profile = InferenceProfile::Quality;
-        assert_eq!(range(&req), (laid_out - 12 * clip_rows + 924, laid_out));
-        // A profile pinned beside the quality decides instead, as in the run: `aggressive` keeps 20 to 65 %.
-        req.profile = InferenceProfile::Fast;
+        // `draft` keeps 20 to 65 % of a clip, depending on what moves in it, also if only the profile is pinned.
         let pinned = |profile| MinimaxH3PreparedRequest::Standard(req.clone()).denoise_geometry(Some(profile)).sequence_tokens;
         let beside = (laid_out - 12 * clip_rows) as u32;
         assert_eq!(pinned(InferenceProfile::Aggressive), Some((beside + 528, beside + 1716)));
-        assert_eq!(pinned(InferenceProfile::Quality), Some((beside + 924, laid_out as u32)));
+        req.profile = InferenceProfile::Aggressive;
+        assert_eq!(range(&req), ((beside + 528) as usize, (beside + 1716) as usize));
+        req.profile = InferenceProfile::Fast;
 
         // Beside the clip's own rows cr-595 measured 38,228: the same but for the prompt's words.
         req.references.truncate(1);
