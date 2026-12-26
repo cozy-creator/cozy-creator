@@ -7230,7 +7230,7 @@ fn keep_step<'r>(
         Some(bytes) => (bytes, Vec::new()),
         None => {
             let capture = n <= SHORT_STEP;
-            host.run_lm_graph(graph, &inputs, step.logits, step.prompt, capture, step.next, drafted)?
+            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, drafted)?
         }
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
