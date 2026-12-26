@@ -11687,7 +11687,9 @@ mod option_b_pool_tests {
         let gone = |run: &str| engine.get(run).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         comes("their records go", &|| gone(&renders) && gone(&behind));
         comes("the other leaves the line", &|| service.job(&engine.run_key(&behind)).is_none());
-        comes("the worker forgets the project", &|| *machine.forgot.lock().unwrap() == [storage.project_id.clone()]);
+        // It hears so twice if both end at the same moment.
+        comes("the worker forgets the project", &|| !machine.forgot.lock().unwrap().is_empty());
+        assert!(machine.forgot.lock().unwrap().iter().all(|gone| *gone == storage.project_id));
         let other = machine.asks("other", OneGpu::GENERATION);
         machine.comes_to(&other, State::Completed);
     }

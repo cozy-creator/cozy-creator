@@ -40,6 +40,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/divide",
     "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
@@ -119,6 +120,7 @@ pub mod targets {
     /// Canonical endpoint targets for `_/prompt-enhancer`.
     pub mod prompt_enhancer {
         pub const PACKAGE: &str = "prompt-enhancer";
+        pub const DIVIDE: &str = "prompt-enhancer/divide";
         pub const ENHANCE: &str = "prompt-enhancer/enhance";
     }
     /// Canonical endpoint targets for `_/qwen-image-2`.
@@ -799,6 +801,32 @@ pub struct PH3ImageUpscaleRequest {
 
 impl ModelRequest for PH3ImageUpscaleRequest {
     const TARGET: &'static str = "p-h3-image/upscale";
+}
+
+/// Structured field payload for `PromptEnhancerDivideSegmentsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerDivideSegmentsItem {
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
+/// Request payload for `prompt-enhancer/divide`: Divide the description of one continuous shot into the segments a video model makes one after another: what stays the same in all of them, and for each what happens and how it ends. The caller says how many there are and how long, by what its model makes in one go.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerDivideRequest {
+    /// The shot in the person's own words. Names in angle brackets are kept.
+    pub prompt: String,
+    /// The segments in order, without gaps (`{ start_s, end_s }`).
+    pub segments: Vec<PromptEnhancerDivideSegmentsItem>,
+    /// The names in the prompt that the video model is shown in a picture: they're only named, never described.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<Vec<String>>,
+    /// Optional checkpoint of the language model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+}
+
+impl ModelRequest for PromptEnhancerDivideRequest {
+    const TARGET: &'static str = "prompt-enhancer/divide";
 }
 
 /// Structured field payload for `PromptEnhancerEnhanceMediaItem`.
@@ -2065,6 +2093,15 @@ pub struct PromptEnhancerModels<'a> {
 }
 
 impl<'a> PromptEnhancerModels<'a> {
+    /// Invoke `prompt-enhancer/divide`.
+    pub async fn divide(&self, req: PromptEnhancerDivideRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `prompt-enhancer/divide` (for `CozyCtx::join_all` or memoized calls).
+    pub fn divide_spec(&self, req: &PromptEnhancerDivideRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
     /// Invoke `prompt-enhancer/enhance`.
     pub async fn enhance(&self, req: PromptEnhancerEnhanceRequest) -> Result<CallOutput, CozyError> {
         self.ctx.call_model(&req).await
