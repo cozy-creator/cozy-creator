@@ -1,14 +1,21 @@
 # cl-1742: the palette and the models of a box, with a project that holds a caption box, against the real Calcifer. A tool of a person's own that
 # makes text is put into the answer of /v1/tools: OWN=0, 1 or 2 of them. BASE=1: the page and Calcifer of before.
 from lib import *
-h = Home(); base = bool(os.environ.get("BASE")); FAILS = []; proj = h.project("captions")
+import hashlib, sqlite3
+h = Home(); base = bool(os.environ.get("BASE")); FAILS = []; proj = h.project("captions", plain=True)
 def check(what, ok, *more):
     print("CHECK", "ok  " if ok else "FAIL", what, *[str(m)[:1200] for m in more], flush=True)
     if not ok: FAILS.append(what)
-d = W/"media"; d.mkdir(exist_ok=True); picture(d/"pic.png", 1024, 768, 7); (d/"said.txt").write_text("A lighthouse on a cliff at dusk, waves below it.")
+d = W/"media"; d.mkdir(exist_ok=True); picture(d/"pic.png", 1024, 768, 7); SAID = "A lighthouse on a cliff at dusk, waves below it."
 print("opened", h.cozy("open", "--port", "18818", "--json").returncode)
-o = h.cozy("apply", "-f", "-", cwd=proj, stdin=json.dumps({"pic": {"kind": "image", "takes": [{"file": str(d/"pic.png")}]}, "seen": {"kind": "text", "qwen3/caption": {"prompt": "<pic>"}, "takes": [{"file": str(d/"said.txt")}]}, "fresh": {"kind": "text", "qwen3/caption": {"prompt": "<pic>"}},
-    "uses": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": "<seen> as an oil painting"}}, "talk": {"kind": "text", "qwen4/write": {"prompt": "hello"}}})); say("made", o.returncode, o.stdout[-900:])
+o = h.cozy("apply", "-f", "-", cwd=proj, stdin=json.dumps({"pic": {"kind": "image", "takes": [{"file": str(d/"pic.png")}]}, "seen": {"kind": "text", "qwen3/caption": {"prompt": "<pic>"}}, "fresh": {"kind": "text", "qwen3/caption": {"prompt": "<pic>"}},
+    "uses": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": "<seen> as an oil painting"}}, "talk": {"kind": "text", "qwen4/write": {"prompt": "hello"}}})); say("made", o.returncode, o.stdout[-300:])
+# No model runs here, so its caption is put in the project's record while Calcifer is down.
+alive = lambda: subprocess.run(["pgrep", "-f", COZY], capture_output=True, text=True).stdout.split(); subprocess.run(["pkill", "-TERM", "-f", COZY]); end = time.time() + 30
+while alive() and time.time() < end: time.sleep(.3)
+db = sqlite3.connect(proj/"project.db"); ids = dict(db.execute("SELECT name, id FROM boxes")); sha = hashlib.sha256(SAID.encode()).hexdigest(); (proj/"files").mkdir(exist_ok=True); (proj/"files"/f"{sha}.txt").write_text(SAID)
+db.execute("INSERT OR REPLACE INTO lock_files (sha256, record) VALUES (?, ?)", (f"sha256:{sha}", json.dumps(dict(ext=".txt")))); db.execute("INSERT OR REPLACE INTO lock_assets (key, record) VALUES (?, ?)", ("seen", json.dumps(dict(id=ids["seen"], name="seen", kind="text", numbered=1))))
+db.execute("INSERT OR REPLACE INTO versions (key, number, discarded, record) VALUES (?, 1, 0, ?)", ("seen", json.dumps(dict(id="project-" + "a1" * 16, number=1, inputs="", files=dict(text=f"sha256:{sha}"), tool="qwen3/caption", fields=dict(prompt="<pic>"))))); db.commit(); db.close(); print("opened again", h.cozy("open", "--port", "18818", "--json").returncode)
 OWN = r"""() => { const send = window.fetch; window.fetch = async (what, how) => { const answer = await send(what, how); if (!window.__own || !answer.ok || !/\/v1\/tools(\?|$)/.test(String(what.url ?? what))) return answer
   const said = await answer.clone().json(), like = said.tools.find((tool) => tool.id === 'qwen3/caption')
   for (const name of ['Haiku', 'Rhyme'].slice(0, window.__own)) said.tools.push({ ...like, id: `mine/${name.toLowerCase()}`, package: 'mine', function: name.toLowerCase(), label: name, package_title: `My ${name}`, local: true, category: window.__cat, hidden_in_palette: false })
