@@ -957,7 +957,7 @@ impl Publisher {
             let old = here.as_ref().is_some_and(|(_, read)| old(read));
             let dated = here.is_none() || old || held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
             match held {
-                Some((answer, read)) if !dated && !(stale(read) && service.engine.lists.unwritten(caller)) => {
+                Some((answer, read)) if !dated && !(stale(read) && crate::ahead::hidden(caller)) => {
                     if stale(read) {
                         self.refresh(service, source, &named, name, answer.hardware.clone());
                     }
@@ -1853,7 +1853,7 @@ impl Publisher {
     }
 
     /// The run's plan and its precision warnings, its slots resolved (`grants`) and the plan journaled
-    /// for its installation, unless it's kept in memory only (`ahead::Lists::unwritten`).
+    /// for its installation. One made ahead isn't kept: its call is planned in its own project.
     fn model(
         &self,
         service: &Service,
@@ -1892,7 +1892,7 @@ impl Publisher {
                 native_executor.as_ref(),
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
-        if service.engine.lists.unwritten(job.caller.sent_as()) {
+        if crate::ahead::hidden(job.caller.sent_as()) {
             return Ok((plan, warnings, imported));
         }
         service
