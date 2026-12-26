@@ -142,6 +142,13 @@ export function createScratchProject(tag: string): ScratchProjectHandle {
   }
 }
 
+/** `node`, whose take is a file made here. */
+export function filed(scratch: ScratchProjectHandle, node: string, kind: "image" | "video", source: string) {
+  const file = path.join(scratch.supportDir, `${node}.${kind === "image" ? "png" : "mp4"}`)
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", source, ...(kind === "image" ? ["-frames:v", "1"] : ["-t", "5", "-pix_fmt", "yuv420p"]), file])
+  return `${node}:\n  kind: ${kind}\n  takes:\n    - file: ${file}\n`
+}
+
 export function cleanupScratchDir(projectDir: string, supportDir: string): void {
   assertScratchPath(projectDir)
   try {
