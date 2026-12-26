@@ -3,7 +3,7 @@
 //! `sudo systemd-run --uid=$UID --pipe --wait -p Delegate=yes <program> memory::contained --ignored --test-threads 1`
 use super::*;
 use platform::contain::{self, Scope};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const MIB: usize = 1 << 20;
