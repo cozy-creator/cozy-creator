@@ -9526,6 +9526,11 @@ impl ExecBackend for LiveExecBackend {
         #[cfg(not(feature = "cuda"))]
         let lock = |_: usize| None;
         let ram = self.tensor_store.ram_for(&lens, &lock).map_err(|err| err.measured_by(self))?;
+        #[cfg(feature = "cuda")]
+        if !ram.is_empty() {
+            let locked: usize = ram.iter().filter_map(|ram| ram.bytes.locked()).map(|locked| locked.len()).sum();
+            tracing::info!(locked_mib = locked >> 20, of_mib = lens.iter().sum::<usize>() >> 20, "page-locked RAM for what travels with blocks");
+        }
         self.outputs_in_ram = to_ram.into_iter().zip(ram).collect();
         if device_out_ids.is_empty() {
             #[cfg(feature = "cuda")]
