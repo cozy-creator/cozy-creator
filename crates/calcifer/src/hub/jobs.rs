@@ -221,6 +221,11 @@ pub(crate) fn resume_project(api: Arc<Api>, project:String)->futures_util::futur
     }.boxed()
 }
 
+/// `resume` of run `id` alone.
+pub(crate) fn resume_run(api: Arc<Api>, id: api::ids::RunId) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(resume_ids(api, vec![id]))
+}
+
 async fn resume_ids(api:Arc<Api>, ids:Vec<api::ids::RunId>) {
     let calcifer=&api.calcifer;
     for id in ids {
