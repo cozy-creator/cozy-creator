@@ -3318,10 +3318,10 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
             ASKED.lock().expect("vault asks").insert(root.clone(), Instant::now());
             let api = api.clone();
             lock_aside(runtime, root, move |root| {
-                if unanswered(&api, root) {
-                    if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
-                    lock_lapsed(&api, root, true);
-                }
+                // It answers: asked again after `ASKED_AGAIN`.
+                if !unanswered(&api, root) { return; }
+                if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
+                lock_lapsed(&api, root, true);
                 ASKED.lock().expect("vault asks").remove(root);
                 nudge();
             });
