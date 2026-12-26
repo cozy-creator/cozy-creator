@@ -357,6 +357,21 @@ test("UI-5: Another writer's photo shows and stays, whichever comes late: the an
       await shots.snap(page, `${holds.join("_")}_late_${writes}`)
     }
     health.assertClean("UI-5 whatever comes late")
+
+    // The page closes before it hears of the save before its last change: what another writer added in between stays (cl-1725).
+    write(["<n1>", "<n2>"], hero().rev)
+    await expect(photo("n1")).toBeVisible()
+    await expect(photo("hat")).toHaveCount(0)
+    await late((held, given) => { held.hold = given }, ["answer", "event", "read"])
+    await photo("n1").click()
+    await expect.poll(() => hero().character.raws).toEqual(["<n2>"])
+    write(["<n2>", "<hat>"], hero().rev)
+    await photo("n2").click()
+    await expect(photo("n2")).toHaveCount(0)
+    page.once("dialog", (asked) => void asked.accept())
+    await page.goto("about:blank")
+    await expect.poll(() => hero().character.raws).not.toContain("<n2>")
+    expect(hero().character.raws).toEqual(["<hat>"])
   } finally {
     proj.cleanup()
   }
