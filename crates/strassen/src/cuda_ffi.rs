@@ -8753,52 +8753,6 @@ impl StrassenKernelOps {
         })
     }
 
-    /// In-place 2D/3D ViT partial RoPE (`rot_dim <= head_dim`, leaving `num_suffix_tokens` unrotated)
-    /// over FP16 `[B, S, H, D]` Q (and optional K) tensors without BF16 mantissa truncation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn vit_rope_nd_f16(
-        &self,
-        q: CuDevicePtr,
-        k: Option<CuDevicePtr>,
-        cos_table: CuDevicePtr,
-        sin_table: CuDevicePtr,
-        batch: i32,
-        seq: i32,
-        num_suffix_tokens: i32,
-        heads: i32,
-        head_dim: i32,
-        rot_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        interleaved: bool,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let vae = self.sidecar.require_vae_3d()?;
-        let f = vae.vit_rope_nd_f16.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export rope_nd_f16".into())
-        })?;
-        let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
-        // SAFETY: Caller supplies valid FP16 Q/K and FP32 cos/sin buffers matching geometry & strides.
-        check_cu("rope_nd_f16", unsafe {
-            f(
-                q as *mut c_void,
-                k_ptr,
-                cos_table as *const f32,
-                sin_table as *const f32,
-                batch,
-                seq,
-                num_suffix_tokens,
-                heads,
-                head_dim,
-                rot_dim,
-                q_seq_stride,
-                k_seq_stride,
-                i32::from(interleaved),
-                stream.raw(),
-            )
-        })
-    }
-
     /// Strict-FP32 channel-wise Snake1D activation (`x + (1 / (alpha + 1e-9)) * sin^2(alpha * x)`)
     /// on `[B, C, L]`.
     #[allow(clippy::too_many_arguments)]
@@ -10743,46 +10697,6 @@ impl StrassenConvVaeOps {
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid FP16 device buffers sized for `(batch, channels, hw)`.
         check_cu("group_norm_f16", unsafe {
-            f(
-                x as *const c_void,
-                w_ptr,
-                b_ptr,
-                out as *mut c_void,
-                batch as c_int,
-                channels as c_int,
-                hw as i64,
-                groups as c_int,
-                eps,
-                c_int::from(apply_silu),
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Strict-FP32 GroupNorm (`[B, C, HW]`, NCHW) with exact FP32 stats and optional fused SiLU activation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn group_norm_f32(
-        &self,
-        x: CuDevicePtr,
-        weight: Option<CuDevicePtr>,
-        bias: Option<CuDevicePtr>,
-        out: CuDevicePtr,
-        batch: usize,
-        channels: usize,
-        hw: usize,
-        groups: usize,
-        eps: f32,
-        apply_silu: bool,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let f = self
-            .cv()
-            .group_norm_f32
-            .ok_or_else(|| Self::missing_sym("group_norm_f32"))?;
-        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
-        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller provides valid FP32 device buffers sized for `(batch, channels, hw)`.
-        check_cu("group_norm_f32", unsafe {
             f(
                 x as *const c_void,
                 w_ptr,

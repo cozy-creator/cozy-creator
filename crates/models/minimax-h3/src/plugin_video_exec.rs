@@ -5154,7 +5154,6 @@ mod tests {
             temporal: Some(temporal),
             pixel_mean: [0.5; 3],
             pixel_std: [0.5; 3],
-            cell_equalizer_period: None,
         };
         let oom = TiledVaeOomPolicy {
             max_retries: 1,
@@ -5753,7 +5752,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_window_upscale_sol_step_policy_enables_sparse_steps_and_protects_outliers() {
+    fn a_multi_window_upscale_runs_sol_from_the_step_that_one_window_does() {
         use strassen::SmArch;
         use crate::runner::H3DitBlockSpec;
 
@@ -5771,8 +5770,7 @@ mod tests {
             fold_norm_weights: false,
         };
 
-        // Fast upscale (`1 + rest`): step 0 dense, steps 1 & 2 Sol block-sparse (with 0/1 dense,
-        // 45/48/49 Exact outlier-protected!).
+        // Fast upscale (`1 + rest`): step 0 dense, steps 1 & 2 Sol block-sparse (with 0/1 dense).
         let fast_base = AttentionPolicy::from_sparse_schedule(
             h3_upscale_sparse_schedule(InferenceProfile::Fast),
             InferenceProfile::Fast,
@@ -5781,22 +5779,18 @@ mod tests {
         let s0 = make_spec(upscale_window_step_attention_policy(&fast_base, 0, 3));
         assert_eq!(s0.block_attention_approx(0), Approx::Int8Dense);
         assert_eq!(s0.block_attention_approx(10), Approx::Int8Dense);
-        assert_eq!(s0.block_attention_approx(45), Approx::Exact);
-        assert_eq!(s0.block_attention_approx(48), Approx::Exact);
-        assert_eq!(s0.block_attention_approx(49), Approx::Exact);
 
         for step_idx in [1usize, 2usize] {
             let sp = make_spec(upscale_window_step_attention_policy(&fast_base, step_idx, 3));
             assert_eq!(sp.block_attention_approx(0), Approx::Int8Dense);
             assert_eq!(sp.block_attention_approx(1), Approx::Int8Dense);
-            assert_eq!(
-                sp.block_attention_approx(10),
-                Approx::sol_block_sparse(128, fast_base.tau),
-                "multi-window upscale Fast step {step_idx} must run Sol sparse on block 10"
-            );
-            assert_eq!(sp.block_attention_approx(45), Approx::Exact);
-            assert_eq!(sp.block_attention_approx(48), Approx::Exact);
-            assert_eq!(sp.block_attention_approx(49), Approx::Exact);
+            for block in [10, 45, 48, 49] {
+                assert_eq!(
+                    sp.block_attention_approx(block),
+                    Approx::sol_block_sparse(128, fast_base.tau),
+                    "multi-window upscale Fast step {step_idx} must run Sol sparse on block {block}"
+                );
+            }
         }
 
         // Aggressive upscale (`0 + all, tau = 1.75`): ALL steps run Sol block-sparse!
@@ -5812,7 +5806,6 @@ mod tests {
                 Approx::sol_block_sparse(128, agg_base.tau),
                 "multi-window upscale Aggressive step {step_idx} must run Sol sparse"
             );
-            assert_eq!(sp.block_attention_approx(45), Approx::Exact);
         }
 
         // Quality upscale: stays Exact on all steps.
