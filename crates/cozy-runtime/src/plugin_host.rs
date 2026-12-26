@@ -2941,8 +2941,26 @@ mod tests {
         req.image_from_host(img, &ImageEncode::png()).await
     }
 
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "film", summary = "Writes a video of 12 frames with the encoder it is given")]
+    struct FilmInputs {
+        encoder: String,
+    }
+
+    #[entrypoint(package = "_/synthetic-migrated")]
+    async fn film(req: &mut Request<'_>, args: FilmInputs) -> strassen::AuthorResult<Image> {
+        use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
+        let FilmInputsFields { encoder } = args.into_fields();
+        let mut config = Mp4StreamWriterConfig::new(format!("{encoder}.mp4"), 256, 256);
+        config.ffmpeg_bin = Some(encoder.into());
+        let mut writer = Mp4StreamWriter::start(config, None).unwrap();
+        writer.push_rgb8_chunk_owned(vec![0; 256 * 256 * 3 * 12], 12).unwrap();
+        writer.finish().unwrap();
+        req.image_from_host(HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?, &ImageEncode::png()).await
+    }
+
     const TEST_ENTRYPOINTS: &[cozy_plugin_spec::EntrypointSpec] =
-        &[entrypoint_spec::<SyntheticInputs>(OutputKind::Image)];
+        &[entrypoint_spec::<SyntheticInputs>(OutputKind::Image), entrypoint_spec::<FilmInputs>(OutputKind::Image)];
 
     const TEST_SPEC: ModelSpec = ModelSpec {
         id: "_/synthetic-migrated",
@@ -2977,6 +2995,7 @@ mod tests {
                 Ok(hints)
             },
         )
+        .with_entrypoint(&FILM_REGISTRATION, |_: &FilmInputs, ctx| Ok(EntrypointPrepareHints::typed(ctx.entrypoint)))
     }
 
     #[test]
@@ -3067,6 +3086,34 @@ mod tests {
             ("denoising".to_owned(), Some(executor_api::StagePhase::Denoise), Some(1), Some(4), None),
         ];
         assert_eq!(frames, expected);
+    }
+
+    /// cr-656: a finished video took minutes to be written on a full computer, and at 240 s its run was ended as a hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_whose_video_is_written_slowly_says_that_it_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let encoder = dir.path().join("encoder");
+        std::fs::write(&encoder, "#!/bin/sh\nfor n in $(seq 12); do head -c 196608 > /dev/null; sleep 0.4; done\n").unwrap();
+        std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut reg = PluginRegistry::new();
+        reg.register_package(synthetic_package()).unwrap();
+        let (engine, weights) = (Engine::cpu(SmArch::Sm120), strassen_model::WeightSlots::default());
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new())).unwrap();
+        let (mut wire, cancel) = (Vec::<u8>::new(), Arc::new(AtomicBool::new(false)));
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::clone(&cancel));
+        let mut env = InvocationEnv::new(engine, &weights, &strassen_model::NullTextEncoder, &mut sink, None, cancel);
+        let payload = json!({ "encoder": encoder.to_str().unwrap() });
+        PluginHost::new(reg).invoke_entrypoint(&mut host, "_/synthetic-migrated", "film", payload, None, &mut env).unwrap();
+
+        let (mut wire, mut signs) = (std::io::Cursor::new(wire), 0);
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            signs += usize::from(frame.substep.is_some());
+        }
+        assert!(signs >= 3, "{signs} signs in 4.8 s, looked for once a second");
     }
 
     #[test]

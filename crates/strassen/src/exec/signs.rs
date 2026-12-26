@@ -4,9 +4,7 @@
 //! graph keeps: the card itself sets it in page-locked memory once it has got there, and never if it has failed. No thread of the
 //! computer's is needed for that, so a busy computer doesn't hold up the card.
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "cuda")]
-use std::sync::Arc;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -128,6 +126,7 @@ impl Signs {
     }
 
     /// Calls `told` when there are new signs, on a thread of its own, until `run` is over. Several between two looks count as one.
+    /// An FFmpeg that `run` starts gives them too while it works: a finished video isn't lost because writing it takes long.
     ///
     /// A sign doesn't say whose it is: it counts for everyone who listens on this engine. That is right only as long as one run at a time
     /// computes on it, or those that do take turns in one worker, as chats do: another's signs would hide that this one hangs.
@@ -140,7 +139,10 @@ impl Signs {
             }
         }
         let (over, ends) = (&Mutex::new(false), &Condvar::new());
-        let mut seen = self.given();
+        // Of this run alone: an FFmpeg left over from another one gives its signs to nobody.
+        let encoders = Arc::new(AtomicU64::new(0));
+        let given = || (self.given(), encoders.load(Ordering::Acquire));
+        let mut seen = given();
         std::thread::scope(|scope| {
             let _over = Over(over, ends);
             scope.spawn(move || {
@@ -148,9 +150,9 @@ impl Signs {
                     let guard = over.lock().unwrap_or_else(PoisonError::into_inner);
                     let looked = ends.wait_timeout_while(guard, LOOK_EVERY, |over| !*over);
                     let over = *looked.unwrap_or_else(PoisonError::into_inner).0;
-                    let given = self.given();
-                    if given != seen {
-                        seen = given;
+                    let now = given();
+                    if now != seen {
+                        seen = now;
                         told();
                     }
                     if over {
@@ -158,7 +160,7 @@ impl Signs {
                     }
                 }
             });
-            run()
+            strassen_media::signs::counted_in(&encoders, run)
         })
     }
 }
@@ -249,7 +251,18 @@ mod tests {
             }
         });
         signs.with(tell, || signs.give());
-        assert_eq!(told.into_inner(), 2, "the last one isn't left out");
+        assert_eq!(told.load(Ordering::Relaxed), 2, "the last one isn't left out");
+
+        // An encoder is fed on a thread of its own. Were one left over, it wouldn't hide that the next run hangs.
+        let encoder = signs.with(tell, || {
+            let encoder = strassen_media::signs::Sign::of_this_run().unwrap();
+            let gives = encoder.clone();
+            std::thread::spawn(move || gives.give()).join().unwrap();
+            encoder
+        });
+        assert_eq!(told.load(Ordering::Relaxed), 3);
+        signs.with(tell, || encoder.give());
+        assert_eq!(told.into_inner(), 3, "one of another run's encoder");
     }
 
     /// A graph recorded on a card keeps its signs: each run gives them, the first as well as the replayed ones, and computes the same.
