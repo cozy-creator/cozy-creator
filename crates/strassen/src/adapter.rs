@@ -372,6 +372,15 @@ impl AttentionTable {
     const EXACT_OUTLIERS_NONE: &'static [usize] = &[];
     const EXACT_OUTLIERS_BLOCK0: &'static [usize] = &[0];
 
+    /// What the dense steps of a model with Sol attention compute with, unless a request pins something else.
+    pub const fn dense_step_backend(profile: InferenceProfile, arch_class: ArchClass) -> AttentionBackend {
+        match (profile, arch_class) {
+            (InferenceProfile::Exact | InferenceProfile::Quality, _) => AttentionBackend::Auto,
+            (_, ArchClass::Wgmma | ArchClass::Tcgen05) => AttentionBackend::Cudnn,
+            (_, ArchClass::MmaSync) => arch_class.dense_8bit_backend(),
+        }
+    }
+
     /// Look up the canonical attention configuration for a caller-supplied
     /// [`SparseAttentionSchedule`] under `(profile, arch_class)`.
     #[inline]
@@ -393,10 +402,7 @@ impl AttentionTable {
                 outlier_layers: Self::EXACT_OUTLIERS_NONE,
             };
         }
-        let dense_backend = match arch_class {
-            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn,
-            ArchClass::MmaSync => arch_class.dense_8bit_backend(),
-        };
+        let dense_backend = Self::dense_step_backend(profile, arch_class);
         AttentionTableEntry {
             workload: ModelWorkload::VideoDit,
             profile,

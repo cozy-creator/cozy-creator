@@ -38,6 +38,8 @@ pub struct PrepareMeta {
     pub residency_mode: Option<Value>,
     pub single_image_output: bool,
     pub encode_only: bool,
+    /// The profile the request pins. Without one it runs in the model's own ([`EntrypointPrepareHints::default_profile`]).
+    pub profile: Option<InferenceProfile>,
 }
 
 /// Optional warm session cache key overrides for a package invocation.

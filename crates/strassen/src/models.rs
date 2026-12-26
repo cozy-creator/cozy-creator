@@ -19,6 +19,13 @@ pub struct DenoiseGeometry {
     pub text_tokens: u32,
     /// Extra concatenated reference image tokens (multi-image edit).
     pub reference_tokens: u32,
+    /// The fewest and the most tokens one step can have, where the model says so. Then nothing is worked out from the
+    /// sizes above.
+    #[serde(default)]
+    pub sequence_tokens: Option<(u32, u32)>,
+    /// Whether some of its steps come late enough for Sol, if its attention has that.
+    #[serde(default)]
+    pub sol_steps: bool,
 }
 
 impl DenoiseGeometry {
@@ -38,6 +45,8 @@ impl DenoiseGeometry {
             batch,
             text_tokens,
             reference_tokens,
+            sequence_tokens: None,
+            sol_steps: false,
         }
     }
 
@@ -50,6 +59,8 @@ impl DenoiseGeometry {
             batch: 1,
             text_tokens: 512,
             reference_tokens: 0,
+            sequence_tokens: None,
+            sol_steps: false,
         }
     }
 
@@ -62,6 +73,8 @@ impl DenoiseGeometry {
             batch: 1,
             text_tokens: 128,
             reference_tokens: 0,
+            sequence_tokens: None,
+            sol_steps: false,
         }
     }
 
@@ -96,6 +109,16 @@ impl DenoiseGeometry {
 
     pub const fn with_reference_tokens(mut self, reference_tokens: u32) -> Self {
         self.reference_tokens = reference_tokens;
+        self
+    }
+
+    pub const fn with_sequence_tokens(mut self, fewest: u32, most: u32) -> Self {
+        self.sequence_tokens = Some((fewest, most));
+        self
+    }
+
+    pub const fn with_sol_steps(mut self, sol_steps: bool) -> Self {
+        self.sol_steps = sol_steps;
         self
     }
 
