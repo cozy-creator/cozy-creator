@@ -67,6 +67,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
                     said.push_str(word);
                     std::thread::sleep(Duration::from_millis(ms));
                 }
+                LAST_WORD
                 read += count(&said);
             }
         }
@@ -92,4 +93,5 @@ sub('''                Err(_) => json!({ "text": res.response_json }),
                 told
             };
 ''')
+s = s.replace("LAST_WORD", 'engine.observe_text(id, &executor_api::TextFrame { output: "text".into(), ended: true, ..Default::default() });' if "ended: bool" in open("crates/executor-api/src/lib.rs").read() else "")
 open(p, "w").write(s)

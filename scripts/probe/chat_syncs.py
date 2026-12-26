@@ -13,7 +13,13 @@ def traced(g, kind, words):
         except Exception: pass
     print(f"== {g.p.dir.name}, {kind}: Send {send - last:.0f} ms after the last word. Each sync from 50 ms before that word until Send:")
     n, bytes_ = 0, {}
-    for l in out.read_text(errors="replace").splitlines():
+    lines, open_ = [], {}
+    for l in out.read_text(errors="replace").splitlines(): # a call another thread's came between is two lines
+        if m := re.match(r"(\d+)\s+([\d.]+) (\w+)\((.*) <unfinished \.\.\.>$", l): open_[m[1]] = l[: -len(" <unfinished ...>")]; continue
+        if m := re.match(r"(\d+)\s+[\d.]+ <\.\.\. \w+ resumed>(.*)$", l): l = open_.pop(m[1], "") + m[2]
+        lines.append(l)
+    lines.sort(key=lambda l: l.split()[1] if len(l.split()) > 1 else "")
+    for l in lines:
         m = re.match(r"(\d+)\s+([\d.]+) (\w+)\((.*)\)\s+= (\S+).*<([\d.]+)>$", l)
         if not m: continue
         at, ms = float(m[2]) * 1000 - last, float(m[6]) * 1000
