@@ -7572,7 +7572,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut live: Vec<_> = self.handles.values().map(|t| (t.id(), t.byte_len())).collect();
         live.sort_unstable();
         live.dedup();
-        self.session.fit_experts(steps, more + live.iter().map(|&(_, bytes)| bytes).sum::<u64>())
+        self.session.fit_experts(steps, live.iter().map(|&(_, bytes)| bytes).sum(), more)
     }
 
     #[allow(private_interfaces)]
