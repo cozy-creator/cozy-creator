@@ -8,6 +8,9 @@ use strassen::prelude::*;
 /// What the language model is told.
 const GUIDE: &str = include_str!("divide.md");
 
+/// What the language model is asked for as `place`. By this name it leaves out what the shot only reaches later.
+const PLACE: &str = "place_where_it_begins";
+
 /// Longest text of one field, so that a reply ends.
 const MOST: u32 = 1200;
 
@@ -65,7 +68,7 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
         ("same", record(&[
             ("look", text(1)),
             ("people", json!({"type": "array", "maxItems": 12, "items": text(1)})),
-            ("place", text(1)), ("light", text(1)), ("camera", text(1)), ("sound", text(1)), ("music", text(0)),
+            (PLACE, text(1)), ("light", text(1)), ("camera", text(1)), ("sound", text(1)), ("music", text(0)),
         ])),
         ("segments", json!({
             "type": "array", "minItems": count, "maxItems": count, "items": record(&[("happens", text(1)), ("ends", text(1))]),
@@ -74,7 +77,7 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
     // Without the brackets, which the language model tends to drop: `named` puts them back.
     let names = names_of(prompt, pictures);
     let description = names.iter().fold(prompt.trim().to_owned(), |text, name| text.replace(&format!("<{name}>"), name));
-    let said = json!({"description": description, "names": names, "pictures": pictures, "segments": segments});
+    let said = json!({"description": description, "names": names, "never_describe": pictures, "segments": segments});
     let system = match wrong {
         [] => GUIDE.to_owned(),
         wrong => format!("{GUIDE}\nYou were asked this before, and in your answer {}. Avoid that.", wrong.join(", and ")),
@@ -96,8 +99,11 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
 /// The reply, and what's wrong with it.
 pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String]) -> std::result::Result<(Divided, Vec<&'static str>), String> {
     let text = api::think::strip_think_blocks(raw);
-    let Reply { same, segments } = serde_json::from_str(api::param_inference::strip_markdown_fence(&text))
-        .map_err(|_| "the language model's reply isn't the form it was asked for".to_owned())?;
+    let mut said: Value = serde_json::from_str(api::param_inference::strip_markdown_fence(&text)).unwrap_or_default();
+    if let Some(same) = said.get_mut("same").and_then(Value::as_object_mut) && let Some(place) = same.remove(PLACE) {
+        same.insert("place".into(), place);
+    }
+    let Reply { same, segments } = serde_json::from_value(said).map_err(|_| "the language model's reply isn't the form it was asked for".to_owned())?;
     let mut divided = Divided { same, segments, warnings: vec![] };
     if divided.segments.len() != count {
         return Err(format!("the language model wrote {} segments, not {count}", divided.segments.len()));
@@ -262,7 +268,7 @@ mod tests {
     fn reply(people: &[&str], happens: &[&str]) -> String {
         let segments: Vec<_> = happens.iter().map(|happens| json!({"happens": happens, "ends": "Amy bows."})).collect();
         json!({
-            "same": {"look": "anime", "people": people, "place": "a stage in the snow", "light": "a spotlight", "camera": "circles Amy", "sound": "rain", "music": ""},
+            "same": {"look": "anime", "people": people, PLACE: "a stage in the snow", "light": "a spotlight", "camera": "circles Amy", "sound": "rain", "music": ""},
             "segments": segments,
         }).to_string()
     }
@@ -297,6 +303,7 @@ mod tests {
         assert_eq!(divided.segments[0].happens, "<Amy>, in <Red Car>, sees <Car>. \"Amy, come home\"");
         assert_eq!(divided.segments[1].happens, "Amyl and <Amy>'s Cars. <Edit:Audio1>");
         assert_eq!((divided.same.camera.as_str(), divided.segments[0].ends.as_str()), ("circles <Amy>", "<Amy> bows."));
+        assert_eq!(divided.same.place, "a stage in the snow");
         // Not shown in a picture: her voice, say. What Qwen4 writes about her stays.
         assert_eq!(divided.same.people, ["<Car>", "<Red Car>", "<Amy>: a woman"]);
         assert_eq!(wrong, [LINE_MORE]);
@@ -334,7 +341,11 @@ mod tests {
         assert_eq!((&payload["presence_penalty"], &payload["temperature"]), (&json!(0.0), &json!(0.35)));
         let said: Value = serde_json::from_str(payload["prompt"].as_str().unwrap()).unwrap();
         assert_eq!(said["description"], "Amy waves at Tom and <Edit:Video1>");
-        assert_eq!((&said["names"], &said["pictures"]), (&json!(["Amy", "Tom"]), &json!(["Amy"])));
+        assert_eq!((&said["names"], &said["never_describe"]), (&json!(["Amy", "Tom"]), &json!(["Amy"])));
+        let fields = payload["schema"]["properties"]["same"]["properties"].as_object().unwrap();
+        for key in fields.keys().map(String::as_str).chain(["description", "names", "never_describe", "start_s", "happens", "ends"]) {
+            assert!(GUIDE.contains(&format!("`{key}`")), "the guide says nothing of `{key}`");
+        }
         assert_eq!(payload["system"], GUIDE);
         assert!(asked(&[LINE_LOST])["system"].as_str().unwrap().contains(LINE_LOST));
     }
