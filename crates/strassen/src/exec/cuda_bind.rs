@@ -980,6 +980,12 @@ fn check_operands(
                 ),
                 || format!("mask {:?} does not match this kernel", p.mask),
             )?;
+            if let AttentionMask::SolBlockSparse { first_query: Some(first), .. } = p.mask {
+                let (queries, keys) = (ins[0].shape[1], ins[1].shape[1]);
+                ensure(first + queries <= keys, || {
+                    format!("{queries} queries from key {first} on, but there are only {keys} keys")
+                })?;
+            }
             if kernel_id.starts_with("cudnn_sdpa") {
                 ensure(p.heads.is_multiple_of(p.kv_heads), || {
                     format!(

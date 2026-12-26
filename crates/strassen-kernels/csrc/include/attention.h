@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+// `StrassenAttnDesc::q_key_offset`: the key that is query row 0's own. Sol always reads a query's own key block and the one
+// on either side. `seq_k - seq_q` if the queries are the last keys; a range of the queries begins further on.
+
 // Kernel execution mode for `StrassenAttnDesc::mode` (values verified against `strassen_kernels_abi.h`).
 typedef enum StrassenAttnMode {
     STRASSEN_ATTN_INT8_DENSE = 0,  // Class A (sm_80/86/89/120/121): INT8 QK + INT8 PV dense

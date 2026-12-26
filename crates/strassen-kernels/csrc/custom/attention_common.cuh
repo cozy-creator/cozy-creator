@@ -888,6 +888,7 @@ cudaError_t launch_attn_wgmma_sm90(
     int q_start_row,
     int sink_q_tokens,
     int sink_k_tokens,
+    int q_key_offset,
     const float* prev_k_mean,
     float* next_k_mean,
     bool sparse_mode,
@@ -915,6 +916,7 @@ cudaError_t launch_attn_tcgen05_sm100(
     int q_start_row,
     int sink_q_tokens,
     int sink_k_tokens,
+    int q_key_offset,
     bool sparse_mode,
     cudaStream_t stream);
 
