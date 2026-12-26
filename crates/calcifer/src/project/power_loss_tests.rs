@@ -41,8 +41,8 @@ fn beside(database: &Path, end: &str) -> PathBuf {
     PathBuf::from(format!("{}{end}", database.display()))
 }
 
-/// What the run left at each flush, and how many flushes there had been as it was answered, as it began to compute, and as it was said
-/// to be over.
+/// What the run left at each flush, and how many flushes there had been as it was answered, as it began to compute, as its file was said
+/// to be saved, and as it was said to be over.
 #[derive(Default, Serialize, Deserialize)]
 struct Watched {
     folder: PathBuf,
@@ -54,6 +54,7 @@ struct Watched {
     asked: usize,
     answered: usize,
     painted: usize,
+    saved: usize,
     ended: usize,
 }
 
@@ -231,6 +232,7 @@ fn a_run_is_watched() {
             loop {
                 match events.recv().await {
                     Ok((_, Event::Log { text, .. })) if text.contains(PAINTS) => told(|watched| &mut watched.painted),
+                    Ok((_, Event::OutputLanded { .. })) => told(|watched| &mut watched.saved),
                     Ok((_, Event::Completed { .. })) => told(|watched| &mut watched.ended),
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
@@ -265,7 +267,7 @@ struct WentOn {
     knew: bool,
     status: Status,
     reason: String,
-    /// Whether what it made is in the project, whole.
+    /// Whether what it made is in the project, whole, and on its list.
     kept: bool,
     /// How often it computed since.
     painted: usize,
@@ -294,11 +296,16 @@ fn a_calcifer_starts_after_the_power_loss() {
             }
         }
         let made = run.output.first().and_then(|item| fs::read(item.path.as_ref()?).ok());
+        let film = api.projects.open(&api, &live.join("film")).unwrap();
+        let on_the_list = run.output.first().and_then(|item| item.sha256.as_ref()).is_some_and(|made| {
+            let files = film.folder.lock().unwrap().files;
+            files.values().any(|file| file.sha256 == made.to_string() && film.folder.file_exists(&file.path))
+        });
         let went_on = WentOn {
             knew,
             status: run.status,
             reason: run.reason.map(|why| format!("{}: {}", why.code, why.message)).unwrap_or_default(),
-            kept: made.is_some_and(|made| made.starts_with(b"\x89PNG") && made.windows(5).any(|word| word == b"asked")),
+            kept: on_the_list && made.is_some_and(|made| made.starts_with(b"\x89PNG") && made.windows(5).any(|word| word == b"asked")),
             painted,
             next: next.status,
         };
@@ -321,8 +328,8 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
     let failed = fixture("a_run_is_watched", &folder);
     assert!(failed.is_empty(), "{failed}");
     let watched: Watched = serde_json::from_slice(&fs::read(folder.join("watched.json")).unwrap()).unwrap();
-    println!("{} flushes ({:?}) in {:?}: asked at {}, answered at {}, computed at {}, over at {}", watched.moments.len(), watched.flushes,
-        began.elapsed(), watched.asked, watched.answered, watched.painted, watched.ended);
+    println!("{} flushes ({:?}) in {:?}: asked at {}, answered at {}, computed at {}, saved at {}, over at {}", watched.moments.len(),
+        watched.flushes, began.elapsed(), watched.asked, watched.answered, watched.painted, watched.saved, watched.ended);
     assert!(watched.flushes.iter().all(|flushes| *flushes > 0), "a database that nobody waited for: {:?}", watched.flushes);
 
     // Each state once, as it's left latest, when most has been said.
@@ -347,7 +354,6 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
 
     let (mut wrong, mut seen) = (vec![], BTreeMap::<String, usize>::new());
     for (moment, cut) in states {
-        let since = Instant::now();
         fs::remove_dir_all(&live).unwrap();
         copied(&folder.join(KEPT).join(moment.to_string()), &live);
         for (database, end) in DATABASES.iter().zip(cut) {
@@ -357,10 +363,9 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         }
         let _ = fs::remove_file(folder.join("went-on.json"));
         let failed = fixture("a_calcifer_starts_after_the_power_loss", &folder);
-        let [answered, painted, ended] = [watched.answered, watched.painted, watched.ended].map(|at| at > 0 && moment >= at);
-        let at = format!("flush {moment}, logs cut at {cut:?} (answered: {answered}, computed: {painted}, said to be over: {ended})");
+        let [answered, painted, saved, ended] = [watched.answered, watched.painted, watched.saved, watched.ended].map(|at| at > 0 && moment >= at);
+        let at = format!("flush {moment}, logs cut at {cut:?} (answered: {answered}, computed: {painted}, said to be saved: {saved}, over: {ended})");
         let Ok(said) = fs::read(folder.join("went-on.json")) else {
-            println!("{at}: {failed}");
             wrong.push(format!("{at}: {failed}"));
             continue;
         };
@@ -370,8 +375,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
             && (went_on.knew || !answered)
             && went_on.painted + usize::from(painted) <= 1
             && (completed || !ended)
-            && (went_on.kept || !completed);
-        println!("{at}, {:?}: {went_on:?}", since.elapsed());
+            && (went_on.kept || !(completed || saved));
         *seen.entry(format!("computed before: {painted}, since: {}, {:?} {}", went_on.painted, went_on.status, went_on.reason)).or_default() += 1;
         if !right {
             wrong.push(format!("{at}: {went_on:?}"));
