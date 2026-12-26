@@ -413,6 +413,45 @@ mod tests {
         }
     }
 
+    /// One step of a model that computes a graph for each of its `layers`, as Qwen-Image 2.1 where the card is small. Other programs
+    /// need RAM while it computes layer `asked`.
+    fn step<'r>(
+        req: &mut crate::author::Request<'r>,
+        kv: &mut KvCache<'r>,
+        x: &Tensor<'r>,
+        layers: usize,
+        asked: Option<(usize, &varena::PinnedHostBudget)>,
+    ) -> AuthorResult<()> {
+        for layer in 0..layers {
+            let (k, v) = kv.read_layer(layer)?;
+            if let Some((_, ram)) = asked.filter(|(at, _)| *at == layer) {
+                ram.owe(1, 1);
+            }
+            block_on(req.compute(&(x, &k, &v), |ops, (x, k, v)| {
+                ops.sdpa_with_kv_prefix(x, Some((k, v)), (x, x), &Attn::new(2, 2, 8))
+            }))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_block_by_block_gives_ram_back_within_it() {
+        let (mut session, budget) = make_session(4 << 20);
+        with_request(&mut SessionRequestHost::new(&mut session), |req| -> AuthorResult<()> {
+            let [x, k, v] = [1, 2, 3].map(|seed| block_on(req.import(det_bf16_host_tensor(&[1, 6, 2, 8], seed))).unwrap());
+            let mut kv = req.create_kv_cache(KvCacheConfig::new(8).with_policy(KvResidencyPolicy::ForceHost))?;
+            for layer in 0..8 {
+                kv.write_layer(layer, &k, &v)?;
+            }
+            step(req, &mut kv, &x, 8, None)?;
+            let short = step(req, &mut kv, &x, 8, Some((3, &budget))).unwrap_err();
+            assert!(short.is_oom(), "{short}");
+            assert_eq!((kv.stats()?.host_layers, kv.layer_tier(7)?, budget.owed_bytes()), (7, None, (0, 0)));
+            step(req, &mut kv, &x, 7, None)
+        })
+        .unwrap();
+    }
+
     #[test]
     fn llm_incremental_append_and_causal_sdpa_prefix_match_full_causal_sdpa() {
         let (mut session, _budget) = make_session(4 * 1024 * 1024);
