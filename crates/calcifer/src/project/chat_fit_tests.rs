@@ -344,6 +344,29 @@ fn long(said: &str) -> String {
     format!("{said} {}", "word ".repeat(1_200).trim_end())
 }
 
+/// The same question in a new conversation is answered again, also where a seed of its own gives the same answer each time. A render of that
+/// box makes nothing twice.
+#[test]
+fn a_question_asked_before_is_answered_again() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        make(&chat.api, &chat.project, json!({"name": "seeded", "exact": true, "kind": "text", "tool": SMALL, "fields": {"seed": 7, "prompt": "A line about the sea"}})).await;
+        for name in ["chat", "seeded"] {
+            for n in 1..=2 {
+                chat.sends(name, "Hi", None, 1).await;
+                chat.till("its answer", |chat| chat.newest(name) == n && chat.idle()).await;
+            }
+            let shown = chat.shown(name).await;
+            assert!(shown.iter().all(|(_, asked, answer, _, failure)| asked == "Hi" && answer.starts_with("noted") && failure.is_none()), "{shown:?}");
+        }
+        for _ in 0..2 {
+            chat.post("runs", json!({"names": ["seeded"], "on": ["rental"]})).await;
+            chat.till("its render", |chat| chat.newest("seeded") == 3 && chat.idle()).await;
+        }
+        chat.down().await;
+    });
+}
+
 /// A chat passes its model's limit twice and still knows what was said first. Each summary is asked for as the next question of the same
 /// conversation, the latest messages stay as they were, no message is gone, and a question from before a summary gets the whole conversation.
 #[test]
