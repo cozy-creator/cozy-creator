@@ -16,6 +16,7 @@ pub enum ValidationError {
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
+    MissingWords(String),
 }
 
 impl fmt::Display for ValidationError {
@@ -32,6 +33,7 @@ impl fmt::Display for ValidationError {
             Self::MissingMediaLabel(label) => {
                 write!(f, "enhancer dropped required media reference label {label:?}")
             }
+            Self::MissingWords(words) => write!(f, "enhancer dropped the quoted words {words:?}"),
         }
     }
 }
@@ -199,6 +201,42 @@ pub fn validate_enhanced_output(
     }
 
     Ok(cleaned.to_owned())
+}
+
+/// What `prompt` says in quotation marks, a line of speech or the words on a sign, stands in `rewritten` too, whatever the marks and capitals. A
+/// prompt that is one quotation asks for nothing in it.
+pub fn keeps_quoted(prompt: &str, rewritten: &str) -> Result<(), ValidationError> {
+    let letters = |words: &str| words.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let (held, chars) = (letters(rewritten), prompt.chars().collect::<Vec<_>>());
+    let mut from = 0;
+    while from < chars.len() {
+        let (open, before, next) = (chars[from], from.checked_sub(1).map(|at| chars[at]), chars.get(from + 1));
+        let single = matches!(open, '\'' | '‘' | '‚');
+        let ends: &[char] = match open {
+            // After a digit it's an inch.
+            '"' if !before.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| !c.is_whitespace()) => &['"'],
+            // Within a word, after one, or before a digit ('90s) it's an apostrophe.
+            _ if single && !before.is_some_and(char::is_alphanumeric) && next.is_some_and(|c| !c.is_whitespace() && !c.is_ascii_digit()) => &['\'', '’', '‘'],
+            '“' => &['”'],
+            '„' => &['“', '”'],
+            '«' => &['»'],
+            '»' => &['«'],
+            '「' => &['」'],
+            '『' => &['』'],
+            _ => &[],
+        };
+        let ends_at = |at: &usize| ends.contains(&chars[*at]) && !(single && (chars[at - 1].is_whitespace() || chars.get(at + 1).is_some_and(|c| c.is_alphanumeric())));
+        let Some(end) = (from + 1..chars.len()).find(ends_at) else {
+            from += 1;
+            continue;
+        };
+        let quoted: String = chars[from + 1..end].iter().collect();
+        if letters(&quoted) != letters(prompt) && !held.contains(&letters(&quoted)) {
+            return Err(ValidationError::MissingWords(quoted.trim().to_owned()));
+        }
+        from = end + 1;
+    }
+    Ok(())
 }
 
 /// Whether `text` is Qwen4's notes on the way to a prompt: a line begins with a bold label (`1. **Analyze the Request:**`, `**Refining:**`),
@@ -460,6 +498,31 @@ mod tests {
             ),
             Err(ValidationError::MissingMediaLabel("<Picture 3>".into()))
         );
+    }
+
+    #[test]
+    fn whats_said_in_quotation_marks_stays() {
+        let lost = |prompt: &str, rewritten: &str| keeps_quoted(prompt, rewritten).err();
+        // An answer of 2026-12-26, cut short: he shouts, and nobody knows what.
+        let paris = "Un homme crie « Au revoir, Paris ! » sur un pont, format carré";
+        let shouts = "Un homme prend une grande inspiration et crie vers le ciel. Sa voix résonne contre les parapets.";
+        assert_eq!(lost(paris, shouts), Some(ValidationError::MissingWords("Au revoir, Paris !".into())));
+        for quoted in ["\"Hello there\"", "“Hello there”", "„Hello there“", "»Hello there«", "「Hello there」", "『Hello there』", "'Hello there'", "‘Hello there’", "‚Hello there‘"] {
+            assert_eq!(lost(&format!("She says {quoted}, softly"), "She greets him."), Some(ValidationError::MissingWords("Hello there".into())), "{quoted}");
+        }
+        assert!(lost("女人说\"早上好\"", "A woman smiles.").is_some());
+        for (prompt, rewritten) in [
+            (paris, "He says <d><french>Au revoir, Paris!</d>"),
+            ("Ein Schild: „Zimmer frei“, und sie ruft ‘Don’t go’", "A sign reads \"ZIMMER FREI\". She calls: don't go."),
+            ("女人说“早上好，你吃饭了吗”", "<d><chinese>早上好，你吃饭了吗？</d>"),
+            // One whole quotation, inches, apostrophes, and a mark that never ends.
+            ("\"A cat sleeps on a red sofa\"", "A tabby naps on a crimson couch."),
+            ("A 5\" lens beside a 7\" screen", "A lens lies beside a small screen."),
+            ("The dogs' bowl isn't in the cats' room, '90s style, the kids' toys", "A bowl on a tiled floor."),
+            ("She says \"hello", "She greets him."),
+        ] {
+            assert_eq!(lost(prompt, rewritten), None, "{prompt}");
+        }
     }
 
     #[test]

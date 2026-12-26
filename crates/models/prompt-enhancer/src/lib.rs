@@ -43,7 +43,7 @@ pub use official::{
     format_official_prompts, resolve_guide, resolve_official_plan, split_target_model,
     unwrap_native_output, unwrap_native_output_structured,
 };
-pub use validate::{ValidationError, holds_notes, validate_enhanced_output};
+pub use validate::{ValidationError, holds_notes, keeps_quoted, validate_enhanced_output};
 
 /// Typed output returned by `_/prompt-enhancer/enhance`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,7 +427,8 @@ fn read_settings(answer: &ChildAskResponse, specs: &[InferableParamSpec], writte
 fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse) -> Result<String> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
-    let prompt = validate_enhanced_output(canonical, answer.raw_text()).map_err(|why| unusable(why.to_string()))?;
+    let kept = |prompt: String| keeps_quoted(&canonical.prompt, &prompt).map(|()| prompt);
+    let prompt = validate_enhanced_output(canonical, answer.raw_text()).and_then(kept).map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
         return Err(unusable("enhancer returned its notes on the way to a prompt".into()));
     }
