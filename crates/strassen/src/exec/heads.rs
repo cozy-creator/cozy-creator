@@ -694,11 +694,12 @@ mod tests {
     use crate::author::weights::CheckpointWeightStore;
     use crate::engine::Engine;
     use crate::exec::cuda_backend::{LiveExecBackend, WeightByteSource};
-    use crate::exec::executor::execute_plan;
+    use crate::exec::executor::ExecBackend;
     use crate::exec::graph::{DType, NormKind};
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{CompiledPlan, HardwareBudget, ScheduleOp, compile_plan_ladder, compile_plan_ladder_prepared};
+    use crate::exec::tensor_store::{ExecInput, ExecOutputBinding};
 
     const ROWS: usize = 300;
     const HEADS: usize = 7;
@@ -715,11 +716,14 @@ mod tests {
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
         backend.bind_weight_source(Arc::clone(store) as Arc<dyn WeightByteSource>);
         let inputs: BTreeMap<_, _> = graph.inputs.iter().map(|&input| {
-            let count = graph.value_desc(input).unwrap().numel().unwrap();
-            (input, numbers(count, input.0).iter().flat_map(|number| number.to_le_bytes()).collect())
+            let desc = graph.value_desc(input).unwrap().clone();
+            let bytes: Vec<u8> = numbers(desc.numel().unwrap(), input.0).iter().flat_map(|number| number.to_le_bytes()).collect();
+            let tensor = backend.import_tensor(desc, &bytes).unwrap();
+            (input, if graph.in_place.contains(&input) { ExecInput::DeviceDirect(tensor) } else { ExecInput::Device(tensor) })
         }).collect();
-        let done = execute_plan(graph, ladder.primary().unwrap(), &mut backend, &inputs).unwrap();
-        graph.outputs.iter().map(|output| done.outputs[output].clone()).collect()
+        let outputs = graph.outputs.iter().map(|&output| (output, ExecOutputBinding::Device)).collect();
+        let done = backend.execute_bound_plan(graph, ladder.primary().unwrap(), &inputs, &outputs, true, false).unwrap();
+        graph.outputs.iter().map(|output| backend.readback_device_tensor(&done.device_outputs[output]).unwrap()).collect()
     }
 
     /// Two blocks as MiniMax H3 has them. With `joined` each attends to rows of its own as well, as models do that keep
@@ -742,8 +746,8 @@ mod tests {
                     if block == 0 {
                         beside.push(net.slice(k, 1, 5, 20)?);
                     }
-                    k = net.concat(&[xs[5], k], 1)?;
-                    v = net.concat(&[xs[5], v], 1)?;
+                    k = net.concat(&[xs[5 + block], k], 1)?;
+                    v = net.concat(&[xs[5 + block], v], 1)?;
                 }
                 let params = AttentionParams { heads: HEADS, kv_heads: HEADS, head_dim: WIDTH, mask: AttentionMask::Dense, scale: None };
                 let attended = net.reshape(net.attention(q, k, v, params)?, [ROWS, HEADS * WIDTH])?;
@@ -772,11 +776,17 @@ mod tests {
             ("scale", of(&[1, HIDDEN])),
             ("cos", of(&[ROWS, WIDTH / 2])),
             ("sin", of(&[ROWS, WIDTH / 2])),
-            ("text", of(&[1, 11, HEADS, WIDTH])),
+            ("text0", of(&[1, 11, HEADS, WIDTH])),
+            ("text1", of(&[1, 11, HEADS, WIDTH])),
         ];
-        for joined in [false, true] {
-            let graph = Net::record_multi_with_slot("net", &inputs, store.as_ref(), |net, xs| blocks(net, xs, joined)).unwrap();
+        for (joined, in_place) in [(false, false), (true, false), (true, true)] {
+            let mut graph = Net::record_multi_with_slot("net", &inputs, store.as_ref(), |net, xs| blocks(net, xs, joined)).unwrap();
             let whole = result(&graph, &store);
+            if in_place {
+                let texts = graph.inputs[5..].iter().copied().collect();
+                graph = graph.with_in_place(texts).with_room_beside();
+                assert_eq!(graph.travels.len(), 2);
+            }
             assert!(longer_in_groups(&graph, 2, ROWS + 1).is_none(), "a short sequence stays whole");
             for groups in [2, 3, 7] {
                 let cut = longer_in_groups(&graph, groups, ROWS).unwrap();
@@ -785,7 +795,7 @@ mod tests {
                 let attentions = cut.nodes.iter().filter(|node| matches!(node.op, OpKind::Attention(_))).count();
                 assert_eq!(attentions, 2 * HEADS.div_ceil(HEADS.div_ceil(groups)));
                 assert_eq!(cut.blocks.iter().map(|block| block.weight_bytes).collect::<Vec<_>>(), graph.blocks.iter().map(|block| block.weight_bytes).collect::<Vec<_>>());
-                assert!(result(&cut, &store) == whole, "{groups} groups, joined {joined}");
+                assert!(result(&cut, &store) == whole, "{groups} groups, joined {joined}, in place {in_place}");
             }
         }
     }
