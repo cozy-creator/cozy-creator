@@ -1111,8 +1111,8 @@ impl InProcessHost {
         if let Some(release) = store_release {
             if !release.is_released() && !on_current_thread_runtime {
                 tracing::info!(store = %release.root().display(), holders = release.active_holders(), "the stop waits for the store's last holders");
-                for project in crate::private_io::wait_out(&projects, || release.is_released()) {
-                    tracing::warn!(project, "its folder doesn't answer: the stop leaves what waits for it");
+                for _ in crate::private_io::wait_out(&projects, || release.is_released()) {
+                    tracing::warn!("a project's folder doesn't answer: the stop leaves what waits for it");
                 }
             }
         }

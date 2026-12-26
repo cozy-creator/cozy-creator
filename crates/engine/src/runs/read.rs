@@ -1085,9 +1085,7 @@ impl Runs {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     tracing::warn!(
-                        generation = %installed.generation,
-                        installation = %installed.alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping environment with unreadable generation record"
                     );
                     continue;
@@ -1113,8 +1111,7 @@ impl Runs {
                 Ok(interface) => interface,
                 Err(error) => {
                     tracing::warn!(
-                        installation = %installed.alias,
-                        %error,
+                        error = executor_api::misread(&error),
                         "skipping environment with undecodable cached interface"
                     );
                     continue;

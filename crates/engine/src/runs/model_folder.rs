@@ -82,7 +82,7 @@ impl Drop for Staging {
         drop(self.lease.take());
         if let Err(error) = fs::remove_dir_all(&self.root) {
             if error.kind() != io::ErrorKind::NotFound {
-                tracing::warn!("model folder staging {}: {error}", self.root.display());
+                tracing::warn!("a run's model folder stays: {}", crate::private_io::kind(&error));
             }
         }
     }

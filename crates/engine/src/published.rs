@@ -1323,7 +1323,6 @@ impl Publisher {
             Ok(preparation) => preparation,
             Err(error) => {
                 tracing::warn!(
-                    preparation = %id,
                     error = crate::private_io::kind(&error),
                     "treating unreadable cached preparation as cache miss"
                 );
@@ -1336,7 +1335,6 @@ impl Publisher {
             Ok(plan) => plan,
             Err(error) => {
                 tracing::warn!(
-                    preparation = %id,
                     error = crate::private_io::kind(&error),
                     "treating unreadable cached model plan as cache miss"
                 );
