@@ -89,6 +89,14 @@ pub(crate) struct Exports {
     purged: Mutex<std::collections::HashSet<RunId>>,
 }
 
+#[cfg(test)]
+impl Exports {
+    /// Whether who serves a file could now.
+    pub(crate) fn serves(&self) -> bool {
+        self.placing.try_lock().is_ok()
+    }
+}
+
 /// What a run's results coming here are called, as its progress says them.
 pub(crate) const ARRIVING: &str = "downloading the result";
 
@@ -867,7 +875,7 @@ impl Calcifer {
         let unplaced =
             |e: std::io::Error| Failure::Again(format!("couldn't save {}: {e}", dest.display()));
         let timings = {
-            let _placing = lock(&self.exports.placing);
+            let placing = lock(&self.exports.placing);
             let lock_ms = began.elapsed().as_secs_f64() * 1000.0;
             let rename_began = Instant::now();
             if let Err(e) = std::fs::rename(staged, dest) {
@@ -915,8 +923,11 @@ impl Calcifer {
                 duration_ms: facts.lasts_ms(),
             });
             // Whichever way it came, linked, fetched or copied, a power loss could still take the file or its name. The row says that it's
-            // saved: nothing fetches it again then, and its machine drops its own.
+            // saved: nothing fetches it again then, and its machine drops its own. On a busy disk this takes long, so who serves files waits
+            // for it only if this one replaced another, which the row still names.
+            let placing = Some(placing).filter(|_| item.exported_rev.is_some());
             platform::durable::for_good(&kept).map_err(|e| unstored(&kept, e))?;
+            let _placing = placing.unwrap_or_else(|| lock(&self.exports.placing));
             let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
             if let Some(said) = unlisted {
                 export_warning(run, &said);
