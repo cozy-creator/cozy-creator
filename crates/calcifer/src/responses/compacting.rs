@@ -83,7 +83,7 @@ async fn summed<'a>(call: &'a Call, turns: &[Turn], room: Option<Room>, next: Op
         Some(room) => Scale::new(&call.input, messages.iter().chain(&next), room.tokens),
         None => Scale::guessed(&call.input, &messages),
     };
-    let (limit, reads) = room.map_or((compaction::UNKNOWN, compaction::UNKNOWN), |room| (room.target, room.limit));
+    let (limit, reads) = room.map_or((compaction::UNKNOWN, compaction::UNKNOWN), |room| (room.target, room.fits));
     let talk = Talk {
         input: &call.input,
         prompt: call.prompt.as_deref(),
@@ -104,7 +104,7 @@ async fn summed<'a>(call: &'a Call, turns: &[Turn], room: Option<Room>, next: Op
 pub(super) fn too_long(call: &Call, turns: &[Turn], next: Option<&Turn>, room: Room) -> Error {
     let (messages, next) = (messages(call, turns), messages(call, next.map(std::slice::from_ref).unwrap_or_default()));
     let returned = messages.iter().rposition(|message| message["role"] != "tool").map_or(0, |at| at + 1);
-    Scale::new(&call.input, messages.iter().chain(&next), room.tokens).too_long(room.limit, next.first(), &messages[returned..])
+    Scale::new(&call.input, messages.iter().chain(&next), room.tokens).too_long(room.fits, next.first(), &messages[returned..])
 }
 
 type Ask<'a> = dyn Fn(Map<String, Value>) -> BoxFuture<'a, Result<Value, Error>> + Send + Sync + 'a;

@@ -73,12 +73,13 @@ const RETURNED: &str = " returned";
 const GOES_ON: &str = ", and it goes on";
 const MARKS: [&str; 8] = ["yourownsummary", "endofyoursummary", "endofpart", "filesoftheoldermessages", "theperson", "partofoldermessages", "youwrote", "youcalled"];
 
-/// How long a conversation is as the next question sends it again, its last answer too, the longest that can be read where it ran, and the
-/// longest it's best to let it get there, all in tokens as that answer's run said (`context` in its result).
+/// How long a conversation is as the next question sends it again, its last answer too, the longest that fits the GPU where it ran, and
+/// the longest it's best to let it get there, all in tokens as that answer's run said (`context` in its result). A longer one is read too,
+/// slowly if it must be, up to what its model reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Room {
     pub tokens: u64,
-    pub limit: u64,
+    pub fits: u64,
     pub target: u64,
 }
 
@@ -92,12 +93,12 @@ impl Room {
         Self::deserialize(result?.get("context")?).ok().filter(|room| room.target > 0)
     }
 
-    /// As a refusal `code` says: "the conversation is 50000 tokens and this model reads at most 40960 on this GPU".
+    /// As a refusal `code` says: "the conversation is 50000 tokens and this model reads at most 40960".
     pub(crate) fn refused(code: &str, message: &str) -> Option<Self> {
         let after = |said: &str| -> Option<u64> { message.split_once(said)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok() };
-        let limit = after("at most ")?;
-        let room = Self { tokens: after("the conversation is ")?, limit, target: limit };
-        (code == TOO_LONG && room.limit > 0).then_some(room)
+        let fits = after("at most ")?;
+        let room = Self { tokens: after("the conversation is ")?, fits, target: fits };
+        (code == TOO_LONG && fits > 0).then_some(room)
     }
 
     /// Whether the next question and its answer may take it past its target.
@@ -108,6 +109,11 @@ impl Room {
     /// Whether it's within its target once it's answered, in at most `most` tokens if that's said.
     pub(crate) fn answers(self, most: Option<u64>) -> bool {
         self.tokens + share(self.target, ANSWER).min(most.unwrap_or(u64::MAX)) <= self.target
+    }
+
+    /// Whether it's longer than fits its GPU, so that answers can be slow.
+    pub(crate) fn over(self) -> bool {
+        self.tokens > self.fits
     }
 
     /// Whether it's noticeably longer than when it was `tokens` long.
@@ -548,7 +554,7 @@ pub(crate) async fn compact<'a>(mut talk: Talk<'a>, run: &'a (dyn Fn(Map<String,
             Err(error) => {
                 let Some(refused) = Room::refused(&error.code, &error.message) else { return Err(error) };
                 // Longer than it was reckoned.
-                (talk.limit, talk.reads) = (talk.limit.min(refused.limit), talk.reads.min(refused.limit));
+                (talk.limit, talk.reads) = (talk.limit.min(refused.fits), talk.reads.min(refused.fits));
                 talk.scale.each *= 1.1 * (refused.tokens as f64 / weighed.max(1) as f64).max(1.0);
                 continue;
             }
@@ -666,7 +672,7 @@ mod tests {
             let mut messages: Vec<Value> = vec![];
             for n in 0.. {
                 messages.extend(turn(n));
-                if (Room { tokens: all(&messages), limit, target: limit }).tight() {
+                if (Room { tokens: all(&messages), fits: limit, target: limit }).tight() {
                     break;
                 }
             }
@@ -676,7 +682,7 @@ mod tests {
             let Compacted { summary, from } = model.sums_up(&messages, json!("Question")).await;
 
             let kept: Vec<Value> = std::iter::once(summary.opening("")).chain(messages[from..].iter().cloned()).collect();
-            let now = Room { tokens: all(&kept), limit, target: limit };
+            let now = Room { tokens: all(&kept), fits: limit, target: limit };
             assert!(!now.tight() && now.answers(None), "{limit}: {now:?} of {}, from {from} of {}", all(&messages), messages.len());
             assert!(all(&messages[from..]) <= limit / 4 && all(&messages[from..]) <= KEPT.1 + size, "{limit}");
             assert!(begins(&messages[from]) && messages.last().unwrap()["role"] == "tool");

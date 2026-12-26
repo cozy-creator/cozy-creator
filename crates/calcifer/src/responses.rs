@@ -914,9 +914,9 @@ struct Conversation {
 }
 
 impl Conversation {
-    /// Past what its app named, up to what can be read; else as a chat is.
+    /// Past what its app named, up to what fits its GPU; else as a chat is.
     fn long(&self, room: Room) -> bool {
-        self.at.map_or_else(|| room.tight(), |at| room.tokens >= at || Room { target: room.limit, ..room }.tight())
+        self.at.map_or_else(|| room.tight(), |at| room.tokens >= at || Room { target: room.fits, ..room }.tight())
     }
 
     /// `run` answered it, and left it too long.
@@ -954,7 +954,7 @@ impl Conversation {
             Ok((item, conversation, run, tail)) => Worked { item: Some(item), next: Some((Arc::new(conversation), run, tail)), ..Worked::default() },
             Err(error) if error.code == compaction::TOO_LONG => Worked { failed: Some(error), ..Worked::default() },
             Err(error) => {
-                let said = format!("This conversation is {} tokens and its model reads {} at most. Cozy couldn't sum it up: {}.", room.tokens, room.limit, crate::project::inner(&error.message));
+                let said = format!("This conversation is {} tokens and its model reads {} at most. Cozy couldn't sum it up: {}.", room.tokens, room.fits, crate::project::inner(&error.message));
                 Worked { failed: Some(Error::new(Kind::Validation, compaction::TOO_LONG, said)), ..Worked::default() }
             }
         }

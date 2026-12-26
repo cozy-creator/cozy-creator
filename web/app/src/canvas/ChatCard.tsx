@@ -391,6 +391,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   </SummingUp>
                 )}
                 {turn === last && turn.unsummed && <p className="chat-note">Cozy couldn't sum up the older messages: {turn.unsummed}. It tries again when the conversation is longer.</p>}
+                {turn === last && turn.slow && !sum && <p className="chat-note">This conversation is long for this GPU, so answers can be slow.</p>}
                 {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
               </div>
               {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (

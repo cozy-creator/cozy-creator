@@ -247,7 +247,7 @@ impl Walk {
             if refused.is_none() && failed.is_some() {
                 return Ok(view);
             }
-            let too_long = || named(scale.too_long(room.limit, Some(&question), returned));
+            let too_long = || named(scale.too_long(room.fits, Some(&question), returned));
             if !fits {
                 return Err(too_long());
             }
@@ -265,13 +265,13 @@ impl Walk {
                     // It can't read all of it: the model that answered last could.
                     false => self.answered(&asking, last).await?,
                 };
-                let reads = if same { room.limit } else { left.map_or(compaction::UNKNOWN, |left| left.limit) };
+                let reads = if same { room.fits } else { left.map_or(compaction::UNKNOWN, |left| left.fits) };
                 self.sums_up(&asking, &model, base, &line, from, scale, scale.part([&question]), (room.target, reads)).await
             };
             return match compacted.await {
                 Ok(Some(summed)) => {
                     let view = chat::view(self.folder(), lock, name, &after, &turn.returned, Some(&summed))?;
-                    if refused.is_some() && scale.whole(view.messages.iter().chain([&question])) >= room.limit {
+                    if refused.is_some() && scale.whole(view.messages.iter().chain([&question])) >= room.fits {
                         return Err(too_long());
                     }
                     turn.summed = Some(summed);
@@ -496,7 +496,7 @@ impl Walk {
             let model = self.answered(&asking, last).await?;
             let view = chat::view(self.folder(), &lock, &name, answer, &[], None)?;
             let scale = Scale::new(&model.input, &view.messages, room.tokens);
-            self.sums_up(&asking, &model, &view, &line, None, scale, 0, (room.target, room.limit)).await
+            self.sums_up(&asking, &model, &view, &line, None, scale, 0, (room.target, room.fits)).await
         };
         match came.await {
             Ok(summed) => self.keeps(answer, |turn| turn.ahead = summed),

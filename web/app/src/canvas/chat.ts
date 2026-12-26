@@ -37,6 +37,8 @@ export interface Turn {
   summing?: SumNow
   /** Why the messages up to here couldn't be summed up. */
   unsummed?: string
+  /** It's longer than fits the GPU that answered, and not summed up. */
+  slow?: boolean
   /** Once it landed. */
   number?: number
   answer?: string
@@ -86,6 +88,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
         after: version.after ?? undefined,
         summary: version.summary ?? undefined,
         unsummed: version.unsummed ?? undefined,
+        slow: version.slow || undefined,
         number: version.number,
         answer: version.main?.text ?? undefined,
         calls: version.calls?.length ? version.calls : undefined,
