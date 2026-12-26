@@ -489,7 +489,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (254 slots)
+ * C-ABI kernel prototypes (256 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -841,6 +841,9 @@ STRASSEN_EXPORT CuResult group_norm_bf16(const void* x, const void* weight, cons
 STRASSEN_KERNEL(fn_type = "FnStrassenGroupNormBf16", unit = "custom/norm.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f16")
 STRASSEN_EXPORT CuResult group_norm_f16(const void* x, const void* weight, const void* bias, void* out, int batch, int channels, int64_t hw, int groups, float eps, int apply_silu, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenGroupNormBf16", unit = "custom/norm.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
+STRASSEN_EXPORT CuResult group_norm_f32(const void* x, const void* weight, const void* bias, void* out, int batch, int channels, int64_t hw, int groups, float eps, int apply_silu, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenCkGroupNormPad3d", unit = "shims/comfy_kitchen.cu", group = "quant", precision = "comfy_kitchen", sm = "all", os = "all", optional = true, guard = "COMFY_KITCHEN_GROUP_NORM_PAD3D", required_symbol = true)
 STRASSEN_EXPORT CuResult group_norm_silu_pad3d(const void* x, const void* gamma, const void* beta, void* out, void* workspace, size_t workspace_bytes, const void* stats_in, int batch, int channels, int t_in, int h_in, int w_in, int groups, float eps, int pad_left, int pad_right, int pad_top, int pad_bottom, int pad_front, int silu, int zero_pad, int64_t row_stride, int dtype_code, cudaStream_t stream);
 
@@ -1044,6 +1047,9 @@ STRASSEN_EXPORT CuResult rope_4d_bf16(void* q, void* k, const float* cos_table, 
 
 STRASSEN_KERNEL(fn_type = "FnStrassenVitRopeNdF32Bf16", unit = "custom/rope.cu", group = "vae_3d", precision = "ieee", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult rope_nd(void* q, void* k, const float* cos_table, const float* sin_table, int batch, int seq, int num_suffix_tokens, int heads, int head_dim, int rot_dim, int64_t q_seq_stride, int64_t k_seq_stride, int interleaved, int is_fp32, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenVitRopeNdF16", unit = "custom/rope.cu", group = "vae_3d", precision = "ieee", sm = "all", os = "all", domain = "f16")
+STRASSEN_EXPORT CuResult rope_nd_f16(void* q, void* k, const float* cos_table, const float* sin_table, int batch, int seq, int num_suffix_tokens, int heads, int head_dim, int rot_dim, int64_t q_seq_stride, int64_t k_seq_stride, int interleaved, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenScaleBf16", unit = "custom/elementwise.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult scale_bf16(const void* src, void* dst, float scale, int64_t count, cudaStream_t stream);
@@ -1322,6 +1328,7 @@ STRASSEN_BUNDLE_FIELD(mul_f32, mul_f32, false)
 STRASSEN_BUNDLE_FIELD(l2_normalize_rows_f32, l2_normalize_f32, false)
 STRASSEN_BUNDLE_FIELD(scale_softmax_rows_f32, scaled_softmax_f32, false)
 STRASSEN_BUNDLE_FIELD(group_norm_f16, group_norm_f16, false)
+STRASSEN_BUNDLE_FIELD(group_norm_f32, group_norm_f32, false)
 STRASSEN_BUNDLE_FIELD(im2col_nchw_strip_f16, im2col_f16, false)
 STRASSEN_BUNDLE_FIELD(bias_nhwc_to_nchw_strip_f16, nhwc_to_nchw_add_bias_f16, false)
 STRASSEN_BUNDLE_FIELD(add_bias_f16, add_bias_f16, false)
@@ -1494,6 +1501,7 @@ STRASSEN_BUNDLE_FIELD(causal_pad3d_bf16_f32, causal_pad3d, true)
 STRASSEN_BUNDLE_FIELD(rmsnorm_fp32, rms_norm_f32, true)
 STRASSEN_BUNDLE_FIELD(layerscale_residual_bf16_f32, layer_scale_residual_bf16_f32, true)
 STRASSEN_BUNDLE_FIELD(vit_rope_nd_f32_bf16, rope_nd, true)
+STRASSEN_BUNDLE_FIELD(vit_rope_nd_f16, rope_nd_f16, false)
 STRASSEN_BUNDLE_FIELD(cast_dtype, cast, false)
 STRASSEN_BUNDLE_FIELD(copy_strided, copy_strided, false)
 STRASSEN_BUNDLE_FIELD(conv3d_f32, conv3d_f32, false)

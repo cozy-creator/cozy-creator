@@ -2,9 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::{Error, Result};
-use tensorfs::format::{
-    COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN, Component, Header, V2_REQUIRED_ERROR,
-};
+use tensorfs::format::{Component, V2_REQUIRED_ERROR};
 
 macro_rules! ensure_cfg {
     ($cond:expr, $($arg:tt)+) => {
@@ -201,28 +199,6 @@ impl WanVsrConfig {
         cfg.validate()?;
         Ok(cfg)
     }
-
-    /// Locate the `cozy.relayvsr.wan/1` component in a `cozytensors/2` header and parse its config.
-    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header
-            .component(WAN_COMPONENT_NAME)
-            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_WAN))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_WAN))
-            })
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "checkpoint has no `{COZY_ARCH_RELAYVSR_WAN}` component"
-                ))
-            })?;
-        Ok((comp.name.clone(), Self::from_config(comp)?))
-    }
 }
 
 /// Named `FlashVSR` architecture size variants (`FlashVSRConditionNet.VARIANTS`).
@@ -418,28 +394,6 @@ impl FlashVsrConfig {
         }
         cfg.validate()?;
         Ok(cfg)
-    }
-
-    /// Locate the `cozy.relayvsr.flash/1` component in a `cozytensors/2` header and parse its config.
-    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header
-            .component(FLASH_COMPONENT_NAME)
-            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
-            })
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "checkpoint has no `{COZY_ARCH_RELAYVSR_FLASH}` component"
-                ))
-            })?;
-        Ok((comp.name.clone(), Self::from_config(comp)?))
     }
 }
 

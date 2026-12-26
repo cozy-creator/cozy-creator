@@ -161,9 +161,21 @@ fn time_isolated_gn_silu<'g>(
     groups: usize,
     eps: f32,
 ) -> AuthorResult<Value<'g>> {
-    let sh = ops.shape(x)?;
+    let cur_dt = ops.dtype(x)?;
+    let target_dt = match ops.weight_encoding(&format!("{name}.weight")) {
+        Ok(strassen::exec::WeightEncoding::F32) => DType::F32,
+        Ok(strassen::exec::WeightEncoding::Bf16) => DType::Bf16,
+        Ok(strassen::exec::WeightEncoding::F16) => DType::Fp16,
+        _ => cur_dt,
+    };
+    let x_in = if target_dt != cur_dt {
+        ops.cast(x, target_dt)?
+    } else {
+        x
+    };
+    let sh = ops.shape(x_in)?;
     let (b, c, t, h, w) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
-    let btchw = ops.reshape(ops.permute(x, &[0, 2, 1, 3, 4])?, [b * t, c, h, w])?;
+    let btchw = ops.reshape(ops.permute(x_in, &[0, 2, 1, 3, 4])?, [b * t, c, h, w])?;
     let gn = ops.silu(ops.group_norm(name, btchw, groups, eps)?)?;
     ops.permute(ops.reshape(gn, [b, t, c, h, w])?, &[0, 2, 1, 3, 4])
 }
@@ -770,5 +782,77 @@ mod tests {
             "expected ModelError::Cancelled after clip 1, got {res:?}"
         );
         assert_eq!(sink.events, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn h3_vae_encoder_f32_graph_binds_cuda_plan_on_sm89_and_sm120() {
+        use strassen::exec::bind_cuda_plan;
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::OpKind;
+
+        let cfg = tiny_encoder_cfg();
+        let host = tiny_encoder_host();
+        let graph = Ops::record(
+            &[(
+                "x",
+                TensorDesc::contiguous(vec![1, 3, 5, 4, 4], DType::F32),
+            )],
+            host.store(),
+            |ops, xs| {
+                let scoped = ops.slot("vae_encoder")?;
+                forward_h3_vae_encoder_clip(&scoped, &cfg, xs[0])
+            },
+        )
+        .unwrap();
+
+        assert_eq!(graph.value_desc(graph.outputs[0]).unwrap().dtype, DType::F32);
+        let mut saw_gn = 0usize;
+        let mut saw_conv3d = 0usize;
+        for n in &graph.nodes {
+            match &n.op {
+                OpKind::GroupNorm { .. } => {
+                    saw_gn += 1;
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                }
+                OpKind::Conv3d { .. } => {
+                    saw_conv3d += 1;
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_gn >= 3 && saw_conv3d >= 5);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 24 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let plan = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
+                .unwrap_or_else(|e| panic!("F32 H3VaeEncoder plan on {target}: {e}"))
+                .primary()
+                .expect("tier 0")
+                .clone();
+            bind_cuda_plan(&graph, &plan)
+                .unwrap_or_else(|e| panic!("F32 H3VaeEncoder bind_cuda_plan on {target}: {e}"));
+            assert!(
+                plan.arena.kernel_choices.iter().any(|c| c.kernel_id == "group_norm_f32"),
+                "H3VaeEncoder must bind group_norm_f32 on {target}"
+            );
+            assert!(
+                plan.arena.kernel_choices.iter().any(|c| c.kernel_id == "cudnn_conv3d_f32_ex"),
+                "H3VaeEncoder must bind cudnn_conv3d_f32_ex on {target}"
+            );
+            assert!(
+                plan.arena.kernel_choices.iter().all(|c| c.capture_safe),
+                "H3VaeEncoder F32 graph must remain 100% capture_safe on {target}"
+            );
+        }
     }
 }

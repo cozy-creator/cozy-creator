@@ -23,9 +23,9 @@ pub mod geometry;
 pub mod llm_arch;
 pub mod llm_entrypoint;
 pub mod llm_worker;
-pub mod media;
 pub mod native_llm;
 pub mod prepare;
+pub mod staged_media;
 pub mod step_checkpoint;
 pub mod text_encoder;
 pub mod tiled_vae;
@@ -54,9 +54,10 @@ pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
 pub use crate::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
     PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
-    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, SupportedPolicies,
+    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, StagedRefLatentRank, SupportedPolicies,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
+    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compress_staged_ref_latents,
+    compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
     is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
@@ -80,10 +81,10 @@ pub use crate::entrypoint_pkg::{
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
-    LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
-    MountedLlmRuntime, ParsedLlmConfig, register_global_llm_arch, register_global_llm_archs,
-    register_global_prompt_asset_loader, with_global_llm_arch_registry,
+    DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, LlmArchRegistry, LlmArchSpec,
+    LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts, MountedLlmRuntime, ParsedLlmConfig,
+    register_global_llm_arch, register_global_llm_archs, register_global_prompt_asset_loader,
+    with_global_llm_arch_registry,
 };
 pub use crate::llm_entrypoint::{
     BatchCompletionSummary, DEFAULT_CAPTION_PROMPT, DEFAULT_LLM_MODEL_SLOT, DEFAULT_MAX_TOKENS,
@@ -109,11 +110,9 @@ pub use crate::geometry::{
     preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
     should_apply_in_place_edit_snapback,
 };
-pub use crate::media::{
-    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
-    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
-    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
-    validate_time_range,
+pub use crate::staged_media::{
+    decode_staged_video_rgb8, emit_mp4_video, parse_sha256_bytes, resolve_work_dir,
+    staged_media_digest,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,

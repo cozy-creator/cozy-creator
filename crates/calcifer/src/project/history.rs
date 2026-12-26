@@ -370,6 +370,8 @@ impl<'a> Now<'a> {
                     let prose = self.folder.prose(at.and_then(|at| self.written.boxes[at].get("tool")));
                     let id = at.filter(|_| way == Way::Back).map(|at| &self.written.boxes[at].id);
                     let mut stayed = vec![];
+                    // What came with another tool was moved there from another field, and goes back to it.
+                    let moved = fields.contains_key("tool");
                     fields.retain(|field, (before, after)| {
                         let now = at.and_then(|at| self.written.boxes[at].get(field)).cloned().unwrap_or_default();
                         let (found, wanted) = way.ends(before, after);
@@ -383,7 +385,8 @@ impl<'a> Now<'a> {
                         } else {
                             // Another computer wrote it anew too, and this text stood: without it, the other's does.
                             for lost in self.lost.iter().filter(|lost| Some(&lost.id) == id && lost.field == *field) {
-                                *wanted = super::crdt::with_lost(found, wanted, lost);
+                                let first = !moved && wanted.is_null() && found.as_str().is_some_and(|found| !found.is_empty() && found == lost.stands);
+                                *wanted = if first { lost.text.clone().into() } else { super::crdt::with_lost(found, wanted, lost) };
                             }
                         }
                         true

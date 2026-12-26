@@ -1162,27 +1162,26 @@ pub fn is_h3_quantizable_linear(key: &str) -> bool {
 /// Returns `true` if transformer block `block_index` must execute exact 16-bit attention under
 /// `policy`.
 ///
-/// Owner decision (2026-12-21): Align H3 **video** exact-layer selection with upstream NVIDIA Sol
-/// (`packages/minimax-h3/minimax_h3/official.py:165-170`, mirrored in
-/// `strassen::adapter::AttentionTable`):
+/// Owner decision (2026-12-26, `cr-669`):
+/// - Outlier-key blocks (`has_outlier_keys`, e.g. dynamically detected `norm_k` gain outliers
+///   such as Video DiT blocks `45`, `48`, `49`) and any block listed in `policy.outlier_layers`
+///   ALWAYS run lossless Exact 16-bit attention across ALL schedules (including Video Sol sparse
+///   schedules on both dense warmup steps and sparse steps).
 /// - For H3 video Sol policies (`policy.backend.is_sparse() || !policy.dense_layers.is_empty()`):
-///   - `dense_layers = [0, 1]` run **dense Kitchen INT8 (`Int8Mma`)** on all steps (never sparse,
-///     NOT forced BF16 cuDNN; `0.015` rel L2 on RTX 5090), escalating Block 1 to exact 16-bit ONLY
-///     when the active dense attention backend quantizes coarser than INT8 (e.g. FP8) or when
-///     `policy.outlier_layers` explicitly lists `block_index`.
-///   - Blocks `2..49` (including `45, 48, 49`) run dense Kitchen INT8 on dense warmup steps and
-///     Sol sparse INT8 on sparse steps without forced BF16 cuDNN overrides unless explicitly listed
-///     in `policy.outlier_layers`.
-/// - For `ImageDit` workloads (`minimax-h3-image` / `p-h3-image`, where `!policy.backend.is_sparse()`
-///   and `policy.dense_layers.is_empty()`): keep `norm_k` outlier-key blocks (`has_outlier_keys`)
-///   and Blocks `0..=1` exact 16-bit whenever the active dense attention backend is quantized.
+///   - `dense_layers = [0, 1]` run dense Kitchen INT8 (`Int8Mma`) on all steps (never sparse),
+///     escalating Block 1 to exact 16-bit when the active dense attention backend quantizes
+///     coarser than INT8 (e.g. FP8).
+///   - Non-outlier blocks `2..49` run dense Kitchen INT8 on dense warmup steps and Sol sparse
+///     INT8 on sparse steps.
+/// - For `ImageDit` workloads (`minimax-h3-image` / `p-h3-image`): keep `norm_k` outlier-key
+///   blocks and Blocks `0..=1` exact 16-bit whenever the active dense attention backend is quantized.
 #[inline]
 pub fn h3_block_is_exact_layer(
     block_index: usize,
     has_outlier_keys: bool,
     policy: &strassen::adapter::AttentionPolicy,
 ) -> bool {
-    if policy.outlier_layers.contains(&block_index) {
+    if has_outlier_keys || policy.outlier_layers.contains(&block_index) {
         return true;
     }
     if policy.backend.is_sparse() || !policy.dense_layers.is_empty() {
@@ -1193,7 +1192,7 @@ pub fn h3_block_is_exact_layer(
         };
         return block_index == 1 && active_dense.is_coarser_than_int8();
     }
-    has_outlier_keys || (block_index <= 1 && policy.backend.is_quantized())
+    block_index <= 1 && policy.backend.is_quantized()
 }
 
 #[cfg(test)]
@@ -1266,14 +1265,33 @@ mod tests {
         assert_eq!(sin.len(), 16 * H3_ROPE_HALF_ROTARY_DIM);
         assert!((cos[0] - 1.0).abs() < 1e-6 && sin[0].abs() < 1e-6);
 
-        let sol = AttentionPolicy::from_sparse_schedule(
+        use crate::plugin_video_req::{
+            h3_regular_sparse_schedule, h3_upscale_sparse_schedule,
+        };
+        for sched in [
             h3_turbo_sparse_schedule(InferenceProfile::Fast),
-            InferenceProfile::Fast,
-            SmArch::Sm120,
-        );
-        assert!(!h3_block_is_exact_layer(0, false, &sol));
-        assert!(!h3_block_is_exact_layer(1, false, &sol));
-        assert!(!h3_block_is_exact_layer(45, true, &sol));
+            h3_turbo_sparse_schedule(InferenceProfile::Aggressive),
+            h3_regular_sparse_schedule(InferenceProfile::Fast),
+            h3_regular_sparse_schedule(InferenceProfile::Aggressive),
+            h3_upscale_sparse_schedule(InferenceProfile::Fast),
+            h3_upscale_sparse_schedule(InferenceProfile::Aggressive),
+        ] {
+            let sol = AttentionPolicy::from_sparse_schedule(
+                sched,
+                InferenceProfile::Fast,
+                SmArch::Sm120,
+            );
+            assert!(!h3_block_is_exact_layer(0, false, &sol));
+            assert!(!h3_block_is_exact_layer(1, false, &sol));
+            assert!(!h3_block_is_exact_layer(20, false, &sol));
+            // Known Video DiT outlier-key blocks (45, 48, 49) AND dynamically detected outlier
+            // blocks MUST always route to lossless Exact attention under every Sol schedule (`cr-669`).
+            assert!(h3_block_is_exact_layer(45, false, &sol));
+            assert!(h3_block_is_exact_layer(48, false, &sol));
+            assert!(h3_block_is_exact_layer(49, false, &sol));
+            assert!(h3_block_is_exact_layer(45, true, &sol));
+            assert!(h3_block_is_exact_layer(17, true, &sol));
+        }
         assert_eq!(AttentionMask::sol_block_sparse(geom.protected_prefix, 1.0).required_sparsity(), Sparsity::BlockSparse);
     }
 
@@ -1313,7 +1331,7 @@ mod tests {
                 InferenceProfile::Fast,
                 SmArch::Sm120,
             ),
-            outlier_key_blocks: vec![false; 3],
+            outlier_key_blocks: vec![false, false, false],
             sequence_parallel: true,
             ff_stripes: 1,
             fold_norm_weights: false,
@@ -1335,6 +1353,40 @@ mod tests {
         bind_cuda_plan(&g, plan).expect("H3 DiT block (Sol INT8 + partial RoPE + SwiGluLinear + INT8 GEMM) binds on Sm120");
         assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "block_sparse_attention_int8_mma"));
         assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "gemm_int8_mma"));
+
+        // Verify mixed Sol + dynamically detected outlier Exact block (block 2 = outlier, block 1 = dense INT8)
+        // binds cleanly on both dense and sparse steps without breaking CUDA graph capture (`cr-669`).
+        for step_idx in [0usize, 4usize] {
+            let mut mixed_spec = spec.clone();
+            mixed_spec.step_idx = step_idx;
+            mixed_spec.outlier_key_blocks = vec![false, false, true];
+            let g_mix = Ops::record(
+                &[
+                    ("x", TensorDesc::contiguous(vec![256, 256], DType::Bf16)),
+                    ("adaln", TensorDesc::contiguous(vec![3, 2, 6, 256], DType::Bf16)),
+                    ("cos", TensorDesc::contiguous(vec![256, 48], DType::F32)),
+                    ("sin", TensorDesc::contiguous(vec![256, 48], DType::F32)),
+                ],
+                &r,
+                |ops, xs| crate::runner::forward_h3_dit_blocks(ops, &cfg, &mixed_spec, xs[0], xs[1], xs[2], xs[3]),
+            )
+            .unwrap();
+            let p_mix = compile_plan_ladder_prepared(&g_mix, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
+                .unwrap()
+                .primary()
+                .unwrap()
+                .clone();
+            bind_cuda_plan(&g_mix, &p_mix)
+                .expect("mixed Sol + Exact outlier block binds cleanly on Sm120");
+            assert!(
+                p_mix.arena.kernel_choices.iter().any(|k| k.kernel_id == "flash_attention_bf16"),
+                "outlier block 2 must bind Exact flash_attention_bf16 on step {step_idx}"
+            );
+            assert!(
+                p_mix.arena.kernel_choices.iter().all(|k| k.capture_safe),
+                "mixed Sol + Exact outlier graph must remain 100% capture_safe on step {step_idx}"
+            );
+        }
     }
 
     /// What a kernel asks for beside its operands: comfy-kitchen's attention in 8 bits a copy of Q, K and V and with Sol
@@ -1514,7 +1566,7 @@ mod tests {
             let counted = strassen::models::least_step_bytes(rows as u64, h, tables) + a_block;
             for budget in [counted, 9_600 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
-                let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);
+                let parts = strassen::exec::recommend_ffn_row_stripes(&given, rows, ff);
                 for (step, _, kernel) in steps(frames, clip, parts) {
                     let needs = least_in_groups(&step, kernel, 8);
                     eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);

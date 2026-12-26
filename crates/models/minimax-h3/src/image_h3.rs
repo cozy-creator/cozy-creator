@@ -1121,7 +1121,7 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
 
     if config.dit.modulation == MinimaxH3Modulation::Full {
         let adaln_g = Ops::record_multi(
-            &[("sin", TensorDesc::contiguous(vec![1, config.dit.freq_dim as usize], DType::Bf16))],
+            &[("sin", TensorDesc::contiguous(vec![1, config.dit.freq_dim as usize], DType::F32))],
             &probe,
             |ops, xs| {
                 let (temb, norm_out) = forward_h3_adaln_time_embed(ops, &config.dit, xs[0])?;

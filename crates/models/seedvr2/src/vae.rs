@@ -797,6 +797,7 @@ pub async fn vae_decode_video<'r>(
         temporal: None,
         pixel_mean: [0.5; 3],
         pixel_std: [0.5; 3],
+        cell_equalizer_period: None,
     };
     let oom = TiledVaeOomPolicy {
         min_tile_batch: 1,

@@ -473,10 +473,11 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
   | | GPU memory limit | measured |
   |---|---|---|
   | 5 s from text | 6 GiB | 59 s (RTX 5090) |
-  | 15 s from text | 5 GiB | 378 s; 368 s at 6 GiB, 365 s at 8, 351 s at 12 (RTX 4090 at 350 W), the same file each time. Another program really held the rest of the card; no 6 GB card was tried |
+  | 15 s from text | 5 GiB | 370 s; 365 to 383 s at 6 GiB, 342 s with the whole card (RTX 4090 at 450 W, up to 92 °C), the same file each time. Another program really held the rest of the card; no 6 GB card was tried |
   | 5 s, `generate` with a 5 s clip as reference | 6 GiB | 240 s (RTX 4090 at 350 W) |
   | 5 s, `edit` of a 5 s clip with two pictures | 10 GiB, less not tried | 273 s (RTX 5090) |
-  | 15 s, `generate` with a 15 s clip and a picture | 12 GiB, with nothing else on the card: 2 MiB stay free | 1,528 s (RTX 4090 at 350 W) |
+  | 5 s, `generate` with a 15 s clip | 8 GiB, less not tried | 907 s (RTX 4090 at 450 W) |
+  | 15 s, `generate` with a 15 s clip | 10 GiB, with nothing else on the card: 2 MiB stay free | 1,492 s; 1,471 s at 12 GiB (RTX 4090 at 450 W), the same file |
   | 5 s, `upscale` to 2160p | 10 GiB | 731 s (RTX 4090 at 350 W) |
 
   An upscale first enlarges its latents, all frames at once (`latent_resizer_bytes`): 8.1 GiB for 5 s to 2160p, 23.3 for 15 s, which no 24 GB card has.
@@ -527,7 +528,7 @@ Only the Hub chooses among a release's lanes: a run and a download that name non
 
 #### One format is written: `cozytensors/2` (`tfs-325`)
 
-- **Everything that makes a checkpoint writes `cozytensors/2`:** imports, quantization, repacking, cuts and compositions. Nothing loads `cozytensors/1` any more but a LoRA in it.
+- **Everything that makes a checkpoint writes `cozytensors/2`, and runtime loads `cozytensors/2` only (`tfs-325`, `cr-662`):** imports, quantization, repacking, cuts and compositions write `cozytensors/2`. Nothing loads `cozytensors/1` any more (except a LoRA in it), and runtime raw-`.gguf` mounting is retired — GGUF models enter exclusively through `tensorfs-tools` (`tfs import`).
 - **One place decides what a component is:** [`tensorfs-tools/src/canonical`](../crates/tensorfs-tools/src/canonical/) needs only names, shapes and the declared config, and gives the component's architecture, tensor names, config and load groups. Imports and `tfs migrate-v2` both ask it, so a model comes out the same either way.
 - **What isn't recognized is stored as it is:** its architecture is `cozy.unrecognized/1`, its names and config stay its own, and the import warns how to name it (`--arch <component>=<namespace>/<major>`, on `cozy model install`, `cozy lora install`, `cozy model upload` and `tfs import`). It is never taken for a model it resembles, and a mixture of experts not for the model without: it has a name of its own (`WITH_EXPERTS`), by its weights and not by its class, which mixtures share with plain models. `--source-format as-is` only leaves out the converter tables: names and architecture follow the same rule, and `--arch <component>=cozy.unrecognized/1` keeps every name as its source has it.
 - **At load time the architecture decides.** A language model's loader is the one whose `LlmArchSpec::arch` the component carries, whatever its config says. A model none of them loads is refused with the component's name and what to do.
@@ -649,7 +650,7 @@ A paused run's state is kept in memory, never in a file. The engine alone holds 
 
 Model authors use [Strassen](../crates/strassen/src/) for typed operations, graph construction, prefill and decode. [Strassen Components](../crates/strassen-components/) supplies reusable network blocks. [Strassen Model](../crates/strassen-model/src/) hosts model packages, mounts weights and manages sessions. It has no dependency on any particular model crate.
 
-To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its architecture (`arch`, which a `cozytensors/2` component carries), tags and parsers, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
+To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its `cozytensors/2` architecture (`arch`) and config parser, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
 
 **What a model keeps between steps (`cr-503`)** is declared where the forward uses it, through `Kv`, by the target and by its draft head alike. There are two kinds. One has a row for each token (K/V, the sparse-attention keys and pools, `kv.rows`): taking tokens back moves its end, and what is left past the end is written again before it is read. The other is what the last token left (Gated DeltaNet, `kv.history`, `kv.recurrent`): taking tokens back needs a copy of it. Saving a prompt, forking, taking back a rejected draft, making room and measuring are written once over those two, so a model with state of its own, and a draft head if it has one, gets all of them by declaring it:
 

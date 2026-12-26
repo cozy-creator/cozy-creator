@@ -6,7 +6,7 @@
 //!   concurrent generations step-for-step!
 //! - **ONE shared [`ExecHostCore`]** (ONE pinned weight set, ONE shared VRAM budget, ONE `Engine`
 //!   / `varena` authority, ONE project-scoped `LlmPrefixCache`, and ONE atomic LoRA/reclaim engine)
-//!   plus O(1) per-lane isolation via [`LaneState`] + `RequestHost::swap_lane` (zero per-token
+//!   plus O(1) per-lane isolation via [`LaneState`] + `RequestPool::swap_lane` (zero per-token
 //!   clones).
 //! - **Instant cooperative cancellation & zero orphans**: cancelling one active chat drops its
 //!   `Session<'r>` on the next step boundary, releasing its KV buffers back to `varena` right away
@@ -274,14 +274,14 @@ struct LaneSwapGuard<'a, 'r> {
 
 impl<'a, 'r> LaneSwapGuard<'a, 'r> {
     fn activate(pool: &'a RequestPool<'r>, lane: &'a mut LaneState) -> Self {
-        pool.with_host_mut(|h| h.swap_lane(lane));
+        pool.swap_lane(lane);
         Self { pool, lane }
     }
 }
 
 impl Drop for LaneSwapGuard<'_, '_> {
     fn drop(&mut self) {
-        self.pool.with_host_mut(|h| h.swap_lane(self.lane));
+        self.pool.swap_lane(self.lane);
     }
 }
 
@@ -852,8 +852,7 @@ fn admit_job<'r>(
         let _ = reply_tx.send(Err(err));
         return None;
     }
-    let (p_up, p_ev, _res_b, g_cap, g_rep) =
-        pool.with_host_mut(|h| h.backend_residency_counters());
+    let (p_up, p_ev, _res_b, g_cap, g_rep) = pool.backend_residency_counters();
     let cancel_token = CancelToken::from_flag(Arc::clone(&job.cancel));
     let req_id = job.request_id.max(1);
     let mut req = pool.mint_request(req_id);
@@ -1020,7 +1019,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 }
                 active_counter.store(active.len(), Ordering::Release);
 
-                while let Some(mut task) = next_task(&mut active, pool.with_host_mut(|h| h.running_chats_fit())) {
+                while let Some(mut task) = next_task(&mut active, pool.running_chats_fit()) {
                     // Drain any newly arrived concurrent requests or out-of-band controls between
                     // EVERY single token step so concurrent chats interleave immediately!
                     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1048,8 +1047,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 }
                             }
                             WorkerCmd::ForgetProject { project, reply_tx } => {
-                                let dropped =
-                                    pool.with_host_mut(|h| h.forget_llm_prefix_scope(&project));
+                                let dropped = pool.forget_llm_prefix_scope(&project);
                                 let _ = reply_tx.send(dropped);
                             }
                             WorkerCmd::TryReclaimIdle { reply_tx, .. } => {
@@ -1066,7 +1064,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                         let reply_tx = task.reply_tx;
                         drop(task.fut);
                         task.lane.text_delta_tx = None;
-                        pool.with_host_mut(|h| h.reclaim_dropped_handles());
+                        pool.reclaim_dropped_handles();
                         drop(task.lane);
                         active_counter.store(active.len(), Ordering::Release);
                         if active.is_empty() {
@@ -1103,7 +1101,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 let reply_tx = task.reply_tx;
                                 drop(task.fut);
                                 task.lane.text_delta_tx = None;
-                                pool.with_host_mut(|h| h.reclaim_dropped_handles());
+                                pool.reclaim_dropped_handles();
                                 drop(task.lane);
                                 active_counter.store(active.len(), Ordering::Release);
                                 if active.is_empty() {
@@ -1130,11 +1128,9 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                             // drop queue immediately AND the caller's `delta_rx` exits cleanly.
                             drop(task.fut);
                             task.lane.text_delta_tx = None;
+                            pool.reclaim_dropped_handles();
                             let (p_up_end, p_ev_end, resident_end, g_cap_end, g_rep_end) =
-                                pool.with_host_mut(|h| {
-                                    h.reclaim_dropped_handles();
-                                    h.backend_residency_counters()
-                                });
+                                pool.backend_residency_counters();
                             drop(task.lane);
                             let mapped = match res {
                                 Ok(raw_output) => Ok(LlmWorkerOutcome {
