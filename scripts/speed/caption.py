@@ -45,10 +45,13 @@ with sync_playwright() as pw:
     check("Calcifer still has caption, and says that it isn't offered", base or ["qwen3/caption", "text_tool", True] in tools)
     rows = palette(); print("PALETTE", json.dumps(rows)); g.shot("palette"); words = json.dumps(rows).lower(); check("no LLM entry, no caption", "llm" not in words and "caption" not in words and "text tools" not in words)
     said, all = models("talk"); print("the chat's model", said, all); check("a chat box isn't offered caption, but the other chats", "caption" not in " ".join(all).lower() and len(all) > 1); esc()
-    said, all = models("seen"); print("the caption box's model", said, all); check("a caption box says what it is", "caption" in said.lower())
+    said, all = models("fresh"); print("the caption box's model", said, all); check("a caption box says what it is, and can change to a chat", "caption" in said.lower() and any("Qwen4" in one for one in all)); check("not back to a caption", base or "caption" not in " ".join(all).lower()); esc()
+    dbl("seen")
     print("the caption box says:", g.js("() => document.querySelector('.focus-viewport').innerText").replace("\n", " | ")[:700]); check("and shows its words", "A lighthouse on a cliff at dusk" in g.js("() => document.querySelector('.focus-viewport').innerText")); esc()
     for name in ("seen", "fresh"):
-        dbl(name); n = len(g.reqs); b = g.p.locator(".focus-viewport").get_by_role("button", name="Render").first; print(name, "Render there", b.count(), "enabled", b.count() and b.is_enabled())
+        dbl(name); n = len(g.reqs); new = g.p.locator(".focus-viewport").get_by_role("button", name="New Take").first
+        if name == "seen" and new.count(): new.click(); g.wait(1500); g.shot("new-take-of-seen")
+        b = g.p.locator(".focus-viewport").get_by_role("button", name="Render").first; print(name, "Render there", b.count(), "enabled", b.count() and b.is_enabled())
         if b.count() and b.is_enabled(): b.click()
         g.wait(6000); asked = [(r["m"], r["u"].split("?")[0][-40:], r["body"][:200], r.get("status")) for r in g.reqs[n:] if r["m"] == "POST" and r["u"].split("?")[0].endswith("/runs")]; print("RENDER", name, asked); print("  page:", g.js("() => document.body.innerText").replace("\n", " | ")[-700:]); g.shot(f"render-{name}"); check(f"Render on {name} asks Calcifer for it", bool(asked) and name in asked[0][2]); esc()
     dbl("uses"); print("the box that reads it:", g.js("() => document.querySelector('.focus-viewport').innerText").replace("\n", " | ")[:500]); check("another box still names it", g.js("() => /seen/.test(document.querySelector('.focus-viewport').innerText)")); g.shot("uses"); esc()
