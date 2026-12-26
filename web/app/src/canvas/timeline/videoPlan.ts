@@ -16,11 +16,13 @@ export interface GenerationSpan {
 }
 
 export interface Same {
+  look: string
   people: string[]
   place: string
   light: string
   camera: string
   sound: string
+  music: string
 }
 
 /** Frames of the timeline, the end not included, as a span's. */
@@ -28,6 +30,8 @@ export interface Part {
   start: number
   end: number
   prompt: string
+  /** How it ends, for the part after it. Kept as it came. */
+  ends?: string
 }
 
 export interface VideoPlan {
