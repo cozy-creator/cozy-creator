@@ -26,6 +26,22 @@
     ]
   },
   {
+    "name": "a spoken line in the base format, without sound",
+    "request": {
+      "generate_audio": false,
+      "prompt": {
+        "text": "integrated_multimodal_description: [Shot 1] A ferry captain (S1) leans out of the wheelhouse and shouts: \"<d>[French] On part dans cinq minutes !</d>\" , then rings a bell. A deckhand (S2) answers <d>[French] Oui !</d>\noverall_soundscape: Wind and gulls.\nnon_diegetic_music: N/A"
+      }
+    },
+    "told": [
+      "integrated_multimodal_description: [Shot 1] A ferry captain (S1) leans out of the wheelhouse and shouts: \"<d>[French] On part dans cinq minutes !</d>\" , then rings a bell. A deckhand (S2) answers <d>[French] Oui !</d>",
+      "",
+      "overall_soundscape: N/A",
+      "",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
     "name": "a reference without a description",
     "request": {
       "prompt": {
@@ -380,6 +396,42 @@
       "",
       "overall_soundscape:",
       "Rain on stone.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a spoken line in six sections, without sound",
+    "request": {
+      "generate_audio": false,
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the woman in <hero>.\n\nsummary:\n[reference generation] <Subject 1> opens the red door.\n\nretention_analysis:\n<hero>: fully_preserved - keep her face and coat.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) opens the red door and says: <d>[English] Anybody home?</d> She steps inside.\n\noverall_soundscape:\nRain on stone.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the woman in <hero>.",
+      "<hero> is the subject shown in <Picture 1>.",
+      "",
+      "summary:",
+      "[reference generation] <Subject 1> opens the red door.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep her face and coat.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> (S1) opens the red door and says: <d>[English] Anybody home?</d> She steps inside.",
+      "",
+      "overall_soundscape:",
+      "N/A",
       "",
       "non_diegetic_music:",
       "N/A"
