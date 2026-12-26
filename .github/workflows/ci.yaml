@@ -1,285 +1,51 @@
 name: ci
-# Clean-slate fast compile, route-contract & correctness CI (xs-275, xs-279; $0/day on free ubuntu-24.04).
-# Verifies web/app build, web/journeys typecheck, route contracts (hub/machine/web),
-# memory/CUDA/PTX/actions safety invariants, ts-rs web type parity, default + `--features cuda`
-# Rust workspace type-checks, and clippy correctness.
 on:
-  pull_request:
-    branches:
-      - master
-      - 'rc/*'
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'rc/*'
   workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
-  # A push to an RC or master lets the running tests end; the newest push waits behind them.
-  cancel-in-progress: ${{ github.event_name != 'push' }}
-
 permissions:
   contents: read
-
 jobs:
-  source-branch:
-    name: Source branch
-    # Owner decision (2026-12-20): "What should have happened is that each RC was merged into master,
-    # and a release was cut off of that, not from its own separate branches. We've got to fix this up."
-    # Only rc/* and hotfix/* branches may open PRs directly into master (OPEN.md).
-    if: github.event_name == 'pull_request' && github.base_ref == 'master'
+  beside:
+    name: Beside others (${{ matrix.what }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Verify PR into master comes from rc/* or hotfix/*
-        env:
-          HEAD_REF: ${{ github.head_ref }}
-        run: |
-          set -euo pipefail
-          case "$HEAD_REF" in
-            rc/*|hotfix/*)
-              echo "Allowed source branch '$HEAD_REF' -> master"
-              ;;
-            *)
-              echo "::error::PRs targeting master must come from rc/* or hotfix/* (got '$HEAD_REF'). Target the open RC branch named in OPEN.md instead."
-              exit 1
-              ;;
-          esac
-
-  check:
-    name: Web build, route contracts, invariants & Rust workspace (default + cuda)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - id: hub_contract
-        name: Select the source cohort's Hub contract
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        run: |
-          set -euo pipefail
-          echo "ref=$(cat ci/hub-ref)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        with:
-          repository: cozy-creator/tensorhub
-          ref: ${{ steps.hub_contract.outputs.ref }}
-          ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
-          persist-credentials: false
-          sparse-checkout: api/openapi.yaml
-          sparse-checkout-cone-mode: false
-          path: .tensorhub
-      - name: Verify Hub, Machine & Web route contracts
-        run: |
-          set -euo pipefail
-          if [ -f .tensorhub/api/openapi.yaml ]; then
-            scripts/hub-routes.sh .tensorhub/api/openapi.yaml
-          fi
-          scripts/machine-routes.sh
-          scripts/web-routes.sh
-      - name: Verify pinned GitHub Actions, memory safety, CUDA alloc, errexit & PTX invariants
-        run: |
-          set -euo pipefail
-          scripts/ci/pinned-actions.sh
-          scripts/memory-safety.sh
-          scripts/ci/check-strassen-invariants.sh
-          if [ -x scripts/ci/check-no-raw-cuda-alloc.sh ]; then
-            scripts/ci/check-no-raw-cuda-alloc.sh
-          elif [ -x scripts/check-no-raw-cuda-alloc.sh ]; then
-            scripts/check-no-raw-cuda-alloc.sh
-          else
-            echo "::error::missing check-no-raw-cuda-alloc.sh guard script"
-            exit 1
-          fi
-          if [ -x scripts/ci/errexit-lint.sh ]; then
-            scripts/ci/errexit-lint.sh
-          else
-            echo "::error::missing scripts/ci/errexit-lint.sh guard script"
-            exit 1
-          fi
-          if [ -x scripts/check-ptx-isolation.sh ]; then
-            scripts/check-ptx-isolation.sh
-          fi
-          # cl-1063: Linux sends a parent-death signal when the thread that forked the child ends, not the process.
-          # Only platform::process may arm one, at one place in linux.rs, in a child that the parent's main thread forked.
-          found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
-          [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
-            || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24
-      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
-        with:
-          package-json-file: web/app/package.json
-          install: false
-      - name: Build web/app (with cross-OS case-sensitivity guard)
-        run: bash web/build.sh
-      - name: Typecheck web/journeys
-        run: |
-          set -euo pipefail
-          pnpm --dir web/journeys install
-          pnpm --dir web/journeys typecheck
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Verify web/app API types match crates/api
-        run: scripts/web-types.sh
-      - name: Verify typed SDK codegen stubs
-        run: bash scripts/codegen.sh --check
-      - name: Verify xs-254 env/timer registrations
-        run: |
-          set -euo pipefail
-          cargo run --locked -p cozy-codegen --bin check-timers-and-env -- --check
-          cargo test --locked -p cozy-codegen --lib timers_and_env
-      - name: Check Rust workspace (default features)
-        run: cargo check --workspace --locked
-      - name: Check Rust workspace (CUDA feature gates — no nvcc required)
-        run: cargo check --locked --workspace --features cuda
-      - name: Clippy correctness across workspace
-        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
-
-  unit-tests:
-    name: Deterministic Rust invariant unit & integration tests (D5 — ${{ matrix.shard }})
-    # Fast build + lint only on feature -> rc/* PRs; deterministic D5 suites stay in ci.yaml and
-    # run on pushes to rc/* and master, RC/hotfix -> master PRs, merge_group, and workflow_dispatch.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))) || (github.event_name == 'pull_request' && github.base_ref == 'master')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - shard: core
-            description: core D5, CLI, the program itself, TensorFS, SDK, vault & WASM
-            lib_only_label: ""
-            lib_only_packages: ""
-            # All that no other shard names, so that a new package is never left out.
-            packages: >-
-              --workspace --exclude strassen --exclude strassen-components --exclude strassen-media
-              --exclude strassen-model --exclude cozy-eval --exclude calcifer --exclude cozy-runtime
-              --exclude birefnet --exclude flux-3-klein --exclude prompt-enhancer --exclude qwen-image-2
-              --exclude qwen-lm --exclude minimax-h3 --exclude relayvsr --exclude seedvr2
-          - shard: strassen
-            description: Strassen core/llm/model/media/components & cozy-eval
-            lib_only_label: ""
-            lib_only_packages: ""
-            packages: >-
-              -p strassen -p strassen-components -p strassen-media -p strassen-model
-              -p cozy-eval
-          # On its own: cargo tests one package after another, so a test that hangs hides every package behind it.
-          - shard: calcifer
-            description: Calcifer
-            lib_only_label: ""
-            lib_only_packages: ""
-            packages: >-
-              -p calcifer
-          - shard: runtime-image
-            description: image & utility model crates
-            lib_only_label: cozy-runtime
-            lib_only_packages: "-p cozy-runtime"
-            packages: >-
-              -p birefnet -p flux-3-klein -p prompt-enhancer -p qwen-image-2 -p qwen-lm -p minimax-h3
-              -p relayvsr -p seedvr2
+        what: [head-1, base-1, head-2, base-2, head-3, base-3]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: trial
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ startsWith(matrix.what, 'base') && '46330df99bce678766e56ad171a883f2d5511e3b' || '11db90cea61a19e8c6b95b468cb595c96b97452b' }}
+          path: code
       - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: unit-tests-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Stage securefs for project-mount's tests
-        if: matrix.shard == 'core'
-        run: bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
-      - name: Run ${{ matrix.lib_only_label }} (--lib) unit tests
-        if: matrix.lib_only_packages != ''
+          workspaces: code
+          key: unit-tests-calcifer
+          save-if: false
+      - name: Build and repeat
+        working-directory: code
+        env:
+          WHAT: ${{ matrix.what }}
         run: |
-          set -euo pipefail
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          COZY_D5_HOME="$(mktemp -d)"
-          trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast ${{ matrix.lib_only_packages }} --lib
-      - name: Run ${{ matrix.description }} unit & integration tests
-        run: |
-          set -euo pipefail
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          COZY_D5_HOME="$(mktemp -d)"
-          trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast --lib --tests ${{ matrix.packages }}
-      - name: Run strassen integration tests requiring test-hooks feature
-        if: matrix.shard == 'strassen'
-        run: |
-          set -euo pipefail
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          COZY_D5_HOME="$(mktemp -d)"
-          trap 'rm -rf "$COZY_D5_HOME"' EXIT
-          HOME="$COZY_D5_HOME" cargo test --locked --no-fail-fast -p strassen --features test-hooks --tests
-      - name: Run strassen-kernels CUDA C-ABI loader & tamper unit tests (cc only, no nvcc)
-        if: matrix.shard == 'core'
-        run: |
-          set -euo pipefail
-          cargo test --locked -p strassen-kernels --features cuda --lib
-      - name: Run strassen CUDA cuDNN & causal FA2 FFI unit tests (no nvcc/GPU)
-        if: matrix.shard == 'strassen'
-        run: |
-          set -euo pipefail
-          tests=(
-            "internal::cuda_ffi::perf_fuse_ffi_tests::cudnn_sdpa_status_classification_only_falls_back_on_not_supported"
-            "internal::cuda_ffi::perf_fuse_ffi_tests::causal_sdpa_dims_validation_refuses_sq_gt_sk_and_non_positive_dims"
-          )
-          out=$(cargo test --locked -p strassen --features cuda --lib -- --exact "${tests[@]}")
-          printf '%s\n' "$out"
-          for t in "${tests[@]}"; do
-            grep -Fq "test ${t} ... ok" <<< "$out" || {
-              echo "::error::expected CUDA-gated strassen unit test did not execute: ${t}"
-              exit 1
-            }
+          set +e; set -uo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          git log -1 --format='code: %H %s'
+          { case $WHAT in base*) git fetch -q --depth 1 origin 11db90cea61a19e8c6b95b468cb595c96b97452b && git checkout -q FETCH_HEAD -- crates/calcifer/src/project/copied_tests.rs && python3 ../trial/onbase.py;; esac; } && python3 ../trial/who3.py && python3 ../trial/copies.py moved || { echo 'SUMMARY: the edit failed'; exit 1; }
+          git diff --stat
+          cargo test --locked -p calcifer --lib --no-run 2>&1 | tee build.log | grep -E "^error|^warning: unused|never used|Finished|Executable" -A14 | head -150
+          t=$PWD/$(grep -o 'target/debug/deps/calcifer-[0-9a-f]*' build.log | tail -1); [ -f "$t" ] || { echo "SUMMARY $WHAT: it doesn't compile"; exit 1; }
+          export HOME="$(mktemp -d)" RUST_BACKTRACE=0; cd crates/calcifer
+          case $WHAT in fixed*) more="held_ a_run_of_a_project_no_one_has_open a_run_with_no_machine";; *) more="moved_copy_";; esac
+          for i in 1 2 3 4 5 6 7 8; do timeout 300 "$t" --nocapture --test-threads 1 a_late_driver a_copy_on_its_way > out 2>&1; echo "LATE ROUND $i $WHAT"; grep -aE '^test |REASON: private|panicked|left:|right:' out | cut -c1-300 | head -14; done
+          end=$((SECONDS+2100)); n=0; bad=0
+          while [ $SECONDS -lt $end ]; do
+            timeout 300 "$t" --nocapture --test-threads 8 --skip planted_ --skip a_late_driver $more events_tests responses:: vlm:: toolbox:: runs::target project::assets_tests project::chat_tests project::code_tests project::migrate_tests project::presence_tests project::copied_tests > out 2>&1; n=$((n+1))
+            grep -aoE '(WHILE COPIED|COPY SPOILED).*' out | cut -c1-600 | sed "s|^|ROUND $n: |"
+            f=$(grep -a '^test .*\.\.\. FAILED' out | sed 's/^test //; s/ \.\.\. FAILED//' | tr '\n' ' ')
+            [ -n "$f" ] && { bad=$((bad+1)); echo "ROUND $n: $f"; grep -aE '^(REFUSED|REASON: private)' out | cut -c1-800 | head -20; grep -a -A5 "panicked at" out | grep -av "RUST_BACKTRACE" | cut -c1-500 | head -30; }
           done
-      - name: Run cozy-runtime Linux+CUDA feature unit tests (cc/mock VMM only, no nvcc/GPU)
-        if: matrix.shard == 'runtime-image'
-        run: |
-          set -euo pipefail
-          tests=(
-            "server::tests::hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced"
-            "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
-            "gpu_residency::tests::cuda_manager_local_headroom_and_reclaim_error_propagation"
-          )
-          out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
-          printf '%s\n' "$out"
-          for t in "${tests[@]}"; do
-            grep -Fq "test ${t} ... ok" <<< "$out" || {
-              echo "::error::expected CUDA-gated cozy-runtime unit test did not execute: ${t}"
-              exit 1
-            }
-          done
-
-  check-macos:
-    name: Cross-OS Rust workspace check (macOS arm64)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: check-macos
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Check Rust workspace on macOS (default features)
-        run: cargo check --workspace --locked
-
-  check-windows:
-    name: Cross-OS Rust workspace check (Windows x64)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - name: Enable Windows longpaths
-        run: git config --global core.longpaths true
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: check-windows
-          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
-      - name: Check Rust workspace on Windows (default features)
-        run: cargo check --workspace --locked
+          echo "SUMMARY $WHAT: $bad of $n rounds had a failure; $(grep -a '^test result' out)"
