@@ -457,7 +457,7 @@ pub fn resolve_effective_edit_frame(
     }
 }
 
-/// Margin fill policy for padded-canvas outpainting (`OutpaintStrategy::PaddedCanvas`).
+/// What fills the added sides of an extended picture where a model is given the whole canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutpaintFill {
@@ -467,31 +467,6 @@ pub enum OutpaintFill {
     White,
     /// Solid neutral mid-gray (`#808080`, alpha `255`).
     NeutralGray,
-}
-
-/// Conditioning layout strategy for outpainting (`cl-1463`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutpaintStrategy {
-    /// Full-canvas padded reference image with configurable margin fill.
-    PaddedCanvas { fill: OutpaintFill },
-    /// Encode only the uncropped original image snapped to `patch_stride` (zero border pixels)
-    /// and offset the reference latent tokens' 2D/3D RoPE coordinates to match `overlap_rect`.
-    UnpaddedShiftedRope,
-    /// Encode only the uncropped original image at standard `(0, 0)` RoPE while generating the
-    /// target output canvas dimensions.
-    UnpaddedTargetSize,
-}
-
-impl OutpaintStrategy {
-    /// Return the configured [`OutpaintFill`] when `PaddedCanvas`, or `fallback` otherwise.
-    #[inline]
-    pub const fn fill_or(self, fallback: OutpaintFill) -> OutpaintFill {
-        match self {
-            Self::PaddedCanvas { fill } => fill,
-            _ => fallback,
-        }
-    }
 }
 
 /// Compositing / preservation blend mode applied to the original overlap region (`cl-1463`).
@@ -504,24 +479,6 @@ pub enum OutpaintBlendMode {
     LatentEarly,
     /// Pure model generation with neither latent clamping nor post-decode pixel paste.
     None,
-}
-
-/// Result of preparing an unpadded outpaint reference aligned to a model's `patch_stride`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedUnpaddedOutpaint {
-    /// Prepared interleaved RGB8 or RGBA8 pixels (`width * height * channels` bytes).
-    pub pixels: Vec<u8>,
-    /// Unpadded reference width in pixels (non-zero multiple of `patch_stride`).
-    pub width: u32,
-    /// Unpadded reference height in pixels (non-zero multiple of `patch_stride`).
-    pub height: u32,
-    /// Exact `(x, y, w, h)` pixel sub-rectangle inside `(target_w, target_h)` (`x, y, w, h`
-    /// multiples of `patch_stride`).
-    pub overlap_rect: (u32, u32, u32, u32),
-    /// Reference RoPE `(h_offset, w_offset)` in patch tokens (`(y / patch_stride, x / patch_stride)`).
-    pub rope_offset_hw: (u32, u32),
-    /// Target-resolution outpaint mask (`0` = keep original, `255` = generate margin).
-    pub mask_gray: Vec<u8>,
 }
 
 /// Result of preparing a source RGB8 image for crop / outpaint conditioning at `(width, height)`.
@@ -990,113 +947,6 @@ pub fn prepare_edit_frame_rgba8_with_fill(
             Ok(out_rgba)
         }
     }
-}
-
-fn snap_overlap_to_stride(
-    dst_x: u32,
-    dst_y: u32,
-    dst_w: u32,
-    dst_h: u32,
-    target_w: u32,
-    target_h: u32,
-    patch_stride: u32,
-) -> Result<(u32, u32, u32, u32), String> {
-    if patch_stride == 0 {
-        return Err("patch_stride must be non-zero".to_owned());
-    }
-    if !target_w.is_multiple_of(patch_stride) || !target_h.is_multiple_of(patch_stride) {
-        return Err(format!(
-            "target dimensions ({target_w}x{target_h}) must be multiples of patch_stride {patch_stride}"
-        ));
-    }
-    let snap = |v: u32, hi: u32| -> u32 {
-        let q = ((u64::from(v) + u64::from(patch_stride) / 2) / u64::from(patch_stride)) as u32;
-        (q * patch_stride).min(hi)
-    };
-    let sw = snap(dst_w, target_w).max(patch_stride);
-    let sh = snap(dst_h, target_h).max(patch_stride);
-    let sx = snap(dst_x, target_w - sw);
-    let sy = snap(dst_y, target_h - sh);
-    Ok((sx, sy, sw, sh))
-}
-
-/// Prepare ONLY the unpadded original overlap region (RGB8) snapped to `patch_stride`, along with
-/// exact token-space RoPE offsets `(y / patch_stride, x / patch_stride)` for
-/// [`OutpaintStrategy::UnpaddedShiftedRope`].
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_unpadded_outpaint_rgb(
-    src_rgb: &[u8],
-    src_w: u32,
-    src_h: u32,
-    frame: &EditFrame,
-    target_w: u32,
-    target_h: u32,
-    patch_stride: u32,
-    feather_px: u32,
-) -> Result<PreparedUnpaddedOutpaint, String> {
-    let (op, _) = plan_edit_frame_op(src_rgb.len(), src_w, src_h, 3, frame, target_w, target_h)?;
-    let (crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h) = match op {
-        FrameOp::Outpaint {
-            crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h,
-        } => (crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h),
-        _ => return Err("prepare_unpadded_outpaint_rgb requires an outpaint edit_frame".to_owned()),
-    };
-    let (sx, sy, sw, sh) =
-        snap_overlap_to_stride(dst_x, dst_y, dst_w, dst_h, target_w, target_h, patch_stride)?;
-    let cropped = crop_interleaved_slice(src_rgb, src_w, src_h, 3, crop_x, crop_y, crop_w, crop_h);
-    let pixels = resize_lanczos3_rgb8(
-        &cropped, crop_w as usize, crop_h as usize, sw as usize, sh as usize,
-        RoundingMode::HalfAwayFromZero,
-    )
-    .map_err(|e| e.to_string())?;
-    let mask_gray = build_outpaint_mask(target_w, target_h, (sx, sy, sw, sh), feather_px);
-    Ok(PreparedUnpaddedOutpaint {
-        pixels,
-        width: sw,
-        height: sh,
-        overlap_rect: (sx, sy, sw, sh),
-        rope_offset_hw: (sy / patch_stride, sx / patch_stride),
-        mask_gray,
-    })
-}
-
-/// Prepare ONLY the unpadded original overlap region (premultiplied RGBA8) snapped to `patch_stride`
-/// for RGBA-VAE models using [`OutpaintStrategy::UnpaddedShiftedRope`].
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_unpadded_outpaint_rgba8(
-    src_rgba: &[u8],
-    src_w: u32,
-    src_h: u32,
-    frame: &EditFrame,
-    target_w: u32,
-    target_h: u32,
-    patch_stride: u32,
-    feather_px: u32,
-) -> Result<PreparedUnpaddedOutpaint, String> {
-    let (op, _) = plan_edit_frame_op(src_rgba.len(), src_w, src_h, 4, frame, target_w, target_h)?;
-    let (crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h) = match op {
-        FrameOp::Outpaint {
-            crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h,
-        } => (crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h),
-        _ => return Err("prepare_unpadded_outpaint_rgba8 requires an outpaint edit_frame".to_owned()),
-    };
-    let (sx, sy, sw, sh) =
-        snap_overlap_to_stride(dst_x, dst_y, dst_w, dst_h, target_w, target_h, patch_stride)?;
-    let cropped = crop_interleaved_slice(src_rgba, src_w, src_h, 4, crop_x, crop_y, crop_w, crop_h);
-    let pixels = resize_lanczos_rgba8_premultiplied(
-        &cropped, crop_w as usize, crop_h as usize, sw as usize, sh as usize,
-        RoundingMode::TiesToEven,
-    )
-    .map_err(|e| e.to_string())?;
-    let mask_gray = build_outpaint_mask(target_w, target_h, (sx, sy, sw, sh), feather_px);
-    Ok(PreparedUnpaddedOutpaint {
-        pixels,
-        width: sw,
-        height: sh,
-        overlap_rect: (sx, sy, sw, sh),
-        rope_offset_hw: (sy / patch_stride, sx / patch_stride),
-        mask_gray,
-    })
 }
 
 /// Build per-token keep weights (`[rows * cols]`, `1.0` = interior original overlap, `0.0` =
@@ -1800,7 +1650,7 @@ mod tests {
     }
 
     #[test]
-    fn outpaint_fills_unpadded_rope_and_latent_keep_weights() {
+    fn outpaint_fills_and_latent_keep_weights() {
         let src_rgb = vec![40u8; 32 * 32 * 3];
         let src_rgba = vec![40u8, 80, 120, 255].repeat(32 * 32);
         let ef = EditFrame::rect(-0.5, 0.0, 2.0, 1.0);
@@ -1813,15 +1663,6 @@ mod tests {
         assert_eq!(&gray_rgba[0..4], &[128, 128, 128, 255]);
         let white_rgba = prepare_edit_frame_rgba8_with_fill(&src_rgba, 32, 32, &ef, 64, 32, OutpaintFill::White).unwrap();
         assert_eq!(&white_rgba[0..4], &[255, 255, 255, 255]);
-
-        let unp = prepare_unpadded_outpaint_rgb(&src_rgb, 32, 32, &ef, 64, 32, 16, 0).unwrap();
-        assert_eq!((unp.width, unp.height), (32, 32));
-        assert_eq!(unp.overlap_rect, (16, 0, 32, 32));
-        assert_eq!(unp.rope_offset_hw, (0, 1));
-
-        let unp_rgba = prepare_unpadded_outpaint_rgba8(&src_rgba, 32, 32, &ef, 64, 32, 16, 0).unwrap();
-        assert_eq!(unp_rgba.rope_offset_hw, (0, 1));
-        assert_eq!(unp_rgba.pixels.len(), 32 * 32 * 4);
 
         let w = build_latent_keep_weights_f32(4, 8, (2, 0, 4, 4), 1);
         assert_eq!(w[0], 0.0);

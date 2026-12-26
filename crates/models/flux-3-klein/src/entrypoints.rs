@@ -22,7 +22,7 @@ use strassen_components::vae::autoencoder_kl_net::{
     mount_autoencoder_kl_slot,
 };
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
+    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
     is_pure_outpaint, outpaint_paste_allowed, patch_places, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
@@ -80,12 +80,8 @@ pub fn flux3_klein_taps() -> Taps {
     Taps::new((4u32..=32).step_by(4).map(hf_hidden_state_to_tap).collect(), LayerPack::Concat)
 }
 
-/// Empirically proven FLUX.3 Klein outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// `EdgeSmear` padded canvas anchored all 4 geometries without literal bars/picture-frames,
-/// paired with `LatentEarly` to eliminate studio-backdrop pixel-paste halos.
-pub const FLUX3_KLEIN_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::EdgeSmear,
-};
+/// What the VAE sees beside the source. The model gets the source's patches alone: any filling it may repeat (cr-629).
+pub const FLUX3_KLEIN_OUTPAINT_FILL: OutpaintFill = OutpaintFill::EdgeSmear;
 pub const FLUX3_KLEIN_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
 
 pub fn flux3_klein_latent_noise_spec(
@@ -109,7 +105,7 @@ fn klein_ref_prep_policy(
         op_prefix: "flux3_klein",
         vae_in_channels,
         patch_px,
-        outpaint_fill: FLUX3_KLEIN_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+        outpaint_fill: FLUX3_KLEIN_OUTPAINT_FILL,
         outpaint_blend: if allow_interior_preserve {
             FLUX3_KLEIN_OUTPAINT_BLEND
         } else {

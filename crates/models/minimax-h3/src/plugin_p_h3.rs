@@ -17,7 +17,7 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
+    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
     is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
@@ -62,14 +62,8 @@ use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Config};
 const PH3_META_RESOURCE_KEY: &str = "p_h3_image:session_meta";
 const PH3_IMAGE_I2I_NOISE_DOMAIN: &str = "p-h3-image.i2i-noise-stream/1:";
 
-/// Empirically proven P-H3-Image outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
-/// `EdgeSmear` avoids the literal white/gray bars that `White` (`seam=43.5`) and `NeutralGray`
-/// (`seam=7.5`) echo, while `PixelPaste`'s alignment guard preserves `G1`/`G2`/`G4`
-/// (`SSIM=0.90–0.99`) and safely refuses to paste on 4-sided zoom-out drift (preventing the
-/// double-head picture-in-picture artifact triggered by blind `LatentEarly` clamping).
-pub const PH3_IMAGE_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
-    fill: OutpaintFill::EdgeSmear,
-};
+/// What the VAE sees beside the source. The model gets the source's patches alone: any filling it may repeat (cr-629).
+pub const PH3_IMAGE_OUTPAINT_FILL: OutpaintFill = OutpaintFill::EdgeSmear;
 pub const PH3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 
 pub const TAP_PH3_TEXT_HIDDEN: &str = "text.hidden";
@@ -471,7 +465,7 @@ async fn run_ph3_entrypoint<'r>(
         } else {
             apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
-                PH3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+                PH3_IMAGE_OUTPAINT_FILL,
                 interior_preserve,
             )?
         };
