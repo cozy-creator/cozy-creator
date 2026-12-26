@@ -167,6 +167,8 @@ const SPARE_BYTES: u64 = 512 << 20;
 const SPARE_BYTES_WITH_ALL: u64 = 128 << 20;
 /// The most steps to stream before the experts are tried again: ten times what a try in vain costs.
 const MOST_STREAMED: u64 = 64;
+/// Steps with new slots before it's asked whether experts come back from them, and then after twice as many each time.
+const FIRST_ASKED: u64 = 16;
 
 /// What expert slots were chosen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +218,9 @@ pub(crate) struct ExpertFit {
     /// How many to stream before a lack of memory is taken to be over, and what the chat kept that met it.
     wait: u64,
     lacked_with: u64,
+    /// Of those steps, the one that got the slots, and the one at which to ask next whether experts come back from them.
+    since: u64,
+    ask_at: u64,
 }
 
 impl ExpertFit {
@@ -272,9 +277,15 @@ impl ExpertFit {
         self.layers.iter().map(ExpertLayer::fewest).max().unwrap_or(0)
     }
 
+    /// Whether to ask if experts come back from slots, though nothing else has changed: a long answer may be worth it.
+    pub(crate) fn is_due(&self) -> bool {
+        self.resident && self.slots.is_some() && self.steps >= self.ask_at
+    }
+
     /// Whether so much more is free than a choice of slots leaves that the next one won't undo it.
     pub(crate) fn can_come_back(&mut self, limits: ExpertLimits, state: u64) -> bool {
         self.state = state;
+        self.ask_at = self.steps + self.steps.saturating_sub(self.since).max(FIRST_ASKED);
         // Never within the step that lacked memory: what is free goes up and down, and it might never end.
         self.steps > 0 && self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES)
     }
@@ -324,6 +335,9 @@ impl ExpertFit {
         if streamed && self.resident {
             self.steps = 0;
         }
+        if self.slots != before {
+            (self.since, self.ask_at) = (self.steps, self.steps + FIRST_ASKED);
+        }
         self.slots != before
     }
 
@@ -362,6 +376,7 @@ impl ExpertFit {
         if std::mem::take(&mut self.steps) > self.wait {
             self.wait = 0;
         }
+        self.since = 0;
         if in_ram.is_some() {
             (self.ram_for, self.chosen) = (in_ram, false);
         } else if self.fits(limits, self.slots, 0) {
@@ -776,6 +791,12 @@ pub(crate) mod tests {
             assert_eq!(fit.choose(card, short, ram_for(40)), slots == few);
             assert_eq!(fit.slots, Some(slots));
         }
+        // Asked again within an answer, but not at every step.
+        let asked = (0..2_000).filter(|_| {
+            fit.steps += 1;
+            fit.is_due() && !fit.can_come_back(card, short)
+        });
+        assert_eq!(asked.count(), 7);
     }
 
     /// Fails if a passing shortage costs experts, or the draft head, for as long as the model is loaded.
