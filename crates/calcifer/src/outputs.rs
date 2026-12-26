@@ -9,11 +9,11 @@
 //! is no export's: `bring` fetches it when something needs it; a local run's lands as any output does (cl-1046). `serve` answers
 //! `GET /v1/runs/{id}/outputs/{name}` from the exported file.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -75,10 +75,11 @@ pub(crate) struct Exports {
     runs: Mutex<HashMap<RunId, Arc<Notify>>>,
     /// Where a revision extends the one before it, by run, item id and revision.
     appended: Mutex<HashMap<(RunId, String, u64), u64>>,
-    /// Orders replacing a file and recording it against `serve` reading both.
-    placing: Mutex<()>,
+    /// The outputs whose saved file a later version takes the place of now: `serve` waits for these, and for no other.
+    replacing: Mutex<HashSet<Key>>,
+    replaced: Condvar,
     /// The bytes in place of each export in flight, by run, output and index, and its length.
-    moving: Mutex<HashMap<(RunId, String, u32), (Arc<AtomicU64>, u64)>>,
+    moving: Mutex<HashMap<Key, (Arc<AtomicU64>, u64)>>,
     /// Each run's result coming here, as its record says it: the bytes in place of its exports in flight over their last seconds.
     arriving: Mutex<HashMap<RunId, (String, std::collections::VecDeque<(Instant, u64)>)>>,
     /// Each machine's bytes a second into here, as its last exports of a MiB or more came (cl-921: a run's time left counts its results).
@@ -89,11 +90,30 @@ pub(crate) struct Exports {
     purged: Mutex<std::collections::HashSet<RunId>>,
 }
 
-#[cfg(test)]
+/// An output, by its run, name and index.
+type Key = (RunId, String, u32);
+
+/// As long as it lives, who reads this output's row and its file waits.
+struct Replacing<'a>(&'a Exports, Key);
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.replacing).remove(&self.1);
+        self.0.replaced.notify_all();
+    }
+}
+
 impl Exports {
-    /// Whether who serves a file could now.
-    pub(crate) fn serves(&self) -> bool {
-        self.placing.try_lock().is_ok()
+    fn replace(&self, key: Key) -> Replacing<'_> {
+        lock(&self.replacing).insert(key.clone());
+        Replacing(self, key)
+    }
+
+    /// `read` of `key`'s row and its file, while neither is replaced.
+    fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
+        let replacing = lock(&self.replacing);
+        let _none_begins = self.replaced.wait_while(replacing, |replacing| replacing.contains(key)).unwrap_or_else(|e| e.into_inner());
+        read()
     }
 }
 
@@ -875,8 +895,8 @@ impl Calcifer {
         let unplaced =
             |e: std::io::Error| Failure::Again(format!("couldn't save {}: {e}", dest.display()));
         let timings = {
-            let placing = lock(&self.exports.placing);
-            let lock_ms = began.elapsed().as_secs_f64() * 1000.0;
+            // The first time no row names a file of it yet, so nobody can read the wrong one.
+            let _replacing = item.exported_rev.map(|_| self.exports.replace((run.id.clone(), item.name.clone(), item.index)));
             let rename_began = Instant::now();
             if let Err(e) = std::fs::rename(staged, dest) {
                 // A directory is not replaced by a rename: the old one moves aside first.
@@ -923,12 +943,9 @@ impl Calcifer {
                 duration_ms: facts.lasts_ms(),
             });
             // Whichever way it came, linked, fetched or copied, a power loss could still take the file or its name. The row says that it's
-            // saved: nothing fetches it again then, and its machine drops its own. On a busy disk this takes long, so who serves files waits
-            // for it only if this one replaced another, which the row still names.
-            let placing = item.exported_rev.is_some().then_some(placing);
+            // saved: nothing fetches it again then, and its machine drops its own.
             // Refused, it's tried again, and the file stays: it may be an earlier take's of the same bytes.
             platform::durable::for_good(&kept).map_err(|e| Failure::Unstored(e.to_string()))?;
-            let _placing = placing.unwrap_or_else(|| lock(&self.exports.placing));
             let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
             if let Some(said) = unlisted {
                 export_warning(run, &said);
@@ -938,16 +955,15 @@ impl Calcifer {
             let publish_began = Instant::now();
             self.publish(&run.id, events);
             (
-                lock_ms,
                 rename_ms,
                 project_ms,
                 store_ms,
                 publish_began.elapsed().as_secs_f64() * 1000.0,
             )
         };
-        let (lock_ms, rename_ms, project_ms, store_ms, publish_ms) = timings;
+        let (rename_ms, project_ms, store_ms, publish_ms) = timings;
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
-            phase = "output_land", lock_ms, rename_ms, project_ms, store_ms, publish_ms,
+            phase = "output_land", rename_ms, project_ms, store_ms, publish_ms,
             elapsed_ms = began.elapsed().as_secs_f64() * 1000.0); }
         remove(&old);
         Ok(())
@@ -1007,10 +1023,9 @@ pub(crate) async fn serve(
     let readable = crate::project::vault::readable_token(&row.out_dir);
     let _open = api.calcifer.row_owner(&row)?;
     let number = api.calcifer.run_name(&row);
-    let (item, file, landed_folder) = {
-        // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
-        let store = api.calcifer.row_store(&row)?;
-        let _placing = lock(&api.calcifer.exports.placing);
+    // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
+    let store = api.calcifer.row_store(&row)?;
+    let (item, file, landed_folder) = api.calcifer.exports.settled(&(row.id.clone(), name.clone(), index), || {
         let item = store.output(row.id.as_str(), name, index)?;
         let item = item.ok_or_else(|| {
             let message = format!("Run {number} has no result {name} at index {index}.");
@@ -1024,8 +1039,9 @@ pub(crate) async fn serve(
             })?), None),
             _ => (None, None),
         };
-        (item, file, landed_folder)
-    };
+        Ok::<_, Refusal>((item, file, landed_folder))
+    })?;
+    drop(store);
     if let Some(dir) = landed_folder {
         return folder(&dir, member.as_deref(), &number, &name, &headers, pieces).await.map(|response| protect(response, readable));
     }
@@ -2311,5 +2327,29 @@ mod security_tests {
             .await
             .expect("multi-part bytes match SHA-256");
         assert_eq!(std::fs::read(&part2).unwrap(), combined);
+    }
+}
+
+#[cfg(test)]
+mod replacing_tests {
+    use super::*;
+
+    /// cl-1764: who reads an output waits as long as that one is replaced, and for no other.
+    #[test]
+    fn a_reader_waits_only_for_its_own_output() {
+        let exports = Exports::default();
+        let key = |index| (RunId::mint([7; 12]), "image".to_owned(), index);
+        let replacing = exports.replace(key(1));
+        assert!(exports.settled(&key(2), || true));
+        let (reads, read) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| exports.settled(&key(1), || reads.send(()).unwrap()));
+            assert!(read.recv_timeout(Duration::from_millis(200)).is_err(), "it was read while it's replaced");
+            // Others go on while one waits.
+            assert!(exports.settled(&key(2), || true));
+            drop(replacing);
+            read.recv_timeout(Duration::from_secs(20)).expect("nobody woke who waits for it");
+        });
+        assert!(lock(&exports.replacing).is_empty());
     }
 }

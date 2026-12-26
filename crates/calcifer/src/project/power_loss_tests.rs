@@ -14,7 +14,7 @@ use std::{
     io::ErrorKind::NotFound,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -68,7 +68,6 @@ struct Watched {
 }
 
 static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
-static CALCIFER: OnceLock<Arc<crate::Calcifer>> = OnceLock::new();
 
 fn salts(log: &Path) -> Vec<u8> {
     fs::read(log).unwrap_or_default().get(16..24).unwrap_or_default().to_vec()
@@ -107,7 +106,6 @@ fn flushed(log: &Path, sure: u64) {
         if salts(&beside(&copy.join(DATABASES[n]), "-wal")) == *of { *sure } else { 0 }
     }));
     if let Ok(file) = log.strip_prefix(&live) && sure == u64::MAX {
-        assert!(CALCIFER.get().unwrap().exports.serves(), "who serves a file waits for this one's flush");
         watched.whole.push((file.to_owned(), watched.moments.len()));
     } else if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
         let of = salts(log);
@@ -246,7 +244,6 @@ fn a_run_is_watched() {
         fs::create_dir_all(live.join("film")).unwrap();
         made_new(&build_test_api(&live), &live.join("film"), "Film", false).unwrap();
         let (api, mut events, film) = started(&live).await;
-        CALCIFER.set(api.calcifer.clone()).ok().unwrap();
         let told = |mark: fn(&mut Watched) -> &mut usize| {
             let mut held = WATCHED.lock().unwrap();
             let watched = held.as_mut().unwrap();
