@@ -657,8 +657,10 @@ pub mod ops {
 
             // A rewrite that can't be used is asked for once more, and told what counts. Another seed alone gave the same notes again.
             let mut unusable = None;
-            for system in [guide.to_owned(), format!("{guide}\n\n{ONCE_MORE}")] {
-                payload.insert("system".into(), Value::String(system));
+            for _ in 0..2 {
+                if let Some(AuthorError::InvalidOp { detail, .. }) = &unusable {
+                    payload.insert("system".into(), Value::String(format!("{guide}\n\n{ONCE_MORE} What was wrong: {detail}.")));
+                }
                 let env = ChildAskEnvelope {
                     envelope: true,
                     payload: Value::Object(payload.clone()),
@@ -761,7 +763,7 @@ mod tests {
             // An answer held to a schema is the one about the settings.
             let response = self.response.lock().unwrap();
             let settings = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"].get("schema").is_some());
-            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["system"].as_str().is_some_and(|system| system.ends_with(ONCE_MORE)));
+            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["system"].as_str().is_some_and(|system| system.contains(ONCE_MORE)));
             let body = if settings { &response["settings"] } else { response.get("again").filter(|_| again).unwrap_or(&response) }.to_string();
             Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
         }
@@ -1087,8 +1089,9 @@ mod tests {
         let (prompt, calls) = ask("A red moth rests on black velvet.");
         assert_eq!(prompt.unwrap(), "A red moth rests on black velvet.");
         let mut second = calls[1].payload.clone();
-        let system = second["payload"]["system"].as_str().unwrap().strip_suffix(ONCE_MORE).expect("told what counts").trim_end().to_owned();
-        second["payload"]["system"] = json!(system);
+        let (system, wrong) = second["payload"]["system"].as_str().unwrap().split_once(ONCE_MORE).expect("told what counts");
+        assert_eq!(wrong, " What was wrong: enhancer returned its notes on the way to a prompt.");
+        second["payload"]["system"] = json!(system.trim_end());
         assert_eq!((calls.len(), &second), (2, &calls[0].payload));
         assert_eq!(ask("A red moth.\nIt rests on velvet.\naspect_ratio: 9:16").0.unwrap(), "A red moth.\nIt rests on velvet.");
         let (prompt, calls) = ask(notes);
