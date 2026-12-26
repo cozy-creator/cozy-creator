@@ -514,6 +514,21 @@ enum Stop {
     Lost,
 }
 
+/// What a run says whose project's folder is gone for a moment.
+const FOLDER_AWAY: &str = "waiting for its project's files";
+
+impl Stop {
+    /// What `error` means for a run whose project's files it's about: a folder that's gone, if only for a moment, is waited for.
+    fn unopened(error: ::api::error::Error, origin: &str) -> Self {
+        let error = error.into_inner();
+        match error.code.as_str() {
+            "file_held" => Stop::Held(error.message),
+            private_io::MOVED_AWAY => Stop::Waiting(FOLDER_AWAY.into()),
+            _ => Stop::Refused(Reason { code: error.code, message: error.message, origin: origin.into(), ..Default::default() }),
+        }
+    }
+}
+
 impl From<LinkError> for Stop {
     fn from(e: LinkError) -> Self {
         match e {
@@ -722,7 +737,6 @@ impl Calcifer {
         let me = self.clone();
         self.start_driver(id.clone(), |wake| async move {
             let _driving = me.driving(&id);
-            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ me.ended_here(&id,Err(error)); me.driver_done(&id); return; } };
             if let Ok(Some(row))=me.with_run_store(id.as_str(),|store|store.run(id.as_str())) {
                 if row.state==State::Settled {me.driver_done(&id);return;}
                 if row.cancel_requested {me.ended_here(&id,Err(::api::error::Error::new(::api::error::Kind::Conflict,"canceled","canceled")));me.driver_done(&id);return;}
@@ -736,18 +750,44 @@ impl Calcifer {
                 }
             };
             let end = tokio::select! {
-                end = private_io::context(scope, work(Here { calcifer: me.clone(), id: id.clone() })) => end,
-                () = canceled => Err(::api::error::Error::new(::api::error::Kind::Conflict, "canceled", "canceled")),
+                // `canceled` alone hears the run's own wake.
+                end = async {
+                    Some(match me.scope_there(&id, &Notify::new()).await? {
+                        Ok(scope) => private_io::context(scope, work(Here { calcifer: me.clone(), id: id.clone() })).await,
+                        Err(error) => Err(error),
+                    })
+                } => end,
+                () = canceled => Some(Err(::api::error::Error::new(::api::error::Kind::Conflict, "canceled", "canceled"))),
             };
-            me.ended_here(&id, end);
+            let anew = end.is_some_and(|end| !me.settled_here(&id, end));
             me.driver_done(&id);
+            if anew { me.here_anew(id); }
         });
     }
 
     /// Settles Calcifer's own run `id` as its work ended: completed with its result, canceled, or failed with the refusal, which
-    /// its result keeps whole as `error`. One that failed with its project's folder gone is taken up where that opens next.
-    pub(crate) fn ended_here(&self, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) {
-        if end.is_err() && self.waits_for_folder(id) { return; }
+    /// its result keeps whole as `error`. One that failed with its project's folder gone is taken up where that opens next. If the folder
+    /// is back by now, only this run begins again, and what else goes on in the project does.
+    pub(crate) fn ended_here(self: &Arc<Self>, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) {
+        if !self.settled_here(id, end) { self.here_anew(id.clone()); }
+    }
+
+    /// Calcifer's own run `id` begins again after a pause, from its kept ask.
+    fn here_anew(self: &Arc<Self>, id: RunId) {
+        let me = self.clone();
+        self.start_driver(id.clone(), |wake| async move {
+            let _driving = me.driving(&id);
+            me.waiting(&id, FOLDER_AWAY.into());
+            Pause::default().wait(&wake, None).await;
+            me.driver_done(&id);
+            if let Some(api) = me.api() { hub::jobs::resume_run(api, id).await; }
+        });
+    }
+
+    /// `ended_here`. False: the folder was gone for a moment, and the run is to begin again.
+    fn settled_here(&self, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) -> bool {
+        if end.is_err() && self.waits_for_folder(id) { return true; }
+        if end.as_ref().is_err_and(|error| error.code == private_io::MOVED_AWAY) { return false; }
         let json = |value: &serde_json::Value| v1::Json::parse(value.to_string()).ok();
         let outcome = match end {
             Ok(result) => v1::Outcome { status: "succeeded".into(), result: json(&result), ..Default::default() },
@@ -766,6 +806,8 @@ impl Calcifer {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "its end is unrecorded: {e}"),
         }
+        lock(&self.live).remove(id);
+        true
     }
 
     /// Stops every driver where it stands, as if the process ended. Machines keep their runs.
@@ -1070,6 +1112,26 @@ impl Calcifer {
             let _admission=owner.store().map_err(|error|match error {StoreError::Locked(code)=>::api::error::Error::new(::api::error::Kind::Conflict,code,"The project is being updated right now. Try again in a moment."),error=>api::Refusal::from(Error::from(error)).0})?;
             private_io::scope_for_project(owner.project_id(),owner.root())
         }).transpose()
+    }
+
+    /// `run_scope`, asked again while the project's folder is gone for a moment. None: the project is let go, or the run has ended.
+    async fn scope_there(&self, id: &RunId, wake: &Notify) -> Option<Result<Option<private_io::Scope>, ::api::error::Error>> {
+        let mut pause = Pause::default();
+        loop {
+            if self.waits_for_folder(id) { return None; }
+            match self.run_scope(id.as_str()) {
+                Err(error) if error.code == private_io::MOVED_AWAY => self.waiting(id, FOLDER_AWAY.into()),
+                said => {
+                    self.not_waiting(id);
+                    return Some(said);
+                }
+            }
+            pause.wait(wake, None).await;
+            if self.active_run(id.as_str()).is_some_and(|run| run.state == State::Settled) {
+                lock(&self.live).remove(id);
+                return None;
+            }
+        }
     }
 
     /// A run by its owning journal, Calcifer's or an open project's; none for a locked project's or an unknown one.
@@ -2583,8 +2645,17 @@ impl Calcifer {
         let me = self.clone();
         self.start_driver(id.clone(), |wake| async move {
             let _driving = me.driving(&id);
-            if me.waits_for_folder(&id) { me.driver_done(&id); return; }
-            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let error=error.into_inner(); if !me.waits_for_folder(&id) { let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); } me.driver_done(&id); return; } };
+            let scope = match me.scope_there(&id, &wake).await {
+                Some(Ok(scope)) => scope,
+                said => {
+                    if let Some(Err(error)) = said && !me.waits_for_folder(&id) {
+                        let error = error.into_inner();
+                        let _ = me.fail(&id, Reason { code: error.code, message: error.message, ..Default::default() });
+                    }
+                    me.driver_done(&id);
+                    return;
+                }
+            };
             private_io::context(scope,async { me.recall(&id); me.follow_to_end(&id,&wake).await }).await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
@@ -3235,14 +3306,7 @@ impl Calcifer {
                 store::RunStore::Maintenance(_) => None,
             }
         };
-        let unopened = |error: ::api::error::Error| {
-            let error = error.into_inner();
-            match error.code.as_str() {
-                "file_held" => Stop::Held(error.message),
-                private_io::MOVED_AWAY => Stop::Waiting(error.message),
-                _ => Stop::Refused(Reason { code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default() }),
-            }
-        };
+        let unopened = |error| Stop::unopened(error, "project_execution");
         let mut placed: Option<crate::placement::Placed> = None;
         let private = match &project_scope {
             Some((id, root)) => {
@@ -3433,23 +3497,13 @@ impl Calcifer {
         mut carried: Vec<v1::CarriedObject>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
-        let own_scope = if machine == "local" { private_io::of_output(&run.out_dir).map_err(|error| {
-            let error = error.into_inner();
-            Stop::Refused(Reason {
-                code: error.code, message: error.message, origin: "private_storage".into(), ..Default::default()
-            })
-        })?.map(|scope| scope.storage.project_id) } else { None };
+        let own_scope = if machine == "local" { private_io::of_output(&run.out_dir).map_err(|error| Stop::unopened(error, "private_storage"))?.map(|scope| scope.storage.project_id) } else { None };
         for row in self.with_run_store(run.id.as_str(), |store| store.batched(run.id.as_str()))? {
             let own = row.id == run.id;
             if machine == "local" {
                 let candidate = match private_io::of_output(&row.out_dir) {
                     Ok(scope) => scope.map(|scope| scope.storage.project_id),
-                    Err(error) if own => {
-                        let error = error.into_inner();
-                        return Err(Stop::Refused(Reason {
-                            code: error.code, message: error.message, origin: "private_storage".into(), ..Default::default()
-                        }));
-                    }
+                    Err(error) if own => return Err(Stop::unopened(error, "private_storage")),
                     // A different project's unavailable view must neither spill into this
                     // batch nor prevent an unrelated authorized batch from progressing.
                     Err(_) => continue,
