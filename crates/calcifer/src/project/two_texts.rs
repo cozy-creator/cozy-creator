@@ -422,6 +422,8 @@ pub(in crate::project) fn with_lost(found: &Value, wanted: &Value, lost: &Lost) 
     match (found, wanted) {
         // An empty field stands against no text: the step brings back what it emptied.
         (Value::String(stands), Value::String(was)) if !stands.is_empty() && *stands == lost.stands && anew(stands, was) => lost.text.clone().into(),
+        // The first text of its field.
+        (Value::String(stands), Value::Null) if !stands.is_empty() && *stands == lost.stands => lost.text.clone().into(),
         (Value::Array(items), Value::Array(were)) if items.len() == were.len() => items.iter().zip(were).map(|(found, wanted)| with_lost(found, wanted, lost)).collect(),
         (Value::Object(fields), Value::Object(were)) => {
             were.iter().map(|(key, wanted)| (key.clone(), fields.get(key).map_or_else(|| wanted.clone(), |found| with_lost(found, wanted, lost)))).collect::<Map<_, _>>().into()
