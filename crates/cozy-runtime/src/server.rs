@@ -2053,7 +2053,6 @@ impl ExecutorSession {
             }
         }
         tracing::info!(
-            project = %project,
             stage_memo_dropped,
             prepared_dropped,
             llm_prefix_dropped,

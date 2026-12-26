@@ -936,8 +936,6 @@ impl InstallationRows {
                 Ok(body) => body,
                 Err(error) => {
                     tracing::warn!(
-                        actor = %actor,
-                        alias = %alias,
                         error = crate::private_io::kind(&error),
                         "skipping undecodable cached installation row"
                     );
@@ -1790,8 +1788,6 @@ impl Journal {
                 Err(error) if private_journal::lacks(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(
-                        actor = %record.actor,
-                        alias = %record.alias,
                         error = crate::private_io::kind(&error),
                         "overwriting undecodable cached installation row"
                     );
@@ -2117,7 +2113,6 @@ impl Journal {
                     Err(error) if private_journal::lacks(&error) => continue,
                     Err(error) => {
                         tracing::warn!(
-                            actor = %real,
                             position,
                             error = crate::private_io::kind(&error),
                             "skipping undecodable cached warm set row"
@@ -2143,9 +2138,6 @@ impl Journal {
                 Err(error) if private_journal::lacks(&error) => {}
                 Err(error) => {
                     tracing::warn!(
-                        actor = %actor,
-                        installation = %installation,
-                        preparation = %id,
                         error = crate::private_io::kind(&error),
                         "skipping undecodable cached preparation row"
                     );
@@ -2184,8 +2176,6 @@ impl Journal {
                 Err(error) if private_journal::lacks(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(
-                        actor = %record.actor,
-                        preparation = %record.id,
                         error = crate::private_io::kind(&error),
                         "overwriting undecodable cached preparation row"
                     );
@@ -2233,8 +2223,6 @@ impl Journal {
             Err(error) if private_journal::lacks(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(
-                    actor = %actor,
-                    owner = %owner,
                     error = crate::private_io::kind(&error),
                     "overwriting undecodable cached native output row"
                 );

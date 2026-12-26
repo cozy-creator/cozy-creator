@@ -733,8 +733,8 @@ impl Engine {
             let (backend, of) = (Arc::clone(&self.backend), project.clone());
             self.threads.add(Some(project), move || drop(backend.write_records_of(Some(Some(&of)), true)));
         }
-        for project in crate::private_io::wait_out(&self.projects(), || self.threads.done()) {
-            tracing::warn!(project, "its folder doesn't answer: what is yet to be recorded there isn't");
+        for _ in crate::private_io::wait_out(&self.projects(), || self.threads.done()) {
+            tracing::warn!("a project's folder doesn't answer: what is yet to be recorded there isn't");
         }
         self.backend.give_up_records();
     }
