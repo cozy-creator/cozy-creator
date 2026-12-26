@@ -1,9 +1,10 @@
-//! Real-GPU Shipped-Checkpoint & GGUF Interactive Chat / KV-Cache / MTP / Logits-Parity
+//! Real-GPU Shipped-Checkpoint Interactive Chat / KV-Cache / MTP / Logits-Parity
 //! Qualification Runner for `cr-445` (`strassen-model::native_llm` + `qwen-lm`).
 //!
-//! Exercises the real shipped TensorFS `.cozytensors` checkpoints (e.g. `qwen/qwen3.5-9b@0.2.2`,
+//! Exercises real shipped TensorFS `cozytensors/2` checkpoints (e.g. `qwen/qwen3.5-9b@0.2.2`,
 //! `dreamfast/qwen3-vl-4b-heretic-klein@0.2.2`, `llmfan46/qwen3.8-27b-...-mtp-preserved@0.1.1`)
-//! and standalone `.gguf` files (`/tmp/Qwen3.5-0.8B-Q8_0.gguf`, `/tmp/Qwen3-0.6B-Q8_0.gguf`):
+//! and local `.gguf` inputs (auto-imported into a temporary `cozytensors/2` store via
+//! `tensorfs-tools` since runtime raw-`.gguf` mounting is retired):
 //! - 16 GiB VRAM cap multi-turn interactive chat (`set_retain_pinned_within_budget(true)` +
 //!   `settle_request_keep_warm()`) verifying **0 weight reloads between turns**, measurable cold vs
 //!   warm reusable KV+GDN prefix-cache TTFT speedup, and exact greedy token parity vs cold oracle.
@@ -44,10 +45,8 @@ use strassen::prelude::{
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
 use strassen_model::author_host::build_engine_budget;
-use strassen_model::native_llm::{
-    MountedNativeLlm, mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
-};
-use tensorfs::store::{Checkpoint, ReadOnlyStore};
+use strassen_model::native_llm::{MountedNativeLlm, mount_cozytensors_llm_into_store};
+use tensorfs::store::{Checkpoint, ReadOnlyStore, StoreWriter};
 
 struct ThreadWake(std::thread::Thread);
 impl Wake for ThreadWake {
@@ -623,15 +622,87 @@ fn main() {
         (None, None)
     };
 
+    // Keep any temporary GGUF import store alive until `store` (holding `Arc<Checkpoint>`) drops.
+    let _temp_gguf_dir: Option<tempfile::TempDir>;
+    let _temp_gguf_writer: Option<StoreWriter>;
     let store = Arc::new(CheckpointWeightStore::new());
     let (mounted, source_label): (MountedNativeLlm, String) = if let Some(ref gguf) = args.gguf {
-        let m = mount_gguf_llm_into_store(&store, "llm", gguf, args.mmproj.as_deref(), false)
+        eprintln!(
+            "[cr445-shipped-qual] Importing '{}' into temporary cozytensors/2 store via \
+             tensorfs-tools (runtime raw-.gguf mounting is retired; for large checkpoints \
+             pre-import with `tfs import` and pass --tensorfs-store <dir> --checkpoint <spec>)",
+            gguf.display()
+        );
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| {
+            eprintln!("create temporary import directory failed: {e}");
+            std::process::exit(1);
+        });
+        let store_dir = tmp.path().join("store");
+        let scratch_dir = tmp.path().join("tmp");
+        std::fs::create_dir_all(&scratch_dir).unwrap_or_else(|e| {
+            eprintln!("create temporary import scratch directory failed: {e}");
+            std::process::exit(1);
+        });
+        let mut writer = StoreWriter::open_exclusive(&store_dir).unwrap_or_else(|e| {
+            eprintln!("StoreWriter::open_exclusive failed: {e}");
+            std::process::exit(1);
+        });
+        writer
+            .complete_reconciliation(&Default::default(), &Default::default())
             .unwrap_or_else(|e| {
-                eprintln!("mount_gguf_llm_into_store failed: {e}");
+                eprintln!("StoreWriter::complete_reconciliation failed: {e}");
                 std::process::exit(1);
             });
-        (m, gguf.display().to_string())
+        let tfs_store = writer.store().clone();
+        let mut sources = vec![gguf.display().to_string()];
+        if let Some(ref mp) = args.mmproj {
+            sources.push(mp.display().to_string());
+        }
+        let req = tensorfs_tools::import::Request {
+            sources: &sources,
+            converter: None,
+            source_variant: None,
+            trained_on: None,
+            to_run: None,
+            archs: &Default::default(),
+            access: &tensorfs_tools::import::Access::default(),
+            tmp: &scratch_dir,
+            progress: &|_, _, _| {},
+            stop: None,
+        };
+        let (header, _) =
+            tensorfs_tools::import::into_store(&tfs_store, &req, None).unwrap_or_else(|e| {
+                eprintln!(
+                    "tensorfs-tools import of '{}' failed: {e}\n\
+                     Hint: pre-import with `tfs import <file.gguf> ...` and run with \
+                     --tensorfs-store <dir> --checkpoint <spec>",
+                    gguf.display()
+                );
+                std::process::exit(1);
+            });
+        let ck = Arc::new(tfs_store.checkpoint(&header).unwrap_or_else(|e| {
+            eprintln!("open imported cozytensors/2 checkpoint failed: {e}");
+            std::process::exit(1);
+        }));
+        let m = mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false).unwrap_or_else(
+            |e| {
+                eprintln!("mount_cozytensors_llm_into_store failed: {e}");
+                std::process::exit(1);
+            },
+        );
+        _temp_gguf_dir = Some(tmp);
+        _temp_gguf_writer = Some(writer);
+        (
+            m,
+            format!(
+                "{} (imported cozytensors/2 sha256={})",
+                gguf.display(),
+                header.sha256
+            ),
+        )
     } else {
+        _temp_gguf_dir = None;
+        _temp_gguf_writer = None;
         let tfs = ReadOnlyStore::open(args.tensorfs_store.as_ref().unwrap()).unwrap_or_else(|e| {
             eprintln!("ReadOnlyStore::open failed: {e}");
             std::process::exit(1);

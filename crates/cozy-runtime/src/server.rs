@@ -2661,7 +2661,8 @@ impl ExecutorSession {
         let mut slots = BTreeMap::new();
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut primary_slot_name: Option<String> = None;
-        let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
+        let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
+            None;
         let mut text_encoder_weights_fingerprint: Option<String> = None;
         let mut text_encoder_model_name: Option<String> = None;
         let mut text_encoder_explicit = false;
@@ -2695,7 +2696,7 @@ impl ExecutorSession {
                 || slot_lower == "llm"
                 || slot_lower == "clip"
                 || slot_lower.ends_with(".text_encoder");
-            if !binding.snapshot.is_empty() {
+            if !binding.snapshot.is_empty() || binding.view.is_some() {
                 let te_candidate = if ck.header().component("text_encoder").is_some() {
                     Some("text_encoder".to_owned())
                 } else if is_explicit_text_encoder_slot {
@@ -2718,12 +2719,18 @@ impl ExecutorSession {
                             .component(&comp_name)
                             .filter(|c| !c.tensors.is_empty())
                             .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
+                        let snapshot_path = if !binding.snapshot.is_empty() {
+                            PathBuf::from(&binding.snapshot)
+                        } else {
+                            PathBuf::from(format!("sha256:{}", ck.id().sha256))
+                        };
                         text_encoder_binding = Some((
-                            PathBuf::from(&binding.snapshot),
+                            snapshot_path,
                             store_path
                                 .clone()
                                 .or_else(|| self.config.store_root().map(Path::to_path_buf)),
                             comp_name,
+                            Arc::clone(&ck),
                         ));
                         text_encoder_model_name = if !binding.model.trim().is_empty() {
                             Some(binding.model.clone())
@@ -2977,10 +2984,11 @@ impl ExecutorSession {
             };
         let llm_te = if uses_llm_te {
             let binding = text_encoder_binding
-                .map(|(snapshot, store, component)| TeBinding {
+                .map(|(snapshot, store, component, checkpoint)| TeBinding {
                     snapshot,
                     store,
                     component: Some(component),
+                    checkpoint: Some(checkpoint),
                     weights_fingerprint: text_encoder_weights_fingerprint,
                     model_name: text_encoder_model_name,
                     stage_memo: crate::stage_memo::StageMemoHandle(None),

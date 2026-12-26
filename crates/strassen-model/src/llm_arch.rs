@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::Value as Json;
 use strassen::Result;
-use strassen::author::{CheckpointWeightStore, GgufMetadata};
+use strassen::author::CheckpointWeightStore;
 use strassen::prelude::{Lm, Reasoning};
 use strassen::tokenizer::Tokenizer;
 use tensorfs::format::Component as CozyComponent;
@@ -61,18 +61,8 @@ impl std::fmt::Debug for MountedLlmRuntime {
     }
 }
 
-/// Normalize an HF `architectures[]` / `model_type` or GGUF `general.architecture` tag to compact
-/// ASCII lowercase alphanumerics for consistent matching across [`LlmArchSpec`] implementations.
-pub fn compact_arch_tag(raw: &str) -> String {
-    raw.trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect()
-}
-
-/// Extract ordered candidate architecture tags from a HuggingFace `config.json` or flattened GGUF
-/// KV JSON document (`general.architecture`, `architectures[]`, `model_type`, `text_config.model_type`).
+/// Extract ordered candidate architecture tags from a HuggingFace `config.json` document
+/// (`architectures[]`, `model_type`, `text_config.model_type`).
 pub fn config_arch_tags(root: &Json) -> Vec<&str> {
     let mut tags = Vec::new();
     if let Some(arch) = root.get("general.architecture").and_then(Json::as_str) {
@@ -128,16 +118,6 @@ pub struct CozytensorsConfigCtx<'a> {
     pub component: &'a CozyComponent,
     pub raw_config: &'a Json,
     pub sibling_mmproj_json: Option<&'a Json>,
-    pub tokenizer: &'a Tokenizer,
-}
-
-/// Read-only context passed to [`LlmArchSpec::parse_gguf_config`] at checkpoint mount time.
-pub struct GgufConfigCtx<'a> {
-    pub store: &'a CheckpointWeightStore,
-    pub slot: &'a str,
-    pub meta: &'a GgufMetadata,
-    pub mmproj_meta: Option<&'a GgufMetadata>,
-    pub sibling_config_json: Option<&'a [u8]>,
     pub tokenizer: &'a Tokenizer,
 }
 
@@ -203,10 +183,6 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Its architecture as a `cozytensors/2` component names it (`"cozy.qwen3.lm/1"`).
     fn arch(&self) -> &'static str;
 
-    /// Return `true` if a raw HF `architectures[]` / `model_type` or GGUF `general.architecture`
-    /// tag identifies this architecture.
-    fn matches_tag(&self, raw_tag: &str) -> bool;
-
     /// Linked pure-math Strassen language model definition (`&'static Lm`).
     fn model(&self) -> &'static Lm;
 
@@ -235,13 +211,9 @@ pub trait LlmArchSpec: Send + Sync + 'static {
         None
     }
 
-    /// Parse a TensorFS `.cozytensors` checkpoint's config (+ optional sibling vision component
+    /// Parse a TensorFS `cozytensors/2` checkpoint's config (+ optional sibling vision component
     /// metadata) into serialized slot config JSON + generic [`MountedArchFacts`].
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig>;
-
-    /// Parse a standalone `.gguf` (+ optional sibling `mmproj*.gguf`) into serialized slot config
-    /// JSON + generic [`MountedArchFacts`].
-    fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig>;
 
     /// Clamp a serialized slot config JSON to `depth` retained layers (`1..=retained_layers`) for
     /// early-exit text encoding.
@@ -382,24 +354,6 @@ impl LlmArchRegistry {
         self.archs.iter().copied().find(|spec| spec.arch() == arch)
     }
 
-    /// Match a raw HF `architectures[]` / `model_type` or GGUF `general.architecture` tag.
-    pub fn match_tag(&self, raw_tag: &str) -> Option<&'static dyn LlmArchSpec> {
-        self.archs
-            .iter()
-            .copied()
-            .find(|spec| spec.matches_tag(raw_tag))
-    }
-
-    /// Match a parsed HF `config.json` or flattened GGUF KV JSON document.
-    pub fn match_config_json(&self, root: &Json) -> Option<&'static dyn LlmArchSpec> {
-        // Never reinterpret an unsupported primary architecture as its nested text model.
-        // A MoE or multimodal checkpoint may also advertise the dense base model.
-        let tag = config_arch_tags(root)
-            .into_iter()
-            .find(|tag| !tag.trim().is_empty())?;
-        self.match_tag(tag)
-    }
-
     /// Invoke registered [`CheckpointPromptAssetLoader`]s in registration order (zero weight I/O).
     pub fn load_prompt_formatter(
         &self,
@@ -454,16 +408,6 @@ pub fn with_global_llm_arch_registry<R>(f: impl FnOnce(&LlmArchRegistry) -> R) -
 /// Look up a registered [`LlmArchSpec`] in the process-wide default registry by canonical ID.
 pub fn global_llm_arch_by_id(id: &str) -> Option<&'static dyn LlmArchSpec> {
     with_global_llm_arch_registry(|reg| reg.by_id(id))
-}
-
-/// Match a raw HF/GGUF architecture tag against the process-wide default registry.
-pub fn global_llm_arch_for_tag(raw_tag: &str) -> Option<&'static dyn LlmArchSpec> {
-    with_global_llm_arch_registry(|reg| reg.match_tag(raw_tag))
-}
-
-/// Match a parsed HF/GGUF config JSON document against the process-wide default registry.
-pub fn global_llm_arch_for_config(root: &Json) -> Option<&'static dyn LlmArchSpec> {
-    with_global_llm_arch_registry(|reg| reg.match_config_json(root))
 }
 
 /// Extract standard EOS token IDs from an HF config JSON + tokenizer (shared helper for
@@ -541,10 +485,6 @@ mod tests {
             "test.fake_lm/1"
         }
 
-        fn matches_tag(&self, raw_tag: &str) -> bool {
-            compact_arch_tag(raw_tag) == "fakelm"
-        }
-
         fn model(&self) -> &'static Lm {
             &DUMMY_MODEL
         }
@@ -572,41 +512,21 @@ mod tests {
                 },
             })
         }
-
-        fn parse_gguf_config(&self, _ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-            Ok(ParsedLlmConfig {
-                config_json: json!({ "layers": 2 }),
-                facts: MountedArchFacts {
-                    declared_layers: 2,
-                    retained_layers: 2,
-                    hidden_size: 16,
-                    kv_heads: 2,
-                    vocab_size: 32,
-                    has_vision: false,
-                    video_sample_fps: self.default_video_sample_fps(),
-                    eos_token_ids: vec![1],
-                    has_mtp_draft: false,
-                },
-            })
-        }
     }
 
     static FAKE_ARCH: FakeArchSpec = FakeArchSpec;
 
     #[test]
-    fn registry_deduplicates_matches_tags_and_resolves_reasoning() {
+    fn registry_deduplicates_resolves_by_id_and_arch_and_resolves_reasoning() {
         let mut reg = LlmArchRegistry::new();
         reg.register(&FAKE_ARCH);
         reg.register(&FAKE_ARCH);
         assert_eq!(reg.len(), 1);
         assert!(reg.by_id("fake_lm").is_some());
-        assert!(reg.match_tag("Fake_LM").is_some());
-        assert!(reg.match_tag("unknown_arch").is_none());
-        let cfg = json!({ "architectures": ["Fake_LM"] });
-        assert_eq!(
-            reg.match_config_json(&cfg).map(LlmArchSpec::id),
-            Some("fake_lm")
-        );
+        assert!(reg.by_id("unknown_lm").is_none());
+        assert_eq!(reg.by_arch("test.fake_lm/1").map(LlmArchSpec::id), Some("fake_lm"));
+        assert!(reg.by_arch("test.unknown_lm/1").is_none());
+        assert!(FAKE_ARCH.weight_key_map().is_none());
         assert_eq!(FAKE_ARCH.resolve_reasoning(false, None), Reasoning::Off);
         assert_eq!(FAKE_ARCH.resolve_reasoning(true, None), Reasoning::On);
         assert_eq!(
@@ -630,14 +550,5 @@ mod tests {
                 presence_penalty: 0.0,
             }
         );
-    }
-
-    #[test]
-    fn unregistered_primary_cannot_fall_through_to_a_registered_backbone() {
-        let mut reg = LlmArchRegistry::new();
-        reg.register(&FAKE_ARCH);
-        let cfg = json!({"architectures": ["UnknownExperts"], "model_type": "fake_lm"});
-        assert!(reg.match_config_json(&cfg).is_none());
-        assert!(FAKE_ARCH.weight_key_map().is_none());
     }
 }
