@@ -550,6 +550,27 @@ pub enum H3Quality {
     Full,
 }
 
+/// Non-destructive layered VFX video compositing mode (`xs-293` Phase 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum VideoCompositeMode {
+    #[default]
+    #[cozy(
+        label = "Off",
+        description = "Deliver the generated video directly without layered source-plate compositing"
+    )]
+    Off,
+    #[cozy(
+        label = "Auto",
+        description = "Composite localized edits over the untouched native-resolution source plate and automatically bypass on global edits, relights, or framing changes"
+    )]
+    Auto,
+    #[cozy(
+        label = "On",
+        description = "Always composite the boundary-color-matched edit over the untouched native-resolution source plate"
+    )]
+    On,
+}
+
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "edit",
@@ -579,6 +600,12 @@ pub struct EditInput {
     pub turbo: bool,
     #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
+    #[cozy(
+        choice,
+        default,
+        extra_json = "{\"label\":\"Composite\",\"description\":\"Non-destructive layered VFX compositing against the untouched native-resolution source plate (`off`, `auto`, or `on`)\"}"
+    )]
+    pub composite: VideoCompositeMode,
     pub seed: Option<u64>,
 }
 

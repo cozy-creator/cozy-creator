@@ -840,6 +840,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
     duration_s: float | None
     turbo: bool
     quality: Literal["fast", "standard", "full"]
+    composite: Literal["off", "auto", "on"]
     seed: int | None
 
 
