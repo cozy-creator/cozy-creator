@@ -79,6 +79,11 @@ describe("cl-1690: what a box says it will send", () => {
   it("leaves what a person set, a default picked on purpose too", () => {
     assert.deepEqual(said(box({ duration_s: 15, generate_audio: false })), ["15 s (person)", "16:9 (rewriter)", "Hear source audio: off (words)", "Generate audio: off (person)"])
   })
+  it("a length given back to Auto is read anew, where the rewriter wasn't asked about it", () => {
+    const enhanced = { [H3.id]: { ...REWRITE, chosen: { generate_audio: { value: false, said: "silent" } }, unasked: ["duration_s"] } }
+    assert.deepEqual(said(box({ enhanced, duration_s: 8 })), ["8 s (person)", "Hear source audio: off (default)", "Generate audio: off (words)"])
+    assert.equal(chosenOf(box({ enhanced, duration_s: null })), undefined)
+  })
   it("a rewrite for a silent shot says nothing once sound is set by hand", () => {
     assert.deepEqual(said(box({ generate_audio: true })), ["5 s (default)", "Hear source audio: off (default)", "Generate audio: on (person)"])
   })

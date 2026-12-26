@@ -75,6 +75,8 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// The settings it chose of those nobody had set, by field.
     pub chosen: BTreeMap<String, Chosen>,
+    /// The settings that were set by hand when it was written, so it wasn't asked about them.
+    pub unasked: BTreeSet<String>,
 }
 
 impl EnhancedPrompt {
@@ -90,11 +92,13 @@ impl EnhancedPrompt {
         self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
     }
 
-    /// Whether its words still go with `fields`: nobody has since set another value for what it chose. Words for a silent shot don't fit
-    /// one with sound.
+    /// Whether it still goes with `fields`: nobody has since set another value for what it chose, as words for a silent shot don't fit
+    /// one with sound, and nothing it wasn't asked about is unset now, as that has to be read from the prompt.
     pub(crate) fn fits(&self, fields: &Map<String, Value>) -> bool {
+        // `duration` is another name of `duration_s`.
+        let set = |name: &str| [name, name.trim_end_matches("_s")].into_iter().find_map(|name| fields.get(name).filter(|value| !value.is_null()));
         let same = |set: &Value, chosen: &Value| set == chosen || set.as_f64().zip(chosen.as_f64()).is_some_and(|(set, chosen)| set == chosen);
-        self.chosen.iter().all(|(name, chosen)| fields.get(name).is_none_or(|set| set.is_null() || same(set, &chosen.value)))
+        self.chosen.iter().all(|(name, chosen)| set(name).is_none_or(|set| same(set, &chosen.value))) && self.unasked.iter().all(|name| set(name).is_some())
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -128,6 +132,9 @@ impl EnhancedPrompt {
         }
         if !self.chosen.is_empty() {
             map.insert("chosen".to_owned(), json!(self.chosen));
+        }
+        if !self.unasked.is_empty() {
+            map.insert("unasked".to_owned(), json!(self.unasked));
         }
         Value::Object(map)
     }
@@ -233,6 +240,7 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
                 },
                 "chosen" => ep.chosen = serde_json::from_value(v.clone()).unwrap_or_default(),
+                "unasked" => ep.unasked = serde_json::from_value(v.clone()).unwrap_or_default(),
                 // What another build stored: `beats` and `manual` once, or a newer one's. It's dropped, and the project opens.
                 _ => {}
             }
@@ -2490,7 +2498,11 @@ mod tests {
         let fits = |fields: Value| rewrite.fits(fields.as_object().unwrap());
         assert!(fits(json!({"prompt": "…", "duration_s": null, "seed": 7})));
         assert!(fits(json!({"duration_s": 15.0, "generate_audio": false})), "taken by hand as it was read");
-        assert!(!fits(json!({"duration_s": 8})) && !fits(json!({"generate_audio": true})));
+        assert!(!fits(json!({"duration_s": 8})) && !fits(json!({"duration": 8})) && !fits(json!({"generate_audio": true})));
+        // Written while the length was set by hand, which is then given back to Auto: "15 second" has to be read.
+        let unasked = EnhancedPrompt { unasked: BTreeSet::from(["duration_s".into()]), ..Default::default() };
+        assert!(unasked.fits(json!({"duration_s": 8}).as_object().unwrap()) && unasked.fits(json!({"duration_s": 9}).as_object().unwrap()));
+        assert!(!unasked.fits(json!({"duration_s": null}).as_object().unwrap()) && !unasked.fits(&Map::new()));
     }
 
     #[test]

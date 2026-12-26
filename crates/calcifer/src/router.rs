@@ -1285,6 +1285,10 @@ pub(crate) fn validate_and_finalize_plan(
             // User explicitly set this parameter on the node — never override it.
             continue;
         }
+        if full_fields_by_name.get(target_key).is_some_and(|field| field.inferable) {
+            // Its rewriter reads it from the prompt, by the one rule for that (`InferableParamSpec::settle`).
+            continue;
+        }
         if is_whitelisted_param(target_key, chosen)
             && let Some(clean) = sanitize_param_value(
                 v,

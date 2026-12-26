@@ -216,21 +216,38 @@ fn stands_in(said: &str, written: &str) -> bool {
     !said.is_empty() && written.match_indices(&said).any(|(at, _)| whole(at))
 }
 
+/// Whether a number of `said` is `value`, where it has any in digits: "5 second" isn't 15.
+fn agrees(said: &str, value: f64) -> bool {
+    let mut numbers = said.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|part| part.trim_matches('.').parse::<f64>().ok()).peekable();
+    numbers.peek().is_none() || numbers.any(|number| number == value)
+}
+
+/// What a person asked a call for, as far as it decides what may be set without their words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub prompt: String,
+    /// It edits a picture or a video, which keeps its format.
+    #[serde(default)]
+    pub edits: bool,
+}
+
 impl InferableParamSpec {
-    /// `value` as a rewriter may set it on a call whose prompt a person wrote as `written`, reading it from their words `said`.
-    /// None: the default stays. Only words that stand in the prompt turn a switch, take a number above its default (it costs more the
-    /// higher it is) or one without a default, or make a picture of under 2 megapixels, unless its model makes no larger one.
-    pub fn settle(&self, value: &Value, said: &str, written: &str) -> Option<Chosen> {
+    /// `value` as a rewriter may set it on a call that a person asked for with `written`, reading it from their words `said`. None: the default
+    /// stays. Only words that stand in the prompt turn a switch, take a number above its default (it costs more the higher it is) or one
+    /// without a default, give what's edited another format, or make a picture of under 2 megapixels, unless its model makes no larger one.
+    pub fn settle(&self, value: &Value, said: &str, written: &Written) -> Option<Chosen> {
         let value = sanitize_param_value(value, self)?;
-        if stands_in(said, written) {
+        let megapixels = self.name == "megapixels";
+        // A poster's megapixels are nobody's words, a length is.
+        let names_it = megapixels || value.as_f64().is_none_or(|value| agrees(said, value));
+        if stands_in(said, &written.prompt) && names_it {
             return Some(Chosen { value, said: said.trim().to_owned() });
         }
         let default = self.default.as_ref();
-        if value.is_boolean() || default == Some(&value) {
+        if value.is_boolean() || default == Some(&value) || (written.edits && self.ty == "aspect_ratio") {
             return None;
         }
         if let Some(number) = value.as_f64() {
-            let megapixels = self.name == "megapixels";
             let usual = default.and_then(Value::as_f64).or(megapixels.then_some(USUAL_MEGAPIXELS))?;
             let least = if megapixels { LEAST_MEGAPIXELS.min(self.max.unwrap_or(LEAST_MEGAPIXELS)) } else { f64::NEG_INFINITY };
             if number >= usual || number < least {
@@ -357,6 +374,12 @@ pub fn is_param_locked(
         return field.aliases().any(|alias| explicit_fields.contains(alias));
     }
     false
+}
+
+/// The inferable fields of `callable` that a person has set, which a rewriter isn't asked about.
+pub fn set_by_hand(callable: &Callable, explicit_fields: &BTreeSet<String>) -> BTreeSet<String> {
+    let inferable = callable.request.fields.iter().filter(|field| field.is_inferable());
+    inferable.filter(|field| is_param_locked(callable, &field.name, explicit_fields)).map(|field| field.name.clone()).collect()
 }
 
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
@@ -859,7 +882,8 @@ mod tests {
         };
         // A number as a number, whichever way JSON writes it.
         let settle = |spec: &InferableParamSpec, value: Value, said: &str, written: &str| {
-            spec.settle(&value, said, written).map(|chosen| (chosen.value.as_f64().map_or(chosen.value, |number| json!(number)), chosen.said))
+            let written = Written { prompt: written.into(), edits: false };
+            spec.settle(&value, said, &written).map(|chosen| (chosen.value.as_f64().map_or(chosen.value, |number| json!(number)), chosen.said))
         };
         let length = spec("minimax-h3", "generate", "duration_s");
         let shot = "A silent 15 Second shot of a lighthouse";
@@ -867,7 +891,8 @@ mod tests {
         assert_eq!(settle(&length, json!(15), "fünfzehn  Sekunden", "ein Leuchtturm, fünfzehn Sekunden lang").unwrap().0, json!(15.0));
         assert_eq!(settle(&length, json!(10), "10秒", "灯塔的10秒镜头").unwrap().0, json!(10.0));
         // Words that aren't there, no words, and part of another word or number.
-        for (said, written) in [("a long shot", shot), ("", shot), ("5 s", "15 shots of a lighthouse"), ("ten", "often a lighthouse")] {
+        // Nor words for another length.
+        for (said, written) in [("a long shot", shot), ("", shot), ("5 s", "15 shots of a lighthouse"), ("ten", "often a lighthouse"), ("5 second", "A 5 second shot")] {
             assert_eq!(settle(&length, json!(15), said, written), None, "{said:?} in {written:?}");
         }
         // The default isn't a choice, and nothing goes past what the model makes.
@@ -894,6 +919,9 @@ mod tests {
         let ratio = spec("qwen-image-2", "image", "aspect_ratio");
         assert_eq!(settle(&ratio, json!("16:9"), "", "a lake at dawn"), Some((json!("16:9"), String::new())));
         assert_eq!(settle(&ratio, json!("16:9"), "wide", "a lake at dawn"), Some((json!("16:9"), String::new())));
+        // What's edited keeps its format, unless the words say otherwise.
+        let edit = |said: &str| ratio.settle(&json!("16:9"), said, &Written { prompt: "Turn <image1> into a wide frame".into(), edits: true }).map(|chosen| chosen.said);
+        assert_eq!((edit(""), edit("cinematic"), edit("wide")), (None, None, Some("wide".into())));
     }
 
     #[test]

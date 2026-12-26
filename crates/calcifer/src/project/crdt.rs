@@ -2639,7 +2639,8 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
         fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
         routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
-        settings: raw.get("settings").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
+        // Another build may hold them in another shape, and the project opens all the same.
+        settings: raw.get("settings").and_then(|held| decode(held).ok()).unwrap_or_default(),
         failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
     })
 }

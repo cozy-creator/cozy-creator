@@ -24,7 +24,7 @@ use ::api::{
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
     param_inference::{
-        Chosen, InferableParamSpec, collect_explicit_fields, collect_inferable_params,
+        Chosen, InferableParamSpec, Written, collect_explicit_fields, collect_inferable_params, set_by_hand,
     },
 };
 use futures_util::{
@@ -55,6 +55,8 @@ pub(crate) struct EnhancedResult {
     pub timing_ms: u64,
     /// The settings it chose of those nobody had set.
     pub chosen: BTreeMap<String, Chosen>,
+    /// The settings that were set by hand, so it wasn't asked about them.
+    pub unasked: BTreeSet<String>,
 }
 
 impl EnhancedResult {
@@ -71,6 +73,7 @@ impl EnhancedResult {
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
             chosen: self.chosen.clone(),
+            unasked: self.unasked.clone(),
         }
     }
 }
@@ -182,6 +185,17 @@ pub(crate) struct Rewriting {
     /// validating returned `reply.params`, `xs-291`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inferable_params: Vec<InferableParamSpec>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unasked: BTreeSet<String>,
+}
+
+/// What a rewriter was asked about the settings of a call.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Asked {
+    pub unset: Vec<InferableParamSpec>,
+    /// Set by hand, so not asked about.
+    pub unasked: BTreeSet<String>,
+    pub written: Written,
 }
 
 /// Where a rewrite's run goes, and who waits for it.
@@ -302,8 +316,7 @@ impl EnhancerService {
             cache_key,
             mode,
             fallback_label,
-            Vec::new(),
-            String::new(),
+            Asked::default(),
             force,
             hard_fail,
             run_enhancer,
@@ -311,16 +324,14 @@ impl EnhancerService {
         .await
     }
 
-    /// Memoized + in-flight coalesced execution core. Of the settings in `unset`, it keeps those that may be chosen for a prompt a
-    /// person wrote as `written`.
+    /// Memoized + in-flight coalesced execution core. It keeps the settings that may be chosen for what was `asked`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with_params<F, Fut>(
         &self,
         cache_key: String,
         mode: &EnhancerMode,
         fallback_label: String,
-        unset: Vec<InferableParamSpec>,
-        written: String,
+        asked: Asked,
         force: bool,
         hard_fail: bool,
         run_enhancer: F,
@@ -357,8 +368,7 @@ impl EnhancerService {
                         cache_key.clone(),
                         mode.clone(),
                         fallback_label,
-                        unset,
-                        written,
+                        asked,
                         run_enhancer(),
                     );
                     in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
@@ -381,8 +391,7 @@ impl EnhancerService {
         key: String,
         mode: EnhancerMode,
         fallback_label: String,
-        unset: Vec<InferableParamSpec>,
-        written: String,
+        asked: Asked,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key);
@@ -424,8 +433,8 @@ impl EnhancerService {
             };
             let chosen = (reply.params.iter())
                 .filter_map(|(name, chosen)| {
-                    let spec = unset.iter().find(|spec| spec.name == *name)?;
-                    Some((name.clone(), spec.settle(&chosen.value, &chosen.said, &written)?))
+                    let spec = asked.unset.iter().find(|spec| spec.name == *name)?;
+                    Some((name.clone(), spec.settle(&chosen.value, &chosen.said, &asked.written)?))
                 })
                 .collect();
             let done = EnhancedResult {
@@ -436,6 +445,7 @@ impl EnhancerService {
                 reused: false,
                 timing_ms,
                 chosen,
+                unasked: asked.unasked,
             };
             service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
             Ok(done)
@@ -468,10 +478,12 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
+        let Rewriting { target, input, cache_key, mode, label, inferable_params, unasked } = rewriting;
         let api = api.clone();
-        let written = input.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
-        self.enhance_with_params(cache_key, &mode, label, inferable_params, written, force, hard_fail, || async move {
+        let edits = input.get("media").and_then(Value::as_array).into_iter().flatten().any(|media| media["role"] == "edit");
+        let written = Written { prompt: input.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned(), edits };
+        let asked = Asked { unset: inferable_params, unasked, written };
+        self.enhance_with_params(cache_key, &mode, label, asked, force, hard_fail, || async move {
             EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
         })
         .await
@@ -574,6 +586,7 @@ impl PromptFor<'_> {
             mode,
             label,
             inferable_params,
+            unasked: set_by_hand(self.callable, explicit_fields),
         })
     }
 }
@@ -1860,11 +1873,14 @@ mod tests {
         let set = rewriting(json!({"prompt": written, "duration_s": 5.0, "aspect_ratio": "1:1", "hear_source_audio": false, "generate_audio": true}));
         assert!(names(&set).is_empty() && !set.input.contains_key("inferable_params"));
         assert_ne!(unset.cache_key, set.cache_key);
+        // It says what it wasn't asked: given back to Auto, that has to be read from the words.
+        assert!(unset.unasked.is_empty());
+        assert_eq!(rewriting(json!({"prompt": written, "duration": 8.0})).unasked, BTreeSet::from(["duration_s".to_owned()]));
 
         let chosen = async |params: Value| {
             let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": "[Shot 1] A lighthouse.", "params": params})).unwrap();
-            let asked = unset.inferable_params.clone();
-            let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), asked, written.into(), false, false, || async { Ok(reply) }).await;
+            let asked = Asked { unset: unset.inferable_params.clone(), written: Written { prompt: written.into(), edits: false }, ..Default::default() };
+            let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), asked, false, false, || async { Ok(reply) }).await;
             let Ok(EnhanceOutcome::Enhanced(rewrite)) = outcome else { panic!("{outcome:?}") };
             serde_json::to_value(rewrite.chosen).unwrap()
         };

@@ -34,6 +34,8 @@ export interface Setting {
 interface Rewrite {
   basis?: string
   chosen?: Record<string, ChosenSetting>
+  /** Set by hand when it was written, so the rewriter wasn't asked about them. */
+  unasked?: string[]
 }
 
 /** Whether the saved prompt is what's typed: until it is, a rewrite of it says nothing about the words now. */
@@ -47,10 +49,11 @@ export function chosenOf(view: NodeRecord): Rewrite["chosen"] | undefined {
   const basis = view.asset?.basis
   const held = basis ? Object.values((valueIn(view, "enhanced") ?? {}) as Record<string, Rewrite>).find((rewrite) => rewrite.basis === basis) : undefined
   if (!held) return undefined
-  // Set by hand to something else since: its words were written for the other, and a render asks for new ones.
+  // Set by hand to something else since, or given back to Auto: a render asks for new words, and so does the page (`EnhancedPrompt::fits`).
   const set = (name: string) => valueIn(view, name)
   const chosen = held.chosen ?? {}
-  return Object.entries(chosen).every(([name, { value }]) => empty(set(name)) || set(name) === value) ? chosen : undefined
+  const fits = Object.entries(chosen).every(([name, { value }]) => empty(set(name)) || set(name) === value) && (held.unasked ?? []).every((name) => !empty(set(name)))
+  return fits ? chosen : undefined
 }
 
 export function settingsOf(view: NodeRecord, tools: Map<string, Tool>): Setting[] {
