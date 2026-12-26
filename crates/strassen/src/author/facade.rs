@@ -3285,13 +3285,13 @@ impl<'r> Request<'r> {
     }
 
     /// What the card has beside the tensors there are and one run of `f` with its inputs, outputs and weights, if all else
-    /// leaves, in bytes.
+    /// leaves, in bytes. `f` returns all that the run will: an output keeps its place in the working memory to the end.
     pub fn most_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], f: F) -> AuthorResult<u64>
     where
-        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Vec<Value<'g>>>,
     {
         let host = self.host.borrow();
-        host.most_beside(&Ops::record_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
+        host.most_beside(&Ops::record_multi_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
     }
 
     fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>

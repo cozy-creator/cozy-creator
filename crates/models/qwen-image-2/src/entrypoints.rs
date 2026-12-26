@@ -655,8 +655,7 @@ async fn denoise_by_block<'r>(
         let input = |name, t: &Tensor<'r>| (name, TensorDesc::contiguous(t.shape().to_vec(), t.dtype()));
         let pass = [input("rows", &first_rows), input("mods", &prefix_mods), input("cos", &cos_prefix), input("sin", &sin_prefix)];
         let beside_a_pass = req.most_beside(&pass, |ops, v| {
-            let mut outs = forward_prefix_block(ops, 0, v[0], slice_block_mods(ops, v[1], cfg)?, v[2], v[3], segments, true, cfg)?;
-            Ok(outs.remove(0))
+            forward_prefix_block(ops, 0, v[0], slice_block_mods(ops, v[1], cfg)?, v[2], v[3], segments, true, cfg)
         })?;
         let kv = bf16(&[1, joint.prefix_len as u64, cfg.num_attention_heads, cfg.attention_head_dim]);
         let step = [
@@ -665,13 +664,13 @@ async fn denoise_by_block<'r>(
             ("k", kv.clone()), ("v", kv),
         ];
         let beside_a_step = req.most_beside(&step, |ops, v| {
-            forward_step_block(ops, 0, v[0], slice_block_mods(ops, v[1], cfg)?, v[2], v[3], Some((v[4], v[5])), cfg, &attention)
+            let mods = slice_block_mods(ops, v[1], cfg)?;
+            Ok(vec![forward_step_block(ops, 0, v[0], mods, v[2], v[3], Some((v[4], v[5])), cfg, &attention)?])
         })?;
         // The rows for what is computed anew take as much as `first_rows`, which are there. Beside a block of the pass lie
-        // its keys and values as they are made, and a step's own rows before and behind it. Beside a block of a step, the
-        // rows for the next one computed anew. And beside both, one block's keys and values as they are stored and the two
-        // places through which they come from RAM.
-        let of_a_pass = 2 * rows_bytes + 2 * joint.target_len as u64 * cfg.hidden_dim() * 2;
+        // a step's own rows before and behind it. Beside a block of a step, the rows for the next one computed anew. And
+        // beside both, one block's keys and values as they are stored and the two places through which they come from RAM.
+        let of_a_pass = 2 * joint.target_len as u64 * cfg.hidden_dim() * 2;
         most = beside_a_pass.saturating_sub(of_a_pass).min(beside_a_step.saturating_sub(rows_bytes));
         most = most.saturating_sub(3 * layer_bytes);
         kv_cfg = kv_cfg.with_vram_budget_without_ram(most);
