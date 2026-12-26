@@ -5834,7 +5834,7 @@ mod tests {
 
         let every = json!({
             "duration_s": {"value": 15.0, "said": "15 second"}, "hear_source_audio": {"value": true, "said": "to this beat"}, "generate_audio": {"value": false, "said": "silent"}, "edit": {"value": "head_swap"},
-            "aspect_ratio": {"value": "16:9"}, "megapixels": {"value": 2}, "turbo": {"value": false}, "edit_frame.preserve_interior": {"value": true},
+            "aspect_ratio": {"value": "16:9"}, "megapixels": {"value": 2.0}, "turbo": {"value": false}, "edit_frame.preserve_interior": {"value": true},
         });
         let of = |package: &str, function: &str| api::builtins::find(package).unwrap().interface().callables.into_iter().find(|callable| callable.name == function).unwrap();
         for (package, function, fields, names) in [
