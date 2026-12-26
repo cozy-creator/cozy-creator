@@ -855,6 +855,9 @@ pub struct VersionPrefix {
     /// A chat's: why its older messages couldn't be summed up after its answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsummed: Option<String>,
+    /// A chat's: it's longer than fits the GPU that answered, and not summed up, so the next answers can be slow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow: bool,
     /// A chat's: the functions its answer calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,
