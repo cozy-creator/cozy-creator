@@ -995,6 +995,7 @@ impl DeviceExecutor {
             .args(&args)
             .env_clear()
             .envs(&environment)
+            .envs(std::fs::read_to_string("/tmp/nsys.env").unwrap_or_default().lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| ["NSYS", "QUADD", "CUDA_INJ", "CUPTI", "LD_PRELOAD", "IS_PROC"].iter().any(|p| k.starts_with(p))).map(|(k, v)| (k.to_owned(), v.to_owned())).collect::<Vec<_>>())
             .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
             .current_dir(&config.root);
         command

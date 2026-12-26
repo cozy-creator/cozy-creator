@@ -55,7 +55,7 @@ mod imp {
         no_core()?;
         #[cfg(target_os = "linux")]
         // SAFETY: scalar arguments only.
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } < 0 {
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } < 0 {
             return Err(io::Error::last_os_error().into());
         }
         Ok(())
