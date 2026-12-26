@@ -7228,7 +7228,7 @@ pub(crate) mod tests {
         let engine = Arc::new(Engine::open(&dir.path().join("engine"), store).unwrap());
         let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
         let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
-        engine.mark_owned_for_test(&root.id, true);
+        engine.with_journal(|j| { assert!(j.claim(&root.id, 0)?); j.register_process(&root.id, Birth::own()?)?; j.running(&root.id, None) }).unwrap();
         let own = json!({"stage": "character / denoising", "position": 4, "total": 8}).to_string();
         engine.observe_progress(&root.id, 4, own.clone()).unwrap();
         // A call at work until its end is dropped.
@@ -7237,7 +7237,7 @@ pub(crate) mod tests {
             let (end, ends) = std::sync::mpsc::channel::<()>();
             assert!(engine.dispatch_managed(&call, 0, |_, _| Ok(()), move |engine, id, _| {
                 let _ = ends.recv();
-                engine.finish(&id, Outcome::Canceled).map(drop)
+                engine.finish(&id, Outcome::Failed(crate::journal::Failure::machine("over", "It's over."))).map(drop)
             }).unwrap());
             engine.mark_running_output_phase_for_test(&call).unwrap();
             (call, end)

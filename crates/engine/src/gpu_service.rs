@@ -11695,8 +11695,8 @@ mod option_b_pool_tests {
         let (pause, told) = std::sync::mpsc::channel();
         *machine.pauses.lock().unwrap() = Some(told);
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
-        let flow = engine.accept_runs("u", vec![crate::journal::Accepting { id: "flow", digest: "sha256:flow", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
-        engine.mark_owned_for_test(&flow.id, true);
+        let flow = engine.accept_runs("u", vec![crate::journal::Accepting { id: "flow", digest: "sha256:flow", invocation: crate::journal::Invocation { gpus: 0, degree: 0, ..invocation.clone() }, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
+        engine.with_journal(|j| { assert!(j.claim(&flow.id, 0)?); j.register_process(&flow.id, Birth::own()?)?; j.running(&flow.id, None) }).unwrap();
         let own = r#"{"position":4,"stage":"character / denoising","total":8}"#;
         engine.observe_progress(&flow.id, 4, own.into()).unwrap();
         let picture = engine.accept_child("u", "flow/0", "sha256:picture", invocation.clone(), &flow, Some(crate::journal::PREPARING)).unwrap().0.id;
@@ -11721,6 +11721,7 @@ mod option_b_pool_tests {
         machine.comes_to(&question, State::Completed);
         until("the workflow says what it said before", &|| says() == own);
         machine.comes_to(&picture, State::Completed);
+        engine.finish(&flow.id, Outcome::Completed(crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] })).unwrap();
     }
 
     /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting
