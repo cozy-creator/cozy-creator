@@ -14,7 +14,7 @@ Screenshots are in `web/journeys/artifacts/screenshots/canvas-smoke/`. The JSON 
 
 ## Rapid typing check
 
-Run `COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:typing` to check the shared keyboard and draft-save path without inference. It tests both a plain text card and an empty video card in Focus, whose prompt is sent as it's written, with zero key delay, and verifies the saved values through `cozy get`. A third case makes a range on a video's timeline and types at once, which needs `ffmpeg`.
+Run `COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:typing` to check the shared keyboard and draft-save path without inference. It tests both a plain text card and an empty video card in Focus, whose prompt is sent as it's written, with zero key delay, and verifies the saved values through `cozy get`. A third case marks a part on a video's timeline and types at once, which needs `ffmpeg`.
 
 This guards against React's update-depth limit: an effect that sets state on every typed character once made `CanvasStore.notify` throw after 50 of them.
 
