@@ -1,5 +1,5 @@
 //! Staged media resolution, video request validation helpers, and stable prompt/reference ordering.
-use cozy_plugin_spec::{MediaKind, PromptInput, StagedMedia};
+use cozy_plugin_spec::{MediaKind, PromptInput, PromptReference, StagedMedia};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -108,6 +108,30 @@ pub fn take_edit_references(
     ))
 }
 
+/// Takes each Character's body sheet out of `prompt` where it follows that Character's face sheet, for a model that gets the two as one
+/// picture (`strassen_media::character_picture`): it draws a person once for each picture (cm-016). They are found by the id of the face
+/// sheet's media. In the prompt's words both numbers become the one picture's.
+pub fn join_character_sheets(prompt: &mut PromptInput) -> BTreeMap<String, StagedMedia> {
+    let whose = |r: &PromptReference, which: &str| r.character_sheet.as_ref().filter(|s| s.sheet == which).map(|s| s.character.clone());
+    let (mut kept, mut number, mut bodies) = (Vec::<PromptReference>::new(), vec![], BTreeMap::new());
+    for reference in std::mem::take(&mut prompt.references) {
+        let face = kept.last().filter(|face| {
+            let body = whose(&reference, "body");
+            body.is_some() && body == whose(face, "face") && !bodies.contains_key(face.media.id())
+        });
+        match face {
+            Some(face) => _ = bodies.insert(face.media.id().to_owned(), reference.media),
+            None => kept.push(reference),
+        }
+        number.push(kept.len());
+    }
+    if !bodies.is_empty() {
+        prompt.text = renumber_ref_labels(&prompt.text, number.len(), |n| number.get(n.wrapping_sub(1)).copied().unwrap_or(n));
+    }
+    prompt.references = kept;
+    bodies
+}
+
 /// Validate all roles before mutating the order. Return the original index
 /// so callers can renumber labels in prompts, including a target already first.
 pub fn order_edit_reference(prompt: &mut PromptInput, edit_first: bool) -> Result<Option<usize>> {
@@ -174,7 +198,7 @@ pub fn renumber_promoted_angle_ref_labels(
         return prompt.to_owned();
     }
     let orig_1 = orig_edit_idx + 1;
-    let remap = |n: usize| {
+    renumber_ref_labels(prompt, ref_count, |n| {
         if n == orig_1 {
             1
         } else if n < orig_1 {
@@ -182,7 +206,11 @@ pub fn renumber_promoted_angle_ref_labels(
         } else {
             n
         }
-    };
+    })
+}
+
+/// `prompt` with the number of each `<imageN>` / `Picture N` from 1 to `ref_count` put through `remap`.
+fn renumber_ref_labels(prompt: &str, ref_count: usize, remap: impl Fn(usize) -> usize) -> String {
     let bytes = prompt.as_bytes();
     let (mut out, mut i) = (String::with_capacity(prompt.len()), 0usize);
     while i < bytes.len() {

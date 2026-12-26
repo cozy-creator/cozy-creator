@@ -13,6 +13,7 @@ use strassen::adapter::{
 };
 use strassen::diffusion::{SpatialRgbGuide, f32_to_bf16_bits};
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
+use strassen_media::character_picture;
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
     crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches,
@@ -1179,9 +1180,15 @@ where
     for (idx, r) in layout.references.iter().enumerate() {
         let img_handle = req.staged_image(&r.artifact_id)?;
         let host_img = req.open_image(&img_handle).await?;
-        let rgba = host_img.to_rgba8()?;
+        let (mut rgba, mut dims) = (host_img.to_rgba8()?, (host_img.width(), host_img.height()));
+        if let Some(body) = &r.body_sheet {
+            let body = req.staged_image(&body.artifact_id)?;
+            let body = req.open_image(&body).await?;
+            (rgba, dims) = character_picture((&rgba, dims), (&body.to_rgba8()?, (body.width(), body.height())))
+                .map_err(|e| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::character_picture", policy.op_prefix), detail: e.to_string() })?;
+        }
         let prepared = prepare_image_reference_rgba(
-            &rgba, (host_img.width(), host_img.height()), idx, layout, edit_frame, policy,
+            &rgba, dims, idx, layout, edit_frame, policy,
             |canvas_dims| cond_dims_for_edit(r, canvas_dims),
             |buf, dims| prep_standard(buf, dims, r),
         )?;

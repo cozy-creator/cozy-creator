@@ -35,7 +35,7 @@ use strassen_model::diffusion::{
 };
 use strassen_model::geometry::validate_megapixels;
 use strassen_model::media::{
-    renumber_promoted_angle_ref_labels, shift_angle_ref_labels, take_edit_references,
+    join_character_sheets, renumber_promoted_angle_ref_labels, shift_angle_ref_labels, take_edit_references,
 };
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
@@ -1337,6 +1337,8 @@ fn build_qwen2_layout(
     is_staged: bool,
 ) -> strassen_model::Result<(Qwen2ResolvedLayout, ImageDitPrepareSummary)> {
     validate_megapixels(f.megapixels)?;
+    // From two pictures of one person it draws two people, whatever the prompt says of them (cm-016).
+    f.body_sheets = join_character_sheets(&mut f.prompt);
     let (prompt_text, mut references, edit) =
         take_edit_references(std::mem::take(&mut f.prompt), "Qwen-Image 2.1", QWEN2_MAX_REFERENCES)?;
     let mut upscale_source_prepended = false;
@@ -2861,6 +2863,53 @@ mod tests {
         assert_eq!(req.drop_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
         assert_eq!(req.drop_idx, 0);
         assert_eq!(req.expected_hidden_dim, Some(3584));
+    }
+
+    /// A Character's two sheets go in as one picture, and the prompt's numbers follow (cm-016), as Calcifer's binder sends them.
+    #[test]
+    fn a_character_is_one_picture_and_the_prompt_counts_it_once() {
+        use cozy_plugin_spec::ResolvedStagedMedia;
+
+        let mut staged = StagedInputs::default();
+        for (n, (id, w, h)) in [
+            ("scene", 1920, 1080), ("eve-face", 2048, 1024), ("eve-body", 3520, 2368),
+            ("jay-face", 2048, 1024), ("jay-body", 3520, 2368), ("kim-face", 2048, 1024), ("bag", 800, 800),
+        ].into_iter().enumerate() {
+            let mut item = ResolvedStagedMedia::from_path(id, MediaKind::Image, format!("/virtual/{id}.png").into());
+            (item.width, item.height, item.sha256) = (Some(w), Some(h), Some(format!("{:064x}", n + 1)));
+            staged.insert(item);
+        }
+        let sheet = |who: &str, which: &str| {
+            json!({
+                "key": format!("{who} {which}"), "type": "image", "file": format!("{who}-{which}"), "asset_type": "character",
+                "role": "reference", "description": "", "metadata": {"character_id": who, "look_id": "default", "take_id": "t", "sheet": which}
+            })
+        };
+        let plain = |id: &str, role: &str| json!({"key": id, "type": "image", "file": id, "role": role});
+        let layout = |text: &str, references: Vec<serde_json::Value>| {
+            let ask = json!({"prompt": {"text": text, "references": references}, "aspect_ratio": "16:9", "megapixels": 2.0});
+            let hints = package().prepare_invocation("image", ask, &PrepareMeta::default(), Some(&staged)).unwrap();
+            (hints.prepared_state::<Qwen2ResolvedLayout>().unwrap().clone(), hints.output_meta.references.len())
+        };
+
+        let (got, recorded) = layout(
+            "In <image1> are Eve (<image2>, <image3>), Jay (<image4>, <image5>) and Kim (<image6>) with <image7>.",
+            vec![
+                plain("scene", "edit"), sheet("eve", "face"), sheet("eve", "body"), sheet("jay", "face"), sheet("jay", "body"),
+                sheet("kim", "face"), plain("bag", "reference"),
+            ],
+        );
+        assert_eq!(got.effective_prompt, "In <image1> are Eve (<image2>, <image2>), Jay (<image3>, <image3>) and Kim (<image4>) with <image5>.");
+        let bodies: Vec<_> = got.references.iter().map(|r| r.body_sheet.as_ref().map(|body| body.digest.clone())).collect();
+        assert_eq!(bodies, [None, Some(format!("sha256:{:064x}", 3)), Some(format!("sha256:{:064x}", 5)), None, None]);
+        assert_eq!(recorded, 7, "the run's record names every sheet");
+        let eve = &got.references[1];
+        assert_eq!((eve.src_width, eve.src_height), (1024 + 381, 1024));
+        assert!((900_000..1_200_000).contains(&(eve.prep_width * eve.prep_height)), "{eve:?}");
+
+        let (got, _) = layout("Put <image1> (<image2>) into <image3>.", vec![sheet("eve", "face"), sheet("eve", "body"), plain("scene", "edit")]);
+        assert_eq!(got.effective_prompt, "Put <image2> (<image2>) into <image1>.");
+        assert!(got.references[0].is_edit && got.references[1].body_sheet.is_some());
     }
 
     #[test]

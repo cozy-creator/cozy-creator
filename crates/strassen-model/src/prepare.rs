@@ -7,6 +7,7 @@ use std::sync::Arc;
 use cozy_plugin_spec::{AspectRatio, ModelSpec, PromptInput, StagedMedia};
 use serde_json::Value;
 use strassen::adapter::ModelWorkload;
+use strassen_media::character_picture_size;
 use strassen_media::edit_frame::EditFrame;
 
 use crate::boundary::BoundaryWirePolicy;
@@ -123,6 +124,14 @@ pub struct ResolvedImageRef {
     pub src_height: u32,
     pub prep_width: u32,
     pub prep_height: u32,
+    /// The body sheet of the Character whose face sheet this is: the model gets both as one picture (`join_character_sheets`).
+    pub body_sheet: Option<ResolvedBodySheet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBodySheet {
+    pub artifact_id: String,
+    pub digest: String,
 }
 
 /// Immutable resolved image-diffusion layout shared by typed preparation & `req.prepared::<_>()`.
@@ -177,6 +186,8 @@ pub struct ImageDitRequestInput {
     pub turbo: bool,
     pub upscale: bool,
     pub denoise: Option<f64>,
+    /// Characters' body sheets by their face sheets' media ids (`join_character_sheets`).
+    pub body_sheets: BTreeMap<String, StagedMedia>,
 }
 
 impl ImageDitRequestInput {
@@ -325,27 +336,41 @@ where
     let mut resolved_refs = Vec::with_capacity(references.len());
     let mut total_ref_tokens = 0u32;
     for (idx, media) in references.iter().enumerate() {
-        let (src_w, src_h) = probe_staged_image_dims(media).unwrap_or(default_src);
+        let (mut src_w, mut src_h) = probe_staged_image_dims(media).unwrap_or(default_src);
+        let body = input.body_sheets.get(media.id());
+        if let Some(body) = body {
+            (src_w, src_h) = character_picture_size((src_w, src_h), probe_staged_image_dims(body).unwrap_or(default_src));
+        }
         let (prep_w, prep_h) = resolve_ref_dims(idx, src_w, src_h, width, height, edit_frame)?;
         total_ref_tokens = total_ref_tokens.saturating_add(policy.canvas.token_count(prep_w, prep_h));
         let art_id = format!("{}_{idx}", policy.ref_id_prefix);
         let is_edit = policy.has_edit_target && idx == 0;
-        let mut digest = String::new();
-        if is_staged {
-            let (reg, dig) = StagedMediaRegistration::from_staged_image(art_id.clone(), media)?;
-            if !dig.is_empty() {
-                staged_media_digests.insert(art_id.clone(), dig.clone());
+        let mut stage = |art_id: &str, media: &StagedMedia| -> Result<String> {
+            if !is_staged {
+                return Ok(String::new());
             }
-            digest = dig;
+            let (reg, digest) = StagedMediaRegistration::from_staged_image(art_id.to_owned(), media)?;
+            if !digest.is_empty() {
+                staged_media_digests.insert(art_id.to_owned(), digest.clone());
+            }
             staged_media.push(reg);
             bound_references.push(BoundReferenceRecord {
                 digest: digest.clone(),
                 role: if is_edit { "edit".into() } else { "reference".into() },
             });
-        }
+            Ok(digest)
+        };
+        let digest = stage(&art_id, media)?;
+        let body_sheet = match body {
+            Some(body) => {
+                let artifact_id = format!("{art_id}_body");
+                Some(ResolvedBodySheet { digest: stage(&artifact_id, body)?, artifact_id })
+            }
+            None => None,
+        };
         resolved_refs.push(ResolvedImageRef {
             artifact_id: art_id, digest, is_edit,
-            src_width: src_w, src_height: src_h, prep_width: prep_w, prep_height: prep_h,
+            src_width: src_w, src_height: src_h, prep_width: prep_w, prep_height: prep_h, body_sheet,
         });
     }
 
@@ -406,6 +431,7 @@ pub fn stage_image_references(
             src_height,
             prep_width: src_width,
             prep_height: src_height,
+            body_sheet: None,
         });
     }
     Ok(StagedImageReferenceBatch {
@@ -439,9 +465,9 @@ pub fn resolved_ref_digests(
 ) -> Vec<String> {
     let mut out: Vec<String> = refs
         .iter()
-        .map(|r| {
-            if fallback_to_artifact_id && r.digest.is_empty() { r.artifact_id.clone() } else { r.digest.clone() }
-        })
+        .flat_map(|r| [Some((&r.artifact_id, &r.digest)), r.body_sheet.as_ref().map(|body| (&body.artifact_id, &body.digest))])
+        .flatten()
+        .map(|(artifact_id, digest)| if fallback_to_artifact_id && digest.is_empty() { artifact_id.clone() } else { digest.clone() })
         .collect();
     if let Some((art_id, digest)) = extra {
         let d = digest.filter(|s| !s.is_empty()).unwrap_or(if fallback_to_artifact_id { art_id } else { "" });

@@ -949,6 +949,13 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Which of a Character's sheets a reference is (`metadata`): whose, and `face` or `body`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterSheet {
+    pub character: String,
+    pub sheet: String,
+}
+
 /// One staged media reference bound inside a [`PromptInput`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -967,6 +974,8 @@ pub struct PromptReference {
     pub use_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_sheet: Option<CharacterSheet>,
 }
 
 /// Structured prompt input: prompt text plus optional ordered staged media references.
@@ -1032,6 +1041,7 @@ impl PromptInput {
                                     asset_type: None,
                                     use_audio: false,
                                     voice_owner: None,
+                                    character_sheet: None,
                                 });
                                 continue;
                             }
@@ -1075,6 +1085,7 @@ impl PromptInput {
                                         asset_type: None,
                                         use_audio: false,
                                         voice_owner: None,
+                                        character_sheet: None,
                                     });
                                 }
                                 serde_json::Value::Object(r_obj) => {
@@ -1328,9 +1339,13 @@ fn parse_prompt_reference_obj(
             });
         }
     };
+    let mut character_sheet = None;
     match r_obj.remove("metadata") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
+            if let (Some(serde_json::Value::String(character)), Some(serde_json::Value::String(sheet))) = (meta.get("character_id"), meta.get("sheet")) {
+                character_sheet = Some(CharacterSheet { character: character.clone(), sheet: sheet.clone() });
+            }
             if asset_type.is_none()
                 && let Some(serde_json::Value::String(s)) = meta.get("asset_type")
             {
@@ -1362,5 +1377,6 @@ fn parse_prompt_reference_obj(
         asset_type,
         use_audio,
         voice_owner,
+        character_sheet,
     }))
 }
