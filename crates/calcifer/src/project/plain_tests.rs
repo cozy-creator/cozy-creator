@@ -1,7 +1,7 @@
 //! What Calcifer's own LLM runs are sent in a project whose boxes are called what their words say, read from the run each records.
 use std::{future::Future, sync::Arc, time::Duration};
 
-use api::{calcifer::{MachineKind, MachineState, On, RunRequest}, canonical_prompt::{CanonicalPrompt, EnhancerMode}, machine::Priority};
+use api::{calcifer::{MachineKind, MachineState, On, RunRequest}, canonical_prompt::{CanonicalPrompt, EnhancerMode}, machine::{self as v1, Priority}};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -153,13 +153,26 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
-        // Idle, and it says what it has: one that doesn't gets nothing made ahead.
-        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
         let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
         let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
-        let typed = super::vlm_routes::enhance_asset(
+        let typed = || super::vlm_routes::enhance_asset(
             State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
         );
+        // Nobody pressed anything, so nothing is downloaded for it: not where Qwen4 is missing, nor while the Hub doesn't say how large it is.
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        let (hub, qwen4) = (api.machines.hubs.default_origin(), crate::vlm::default_qwen4_checkpoint());
+        let put_off = async |why: &str| {
+            let said = typed().await.unwrap().0;
+            assert!(said["status"] == "skipped" && said["note"].as_str().unwrap().contains(why), "{said}");
+        };
+        put_off("rental may not have the model for it").await;
+        super::fit::weighs(&hub, qwen4, 37_000_000_000);
+        put_off("rental has to download 37").await;
+        let mut frame = api.machines.live_frame("rental").unwrap();
+        let held = v1::Checkpoint { tree: format!("sha256:{qwen4}"), manifest: "sha256:header".into(), role: "model".into(), bytes: 37_000_000_000, held_bytes: 37_000_000_000, ..Default::default() };
+        frame.models = vec![v1::Model { model: qwen4.split('@').next().unwrap().into(), checkpoints: vec![held], ..Default::default() }];
+        api.machines.stream_test_frame("rental", frame);
+        let typed = typed();
         sent(&api, &project, "prompt-enhancer/enhance", async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
         assert_eq!(priority(&api, &project).await, Priority::Normal);
     });

@@ -1324,8 +1324,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
             }
             if ask.ahead {
+                let weighed = crate::project::weighed(api, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models).await;
                 let why = match &chosen {
-                    Ok((goes, _)) => crate::placement::not_ahead(goes, offered.first().and_then(|offers| offers.iter().find(|offer| offer.machine == *goes))),
+                    Ok((goes, _)) => crate::placement::not_ahead(goes, offered.first().and_then(|offers| offers.iter().find(|offer| weighed && offer.machine == *goes))),
                     Err(e) => Some(e.message.clone()),
                 };
                 if let Some(why) = why {

@@ -9145,6 +9145,11 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
     }
 }
 
+/// Whether the quote of such a run counts a model at all: one the Hub gives no size of in time is left out, as if it were there.
+pub(crate) async fn weighed(api: &Arc<Api>, hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice]) -> bool {
+    !fit::checkpoints(api, hub, read, function, &chosen_models(chosen), request).await.is_empty()
+}
+
 /// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
