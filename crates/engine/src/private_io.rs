@@ -7,12 +7,12 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::PathBuf,
-    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak},
+    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak, atomic::{AtomicBool, Ordering}},
 };
 
-use crate::{execution::Engine, project_objects::Records, storage::Store};
+use crate::{execution::Engine, project_objects::{Held, Records}, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
-use platform::durable::create_dir_below;
+use platform::durable::{FileId, create_dir_below};
 use sha2::{Digest, Sha256};
 
 pub(crate) const AREA: &str = ".vault-machine";
@@ -22,7 +22,9 @@ struct Verified {
     /// The engines `admit` has opened it for: one that stops and the next may be in one process. Locked while it does.
     open: Mutex<Vec<Weak<Engine>>>,
     actor: String,
-    token_hash: [u8; 32],
+    proof: Proof,
+    /// Its folder or its path is another project's now (`leave`).
+    left: AtomicBool,
     store: Mutex<Option<Arc<Store>>>,
     records: OnceLock<Arc<Records>>,
     /// Held while they're opened, which may never end.
@@ -49,11 +51,31 @@ impl Verified {
         }
         Ok(self.records.get().expect("opened just now").clone())
     }
+
+    /// Its project isn't in this folder any more: what's open there closes, a store that a run still uses as that ends, and nothing opens
+    /// there by this scope again. It still says which runs of the project go. Answers whether it was in it until now.
+    fn leave(&self) -> bool {
+        let left = !self.left.swap(true, Ordering::SeqCst);
+        if let Some(Err(error)) = self.records.get().map(|records| records.close()) {
+            tracing::warn!("a project's records in the folder it was in: {}", kind(&error));
+        }
+        *self.store.lock().unwrap() = None;
+        left
+    }
+
+    /// Whether `proof`, of its path, says that its folder is still there and its own.
+    fn is_in(&self, proof: Proof) -> bool {
+        !self.left.load(Ordering::SeqCst) && proof == self.proof
+    }
 }
 
-/// Whether the folder a scope was verified in is there, and still the one verified.
-fn holds(descriptor: &LocalPrivateStorage, token_hash: &[u8; 32]) -> bool {
-    marker(descriptor).is_ok_and(|marker| digest(&marker.token) == *token_hash)
+/// What shows, with its path, that a folder is still the one a project was verified in: its marker, and the folder itself (cr-628), as a
+/// copy put in its path came with the marker. Not for an encrypted project's view, which gets a new marker each time it's mounted: on
+/// Windows two of them may have the same id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Proof {
+    token_hash: [u8; 32],
+    folder: Option<FileId>,
 }
 
 static VERIFIED: LazyLock<Mutex<HashMap<String, Arc<Verified>>>> = LazyLock::new(Mutex::default);
@@ -201,11 +223,11 @@ pub(crate) fn asking<T>(what: Asked, project: &LocalPrivateStorage, ask: impl Fn
     answer
 }
 
-fn marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
-    asking(Asked::Marker, descriptor, || read_marker(descriptor))
+fn proof(descriptor: &LocalPrivateStorage) -> io::Result<Proof> {
+    asking(Asked::Marker, descriptor, || read_proof(descriptor))
 }
 
-fn read_marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarker> {
+fn read_proof(descriptor: &LocalPrivateStorage) -> io::Result<Proof> {
     if descriptor.project_id.is_empty()
         || descriptor.project_id.len() > 256
         || descriptor.project_id.chars().any(char::is_control)
@@ -243,7 +265,8 @@ fn read_marker(descriptor: &LocalPrivateStorage) -> io::Result<LocalPrivateMarke
     {
         return Err(denied());
     }
-    Ok(marker)
+    let folder = descriptor.ordinary.then(|| FileId::at(&real)).transpose().map_err(|_| denied())?;
+    Ok(Proof { token_hash: digest(&marker.token), folder })
 }
 
 fn digest(token: &str) -> [u8; 32] {
@@ -305,8 +328,7 @@ pub(crate) fn finished(project_id: &str, context: &str) {
 fn verified_scope(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Verified>> {
     let verified = open_scope(descriptor)?;
     crate::private_journal::may_ask()?;
-    let current = marker(&verified.descriptor)?;
-    if digest(&current.token) != verified.token_hash {
+    if !verified.is_in(proof(&verified.descriptor)?) {
         return Err(denied());
     }
     Ok(verified)
@@ -320,9 +342,8 @@ pub(crate) fn register(
     token: &str,
     actor: &str,
 ) -> io::Result<bool> {
-    let present = marker(descriptor)?;
-    let token_hash = digest(token);
-    if digest(&present.token) != token_hash {
+    let proof = proof(descriptor)?;
+    if digest(token) != proof.token_hash {
         return Err(denied());
     }
     let project = &descriptor.project_id;
@@ -333,7 +354,7 @@ pub(crate) fn register(
             if old.actor != actor {
                 return Err(denied());
             }
-            if old.descriptor == *descriptor && old.token_hash == token_hash {
+            if old.descriptor == *descriptor && old.is_in(proof) {
                 return Ok(false);
             }
         }
@@ -349,25 +370,29 @@ pub(crate) fn register(
                 "close the previous private execution scope before replacing it",
             ));
         }
-        let was = all.insert(
-            project.clone(),
-            Arc::new(Verified {
-                descriptor: descriptor.clone(),
-                open: Mutex::default(),
-                actor: actor.to_owned(),
-                token_hash,
-                store: Mutex::new(None),
-                records: OnceLock::new(),
-                opening: Mutex::default(),
-                roots: Mutex::default(),
-                unfinished: Mutex::default(),
-            }),
-        );
+        let now = Arc::new(Verified {
+            descriptor: descriptor.clone(),
+            open: Mutex::default(),
+            actor: actor.to_owned(),
+            proof,
+            left: AtomicBool::new(false),
+            store: Mutex::new(None),
+            records: OnceLock::new(),
+            opening: Mutex::default(),
+            roots: Mutex::default(),
+            unfinished: Mutex::default(),
+        });
+        let _opening = now.opening.lock().unwrap();
+        let was = all.insert(project.clone(), now.clone());
+        let same_path = |open: &Verified| open.descriptor.view_root == descriptor.view_root;
+        let others: Vec<_> = all.iter().filter(|(id, open)| *id != project && same_path(open)).map(|(_, open)| open.clone()).collect();
         drop(all);
-        if let Some(was) = was {
-            // On the same drive, its records in the new place are these.
-            if let Some(records) = was.records.get() { records.leave(); }
-            closes(was);
+        // What is open in this path or this folder closes before this one's records open: they'd be flushed through its file.
+        others.iter().for_each(|other| { other.leave(); });
+        match was {
+            Some(was) if proof.folder.is_some() && (same_path(&was) || was.proof.folder == proof.folder) => { was.leave(); }
+            Some(was) => closes(was),
+            None => {}
         }
         return Ok(true);
     }
@@ -375,6 +400,8 @@ pub(crate) fn register(
 
 /// Closes what a project had open in a folder it isn't in any more, on a thread of its own: that drive may never answer.
 fn closes(scope: Arc<Verified>) {
+    // On the same drive, its records in the new place are these.
+    if let Some(records) = scope.records.get() { records.leave(); }
     let _ = std::thread::Builder::new().name("project-closes".into()).spawn(move || drop(scope));
 }
 
@@ -442,16 +469,32 @@ fn follows_none(folder: &std::path::Path) -> io::Result<()> {
 pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> {
     let scope = verified_scope(descriptor)?;
     let path = root(&scope.descriptor)?.join("objects");
-    let mut held = scope.store.lock().unwrap();
-    if let Some(store) = held.as_ref() {
-        return Ok(store.clone());
+    loop {
+        let mut held = scope.store.lock().unwrap();
+        if let Some(store) = held.as_ref() {
+            return Ok(store.clone());
+        }
+        if path.is_dir() {
+            follows_none(&path)?;
+        }
+        match Store::shared(&path) {
+            Ok(store) => return Ok(held.insert(Arc::new(store)).clone()),
+            Err(tensorfs::store::Error::StoreBusy { .. }) => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        drop(held);
+        if !others_leave(&scope) {
+            return Err(Held::Objects.into());
+        }
     }
-    if path.is_dir() {
-        follows_none(&path)?;
-    }
-    let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
-    *held = Some(store.clone());
-    Ok(store)
+}
+
+/// Whether another project was open here in `scope`'s folder, and now leaves it: it was moved since, and a copy of it goes on in its place
+/// as that project. Only if the folder is in use: two drives with the same number, as a cloned one has, may have a folder of the same id.
+fn others_leave(scope: &Verified) -> bool {
+    let its = |id: &str, open: &Verified| id != scope.descriptor.project_id && scope.proof.folder.is_some() && open.proof.folder == scope.proof.folder;
+    let others: Vec<_> = VERIFIED.lock().unwrap().iter().filter(|(id, open)| its(id, open)).map(|(_, open)| open.clone()).collect();
+    others.iter().fold(false, |left, other| other.leave() || left)
 }
 
 /// The project's own database, opened once a scope and closed with it.
@@ -578,8 +621,8 @@ pub(crate) fn is_open(project_id: &str) -> bool {
 
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
 pub(crate) fn look(project_id: &str) -> Looked {
-    let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.token_hash));
-    let held = open.as_ref().is_some_and(|(_, descriptor, token_hash)| holds(descriptor, token_hash));
+    let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.proof, scope.left.load(Ordering::SeqCst)));
+    let held = open.as_ref().is_some_and(|(_, descriptor, was, left)| !left && proof(descriptor).is_ok_and(|now| now == *was));
     Looked { scope: open.map(|(scope, ..)| scope), held }
 }
 
@@ -894,7 +937,7 @@ pub(crate) fn check_model_source(source: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn opened_in(dir: &std::path::Path) -> LocalPrivateStorage {
@@ -970,6 +1013,98 @@ mod tests {
         fs::write(now.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
         register(&moved, &marker.token, "actor").unwrap();
         records(&moved).unwrap().keep().unwrap();
+    }
+
+    /// A project's folder is renamed and a copy put in its place, marker and all. One of the two goes on as the project and another project
+    /// opens in the other: what each writes is in its own folder, whichever comes first, and nothing is written before it's opened there.
+    #[test]
+    fn a_copy_in_a_projects_path_is_another_folder() {
+        let marked = |id: &str, at: &std::path::Path, token: &str| {
+            let storage = LocalPrivateStorage { project_id: id.to_owned(), generation: 1, view_root: at.to_owned(), ordinary: true };
+            let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: token.repeat(64) };
+            fs::write(at.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+            (storage, marker.token)
+        };
+        let object = |text: &str| tensorfs::format::ObjectRef::of(text.as_bytes());
+        let writes = |project: &LocalPrivateStorage, text: &str| crate::project_objects::on(project, |records| crate::project_objects::bind(records, "actor", &object(text)));
+        for (copy_goes_on, renamed_first) in [(true, false), (true, true), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let film = platform::durable::canonical(dir.path()).unwrap().join("film");
+            let renamed = film.with_file_name("renamed");
+            fs::create_dir(&film).unwrap();
+            let (id, new) = (crate::uuid::simple().to_string(), crate::uuid::simple().to_string());
+            let (project, token) = marked(&id, &film, "1");
+            register(&project, &token, "actor").unwrap();
+            writes(&project, "before").unwrap();
+            store(&project).unwrap().put_bytes(b"before").unwrap();
+            if let Err(why) = fs::rename(&film, &renamed) {
+                assert!(cfg!(windows), "{why}: only Windows keeps a folder with open files where it is");
+                return;
+            }
+            copied(&renamed, &film);
+            let early = writes(&project, "early");
+            let in_film = if copy_goes_on { (project.clone(), token.clone()) } else { marked(&new, &film, "2") };
+            let in_renamed = if copy_goes_on { marked(&new, &renamed, "2") } else { marked(&id, &renamed, "1") };
+            let mut both = [(&film, &in_film, "in the copy"), (&renamed, &in_renamed, "in the renamed one")];
+            if renamed_first { both.reverse(); }
+            let stored = both.map(|(_, (storage, token), own)| {
+                register(storage, token, "actor").unwrap();
+                writes(storage, own).unwrap();
+                store(storage).map(|store| store.put_bytes(own.as_bytes()).unwrap())
+            });
+            for (at, _, own) in both {
+                let records = rusqlite::Connection::open(at.join(AREA).join("objects.sqlite3")).unwrap();
+                let has = |text: &str| records.query_row("SELECT EXISTS (SELECT 1 FROM objects WHERE sha256=?1)", [object(text).sha256], |row| row.get::<_, bool>(0)).unwrap();
+                let found: Vec<_> = ["before", "early", "in the copy", "in the renamed one"].into_iter().filter(|text| has(text)).collect();
+                assert_eq!(found, ["before", own], "{}, the copy goes on: {copy_goes_on}, renamed first: {renamed_first}", at.display());
+            }
+            assert_eq!(early.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            for ((at, _, own), stored) in both.into_iter().zip(stored) {
+                stored.unwrap();
+                assert!(Store::shared(at.join(AREA).join("objects")).unwrap().holds(&object(own)), "{}", at.display());
+            }
+        }
+    }
+
+    /// The same while a run from before still uses the project's store: the copy's opens beside it, and who opens the renamed folder's is told
+    /// what it waits for.
+    #[test]
+    fn a_store_in_use_from_before_is_waited_for_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let film = platform::durable::canonical(dir.path()).unwrap().join("film");
+        let renamed = film.with_file_name("renamed");
+        fs::create_dir(&film).unwrap();
+        let opens = |id: &str, at: &std::path::Path, token: &str| {
+            let storage = LocalPrivateStorage { project_id: id.to_owned(), generation: 1, view_root: at.to_owned(), ordinary: true };
+            let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: token.repeat(64) };
+            fs::write(at.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+            register(&storage, &marker.token, "actor").unwrap();
+            storage
+        };
+        let (id, new) = (crate::uuid::simple().to_string(), crate::uuid::simple().to_string());
+        let used = store(&opens(&id, &film, "1")).unwrap();
+        if let Err(why) = fs::rename(&film, &renamed) {
+            assert!(cfg!(windows), "{why}: only Windows keeps a folder with open files where it is");
+            return;
+        }
+        copied(&renamed, &film);
+        store(&opens(&id, &film, "1")).unwrap().put_bytes(b"in the copy").unwrap();
+        let other = opens(&new, &renamed, "2");
+        let waits = store(&other).unwrap_err();
+        assert!(crate::project_objects::held_open(&waits) && waits.to_string().contains("still in use"), "{waits}");
+        drop(used);
+        store(&other).unwrap();
+    }
+
+    pub(crate) fn copied(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(entry.file_name());
+            match entry.file_type().unwrap().is_dir() {
+                true => copied(&entry.path(), &to),
+                false => drop(fs::copy(entry.path(), to).unwrap()),
+            }
+        }
     }
 
     /// A project's folder goes right after it was found there: nothing a run makes in it brings it back.
