@@ -99,6 +99,11 @@ pub fn live_host_admission_allows(bytes: usize) -> bool {
     host_admission_allows(host_ledger::admission(&now), bytes)
 }
 
+/// Whether the machine has enough RAM for what is in it right now, less the OS reserve.
+pub fn live_host_ram_suffices() -> bool {
+    host_ledger::admission(&host_ledger::budget()) >= 0
+}
+
 /// Atomic byte-budget tracker for pinned host memory.
 #[derive(Debug)]
 pub struct PinnedHostBudget {

@@ -1,5 +1,6 @@
 import { Texture, type TextureSource, VideoSource } from "pixi.js"
 import type { Client } from "../../api/client"
+import { pictureAt } from "../../api/kept"
 import { type Latent as Picture, type LatentWatch, watchLatent } from "../../api/latents"
 import { type Asking, asking, heldPreview } from "../../api/thumbs"
 import type { HeldMedia } from "../../api/transport"
@@ -438,9 +439,11 @@ export class Media {
     }
   }
 
-  /** A picture's bytes, null while Calcifer is still making it. */
+  /** A picture's bytes, null while Calcifer is still making it. A thumbnail is kept, named by its hash. */
   private async fetched(source: Exclude<MediaSource, { kind: "local" }>, init: RequestInit): Promise<Blob | null> {
-    const response = await this.o.client.transport.fetch(this.path(source), init)
+    const { client, project } = this.o
+    if (source.kind === "thumb") return pictureAt(client.transport, project, this.path(source), init)
+    const response = await client.transport.fetch(this.path(source), init)
     if (response.ok && response.status !== 202) return response.blob()
     await response.body?.cancel()
     if (response.status === 202) return null

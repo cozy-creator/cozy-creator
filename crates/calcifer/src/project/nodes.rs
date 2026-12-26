@@ -82,9 +82,10 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");
     let mut fields: Map<String, Value> = held.iter().filter(|(field, _)| !OWN.contains(&field.as_str())).map(|(field, value)| (field.clone(), value.clone())).collect();
-    if let Some(tracks) = fields.remove("tracks") {
-        let timeline = api::calcifer::project::Timeline { tracks: vec![api::calcifer::project::Track { clips: super::tools::clips_of(&tracks) }] };
-        fields.insert("timeline".to_owned(), serde_json::to_value(timeline).expect("clips serialize"));
+    if fields.contains_key("tracks") {
+        let timeline = super::tools::on_the_wire(&fields, "timeline");
+        fields.remove("tracks");
+        fields.insert("timeline".to_owned(), timeline);
     }
     View {
         name: boxed.name.clone(),

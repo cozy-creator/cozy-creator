@@ -1161,7 +1161,11 @@ pub struct LookaheadResidencyDecision {
 /// Evaluate the nonmonotonic suffix-max lookahead residency decision and minimum viable floor for
 /// a block sequence under `hw_budget` (refusing with [`PlanError::InfeasibleFloor`] ONLY when the
 /// true minimum floor exceeds `hw_budget.effective_cap_bytes()`).
+///
+/// `total_weight_vmm` is all of the component's weights. Those neither pinned nor in a block (a vision tower, a draft
+/// head) don't count in the floor, but only with them on the card is the component fully resident.
 pub fn select_lookahead_residency_mode(
+    total_weight_vmm: u64,
     pinned_non_block_vmm: u64,
     block_vmm_bytes: &[u64],
     unstriped_arena_vmm: u64,
@@ -1197,9 +1201,10 @@ pub fn select_lookahead_residency_mode(
     })?;
 
     // Tier 1: FullResident.
+    let pinned_and_blocks = checked_add_u64(pinned_non_block_vmm, total_blocks_vmm, "pinned + blocks")?;
     let full_peak = checked_add_u64(
-        base_fixed_unstriped,
-        total_blocks_vmm,
+        unstriped_arena_vmm,
+        pinned_and_blocks.max(total_weight_vmm),
         "FullResident peak VRAM",
     )?;
     if full_peak <= cap {

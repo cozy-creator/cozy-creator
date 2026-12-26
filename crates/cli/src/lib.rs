@@ -67,6 +67,9 @@ struct Cli {
     /// Confirm actions without prompting.
     #[arg(long, short = 'y', global = true)]
     yes: bool,
+    /// The most you'd pay an hour for a machine this rents, in US dollars. If none costs that little, nothing is rented.
+    #[arg(long, global = true, value_name = "USD", value_parser = machine::usd_micros)]
+    max_price: Option<i64>,
     /// None: show the available commands.
     #[command(subcommand)]
     command: Option<Command>,
@@ -155,7 +158,19 @@ enum Command {
 /// Parses the command line, loads the config once, runs the verb and renders its refusal. Exit
 /// codes follow the operation's outcome.
 /// `notices` is the text `cozy licenses` prints, which the embedded page holds.
+///
+/// On a thread with room, as Calcifer's: a verb's futures nest deeper than the 1 MB that Windows gives a program's first one, in a debug
+/// build at least (cl-1709). Pages are committed only as touched.
 pub fn main(notices: Option<&'static str>) -> ExitCode {
+    let thread = std::thread::Builder::new().name("cozy".into()).stack_size(32 << 20).spawn(move || run_verb(notices));
+    match thread.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(error) => output::refuse(false, &Error::new(Kind::Internal, "runtime", error.to_string())),
+    }
+}
+
+fn run_verb(notices: Option<&'static str>) -> ExitCode {
     completion::answer(|| dev::hide(Cli::command()));
     let matches = match dev::hide(Cli::command()).try_get_matches() {
         Ok(matches) => matches,
@@ -191,7 +206,8 @@ pub fn main(notices: Option<&'static str>) -> ExitCode {
         return output::refuse(cli.json, &error);
     }
     let warnings = loaded.warnings.clone();
-    let ctx = Context::new(cli.json, cli.full, cli.yes, loaded, output::Term::detect());
+    let mut ctx = Context::new(cli.json, cli.full, cli.yes, loaded, output::Term::detect());
+    ctx.max_price = cli.max_price;
     for warning in &warnings {
         output::warn(warning);
     }
