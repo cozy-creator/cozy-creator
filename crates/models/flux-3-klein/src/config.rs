@@ -29,7 +29,7 @@ pub const FLUX3_MAX_SIDE: u32 = 4096;
 pub const FLUX3_MATCH_MAX_PIXELS: u64 = 4 * 1024 * 1024;
 pub const FLUX3_MULTI_REFERENCE_MAX_PIXELS: u64 = 1024 * 1024;
 /// The most the picture to edit goes in at beside other references.
-pub const FLUX3_EDITED_BESIDE_REFERENCES_MAX_PIXELS: u64 = 4 * 1024 * 1024;
+pub const FLUX3_EDITED_BESIDE_REFERENCES_MAX_PIXELS: u64 = 3 * 1024 * 1024;
 pub const FLUX3_MAX_REFERENCES: usize = 10;
 
 /// Exact FLUX.3 Klein prompt token padding length (`D8`):
