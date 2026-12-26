@@ -7189,7 +7189,7 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}

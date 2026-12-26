@@ -120,7 +120,8 @@ export interface EnhanceAssetRequest {
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
 export interface EnhanceAssetResponse {
-  status: "enhanced" | "cached" | "skipped" | "off"
+  /** `later`: no running machine was free to read it ahead on, so a render does. */
+  status: "enhanced" | "cached" | "skipped" | "later" | "off"
   model_key?: string
   prompt?: string
   rewriter?: string | null

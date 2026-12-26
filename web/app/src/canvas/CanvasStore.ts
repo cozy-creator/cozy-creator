@@ -445,6 +445,8 @@ export class CanvasStore {
   readonly drawn = signal(false)
   readonly estimates = signal<ReadonlyMap<string, BoxEstimate>>(new Map())
   readonly machineSet = signal("")
+  /** Whether one of them is up with nothing running, which is when a prompt is read ahead of its render. */
+  readonly machineFree = signal(false)
   readonly refusing = signal<{ el: Element; why: string } | null>(null)
   readonly dropTargets = new Map<Element, DropTarget>()
 

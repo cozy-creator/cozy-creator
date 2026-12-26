@@ -2673,7 +2673,7 @@ impl Calcifer {
                 (payload, level, said)
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
-            Ok(EnhanceOutcome::Skipped { note }) => {
+            Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
                     None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
                     gone => gone,

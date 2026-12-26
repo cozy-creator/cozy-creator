@@ -11,7 +11,7 @@ const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten
  *  server saves it, by the basis the box has now, so nothing runs on a machine. */
 async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
   const asked: Array<Record<string, unknown>> = []
-  const state: { hold: boolean; fails?: boolean; chosen?: Record<string, { value: unknown; said?: string }> } = { hold: false }
+  const state: { hold: boolean; fails?: boolean; later?: boolean; chosen?: Record<string, { value: unknown; said?: string }> } = { hold: false }
   let box = ""
   const patch = async (fields: object) =>
     expect(await page.evaluate(async ([url, body]) => (await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" }, body })).status, [box, JSON.stringify({ fields })])).toBe(200)
@@ -21,6 +21,7 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
     box = route.request().url().replace(/\/enhance$/, "")
     const n = asked.length
     if (state.hold) return
+    if (state.later) return route.fulfill({ json: { status: "later", note: "No running machine is free now." } })
     if (state.fails) return route.fulfill({ json: { status: "skipped", note: "No machine answers." } })
     const read = await page.evaluate(async (url) => (await fetch(url)).json(), box)
     const basis = read.asset?.basis ?? read.basis
@@ -221,11 +222,21 @@ test("what the prompt says about length and sound is shown before a render, and 
     await expect.poll(() => saved(scratch)).toMatch(/duration_s: null/)
     await expect(line).not.toContainText("By hand")
 
+    // With no machine free to read ahead on, the render does, and no length is named before it.
+    state.later = true
+    await prompt.click()
+    await page.keyboard.press("End")
+    await page.keyboard.type(" Hail.")
+    await expect(line).toContainText("Your words are read when you press Render.")
+    await expect(time).toHaveText("reads your words first")
+    await shots.snap(page, "later")
+
+    state.later = false
     state.fails = true
     await prompt.click()
     await page.keyboard.press("End")
     await page.keyboard.type(" Fog.")
-    await expect(line).toContainText("Your words couldn’t be read, so the usual goes: 5 s")
+    await expect(line).toContainText("Your words couldn’t be read. Render tries again; if that fails too, the usual goes: 5 s")
     await shots.snap(page, "unread")
     health.assertClean("at the end")
   } finally {

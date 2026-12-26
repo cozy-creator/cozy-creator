@@ -152,7 +152,8 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    Skipped { note: String },
+    /// `later`: no machine was free to read ahead on, so a render asks for it.
+    Skipped { note: String, later: bool },
     Off,
 }
 
@@ -381,7 +382,8 @@ impl EnhancerService {
             Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
             // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
             Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
+            Err(fail) if fail.error.code == vlm::NONE_FREE => Ok(EnhanceOutcome::Skipped { note: fail.error.message, later: true }),
+            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, later: false }),
         }
     }
 
@@ -1424,12 +1426,17 @@ mod tests {
             .await
             .expect("soft fallback must not error");
         match skipped {
-            EnhanceOutcome::Skipped { note } => {
-                assert!(note.contains("skipped"));
+            EnhanceOutcome::Skipped { note, later } => {
+                assert!(!later && note.contains("skipped"));
                 assert!(note.contains("using raw prompt"));
             }
             other => panic!("expected Skipped, got {other:?}"),
         }
+
+        // With no machine free to read ahead on, the words are read by the render, and the note doesn't say they never are.
+        let put_off = || async { Err(Error::new(Kind::Unavailable, vlm::NONE_FREE, "Later.")) };
+        let later = svc.enhance_with(key.clone(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, put_off).await.unwrap();
+        assert_eq!(later, EnhanceOutcome::Skipped { note: "Later.".into(), later: true });
 
         // Cut off by Calcifer's stop, it isn't skipped (cl-1628).
         let stopped = svc

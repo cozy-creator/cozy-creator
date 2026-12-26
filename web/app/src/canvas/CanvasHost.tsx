@@ -155,6 +155,8 @@ function useMachines(store: CanvasStore, pinned: string[]) {
   const automatic = [...rented, ...up].map((machine) => machine.name).concat(status.local_usable ? ["local"] : [])
   const names = alive.length ? alive : automatic
   const key = names.join()
+  const free = listed.some((machine) => names.includes(machine.name) && machine.state === "ready" && machine.running === 0)
+  useEffect(() => store.machineFree.set(free), [store, free])
   // biome-ignore lint/correctness/useExhaustiveDependencies: the names, as text
   useEffect(() => {
     const unbind = store.bindPorts({ machines: () => names })

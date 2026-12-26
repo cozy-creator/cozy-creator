@@ -43,18 +43,19 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   // What a video costs goes by its length, so that stands beside Render whoever chose it.
   const length = settingsOf(view, tools).find(({ field }) => field.unit === "s")
   const video = length && `${settingWords(length.field, length.value)} video`
-  const reading = view.ui.reading === "now"
+  // Until the words are read, the length and the time are nobody's to name.
+  const unread = view.ui.reading === "now" ? "reading your words…" : view.ui.reading ? "reads your words first" : undefined
   const estimate = estimates.get(name)
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
-  if (runMs === undefined && !faster && !video && !reading) return null
+  if (runMs === undefined && !faster && !video && !unread) return null
   const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
   const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
     <span className="render-notes">
-      {(runMs !== undefined || video || reading) && (
-        <span className="render-time" role="note" aria-label="Render time" title={runMs !== undefined ? `Typical time on ${where}, once it starts` : undefined}>
-          {reading ? "reading your words…" : [video, runMs !== undefined && about(runMs)].filter(Boolean).join(" · ")}
+      {(runMs !== undefined || video || unread) && (
+        <span className="render-time" role="note" aria-label="Render time" title={runMs !== undefined && !unread ? `Typical time on ${where}, once it starts` : undefined}>
+          {unread ?? [video, runMs !== undefined && about(runMs)].filter(Boolean).join(" · ")}
         </span>
       )}
       {faster && (

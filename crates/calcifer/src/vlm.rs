@@ -343,6 +343,9 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
 /// The code of what a stop of Calcifer cut off: it didn't fail, and what asked for it asks again after the start.
 pub(crate) const STOPPING: &str = "calcifer_stopping";
 
+/// The code of what was asked ahead of a render while no running machine was free: the render asks for it.
+pub(crate) const NONE_FREE: &str = "speculative_deferred";
+
 fn stopping() -> Error {
     Error::new(Kind::Unavailable, STOPPING, "Calcifer is stopping.")
 }
@@ -849,8 +852,8 @@ async fn submit_internal_run(
         if filtered.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
-                "speculative_deferred",
-                "All ready machines are busy; prompt enhancement will run when you press Render.",
+                NONE_FREE,
+                "No running machine is free now, so your prompt is read and rewritten when you press Render.",
             ));
         }
         effective_on = filtered;
