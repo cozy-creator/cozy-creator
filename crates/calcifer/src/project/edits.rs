@@ -11,6 +11,24 @@ const ANOTHER: usize = 2000;
 /// has it. Words kept between two longer changes go with them: two rewrites of a text read better one after the other than mixed.
 pub(super) fn edits(from: &str, to: &str) -> Vec<Splice> {
     let (was, is) = (words(from), words(to));
+    let kept = kept(from, to, &was, &is);
+    let (mut found, mut at, mut here, mut there) = (vec![], 0, 0, 0);
+    let ends = (from.len()..from.len(), to.len()..to.len());
+    for (old, new) in kept.into_iter().map(|(old, new)| (was[old].clone(), is[new].clone())).chain([ends]) {
+        let (before, after) = (&from[here..old.start], &to[there..new.start]);
+        if before != after {
+            let change = differing(before, after);
+            found.push(Splice { at: at + change.at, ..change });
+        }
+        at += from[here..old.end].chars().count() as u32;
+        (here, there) = (old.end, new.end);
+    }
+    found.reverse();
+    found
+}
+
+/// The words of `from` that `to` still has, by their places in each.
+fn kept(from: &str, to: &str, was: &[Range<usize>], is: &[Range<usize>]) -> Vec<(usize, usize)> {
     let mut kept = shared(&was.iter().map(|word| &from[word.clone()]).collect::<Vec<_>>(), &is.iter().map(|word| &to[word.clone()]).collect::<Vec<_>>());
     let (mut gone, mut next): (Vec<Range<usize>>, usize) = (vec![], 0);
     for &(word, _) in kept.iter().chain(&[(was.len(), is.len())]) {
@@ -27,19 +45,50 @@ pub(super) fn edits(from: &str, to: &str) -> Vec<Splice> {
         }
     }
     kept.retain(|(word, _)| !gone.iter().any(|gone| gone.contains(word)));
-    let (mut found, mut at, mut here, mut there) = (vec![], 0, 0, 0);
-    let ends = (from.len()..from.len(), to.len()..to.len());
-    for (old, new) in kept.into_iter().map(|(old, new)| (was[old].clone(), is[new].clone())).chain([ends]) {
-        let (before, after) = (&from[here..old.start], &to[there..new.start]);
-        if before != after {
-            let change = differing(before, after);
-            found.push(Splice { at: at + change.at, ..change });
-        }
-        at += from[here..old.end].chars().count() as u32;
-        (here, there) = (old.end, new.end);
+    kept
+}
+
+/// What a text becomes that two sides changed apart (cl-1574).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Merged {
+    One,
+    Other,
+    /// Both are changes of one text, and merge letter by letter.
+    Letters,
+    /// They're two texts now, of which one stands whole. Whether each side wrote it anew: at least one did.
+    Two { one: bool, other: bool },
+}
+
+/// What becomes of a text that said `was` when two sides parted, and says `one` and `other` now. It's two texts once both changed the same words,
+/// or one wrote in or beside what the other took out, and one of them left less than half of the old text, or there was none.
+pub(super) fn merged(was: &str, one: &str, other: &str) -> Merged {
+    let empty = |text: &str| text.trim().is_empty();
+    match (one == other || other == was, one == was) {
+        (true, _) => return Merged::One,
+        (_, true) => return Merged::Other,
+        // Taken out by one, and written in by the other: what's written stands.
+        _ if empty(other) => return Merged::One,
+        _ if empty(one) => return Merged::Other,
+        _ => {}
     }
-    found.reverse();
-    found
+    let held = words(was);
+    let [(mine, anew), (theirs, theirs_anew)] = [one, other].map(|to| {
+        let is = words(to);
+        let kept = kept(was, to, &held, &is);
+        // Each change: the words it took out, and whether it put any in.
+        let (mut changes, mut here, mut there) = (vec![], 0, 0);
+        for &(old, new) in kept.iter().chain(&[(held.len(), is.len())]) {
+            if here < old || there < new {
+                changes.push((here..old, there < new));
+            }
+            (here, there) = (old + 1, new + 1);
+        }
+        (changes, kept.len() * 2 < held.len() || held.is_empty())
+    });
+    let beside = |(out, _): &(Range<usize>, bool), (at, puts): &(Range<usize>, bool)| *puts && !out.is_empty() && at.start <= out.end && out.start <= at.end;
+    let same = |a: &(Range<usize>, bool), b: &(Range<usize>, bool)| a.0.start.max(b.0.start) < a.0.end.min(b.0.end) || beside(a, b) || beside(b, a);
+    let meet = held.is_empty() || mine.iter().any(|a| theirs.iter().any(|b| same(a, b)));
+    if meet && (anew || theirs_anew) { Merged::Two { one: anew, other: theirs_anew } } else { Merged::Letters }
 }
 
 /// Whether `letter` is a word by itself: its script is written without spaces.
@@ -116,6 +165,27 @@ fn differing(from: &str, to: &str) -> Splice {
 mod tests {
     use automerge::{AutoCommit, ObjType, ROOT, ReadDoc as _, transaction::Transactable as _};
     use serde_json::{Value, json};
+
+    /// What `edits.json` says of two texts, from both sides.
+    #[test]
+    fn two_texts_or_two_changes_of_one() {
+        use super::Merged::{Letters, One, Other, Two};
+        let cases: Value = serde_json::from_str(include_str!("edits.json")).unwrap();
+        let text = |held: &Value| held.as_str().unwrap().to_owned();
+        for case in cases["two"].as_array().unwrap() {
+            let [from, one, other] = ["from", "one", "other"].map(|key| text(&case[key]));
+            let (made, turned) = match &text(&case["made"])[..] {
+                "same" => (One, One),
+                "one" => (One, Other),
+                "other" => (Other, One),
+                "letters" => (Letters, Letters),
+                "one anew" => (Two { one: true, other: false }, Two { one: false, other: true }),
+                "both anew" => (Two { one: true, other: true }, Two { one: true, other: true }),
+                made => panic!("{made}"),
+            };
+            assert_eq!((super::merged(&from, &one, &other), super::merged(&from, &other, &one)), (made, turned), "{from:?} -> {one:?} | {other:?}");
+        }
+    }
 
     /// What `edits.json` says: the edits of a change, and what two changes of one text make together.
     #[test]

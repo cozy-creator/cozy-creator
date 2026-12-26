@@ -40,10 +40,11 @@ function shared(was: string[], is: string[]): [number, number][] {
   return []
 }
 
-/** What turns `from` into `to`, in Unicode code points, whole words staying whole words where they're the same: the last first, so each one's
- *  place is as `from` has it. As Calcifer works it out (`edits.rs`); its `edits.json` holds for both. */
-export function edits(from: string, to: string): Splice[] {
-  const [was, is] = [from, to].map((text) => Array.from(text.matchAll(WORDS), ({ 0: word, index }) => ({ word, at: index, end: index + word.length })))
+interface Word { word: string; at: number; end: number }
+const wordsIn = (text: string): Word[] => Array.from(text.matchAll(WORDS), ({ 0: word, index }) => ({ word, at: index, end: index + word.length }))
+
+/** The words of `was` that `is` still has, by their places in each. */
+function keptOf(was: Word[], is: Word[]): [number, number][] {
   const kept = shared(was.map(({ word }) => word), is.map(({ word }) => word))
   // Words kept between two longer changes go with them: two rewrites of a text read better one after the other than mixed.
   const gone: { at: number; end: number }[] = []
@@ -53,9 +54,42 @@ export function edits(from: string, to: string): Splice[] {
     next = word + 1
     for (let [one, other] = gone.slice(-2); other && other.at - one.end < Math.min(one.end - one.at, other.end - other.at); [one, other] = gone.slice(-2)) gone.splice(-2, 2, { at: one.at, end: other.end })
   }
+  return kept.filter(([word]) => !gone.some((gone) => gone.at <= word && word < gone.end))
+}
+
+/** What becomes of a text that said `was` when two sides parted, and says `one` and `other` now (edits.rs `merged`, by the same table): one side's,
+ *  both `letters` merged, or it's `two` texts by now, and says which side wrote its own anew. */
+export function mergedOf(was: string, one: string, other: string): "one" | "other" | "letters" | { one: boolean; other: boolean } {
+  if (one === other || other === was) return "one"
+  if (one === was) return "other"
+  if (!other.trim()) return "one"
+  if (!one.trim()) return "other"
+  const held = wordsIn(was)
+  const [mine, theirs] = [one, other].map((to) => {
+    const is = wordsIn(to), kept = keptOf(held, is)
+    // Each change: the words it took out, and whether it put any in.
+    const changes: { at: number; end: number; puts: boolean }[] = []
+    let [here, there] = [0, 0]
+    for (const [old, now] of [...kept, [held.length, is.length]]) {
+      if (here < old || there < now) changes.push({ at: here, end: old, puts: there < now })
+      ;[here, there] = [old + 1, now + 1]
+    }
+    return { changes, anew: kept.length * 2 < held.length || !held.length }
+  })
+  type Change = (typeof mine.changes)[number]
+  const beside = (out: Change, put: Change) => put.puts && out.at < out.end && put.at <= out.end && out.at <= put.end
+  const same = (a: Change, b: Change) => Math.max(a.at, b.at) < Math.min(a.end, b.end) || beside(a, b) || beside(b, a)
+  const meet = !held.length || mine.changes.some((a) => theirs.changes.some((b) => same(a, b)))
+  return meet && (mine.anew || theirs.anew) ? { one: mine.anew, other: theirs.anew } : "letters"
+}
+
+/** What turns `from` into `to`, in Unicode code points, whole words staying whole words where they're the same: the last first, so each one's
+ *  place is as `from` has it. As Calcifer works it out (`edits.rs`); its `edits.json` holds for both. */
+export function edits(from: string, to: string): Splice[] {
+  const [was, is] = [from, to].map(wordsIn)
   const found: Splice[] = []
   let [at, counted, here, there] = [0, 0, 0, 0]
-  const stay = kept.filter(([word]) => !gone.some((gone) => gone.at <= word && word < gone.end)).map(([old, now]) => [was[old], is[now]])
+  const stay = keptOf(was, is).map(([old, now]) => [was[old], is[now]])
   for (const [old, now] of [...stay, [from, to].map(({ length }) => ({ at: length, end: length }))]) {
     const [a, b] = [from.slice(here, old.at), to.slice(there, now.at)]
     if (a !== b) {
@@ -122,6 +156,11 @@ export function merge(base: string, ours: string, theirs: string): string {
     const joined = sides.every((_, side) => !beside(side, last.on[side], 1).match(WORDS) && starts(beside(side, on[side], -1)))
     return joined ? ` ${letter}` : letter
   }).join("")
+}
+
+/** `merge`, but of two texts ours: it's Calcifer that says what comes of the two, by the heads ours was written on (crdt.rs `typed`). */
+export function mergeOne(base: string, ours: string, theirs: string): string {
+  return typeof mergedOf(base, ours, theirs) === "object" ? ours : merge(base, ours, theirs)
 }
 
 const isMap = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -251,11 +290,11 @@ export function listed<T extends { rawPins: unknown[] }>(character: T): Omit<T, 
 
 /** `ours` and `theirs`, each made from `base` in the field `key`, as one, as Calcifer saves it (crdt.rs `saved_over`): prose by its words (`merge`),
  *  a list by its items, what either took out gone and what either added there; elsewhere ours, unless ours is still `base`. */
-export function mergeValue(prose: (key: string) => boolean, key: string, base: unknown, ours: unknown, theirs: unknown): unknown {
+export function mergeValue(prose: (key: string) => boolean, key: string, base: unknown, ours: unknown, theirs: unknown, texts = merge): unknown {
   if (same(ours, base)) return theirs
   if (same(theirs, base) || same(theirs, ours)) return ours
-  if (key === "character") return unpaired(mergeValue(prose, "", paired(base), paired(ours), paired(theirs)))
-  if (prose(key) && typeof base === "string" && typeof ours === "string" && typeof theirs === "string") return merge(base, ours, theirs)
+  if (key === "character") return unpaired(mergeValue(prose, "", paired(base), paired(ours), paired(theirs), texts))
+  if (prose(key) && typeof base === "string" && typeof ours === "string" && typeof theirs === "string") return texts(base, ours, theirs)
   const lists = [base, ours, theirs].map((value) => (value == null ? [] : value))
   if (lists.every(Array.isArray) && (ours != null || theirs != null)) {
     const [was, mine, held] = lists as unknown[][]
@@ -269,7 +308,7 @@ export function mergeValue(prose: (key: string) => boolean, key: string, base: u
       if (from < 0) return void is.push([-1, item])
       const { at, moved: goes } = made[from]
       if (at < 0) return
-      const merged = mergeValue(prose, "", was[from], mine[at], item)
+      const merged = mergeValue(prose, "", was[from], mine[at], item, texts)
       if (goes) moved.set(at, merged)
       else is.push([at, merged])
     })
@@ -282,7 +321,7 @@ export function mergeValue(prose: (key: string) => boolean, key: string, base: u
         if (there.some((one) => one.at === from) || same(item, was[from])) return
       } else {
         const both = is.find(([place, other]) => place < 0 && (same(other, item) || (isMap(item) && (item.id ?? item.ref) != null && alike(other, item))))
-        if (both) return void both.splice(0, 2, at, mergeValue(prose, "", null, item, both[1]))
+        if (both) return void both.splice(0, 2, at, mergeValue(prose, "", null, item, both[1], texts))
       }
       const after = is.reduce((last, [place], n) => (place >= 0 && place < at && (last < 0 || place > is[last][0]) ? n : last), -1)
       is.splice(after + 1, 0, [at, put])
@@ -296,7 +335,7 @@ export function mergeValue(prose: (key: string) => boolean, key: string, base: u
     const cut = theirs.clip != null && !same(ends(was), ends(ours))
     const keys = [...new Set([...Object.keys(ours), ...Object.keys(theirs)])]
     return Object.fromEntries(keys.flatMap((key) => {
-      const merged = cut && ["in", "out", "frames"].includes(key) ? ours[key] : mergeValue(prose, key, was[key], ours[key], theirs[key])
+      const merged = cut && ["in", "out", "frames"].includes(key) ? ours[key] : mergeValue(prose, key, was[key], ours[key], theirs[key], texts)
       return merged == null ? [] : [[key, merged]]
     }))
   }

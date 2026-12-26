@@ -19,12 +19,16 @@ use crate::packages_store::PackagesStore;
 use super::{
     character::{from_the_document, in_the_document, listed, paired, unpaired},
     db::{CardRow, OpRow, Stored},
-    edits::{alone, edits},
+    edits::{Merged, alone, edits, merged},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::{mention, mention_moved, mentions_in, name_key, strip_role},
     written::{Boxed, Written, rename_field_mentions},
 };
+
+#[path = "two_texts.rs"]
+mod two_texts;
+pub(super) use two_texts::{Lost, with_lost};
 
 pub(super) const FORMAT: i64 = 1;
 
@@ -45,6 +49,14 @@ struct Beside {
     path: String,
     stands: String,
     others: BTreeSet<String>,
+}
+
+/// What typed words come to: where they are now, what's there then, and the text they took the place of.
+#[derive(Debug, PartialEq)]
+pub(super) struct Typed {
+    pub place: Vec<String>,
+    pub words: String,
+    pub lost: Option<Lost>,
 }
 
 /// One splice of a box's words, in Unicode code points: `delete` of them at `at`, then `insert`.
@@ -733,22 +745,18 @@ impl Document {
 
     /// What the words at `path` of box `id` (a field, or nested words in one: `shots.1.prompt`) say once `splices`, made on them as the
     /// document stood at `heads`, merge with all written since: by character, as Automerge merges text, so two people typing in one
-    /// prompt keep both (cl-904). Words that weren't text then, or have been put whole since, merge from what they said then. With them,
-    /// where they are now: a row may have moved since, and words whose row is gone are refused, never dropped. None: they say `to` already.
-    pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice], to: Option<&str>) -> Result<Option<(Vec<String>, String)>, Error> {
+    /// prompt keep both (cl-904). Words that weren't text then, or have been put whole since, merge from what they said then; if they're two
+    /// texts by now, as a sync brings another one, what's typed stands, and what stood is kept beside it (cl-1574). With them, where they are now: a row may have moved since,
+    /// and words whose row is gone are refused, never dropped. None: they say `to` already.
+    pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice], to: Option<&str>) -> Result<Option<Typed>, Error> {
         let steps: Vec<String> = split_field_path(path).into_iter().map(str::to_owned).collect();
         let heads = heads.iter().map(|head| head.parse::<ChangeHash>().map_err(invalid)).collect::<Result<Vec<_>, _>>()?;
         // Typed on the project as it stands, as one person typing is: nothing to merge, and nothing copied.
         if heads.iter().collect::<BTreeSet<_>>() == self.heads.iter().collect::<BTreeSet<_>>() {
             let now = self.projected_words(id, &steps);
             if to == Some(now.as_str()) { return Ok(None); }
-            let mut words: Vec<char> = now.chars().collect();
-            for splice in splices {
-                let at = (splice.at as usize).min(words.len());
-                let delete = (splice.delete as usize).min(words.len() - at);
-                words.splice(at..at + delete, splice.insert.chars()).for_each(drop);
-            }
-            return Ok(Some((steps, words.into_iter().collect())));
+            let words = spliced(&now, splices);
+            return Ok(Some(Typed { place: steps, words, lost: None }));
         }
         let mut now = self.doc.clone();
         let mut then = now.fork_at(&heads).map_err(|_| {
@@ -765,9 +773,16 @@ impl Document {
             for splice in splices {
                 splice_in(&mut then, text, splice)?;
             }
-            return Ok(Some((place, together(now, then, text)?)));
+            return Ok(Some(Typed { place, words: together(now, then, text)?, lost: None }));
         }
-        Ok(Some((place, merged_words(&words_of(&then, id, &steps)?, &current, splices)?)))
+        let was = words_of(&then, id, &steps)?;
+        let words = spliced(&was, splices);
+        if let Merged::Two { .. } = merged(&was, &words, &current) {
+            // The newest, and what the person sees.
+            let lost = Lost { id: id.to_owned(), field: place[0].clone(), text: current, stands: words.clone() };
+            return Ok(Some(Typed { place, words, lost: Some(lost) }));
+        }
+        Ok(Some(Typed { place, words: merged_words(&was, &current, splices)?, lost: None }))
     }
 
     /// The fields of box `id` as the document stood at `heads`: what a save made there was made from. None: it stands there still, or has no such
@@ -804,7 +819,11 @@ impl Document {
             found
         });
         let mut told = BTreeSet::new();
-        beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
+        let names = self.names();
+        let lost = self.lost().into_iter().filter_map(|Lost { id, field, text, .. }| {
+            Some(format!("Two texts were written for `{field}` of {} at once. One stands, and the other was: {text} (This goes once it's changed.)", names.get(&id)?))
+        });
+        beside.iter().filter_map(|held| self.told(held)).chain(lost).filter(|said| told.insert(said.clone())).collect()
     }
 
     /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.
@@ -931,6 +950,17 @@ fn names_in(projection: &Projection) -> Names {
     record_entries(projection, "boxes").filter(|(_, row)| present(row)).map(|(id, row)| (id.clone(), text(row, "name"))).collect()
 }
 
+/// What each box that was called as `was` says is called now, by the key of its name then.
+fn called(was: &Names, now: &Names) -> Names {
+    let mut called = Names::new();
+    for (id, was) in was {
+        if let Some(is) = now.get(id) {
+            called.entry(name_key(was)).or_insert_with(|| is.clone());
+        }
+    }
+    called
+}
+
 /// The project as one computer had it before a merge.
 struct Side {
     projection: Projection,
@@ -943,12 +973,7 @@ struct Side {
 impl Side {
     fn of(doc: &AutoCommit, names: &Names) -> Result<Self, Error> {
         let projection = project(doc, &mut Vec::new())?;
-        let mut called = Names::new();
-        for (id, was) in names_in(&projection) {
-            if let Some(is) = names.get(&id) {
-                called.entry(name_key(&was)).or_insert_with(|| is.clone());
-            }
-        }
+        let called = called(&names_in(&projection), names);
         let history = super::history::renamed_in(ops_in(&projection)?, called.clone());
         Ok(Self { projection, called, history })
     }
@@ -1816,6 +1841,17 @@ fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, 
         _ if wins => wanted.clone(),
         _ => now.clone(),
     }
+}
+
+/// What `splices` make of `text`.
+fn spliced(text: &str, splices: &[Splice]) -> String {
+    let mut words: Vec<char> = text.chars().collect();
+    for splice in splices {
+        let at = (splice.at as usize).min(words.len());
+        let delete = (splice.delete as usize).min(words.len() - at);
+        words.splice(at..at + delete, splice.insert.chars()).for_each(drop);
+    }
+    words.into_iter().collect()
 }
 
 /// `theirs` and `splices`, both made on `base`, as one.
@@ -2994,7 +3030,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .unwrap().1;
+            .unwrap().words;
         assert_eq!(fast, "a silver fox in snow");
 
         // Concurrent merge path (stale heads): peer appends " at dusk" while local replaces "red" -> "silver".
@@ -3010,7 +3046,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .unwrap().1;
+            .unwrap().words;
         assert_eq!(merged_pos, "a silver fox in snow at dusk");
 
         let merged_neg = doc
@@ -3022,7 +3058,7 @@ mod tests {
                 None,
             )
             .unwrap()
-            .unwrap().1;
+            .unwrap().words;
         assert_eq!(merged_neg, "watermark, blurry, lowres");
     }
 
@@ -3046,7 +3082,7 @@ mod tests {
         let mut doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
         let heads = doc.heads();
         doc.update_stored(&said("one two three"), &said("one two three four"), &[]).unwrap();
-        let (_, words) = doc.typed("shot-id", "story", &heads, &[Splice { at: 0, delete: 0, insert: "zero ".into() }], Some("zero one two three")).unwrap().unwrap();
+        let words = doc.typed("shot-id", "story", &heads, &[Splice { at: 0, delete: 0, insert: "zero ".into() }], Some("zero one two three")).unwrap().unwrap().words;
         assert_eq!(words, "zero one two three four");
     }
 

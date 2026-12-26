@@ -14,11 +14,11 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, carried, edits, merge
+let vite, CanvasStore, ApiError, carried, edits, merge, mergedOf
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
-  ;({ carried, edits, merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ carried, edits, merge, mergedOf } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
 })
 after(() => vite.close())
@@ -125,6 +125,9 @@ it("has the edits of a change, and two changes together, as Calcifer has them", 
   const cases = JSON.parse(readFileSync(new URL("../../../crates/calcifer/src/project/edits.json", import.meta.url), "utf8"))
   for (const { from, to, edits: right } of cases.edits) assert.deepEqual(edits(from, to), right, `${from} -> ${to}`)
   for (const { from, one, other, merged } of cases.merged) assert.deepEqual([merge(from, one, other), merge(from, other, one)], [merged, merged])
+  const said = (made, turned = false) => (typeof made === "string" ? (turned ? { one: "other", other: "one" }[made] ?? made : made) : made.one && made.other ? "both anew" : made.one !== turned ? "one anew" : "other anew")
+  for (const { from, one, other, made } of cases.two) if (made === "same") assert.equal(mergedOf(from, one, other), "one")
+  else assert.deepEqual([said(mergedOf(from, one, other)), said(mergedOf(from, other, one), true)], [made, made], `${from} -> ${one} | ${other}`)
 })
 
 it("keeps the caret where it was in the words when both ends change", () => {

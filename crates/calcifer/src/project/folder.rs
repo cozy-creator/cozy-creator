@@ -2986,6 +2986,11 @@ impl Folder {
         });
     }
 
+    /// A text that what's written in this act takes the place of, though it's no change of it (`crdt::Lost`).
+    pub(super) fn keep_beside(&self, lost: super::crdt::Lost) -> Result<(), Error> {
+        self.extra(|extra| extra.beside.push(lost))
+    }
+
     fn extra(&self, change: impl FnOnce(&mut Extra)) -> Result<(), Error> {
         self.act(|| {
             change(&mut acting(self.id()).expect("in its act").extra.borrow_mut());
