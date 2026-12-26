@@ -3,7 +3,7 @@
 //! land on their way in. Its boxes name a file only by a hex prefix of its hash (`Lock::matching`), so nothing in it names this computer.
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
@@ -1354,6 +1354,8 @@ struct Shared {
     /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
     /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
     file_sizes: Mutex<HashMap<String, u64>>,
+    /// The files in `files/` that a power loss could still take, by relative path: stored, and not flushed since (`Folder::sure`).
+    unsure: Mutex<HashSet<String>>,
     /// The packages installed here, once the project is opened with them.
     packages: OnceLock<Arc<PackagesStore>>,
 }
@@ -1664,6 +1666,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         book: Mutex::default(),
         films: Mutex::default(),
         file_sizes: Mutex::default(),
+        unsure: Mutex::default(),
         packages: OnceLock::new(),
     });
     shared.insert(key, Arc::downgrade(&held));
@@ -3091,11 +3094,26 @@ impl Folder {
     /// `source`, a file a run saved, kept: copied whole before it is named, once per content, and in the lock's table.
     pub(crate) fn keep(&self, source: &Path) -> Result<String, Error> {
         drop(self.held()?);
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.collecting();
         let sha256 = hash(source)?;
         let path = file_of(&sha256, source);
         self.store(&path, |part| std::fs::copy(source, part).map(drop))?;
+        drop(held);
+        self.sure(&path)?;
         Ok(sha256)
+    }
+
+    /// Returns once the file at `path` in `files/` outlives a power loss. For who stored it or found it there, before a row names it. On a
+    /// busy disk this takes long: hold nothing that others wait for.
+    fn sure(&self, path: &str) -> Result<(), Error> {
+        let unsure = || self.shared.unsure.lock().unwrap_or_else(|e| e.into_inner());
+        if !unsure().contains(path) {
+            return Ok(());
+        }
+        let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
+        crate::store::blocking(|| durable::for_good(&at)).map_err(|e| io_at(&at, e))?;
+        unsure().remove(path);
+        Ok(())
     }
 
     /// Words a tool answered, kept as `keep` keeps a file it saved: a box of words' version (xs-204).
@@ -3110,9 +3128,10 @@ impl Folder {
     /// else its own extension: a hard link with `link`, else a copy.
     pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<(), Error> {
         drop(self.held()?);
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.lock()?.files.get(sha256).is_some_and(|file| self.file_exists(&file.path)) {
-            return Ok(());
+        let held = self.collecting();
+        if let Some(there) = self.lock()?.files.remove(sha256).filter(|file| self.file_exists(&file.path)) {
+            drop(held);
+            return self.sure(&there.path);
         }
         let mut head = Vec::new();
         std::fs::File::open(source).and_then(|file| file.take(8192).read_to_end(&mut head)).map_err(|e| io_at(source, e))?;
@@ -3121,18 +3140,21 @@ impl Folder {
             true => Ok(()),
             false => std::fs::copy(source, part).map(drop),
         })?;
-        Ok(())
+        drop(held);
+        self.sure(&path)
     }
 
     /// `source`, a file Calcifer made beside the project, moved into `files/` under its hash, and in the lock's table.
     pub(crate) fn take(&self, source: &Path) -> Result<String, Error> {
         drop(self.held()?);
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.collecting();
         let sha256 = hash(source)?;
         let path = file_of(&sha256, source);
         if !self.store(&path, |part| std::fs::rename(source, part))? {
             let _ = std::fs::remove_file(source);
         }
+        drop(held);
+        self.sure(&path)?;
         Ok(sha256)
     }
 
@@ -3321,11 +3343,15 @@ impl Folder {
         field: &'static str,
         write: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Kept, String> {
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.collecting();
         if let Some(kept) = self.own(&sha256).filter(|kept| self.file_exists(&kept.file.path)) {
+            drop(held);
+            self.sure(&kept.file.path).map_err(|e| e.into_message())?;
             return Ok(kept);
         }
         let already = !self.store(&path, write).map_err(|e| e.into_message())?;
+        drop(held);
+        self.sure(&path).map_err(|e| e.into_message())?;
         Ok(Kept { file: File { path, sha256, ..Default::default() }, field, already })
     }
 
@@ -3353,7 +3379,6 @@ impl Folder {
         let before_files = super::stamp(&dir);
         if durable::rename_over(source, &at).is_ok() {
             sealed(&at);
-            durable::soon(&at);
             self.note_file_stored(path, &before_files);
             return Ok(true);
         }
@@ -3363,7 +3388,8 @@ impl Folder {
         })
     }
 
-    /// `path` (a file's) made by `write` at a part beside it, synced before rename, and then named, unless a valid file is there.
+    /// `path` (a file's) made by `write` at a part beside it, synced before rename, and then named, unless a valid file is there. A power
+    /// loss could still take it until it's `sure`.
     /// Overwrites corrupt 0-byte files for non-empty digests and removes `.part` on error. Whether it wrote it.
     fn store(&self, path: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<bool, Error> {
         let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
@@ -3388,6 +3414,7 @@ impl Folder {
                 }
             }
             let before_files = super::stamp(&dir);
+            self.shared.unsure.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
             durable::rename_over(&part, &at)?;
             Ok(before_files)
         });
@@ -3399,7 +3426,6 @@ impl Folder {
             }
         };
         sealed(&at);
-        durable::soon(&at);
         self.note_file_stored(path, &before_files);
         Ok(true)
     }

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast::{Receiver, error::{RecvError, TryRecvError}};
 
-use super::{chat_tests::deep, made_new, migrate_tests::build_test_api};
+use super::{chat_fit_tests::{Chat, SMALL}, chat_tests::deep, folder::{self, Folder}, made_new, migrate_tests::build_test_api};
 use crate::{api::Api, store::RunJournal as _};
 
 /// The test's folder, for the processes of its own that it starts.
@@ -65,6 +65,8 @@ struct Watched {
     ended: usize,
     /// The first run's flushes: what follows is of the one whose file is fetched.
     linked: usize,
+    /// What a person was told, and how many flushes there had been then.
+    told: BTreeMap<String, usize>,
 }
 
 static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -223,6 +225,15 @@ async fn over(api: &Arc<Api>, film: &str, run: &Run) -> Run {
     }
 }
 
+/// A temporary folder may be on a disk that ends with its machine, where nothing is flushed.
+fn on_a_disk() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    match DiskClass::of(temp.path()) {
+        DiskClass::Ephemeral => tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap(),
+        _ => temp,
+    }
+}
+
 fn fixture(name: &str, folder: &Path) -> String {
     let ran = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("project::power_loss_tests::{name}"), "--nocapture"])
@@ -340,6 +351,92 @@ fn a_refused_flush_takes_no_earlier_takes_file() {
     assert!(failed.is_empty(), "{failed}");
 }
 
+const QUESTION: &str = "What color is my paper boat?";
+/// A picture of one pixel.
+const PICTURE: &str =
+    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6338916204000356015fe81784520000000049454e44ae426082";
+
+/// In a process of its own: a person drops a picture in, writes to a chat, and is answered.
+#[test]
+fn what_a_person_gives_is_watched() {
+    let Some(folder) = std::env::var_os(FOLDER).map(PathBuf::from) else { return };
+    deep(async move {
+        *WATCHED.lock().unwrap() = Some(Watched { folder: folder.clone(), ..Default::default() });
+        Durable::watch(flushed);
+        let live = tempfile::Builder::new().prefix(LIVE).rand_bytes(0).tempdir_in(&folder).unwrap();
+        let film = live.path().join("film");
+        let api = build_test_api(live.path());
+        fs::create_dir(&film).unwrap();
+        made_new(&api, &film, "Film", false).unwrap();
+        let project = api.projects.open(&api, &film).unwrap();
+        let chat = Chat::with(live, api, project, SMALL, 8_192).await;
+        let told = |what: &str| {
+            let mut held = WATCHED.lock().unwrap();
+            let watched = held.as_mut().unwrap();
+            let flushes = watched.moments.len();
+            watched.told.insert(what.to_owned(), flushes);
+        };
+        told("begins");
+        let held = crate::runs::files::hold_in(&chat.api, &chat.project.id, &hex::decode(PICTURE).unwrap()).unwrap();
+        chat.post("imports", json!({ "source": held.to_string(), "name": "photo" })).await;
+        told("dropped in");
+        chat.sends("chat", QUESTION, None, 1).await;
+        told("sent");
+        chat.till("its answer", |chat| chat.newest("chat") == 1 && chat.idle()).await;
+        chat.project.folder.settled().unwrap();
+        told("answered");
+        flushed(Path::new(""), 0);
+        let watched = WATCHED.lock().unwrap().take().unwrap();
+        fs::write(folder.join("watched.json"), serde_json::to_vec(&watched).unwrap()).unwrap();
+        std::process::exit(0);
+    });
+}
+
+/// cl-1760: what a person was told is in the project outlives a power loss at any moment after: a picture they dropped in, their message
+/// to a chat, and its answer. And at any moment at all, no version names a file that isn't there, whole.
+#[test]
+fn what_a_person_gives_outlives_a_power_loss_at_any_moment() {
+    let temp = on_a_disk();
+    let folder = platform::durable::canonical(temp.path()).unwrap();
+    let failed = fixture("what_a_person_gives_is_watched", &folder);
+    assert!(failed.is_empty(), "{failed}");
+    let watched: Watched = serde_json::from_slice(&fs::read(folder.join("watched.json")).unwrap()).unwrap();
+    println!("{} flushes of its database, {} of whole files, told: {:?}", watched.flushes[0], watched.whole.len(), watched.told);
+    let (mut states, mut wrong) = (0, vec![]);
+    for (moment, sure) in watched.moments.iter().enumerate().skip(watched.told["begins"]) {
+        let copy = folder.join(KEPT).join(moment.to_string());
+        let database = fs::read(copy.join(DATABASES[0])).unwrap();
+        let log = fs::read(beside(&copy.join(DATABASES[0]), "-wal")).unwrap_or_default();
+        for end in ends(&log, sure[0]) {
+            for gone in [false, true] {
+                states += 1;
+                let left = folder.join(format!("left-{states}"));
+                copied(&copy.join("film"), &left.join("film"));
+                if gone {
+                    unsure(&left, &watched, moment).iter().for_each(|file| fs::remove_file(file).unwrap());
+                }
+                fs::write(left.join(DATABASES[0]), &database).unwrap();
+                fs::write(beside(&left.join(DATABASES[0]), "-wal"), &log[..end]).unwrap();
+                let film = Folder::at(&left.join("film"));
+                let (lock, walk) = (film.lock().unwrap(), film.walk_now().unwrap());
+                let whole: BTreeSet<String> = fs::read_dir(left.join(MADE[0])).into_iter().flatten().filter_map(|file| folder::hash_regular(&file.unwrap().path()).ok()).collect();
+                let named = |name: &str| lock.asset(name).into_iter().flat_map(|asset| &asset.versions).flat_map(|version| version.files.values()).cloned().collect::<Vec<_>>();
+                let (photo, answer) = (named("photo"), named("chat"));
+                let at = format!("flush {moment}, log cut at {end}, unsure files gone: {gone}");
+                wrong.extend(photo.iter().chain(&answer).filter(|sha256| !whole.contains(*sha256)).map(|sha256| format!("{at}: a version names {sha256}, which isn't there")));
+                let told = |what: &str| moment >= watched.told[what];
+                let asked = format!("{lock:?}{walk:?}").contains(QUESTION);
+                wrong.extend([(told("dropped in") && photo.is_empty(), "the picture is lost"), (told("sent") && !asked, "the message is lost"), (told("answered") && answer.is_empty(), "the answer is lost")]
+                    .into_iter().filter(|(lost, _)| *lost).map(|(_, what)| format!("{at}: {what}")));
+                drop((lock, walk, film));
+                fs::remove_dir_all(left).unwrap();
+            }
+        }
+    }
+    println!("{states} states");
+    assert!(states > 20 && wrong.is_empty(), "{} went wrong in {states} states:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// How it went on after a power loss.
 #[derive(Debug, Serialize, Deserialize)]
 struct WentOn {
@@ -396,11 +493,7 @@ fn a_calcifer_starts_after_the_power_loss() {
 
 #[test]
 fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
-    // A temporary folder may be on a disk that ends with its machine, where nothing is flushed.
-    let mut temp = tempfile::tempdir().unwrap();
-    if DiskClass::of(temp.path()) == DiskClass::Ephemeral {
-        temp = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
-    }
+    let temp = on_a_disk();
     let folder = platform::durable::canonical(temp.path()).unwrap();
     let live = folder.join(LIVE);
     fs::create_dir(&live).unwrap();

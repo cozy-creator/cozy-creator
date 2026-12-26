@@ -917,10 +917,7 @@ impl Calcifer {
                 }
             }
             let rename_ms = rename_began.elapsed().as_secs_f64() * 1000.0;
-            // Its bytes reached the disk before its name (`check`), and this name is durable soon. The one it keeps is flushed below.
-            if let Some(directory) = dest.parent() {
-                platform::durable::soon(directory);
-            }
+            // Its bytes reached the disk before its name (`check`). The name it keeps is flushed below.
             let (id, name, index, rev) = (run.id.as_str(), &item.name, item.index, item.rev);
             let project_began = Instant::now();
             let mut unlisted = None;
