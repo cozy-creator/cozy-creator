@@ -11,6 +11,8 @@ pub(super) struct FakeMount {
     busy_unmount: Arc<AtomicBool>,
     /// Whether it's mounted can't be read.
     unread: Arc<AtomicBool>,
+    /// How often it was looked at.
+    looks: Arc<std::sync::atomic::AtomicUsize>,
     forced_end: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
@@ -29,6 +31,7 @@ impl MountHandle for FakeMount {
     }
 
     fn reconcile(&mut self) -> project_mount::Result<()> {
+        self.looks.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -136,6 +139,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         mounted: Arc::new(AtomicBool::new(true)),
         busy_unmount: Arc::new(AtomicBool::new(false)),
         unread: Arc::default(),
+        looks: Arc::default(),
         forced_end: Arc::new(AtomicBool::new(false)),
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
@@ -1209,6 +1213,46 @@ async fn a_deadline_s_lock_that_broke_off_is_begun_again() {
     past_its_limit(&vault.root);
     lock_aside(&tokio::runtime::Handle::current(), vault.root.clone(), |_| panic!("this lock breaks off"));
     start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+/// While a run goes on past its project's limit, the clock looks at it now and then, not without a pause. As the run ends, it looks at once.
+/// In a process of its own: another test's clock doesn't know of the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_past_its_project_s_limit_is_asked_for_now_and_then() {
+    if std::env::var_os("COZY_RUNS_ON_FIXTURE").is_none() {
+        let name = "project::vault::locking_tests::a_run_past_its_project_s_limit_is_asked_for_now_and_then";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"])
+            .env("COZY_RUNS_ON_FIXTURE", "1").output().unwrap();
+        return assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "runs-on", "one");
+    clocks_off(&vault.root);
+    let open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+    let (end, ends) = tokio::sync::oneshot::channel::<()>();
+    let work = |_| async move {
+        let _ = ends.await;
+        Err(error("ended", "it ends"))
+    };
+    api.calcifer.here(Some(&open.id), "own", "digest", "test/own".into(), Default::default(), &Default::default(), vec![], work).await.unwrap();
+    past_its_limit(&vault.root);
+    LOCKING.lock().unwrap().remove(&vault.root);
+    stir();
+    // The first ask is through by then: no machine answers here, so it's made three times, and the run isn't on one.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = vault.mount.looks.load(Ordering::Acquire);
+    assert!(before > 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let looks = vault.mount.looks.load(Ordering::Acquire) - before;
+    assert!(looks < 20, "{looks} looks in a second");
+    assert_eq!(status(&vault.root).state, "unlocked");
+    drop(open);
+    end.send(()).unwrap();
+    let ended = Instant::now();
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+    // Sooner than by the next ask, which is due 8 s from here.
+    assert!(ended.elapsed() < Duration::from_secs(7), "{:?}", ended.elapsed());
 }
 
 /// The clock's one thread looks at every open project. It asks for no other project's folder there, though it can't read this one: a folder
