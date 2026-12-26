@@ -182,6 +182,9 @@ pub struct GeneratedReportSummary {
     pub comfy_cells: usize,
     pub comfy_speed_wins: usize,
     pub comfy_speed_losses: usize,
+    /// Cells without a speed verdict, as the two arms' files have different sizes.
+    #[serde(default)]
+    pub comfy_sizes_differ: usize,
     pub kernel_alerts: usize,
     pub kernel_sweep_groups: usize,
     pub kernel_sweep_runs: usize,
@@ -1300,12 +1303,17 @@ pub fn generate_report(
             .map(normalize_gpu_id)
             .unwrap_or_else(|| "unknown".to_owned());
         gpus_with_data.insert(gpu_id.clone());
-        comfy_cells_map.insert((gpu_id, rec.model.clone(), rec.case_id.clone()), rec);
+        // The newest: one made at another size or with another ComfyUI stays in the cache beside it.
+        let cell = comfy_cells_map.entry((gpu_id, rec.model.clone(), rec.case_id.clone())).or_insert(rec);
+        if rec.created_at > cell.created_at {
+            *cell = rec;
+        }
     }
 
     let mut comfy_rows: Vec<Value> = Vec::new();
     let mut comfy_speed_wins = 0usize;
     let mut comfy_speed_losses = 0usize;
+    let mut comfy_sizes_differ = 0usize;
 
     for ((gpu_id, model, case_id), comfy_rec) in &comfy_cells_map {
         // Never silently fall back to stale `v0.1.0-first` / `v0.1.0-perf` worker builds when
@@ -1320,10 +1328,16 @@ pub fn generate_report(
             Some(gpu_id),
         );
 
+        let sizes = [cozy_rec, Some(*comfy_rec)].map(|rec| rec.and_then(|rec| size_of(cache, rec)));
         let (speed_verdict, speedup_vs_comfy) = match (
             cozy_rec.and_then(CacheRecord::primary_time_s),
             comfy_rec.primary_time_s(),
         ) {
+            // Times of two sizes say nothing about which is faster.
+            (Some(_), Some(_)) if matches!(sizes, [Some(ours), Some(theirs)] if ours != theirs) => {
+                comfy_sizes_differ += 1;
+                ("sizes_differ", None)
+            }
             (Some(zt), Some(ct)) if zt > 0.0 && ct > 0.0 => {
                 let ratio = round2(ct / zt);
                 if zt <= ct {
@@ -1380,8 +1394,8 @@ pub fn generate_report(
             "speed_verdict": speed_verdict,
             "speedup_vs_comfy": speedup_vs_comfy,
             "precision_note": precision_note,
-            "cozy": cozy_rec.map(|r| record_to_report_json(r, cozy_asset, eval_by_record_key.get(&r.cache_key))),
-            "comfyui": record_to_report_json(comfy_rec, comfy_asset, eval_by_record_key.get(&comfy_rec.cache_key)),
+            "cozy": cozy_rec.map(|r| sized(record_to_report_json(r, cozy_asset, eval_by_record_key.get(&r.cache_key)), sizes[0])),
+            "comfyui": sized(record_to_report_json(comfy_rec, comfy_asset, eval_by_record_key.get(&comfy_rec.cache_key)), sizes[1]),
         }));
     }
 
@@ -1675,6 +1689,7 @@ pub fn generate_report(
             "comfy_cells": comfy_rows.len(),
             "comfy_speed_wins": comfy_speed_wins,
             "comfy_speed_losses": comfy_speed_losses,
+            "comfy_sizes_differ": comfy_sizes_differ,
             "kernel_alerts": kernel_alerts.len(),
             "kernel_sweep_groups": kernel_rows.len(),
             "kernel_sweep_runs": kernel_sweep_runs,
@@ -1710,6 +1725,7 @@ pub fn generate_report(
         comfy_cells: comfy_rows.len(),
         comfy_speed_wins,
         comfy_speed_losses,
+        comfy_sizes_differ,
         kernel_alerts: kernel_alerts.len(),
         kernel_sweep_groups: kernel_rows.len(),
         kernel_sweep_runs,
@@ -1845,6 +1861,24 @@ fn case_display_title(case_id: &str, case: Option<&PromptCase>) -> String {
         "perf_sdxl_4k_hidiffusion" => "SDXL 4096² HiDiffusion".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// The size of what `rec` made, read from the file. Without the file, what the record says.
+fn size_of(cache: &BenchCache, rec: &CacheRecord) -> Option<(u32, u32)> {
+    let file = rec.output_blob.as_deref().map(|blob| cache.blob_abs_path(blob)).filter(|path| path.is_file());
+    let read = file.and_then(|path| match &rec.media_kind[..] {
+        "video" => strassen_media::Mp4Reader::probe(&path).ok().map(|probe| (probe.width, probe.height)),
+        _ => strassen_media::probe_file(&path).map(|header| (header.width, header.height)),
+    });
+    read.or(rec.width.zip(rec.height))
+}
+
+/// `card` with the size that the file has.
+fn sized(mut card: Value, size: Option<(u32, u32)>) -> Value {
+    if let Some((width, height)) = size {
+        (card["width"], card["height"]) = (json!(width), json!(height));
+    }
+    card
 }
 
 fn record_to_report_json(
@@ -2061,6 +2095,14 @@ function renderEvalChips(ev) {
   return chips.join(' ');
 }
 
+// The speed verdict of a Cozy and ComfyUI cell. There's none for two sizes.
+function speedBadge(row) {
+  const size = (rec) => `${rec.width}×${rec.height}`;
+  if (row.speed_verdict === 'sizes_differ') return `<span class="badge warn">NO SPEED VERDICT · Cozy ${size(row.cozy)}, ComfyUI ${size(row.comfyui)}</span>`;
+  const cls = row.speed_verdict === 'win' ? 'win' : (row.speed_verdict === 'loss' ? 'loss' : 'neutral');
+  return `<span class="badge ${cls}">${row.speed_verdict.toUpperCase()}${row.speedup_vs_comfy ? ` · ${row.speedup_vs_comfy}×` : ''}</span>`;
+}
+
 function renderArmCard(label, rec, kept) {
   if (!rec) return `<div class="arm"><div class="arm-title"><span>${esc(label)}</span><span class="badge neutral">Missing</span></div></div>`;
   const media = rec.asset
@@ -2107,9 +2149,7 @@ function renderArmCard(label, rec, kept) {
             const row = cellMap.get(`${g.id}::${w.model}::${w.case_id}`);
             if (!row) return `<td><span class="badge neutral">Not run</span></td>`;
             const c = row.comfyui, z = row.cozy;
-            const cls = row.speed_verdict === 'win' ? 'win' : (row.speed_verdict === 'loss' ? 'loss' : 'neutral');
-            const sp = row.speedup_vs_comfy ? ` (${row.speedup_vs_comfy}×)` : '';
-            return `<td><div><b>${fmtSec(z?.time_s)}</b> / ${fmtSec(c?.time_s)}</div><span class="badge ${cls}">${row.speed_verdict.toUpperCase()}${sp}</span></td>`;
+            return `<td><div><b>${fmtSec(z?.time_s)}</b> / ${fmtSec(c?.time_s)}</div>${speedBadge(row)}</td>`;
           }).join('') + `</tr>`).join('') + `</tbody></table>`;
   }
 
@@ -2208,7 +2248,7 @@ function renderArmCard(label, rec, kept) {
   const el = document.getElementById('tab-comfy');
   el.innerHTML = `<div class="filters">
     <select id="comfy-gpu"><option value="">All GPUs (${gpus.length})</option>${gpus.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('')}</select>
-    <select id="comfy-verdict"><option value="">All verdicts</option><option value="loss">Losses only</option><option value="win">Wins only</option></select>
+    <select id="comfy-verdict"><option value="">All verdicts</option><option value="loss">Losses only</option><option value="win">Wins only</option><option value="sizes_differ">Two sizes only</option></select>
   </div><div id="comfy-list"></div>`;
   function draw() {
     const gf = document.getElementById('comfy-gpu').value;
@@ -2219,7 +2259,7 @@ function renderArmCard(label, rec, kept) {
         <div class="card-head">
           <h3>${esc(r.gpu_name)} · ${esc(r.model_name)} — ${esc(r.case_title)}</h3>
           <div>
-            <span class="badge ${r.speed_verdict === 'win' ? 'win' : (r.speed_verdict === 'loss' ? 'loss' : 'neutral')}">${r.speed_verdict.toUpperCase()}${r.speedup_vs_comfy ? ' · ' + r.speedup_vs_comfy + '×' : ''}</span>
+            ${speedBadge(r)}
             ${r.precision_note ? `<span class="badge warn">${esc(r.precision_note)}</span>` : ''}
           </div>
         </div>
@@ -2497,6 +2537,46 @@ mod tests {
             ).unwrap().unwrap();
             assert!(score.ssim.unwrap() > 0.97);
             assert_eq!(score.copy_paste_detected, Some(copied));
+        }
+    }
+
+    /// Which arm is faster is said only of two pictures of one size, and by the files: a record can have the size that was asked for.
+    #[test]
+    fn a_speed_verdict_needs_two_pictures_of_one_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        for (case, ours, theirs) in [("same", 32u32, 32), ("larger", 64, 32), ("no_file", 64, 0)] {
+            for (track, size, seconds) in [("cozy", ours, 1.0), ("comfyui", theirs, 2.0)] {
+                let mut rec = base_record(&format!("{track}-{case}"), case, "rc/0.30.0");
+                rec.track = track.to_owned();
+                (rec.warm_median_s, rec.wall_s, rec.execution_s) = (Some(seconds), Some(seconds), Some(seconds));
+                if track == "comfyui" {
+                    (rec.arm, rec.cozy_version) = ("comfyui".to_owned(), None);
+                }
+                if size > 0 {
+                    let png = strassen_media::encode_png_rgb(&vec![90; (size * size * 3) as usize], size, size).unwrap();
+                    let (sha, blob) = cache.put_blob_bytes(&png, "png").unwrap();
+                    (rec.output_sha256, rec.output_blob) = (Some(sha), Some(blob));
+                }
+                cache.put_record(&rec).unwrap();
+            }
+        }
+        // One from before, of another size, whose key sorts behind the new one's.
+        let mut old = cache.get_record("comfyui", "comfyui-same").unwrap().unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 16 * 16 * 3], 16, 16).unwrap();
+        (old.cache_key, old.created_at) = ("comfyui-same-old".to_owned(), "2026-12-17T00:00:00Z".to_owned());
+        old.output_blob = Some(cache.put_blob_bytes(&png, "png").unwrap().1);
+        cache.put_record(&old).unwrap();
+        let cfg = BenchReportConfig { current_version: Some("rc/0.30.0".to_owned()), skip_eval: true, ..BenchReportConfig::default() };
+        let summary = generate_report(&cache, &tmp.path().join("report"), &cfg, &BenchScorers::none()).unwrap();
+        assert_eq!((summary.comfy_speed_wins, summary.comfy_speed_losses, summary.comfy_sizes_differ), (1, 0, 2));
+        let data: Value = serde_json::from_slice(&fs::read(&summary.data_json).unwrap()).unwrap();
+        let row = |case: &str| data["comfy_rows"].as_array().unwrap().iter().find(|row| row["case_id"] == case).unwrap().clone();
+        assert_eq!((&row("same")["speed_verdict"], &row("same")["speedup_vs_comfy"]), (&json!("win"), &json!(2.0)));
+        for case in ["larger", "no_file"] {
+            let row = row(case);
+            assert_eq!((&row["speed_verdict"], &row["speedup_vs_comfy"]), (&json!("sizes_differ"), &Value::Null), "{case}");
+            assert_eq!((&row["cozy"]["width"], &row["comfyui"]["width"]), (&json!(64), &json!(32)), "{case}");
         }
     }
 
