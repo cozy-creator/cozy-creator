@@ -1157,9 +1157,12 @@ impl AttentionMask {
         }
     }
 
-    /// This mask for some of its `seq_q` queries over the same `seq_k` keys, or `None` if it can't be taken apart. Both
-    /// 8-bit kernels compute a range that begins at a multiple of 128 as they do within the whole.
+    /// This mask for some of its `seq_q` queries over the same `seq_k` keys, or `None` if it can't be taken apart there:
+    /// the 8-bit kernels compute a range as within the whole only if it begins at a multiple of 128.
     pub fn of_queries(self, rows: std::ops::Range<usize>, seq_q: usize, seq_k: usize) -> Option<Self> {
+        if !rows.start.is_multiple_of(128) {
+            return None;
+        }
         match self {
             Self::Dense => Some(self),
             Self::SolBlockSparse { block_size, sink_tokens, sink_q_tokens, first_query, tau } => {

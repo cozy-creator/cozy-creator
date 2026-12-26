@@ -14927,7 +14927,7 @@ impl LiveExecBackend {
                             };
                             let (sink_q_u, sink_k_u) = sol_effective_sink_tokens(
                                 sink_tokens,
-                                explicit_sink_q,
+                                explicit_sink_q.or(first_query.map(|first| sink_tokens.saturating_sub(first))),
                                 sq as usize,
                                 sk as usize,
                             );
@@ -31984,8 +31984,8 @@ mod cr444_runtime_safety_tests {
         }
     }
 
-    /// Dense and Sol attention in 8 bits give each part of the queries as they give it in the whole, bit for bit, also from
-    /// a captured graph. cuDNN doesn't promise that for 16 bits: there the largest difference is printed.
+    /// Dense and Sol attention in 8 bits and FlashAttention in 16 give each part of the queries as they give it in the
+    /// whole, bit for bit, also from a captured graph. cuDNN doesn't promise that: there the largest difference is printed.
     #[cfg(feature = "cuda")]
     #[test]
     fn a_part_of_the_queries_is_computed_as_in_the_whole() {
@@ -31995,7 +31995,6 @@ mod cr444_runtime_safety_tests {
             eprintln!("[skip] a_part_of_the_queries_is_computed_as_in_the_whole: no CUDA GPU");
             return;
         };
-        let (heads, head_dim) = (8usize, 128usize);
         let budget = HardwareBudget {
             usable_vram_bytes: 6 << 30,
             vram_cap_bytes: None,
@@ -32011,10 +32010,10 @@ mod cr444_runtime_safety_tests {
         };
         // Rows of one block of 64 share one of 24 directions, so that Sol has something to choose between.
         let tensor = |seed: u64, rows: usize| -> Vec<u8> {
-            let row_len = heads * head_dim;
-            (0..rows * row_len)
+            const ROW: usize = 1024;
+            (0..rows * ROW)
                 .flat_map(|at| {
-                    let (row, column) = ((at / row_len) as u64, (at % row_len) as u64);
+                    let (row, column) = ((at / ROW) as u64, (at % ROW) as u64);
                     let direction = (row / 64).wrapping_mul(7) % 24;
                     let shared = random((direction << 32) | column);
                     f32_to_bf16_bits(shared + 0.5 * random((seed << 56) | at as u64)).to_le_bytes()
@@ -32025,10 +32024,15 @@ mod cr444_runtime_safety_tests {
         let exact = PrecisionReq::exact_dense();
         let in_8_bits = exact.with_operand_quant(OperandQuantMask::INT8);
         let sol = AttentionMask::sol_block_sparse(700, 1.0);
-        for (seq_q, seq_k) in [(5_000usize, 5_000usize), (5_000, 5_400), (41_000, 41_000)] {
+        // At 4,352 the dense kernel of an RTX 50 card takes smaller tiles for the whole than for its parts.
+        for (seq_q, seq_k) in [(4_352usize, 4_352usize), (5_000, 5_000), (5_000, 5_400), (41_000, 41_000)] {
             let values = [tensor(1, seq_q), tensor(2, seq_k), tensor(3, seq_k)];
-            // `parts` of the queries, each with the mask that `mask_of` gives it.
-            let run = |precision: PrecisionReq, parts: usize, capture: bool, mask_of: &dyn Fn(std::ops::Range<usize>) -> AttentionMask| {
+            // `parts` of the queries, each with the mask that `mask_of` gives it, all by `kernel`.
+            let run = |kernel: &str, parts: usize, capture: bool, mask_of: &dyn Fn(std::ops::Range<usize>) -> AttentionMask| {
+                let precision = if kernel.contains("int8") { in_8_bits } else { exact };
+                let head_dim = if kernel.starts_with("cudnn") { 64 } else { 128 };
+                let heads = 1024 / head_dim;
+                let len = if parts == 1 { seq_q } else { seq_q.div_ceil(parts).next_multiple_of(128) };
                 let rows = |n| TensorDesc::new(vec![1, n, heads, head_dim], DType::Bf16, Layout::Bshd);
                 let g = Net::record(
                     &[("q", rows(seq_q)), ("k", rows(seq_k)), ("v", rows(seq_k))],
@@ -32042,7 +32046,6 @@ mod cr444_runtime_safety_tests {
                         if parts == 1 {
                             return attend(xs[0], 0..seq_q);
                         }
-                        let len = seq_q.div_ceil(parts).next_multiple_of(128);
                         let mut out = Vec::new();
                         for start in (0..seq_q).step_by(len) {
                             let rows = start..(start + len).min(seq_q);
@@ -32056,6 +32059,8 @@ mod cr444_runtime_safety_tests {
                 let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
                 let plan = compile_plan_for(&g, &backend, &budget).unwrap().plans.remove(0);
+                let by: Vec<_> = plan.arena.kernel_choices.iter().map(|choice| choice.kernel_id.as_str()).collect();
+                assert_eq!(by.iter().filter(|&&id| id == kernel).count(), seq_q.div_ceil(len), "{kernel} in {by:?}");
                 let inputs: BTreeMap<_, _> = g.inputs.iter().copied().zip(values.iter().cloned()).collect();
                 let mut out = Vec::new();
                 for _ in 0..if capture { 3 } else { 1 } {
@@ -32067,30 +32072,41 @@ mod cr444_runtime_safety_tests {
                 }
                 out
             };
-            for (name, precision, mask) in [("dense", in_8_bits, AttentionMask::Dense), ("Sol", in_8_bits, sol)] {
+            let sol_kernel = "block_sparse_attention_int8_mma";
+            for (kernel, mask) in [
+                ("attention_int8_mma", AttentionMask::Dense),
+                (sol_kernel, sol),
+                ("flash_attention_bf16", AttentionMask::Dense),
+            ] {
                 let part_of = |rows| mask.of_queries(rows, seq_q, seq_k).unwrap();
-                let whole = run(precision, 1, false, &|_| mask);
+                let whole = run(kernel, 1, false, &|_| mask);
                 for (parts, capture) in [(1, false), (3, false), (8, false), (8, true)] {
-                    let same = run(precision, parts, capture, &part_of) == whole;
-                    assert!(same, "{name}: {parts} parts of {seq_q} queries over {seq_k} keys, captured {capture}");
+                    let same = run(kernel, parts, capture, &part_of) == whole;
+                    assert!(same, "{kernel}: {parts} parts of {seq_q} queries over {seq_k} keys, captured {capture}");
                 }
             }
-            // Without its place a part looks at other keys, or this test would show nothing.
-            let whole = run(in_8_bits, 1, false, &|_| sol);
-            assert!(run(in_8_bits, 8, false, &|_| sol) != whole, "a part's place makes no difference for {seq_q} queries");
+            // Without its place alone a part looks at other keys, or this test would show nothing about it.
+            let displaced = |rows| match sol.of_queries(rows, seq_q, seq_k) {
+                Some(AttentionMask::SolBlockSparse { sink_tokens, sink_q_tokens: Some(exact), .. }) => {
+                    AttentionMask::sol_block_sparse_asymmetric(exact, sink_tokens, 1.0)
+                }
+                other => panic!("{other:?}"),
+            };
+            let whole = run(sol_kernel, 1, false, &|_| sol);
+            assert!(run(sol_kernel, 8, false, &displaced) != whole, "a part's place makes no difference for {seq_q} queries");
 
             let floats = |raw: &[u8]| -> Vec<f32> {
                 raw.chunks_exact(2).map(|b| bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect()
             };
-            let whole = floats(&run(exact, 1, false, &|_| AttentionMask::Dense));
-            let parts = floats(&run(exact, 8, false, &|_| AttentionMask::Dense));
+            let whole = floats(&run("cudnn_sdpa_bf16", 1, false, &|_| AttentionMask::Dense));
+            let parts = floats(&run("cudnn_sdpa_bf16", 8, false, &|_| AttentionMask::Dense));
             let (mut largest, mut other) = (0.0f32, 0usize);
             for (a, b) in whole.iter().zip(&parts) {
                 largest = largest.max((a - b).abs());
                 other += usize::from(a.to_bits() != b.to_bits());
             }
             let most = whole.iter().fold(0.0f32, |most, value| most.max(value.abs()));
-            eprintln!("16 bits, {seq_q} queries over {seq_k} keys in 8 parts: {other} of {} values differ, by at most {largest} of {most}", whole.len());
+            eprintln!("cuDNN, {seq_q} queries over {seq_k} keys in 8 parts: {other} of {} values differ, by at most {largest} of {most}", whole.len());
         }
     }
 
@@ -33424,6 +33440,7 @@ mod qwen4_primitives_tests {
         // A range of a range.
         let half = whole.of_queries(640..5000, 5000, 5000).unwrap();
         assert_eq!(place(half, 0..640, 4360, 5000), place(whole, 640..1280, 5000, 5000));
+        assert_eq!(whole.of_queries(64..5000, 5000, 5000), None);
         assert_eq!(AttentionMask::Causal.of_queries(0..128, 256, 256), None);
     }
 }
