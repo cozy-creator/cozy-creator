@@ -41,14 +41,15 @@ use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
+    ImageDitResolvedLayout, ModelError, PrepareMeta, ResolvedImageRef, StepCheckpointReader,
+    StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
     preserve_outpaint_rgba8, resolve_prepared_or, validate_ref_grids_tokens,
 };
 
 use crate::config::{
-    FLUX3_ALPHA, FLUX3_BASE_MAX_STEPS, FLUX3_MATCH_MAX_PIXELS, FLUX3_MAX_REFERENCES, FLUX3_MAX_TEXT_TOKENS,
+    FLUX3_ALPHA, FLUX3_BASE_MAX_STEPS, FLUX3_MAX_REFERENCES, FLUX3_MAX_TEXT_TOKENS,
     FLUX3_PAD_MULTIPLE, FLUX3_PATCH_PX, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
     FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinConfig, default_guidance, default_steps,
     padded_text_token_len,
@@ -58,7 +59,7 @@ use crate::layout::{
     prepare_multi_reference_rgba, prepare_single_reference_rgba, reference_canvas,
     resolve_flux3_effective_prompt,
 };
-pub use crate::layout::{lone_fit_max_pixels, prepared_reference_dims};
+pub use crate::layout::{edited_reference_dims, prepared_reference_dims};
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
     flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_head,
@@ -124,12 +125,12 @@ fn klein_ref_prep_policy(
 fn klein_standard_ref_rgba(
     rgba: &[u8],
     (src_w, src_h): (u32, u32),
-    lone_fit: Option<u64>,
+    total_cond_refs: usize,
     patch_px: u32,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)> {
     let (buf, w, h) = if patch_px == FLUX3_PATCH_PX {
-        if let Some(max_pixels) = lone_fit {
-            let p = prepare_single_reference_rgba(rgba, src_w, src_h, max_pixels)?;
+        if total_cond_refs <= 1 {
+            let p = prepare_single_reference_rgba(rgba, src_w, src_h)?;
             (p.rgba8, p.width, p.height)
         } else {
             prepare_multi_reference_rgba(rgba, src_w, src_h)?
@@ -138,6 +139,31 @@ fn klein_standard_ref_rgba(
         (rgba.to_vec(), src_w, src_h)
     };
     Ok((buf, None, w, h))
+}
+
+fn edited_beside_references(r: &ResolvedImageRef, total_cond_refs: usize, patch_px: u32) -> bool {
+    r.is_edit && total_cond_refs > 1 && patch_px == FLUX3_PATCH_PX
+}
+
+fn klein_ref_rgba(
+    rgba: &[u8],
+    (src_w, src_h): (u32, u32),
+    r: &ResolvedImageRef,
+    total_cond_refs: usize,
+    patch_px: u32,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)> {
+    if !edited_beside_references(r, total_cond_refs, patch_px) {
+        return klein_standard_ref_rgba(rgba, (src_w, src_h), total_cond_refs, patch_px);
+    }
+    let (w, h) = (r.prep_width, r.prep_height);
+    if (src_w, src_h) == (w, h) {
+        return Ok((rgba.to_vec(), None, w, h));
+    }
+    let rgba = resize_cover_crop_rgba8(
+        rgba, src_w as usize, src_h as usize, w as usize, h as usize, RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| AuthorError::InvalidOp { op: "flux3_klein::edited_reference".into(), detail: e.to_string() })?;
+    Ok((rgba, None, w, h))
 }
 
 /// Canonical Qwen3-VL-4B chat prompt framing for FLUX.3 Klein.
@@ -1442,13 +1468,15 @@ async fn run_klein_entrypoint<'r>(
             layout,
             klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve),
             |r, canvas_dims| {
-                if patch_px == FLUX3_PATCH_PX {
-                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, lone_fit_max_pixels(total_cond_refs, r.is_edit))?)
+                if edited_beside_references(r, total_cond_refs, patch_px) {
+                    Ok((r.prep_width, r.prep_height))
+                } else if patch_px == FLUX3_PATCH_PX {
+                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
                 } else {
                     Ok(canvas_dims)
                 }
             },
-            |rgba, dims, r| klein_standard_ref_rgba(rgba, dims, lone_fit_max_pixels(total_cond_refs, r.is_edit), patch_px),
+            |rgba, dims, r| klein_ref_rgba(rgba, dims, r, total_cond_refs, patch_px),
         )
         .await?;
         let mut ref_tensors =
@@ -1961,7 +1989,10 @@ fn build_klein_layout(
                     (ew, eh)
                 }
             } else { (sw, sh) };
-            prepared_reference_dims(rw, rh, lone_fit_max_pixels(total_cond_refs, has_edit_target && idx == 0)).map_err(|e| ModelError::InvalidInput(e.to_string()))
+            if idx == 0 && has_edit_target && total_cond_refs > 1 {
+                return edited_reference_dims((rw, rh), (ew, eh));
+            }
+            prepared_reference_dims(rw, rh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
         },
     )?;
     if is_single_upscale_canvas {
@@ -1974,7 +2005,7 @@ fn build_klein_layout(
         && planned.edit_frame.is_none()
         && let Some((rw, rh)) = planned.first_media_dims
     {
-        let ((fw, fh), (cw, ch)) = reference_canvas(rw.max(1), rh.max(1), FLUX3_MATCH_MAX_PIXELS).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let ((fw, fh), (cw, ch)) = reference_canvas(rw.max(1), rh.max(1)).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         (planned.width == cw && planned.height == ch && (fw != cw || fh != ch)).then(|| ((cw - fw) / 2, (ch - fh) / 2, fw, fh))
     } else { None };
 
@@ -2071,7 +2102,6 @@ mod tests {
     ) -> Result<PreparedImageRefRgba> {
         let interior_preserve = !layout.upscale
             && is_pure_outpaint(edit_frame, &layout.effective_prompt, total_cond_refs);
-        let lone_fit = lone_fit_max_pixels(total_cond_refs, layout.has_edit_target && idx == 0);
         prepare_image_reference_rgba(
             rgba,
             src_dims,
@@ -2080,13 +2110,15 @@ mod tests {
             edit_frame,
             klein_ref_prep_policy(patch_px, 4, interior_preserve),
             |canvas_dims| {
-                if patch_px == FLUX3_PATCH_PX {
-                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, lone_fit)?)
+                if edited_beside_references(&layout.references[idx], total_cond_refs, patch_px) {
+                    Ok((layout.references[idx].prep_width, layout.references[idx].prep_height))
+                } else if patch_px == FLUX3_PATCH_PX {
+                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
                 } else {
                     Ok(canvas_dims)
                 }
             },
-            |buf, dims| klein_standard_ref_rgba(buf, dims, lone_fit, patch_px),
+            |buf, dims| klein_ref_rgba(buf, dims, &layout.references[idx], total_cond_refs, patch_px),
         )
     }
 
@@ -2513,8 +2545,8 @@ mod tests {
             expected_tall
         );
 
-        // 3. Multi-ref with primary outpaint: the picture to edit is fitted as a lone one under a limit of its own, the other under 1 MP.
-        let staged_multi = make_staged(&[("img0", 2048, 2048), ("img1", 2048, 2048)]);
+        // 3. Multi-ref with primary outpaint: the picture to edit has the canvas's area, the other 1 MP.
+        let staged_multi = make_staged(&[("img0", 1024, 1024), ("img1", 1024, 1024)]);
         let multi_hints = pkg
             .prepare_invocation(
                 "image",
