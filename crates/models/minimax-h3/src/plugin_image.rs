@@ -39,7 +39,7 @@ use crate::image_h3::{
     H3_IMAGE_VISION_SHORT_EDGES, MinimaxH3ImageConfig, bound_short_edge,
     build_h3_image_packed_layout_with_compressed_refs, draw_h3_image_rng,
     encode_h3_image_reference_rgb8, h3_image_sigmas_f32, h3_image_timesteps,
-    pack_h3_image_condition_and_target_latents_with_prune, reference_latent_grid,
+    pack_h3_image_condition_and_target_latents_with_pruning, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
     H3AppliedEditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy,
@@ -283,6 +283,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
+    let white_margin_cfg = WhiteMarginPruneConfig::for_profile(profile);
     let kv_policy = H3ImageKvPolicy::for_profile(profile, H3_IMAGE_STEPS);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
@@ -476,8 +477,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
-        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
-        if prune_cfg.is_some() {
+        let need_rgb_guides = prune_cfg.is_some() || white_margin_cfg.is_some();
+        let mut ref_rgb_guides = Vec::with_capacity(if need_rgb_guides { ref_vae_resized.len() } else { 0 });
+        if need_rgb_guides {
             let ratio_px = cfg.vae_encoder.spatial_compression_ratio();
             for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_even_grids.iter()) {
                 let (used_w, used_h) = ((lw as usize) * ratio_px, (lh as usize) * ratio_px);
@@ -516,7 +518,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-        let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
+        let packed_latents = pack_h3_image_condition_and_target_latents_with_pruning(
             &ref_slices,
             &ref_noise_slices,
             &draws.target_noise,
@@ -524,10 +526,25 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             target_lat_w,
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
+            white_margin_cfg.as_ref(),
+            need_rgb_guides.then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
-        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
+        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
+        for log in &packed_latents.white_margin_pruned {
+            tracing::info!(
+                ref_idx = log.ref_idx,
+                kept = log.kept_tokens,
+                total = log.total_tokens,
+                dropped = log.dropped_tokens,
+                dropped_pct = format_args!("{:.1}", log.dropped_pct()),
+                "white-margin prune: ref #{} kept {}/{} tokens ({:.1}% dropped)",
+                log.ref_idx,
+                log.kept_tokens,
+                log.total_tokens,
+                log.dropped_pct()
+            );
+        }
         if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
             let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
                 / packed_latents.spatial_stats.tokens_before as f64;

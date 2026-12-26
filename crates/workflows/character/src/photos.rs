@@ -62,12 +62,20 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
         .map_err(|_| invalid("The vision model returned an incomplete photo analysis. Try again."))
 }
 
-fn crop_box(source: &Image, bounds: [f64; 4]) -> Result<CropInput> {
+/// Padding around the detected head bounding box as a fraction of its max side (`0.20` keeps
+/// full hair silhouettes and ears unclipped for downstream facial-expression sheets, `cr-677`).
+pub(super) const HEAD_CROP_PAD_RATIO: f64 = 0.20;
+
+pub(super) fn crop_rect_for_head(
+    width: u32,
+    height: u32,
+    bounds: [f64; 4],
+) -> Result<super::CropRect> {
     if !bounds.iter().all(|v| (0.0..=1000.0).contains(v)) {
         return Err(invalid(ONE_PERSON));
     }
-    let w = f64::from(source.width());
-    let h = f64::from(source.height());
+    let w = f64::from(width);
+    let h = f64::from(height);
     let [left, top, right, bottom] = bounds;
     let (left, top, right, bottom) = (
         left * w / 1000.,
@@ -78,15 +86,25 @@ fn crop_box(source: &Image, bounds: [f64; 4]) -> Result<CropInput> {
     if right - left < 48. || bottom - top < 48. {
         return Err(invalid("No usable face crop. Add a closer portrait."));
     }
-    let pad = ((right - left).max(bottom - top) * 0.12).round();
+    let pad = ((right - left).max(bottom - top) * HEAD_CROP_PAD_RATIO).round();
     let x = (left.floor() - pad).max(0.) as u32;
     let y = (top.floor() - pad).max(0.) as u32;
-    Ok(CropInput {
-        image: StagedMedia::new(source.staged_ref()).map_err(invalid)?,
+    Ok(super::CropRect {
         x,
         y,
         width: (right.ceil() + pad).min(w) as u32 - x,
         height: (bottom.ceil() + pad).min(h) as u32 - y,
+    })
+}
+
+fn crop_box(source: &Image, bounds: [f64; 4]) -> Result<CropInput> {
+    let rect = crop_rect_for_head(source.width(), source.height(), bounds)?;
+    Ok(CropInput {
+        image: StagedMedia::new(source.staged_ref()).map_err(invalid)?,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
     })
 }
 

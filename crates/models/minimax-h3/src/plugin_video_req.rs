@@ -195,6 +195,9 @@ pub struct H3ReferenceInput {
     pub has_audio: Option<bool>,
     /// A sound that only lends a character its voice (`voice_owner`): it's never the video's own.
     pub lends_voice: bool,
+    /// `true` when this reference carries `role == "edit"` (must NEVER have white-margin token
+    /// pruning applied).
+    pub is_edit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -580,6 +583,7 @@ fn parse_typed_prompt_references(
                 source,
                 has_audio,
                 lends_voice: prompt_ref.voice_owner.is_some(),
+                is_edit,
             },
             prompt_ref,
             always_include,
@@ -1188,6 +1192,7 @@ pub fn prepare_edit_request(
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
                 lends_voice: false,
+                is_edit: true,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
@@ -1339,6 +1344,7 @@ pub fn prepare_ref2va_segment_request(
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
                 lends_voice: false,
+                is_edit: false,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
@@ -1465,6 +1471,7 @@ impl MinimaxH3Request {
                 },
                 has_audio: Some(false),
                 lends_voice: false,
+                is_edit: false,
             }],
             first_frame,
             last_frame,
@@ -2172,6 +2179,7 @@ mod tests {
             source: MediaSource::Staged(path.clone()),
             has_audio: Some(false),
             lends_voice: false,
+            is_edit: false,
         };
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
         let range = |req: &MinimaxH3Request| {

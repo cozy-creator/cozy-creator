@@ -9,7 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::InferenceProfile;
-use strassen::prelude::{PcrgPruneConfig, PcrgRgbVideoGuide, prune_static_video_tokens_2d_with_rgb_guide};
+use strassen::prelude::{
+    PcrgPruneConfig, PcrgRgbVideoGuide, SpatialRgbGuide, WhiteMarginPruneConfig,
+    prune_static_video_tokens_2d_with_rgb_guide, prune_white_margin_tokens_guide,
+};
 use strassen_media::fit::{
     cap_reference_video_size, clamp_aspect_dims, sample_uniform_video_frames,
 };
@@ -94,6 +97,53 @@ impl H3PcrgSummary {
     }
 }
 
+/// Packed-sequence span of one `RefKind::Image` conditioning reference inside
+/// [`Ref2VaPackedPlan`]'s `protected_prefix` prior to PCRG / white-margin pruning (`cr-677`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRefPackedSpan {
+    /// 0-based index in the `references` slice (`ref #i`).
+    pub ref_idx: usize,
+    /// 0-based index in the `visual_conditions` / `image_rgb_guides` slice.
+    pub vis_idx: usize,
+    /// Starting packed row index inside `[0..protected_prefix)`.
+    pub packed_start: usize,
+    /// DiT latent patch grid height (`latent_h / patch_h`).
+    pub grid_h: usize,
+    /// DiT latent patch grid width (`latent_w / patch_w`).
+    pub grid_w: usize,
+}
+
+/// Per-reference white-margin pruning outcome recorded by
+/// [`Ref2VaPackedPlan::apply_white_margin_pruning_spans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3WhiteMarginRefPrune {
+    pub ref_idx: usize,
+    pub kept_tokens: usize,
+    pub total_tokens: usize,
+    pub dropped_tokens: usize,
+}
+
+impl H3WhiteMarginRefPrune {
+    #[inline]
+    pub fn dropped_pct(self) -> f64 {
+        if self.total_tokens == 0 {
+            0.0
+        } else {
+            (self.dropped_tokens as f64 / self.total_tokens as f64) * 100.0
+        }
+    }
+}
+
+/// Summary of border-connected white-margin pruning applied to non-edit `RefKind::Image`
+/// references inside [`Ref2VaPackedPlan`] (`cr-677`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3WhiteMarginPruneSummary {
+    pub pruned_refs: Vec<H3WhiteMarginRefPrune>,
+    pub total_tokens_before: usize,
+    pub total_tokens_after: usize,
+    pub dropped_tokens: usize,
+}
+
 /// Declarative per-modality and total reference limits for MiniMax-H3 multimodal requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MultimodalRefLimits {
@@ -139,7 +189,6 @@ impl MultimodalRefLimits {
         Ok(())
     }
 }
-
 const H3_REF_LIMITS: MultimodalRefLimits = MultimodalRefLimits {
     max_images: H3_MAX_IMAGE_REFERENCES,
     max_videos: H3_MAX_VIDEO_REFERENCES,
@@ -1710,6 +1759,160 @@ impl Ref2VaPackedPlan {
         }
         Ok(summary)
     }
+
+    /// Locate every single-frame `RefKind::Image` conditioning reference's contiguous packed span
+    /// inside `[0..self.protected_prefix())` prior to PCRG / white-margin pruning (`cr-677`).
+    ///
+    /// Because PCRG only ever touches unprotected conditioning video rows `>= protected_prefix()`,
+    /// spans captured here remain invariant across `apply_pcrg_pruning_with_rgb_guides` so both
+    /// pruners compose cleanly in the same run.
+    pub fn collect_image_ref_packed_spans(
+        &self,
+        references: &[RefLayoutEntry],
+        start_logical_offset: usize,
+    ) -> Result<Vec<ImageRefPackedSpan>> {
+        let [_, patch_h, patch_w] = self.patch_size;
+        let prefix = self.protected_prefix();
+        let mut offset = start_logical_offset;
+        let mut vis_idx = 0usize;
+        let mut spans = Vec::new();
+
+        for (ref_idx, r) in references.iter().enumerate() {
+            if !matches!(r.kind, RefKind::Image | RefKind::Video) {
+                continue;
+            }
+            let [tf, lh, lw] = r.visual_shape.ok_or_else(|| {
+                MinimaxH3Error::Geometry("visual reference missing visual_shape".into())
+            })?;
+            let grid_h = (lh / patch_h) as usize;
+            let grid_w = (lw / patch_w) as usize;
+            let total_rows = (tf as usize) * grid_h * grid_w;
+            if offset + total_rows > self.num_condition_video_rows {
+                return Err(MinimaxH3Error::Geometry(
+                    "reference visual rows disagree with num_condition_video_rows".into(),
+                ));
+            }
+            if r.kind == RefKind::Image && tf == 1 && total_rows > 0 {
+                let slice = &self.video_indices[offset..offset + total_rows];
+                let packed_start = slice[0];
+                if !slice
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &p)| p == packed_start + i)
+                {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "image reference {ref_idx} rows are not contiguous in packed order"
+                    )));
+                }
+                if packed_start + total_rows > prefix {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "image reference {ref_idx} span [{packed_start}..{}) exceeds protected_prefix ({prefix})",
+                        packed_start + total_rows
+                    )));
+                }
+                spans.push(ImageRefPackedSpan {
+                    ref_idx,
+                    vis_idx,
+                    packed_start,
+                    grid_h,
+                    grid_w,
+                });
+            }
+            offset += total_rows;
+            vis_idx += 1;
+        }
+        if offset != self.num_condition_video_rows {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "image span scan offset ({offset}) disagrees with num_condition_video_rows ({})",
+                self.num_condition_video_rows
+            )));
+        }
+        Ok(spans)
+    }
+
+    /// Apply targeted border-connected white-margin pruning (`cr-677`) to eligible non-edit
+    /// `RefKind::Image` spans captured via [`Self::collect_image_ref_packed_spans`].
+    ///
+    /// Preserves exact original 3D RoPE `position_ids` on every kept patch, keeps `first_frame` /
+    /// `last_frame` anchors, text, audio, edit images (`guide == None`), and target video 100%
+    /// untouched, and shortens `protected_prefix()` cleanly by the exact dropped token count.
+    /// Must be called BEFORE [`Self::build_timestep_plan`].
+    pub fn apply_white_margin_pruning_spans(
+        &mut self,
+        spans: &[ImageRefPackedSpan],
+        image_rgb_guides: &[Option<&SpatialRgbGuide>],
+        cfg: &WhiteMarginPruneConfig,
+    ) -> Result<H3WhiteMarginPruneSummary> {
+        if !self.row_timestep_plan.is_empty() {
+            return Err(MinimaxH3Error::Schedule(
+                "apply_white_margin_pruning_spans must be called before build_timestep_plan".into(),
+            ));
+        }
+        if spans.is_empty() {
+            return Ok(H3WhiteMarginPruneSummary::default());
+        }
+        let prefix = self.protected_prefix();
+        let total_tokens = self.total_tokens();
+        let mut keep = vec![true; total_tokens];
+        let mut summary = H3WhiteMarginPruneSummary::default();
+
+        for &span in spans {
+            let Some(guide) = image_rgb_guides.get(span.vis_idx).copied().flatten() else {
+                continue;
+            };
+            let span_len = span.grid_h * span.grid_w;
+            if span.packed_start + span_len > prefix {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "image reference {} span [{}..{}) exceeds protected_prefix ({prefix})",
+                    span.ref_idx,
+                    span.packed_start,
+                    span.packed_start + span_len
+                )));
+            }
+            if guide.height != span.grid_h || guide.width != span.grid_w {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "image reference {} RGB guide dims ({}x{}) != patch grid ({}x{})",
+                    span.ref_idx, guide.height, guide.width, span.grid_h, span.grid_w
+                )));
+            }
+            let res = prune_white_margin_tokens_guide(guide, cfg)?;
+            summary.total_tokens_before += res.total_tokens;
+            summary.total_tokens_after += res.kept_tokens;
+            if res.activated {
+                for (local_idx, &k) in res.kept_mask.iter().enumerate() {
+                    if !k {
+                        keep[span.packed_start + local_idx] = false;
+                    }
+                }
+                summary.dropped_tokens += res.dropped_tokens;
+                summary.pruned_refs.push(H3WhiteMarginRefPrune {
+                    ref_idx: span.ref_idx,
+                    kept_tokens: res.kept_tokens,
+                    total_tokens: res.total_tokens,
+                    dropped_tokens: res.dropped_tokens,
+                });
+            }
+        }
+
+        if summary.dropped_tokens > 0 {
+            self.select_rows(&keep)?;
+        }
+        Ok(summary)
+    }
+
+    /// Convenience wrapper collecting `RefKind::Image` spans and applying border-connected
+    /// white-margin pruning in one call when PCRG has not mutated conditioning video rows.
+    pub fn apply_white_margin_pruning(
+        &mut self,
+        references: &[RefLayoutEntry],
+        image_rgb_guides: &[Option<&SpatialRgbGuide>],
+        anchor_rows: usize,
+        guide_rows: usize,
+        cfg: &WhiteMarginPruneConfig,
+    ) -> Result<H3WhiteMarginPruneSummary> {
+        let spans = self.collect_image_ref_packed_spans(references, anchor_rows + guide_rows)?;
+        self.apply_white_margin_pruning_spans(&spans, image_rgb_guides, cfg)
+    }
 }
 
 // ============================================================================
@@ -2918,5 +3121,130 @@ mod tests {
         assert!(H3_REF_LIMITS.validate("H3", 0, 0, 1).is_err());
         assert!(H3_REF_LIMITS.validate("H3", 0, 0, 0).is_err());
         assert!(H3_REF_LIMITS.validate("H3", 10, 0, 0).is_err());
+    }
+
+    #[test]
+    fn ref2va_white_margin_pruning_preserves_rope_shortens_protected_prefix_and_protects_anchors() {
+        // Video H3 Ref2VA with:
+        // - `first_frame` anchor (MUST stay 100% untouched!)
+        // - Ref 0 (`RefKind::Image`): 80%-white dual-figure character sheet (12×16 patch grid = 192 tok)
+        // - Ref 1 (`RefKind::Image`): sage-green wall scene (8×8 patch grid = 64 tok -> MUST stay 100% untouched!)
+        // - Ref 2 (`RefKind::Image`): edit image (`guide == None` -> MUST stay 100% untouched!)
+        // - Ref 3 (`RefKind::Audio`): voice ref (MUST stay inside `protected_prefix`!)
+        let text_tags = vec![H3_TEXT_TAG; 6];
+        let refs = vec![
+            RefLayoutEntry::image(24, 32), // 12×16 = 192 patches
+            RefLayoutEntry::image(16, 16), // 8×8 = 64 patches
+            RefLayoutEntry::image(8, 8),   // 4×4 = 16 patches (simulated role="edit" -> guide=None)
+            RefLayoutEntry::audio(10),
+        ];
+        let patch = [1, 2, 2];
+        let (v_ch, a_dim) = (2usize, 4usize);
+        let v_dim = v_ch * 4;
+        let mut plan =
+            Ref2VaPackedPlan::build(&text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
+        let ref0_data = vec![0.3_f32; v_ch * 24 * 32];
+        let ref1_data = vec![0.5_f32; v_ch * 16 * 16];
+        let ref2_data = vec![0.7_f32; v_ch * 8 * 8];
+        let aud_data = vec![0.2_f32; 10 * a_dim];
+        let anchor_data = vec![0.9_f32; v_ch * 4 * 4]; // 64×64 target -> 4×4 latent = 2×2 = 4 anchor rows
+        let vis = [
+            VisualConditionLatent { shape: [1, v_ch, 1, 24, 32], data: &ref0_data },
+            VisualConditionLatent { shape: [1, v_ch, 1, 16, 16], data: &ref1_data },
+            VisualConditionLatent { shape: [1, v_ch, 1, 8, 8], data: &ref2_data },
+        ];
+        let anchors = [AnchorLatentInput {
+            video: VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &anchor_data },
+            anchor: KeyframeAnchor::First,
+        }];
+        let mut rng = DeterministicNormalRng::new(77);
+        let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
+            &mut plan,
+            &mut rng,
+            &vis,
+            &[aud_data.as_slice()],
+            None,
+            &anchors,
+            v_ch,
+        )
+        .unwrap();
+        assert_eq!(guide_rows, 0);
+        assert_eq!(anchor_rows, 4);
+
+        // Build Ref 0 white-margin sheet RGB (`12×16` grid × 8px = `96×128`) with central 4×4 subject.
+        let (g0h, g0w, p) = (12usize, 16usize, 8usize);
+        let mut sheet_rgb = vec![252u8; g0w * p * g0h * p * 3];
+        for py in (4 * p)..(8 * p) {
+            for px in (6 * p)..(10 * p) {
+                let off = (py * g0w * p + px) * 3;
+                sheet_rgb[off..off + 3].copy_from_slice(&[35, 70, 50]);
+            }
+        }
+        let guide0 = SpatialRgbGuide::from_rgb8(&sheet_rgb, g0w * p, g0h * p, g0h, g0w).unwrap();
+
+        // Build Ref 1 sage-green wall RGB (`8×8` grid × 8px = `64×64`).
+        let mut sage_rgb = vec![0u8; 64 * 64 * 3];
+        for px in sage_rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&[184, 200, 180]);
+        }
+        let guide1 = SpatialRgbGuide::from_rgb8(&sage_rgb, 64, 64, 8, 8).unwrap();
+
+        let before = plan.clone();
+        let prefix_before = before.protected_prefix();
+        let total_before = before.total_tokens();
+        let spans = plan
+            .collect_image_ref_packed_spans(&refs, anchor_rows + guide_rows)
+            .unwrap();
+        assert_eq!(spans.len(), 3);
+        let ref0_packed_start = spans[0].packed_start;
+
+        let summary = plan
+            .apply_white_margin_pruning_spans(
+                &spans,
+                &[Some(&guide0), Some(&guide1), None],
+                &WhiteMarginPruneConfig::default(),
+            )
+            .unwrap();
+        // Only Ref 0 (4×4 fg + 1-token halo = 6×6 = 36 kept / 192 total -> 156 dropped) prunes!
+        assert_eq!(summary.pruned_refs.len(), 1);
+        assert_eq!(summary.pruned_refs[0].ref_idx, 0);
+        assert_eq!(summary.pruned_refs[0].kept_tokens, 36);
+        assert_eq!(summary.pruned_refs[0].dropped_tokens, 156);
+        assert_eq!(plan.protected_prefix(), prefix_before - 156);
+        assert_eq!(plan.total_tokens(), total_before - 156);
+
+        // Verify exact 3D RoPE `[t, h, w]` preserved for every kept patch of Ref 0!
+        let mut out_idx = 0usize;
+        for gy in 3..9 {
+            for gx in 5..11 {
+                let old_packed = ref0_packed_start + gy * g0w + gx;
+                let new_packed = ref0_packed_start + out_idx;
+                assert_eq!(
+                    plan.position_ids[new_packed], before.position_ids[old_packed],
+                    "kept Ref 0 patch ({gy},{gx}) must keep bit-identical 3D RoPE"
+                );
+                out_idx += 1;
+            }
+        }
+        // Verify anchor rows (`first_frame`) stayed at `[6..10)` untouched.
+        for i in 0..anchor_rows {
+            assert_eq!(plan.position_ids[6 + i], before.position_ids[6 + i]);
+        }
+        // Verify all audio rows remain strictly `< protected_prefix()` and target video rows
+        // keep exact bit-identical 3D RoPE at `[protected_prefix()..total_tokens())`.
+        assert!(plan.audio_indices.iter().all(|&i| i < plan.protected_prefix()));
+        let tv_before = &before.video_indices[before.num_condition_video_rows..];
+        let tv_after = &plan.video_indices[plan.num_condition_video_rows..];
+        assert_eq!(tv_after.len(), tv_before.len());
+        for (&ob, &oa) in tv_before.iter().zip(tv_after.iter()) {
+            assert!(oa >= plan.protected_prefix());
+            assert_eq!(plan.position_ids[oa], before.position_ids[ob]);
+        }
+
+        // Building timestep plan after white-margin pruning succeeds with exact lengths.
+        let sched = H3DualSchedule::build(8, true).unwrap();
+        plan.build_timestep_plan(&sched).unwrap();
+        assert_eq!(plan.row_timestep_plan.len(), 8);
+        assert_eq!(plan.row_timestep_plan[0].timestep_indices.len(), plan.total_tokens());
     }
 }
