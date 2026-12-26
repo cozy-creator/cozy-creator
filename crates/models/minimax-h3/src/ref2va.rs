@@ -34,6 +34,8 @@ pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
 /// Minimum unprotected conditioning video tokens before engaging 3-tier [`strassen::KvCache`].
 pub const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
+/// With less memory than this for the card, a clip has no cache: a block's K and V alone would crowd out its step.
+pub const H3_DEFAULT_KV_MIN_VRAM_BYTES: u64 = (8 << 30) + (512 << 20);
 
 /// Modular conditioning-video optimization configuration for MiniMax-H3 (`cr-577` / `cr-578`).
 ///
@@ -43,20 +45,20 @@ pub const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 pub struct H3CondOptConfig {
     /// Post-VAE PCRG static-patch pruning config (`None` disables pruning cleanly).
     pub pcrg: Option<PcrgPruneConfig>,
-    /// Enable 3-tier `strassen::KvCache` for unprotected conditioning video tokens.
+    /// Keep K and V of the unprotected conditioning video tokens, where there's room for them beside the model.
     pub kv_cache_enabled: bool,
     /// Storage precision inside `strassen::KvCache` (default: `KvStorageDType::Fp8E4m3`).
     pub kv_storage_dtype: KvStorageDType,
-    /// Tier placement policy (default: `KvResidencyPolicy::Auto`, waterfall `Vram -> PinnedHost -> Disk`).
+    /// Where the cache lies. `Auto`: on the card if there's room for all of it now, otherwise in RAM. That doesn't change the video.
     pub kv_policy: KvResidencyPolicy,
-    /// Encrypt Tier 2 ephemeral disk spills with AES-256-GCM (`aws-lc-rs`).
-    pub kv_encrypt_disk: bool,
     /// Optional global step index at which to run a full bidirectional refresh pass and overwrite
     /// cached K/V (e.g. `Some(4)` at the dense→sparse transition); `None` captures once on
     /// `start_step` and reuses through the final step.
     pub kv_refresh_step: Option<usize>,
     /// Minimum unprotected conditioning video token count before engaging `KvCache`.
     pub kv_min_cond_tokens: usize,
+    /// The least memory that Cozy may use on the card for a cache (default: [`H3_DEFAULT_KV_MIN_VRAM_BYTES`]).
+    pub kv_min_vram_bytes: u64,
 }
 
 impl Default for H3CondOptConfig {
@@ -73,9 +75,9 @@ impl Default for H3CondOptConfig {
             kv_cache_enabled: true,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
             kv_policy: KvResidencyPolicy::Auto,
-            kv_encrypt_disk: false,
             kv_refresh_step: None,
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
+            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
         }
     }
 }
@@ -88,9 +90,9 @@ impl H3CondOptConfig {
             kv_cache_enabled: false,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
             kv_policy: KvResidencyPolicy::Auto,
-            kv_encrypt_disk: false,
             kv_refresh_step: None,
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
+            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
         }
     }
 
@@ -116,9 +118,9 @@ impl H3CondOptConfig {
                 kv_cache_enabled: true,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
                 kv_refresh_step: (sol_dense_steps > 0).then_some(sol_dense_steps),
                 kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
+                kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
             },
             _ => Self::default(),
         }
@@ -499,6 +501,33 @@ pub struct Ref2VaPackedPlan {
     pub row_timestep_plan: Vec<StepTimestepPlan>,
 }
 
+/// Trim trailing Conv1d / AAC-padding or excess conditioning audio latent ticks evenly across
+/// BOTH stereo channels (`[2 * src_ticks, a_channels]` -> `[2 * target_ticks, a_channels]`).
+pub fn trim_stereo_audio_latent_ticks(
+    rows: Vec<f32>,
+    a_channels: usize,
+    target_ticks: usize,
+) -> Vec<f32> {
+    let stereo_channels = H3_AUDIO_CHANNELS as usize;
+    if a_channels == 0 || stereo_channels == 0 {
+        return rows;
+    }
+    let stereo_stride = stereo_channels * a_channels;
+    if !rows.len().is_multiple_of(stereo_stride) {
+        return rows;
+    }
+    let src_ticks = rows.len() / stereo_stride;
+    if src_ticks <= target_ticks {
+        return rows;
+    }
+    let mut trimmed = Vec::with_capacity(stereo_channels * target_ticks * a_channels);
+    for ch in 0..stereo_channels {
+        let start = ch * src_ticks * a_channels;
+        trimmed.extend_from_slice(&rows[start..start + target_ticks * a_channels]);
+    }
+    trimmed
+}
+
 impl Ref2VaPackedPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -875,6 +904,100 @@ impl Ref2VaPackedPlan {
         }
     }
 
+    fn target_aligned_audio_positions(
+        &self,
+        audio_latents: usize,
+        too_long_msg: &str,
+    ) -> Result<(Vec<[f64; 3]>, Vec<u8>)> {
+        let audio_channels = H3_AUDIO_CHANNELS as usize;
+        let target_video = &self.video_indices[self.num_condition_video_rows..];
+        let target_audio = &self.audio_indices[self.num_condition_audio_rows..];
+        let max_latents = if target_audio.is_empty() {
+            audio_latent_num_frames(self.num_frames) as usize
+        } else {
+            target_audio.len() / audio_channels
+        };
+        if audio_latents > max_latents {
+            return Err(MinimaxH3Error::InvalidRequest(too_long_msg.into()));
+        }
+        let count_audio = audio_latents * audio_channels;
+        let mut pos = Vec::with_capacity(count_audio);
+        let mut tags = Vec::with_capacity(count_audio);
+        if !target_audio.is_empty() {
+            let target_latents = target_audio.len() / audio_channels;
+            for ch in 0..audio_channels {
+                for l in 0..audio_latents {
+                    let src = target_audio[ch * target_latents + l];
+                    pos.push(self.position_ids[src]);
+                    tags.push(self.token_tags[src]);
+                }
+            }
+        } else {
+            // `target_audio_rows == 0` (`hear_source_audio=true, generate_audio=false`):
+            // align clean locked conditioning audio directly onto target video's `rotary_time`
+            // and spatial width endpoints so video tokens attend to speech/beats accurately.
+            let rotary_time = target_video
+                .first()
+                .map_or(0.0, |&row| self.position_ids[row][0]);
+            let [_, patch_h, patch_w] = self.patch_size;
+            let (_, width_grid) =
+                frame_position_grid(self.latent_height, self.latent_width, patch_h, patch_w);
+            pos.resize(count_audio, [0.0; 3]);
+            fill_audio_positions(
+                &mut pos,
+                0,
+                audio_latents,
+                rotary_time,
+                &width_grid,
+                audio_channels,
+            );
+            tags.extend(std::iter::repeat_n(H3_AUDIO_TAG, count_audio));
+        }
+        Ok((pos, tags))
+    }
+
+    /// Pack clean (`t = 1.0`) target-aligned conditioning audio rows immediately after text
+    /// inside `protected_prefix`, `first_tick` ticks after `target_video[0]`'s exact `rotary_time`
+    /// (Exact Audio Lock for Q1 `hear_source_audio=true, generate_audio=false` across `<Audio 1>`
+    /// and `<Video 1>`).
+    pub fn apply_locked_target_audio(&mut self, first_tick: usize, locked_audio_rows: &[f32]) -> Result<usize> {
+        if !self.row_timestep_plan.is_empty() {
+            return Err(MinimaxH3Error::Schedule(
+                "apply_locked_target_audio must be called before build_timestep_plan".into(),
+            ));
+        }
+        if locked_audio_rows.is_empty() {
+            return Ok(0);
+        }
+        let audio_channels = H3_AUDIO_CHANNELS as usize;
+        if !locked_audio_rows
+            .len()
+            .is_multiple_of(self.audio_in_channels * audio_channels)
+        {
+            return Err(MinimaxH3Error::Geometry(
+                "locked_audio_rows length must be a multiple of 2 * audio_in_channels".into(),
+            ));
+        }
+        let count_audio = locked_audio_rows.len() / self.audio_in_channels;
+        let locked_latents = count_audio / audio_channels;
+        let ticks = first_tick + locked_latents;
+        let (pos, tags) = self.target_aligned_audio_positions(
+            ticks,
+            "locked conditioning audio is longer than the render",
+        )?;
+        let (new_pos, new_tags) =
+            pos.into_iter().zip(tags).enumerate().filter(|(i, _)| i % ticks >= first_tick).map(|(_, row)| row).unzip();
+        self.prepend_condition_rows(
+            new_pos,
+            new_tags,
+            &[],
+            0,
+            Some(locked_audio_rows),
+            count_audio,
+        );
+        Ok(count_audio)
+    }
+
     /// Pack a video-edit plate (`guide_rows.py::guide_rows`) immediately after text at target
     /// `(t, h, w)` rotary coordinates.
     pub fn apply_guide_rows(
@@ -894,7 +1017,6 @@ impl Ref2VaPackedPlan {
         }
         let count_video = guide_video_rows.len() / self.video_patch_dim;
         let target_video = &self.video_indices[self.num_condition_video_rows..];
-        let target_audio = &self.audio_indices[self.num_condition_audio_rows..];
         if count_video > target_video.len() {
             return Err(MinimaxH3Error::InvalidRequest(
                 "a guide video has more frames than the render".into(),
@@ -920,19 +1042,12 @@ impl Ref2VaPackedPlan {
             }
             count_audio = ga.len() / self.audio_in_channels;
             let guide_latents = count_audio / audio_channels;
-            let target_latents = target_audio.len() / audio_channels;
-            if guide_latents > target_latents {
-                return Err(MinimaxH3Error::InvalidRequest(
-                    "a guide video's soundtrack is longer than the render's".into(),
-                ));
-            }
-            for ch in 0..audio_channels {
-                for l in 0..guide_latents {
-                    let src = target_audio[ch * target_latents + l];
-                    new_pos.push(self.position_ids[src]);
-                    new_tags.push(self.token_tags[src]);
-                }
-            }
+            let (aud_pos, aud_tags) = self.target_aligned_audio_positions(
+                guide_latents,
+                "a guide video's soundtrack is longer than the render's",
+            )?;
+            new_pos.extend(aud_pos);
+            new_tags.extend(aud_tags);
         }
 
         self.prepend_condition_rows(
@@ -1526,7 +1641,7 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
         target_v_shape[4],
     )?;
 
-    // Stage 3: target audio noise (skipped when `target_audio_rows == 0`, e.g. `audio = original`/`mute`).
+    // Stage 3: target audio noise (skipped when `target_audio_rows == 0`, e.g. `generate_audio == false`).
     let target_a_rows = if plan.target_audio_rows() > 0 {
         rng.draw_normal("target_audio", &[plan.target_audio_rows(), plan.audio_in_channels])
     } else {
@@ -2021,5 +2136,219 @@ mod tests {
             .unwrap();
         assert_eq!(sum_i2v, H3PcrgSummary::default());
         assert_eq!(i2v_plan.total_tokens(), tokens_before);
+    }
+
+    #[test]
+    fn cond_audio_without_target_audio_aligns_guide_rope_and_builds_clean_timestep_plan() {
+        let cfg = MinimaxH3Config::ref2va();
+        let patch = [1u32, 2, 2];
+        let v_ch = cfg.in_channels as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let text_tags = vec![H3_TEXT_TAG; 5];
+        let refs = vec![RefLayoutEntry::image(4, 4)];
+        let img_data = vec![0.25_f32; v_ch * 4 * 4];
+        let guide_vid_data = vec![0.5_f32; v_ch * 2 * 4 * 4];
+        let guide_aud_latents = 4usize; // 4 stereo ticks = 8 rows
+        let guide_aud_rows = vec![0.125_f32; guide_aud_latents * 2 * a_dim];
+        let sched = H3DualSchedule::pdd8_turbo().unwrap();
+
+        // Build both `include_target_audio = true` (Q2) and `include_target_audio = false` (Q1)
+        // and verify Q1's guide audio rows receive the EXACT same 3D RoPE coordinates, tags,
+        // `protected_prefix` containment, and `t = 1.0` clean conditioning timesteps!
+        let mut plan_q1 = Ref2VaPackedPlan::build_with_audio(
+            &text_tags, &refs, 64, 64, 22, patch, v_dim, a_dim, false,
+        )
+        .unwrap();
+        let mut plan_q2 = Ref2VaPackedPlan::build_with_audio(
+            &text_tags, &refs, 64, 64, 22, patch, v_dim, a_dim, true,
+        )
+        .unwrap();
+
+        let vis = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data }];
+        let make_guide = || GuideLatentInput {
+            video: VisualConditionLatent { shape: [1, v_ch, 2, 4, 4], data: &guide_vid_data },
+            audio_rows: Some(guide_aud_rows.as_slice()),
+        };
+        let mut rng1 = DeterministicNormalRng::new(7);
+        let (g1, a1) = pack_ref2va_noised_latents(
+            &mut plan_q1, &mut rng1, &vis, &[], Some(make_guide()), &[], v_ch,
+        )
+        .unwrap();
+        let mut rng2 = DeterministicNormalRng::new(7);
+        let (g2, a2) = pack_ref2va_noised_latents(
+            &mut plan_q2, &mut rng2, &vis, &[], Some(make_guide()), &[], v_ch,
+        )
+        .unwrap();
+        assert_eq!((g1, a1), (g2, a2));
+        assert_eq!(plan_q1.num_condition_audio_rows, 8);
+        assert_eq!(plan_q1.target_audio_rows(), 0);
+        assert_eq!(plan_q1.condition_audio_slice(), guide_aud_rows.as_slice());
+        assert!(plan_q1.target_audio_slice().is_empty());
+
+        plan_q1.unprotect_guide(a1, g1).unwrap();
+        plan_q2.unprotect_guide(a2, g2).unwrap();
+        plan_q1.build_timestep_plan(&sched).unwrap();
+        plan_q2.build_timestep_plan(&sched).unwrap();
+
+        let q1_aud_pos: Vec<_> = plan_q1.audio_indices.iter().map(|&i| plan_q1.position_ids[i]).collect();
+        let q2_cond_aud_pos: Vec<_> = plan_q2.audio_indices[..8]
+            .iter()
+            .map(|&i| plan_q2.position_ids[i])
+            .collect();
+        assert_eq!(q1_aud_pos, q2_cond_aud_pos);
+        assert!(plan_q1.audio_indices.iter().all(|&i| i < plan_q1.protected_prefix()));
+        assert!(plan_q1.audio_indices.iter().all(|&i| plan_q1.token_tags[i] == H3_AUDIO_TAG));
+        for step in &plan_q1.row_timestep_plan {
+            let slot_1 = step.slot_for(1.0).expect("t=1.0 slot present for cond audio");
+            assert!(plan_q1.audio_indices.iter().all(|&i| step.timestep_indices[i] == slot_1));
+        }
+        // Step-boundary target-latent update preserves cond audio verbatim with empty target audio.
+        let new_tv = vec![0.75_f32; plan_q1.target_video_slice().len()];
+        plan_q1.set_target_latents(&new_tv, &[]).unwrap();
+        assert_eq!(plan_q1.condition_audio_slice(), guide_aud_rows.as_slice());
+    }
+
+    #[test]
+    fn exact_audio_lock_aligns_standalone_audio_1_and_video_1_and_trims_15s_to_5s() {
+        let cfg = MinimaxH3Config::ref2va();
+        let patch = [1u32, 2, 2];
+        let v_ch = cfg.in_channels as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        let img_data = vec![0.25_f32; v_ch * 4 * 4];
+        let vid_data = vec![0.5_f32; v_ch * 4 * 4 * 4];
+        let sched = H3DualSchedule::pdd8_turbo().unwrap();
+
+        // --- Path A: Q1 `<Picture 1>` + standalone `<Audio 1>` (15 s trimmed to 5 s = 124 frames) ---
+        let target_5s_frames = 124u32;
+        let ticks_5s = audio_latent_num_frames(target_5s_frames) as usize;
+        let ticks_15s = audio_latent_num_frames(362) as usize;
+        assert!(ticks_15s > ticks_5s);
+        let mut raw_15s = vec![0.0_f32; 2 * ticks_15s * a_dim];
+        for ch in 0..2 {
+            for t in 0..ticks_15s {
+                let val = (ch as f32) * 1000.0 + (t as f32);
+                let off = (ch * ticks_15s + t) * a_dim;
+                raw_15s[off..off + a_dim].fill(val);
+            }
+        }
+        let trimmed_5s = trim_stereo_audio_latent_ticks(raw_15s, a_dim, ticks_5s);
+        assert_eq!(trimmed_5s.len(), 2 * ticks_5s * a_dim);
+        // Verify stereo channel layout stayed intact across both channels after trimming.
+        assert_eq!(trimmed_5s[0], 0.0);
+        assert_eq!(trimmed_5s[(ticks_5s - 1) * a_dim], (ticks_5s - 1) as f32);
+        assert_eq!(trimmed_5s[ticks_5s * a_dim], 1000.0);
+        assert_eq!(
+            trimmed_5s[(2 * ticks_5s - 1) * a_dim],
+            1000.0 + (ticks_5s - 1) as f32
+        );
+
+        let refs_img_only = vec![RefLayoutEntry::image(4, 4)];
+        let mut plan_a = Ref2VaPackedPlan::build_with_audio(
+            &text_tags,
+            &refs_img_only,
+            64,
+            64,
+            target_5s_frames,
+            patch,
+            v_dim,
+            a_dim,
+            false,
+        )
+        .unwrap();
+        let mut rng_a = DeterministicNormalRng::new(11);
+        let vis_a = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data }];
+        pack_ref2va_noised_latents(&mut plan_a, &mut rng_a, &vis_a, &[], None, &[], v_ch).unwrap();
+        let locked_count = plan_a.apply_locked_target_audio(0, &trimmed_5s).unwrap();
+        assert_eq!(locked_count, 2 * ticks_5s);
+        assert_eq!(plan_a.num_condition_audio_rows, 2 * ticks_5s);
+        assert_eq!(plan_a.target_audio_rows(), 0);
+        plan_a.build_timestep_plan(&sched).unwrap();
+
+        let target_v0_t = plan_a.position_ids[plan_a.video_indices[plan_a.num_condition_video_rows]][0];
+        // In a part whose first 35 ticks are carried in, the sound starts after them, in both channels.
+        let mut later = Ref2VaPackedPlan::build_with_audio(&text_tags, &refs_img_only, 64, 64, target_5s_frames, patch, v_dim, a_dim, false).unwrap();
+        pack_ref2va_noised_latents(&mut later, &mut DeterministicNormalRng::new(11), &vis_a, &[], None, &[], v_ch).unwrap();
+        let rest = ticks_5s - 35;
+        let rows = trim_stereo_audio_latent_ticks(trimmed_5s.clone(), a_dim, rest);
+        assert_eq!(later.apply_locked_target_audio(35, &rows).unwrap(), 2 * rest);
+        let starts = later.position_ids[later.video_indices[later.num_condition_video_rows]][0];
+        for channel in [0, rest] {
+            let at = |tick: usize| later.position_ids[later.audio_indices[channel + tick]][0] - starts;
+            assert!((at(0) - 35.0).abs() < 1e-9 && (at(rest - 1) - (ticks_5s - 1) as f64).abs() < 1e-9);
+        }
+        assert!(later.apply_locked_target_audio(36, &rows).is_err(), "it goes on past the render");
+
+        // Both stereo channels of locked `<Audio 1>` start at `target_video[0]`'s exact `rotary_time`!
+        assert!((plan_a.position_ids[plan_a.audio_indices[0]][0] - target_v0_t).abs() < 1e-9);
+        assert!((plan_a.position_ids[plan_a.audio_indices[ticks_5s]][0] - target_v0_t).abs() < 1e-9);
+        assert!(plan_a.audio_indices.iter().all(|&i| i < plan_a.protected_prefix()));
+        for step in &plan_a.row_timestep_plan {
+            let slot_1 = step.slot_for(1.0).expect("t=1.0 slot present");
+            assert!(plan_a.audio_indices.iter().all(|&i| step.timestep_indices[i] == slot_1));
+        }
+
+        // --- Path B: Q1 Akatz `<Picture 1>` + `<Video 1>` (ref audio paired with `<Video 1>` AND
+        //     target-trimmed locked copy aligned at `target_video[0]`'s exact `rotary_time`) ---
+        let ref_vid_aud_ticks = 6usize;
+        let target_22f_ticks = audio_latent_num_frames(22) as usize;
+        let ref_vid_aud = vec![0.2_f32; 2 * ref_vid_aud_ticks * a_dim];
+        let locked_vid_aud = trim_stereo_audio_latent_ticks(
+            vec![0.4_f32; 2 * (target_22f_ticks + 10) * a_dim],
+            a_dim,
+            target_22f_ticks,
+        );
+        let refs_akatz = vec![
+            RefLayoutEntry::image(4, 4),
+            RefLayoutEntry::video(4, 4, 4, 2 * ref_vid_aud_ticks),
+        ];
+        let mut plan_b = Ref2VaPackedPlan::build_with_audio(
+            &text_tags,
+            &refs_akatz,
+            64,
+            64,
+            22,
+            patch,
+            v_dim,
+            a_dim,
+            false,
+        )
+        .unwrap();
+        let mut rng_b = DeterministicNormalRng::new(19);
+        let vis_b = [
+            VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data },
+            VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &vid_data },
+        ];
+        pack_ref2va_noised_latents(
+            &mut plan_b,
+            &mut rng_b,
+            &vis_b,
+            &[ref_vid_aud.as_slice()],
+            None,
+            &[],
+            v_ch,
+        )
+        .unwrap();
+        let locked_b = plan_b.apply_locked_target_audio(0, &locked_vid_aud).unwrap();
+        assert_eq!(locked_b, 2 * target_22f_ticks);
+        plan_b.unprotect_reference_videos(&refs_akatz, 0).unwrap();
+        plan_b.build_timestep_plan(&sched).unwrap();
+
+        assert_eq!(
+            plan_b.num_condition_audio_rows,
+            2 * target_22f_ticks + 2 * ref_vid_aud_ticks
+        );
+        assert_eq!(plan_b.target_audio_rows(), 0);
+        let akatz_target_t =
+            plan_b.position_ids[plan_b.video_indices[plan_b.num_condition_video_rows]][0];
+        // Prepended locked copy sits at `target_video[0]`'s exact `rotary_time`, while `<Video 1>`'s
+        // paired ref audio stays earlier in reference time.
+        let locked_t = plan_b.position_ids[plan_b.audio_indices[0]][0];
+        let ref_vid_aud_t = plan_b.position_ids[plan_b.audio_indices[locked_b]][0];
+        assert!((locked_t - akatz_target_t).abs() < 1e-9);
+        assert!(ref_vid_aud_t < akatz_target_t);
+        assert!(plan_b.audio_indices.iter().all(|&i| i < plan_b.protected_prefix()));
     }
 }

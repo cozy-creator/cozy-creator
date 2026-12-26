@@ -47,6 +47,7 @@ crates/calcifer/src/prefetch.rs | Lists::send | elapsed_cmp | PINNED | n | prefe
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait | a | restore SQLite busy_timeout after guard exits
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
+crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
 crates/calcifer/src/project/fit.rs | checkpoint | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
 crates/calcifer/src/project/fit.rs | checkpoint | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
@@ -242,6 +243,7 @@ crates/project-mount/src/sys/linux.rs | unmount#2 | elapsed_cmp | dyn | n | live
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
 crates/strassen-model/src/author_host.rs | VramHighWaterMonitor::start | wait_timeout | dur | n | periodic VRAM high-water sampling cadence (50 ms cuMemGetInfo) during active request execution
+crates/strassen-model/src/llm_worker.rs | WorkerLlmHost::submit_and_stream | recv_timeout | LOOK_EVERY | n | how often a chat without new words looks for signs from its card
 crates/strassen/src/exec/signs.rs | Signs::with | wait_timeout_while | LOOK_EVERY | n | how often a run looks for new signs from its card
 crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_slow | wait_timeout | 50ms | n | condvar wake slice awaiting single-rank yield resume or cancellation
 crates/tensorfs-tools/src/bin/tfs/main.rs | run | elapsed_cmp | 2s | n | tfs CLI transfer progress display throttle

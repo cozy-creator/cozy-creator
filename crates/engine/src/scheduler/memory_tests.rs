@@ -106,7 +106,7 @@ impl Machine {
         assert!(self.c.has_suspended_parent_on_gpu(&gpu(0)));
     }
 }
-fn called(id: u64, width: u32) -> JobSpec { JobSpec { caller_id: Some(JobId(1)), priority: JobPriority::Child, ..job(id, width) } }
+fn called(id: u64, width: u32) -> JobSpec { JobSpec { caller_id: Some(JobId(1)), ..job(id, width) } }
 
 /// cl-1585: a run's files count once, however many GPUs it has, and until their folder is gone, not only its job.
 #[test]
@@ -292,8 +292,9 @@ fn a_job_waits_for_the_one_at_work_beside_its_parked_parent() {
 fn a_render_is_paused_only_for_a_job_that_has_the_memory_then() {
     for (needs, pauses) in [(Some(7 * GIB), 0), (None, 1)] {
         let mut m = Machine::new(&[12 * GIB], &[6 * GIB]);
-        assert!(sent(&m.submit(JobSpec { total_steps: Some(200), priority: JobPriority::Normal, yieldable: true, ..job(1, 1) }), 1));
-        m.submit(JobSpec { priority: JobPriority::Interactive, yieldable: false, needs_vram_bytes: needs, ..job(2, 1) });
+        assert!(sent(&m.submit(JobSpec { total_steps: Some(200), yieldable: true, ..job(1, 1) }), 1));
+        m.submit(JobSpec { priority: Priority::Interactive, yieldable: false, needs_vram_bytes: needs, ..job(2, 1) });
+        assert_eq!(m.c.pauses().is_empty(), needs.is_some(), "what the waiting job is told");
         let mut paused = 0;
         for step in 1..200 {
             m.at += 1000;
@@ -477,7 +478,7 @@ impl World {
     }
     fn come(&mut self, rng: &mut Rng, parent: Option<u64>) {
         let (run, gpus, max) = (self.specs.len() as u64 + 1, self.m.totals.len() as u64, *self.m.totals.iter().max().unwrap());
-        let priority = if parent.is_some() { JobPriority::Child } else { rng.one_of(&[JobPriority::Interactive, JobPriority::Normal, JobPriority::Background]) };
+        let priority = if parent.is_some() { Priority::Normal } else { rng.one_of(&[Priority::Interactive, Priority::Normal, Priority::Batch]) };
         self.specs.insert(run, JobSpec { priority, yieldable: rng.below(2) == 0, ..job(run, 1 + rng.below(gpus.min(2)) as u32) });
         let real = 512 * MIB + rng.below((max - GIB) / MIB) * MIB;
         self.real.insert(run, (if rng.below(3) == 0 { real / 2 } else { real }, real));

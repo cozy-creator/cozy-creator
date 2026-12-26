@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use super::arms::{self, ArmsCase};
-use super::cache::{BenchCache, CacheStatus, eval_cache_key, kernel_ref_cache_key};
+use super::cache::{BenchCache, eval_cache_key, kernel_ref_cache_key};
 use super::kept;
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
@@ -965,12 +965,15 @@ pub fn generate_report(
     fs::create_dir_all(&assets_dir)?;
 
     let fal_records = cache.list_records("fal")?;
+    // This report compares runs that had all of their GPU's memory.
+    let whole_gpu = |rec: &CacheRecord| rec.gpu_memory_limit.is_none();
     // `bench` once saved an arm whose rewrite had failed, with the raw prompt in it.
-    let (cozy_records, unrewritten): (Vec<_>, Vec<_>) = cache.list_records("cozy")?.into_iter().partition(|rec| {
+    let (cozy_records, unrewritten): (Vec<_>, Vec<_>) = cache.list_records("cozy")?.into_iter().filter(whole_gpu).partition(|rec| {
         rec.source != "live" || !matches!(rec.arm.as_str(), "official" | "qwen4") || rec.rewrite_s.is_some()
     });
-    let comfy_records = cache.list_records("comfyui")?;
-    let cache_status: CacheStatus = cache.status()?;
+    let comfy_records: Vec<_> = cache.list_records("comfyui")?.into_iter().filter(whole_gpu).collect();
+    let versions: BTreeSet<_> = cozy_records.iter().filter_map(|rec| rec.cozy_version.clone()).collect();
+    let versions = Vec::from_iter(versions);
 
     let model_specs: BTreeMap<String, ModelBenchSpec> = default_model_specs()
         .into_iter()
@@ -985,7 +988,7 @@ pub fn generate_report(
 
     // Determine current_version and old_version defaults from cached cozy versions.
     let (current_version, old_version) =
-        resolve_versions(&cache_status.cozy_versions, cfg.current_version.as_deref(), cfg.old_version.as_deref());
+        resolve_versions(&versions, cfg.current_version.as_deref(), cfg.old_version.as_deref());
 
     let mut copied_assets: BTreeSet<String> = BTreeSet::new();
     let mut integrity_warnings: Vec<String> = unrewritten
@@ -2096,7 +2099,7 @@ function renderArmCard(label, rec, kept) {
   const cellMap = new Map(DATA.comfy_rows.map(r => [`${r.gpu_id}::${r.model}::${r.case_id}`, r]));
   const workloads = [...new Map(DATA.comfy_rows.map(r => [`${r.model}::${r.case_id}`, {model:r.model, model_name:r.model_name, case_id:r.case_id, case_title:r.case_title}])).values()];
 
-  let matrixHtml = `<div class="empty">No Cozy vs ComfyUI cells cached yet. Run <code>cozy-eval bench seed-cache</code> or <code>cozy-eval bench run --tracks comfyui</code>.</div>`;
+  let matrixHtml = `<div class="empty">No Cozy vs ComfyUI cells cached yet. Run <code>cozy-eval bench run --tracks comfyui</code>.</div>`;
   if (workloads.length) {
     matrixHtml = `<table><thead><tr><th>Workload</th>${gpus.map(g => `<th>${esc(g.name)}<br><span class="sub">${esc(g.arch)} · ${g.vram_gib ?? '?'}G</span></th>`).join('')}</tr></thead><tbody>`
       + workloads.map(w => `<tr><td><b>${esc(w.model_name)}</b><br><span class="sub">${esc(w.case_title)}</span></td>`
@@ -2429,6 +2432,7 @@ mod tests {
             execution_s: Some(1.0),
             fal_endpoint: None,
             gpu_sku: Some("h100-sxm5-80gb".to_owned()),
+            gpu_memory_limit: None,
             height: Some(32),
             kernel_setting: None,
             lane: None,
@@ -2704,6 +2708,13 @@ mod tests {
         let mut unrewritten = make_rec("cozy-rc2-flux2-qwen4", "cozy", "flux-2", "qwen4", Some("0.29.0-rc.2"));
         unrewritten.rewrite_s = None;
         cache.put_record(&unrewritten).unwrap();
+
+        // `qwen-image-2` ran on it too, but with 6 GiB of the GPU's memory, and a later version only ran so.
+        for version in ["0.29.0-rc.2", "0.29.0-rc.3"] {
+            let mut limited = make_rec(&format!("cozy-{version}-qwen-raw-6gib"), "cozy", "qwen-image-2", "raw", Some(version));
+            limited.gpu_memory_limit = Some(6 << 30);
+            cache.put_record(&limited).unwrap();
+        }
 
         let cfg = BenchReportConfig {
             title: "No Stale Fallback Test".to_owned(),

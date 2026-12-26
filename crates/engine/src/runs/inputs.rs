@@ -51,6 +51,8 @@ const PROMPT_REF_KEYS: &[&str] = &[
     "role",
     "box",
     "asset_type",
+    "use_audio",
+    "voice_owner",
     "metadata",
 ];
 
@@ -1060,6 +1062,35 @@ mod tests {
         validate_and_normalize_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut both, &[]).expect("both ok");
         assert_eq!(both["duration_s"], json!(12.0));
         assert!(both.get("duration").is_none());
+
+        // `use_audio` and `voice_owner` on structured prompt references pass Engine admission cleanly (`cr-611`).
+        let staged = vec![
+            sample_input("img_1", '1'),
+            InputFile {
+                media_type: "video/mp4".into(),
+                ..sample_input("vid_1", '2')
+            },
+            InputFile {
+                media_type: "audio/wav".into(),
+                ..sample_input("aud_1", '3')
+            },
+        ];
+        let mut audio_refs = json!({
+            "prompt": {
+                "text": "<Hero> (S1) speaks in <Clip>.",
+                "references": [
+                    { "key": "Hero", "type": "image", "file": "img_1" },
+                    { "key": "Clip", "type": "video", "file": "vid_1", "use_audio": true },
+                    { "key": "Voice", "type": "audio", "file": "aud_1", "voice_owner": "Picture 1" }
+                ]
+            },
+            "hear_source_audio": true,
+            "generate_audio": true
+        });
+        validate_request_inputs_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &audio_refs, &staged)
+            .expect("draft with use_audio & voice_owner ok");
+        validate_and_normalize_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut audio_refs, &staged)
+            .expect("prepare with use_audio & voice_owner ok");
     }
 
     #[test]

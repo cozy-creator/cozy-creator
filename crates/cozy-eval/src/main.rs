@@ -1,5 +1,5 @@
 //! `cozy-eval` CLI binary — zero-Python native Rust quality benchmark runner, scorer,
-//! contact-sheet generator, regression comparator, and fine-tune/training trajectory analyzer.
+//! contact-sheet generator and regression comparator.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -35,7 +35,7 @@ enum Commands {
     Score(cmd::score::ScoreArgs),
     /// Compare a baseline and candidate `scores.json` report for regressions & CI release gates.
     Compare(cmd::compare::CompareArgs),
-    /// General-purpose cached benchmark & checking system (`rc`, `seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
+    /// General-purpose cached benchmark & checking system (`rc`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
     Bench(cmd::bench::BenchArgs),
     /// Minimize worst relative weight error under a measured tensor payload budget.
     PrecisionPlan(cmd::precision_plan::PrecisionPlanArgs),

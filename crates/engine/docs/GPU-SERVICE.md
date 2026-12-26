@@ -97,9 +97,7 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   `logs/memory.log` (rotated once past 4 MiB), machine log `memory`
   (`cozy machine logs <name> memory`; `local` names this computer's). This log and the engine's
   name a run only by the machine's own number (`machine_number` in `cozy run show <run> --json`). Each call's own memory is
-  the run's `memory` measurements (`cozy run watch`): the executor's Varena memory peaks and `stats`
-  (bytes paged in per model per step, evictions with rung and reason, activation peaks per
-  shape, leftover), which verification reads as `measurements.memory.stats`.
+  the run's `memory` measurements: the executor's peaks and `driver`, the bytes in use on each GPU as the driver read them.
 - Ending idle executors for room runs under that GPU's call slot; host pressure ends idle
   executors only on GPUs no call holds.
 - Startup: every journaled birth still alive from a previous machine run (GPU births including

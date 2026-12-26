@@ -219,7 +219,7 @@ fn finalize_h3_hints(
             hints.output_meta.width = r.width;
             hints.output_meta.height = r.height;
             hints.output_meta.seed = r.seed;
-            if r.audio_mode.generates_audio() {
+            if r.generate_audio {
                 hints.output_meta.audio_sample_rate = H3_AUDIO_SAMPLING_RATE;
             }
         }
@@ -292,7 +292,7 @@ fn h3_video_mount_plan(
     let prepared = prepared_from_hints(hints)?;
     let (requested_trunk, require_audio_vae, profile) = match prepared.as_ref() {
         MinimaxH3PreparedRequest::Standard(r) => {
-            (r.target_trunk(), r.audio_mode.generates_audio(), r.profile)
+            (r.target_trunk(), r.needs_audio_vae(), r.profile)
         }
         MinimaxH3PreparedRequest::Orbit(_) => (MinimaxH3Variant::Ref2va, true, InferenceProfile::Fast),
         MinimaxH3PreparedRequest::Upscale(u) => (MinimaxH3Variant::Fl2va, false, u.profile),

@@ -186,7 +186,6 @@ fn round3(v: f64) -> f64 {
 #[derive(Debug, Clone)]
 pub struct RewriteOutcome {
     pub rewritten_prompt: String,
-    pub profile_id: Option<String>,
     pub rewrite_s: f64,
 }
 
@@ -271,7 +270,7 @@ impl PromptRewriter {
         let deleted = self.project.delete("rewrite");
         let rewrite = rewrite?;
         deleted?;
-        Ok(RewriteOutcome { rewritten_prompt: rewrite.prompt, profile_id: rewrite.rewriter_label, rewrite_s: round3(rewrite.latency.as_secs_f64()) })
+        Ok(RewriteOutcome { rewritten_prompt: rewrite.prompt, rewrite_s: round3(rewrite.latency.as_secs_f64()) })
     }
 }
 
@@ -287,12 +286,13 @@ pub struct CozyRunnerConfig {
     pub worker_sha: Option<String>,
     pub machine: Option<String>,
     pub gpu_sku: Option<String>,
+    /// What [`gpu_memory_limit`] says of `machine`.
+    pub gpu_memory_limit: Option<u64>,
     pub lane: Option<String>,
     /// Optional explicit kernel setting ID (e.g. `"cudnn"`, `"flash-attention"`, `"int8-mma"`, `"int8-fp8-wgmma"`).
     /// Passed strictly via `cozy run --attention-kernel <kernel>` — zero env vars.
     pub kernel_setting: Option<String>,
     pub warm_runs: usize,
-    pub timeout_secs: u64,
     pub refresh: bool,
     pub dry_run: bool,
 }
@@ -305,10 +305,10 @@ impl Default for CozyRunnerConfig {
             worker_sha: None,
             machine: None,
             gpu_sku: None,
+            gpu_memory_limit: None,
             lane: None,
             kernel_setting: None,
             warm_runs: 1,
-            timeout_secs: 600,
             refresh: false,
             dry_run: false,
         }
@@ -422,6 +422,7 @@ impl CozyRunner {
             Vec::new()
         };
         let cache_key = super::cache::with_edit_roles(cache_key, &roles)?;
+        let cache_key = super::cache::with_gpu_memory_limit(cache_key, self.cfg.gpu_memory_limit)?;
         let expected_steps = model.default_steps;
         if !self.cfg.refresh
             && let Some(hit) = cache.get_record("cozy", &cache_key)?
@@ -462,6 +463,7 @@ impl CozyRunner {
                 execution_s: None,
                 fal_endpoint: None,
                 gpu_sku: gpu_norm,
+                gpu_memory_limit: self.cfg.gpu_memory_limit,
                 height: case.height,
                 kernel_setting: kernel_setting_norm,
                 lane: requested_lane,
@@ -774,7 +776,7 @@ impl CozyRunner {
                 last_width,
                 last_height,
             )?;
-            super::cache::with_edit_roles(effective, &roles)?
+            super::cache::with_gpu_memory_limit(super::cache::with_edit_roles(effective, &roles)?, self.cfg.gpu_memory_limit)?
         } else {
             cache_key
         };
@@ -822,6 +824,7 @@ impl CozyRunner {
             execution_s: execution_median_s,
             fal_endpoint: None,
             gpu_sku: gpu_norm,
+            gpu_memory_limit: self.cfg.gpu_memory_limit,
             height: last_height,
             kernel_setting: kernel_setting_norm,
             lane: last_lane,
@@ -852,11 +855,6 @@ impl CozyRunner {
         };
         cache.put_record(&rec)?;
         Ok(rec)
-    }
-
-    /// Query `cozy run show <run_id> --full --json` (with `COZY_HOME` removed) and parse JSON.
-    pub fn fetch_run_show_json(&self, run_id: &str) -> Result<Value> {
-        self.fetch_run_show_in(run_id, None)
     }
 
     fn fetch_run_show_in(&self, run_id: &str, dir: Option<&Path>) -> Result<Value> {
@@ -1360,6 +1358,7 @@ impl FalRunner {
                 execution_s: None,
                 fal_endpoint: Some(endpoint.to_owned()),
                 gpu_sku: None,
+                gpu_memory_limit: None,
                 height: case.height,
                 kernel_setting: None,
                 lane: None,
@@ -1460,6 +1459,7 @@ impl FalRunner {
                 execution_s: None,
                 fal_endpoint: Some(endpoint.to_owned()),
                 gpu_sku: None,
+                gpu_memory_limit: None,
                 height: case.height,
                 kernel_setting: None,
                 lane: None,
@@ -1506,6 +1506,7 @@ impl FalRunner {
                 execution_s: None,
                 fal_endpoint: Some(endpoint.to_owned()),
                 gpu_sku: None,
+                gpu_memory_limit: None,
                 height: case.height,
                 kernel_setting: None,
                 lane: None,
@@ -1601,6 +1602,7 @@ impl FalRunner {
             execution_s: None,
             fal_endpoint: Some(endpoint.to_owned()),
             gpu_sku: None,
+            gpu_memory_limit: None,
             height,
             kernel_setting: None,
             lane: None,
@@ -1712,7 +1714,6 @@ pub enum PodRentOutcome {
 pub struct RentedPod {
     cozy_bin: PathBuf,
     pod_name: String,
-    gpu_sku: String,
     rented_sku: String,
     stop_keepalive: Arc<AtomicBool>,
     keepalive_handle: Option<JoinHandle<()>>,
@@ -1723,16 +1724,6 @@ impl RentedPod {
     /// Cozy machine/pod name (`--on <name>` / `cozy machine ssh <name>`).
     pub fn name(&self) -> &str {
         &self.pod_name
-    }
-
-    /// Canonical [`GpuProfile::id`] this pod represents.
-    pub fn gpu_sku(&self) -> &str {
-        &self.gpu_sku
-    }
-
-    /// Concrete GPU SKU rented (may be a fallback such as `h100-nvl`).
-    pub fn rented_sku(&self) -> &str {
-        &self.rented_sku
     }
 
     /// Explicitly tear down the pod now (idempotent; also called automatically on `Drop`).
@@ -1887,7 +1878,6 @@ impl PodManager {
                     let mut guard = RentedPod {
                         cozy_bin: self.cozy_bin.clone(),
                         pod_name: leaked_name,
-                        gpu_sku: canonical.clone(),
                         rented_sku: sku.clone(),
                         stop_keepalive: Arc::new(AtomicBool::new(true)),
                         keepalive_handle: None,
@@ -1921,7 +1911,6 @@ impl PodManager {
             let mut rented = RentedPod {
                 cozy_bin: self.cozy_bin.clone(),
                 pod_name: pod_name.clone(),
-                gpu_sku: canonical.clone(),
                 rented_sku: sku.clone(),
                 stop_keepalive: Arc::clone(&stop_flag),
                 keepalive_handle: None,
@@ -1993,11 +1982,33 @@ pub fn detect_machine_info(cozy_bin: &Path, pod_name: &str) -> Option<MachineBui
     Some(extract_machine_info_from_json(&val))
 }
 
-/// Auto-detect the canonical GPU SKU slug for a Cozy machine/pod by calling
-/// `cozy machine show <pod> --json` and inspecting `rental.sku`, `rental.accelerator`,
-/// and `status.gpus[0].name`.
-pub fn detect_machine_gpu(cozy_bin: &Path, pod_name: &str) -> Option<String> {
-    detect_machine_info(cozy_bin, pod_name).and_then(|info| info.gpu_sku)
+/// How much of a GPU's memory the runs on `machine` may use (`cozy machine update --gpu-memory-limit`), in bytes; `None` for all
+/// of it. Without a `machine` Cozy picks one for each run, so then none of them may have a limit.
+pub fn gpu_memory_limit(cozy_bin: &Path, machine: Option<&str>) -> Result<Option<u64>> {
+    let unread = |why: &str| EvalError::Runner(format!("the GPU memory limit of `{}` can't be read: {why}", machine.unwrap_or("any machine")));
+    let mut asked = cozy_cmd(cozy_bin);
+    match machine {
+        Some(name) => asked.args(["machine", "show", name, "--json"]),
+        // Without `--full` the list leaves limits out.
+        None => asked.args(["machine", "ls", "--json", "--full"]),
+    };
+    let out = asked.output().map_err(|e| unread(&e.to_string()))?;
+    if !out.status.success() {
+        let said = combine_run_diagnostics(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr));
+        return Err(unread(&said));
+    }
+    let shown: Value = serde_json::from_slice(&out.stdout)?;
+    let gpus = |machine: &Value| machine.pointer("/status/gpus").and_then(Value::as_array).cloned().unwrap_or_default();
+    let limit = |gpus: &[Value]| gpus.iter().filter_map(|gpu| gpu.get("memory_limit_bytes")?.as_u64()).find(|&limit| limit > 0);
+    if machine.is_some() {
+        let gpus = gpus(&shown);
+        return if gpus.is_empty() { Err(unread("it reports no GPU")) } else { Ok(limit(&gpus)) };
+    }
+    let machines = shown.get("machines").and_then(Value::as_array).ok_or_else(|| unread("no list of machines"))?;
+    match machines.iter().find(|&machine| limit(&gpus(machine)).is_some()) {
+        Some(one) => Err(EvalError::Config(format!("{} has a GPU memory limit, and Cozy picks the machine: name one with --machine", one["name"]))),
+        None => Ok(None),
+    }
 }
 
 fn extract_sha_from_build_metadata(version: &str) -> Option<String> {
@@ -2296,6 +2307,30 @@ fn is_unavailable_lane_error(diag: &str) -> bool {
 mod tests {
     use super::*;
     use crate::bench::schema::{default_model_specs, find_model_spec};
+
+    /// A limit that isn't known would file a limited run as one with the whole GPU, or answer it with that one's record.
+    #[test]
+    fn a_memory_limit_is_read_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |shown: Value| {
+            fs::write(dir.path().join("shown.json"), shown.to_string()).unwrap();
+            let script = format!("#!/bin/sh\ncase \"$*\" in \"machine show \"*|*--full*) cat '{}/shown.json' ;; *) echo '{{\"machines\": []}}' ;; esac\n", dir.path().display());
+            fs::write(dir.path().join("cozy.sh"), script).unwrap();
+            let cozy = dir.path().join("cozy");
+            // `install` writes it, so no process forked here meanwhile holds it open.
+            assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(&cozy).status().unwrap().success());
+            cozy
+        };
+        let machine = |gpu: Value| json!({"name": "small", "status": {"gpus": [gpu]}});
+        let (whole, limited) = (machine(json!({"index": 0})), machine(json!({"index": 0, "memory_limit_bytes": 6442450944u64})));
+        assert_eq!(gpu_memory_limit(&answer(whole.clone()), Some("small")).unwrap(), None);
+        assert_eq!(gpu_memory_limit(&answer(limited.clone()), Some("small")).unwrap(), Some(6 << 30));
+        assert!(gpu_memory_limit(&answer(json!({"name": "small", "state": "stopped"})), Some("small")).is_err());
+        assert!(gpu_memory_limit(&dir.path().join("no-cozy"), Some("small")).is_err());
+        // Cozy picks the machine.
+        assert_eq!(gpu_memory_limit(&answer(json!({"machines": [whole.clone()]})), None).unwrap(), None);
+        assert!(gpu_memory_limit(&answer(json!({"machines": [whole, limited]})), None).is_err());
+    }
 
     /// A rewritten arm runs the rewrite Calcifer made with the case's pictures in front of it. One nothing rewrote fails: it runs
     /// nothing and saves nothing, never the raw prompt as that arm's. `cozy` here is a script that keeps the request it's given.

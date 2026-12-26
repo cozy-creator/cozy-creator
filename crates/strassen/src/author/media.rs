@@ -3349,8 +3349,10 @@ impl ArtifactStore {
         sample_rate: u32,
         channels: u16,
     ) -> AuthorResult<Audio> {
-        let spec = AudioSpec::wav(sample_rate.max(1), channels.max(1));
-        let wave = HostTensor::from_f32(&[0.0], [1, usize::from(channels.max(1))])?;
+        let ch = channels.max(1);
+        let spec = AudioSpec::wav(sample_rate.max(1), ch);
+        let zeros = vec![0.0_f32; usize::from(ch)];
+        let wave = HostTensor::from_f32(&zeros, [1, usize::from(ch)])?;
         self.register_audio(&spec, wave)
     }
 

@@ -462,6 +462,24 @@ pub struct H3PackedImageLayoutCore {
     pub total_tokens: usize,
 }
 
+/// Evaluate MiniMax-H3's exact continuous aspect-normalized spatial rotary coordinate for an
+/// arbitrary floating-point patch index `patch_coord` (`y` or `x` in `[0, latent_dim / patch)`):
+/// - Exact integer `i as f64` matches `spatial_position_grid(latent_dim, patch, sqrt_area)[i]` bit-for-bit.
+/// - 2×2 pooled centroid `i as f64 + 0.5` evaluates the exact unquantized midpoint between patches `i` and `i + 1`.
+#[inline]
+fn continuous_h3_spatial_coord(
+    latent_dim: u32,
+    patch: u32,
+    sqrt_area: f64,
+    patch_coord: f64,
+) -> f64 {
+    let count = (latent_dim / patch) as f64;
+    let ratio = f64::from(latent_dim) / sqrt_area;
+    let left = (1.0 - ratio) / 2.0;
+    let step = ratio / count;
+    (left + patch_coord * step) * crate::H3_ROPE_SPATIAL_SCALE
+}
+
 /// Unified checked packed-image layout builder shared by `minimax-h3-image` and `p-h3-image`,
 /// supporting optional per-reference `(patch_row_off, patch_col_off)` sub-rectangle RoPE offsets
 /// and optional coupled dummy audio `(channels, latents_per_channel)` tokens.
@@ -477,12 +495,55 @@ pub fn build_h3_packed_image_layout(
     target_latent_w: u32,
     dummy_audio: Option<(usize, usize)>,
 ) -> Result<H3PackedImageLayoutCore> {
+    build_h3_packed_image_layout_with_compressed_refs(
+        label,
+        text_tags,
+        max_text_tag,
+        ref_specs,
+        None,
+        max_pictures,
+        patch_hw,
+        target_latent_h,
+        target_latent_w,
+        dummy_audio,
+    )
+}
+
+/// Unified checked packed-image layout builder supporting optional per-reference spatially
+/// compressed `(y, x)` coordinates from `strassen::diffusion::spatial_prune` (`cr-612`).
+///
+/// Kept 1×1 patches emit bit-identical FP64 spatial coordinates to `frame_position_grid`, 2×2
+/// pooled centroids emit exact continuous `(y + 0.5, x + 0.5)` midpoints with zero quantized
+/// rounding, and every reference advances the temporal axis by `+1.0` so target (and dummy audio)
+/// RoPE coordinates remain bit-for-bit invariant.
+#[allow(clippy::too_many_arguments)]
+pub fn build_h3_packed_image_layout_with_compressed_refs(
+    label: &str,
+    text_tags: &[u8],
+    max_text_tag: u8,
+    ref_specs: &[(u32, u32, Option<(u32, u32)>)],
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+    max_pictures: usize,
+    patch_hw: (u32, u32),
+    target_latent_h: u32,
+    target_latent_w: u32,
+    dummy_audio: Option<(usize, usize)>,
+) -> Result<H3PackedImageLayoutCore> {
     if text_tags.is_empty() || text_tags.iter().any(|&t| t > max_text_tag) {
         return Err(MinimaxH3Error::InvalidRequest(format!("invalid {label} text_tags")));
     }
     if ref_specs.len() > max_pictures {
         return Err(MinimaxH3Error::InvalidRequest(format!(
             "{label} supports at most {max_pictures} references, got {}",
+            ref_specs.len()
+        )));
+    }
+    if let Some(comp) = ref_compressed_coords
+        && comp.len() != ref_specs.len()
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "{label} ref_compressed_coords len ({}) != ref_specs len ({})",
+            comp.len(),
             ref_specs.len()
         )));
     }
@@ -497,18 +558,39 @@ pub fn build_h3_packed_image_layout(
         )));
     }
     let mut ref_rows = 0usize;
-    for &(rh, rw, _) in ref_specs {
+    for (idx, &(rh, rw, _)) in ref_specs.iter().enumerate() {
         if rh == 0 || rw == 0 || !rh.is_multiple_of(ph) || !rw.is_multiple_of(pw) {
             return Err(MinimaxH3Error::Geometry(format!(
                 "{label} reference latent grid ({rh}x{rw}) must be positive even multiples"
             )));
         }
-        let r_rows = usize::try_from(rh / ph)
+        let (gh, gw) = (rh / ph, rw / pw);
+        let orig_rows = usize::try_from(gh)
             .ok()
-            .and_then(|h| usize::try_from(rw / pw).ok().and_then(|w| h.checked_mul(w)))
+            .and_then(|h| usize::try_from(gw).ok().and_then(|w| h.checked_mul(w)))
             .ok_or_else(|| {
                 MinimaxH3Error::Geometry(format!("{label} reference latent grid ({rh}x{rw}) overflows usize"))
             })?;
+        let r_rows = match ref_compressed_coords.and_then(|c| c[idx].as_deref()) {
+            Some(coords) => {
+                if coords.is_empty() || coords.len() > orig_rows {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "{label} compressed reference {idx} has {} tokens, expected 1..={orig_rows}",
+                        coords.len()
+                    )));
+                }
+                let (gh_f, gw_f) = (gh as f32, gw as f32);
+                for &(y, x) in coords {
+                    if !y.is_finite() || !x.is_finite() || y < 0.0 || x < 0.0 || y >= gh_f || x >= gw_f {
+                        return Err(MinimaxH3Error::Geometry(format!(
+                            "{label} compressed reference {idx} coord ({y}, {x}) out of [0, {gh})×[0, {gw})"
+                        )));
+                    }
+                }
+                coords.len()
+            }
+            None => orig_rows,
+        };
         ref_rows = ref_rows
             .checked_add(r_rows)
             .ok_or_else(|| MinimaxH3Error::Geometry(format!("{label} reference rows overflow usize")))?;
@@ -539,16 +621,52 @@ pub fn build_h3_packed_image_layout(
         slot[0] = i as f64;
     }
     let (mut cursor, mut time) = (texts, texts as f64);
-    for &(rh, rw, offset) in ref_specs {
-        let grid = match offset {
-            Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
-                rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
-            ),
-            None => frame_position_grid(rh, rw, ph, pw).0,
-        };
-        for &(hv, wv) in &grid {
-            position_ids[cursor] = [time, hv, wv];
-            cursor += 1;
+    for (idx, &(rh, rw, offset)) in ref_specs.iter().enumerate() {
+        let compressed = ref_compressed_coords.and_then(|c| c[idx].as_deref());
+        if let Some(coords_yx) = compressed {
+            match offset {
+                Some((ro, co)) => {
+                    let sqrt_area = (f64::from(target_latent_h) * f64::from(target_latent_w)).sqrt();
+                    let max_y = f64::from((target_latent_h / ph).saturating_sub(1));
+                    let max_x = f64::from((target_latent_w / pw).saturating_sub(1));
+                    for &(y, x) in coords_yx {
+                        let hv = continuous_h3_spatial_coord(
+                            target_latent_h,
+                            ph,
+                            sqrt_area,
+                            (f64::from(ro) + f64::from(y)).min(max_y),
+                        );
+                        let wv = continuous_h3_spatial_coord(
+                            target_latent_w,
+                            pw,
+                            sqrt_area,
+                            (f64::from(co) + f64::from(x)).min(max_x),
+                        );
+                        position_ids[cursor] = [time, hv, wv];
+                        cursor += 1;
+                    }
+                }
+                None => {
+                    let sqrt_area = (f64::from(rh) * f64::from(rw)).sqrt();
+                    for &(y, x) in coords_yx {
+                        let hv = continuous_h3_spatial_coord(rh, ph, sqrt_area, f64::from(y));
+                        let wv = continuous_h3_spatial_coord(rw, pw, sqrt_area, f64::from(x));
+                        position_ids[cursor] = [time, hv, wv];
+                        cursor += 1;
+                    }
+                }
+            }
+        } else {
+            let grid = match offset {
+                Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
+                    rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
+                ),
+                None => frame_position_grid(rh, rw, ph, pw).0,
+            };
+            for &(hv, wv) in &grid {
+                position_ids[cursor] = [time, hv, wv];
+                cursor += 1;
+            }
         }
         time += 1.0;
     }
@@ -616,11 +734,30 @@ pub fn build_h3_image_packed_layout_with_offsets(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<H3ImagePackedLayout> {
-    let core = build_h3_packed_image_layout(
+    build_h3_image_packed_layout_with_compressed_refs(
+        text_tags,
+        ref_specs,
+        None,
+        target_latent_h,
+        target_latent_w,
+    )
+}
+
+/// Build MiniMax-H3-Image packed layout supporting optional per-reference spatially compressed
+/// `(y, x)` coordinates from `strassen::diffusion::spatial_prune` (`cr-612`).
+pub fn build_h3_image_packed_layout_with_compressed_refs(
+    text_tags: &[u8],
+    ref_specs: &[(u32, u32, Option<(u32, u32)>)],
+    ref_compressed_coords: Option<&[CompressedRefCoords]>,
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<H3ImagePackedLayout> {
+    let core = build_h3_packed_image_layout_with_compressed_refs(
         "minimax-h3-image",
         text_tags,
         H3_IMAGE_TEXT_TAG,
         ref_specs,
+        ref_compressed_coords,
         H3_IMAGE_MAX_PICTURES,
         (H3_IMAGE_PATCH_SIZE[1], H3_IMAGE_PATCH_SIZE[2]),
         target_latent_h,
@@ -673,6 +810,17 @@ pub fn draw_h3_image_rng<R: GaussianRng>(
     Ok(H3ImageRngDraws { posterior_noise, target_noise, reference_noise })
 }
 
+/// Packed condition + target patch rows together with optional spatial reference compression
+/// metadata produced by [`pack_h3_image_condition_and_target_latents_with_prune`].
+#[derive(Debug, Clone)]
+pub struct PackedH3ImageLatents {
+    pub cond_rows: Option<Vec<f32>>,
+    pub target_rows: Vec<f32>,
+    pub cond_row_count: usize,
+    pub ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
+    pub spatial_stats: SpatialRefPruneStats,
+}
+
 /// Mix reference conditioning latents with Gaussian `noise_aug` and patchify condition + target
 /// latents for both `minimax-h3-image` and `p-h3-image`, returning `(cond_rows, target_rows, cond_row_count)`.
 pub fn pack_h3_image_condition_and_target_latents(
@@ -683,20 +831,117 @@ pub fn pack_h3_image_condition_and_target_latents(
     target_latent_w: u32,
     noise_aug: f32,
 ) -> Result<(Option<Vec<f32>>, Vec<f32>, usize)> {
+    let packed = pack_h3_image_condition_and_target_latents_with_prune(
+        references,
+        reference_noise,
+        target_init,
+        target_latent_h,
+        target_latent_w,
+        noise_aug,
+        None,
+        false,
+    )?;
+    Ok((packed.cond_rows, packed.target_rows, packed.cond_row_count))
+}
+
+/// Mix reference conditioning latents with Gaussian `noise_aug`, patchify, and optionally apply
+/// `strassen::diffusion::spatial_prune::compress_spatial_ref_tokens` to `<Picture 1..N>` (`cr-612`).
+///
+/// Spatial gradient energy & border-mode detection run on the **noiseless** patchified VAE latent
+/// so 0.1% `noise_aug` (0.999) jitter never degrades uniform-margin detection, while the emitted
+/// tokens carry the exact `noise_aug`-mixed 1×1 patches (bit-identical to unpruned!) and
+/// F64-averaged 2×2 pooled mixed patches at exact `(y + 0.5, x + 0.5)` centroid coordinates. Target
+/// image latents are NEVER pruned.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_h3_image_condition_and_target_latents_with_prune(
+    references: &[(u32, u32, &[f32])],
+    reference_noise: &[(u32, u32, &[f32])],
+    target_init: &[f32],
+    target_latent_h: u32,
+    target_latent_w: u32,
+    noise_aug: f32,
+    prune_cfg: Option<&SpatialRefPruneConfig>,
+    protect_first_ref: bool,
+) -> Result<PackedH3ImageLatents> {
     if references.len() != reference_noise.len() {
         return Err(MinimaxH3Error::Geometry("references/noise len mismatch".into()));
     }
+    let patch_dim = H3_IMAGE_LATENT_CHANNELS * 4;
     let (level, inv_level) = (noise_aug, 1.0f32 - noise_aug);
     let (mut cond_rows, mut ref_row_count) = (Vec::new(), 0usize);
-    for (&(rh, rw, r_vals), &(nh, nw, n_vals)) in references.iter().zip(reference_noise.iter()) {
+    let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(references.len());
+    let mut stats = SpatialRefPruneStats::default();
+    let mut any_compressed = false;
+
+    for (idx, (&(rh, rw, r_vals), &(nh, nw, n_vals))) in
+        references.iter().zip(reference_noise.iter()).enumerate()
+    {
         if rh != nh || rw != nw || r_vals.len() != n_vals.len() {
             return Err(MinimaxH3Error::Geometry("reference latent/noise shape mismatch".into()));
         }
-        let mixed: Vec<f32> = r_vals.iter().zip(n_vals.iter()).map(|(&l, &e)| level * l + inv_level * e).collect();
-        let patched = patchify_video_latents(&mixed, H3_IMAGE_LATENT_CHANNELS, 1, rh as usize, rw as usize)?;
-        ref_row_count += ((rh / 2) * (rw / 2)) as usize;
-        cond_rows.extend_from_slice(&patched);
+        let mixed: Vec<f32> = r_vals
+            .iter()
+            .zip(n_vals.iter())
+            .map(|(&l, &e)| level * l + inv_level * e)
+            .collect();
+        let mixed_patched =
+            patchify_video_latents(&mixed, H3_IMAGE_LATENT_CHANNELS, 1, rh as usize, rw as usize)?;
+        let (gh, gw) = ((rh / 2) as usize, (rw / 2) as usize);
+        let orig_tokens = gh * gw;
+
+        if let Some(cfg) = prune_cfg
+            && !(idx == 0 && protect_first_ref)
+        {
+            let clean_patched = patchify_video_latents(
+                r_vals,
+                H3_IMAGE_LATENT_CHANNELS,
+                1,
+                rh as usize,
+                rw as usize,
+            )?;
+            let res = compress_spatial_ref_tokens(&clean_patched, gh, gw, patch_dim, None, cfg)
+                .map_err(|e| MinimaxH3Error::Geometry(format!("h3 spatial_prune ref {idx}: {e}")))?;
+            if stats.record_result(&res) {
+                let mut compressed_mixed = Vec::with_capacity(res.kept_tokens * patch_dim);
+                for (&(cy, cx), &wt) in res.coords_yx.iter().zip(&res.weights) {
+                    if wt == 1 {
+                        let (yi, xi) = (cy as usize, cx as usize);
+                        let off = (yi * gw + xi) * patch_dim;
+                        compressed_mixed.extend_from_slice(&mixed_patched[off..off + patch_dim]);
+                    } else {
+                        let y0 = (cy - 0.5).round() as usize;
+                        let x0 = (cx - 0.5).round() as usize;
+                        let c00 = (y0 * gw + x0) * patch_dim;
+                        let c01 = (y0 * gw + x0 + 1) * patch_dim;
+                        let c10 = ((y0 + 1) * gw + x0) * patch_dim;
+                        let c11 = ((y0 + 1) * gw + x0 + 1) * patch_dim;
+                        for d in 0..patch_dim {
+                            let avg = (f64::from(mixed_patched[c00 + d])
+                                + f64::from(mixed_patched[c01 + d])
+                                + f64::from(mixed_patched[c10 + d])
+                                + f64::from(mixed_patched[c11 + d]))
+                                * 0.25;
+                            compressed_mixed.push(avg as f32);
+                        }
+                    }
+                }
+                ref_row_count += res.kept_tokens;
+                cond_rows.extend_from_slice(&compressed_mixed);
+                coords_per_ref.push(Some(res.coords_yx));
+                any_compressed = true;
+            } else {
+                ref_row_count += orig_tokens;
+                cond_rows.extend_from_slice(&mixed_patched);
+                coords_per_ref.push(None);
+            }
+        } else {
+            stats.record_uncompressed(orig_tokens);
+            ref_row_count += orig_tokens;
+            cond_rows.extend_from_slice(&mixed_patched);
+            coords_per_ref.push(None);
+        }
     }
+
     let target_rows = patchify_video_latents(
         target_init,
         H3_IMAGE_LATENT_CHANNELS,
@@ -704,7 +949,13 @@ pub fn pack_h3_image_condition_and_target_latents(
         target_latent_h as usize,
         target_latent_w as usize,
     )?;
-    Ok(((ref_row_count > 0).then_some(cond_rows), target_rows, ref_row_count))
+    Ok(PackedH3ImageLatents {
+        cond_rows: (ref_row_count > 0).then_some(cond_rows),
+        target_rows,
+        cond_row_count: ref_row_count,
+        ref_compressed_coords: any_compressed.then_some(coords_per_ref),
+        spatial_stats: stats,
+    })
 }
 
 pub fn unpatchify_h3_image_rows(rows: &[f32], latent_h: u32, latent_w: u32) -> Result<Vec<f32>> {

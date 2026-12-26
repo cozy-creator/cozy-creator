@@ -191,8 +191,8 @@ async fn a_question_keeps_its_words_and_the_answer_it_goes_on_from() {
     let written = project.folder.written().unwrap();
     assert_eq!(written.get("chat").unwrap().get("prompt"), Some(&json!("Half a thought")), "the composer isn't written");
     // Only what someone asked as a message is waited for.
-    let waits = project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes[0].chat.as_ref().unwrap().waited).collect::<Vec<_>>();
-    assert_eq!(waits, [true, true, false]);
+    let levels = project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes[0].priority()).collect::<Vec<_>>();
+    assert_eq!(levels, [v1::Priority::Interactive, v1::Priority::Interactive, v1::Priority::Normal]);
 
     // It ends before it has a run: its question stays, to be asked again.
     let error = Error::new(Kind::NotFound, "file_missing", "chat: answer 1 isn't on this computer.");
@@ -655,7 +655,7 @@ async fn follow_up_asked_again() {
 #[test]
 fn a_projects_run_says_the_priority_its_machine_gave_it() {
     use std::collections::BTreeMap;
-    use api::{calcifer::{On, RunRequest}, code::LocalCode, machine::RequestPriority, tree};
+    use api::{calcifer::{On, RunRequest}, code::LocalCode, machine::Priority, tree};
     super::plain_tests::deep(async {
         let _serial = VAULT_TEST_SERIAL.lock().await;
         let home = tempfile::tempdir().unwrap();
@@ -671,12 +671,12 @@ fn a_projects_run_says_the_priority_its_machine_gave_it() {
             let hold = |bytes: &[u8]| crate::runs::files::hold_in(&api, project, bytes).unwrap();
             let member = tree::Member { length: module.len() as u64, sha256: hold(&module).to_string().replace("sha256:", ""), executable: false };
             let code = LocalCode { tree: hold(&tree::document(&BTreeMap::from([("echo.wasm".to_owned(), member)]))), at: "echo.wasm".into() };
-            for asked in [RequestPriority::Speculative, RequestPriority::Background] {
+            for asked in [Priority::Batch, Priority::Normal] {
                 let ask = RunRequest {
                     target: "echo".into(), code: Some(code.clone()), on: vec![On::Machine("local".into())], project: Some(project.clone()),
-                    input: json!({"prompt": "a paper boat"}).as_object().cloned(), hub: "https://hub.invalid".into(), ..Default::default()
+                    input: json!({"prompt": "a paper boat"}).as_object().cloned(), hub: "https://hub.invalid".into(), priority: asked, ..Default::default()
                 };
-                let run = crate::runs::request_with_priority(&api, &format!("{project}-{asked:?}"), ask, asked).await.unwrap().run.id;
+                let run = crate::runs::request(&api, &format!("{project}-{asked:?}"), ask).await.unwrap().run.id;
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 let row = loop {
                     let row = api.projects.store(&api, project).await.unwrap().run(run.as_str()).unwrap().unwrap();

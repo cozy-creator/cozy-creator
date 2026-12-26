@@ -1,6 +1,6 @@
 [package]
 name = "cozy-eval"
-description = "Native zero-Python Rust model quality evaluation harness, metric suite, contact-sheet generator, and regression/trajectory gate for Cozy"
+description = "Native zero-Python Rust model quality evaluation harness, metric suite, contact-sheet generator, and regression gate for Cozy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

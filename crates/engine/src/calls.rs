@@ -3818,6 +3818,26 @@ mod cl1495_fast_package_calls_tests {
         fx.stop();
     }
 
+    /// cl-1671: a run ends while a call of it waits, which has a call of its own that waits: nothing is held for either any more.
+    #[test]
+    fn a_call_canceled_with_its_caller_holds_nothing() {
+        let fx = FastCallFixture::new();
+        let engine = &fx.service.engine;
+        assert!(engine.with_journal(|j| j.claim(&fx.parent_id, 0)).unwrap());
+        let mut caller = engine.get(&fx.parent_id).unwrap();
+        let calls = ["call", "its-call"].map(|id| {
+            let invocation = crate::journal::Invocation { parent: caller.id.clone(), root: fx.parent_id.clone(), entrypoint: "echo".into(), ..caller.invocation.clone() };
+            caller = engine.accept_child("actor", id, &format!("sha256:{id}"), invocation, &caller, Some(crate::journal::PREPARING)).unwrap().0;
+            fx.runs.contexts.lock().unwrap().insert(engine.run_key(&caller.id), Default::default());
+            caller.id.clone()
+        });
+        let held = || calls.each_ref().map(|call| fx.runs.contexts.lock().unwrap().contains_key(&engine.run_key(call)));
+        assert_eq!(held(), [true, true]);
+        fx.calls.ended(&fx.parent_id);
+        assert_eq!(held(), [false, false]);
+        fx.stop();
+    }
+
     #[test]
     fn cl1495_fifty_sequential_child_calls_sub_5ms_median_latency_and_zero_sync_writes() {
         let fx = FastCallFixture::new();

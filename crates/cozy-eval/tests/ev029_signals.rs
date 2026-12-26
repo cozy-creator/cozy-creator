@@ -55,7 +55,7 @@ fn judged(preset: &str, sc: f64, overall: f64) -> EvalReport {
     let rows = vec![row];
     let models = vec!["m".into()];
     let aggregates = aggregate_report(&rows, &models, &Default::default());
-    let gate = evaluate_gate(&protocol, &aggregates, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&protocol, &aggregates, &GateThresholds::default()).unwrap();
     EvalReport::build(
         protocol,
         models,

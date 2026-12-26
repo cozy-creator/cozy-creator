@@ -1,4 +1,4 @@
-//! `cozy-eval bench` CLI subcommand (`rc`, `seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
+//! `cozy-eval bench` CLI subcommand (`rc`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ use cozy_eval::bench::{
     DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES,
     KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase,
     PromptRewriter, TARGET_GPU_IDS, comfy_model_supported, compute_kernel_ref_comparison,
-    default_model_specs, detect_git_rc_tag, detect_machine_info, find_kernel_setting,
+    default_model_specs, detect_git_rc_tag, detect_machine_info, find_kernel_setting, gpu_memory_limit,
     find_model_spec, generate_report, gpu_profile, is_fatal_preflight_error,
     kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, resolve_hub_bench_suite,
     resolve_rc_version, score_record_if_needed, serve_reports, validate_prompt_suite_assets,
@@ -81,8 +81,6 @@ pub(crate) struct BenchArgs {
 enum BenchCommand {
     /// All-in-one RC benchmark: pull dataset, run Cozy on a pod, score outputs (VLM by default, or native scorers with `--no-vlm`), and build the HTML report.
     Rc(BenchRcArgs),
-    /// Import verified v0.1.0 live outputs into the persistent content-addressed cache.
-    SeedCache(SeedCacheArgs),
     /// Inspect cached benchmark counts, Cozy versions, ComfyUI SHAs, and covered GPUs.
     Status(StatusArgs),
     /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (7 GPUs).
@@ -181,19 +179,6 @@ struct BenchRcArgs {
     /// Plan runs without executing remote GPU jobs or loading scorers.
     #[arg(long)]
     dry_run: bool,
-}
-
-#[derive(Debug, Args)]
-struct SeedCacheArgs {
-    /// Persistent benchmark cache directory.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
-    cache_dir: PathBuf,
-    /// Directory containing verified v0.1.0 `{live/contract.json,perf/live-tables.md}`.
-    #[arg(long)]
-    v010_dir: PathBuf,
-    /// Also import text-only `NO_BLOB` rows from `perf/live-tables.md` (disabled by default).
-    #[arg(long)]
-    include_text_only_perf: bool,
 }
 
 #[derive(Debug, Args)]
@@ -323,9 +308,6 @@ struct KernelSweepArgs {
     /// Optional execution/precision lane forwarded via `--lane <lane>`.
     #[arg(long)]
     lane: Option<String>,
-    /// Per-invocation timeout in seconds.
-    #[arg(long, default_value_t = 600)]
-    timeout_secs: u64,
     /// Abort immediately after N consecutive failed cells (`0` disables abort-early).
     #[arg(long, default_value_t = DEFAULT_MAX_CONSECUTIVE_FAILURES)]
     max_consecutive_failures: usize,
@@ -498,7 +480,6 @@ impl BenchArgs {
     pub(crate) fn run(self) -> Result<ExitCode> {
         match self.command {
             BenchCommand::Rc(args) => args.run(),
-            BenchCommand::SeedCache(args) => args.run(),
             BenchCommand::Status(args) => args.run(),
             BenchCommand::Run(args) => args.run(),
             BenchCommand::KernelSweep(args) => args.run(),
@@ -528,6 +509,10 @@ impl BenchRcArgs {
             .collect();
 
         let machine_info = detect_machine_info(&self.cozy_bin, &self.machine);
+        let gpu_memory_limit = memory_limit_of(&self.cozy_bin, Some(&self.machine), self.dry_run)?;
+        if let Some(limit) = gpu_memory_limit {
+            println!("[bench rc] `{}` may use {} MiB of its GPU: its runs are kept, but the report leaves them out", self.machine, limit >> 20);
+        }
 
         let gpu_sku = match self.gpu {
             Some(explicit) => normalize_gpu_id(&explicit),
@@ -616,7 +601,8 @@ impl BenchRcArgs {
                 self.refresh_comfyui,
                 self.dry_run,
             )
-            .with_comfy_dir(self.comfy_dir.clone());
+            .with_comfy_dir(self.comfy_dir.clone())
+            .with_gpu_memory_limit(gpu_memory_limit);
 
             let comfy_models: Vec<ModelBenchSpec> = models
                 .iter()
@@ -701,10 +687,10 @@ impl BenchRcArgs {
             worker_sha,
             machine: Some(self.machine.clone()),
             gpu_sku: Some(gpu_sku.clone()),
+            gpu_memory_limit,
             lane: self.lane.clone(),
             kernel_setting: None,
             warm_runs: self.warm_runs,
-            timeout_secs: self.timeout_secs,
             refresh: self.refresh,
             dry_run: self.dry_run,
         });
@@ -782,25 +768,6 @@ impl BenchRcArgs {
             summary.evals_computed,
             summary.assets_copied,
             summary.integrity_warnings.len(),
-        );
-        Ok(ExitCode::SUCCESS)
-    }
-}
-
-impl SeedCacheArgs {
-    fn run(self) -> Result<ExitCode> {
-        let cache = BenchCache::open(&self.cache_dir)?;
-        let summary = cache.seed_from_v010(&self.v010_dir, self.include_text_only_perf)?;
-        println!(
-            "Seeded cache at {} from {} | +{} fal, +{} cozy, +{} comfyui, +{} blobs ({} updated, {} skipped existing)",
-            cache.root().display(),
-            self.v010_dir.display(),
-            summary.fal_added,
-            summary.cozy_added,
-            summary.comfyui_added,
-            summary.blobs_written,
-            summary.updated_existing,
-            summary.skipped_existing,
         );
         Ok(ExitCode::SUCCESS)
     }
@@ -937,10 +904,10 @@ impl BenchRunArgs {
                 worker_sha: self.worker_sha.clone(),
                 machine: self.machine.clone(),
                 gpu_sku: primary_gpu,
+                gpu_memory_limit: memory_limit_of(&self.cozy_bin, self.machine.as_deref(), self.dry_run)?,
                 lane: self.lane.clone(),
                 kernel_setting: None,
                 warm_runs: self.warm_runs,
-                timeout_secs: self.timeout_secs,
                 refresh: self.refresh_cozy,
                 dry_run: self.dry_run,
             });
@@ -1031,6 +998,8 @@ impl BenchRunArgs {
                     );
                     continue;
                 };
+                let gpu_memory_limit = memory_limit_of(&self.cozy_bin, Some(&pod_name), self.dry_run)?;
+                let comfy = comfy.clone().with_gpu_memory_limit(gpu_memory_limit);
 
                 let comfy_models: Vec<ModelBenchSpec> = models
                     .iter()
@@ -1120,10 +1089,10 @@ impl BenchRunArgs {
                     worker_sha: self.worker_sha.clone(),
                     machine: Some(pod_name.clone()),
                     gpu_sku: Some(gpu_sku.clone()),
+                    gpu_memory_limit,
                     lane: self.lane.clone(),
                     kernel_setting: None,
                     warm_runs: self.warm_runs,
-                    timeout_secs: self.timeout_secs,
                     refresh: self.refresh_cozy,
                     dry_run: self.dry_run,
                 });
@@ -1186,6 +1155,11 @@ impl BenchRunArgs {
     }
 }
 
+/// A dry run asks no machine.
+fn memory_limit_of(cozy_bin: &std::path::Path, machine: Option<&str>, dry_run: bool) -> Result<Option<u64>> {
+    if dry_run { Ok(None) } else { gpu_memory_limit(cozy_bin, machine) }
+}
+
 impl KernelSweepArgs {
     fn run(mut self) -> Result<ExitCode> {
         // Resolve the mutable "current" label before looking up rendered outputs.
@@ -1199,6 +1173,7 @@ impl KernelSweepArgs {
                     .unwrap_or(self.cozy_version);
             }
         }
+        let gpu_memory_limit = memory_limit_of(&self.cozy_bin, self.machine.as_deref(), self.dry_run)?;
         let parsed_preset = self.vlm.parse_preset()?;
         let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
 
@@ -1316,10 +1291,10 @@ impl KernelSweepArgs {
                         worker_sha: self.worker_sha.clone(),
                         machine: self.machine.clone(),
                         gpu_sku: Some(gpu_sku.clone()),
+                        gpu_memory_limit,
                         lane: self.lane.clone(),
                         kernel_setting: Some(spec.id.to_owned()),
                         warm_runs: self.warm_repeats,
-                        timeout_secs: self.timeout_secs,
                         refresh: self.force,
                         dry_run: self.dry_run,
                     });

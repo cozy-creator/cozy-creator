@@ -468,7 +468,12 @@ pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &st
 
 /// `meta`'s `key`, if it has one.
 pub(crate) fn meta(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional().ok().flatten()
+    try_meta(conn, key).ok().flatten()
+}
+
+/// [`meta`], for what mustn't pass for absent when it can't be read.
+pub(crate) fn try_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()
 }
 
 /// Keeps `value` as `meta`'s `key`, in a transaction of its own: no part of the project changes, and `seq` doesn't move.
@@ -842,6 +847,26 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
 /// The canonical document, decoded: what a write, a merge or history needs, and what `integrity` holds the rows to.
 pub(super) fn document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> {
     read_document(conn, at)
+}
+
+/// A version of a project, to tell which of two is the newer.
+pub(super) struct ProjectVersion { document: crdt::Document, seq: u64 }
+
+impl ProjectVersion {
+    /// The one in `at`, read as a whole and left as it is.
+    pub(super) fn of(at: &Path) -> Result<Self, Error> {
+        let conn = connect(at, true)?;
+        require_current(&conn, at)?;
+        let whole: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(|e| sql(at, e))?;
+        if whole != "ok" { return Err(err(at, "the database is damaged")); }
+        let seq = meta(&conn, "seq").and_then(|seq| seq.parse().ok()).unwrap_or(0);
+        Ok(Self { document: document(&conn, at)?, seq })
+    }
+
+    /// Whether it has all changes `other` has and more or, with the same ones, was saved since: a file that arrives is no change.
+    pub(super) fn newer(mut self, mut other: Self) -> bool {
+        self.document.has_all_of(&other.document) && (!other.document.has_all_of(&self.document) || self.seq > other.seq)
+    }
 }
 
 /// Where the rows a read takes differ from the document they were written with: none, always (each commit writes both). A difference
@@ -1324,12 +1349,19 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| err(path, e))
 }
 
-/// What the WAL holds moved into the database, from a connection of its own, as far as readers let it: writes go on meanwhile.
-pub(crate) fn checkpoint(path: &Path) {
-    let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
-    if let Err(error) = done {
-        tracing::warn!("a project: checkpoint: {}", error.code);
-    }
+/// What the WAL holds moved into the database, as far as readers let it: writes go on meanwhile. How many of its pages are there now.
+pub(super) fn checkpoint(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(2))
+}
+
+/// How long the project's writes wait at most on those who still read what the WAL held before its last page (`begin_wal_anew`).
+const READERS: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The rest of the WAL moved into the database once nobody reads an older state, while the caller holds up the writes: the next one begins
+/// the WAL anew. False if somebody still read.
+pub(super) fn begin_wal_anew(conn: &Connection) -> bool {
+    let done = conn.busy_timeout(READERS).and_then(|()| conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| row.get::<_, i64>(0)));
+    done.is_ok_and(|busy| busy == 0)
 }
 
 /// Canonical project state read for zero-knowledge vault sync.

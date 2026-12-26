@@ -61,7 +61,7 @@ pub use host_tensor::{
     validate_graph_inputs, validate_graph_inputs_map,
 };
 pub use kv_cache::{
-    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvCache, KvCacheConfig, KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
     KvStorageDType, KvTier,
 };
 pub use llm::{

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{ChangeKind, EvalItem, EvalLane, EvalTrack, ModelSpec};
-use cozy_eval::metrics::MetricRegistry;
+use cozy_eval::metrics::CPU_METRIC_IMPLS;
 use cozy_eval::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use cozy_eval::metrics::dinov2::NativeDinov2Scorer;
 use cozy_eval::metrics::similarity::{
@@ -31,7 +31,7 @@ use cozy_eval::report::{EvalReport, render_markdown_scorecard, save_json_report}
 use cozy_eval::runner::{RunRecord, is_valid_video_file, validate_target_label};
 use cozy_eval::sheet::{ContactSheetConfig, generate_all_contact_sheets};
 use cozy_eval::validity::{
-    EvalProtocol, GateThresholds, ItemEvalScore, NullControlReport, aggregate_report, evaluate_gate,
+    EvalProtocol, GateThresholds, ItemEvalScore, aggregate_report, evaluate_gate,
 };
 use cozy_eval::{EvalError, Result};
 
@@ -90,9 +90,6 @@ pub(crate) struct ScoreArgs {
     /// Evenly spaced frames per clip (1..=32). Defaults to 16 with native FaceID and 8 otherwise.
     #[arg(long)]
     video_keyframes: Option<usize>,
-    /// Optional path to a `NullControlReport` JSON file to apply to the release gate.
-    #[arg(long)]
-    null_control: Option<PathBuf>,
     /// Skip generating PNG contact sheets.
     #[arg(long)]
     no_sheets: bool,
@@ -429,15 +426,6 @@ impl ScoreArgs {
         let clip_scorer = native.clip;
         let dinov2_scorer = native.dinov2;
 
-        let null_ctrl_report: Option<NullControlReport> = match self.null_control {
-            Some(ref p) => {
-                let raw = fs::read_to_string(p)?;
-                Some(serde_json::from_str(&raw)?)
-            }
-            None => None,
-        };
-
-        let registry = MetricRegistry::with_builtin_cpu_metrics();
         let cp_cfg = CopyPasteConfig::default();
         let video_cfg = VideoEvalConfig {
             keyframe_count: self.video_keyframes.unwrap_or(if face_scorer.is_some() {
@@ -883,7 +871,8 @@ impl ScoreArgs {
         if let Some(ref dinov2) = dinov2_scorer {
             protocol.dinov2_backend = dinov2.backend_label().to_owned();
         }
-        protocol.metric_impls = registry.impl_versions();
+        protocol.metric_impls =
+            CPU_METRIC_IMPLS.iter().map(|&(name, version)| (name.into(), version.into())).collect();
         protocol.metric_impls.insert("edit_copy".into(), "exact-rgb-or-judge@1".into());
         protocol.metric_impls.insert("ocr_exact".into(), "disjoint-spans@1".into());
         if dinov2_scorer.is_some() {
@@ -891,12 +880,7 @@ impl ScoreArgs {
         }
 
         let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);
-        let gate = evaluate_gate(
-            &protocol,
-            &aggregates,
-            &thresholds,
-            null_ctrl_report.as_ref(),
-        )?;
+        let gate = evaluate_gate(&protocol, &aggregates, &thresholds)?;
         let protocol_reports = compute_protocol_reports(&active_protocols, &rows, &selected_models);
         let report = EvalReport::build(
             protocol,
