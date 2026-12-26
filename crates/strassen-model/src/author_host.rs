@@ -49,8 +49,7 @@ use crate::exec_core::{
     stage_entrypoint_media_into_store,
 };
 use crate::native_llm::{
-    MountedNativeLlm, find_sibling_mmproj_gguf, inspect_cozytensors_te_arch, inspect_gguf_te_arch,
-    mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
+    MountedNativeLlm, inspect_cozytensors_te_arch, mount_cozytensors_llm_into_store,
 };
 use crate::text_encoder::{
     TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
@@ -1042,26 +1041,6 @@ impl HostAuthorSession {
                             mounted_info = Some(m);
                         }
                     }
-                    if mounted_info.is_none()
-                        && let Some(path) = weights.path(&slot.weight_slot).or_else(|| {
-                            slot.fallback_weight_slots
-                                .iter()
-                                .find_map(|s| weights.path(s))
-                        })
-                        && path.is_file()
-                        && path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                        && inspect_gguf_te_arch(path).is_ok_and(|probe| probe.is_registered())
-                    {
-                        let mmproj = find_sibling_mmproj_gguf(path);
-                        let m = self.mount_native_text_encoder_gguf(
-                            &slot.slot_name,
-                            path,
-                            mmproj.as_deref(),
-                        )?;
-                        mounted_info = Some(m);
-                    }
                     if mounted_info.is_none() {
                         for (_, ckpt) in weights.checkpoints() {
                             if ckpt.header().component("text_encoder").is_some() {
@@ -1254,26 +1233,6 @@ impl HostAuthorSession {
         Ok(mounted)
     }
 
-    /// Mount a standalone `.gguf` (+ optional `mmproj*.gguf`) text encoder directly onto `role`
-    /// inside this session's [`CheckpointWeightStore`].
-    pub fn mount_native_text_encoder_gguf(
-        &mut self,
-        role: impl Into<String>,
-        gguf_path: impl AsRef<Path>,
-        mmproj_path: Option<&Path>,
-    ) -> Result<MountedNativeLlm> {
-        let role = role.into();
-        let mounted = mount_gguf_llm_into_store(
-            &self.core.store,
-            &role,
-            gguf_path.as_ref(),
-            mmproj_path,
-            true,
-        )?;
-        self.register_mounted_native_text_encoder(role, mounted.clone());
-        Ok(mounted)
-    }
-
     fn register_mounted_native_text_encoder(&mut self, role: String, mounted: MountedNativeLlm) {
         self.core.declared_roles.insert(role.clone());
         self.text_encoder_roles.remove(&role);
@@ -1289,9 +1248,9 @@ impl HostAuthorSession {
         self.core.rebind_weights();
     }
 
-    /// Inspect `weights` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
-    /// standalone `.gguf`) on `role` (or by leaf name / embedded `"text_encoder"` component) and
-    /// mount it natively when it uses a qualified `strassen-llm` architecture.
+    /// Inspect `weights` for a bound TensorFS `cozytensors/2` text-encoder checkpoint on `role`
+    /// (or by leaf name / embedded `"text_encoder"` component) and mount it natively when it uses
+    /// a qualified `strassen-llm` architecture.
     pub fn try_mount_native_text_encoder_from_weights(
         &mut self,
         weights: &WeightSlots,
@@ -1307,17 +1266,6 @@ impl HostAuthorSession {
                     self.mount_native_text_encoder_checkpoint(role, Arc::clone(ck), comp)?;
                 return Ok(Some(mounted));
             }
-        }
-        if let Some(path) = weights.path(role)
-            && path.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-            && inspect_gguf_te_arch(path).is_ok_and(|probe| probe.is_registered())
-        {
-            let mmproj = find_sibling_mmproj_gguf(path);
-            let mounted = self.mount_native_text_encoder_gguf(role, path, mmproj.as_deref())?;
-            return Ok(Some(mounted));
         }
         for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
@@ -2931,8 +2879,8 @@ mod tests {
     #[test]
     fn host_author_session_auto_mounts_registered_llm_arch_and_encodes_on_device() {
         use crate::native_llm::{
-            CozytensorsConfigCtx, GgufConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
-            compact_arch_tag, register_global_llm_arch,
+            CozytensorsConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
+            register_global_llm_arch,
         };
         use strassen::prelude::{Kv, Lm, LmOut, Ops, Pos, Toks};
         use tensorfs::format::{
@@ -2973,9 +2921,6 @@ mod tests {
             fn arch(&self) -> &'static str {
                 "test.tiny_te/1"
             }
-            fn matches_tag(&self, raw_tag: &str) -> bool {
-                compact_arch_tag(raw_tag) == "tinytestte"
-            }
             fn model(&self) -> &'static Lm {
                 &TINY_LM
             }
@@ -2997,12 +2942,6 @@ mod tests {
                         has_mtp_draft: false,
                     },
                 })
-            }
-            fn parse_gguf_config(
-                &self,
-                _ctx: &GgufConfigCtx<'_>,
-            ) -> strassen::Result<ParsedLlmConfig> {
-                Err(strassen::Error::Unsupported("unused".into()))
             }
         }
         static TINY_TE_ARCH: TinyTeArchSpec = TinyTeArchSpec;

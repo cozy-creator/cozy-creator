@@ -332,16 +332,9 @@ impl Chat {
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
         self.api.down().await.unwrap();
-        loop {
-            let going: Vec<_> = self.project.tasks.lock().unwrap().drain(..).collect();
-            if going.is_empty() {
-                break;
-            }
-            going.iter().for_each(tokio::task::AbortHandle::abort);
-            // Aborted, a task goes on until it next waits.
-            while !going.iter().all(tokio::task::AbortHandle::is_finished) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+        let going = self.project.stops();
+        while !going.iter().all(tokio::task::AbortHandle::is_finished) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::task::block_in_place(|| {
             self.api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(10));

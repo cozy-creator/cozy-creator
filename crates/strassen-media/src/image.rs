@@ -8,6 +8,7 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -814,8 +815,9 @@ pub fn merge_rgb8_and_alpha_to_rgba8(rgb: &[u8], alpha: Option<&[u8]>) -> Result
     Ok(rgba)
 }
 
+/// Composite a single straight-alpha channel `c` with alpha `a` over white (`255`).
 #[inline]
-fn composite_channel_over_white(c: u8, a: u8) -> u8 {
+pub fn composite_channel_over_white(c: u8, a: u8) -> u8 {
     match a {
         255 => c,
         0 => 255,
@@ -1227,6 +1229,171 @@ pub fn rgba8_to_nchw_neg1_1(
         }
     }
     Ok(nchw)
+}
+
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    // Preserve NaNs as quiet NaNs.
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff_u32 + lsb;
+    ((bits.wrapping_add(rounding_bias)) >> 16) as u16
+}
+
+/// Shared 65,536-entry LUT mapping IEEE-754 BF16 bit patterns in `[-1, 1]` to `u8`
+/// (`round(clamp(v * 0.5 + 0.5, 0, 1) * 255)`).
+pub(crate) fn bf16_neg1_1_to_u8_lut() -> &'static [u8; 65_536] {
+    static LUT: OnceLock<Box<[u8; 65_536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = vec![0u8; 65_536].into_boxed_slice();
+        for (bits, slot) in t.iter_mut().enumerate() {
+            let v = f32::from_bits((bits as u32) << 16);
+            *slot = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        t.try_into().expect("65536-entry BF16 LUT")
+    })
+}
+
+/// Convert RGB8 (`src_channels == 3`) or straight RGBA8 (`src_channels == 4`) directly to planar
+/// `[dst_channels, H, W]` BF16 little-endian bytes in `[-1, 1]`, compositing straight alpha over
+/// white when narrowing `4 -> 3` channels and preserving FP32 normalization before RNE BF16
+/// rounding with zero intermediate full-image allocations.
+pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Geometry(format!(
+            "rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1 requires positive dims, got {width}x{height}"
+        )));
+    }
+    if !matches!(src_channels, 3 | 4) || !matches!(dst_channels, 3 | 4) {
+        return Err(MediaError::Geometry(format!(
+            "planar BF16 expects channels in {{3, 4}}, got {src_channels} -> {dst_channels}"
+        )));
+    }
+    let hw = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::Geometry("planar BF16 pixel overflow".into()))?;
+    let expected_in = hw
+        .checked_mul(src_channels)
+        .ok_or_else(|| MediaError::Geometry("planar BF16 input byte overflow".into()))?;
+    let out_bytes = hw
+        .checked_mul(dst_channels)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| MediaError::Geometry("planar BF16 output byte overflow".into()))?;
+    if pixels.len() != expected_in {
+        return Err(MediaError::Geometry(format!(
+            "planar BF16 {width}x{height}x{src_channels} expects {expected_in} bytes, got {}",
+            pixels.len()
+        )));
+    }
+    let lut: [[u8; 2]; 256] =
+        std::array::from_fn(|b| f32_to_bf16_bits(f32::from(b as u8) / 127.5 - 1.0).to_le_bytes());
+    let one = lut[255];
+    let (mut out, plane) = (vec![0u8; out_bytes], hw * 2);
+    for i in 0..hw {
+        let p = &pixels[i * src_channels..i * src_channels + src_channels];
+        let (r, g, b) = if src_channels == 4 && dst_channels == 3 {
+            (
+                composite_channel_over_white(p[0], p[3]),
+                composite_channel_over_white(p[1], p[3]),
+                composite_channel_over_white(p[2], p[3]),
+            )
+        } else {
+            (p[0], p[1], p[2])
+        };
+        let o = i * 2;
+        out[o..o + 2].copy_from_slice(&lut[r as usize]);
+        out[plane + o..plane + o + 2].copy_from_slice(&lut[g as usize]);
+        out[2 * plane + o..2 * plane + o + 2].copy_from_slice(&lut[b as usize]);
+        if dst_channels == 4 {
+            let a_bytes = if src_channels == 4 {
+                lut[p[3] as usize]
+            } else {
+                one
+            };
+            out[3 * plane + o..3 * plane + o + 2].copy_from_slice(&a_bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// Fast single-pass planar `[-1, 1]` BF16 CHW (`[C, H, W]` little-endian bytes) to packed RGBA8
+/// conversion via the shared 64 KiB LUT (avoids allocating an intermediate `Vec<f32>`).
+/// Rejects any non-finite (`NaN`/`±Inf`) pixel across active channels.
+pub fn planar_bf16_neg1_pos1_to_rgba8(
+    raw_bf16: &[u8],
+    channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Geometry(format!(
+            "planar_bf16_neg1_pos1_to_rgba8 requires positive dims, got {width}x{height}"
+        )));
+    }
+    if channels < 3 {
+        return Err(MediaError::Geometry(format!(
+            "decoded BF16 expects >= 3 channels, got {channels}"
+        )));
+    }
+    let plane = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::Geometry("planar BF16 pixel overflow".into()))?;
+    let need_bytes = channels
+        .checked_mul(plane)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| MediaError::Geometry("planar BF16 byte overflow".into()))?;
+    if raw_bf16.len() < need_bytes {
+        return Err(MediaError::Geometry(format!(
+            "decoded BF16 byte length {} < expected {need_bytes} ({channels}x{height}x{width})",
+            raw_bf16.len()
+        )));
+    }
+    let lut = bf16_neg1_1_to_u8_lut();
+    let plane_bytes = plane * 2;
+    let r_plane = &raw_bf16[..plane_bytes];
+    let g_plane = &raw_bf16[plane_bytes..2 * plane_bytes];
+    let b_plane = &raw_bf16[2 * plane_bytes..3 * plane_bytes];
+    let a_plane = (channels >= 4).then(|| &raw_bf16[3 * plane_bytes..4 * plane_bytes]);
+    let mut non_finite = 0usize;
+    let mut rgba = vec![255u8; plane * 4];
+    for i in 0..plane {
+        let off = i * 2;
+        let rb = u16::from_le_bytes([r_plane[off], r_plane[off + 1]]);
+        let gb = u16::from_le_bytes([g_plane[off], g_plane[off + 1]]);
+        let bb = u16::from_le_bytes([b_plane[off], b_plane[off + 1]]);
+        let ab = a_plane.map(|p| u16::from_le_bytes([p[off], p[off + 1]]));
+        if (rb & 0x7f80) == 0x7f80
+            || (gb & 0x7f80) == 0x7f80
+            || (bb & 0x7f80) == 0x7f80
+            || ab.is_some_and(|v| (v & 0x7f80) == 0x7f80)
+        {
+            non_finite += 1;
+        }
+        let dst = i * 4;
+        rgba[dst] = lut[rb as usize];
+        rgba[dst + 1] = lut[gb as usize];
+        rgba[dst + 2] = lut[bb as usize];
+        if let Some(v) = ab {
+            rgba[dst + 3] = lut[v as usize];
+        }
+    }
+    if non_finite > 0 {
+        return Err(MediaError::Codec(format!(
+            "decoded BF16 RGBA has {non_finite}/{plane} non-finite pixels"
+        )));
+    }
+    Ok(rgba)
 }
 
 /// Convert interleaved RGB8 `[H, W, 3]` pixels into `[-1, 1]` NCHW FP32 `[1, 3, H, W]`.
@@ -3959,5 +4126,68 @@ mod tests {
         assert!(split_rgba8_to_rgb_and_alpha(&[1, 2, 3]).is_err());
         assert!(merge_rgb8_and_alpha_to_rgba8(&[1, 2], None).is_err());
         assert!(merge_rgb8_and_alpha_to_rgba8(&[1, 2, 3, 4, 5, 6], Some(&[255])).is_err());
+    }
+
+    #[test]
+    fn planar_bf16_roundtrip_white_composite_and_nonfinite_rejection() {
+        // Half-transparent edges (a = 0, 1, 127, 128, 254, 255) match rgba8_to_nchw_neg1_1 + RNE BF16 bit-for-bit.
+        let rgba = [
+            17u8, 134, 241, 0,
+            17, 134, 241, 1,
+            100, 0, 200, 127,
+            100, 0, 200, 128,
+            10, 200, 50, 254,
+            10, 200, 50, 255,
+        ];
+        for dst_ch in [3usize, 4usize] {
+            let direct = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(&rgba, 4, dst_ch, 6, 1).unwrap();
+            let expected: Vec<u8> = rgba8_to_nchw_neg1_1(&rgba, dst_ch, 6, 1)
+                .unwrap()
+                .into_iter()
+                .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            assert_eq!(direct, expected, "dst_ch={dst_ch} must match FP32 -> BF16 bit-for-bit");
+        }
+        // 3->4 promotes alpha plane to +1.0 (decoded A = 255), 3->3 decodes with A = 255.
+        let rgb = [10u8, 20, 30, 240, 128, 0];
+        let bf16_3to4 = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(&rgb, 3, 4, 2, 1).unwrap();
+        let dec_4 = planar_bf16_neg1_pos1_to_rgba8(&bf16_3to4, 4, 2, 1).unwrap();
+        assert_eq!([dec_4[3], dec_4[7]], [255, 255]);
+        let bf16_3to3 = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(&rgb, 3, 3, 2, 1).unwrap();
+        let dec_3 = planar_bf16_neg1_pos1_to_rgba8(&bf16_3to3, 3, 2, 1).unwrap();
+        assert_eq!(dec_3, dec_4);
+
+        // 4-ch decode preserves exact alpha channel across all half-transparent edges.
+        let bf16_4 = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(&rgba, 4, 4, 6, 1).unwrap();
+        let dec_4a = planar_bf16_neg1_pos1_to_rgba8(&bf16_4, 4, 6, 1).unwrap();
+        assert_eq!(
+            [dec_4a[3], dec_4a[7], dec_4a[11], dec_4a[15], dec_4a[19], dec_4a[23]],
+            [0, 1, 127, 128, 254, 255]
+        );
+
+        // Shared LUT matches direct formula for all 65,536 BF16 bit patterns.
+        let lut = bf16_neg1_1_to_u8_lut();
+        for bits in 0..=u16::MAX {
+            let v = f32::from_bits(u32::from(bits) << 16);
+            let exp = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            assert_eq!(lut[bits as usize], exp);
+            if v.is_finite() {
+                let alt = ((v.clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8;
+                assert_eq!(lut[bits as usize], alt);
+            }
+        }
+
+        // Rejects NaN, +Inf, and -Inf on both RGB and A planes.
+        for bad_bits in [0x7fc0u16, 0x7f80u16, 0xff80u16] {
+            for plane in 0..4usize {
+                let mut bad = bf16_4.clone();
+                let off = plane * 6 * 2 + 2;
+                bad[off..off + 2].copy_from_slice(&bad_bits.to_le_bytes());
+                assert!(
+                    planar_bf16_neg1_pos1_to_rgba8(&bad, 4, 6, 1).is_err(),
+                    "non-finite bits {bad_bits:#06x} on plane {plane} must be rejected"
+                );
+            }
+        }
     }
 }

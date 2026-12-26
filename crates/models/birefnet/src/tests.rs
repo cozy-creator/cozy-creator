@@ -18,7 +18,7 @@ use strassen_media::image::{RgbImage, RgbaImage};
 use strassen_media::mask::{
     AlphaMatte, composite_on_rgb, composite_on_white, composite_rgba_cutout,
 };
-use strassen_model::{HostAuthorSession, PrepareMeta, WeightSlots};
+use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta, WeightSlots};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
@@ -652,12 +652,32 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         tensorfs::format::Metadata::new(),
     )
     .unwrap();
-    let v1_err = BiRefNetConfig::from_v2_header(&v1_header, "model").unwrap_err();
+    let wrong_arch_header = tensorfs::format::Header::new_v2(
+        vec![chunk_ref.clone()],
+        None,
+        vec![tensorfs::format::ComponentV2 {
+            component: comp.clone(),
+            arch: "cozy.wrong/1".into(),
+            groups: BTreeMap::from([(
+                tensorfs::format::GROUP_PINNED_SHARED,
+                tensorfs::format::GroupMeta {
+                    kind: tensorfs::format::GroupKind::PinnedShared,
+                    aligned_bytes: chunk_bytes.len() as u64,
+                },
+            )]),
+            tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; n_tensors],
+        }],
+        tensorfs::format::Metadata::new(),
+    )
+    .unwrap();
+    let mut empty_cfg_comp = comp.clone();
+    empty_cfg_comp.config.clear();
+    let empty_cfg_err = BiRefNetConfig::from_config(&empty_cfg_comp).unwrap_err();
     assert!(
-        v1_err
+        empty_cfg_err
             .to_string()
             .contains(tensorfs::format::V2_REQUIRED_ERROR),
-        "expected v2 required error, got: {v1_err}"
+        "expected v2 required error for empty config, got: {empty_cfg_err}"
     );
     let header = tensorfs::format::Header::new_v2(
         vec![chunk_ref],
@@ -682,13 +702,18 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
     let tmp = tempfile::tempdir().unwrap();
     let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
     let ckpt = Arc::new(tfs_store.view(&header_cbor, &[chunk_bytes.clone()]).unwrap());
+    let wrong_arch_ckpt = Arc::new(
+        tfs_store
+            .view(&wrong_arch_header.to_cbor().unwrap(), &[chunk_bytes.clone()])
+            .unwrap(),
+    );
     let v1_ckpt = Arc::new(
         tfs_store
             .view(&v1_header.to_cbor().unwrap(), &[chunk_bytes])
             .unwrap(),
     );
 
-    let parsed_cfg = BiRefNetConfig::from_v2_header(ckpt.header(), "model").unwrap();
+    let parsed_cfg = BiRefNetConfig::from_config(ckpt.header().component("model").unwrap()).unwrap();
     assert_eq!(parsed_cfg, cfg);
 
     let pkg = package();
@@ -701,7 +726,7 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         )
         .unwrap();
 
-    // Legacy v1 checkpoint is also refused loudly by the declarative mount plan.
+    // Legacy v1 checkpoint is refused loudly by the declarative mount plan.
     let mut v1_slots = WeightSlots::new();
     v1_slots.insert_checkpoint("model", v1_ckpt, None);
     let v1_plan = pkg.build_mount_plan(&v1_slots, &hints).unwrap().unwrap();
@@ -718,6 +743,23 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         "expected v2 required error from mount_plan, got: {v1_mount_err}"
     );
 
+    // Wrong-arch cozytensors/2 checkpoint is also refused loudly by the declarative mount plan.
+    let mut wrong_slots = WeightSlots::new();
+    wrong_slots.insert_checkpoint("model", wrong_arch_ckpt, None);
+    let wrong_plan = pkg.build_mount_plan(&wrong_slots, &hints).unwrap().unwrap();
+    let mut wrong_host = HostAuthorSession::open_cpu(
+        Engine::cpu(SmArch::Sm120),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+    )
+    .unwrap();
+    let wrong_err = wrong_host.mount_plan(&wrong_slots, &wrong_plan).unwrap_err();
+    assert!(
+        wrong_err
+            .to_string()
+            .contains(tensorfs::format::COZY_ARCH_BIREFNET),
+        "expected arch mismatch error from mount_plan, got: {wrong_err}"
+    );
+
     // Mount FP16 cozytensors/2 checkpoint through the declarative package mount plan.
     let mut slots = WeightSlots::new();
     slots.insert_checkpoint("model", Arc::clone(&ckpt), None);
@@ -727,10 +769,18 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         Some(ckpt.id().sha256.as_str())
     );
     let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), Arc::clone(&store))
-        .unwrap();
+    let eng = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_cpu(Arc::clone(&eng), Arc::clone(&store)).unwrap();
     host.mount_plan(&slots, &plan)
         .expect("declarative mount of FP16 BiRefNet checkpoint");
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+    let mounted_cfg: BiRefNetConfig = host
+        .run_request(&mut env, 1, |req| {
+            Box::pin(async move { req.config("model") })
+        })
+        .unwrap();
+    assert_eq!(mounted_cfg, cfg);
 
     // Verify Conv2d aligned F16->BF16, RPB + BatchNorm2d widened F16->F32, and unused filtered.
     let resolver: &dyn strassen::WeightResolver = store.as_ref();
