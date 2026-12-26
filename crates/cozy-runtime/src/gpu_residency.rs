@@ -181,18 +181,18 @@ pub fn estimate_invoke_activation_working_set(
         // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
         // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
         // Cut, attention needs the most. On one card it goes by up to 8 groups of heads (`strassen::exec::heads`), whose last
-        // needs the hidden rows, its own Q, K and V and the results of all before it. On several it's whole: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V, together 90
-        // (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of blocks of
-        // 64 and each of H3's 56 heads. With several cards the buffers to exchange them come on top: Q, K, V and the
-        // result by heads, and packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards
-        // (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors `[tokens of the card, h]`, and a
-        // quarter of that.
+        // needs the hidden rows, its own Q, K and V and the results of all before it, 36 KB. The run's own tensors beside it are
+        // 2 KB with a clip. On several cards it's whole: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of
+        // Q, K and V, together 90 (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of
+        // blocks of 64 and each of H3's 56 heads. The buffers to exchange them come on top: Q, K, V and the result by heads, and
+        // packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards (measured, cr-590) and 108 on
+        // eight. For the others it's a guess: 8 BF16 tensors `[tokens of the card, h]`, and a quarter of that.
         let cards = ranks.max(1) as u64;
         let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(cards) } else { 0 };
         let sol = copies == AttentionCopies::Sol && g.sol_steps;
         let (whole, cut) = match (g.sequence_tokens, copies) {
             (None, _) => (48, 12),
-            (Some(_), _) if cards == 1 => (69, 21),
+            (Some(_), _) if cards == 1 => (69, 22),
             (Some(_), AttentionCopies::None) => (69 + exchange, 38 + exchange),
             (Some(_), _) => (69 + exchange, if sol { 51 } else { 50 } + exchange),
         };
@@ -1634,10 +1634,10 @@ mod tests {
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
         }
         // On one card the attention goes by groups of heads where a step doesn't fit whole. The planner's least for 15 s from
-        // text is 3,800 MiB beside the weights, dense and with Sol (minimax-h3's
+        // text is 3,800 MiB beside the weights, dense and with Sol, and 210 for the run's own tensors are counted (minimax-h3's
         // `a_step_of_15_s_fits_in_6_gib_by_groups_of_heads`).
         let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol).1 / MIB;
-        assert!((3800..3800 + 150).contains(&least(109_190)), "{} MiB", least(109_190));
+        assert!((3800 + 210..3800 + 310).contains(&least(109_190)), "{} MiB", least(109_190));
         for copies in [AttentionCopies::None, EightBit, Sol] {
             let admit = |limit, tokens| admit_in(copies, limit, video(tokens).with_sol_steps(true));
             assert!(admit(6, 81_162).is_ok(), "5 s with a clip as long");
@@ -1664,7 +1664,7 @@ mod tests {
         // A clip counts as thinned out as it can be, but others make room for all of it.
         let thinned = admit_in(AttentionCopies::None, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
-        assert!(thinned.min_activation_bytes < 2100 * MIB);
+        assert!(thinned.min_activation_bytes < 2200 * MIB);
     }
 
     #[test]

@@ -1395,8 +1395,8 @@ mod tests {
         let mut all = Vec::new();
         // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
         for (step_idx, kernel, on_a_card) in [
-            (0, "attention_int8_mma", [10_358, 6_996, 5_500, 5_126]),
-            (6, "block_sparse_attention_int8_mma", [10_940, 7_662, 5_500, 5_126]),
+            (0, "attention_int8_mma", [10_358, 6_578, 5_082, 4_172]),
+            (6, "block_sparse_attention_int8_mma", [10_940, 6_868, 5_082, 4_172]),
         ] {
             let spec = crate::runner::H3Ref2VaStepSpec {
                 blocks: crate::runner::H3DitBlockSpec {
