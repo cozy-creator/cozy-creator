@@ -683,7 +683,7 @@ async fn denoise_by_block<'r>(
         kv_cfg = kv_cfg.with_vram_budget(0).with_host_budget(0).with_vram_budget_without_ram(most);
     }
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
-    // Holds one block's keys and values at a time, so that those computed anew are the ones a cache would have given.
+    // Holds one block's keys and values at a time, so that those computed anew go through the same form as kept ones.
     let mut as_stored = req.create_kv_cache(one_layer)?;
     // Each step computes the blocks from `kept` on anew, from the rows of prompt and references before it.
     let mut kept = 0;
