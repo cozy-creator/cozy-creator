@@ -5213,7 +5213,8 @@ export class CanvasStore {
     // On their way and nothing typed since: the same ask under its own key, which Calcifer does once, whether or not it got there.
     const on = words ? this.going.get(id) : undefined
     const again = on && Object.keys(now).every((field) => same(now[field], on.said[field])) ? on : undefined
-    const body = again?.body ?? words
+    // As it goes when the page does, so a reload that sends it again sends the same.
+    const body = again?.body ?? (words?.after && !lasts(words) ? alone(words) : words)
     const was = this.lastWords.get(id)
     const name = again?.name ?? rec?.serverName ?? rec?.localName
     if (body && name && was?.name === name && (!again || was.action === again.action) && JSON.stringify(was.body) === JSON.stringify(body)) return
@@ -5229,8 +5230,7 @@ export class CanvasStore {
     this.gone = true
     for (const id of new Set([...this.lastWords.keys(), ...this.byLocalName.values()])) this.keepWords(id)
     for (const word of this.lastWords.values()) {
-      const body = lasts(word.body) ? word.body : alone(word.body)
-      void this.client.patchAsset(project, word.name, body, { keepalive: lasts(body), action: word.action }).catch(() => {})
+      void this.client.patchAsset(project, word.name, word.body, { keepalive: lasts(word.body), action: word.action }).catch(() => {})
     }
     for (const [id, held] of this.draftsHeld) {
       const name = this.getById(id)?.serverName

@@ -199,6 +199,8 @@ it("sends all of a list too long to be said twice as the page goes", async () =>
   void store.setFields("hero", { character: many("<hat>", "<coat>") })
   store.leaving()
   assert.deepEqual(sent.at(-1).body, { fields: { character: many("<hat>", "<coat>") } })
+  // The tab keeps the same for a reload, or it would count as another save.
+  assert.deepEqual([...store.lastWords.values()][0].body, sent.at(-1).body)
 })
 
 it("saves by the heads read last, though the box says the same as before", async () => {
