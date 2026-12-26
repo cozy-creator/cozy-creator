@@ -1290,6 +1290,11 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
     Ok((kept, replaced, said))
 }
 
+/// Run `run`'s video in the project is `film`, or it has none. Any other listed as that goes, and so do `earlier`, if nothing else names them.
+pub(crate) fn only_film(project: &FsPath, run: &RunId, film: Option<&str>, earlier: Vec<String>) -> Result<(), Error> {
+    Folder::at(&vault::resolve_path(project)?).only_film(run, film, earlier)
+}
+
 /// The files a landed one took the place of go, if nothing else names them, once their run's record names the new one.
 pub(crate) fn drop_replaced(project: &FsPath, replaced: &[String]) -> Result<(), Error> {
     if replaced.is_empty() { return Ok(()) }
@@ -8377,6 +8382,10 @@ impl Walk {
             return Ok(());
         }
         let folder = self.folder();
+        if run.result.as_ref().and_then(api::calcifer::goes::Shot::of).is_some() {
+            let film = run.output.iter().find(|output| output.name == "video").and_then(|output| output.sha256.as_ref()).map(ToString::to_string);
+            folder.only_film(&run.id, film.as_deref(), vec![])?;
+        }
         let lost = run.output.iter().find(|output| !output.stays && output.export_error.is_some());
         let lost_err = version.as_ref().zip(lost).map(|(coming, output)| {
             let said = format!("{}: run {} made its file, but Cozy couldn't download it: {}.", coming.name, run.number, inner(&output.export_error.clone().unwrap_or_default()));

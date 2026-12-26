@@ -3241,6 +3241,26 @@ impl Folder {
         Ok((Some(path), if unlisted.is_none() { old } else { vec![] }, unlisted))
     }
 
+    /// See `project::only_film`.
+    pub(super) fn only_film(&self, run: &api::ids::RunId, film: Option<&str>, earlier: Vec<String>) -> Result<(), Error> {
+        let other = |row: &RunFile| row.run_id.as_ref() == Some(run) && row.output == "video" && Some(row.sha256.as_str()) != film;
+        let mut gone: Vec<String> = earlier.into_iter().filter(|sha256| Some(sha256.as_str()) != film).collect();
+        gone.extend(self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let right = |rows: &mut Vec<RunFile>| match film {
+            Some(film) => rows.iter_mut().filter(|row| other(row)).for_each(|row| row.sha256 = film.to_owned()),
+            None => rows.retain(|row| !other(row)),
+        };
+        self.act(|| {
+            self.update_walk(|walk| right(&mut walk.walk.landing))?;
+            self.update_lock(|lock| right(&mut lock.runs))
+        })?;
+        self.drop_unused(&gone)
+    }
+
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
     pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
         self.update_lock(|lock| lock.away(sha256, machine, length, name, false))

@@ -2046,19 +2046,23 @@ pub(crate) trait RunJournal {
     }
 
     /// Records the output's file at `path` as holding revision `rev`, and what was measured of it; while that is its current
-    /// revision, the run's next event says it landed. Its flush is the one the project's listing of the file waits for, too.
-    fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Vec<Event>> {
+    /// revision, the run's next event says it landed. Its flush is the one the project's listing of the file waits for, too. It answers
+    /// the hash of what it took the place of in the record, too, if it's a go's film. None: the run ended without that one, or waits for
+    /// another, and nothing is written.
+    fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Option<(Vec<Event>, Option<String>)>> {
         self.journal_write(|tx| {
-            let name = match name {
-                FILM if !film_landed(tx, run, rev)? => return Ok(vec![]),
-                FILM => "video",
-                name => name,
+            let (name, before) = match name {
+                FILM => match film_landed(tx, run, rev)? {
+                    Some(before) => ("video", before),
+                    None => return Ok(None),
+                },
+                name => (name, None),
             };
             tx.execute(
                 "UPDATE outputs SET exported_rev = ?4, path = ?5, width = ?6, height = ?7, measured_ms = ?8 WHERE run = ?1 AND name = ?2 AND idx = ?3",
                 params![run, name, index, rev as i64, seal_run_text(tx, run, &output_context(run, name, index, rev, "path"), &stored_output_path(tx,path)?)?, measured.width, measured.height, measured.duration_ms as i64],
             )?;
-            export_settled(tx, run, name, index, rev, true)
+            Ok(Some((export_settled(tx, run, name, index, rev, true)?, before)))
         })
     }
 
@@ -3718,20 +3722,22 @@ fn locking(tx: &Transaction, id: &str) -> Result<bool> {
     Ok(tx.query_row("SELECT cancel_requested = 2 FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or(false))
 }
 
-/// The film of run `run`'s last go is here, at `rev`: it's the run's video from now on. False: another is on its way in its place.
-fn film_landed(tx: &Transaction, run: &str, rev: u64) -> Result<bool> {
+/// The film of run `run`'s last go is here, at `rev`: it's the run's video from now on, in place of the one whose hash it answers, if there
+/// was one. None: it's no part of the run any more.
+fn film_landed(tx: &Transaction, run: &str, rev: u64) -> Result<Option<Option<String>>> {
     let label = tx.query_row("SELECT label FROM outputs WHERE run = ?1 AND name = ?2 AND rev = ?3", params![run, FILM, rev as i64], |r| {
         sql_text(r, 0, &output_context(run, FILM, 0, rev, "label"))
     }).optional()?;
-    let Some(label) = label else { return Ok(false) };
+    let Some(label) = label else { return Ok(None) };
     let label = seal_run_text(tx, run, &output_context(run, "video", 0, rev, "label"), &label)?;
-    let before: Option<i64> = tx.query_row("SELECT created_seq FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run], |r| r.get(0)).optional()?;
+    let before: Option<(i64, String)> = tx.query_row("SELECT created_seq, digest FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let (created, before) = before.unzip();
     tx.execute("DELETE FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run])?;
     tx.execute(
         "UPDATE outputs SET name = 'video', label = ?3, created_seq = coalesce(?4, created_seq) WHERE run = ?1 AND name = ?2",
-        params![run, FILM, label, before],
+        params![run, FILM, label, created],
     )?;
-    Ok(true)
+    Ok(Some(before))
 }
 
 /// `goes` of run `id` as far as what they made is here.

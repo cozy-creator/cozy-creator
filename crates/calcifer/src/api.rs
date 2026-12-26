@@ -1811,7 +1811,7 @@ pub(crate) mod follow_tests {
             for step in steps {
                 match step {
                     "store end" => ended = store.settle(id.as_str(), &outcome, 1).unwrap(),
-                    "store file" => saved = store.exported(id.as_str(), "image", 0, 1, &dir.path().join("image.png"), Default::default()).unwrap(),
+                    "store file" => saved = store.exported(id.as_str(), "image", 0, 1, &dir.path().join("image.png"), Default::default()).unwrap().unwrap().0,
                     "say end" => calcifer.publish(&id, ended.clone()),
                     _ => calcifer.publish(&id, saved.clone()),
                 }

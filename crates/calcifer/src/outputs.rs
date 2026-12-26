@@ -406,6 +406,7 @@ impl Calcifer {
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
+                    if let Err(e) = self.only_its_film(id) { warn!("a film that's no part of its run stays in its project: {e}"); }
                     self.mark_remote_outputs_saved(id);
                     return self.release_run(id);
                 }
@@ -485,6 +486,8 @@ impl Calcifer {
                                 again = true;
                             }
                         }
+                        // What a go of several made and lost costs that go, or nothing: `went_home` says so.
+                        if [FILM, LATENTS].contains(&name.as_str()) { continue }
                         // Its run never reads completed with an output that isn't saved (cl-1060), typed by why.
                         let lost = ::api::calcifer::Reason { code: code.into(), message: format!("output {name} wasn't saved: {reason}"), ..Default::default() };
                         if let Ok(events) = self.with_run_store(id.as_str(), |store| store.outputs_not_saved(id.as_str(), &lost)) { self.publish(id, events); }
@@ -547,6 +550,16 @@ impl Calcifer {
             _ => {}
         }
         next
+    }
+
+    /// Of a run of several goes that has ended, and of which nothing comes any more, its project has the film that its record has, and no other:
+    /// none that landed just as the run ended without it, nor an earlier one that was still to go when this computer went down.
+    fn only_its_film(&self, id: &RunId) -> Result<(), Error> {
+        let Some(row) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?.filter(|row| row.state == RunState::Settled) else { return Ok(()) };
+        let (Some(project), Some(goes)) = (crate::project::of_landing(&row.out_dir), self.prompt(&row)?.goes) else { return Ok(()) };
+        let film = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), "video", 0))?.map(|film| film.digest);
+        let earlier = goes.made.into_iter().map(|made| made.film.digest).collect();
+        tokio::task::block_in_place(|| crate::project::only_film(project, id, film.as_deref(), earlier)).map_err(Error::Refused)
     }
 
     /// On non-local machines, marks a settled run's durably exported outputs as saved
@@ -932,6 +945,11 @@ impl Calcifer {
         tokio::task::spawn_blocking(move || crate::project::measured(&tools, &staged, &media_type)).await.ok().flatten()
     }
 
+    #[cfg(test)]
+    pub(crate) fn lands(&self, run: &RunRow, item: &OutputRow, staged: &Path, dest: &Path) {
+        self.land(run, item, staged, dest, None).unwrap_or_else(|why| panic!("{why:?}"));
+    }
+
     /// Puts the staged bytes in the item's place and records them, one step as `serve` sees it: its project's file measured before it's
     /// there, the run's record once it is.
     fn land(
@@ -1008,7 +1026,13 @@ impl Calcifer {
             }
             // Claimed by nobody, it's gone, and this ends its export.
             let kept = kept.as_deref().unwrap_or(dest);
-            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
+            let recorded = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
+            // What was there goes only once the run's record has the new one. If it hasn't, the new one goes as the run ends (`only_its_film`).
+            let (mut events, before) = recorded.unwrap_or_else(|| {
+                replaced.clear();
+                Default::default()
+            });
+            replaced.extend(before);
             if let Some(said) = unlisted {
                 export_warning(run, &said);
                 events.extend(self.with_run_store(id, |store| store.warned(id, &::api::calcifer::Warning { code: "output_unlisted".to_owned(), message: said }))?);

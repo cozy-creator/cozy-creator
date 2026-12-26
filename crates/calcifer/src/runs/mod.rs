@@ -2913,6 +2913,75 @@ pub(crate) mod tests {
         });
     }
 
+    /// The machine is lost, or the disk refuses the new film's flush, at each step of its landing: the run's film is always there as a file,
+    /// and once the run has ended, its project holds no other.
+    #[test]
+    fn a_film_goes_only_when_another_took_its_place() {
+        use crate::project::{Landed, landed, of_landing, vault::resolve_path};
+        use crate::store::RunJournal as _;
+        deep(async {
+            for (step, lost) in [("comes", true), ("in the project", true), ("in the project", false), ("in the record", true), ("in the record", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun(dir.path(), false).await;
+                shot.makes(1, &shot.sent(1, 1).await, &[]);
+                shot.makes(2, &shot.sent(2, 2).await, &["video"]);
+                shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
+                let row = shot.row();
+                let film = shot.store().output(shot.run.as_str(), ::api::calcifer::goes::FILM, 0).unwrap().unwrap();
+                let out = resolve_path(&row.out_dir).unwrap();
+                std::fs::create_dir_all(&out).unwrap();
+                let there = || {
+                    let row = shot.store().output(shot.run.as_str(), "video", 0).unwrap().unwrap();
+                    std::fs::read_to_string(resolve_path(&row.path.unwrap()).unwrap()).unwrap()
+                };
+                // As `land` does it, up to `step`.
+                if step != "comes" {
+                    std::fs::write(out.join("by-hand.mp4"), "film 2").unwrap();
+                    let made = Landed { run_id: &row.id, run: row.number, target: &row.target, output: "video", index: 0, digest: &film.digest, measured: None };
+                    let (kept, ..) = landed(of_landing(&row.out_dir).unwrap(), &made, &out.join("by-hand.mp4")).unwrap();
+                    assert_eq!(there(), "film 1", "{step}");
+                    if step == "in the record" {
+                        let recorded = shot.store().exported(shot.run.as_str(), &film.name, 0, film.rev, &kept, Default::default()).unwrap();
+                        shot.api.calcifer.publish(&shot.run, recorded.unwrap().0);
+                        assert_eq!(there(), "film 2");
+                    }
+                }
+                let films = match (step, lost) {
+                    ("in the record", true) => 2,
+                    (_, true) => 1,
+                    // It's fetched again until it's there.
+                    _ => 5,
+                };
+                if lost {
+                    shot.lost();
+                    if step == "comes" {
+                        // Its last bytes were here already.
+                        let ended = run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+                        std::fs::write(out.join("by-hand.staged"), "film 2").unwrap();
+                        shot.api.calcifer.lands(&row, &film, &out.join("by-hand.staged"), &out.join("by-hand.mp4"));
+                        shot.api.calcifer.export(&ended.id);
+                    }
+                } else {
+                    shot.arrive();
+                    for n in 3..=5 {
+                        shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                    }
+                }
+                let kept: Vec<usize> = (1..=films).collect();
+                shot.ended(films, &kept).await;
+                assert_eq!(there(), format!("film {films}"), "{step}, {lost}");
+                // Its latents, and no film but its own.
+                let files = resolve_path(of_landing(&row.out_dir).unwrap()).unwrap().join("files");
+                let held = || std::fs::read_dir(&files).unwrap().filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok()).filter(|text| text.starts_with("film")).collect::<Vec<_>>();
+                let tidy = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while held() != [format!("film {films}")] { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+                });
+                assert!(tidy.await.is_ok(), "{step}, {lost}: {:?}", held());
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
     /// Latents lost on their way here cost nothing but themselves: the next segment goes on from the film.
     #[test]
     fn a_segment_whose_latents_are_lost_is_gone_on_from_by_its_film() {
