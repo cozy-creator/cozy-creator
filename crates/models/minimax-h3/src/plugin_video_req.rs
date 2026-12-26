@@ -2027,10 +2027,12 @@ pub enum MinimaxH3PreparedRequest {
 }
 
 impl MinimaxH3PreparedRequest {
-    pub fn denoise_geometry(&self) -> DenoiseGeometry {
+    /// `pinned` is the profile the request asks for beside its quality: then it runs in that one.
+    pub fn denoise_geometry(&self, pinned: Option<InferenceProfile>) -> DenoiseGeometry {
+        let profile = pinned.unwrap_or_else(|| self.default_profile());
         let (geometry, rows) = match self {
             Self::Standard(r) => {
-                (DenoiseGeometry::video(r.width, r.height, r.num_frames), r.step_rows().ok())
+                (DenoiseGeometry::video(r.width, r.height, r.num_frames), r.step_rows(profile).ok())
             }
             Self::Upscale(r) => {
                 let (comp_h, comp_w, _kept_h) = r.resolution.canonical_16_9();
@@ -2038,15 +2040,14 @@ impl MinimaxH3PreparedRequest {
             }
             Self::Orbit(r) => (
                 DenoiseGeometry::video(r.width, r.height, ORBIT_GENERATED_FRAMES),
-                r.step_rows().ok(),
+                r.step_rows(profile).ok(),
             ),
         };
-        // By the profile with the most dense steps, as the runtime may choose another. An upscale by windows computes each
-        // step by itself, and then none is late.
+        // An upscale by windows computes each step by itself, and then none is late.
         let sol_steps = match self {
             Self::Standard(r) => {
                 let schedule = if r.turbo { h3_turbo_sparse_schedule } else { h3_regular_sparse_schedule };
-                r.steps > schedule(InferenceProfile::Fast).dense_first_steps
+                r.steps > schedule(profile).dense_first_steps
             }
             Self::Upscale(_) => false,
             Self::Orbit(_) => true,
@@ -2124,7 +2125,7 @@ mod tests {
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
         let range = |req: &MinimaxH3Request| {
             let prepared = MinimaxH3PreparedRequest::Standard(Box::new(req.clone()));
-            let (fewest, most) = prepared.denoise_geometry().sequence_tokens.expect("H3 says its tokens");
+            let (fewest, most) = prepared.denoise_geometry(None).sequence_tokens.expect("H3 says its tokens");
             (fewest as usize, most as usize)
         };
         let tokens = |req: &MinimaxH3Request| {
@@ -2156,13 +2157,18 @@ mod tests {
         let has_sol = |turbo, steps| {
             let mut req = req.clone();
             (req.turbo, req.steps) = (turbo, steps);
-            MinimaxH3PreparedRequest::Standard(req).denoise_geometry().sol_steps
+            MinimaxH3PreparedRequest::Standard(req).denoise_geometry(None).sol_steps
         };
         assert_eq!([has_sol(true, 8), has_sol(true, 4), has_sol(false, 10), has_sol(false, 11)], [true, false, false, true]);
         // `full` keeps at least 35 % of a clip, however little moves in it.
         req.profile = InferenceProfile::Quality;
         assert_eq!(range(&req), (laid_out - 12 * clip_rows + 924, laid_out));
+        // A profile pinned beside the quality decides instead, as in the run: `aggressive` keeps 20 to 65 %.
         req.profile = InferenceProfile::Fast;
+        let pinned = |profile| MinimaxH3PreparedRequest::Standard(req.clone()).denoise_geometry(Some(profile)).sequence_tokens;
+        let beside = (laid_out - 12 * clip_rows) as u32;
+        assert_eq!(pinned(InferenceProfile::Aggressive), Some((beside + 528, beside + 1716)));
+        assert_eq!(pinned(InferenceProfile::Quality), Some((beside + 924, laid_out as u32)));
 
         // Beside the clip's own rows cr-595 measured 38,228: the same but for the prompt's words.
         req.references.truncate(1);
@@ -2210,7 +2216,7 @@ mod tests {
             panic!("expected an upscale");
         };
         (upscale.video, upscale.resolution) = (MediaSource::Staged(clip), UpscaleResolution::R768p);
-        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry();
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
         let window = 17 * clip_rows as u32;
         assert_eq!(geometry.sequence_tokens, Some((window, window)));
     }

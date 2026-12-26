@@ -75,18 +75,7 @@ pub fn parse_inference_profile_and_attention_with_default(
     ),
     String,
 > {
-    let profile = match obj.get("profile").filter(|v| !v.is_null()) {
-        None => default_profile,
-        Some(serde_json::Value::String(s)) if s.trim().is_empty() => default_profile,
-        Some(serde_json::Value::String(s)) => {
-            strassen::adapter::InferenceProfile::parse(s).map_err(|e| e.to_string())?
-        }
-        Some(_) => {
-            return Err(
-                "`profile` must be a string (exact | quality | fast | aggressive)".to_owned(),
-            );
-        }
-    };
+    let profile = pinned_profile(obj)?.unwrap_or(default_profile);
 
     let attention_backend = match obj
         .get("attention_backend")
@@ -104,6 +93,20 @@ pub fn parse_inference_profile_and_attention_with_default(
     };
 
     Ok((profile, attention_backend))
+}
+
+/// The profile a request pins, if it does.
+pub fn pinned_profile(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<Option<strassen::adapter::InferenceProfile>, String> {
+    match obj.get("profile").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            strassen::adapter::InferenceProfile::parse(s).map(Some).map_err(|e| e.to_string())
+        }
+        Some(_) => Err("`profile` must be a string (exact | quality | fast | aggressive)".to_owned()),
+    }
 }
 
 /// Parse optional `"profile"` (`exact | quality [default] | fast | aggressive`) and

@@ -1408,8 +1408,9 @@ impl MinimaxH3Request {
     /// The fewest and the most rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, without decoding a picture
     /// or a video: how much of a clip is thinned out depends on what it shows. The prompt's
     /// own words are taken for 128; sound that is carried in, given as a reference or kept from a clip (80 rows a second)
-    /// isn't counted, nor is a file that isn't there yet.
-    pub(crate) fn step_rows(&self) -> Result<(usize, usize)> {
+    /// isn't counted, nor is a file that isn't there yet. `profile` is the one it runs in, which the request may pin beside
+    /// its quality.
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
         let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
         let redo = match &self.retake {
             Some(RetakeRequest { source_video: Some(source), .. }) => {
@@ -1418,7 +1419,7 @@ impl MinimaxH3Request {
             _ => None,
         };
         let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
-        let pruning = H3CondOptConfig::for_profile(self.profile, 0).pcrg;
+        let pruning = H3CondOptConfig::for_profile(profile, 0).pcrg;
         let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
         let mut may_stay = 0;
 
@@ -1496,7 +1497,7 @@ impl MinimaxH3Request {
                 RefKind::Audio => {}
             }
         }
-        let default_edge = default_reference_image_short_edge(self.profile);
+        let default_edge = default_reference_image_short_edge(profile);
         let short_edge = resolve_reference_image_short_edge(&pictures, default_edge, vision);
         for (w, h) in pictures {
             let (w, h) = resolve_reference_image_grid(w, h, short_edge)?;
@@ -1578,13 +1579,13 @@ impl MinimaxH3UpscaleRequest {
 }
 
 impl OrbitRequest {
-    pub(crate) fn step_rows(&self) -> Result<(usize, usize)> {
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
         let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
         let pinned = self.loop_mode == OrbitLoopMode::Pinned;
         MinimaxH3Request::for_orbit(
             "", Vec::new(), w, h, Vec::new(), self.width, self.height, ORBIT_GENERATED_FRAMES, self.seed, self.turbo, pinned,
         )?
-        .step_rows()
+        .step_rows(profile)
     }
 }
 

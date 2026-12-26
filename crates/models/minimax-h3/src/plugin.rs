@@ -187,7 +187,7 @@ fn finalize_h3_hints(
         hints.set_feature("residency_mode", mode.clone());
     }
 
-    let geometry = req.denoise_geometry();
+    let geometry = req.denoise_geometry(ctx.meta.profile);
     let counted = geometry.sequence_tokens;
     match &mut req {
         MinimaxH3PreparedRequest::Standard(r) => r.counted_tokens = counted,
