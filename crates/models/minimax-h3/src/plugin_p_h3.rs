@@ -383,7 +383,7 @@ async fn run_ph3_entrypoint<'r>(
     )?;
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
-    let kv_policy = H3ImageKvPolicy::for_profile(profile);
+    let kv_policy = H3ImageKvPolicy::for_profile(profile, steps_per_img);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-4B text encoding, TextConnector, token_refiner,
     // and H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!

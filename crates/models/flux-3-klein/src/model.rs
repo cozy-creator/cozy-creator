@@ -440,26 +440,11 @@ pub fn flux3_klein_conditions_forward<'g>(
     ops: &Ops<'g>, cfg: &Flux3KleinConfig, t_zero_sin: Value<'g>, text_embeds: Value<'g>,
     cos_txt: Value<'g>, sin_txt: Value<'g>, ref_inputs: Option<(Value<'g>, Value<'g>, Value<'g>)>, attention: &DenseAttention,
 ) -> Result<Vec<Value<'g>>> {
-    let txt_in = flux3_klein_project_text(ops, cfg, text_embeds)?;
-    flux3_klein_conditions_forward_preprojected(ops, cfg, t_zero_sin, None, txt_in, cos_txt, sin_txt, ref_inputs, attention)
-}
-
-/// Run `txt_mode_blocks` and optional `mode_blocks.image_cond` from pre-projected `txt_in`
-/// (`[S, dim]`), supporting both Base (`t_target_sin = None`) and Distilled (`flow_map`,
-/// `t_target_sin = Some(...)`) conditioning passes (`cr-612`).
-///
-/// Returns `[txt_hidden, single_mod_txt]` (or `[txt_hidden, single_mod_txt, ref_hidden,
-/// single_mod_ref]` when `ref_inputs` is `Some`).
-#[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_conditions_forward_preprojected<'g>(
-    ops: &Ops<'g>, cfg: &Flux3KleinConfig, t_zero_sin: Value<'g>, t_target_sin: Option<Value<'g>>,
-    txt_in: Value<'g>, cos_txt: Value<'g>, sin_txt: Value<'g>,
-    ref_inputs: Option<(Value<'g>, Value<'g>, Value<'g>)>, attention: &DenseAttention,
-) -> Result<Vec<Value<'g>>> {
     let d = cfg.dim;
-    let cond_act = embed_timestep(ops, t_zero_sin, t_target_sin, d)?;
+    let cond_act = embed_timestep(ops, t_zero_sin, None, d)?;
     let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
     let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let txt_in = flux3_klein_project_text(ops, cfg, text_embeds)?;
     let ref_out = match ref_inputs {
         Some((rl, cr, sr)) => {
             let em = ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
@@ -474,15 +459,18 @@ pub fn flux3_klein_conditions_forward_preprojected<'g>(
 }
 
 /// Per-step target image prologue (`x_embedders.image` + `mode_blocks.image` + image/final
-/// AdaLN modulations) returning `[img_h, single_mod_img, mod_final]` for per-block 3-tier
-/// [`strassen::KvCache`] denoising (`cr-612`).
+/// AdaLN modulations) returning `[img_h, single_mod_img, mod_final]` for FLUX.3 Klein Base
+/// (`cfg.flow_map == false`) per-block 3-tier [`strassen::KvCache`] denoising (`cr-612`).
+///
+/// Only valid for Base (`flow_map == false`) where `[txt, refs]` share a strictly step-invariant
+/// `cond_act(t_zero, None)`; Distilled (`flow_map == true`) varies `t_target_sin = sigma_next` on
+/// every step for both `txt` and `refs`, so `KvCache` is intentionally disabled there.
 #[allow(clippy::too_many_arguments)]
 pub fn flux3_klein_step_image_prologue<'g>(
     ops: &Ops<'g>,
     cfg: &Flux3KleinConfig,
     latent: Value<'g>,
     t_sin: Value<'g>,
-    t_target_sin: Option<Value<'g>>,
     cos_img: Value<'g>,
     sin_img: Value<'g>,
     attention: &DenseAttention,
@@ -493,7 +481,7 @@ pub fn flux3_klein_step_image_prologue<'g>(
     } else {
         ops.cast(latent, DType::Bf16)?
     };
-    let img_act = embed_timestep(ops, t_sin, t_target_sin, d)?;
+    let img_act = embed_timestep(ops, t_sin, None, d)?;
     let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
     let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
     let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;

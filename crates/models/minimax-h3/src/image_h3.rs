@@ -848,10 +848,10 @@ pub fn pack_h3_image_condition_and_target_latents(
 /// `strassen::diffusion::spatial_prune::compress_spatial_ref_tokens` to `<Picture 1..N>` (`cr-612`).
 ///
 /// Spatial gradient energy & border-mode detection run on the **noiseless** patchified VAE latent
-/// so 5% `noise_aug` jitter never degrades uniform-margin detection, while the emitted tokens
-/// carry the exact `noise_aug`-mixed 1×1 patches (bit-identical to unpruned!) and F64-averaged
-/// 2×2 pooled mixed patches at exact `(y + 0.5, x + 0.5)` centroid coordinates. Target image
-/// latents are NEVER pruned.
+/// so 0.1% `noise_aug` (0.999) jitter never degrades uniform-margin detection, while the emitted
+/// tokens carry the exact `noise_aug`-mixed 1×1 patches (bit-identical to unpruned!) and
+/// F64-averaged 2×2 pooled mixed patches at exact `(y + 0.5, x + 0.5)` centroid coordinates. Target
+/// image latents are NEVER pruned.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_h3_image_condition_and_target_latents_with_prune(
     references: &[(u32, u32, &[f32])],

@@ -283,7 +283,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
-    let kv_policy = H3ImageKvPolicy::for_profile(profile);
+    let kv_policy = H3ImageKvPolicy::for_profile(profile, H3_IMAGE_STEPS);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
     // H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
