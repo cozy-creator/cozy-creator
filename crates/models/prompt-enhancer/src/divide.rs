@@ -10,6 +10,10 @@ const GUIDE: &str = include_str!("divide.md");
 
 /// What the language model is asked for as `place`. By this name it leaves out what the shot only reaches later.
 const PLACE: &str = "place_where_it_begins";
+/// And as `camera`: what doesn't change. What the camera does is asked for each segment (`MOVES`), or it would follow somebody who has come
+/// to rest, and the video model would have them get up again.
+const CAMERA: &str = "camera_position";
+const MOVES: &str = "camera_moves";
 
 /// Longest text of one field, so that a reply ends.
 const MOST: u32 = 1200;
@@ -93,10 +97,10 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
         ("same", record(&[
             ("look", text(1)),
             ("people", json!({"type": "array", "maxItems": 12, "items": text(1)})),
-            (PLACE, text(1)), ("light", text(1)), ("camera", text(1)), ("sound", text(1)), ("music", text(0)),
+            (PLACE, text(1)), ("light", text(1)), (CAMERA, text(1)), ("sound", text(1)), ("music", text(0)),
         ])),
         ("segments", json!({
-            "type": "array", "minItems": count, "maxItems": count, "items": record(&[("happens", text(1)), ("ends", text(1))]),
+            "type": "array", "minItems": count, "maxItems": count, "items": record(&[("happens", text(1)), (MOVES, text(1)), ("ends", text(1))]),
         })),
     ]);
     // Without the brackets, which the language model tends to drop: `named` puts them back.
@@ -125,8 +129,15 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
 pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String]) -> std::result::Result<(Divided, Vec<Wrong>), String> {
     let text = api::think::strip_think_blocks(raw);
     let mut said: Value = serde_json::from_str(api::param_inference::strip_markdown_fence(&text)).unwrap_or_default();
-    if let Some(same) = said.get_mut("same").and_then(Value::as_object_mut) && let Some(place) = same.remove(PLACE) {
-        same.insert("place".into(), place);
+    if let Some(same) = said.get_mut("same").and_then(Value::as_object_mut) {
+        for (asked, field) in [(PLACE, "place"), (CAMERA, "camera")] {
+            same.remove(asked).and_then(|text| same.insert(field.into(), text));
+        }
+    }
+    for segment in said.get_mut("segments").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        if let (Some(Value::String(moves)), Some(Value::String(happens))) = (segment.remove(MOVES), segment.get_mut("happens")) {
+            *happens = format!("{} {}", happens.trim_end(), moves.trim());
+        }
     }
     let Reply { same, segments } = serde_json::from_value(said).map_err(|_| "the language model's reply isn't the form it was asked for".to_owned())?;
     let mut divided = Divided { same, segments, warnings: vec![] };
@@ -314,9 +325,9 @@ mod tests {
     use super::*;
 
     fn reply(people: &[&str], happens: &[&str]) -> String {
-        let segments: Vec<_> = happens.iter().map(|happens| json!({"happens": happens, "ends": "Amy bows."})).collect();
+        let segments: Vec<_> = happens.iter().map(|happens| json!({"happens": happens, MOVES: "It rests on Amy.", "ends": "Amy bows."})).collect();
         json!({
-            "same": {"look": "anime", "people": people, PLACE: "a stage in the snow", "light": "a spotlight", "camera": "circles Amy", "sound": "rain", "music": ""},
+            "same": {"look": "anime", "people": people, PLACE: "a stage in the snow", "light": "a spotlight", CAMERA: "beside Amy", "sound": "rain", "music": ""},
             "segments": segments,
         }).to_string()
     }
@@ -348,9 +359,9 @@ mod tests {
         let pictures = ["Car".to_owned(), "Red Car".to_owned()];
         let happens = ["Amy, in Red Car, sees Car. \"Amy, come home\"", "Amyl and Amy's Cars. <Edit:Audio1>"];
         let (divided, wrong) = answered(&reply(&["Amy: a woman"], &happens), prompt, 2, &pictures).unwrap();
-        assert_eq!(divided.segments[0].happens, "<Amy>, in <Red Car>, sees <Car>. \"Amy, come home\"");
-        assert_eq!(divided.segments[1].happens, "Amyl and <Amy>'s Cars. <Edit:Audio1>");
-        assert_eq!((divided.same.camera.as_str(), divided.segments[0].ends.as_str()), ("circles <Amy>", "<Amy> bows."));
+        assert_eq!(divided.segments[0].happens, "<Amy>, in <Red Car>, sees <Car>. \"Amy, come home\" It rests on <Amy>.");
+        assert_eq!(divided.segments[1].happens, "Amyl and <Amy>'s Cars. <Edit:Audio1> It rests on <Amy>.");
+        assert_eq!((divided.same.camera.as_str(), divided.segments[0].ends.as_str()), ("beside <Amy>", "<Amy> bows."));
         assert_eq!(divided.same.place, "a stage in the snow");
         // Not shown in a picture: her voice, say. What Qwen4 writes about her stays.
         assert_eq!(divided.same.people, ["<Car>", "<Red Car>", "<Amy>: a woman"]);
@@ -401,7 +412,7 @@ mod tests {
         assert_eq!(said["description"], "Amy waves at Tom and <Edit:Video1>");
         assert_eq!((&said["names"], &said["never_describe"]), (&json!(["Amy", "Tom"]), &json!(["Amy"])));
         let fields = payload["schema"]["properties"]["same"]["properties"].as_object().unwrap();
-        for key in fields.keys().map(String::as_str).chain(["description", "names", "never_describe", "start_s", "happens", "ends"]) {
+        for key in fields.keys().map(String::as_str).chain(["description", "names", "never_describe", "start_s", "happens", MOVES, "ends"]) {
             assert!(GUIDE.contains(&format!("`{key}`")), "the guide says nothing of `{key}`");
         }
         assert_eq!(payload["system"], GUIDE);
