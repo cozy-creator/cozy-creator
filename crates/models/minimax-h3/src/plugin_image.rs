@@ -212,9 +212,11 @@ pub fn resolve_h3_image_vae_components(
             names.iter().find_map(|&n| ck.header().component(n).map(|_| (Arc::clone(ck), n.to_owned())))
         })
     };
-    let mut enc_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(3);
+    // `vae` is a decoder-only companion slot (`components: ["vae_decoder"]`) and must NEVER
+    // hijack `vae_encoder` when `vae_encoder` is unbound on T2I runs (otherwise cold-cache runs
+    // would try to mount unfetched `vae_encoder` chunks from the companion `vae` checkpoint).
+    let mut enc_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(2);
     enc_cks.extend(vae_encoder_checkpoint);
-    enc_cks.extend(vae_checkpoint);
     enc_cks.push(primary_checkpoint);
     let encoder = find_comp(&enc_cks, &["vae_encoder", "vae", "video_vae"]);
 
@@ -724,7 +726,11 @@ fn mount_h3_image_vae_and_meta(
 ) -> ModelResult<()> {
     let primary_ck = weights.require_checkpoint("transformer")?;
     let ResolvedH3ImageVae { encoder, decoder_checkpoint: dec_ck, decoder_component: dec_comp_name } =
-        resolve_h3_image_vae_components(primary_ck, weights.checkpoint("vae"), weights.checkpoint_by_leaf("vae_encoder"))?;
+        resolve_h3_image_vae_components(
+            primary_ck,
+            weights.checkpoint("vae").or_else(|| weights.checkpoint_by_leaf("vae")),
+            weights.checkpoint_by_leaf("vae_encoder"),
+        )?;
 
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
     let mut cfg = MinimaxH3ImageConfig::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -789,7 +795,7 @@ fn h3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
     weights.checkpoint("transformer").map(|primary_ck| {
         match resolve_h3_image_vae_components(
             primary_ck,
-            weights.checkpoint("vae"),
+            weights.checkpoint("vae").or_else(|| weights.checkpoint_by_leaf("vae")),
             weights.checkpoint_by_leaf("vae_encoder"),
         ) {
             Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => {
@@ -906,6 +912,11 @@ mod tests {
         );
         let companion_dec_ck =
             make_test_ckpt(&store, b"h3-image-companion-bf16-decoder", &["vae_decoder"]);
+        let companion_full_bf16_ck = make_test_ckpt(
+            &store,
+            b"h3-image-companion-bf16-full-checkpoint",
+            &["transformer", "vae_decoder", "vae_encoder"],
+        );
         let companion_vae_ck =
             make_test_ckpt(&store, b"h3-image-companion-bf16-unified-vae", &["vae"]);
         let companion_enc_ck =
@@ -953,14 +964,37 @@ mod tests {
         assert_eq!(comp_dec_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
         assert_eq!(comp_dec_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
 
-        // 2b. Explicit companion `vae` carrying unified `vae` overrides primary's bundled decoder + encoder.
+        // 2b. Full companion checkpoint passed on leaf-qualified `generate.models.vae` (e.g.,
+        //     `--model vae=minimaxai/minimax-h3-image@0.1.1:bf16` on T2I where `vae_encoder` slot
+        //     is unbound and only `vae_decoder` was fetched) overrides decoder ONLY and MUST NOT
+        //     hijack `vae_encoder` (encoder remains on `primary_ck`).
+        let with_full_bf16_vae =
+            resolve_h3_image_vae_components(&primary_ck, Some(&companion_full_bf16_ck), None).unwrap();
+        assert_eq!(with_full_bf16_vae.decoder_checkpoint.id().sha256, companion_full_bf16_ck.id().sha256);
+        assert_eq!(with_full_bf16_vae.decoder_component, "vae_decoder");
+        let (enc_ck, enc_comp) = with_full_bf16_vae.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
+
+        let mut leaf_vae_weights = WeightSlots::new();
+        leaf_vae_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        leaf_vae_weights.insert_checkpoint("generate.models.vae", Arc::clone(&companion_full_bf16_ck), None);
+        let leaf_vae_key = build_plan(&leaf_vae_weights).warm_key.unwrap();
+        assert_ne!(leaf_vae_key, primary_key);
+        assert_eq!(leaf_vae_key.vae_tag.as_deref(), Some(companion_full_bf16_ck.id().sha256.as_str()));
+        assert_eq!(leaf_vae_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
+        assert_eq!(leaf_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(leaf_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
+
+        // 2c. Explicit companion `vae` carrying unified `vae` overrides primary's bundled decoder
+        //     only (encoder stays on `primary_ck` unless explicitly bound via `vae_encoder`).
         let with_comp_vae =
             resolve_h3_image_vae_components(&primary_ck, Some(&companion_vae_ck), None).unwrap();
         assert_eq!(with_comp_vae.decoder_checkpoint.id().sha256, companion_vae_ck.id().sha256);
         assert_eq!(with_comp_vae.decoder_component, "vae");
         let (enc_ck, enc_comp) = with_comp_vae.encoder.as_ref().unwrap();
-        assert_eq!(enc_ck.id().sha256, companion_vae_ck.id().sha256);
-        assert_eq!(enc_comp, "vae");
+        assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
 
         let mut comp_vae_weights = WeightSlots::new();
         comp_vae_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
@@ -969,8 +1003,8 @@ mod tests {
         assert_ne!(comp_vae_key, primary_key);
         assert_eq!(comp_vae_key.vae_tag.as_deref(), Some(companion_vae_ck.id().sha256.as_str()));
         assert_eq!(comp_vae_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae"));
-        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_vae_ck.id().sha256.as_str()));
-        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae"));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
 
         // 3a. Explicit companion `vae_encoder` with `vae` omitted overrides encoder while decoder stays primary_ck.
         let enc_only =
