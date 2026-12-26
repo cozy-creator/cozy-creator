@@ -255,6 +255,462 @@ pub fn waveform_to_log_mel_f32(waveform: &[f32], in_channels: usize, in_sample_r
     Ok((out, [1, config.channels, n_frames, config.n_mels]))
 }
 
+/// Configuration for [`preprocess_voice_timbre_reference`].
+///
+/// Tuned for voice-timbre cloning references (e.g. MiniMax-H3 `<Audio N>` with `lends_voice == true`):
+/// strips dead leading/trailing silence, selects the cleanest contiguous 6.5–8.0 s voiced window
+/// when longer than 8.0 s, normalizes active-voiced RMS to `-18 dBFS` (capped at `+24 dB` boost),
+/// and softly limits peaks above `-3 dBFS` toward a `-1 dBTP` (`0.891`) ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VoiceTimbrePrepConfig {
+    /// Leading/trailing silence gate threshold in dBFS (default `-40.0`).
+    pub trim_threshold_db: f64,
+    /// Guard margin retained before first and after last active frame in ms (default `50.0`).
+    pub trim_margin_ms: f64,
+    /// Analysis frame size in ms for RMS energy and voiced activity (default `20.0`).
+    pub frame_ms: f64,
+    /// Minimum duration in seconds for sliding voiced-window selection when trimming clips longer
+    /// than `max_duration_s` (default `6.5`).
+    pub min_window_s: f64,
+    /// Maximum output duration in seconds; trimmed clips `<= max_duration_s` are kept whole (default `8.0`).
+    pub max_duration_s: f64,
+    /// Energy threshold in dBFS for active voiced frames in window scoring & RMS measurement (default `-38.0`).
+    pub voiced_threshold_db: f64,
+    /// Raised-cosine fade-in / fade-out length in ms applied at output boundaries (default `15.0`).
+    pub fade_ms: f64,
+    /// Target active-voiced RMS level in dBFS (default `-18.0`).
+    pub target_rms_db: f64,
+    /// Maximum positive gain boost in dB so silent / noisy inputs are never blown up (default `24.0`).
+    pub max_gain_db: f64,
+    /// Soft peak-limiter `tanh` knee onset in dBFS (default `-3.0`).
+    pub limiter_knee_db: f64,
+    /// Soft peak-limiter asymptotic ceiling in dBFS / dBTP (default `-1.0`, ~`0.89125`).
+    pub limiter_ceiling_db: f64,
+}
+
+impl Default for VoiceTimbrePrepConfig {
+    fn default() -> Self {
+        Self {
+            trim_threshold_db: -40.0,
+            trim_margin_ms: 50.0,
+            frame_ms: 20.0,
+            min_window_s: 6.5,
+            max_duration_s: 8.0,
+            voiced_threshold_db: -38.0,
+            fade_ms: 15.0,
+            target_rms_db: -18.0,
+            max_gain_db: 24.0,
+            limiter_knee_db: -3.0,
+            limiter_ceiling_db: -1.0,
+        }
+    }
+}
+
+impl VoiceTimbrePrepConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.trim_threshold_db.is_finite()
+            || !self.trim_margin_ms.is_finite()
+            || self.trim_margin_ms < 0.0
+            || !self.frame_ms.is_finite()
+            || self.frame_ms <= 0.0
+            || !self.min_window_s.is_finite()
+            || self.min_window_s <= 0.0
+            || !self.max_duration_s.is_finite()
+            || self.max_duration_s < self.min_window_s
+            || !self.voiced_threshold_db.is_finite()
+            || !self.fade_ms.is_finite()
+            || self.fade_ms < 0.0
+            || !self.target_rms_db.is_finite()
+            || !self.max_gain_db.is_finite()
+            || self.max_gain_db < 0.0
+            || !self.limiter_knee_db.is_finite()
+            || !self.limiter_ceiling_db.is_finite()
+            || self.limiter_ceiling_db > 0.0
+            || self.limiter_knee_db >= self.limiter_ceiling_db
+        {
+            return Err(MediaError::Config(format!("invalid VoiceTimbrePrepConfig: {self:?}")));
+        }
+        Ok(())
+    }
+}
+
+/// Summary metrics emitted by [`preprocess_voice_timbre_reference`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceTimbrePrepStats {
+    pub orig_samples: usize,
+    pub out_samples: usize,
+    pub sample_rate: u32,
+    pub window_start_sample: usize,
+    pub window_end_sample: usize,
+    pub orig_rms_db: f64,
+    pub input_voiced_rms_db: f64,
+    pub out_rms_db: f64,
+    pub out_voiced_rms_db: f64,
+    pub applied_gain_db: f64,
+    pub out_peak: f32,
+    pub voiced_fraction: f64,
+    pub was_silent: bool,
+}
+
+/// Preprocessed stereo voice-timbre reference PCM and diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreprocessedVoiceTimbre {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub stats: VoiceTimbrePrepStats,
+}
+
+#[inline]
+fn db_to_lin(db: f64) -> f64 {
+    10.0_f64.powf(db / 20.0)
+}
+
+#[inline]
+fn lin_to_db(rms: f64) -> f64 {
+    if rms > 0.0 { 20.0 * rms.log10() } else { f64::NEG_INFINITY }
+}
+
+#[inline]
+fn finite_f64(x: f32) -> f64 {
+    if x.is_finite() { f64::from(x) } else { 0.0 }
+}
+
+fn stereo_sum_sq_range(left: &[f32], right: &[f32], start: usize, end: usize) -> f64 {
+    left[start..end]
+        .iter()
+        .zip(&right[start..end])
+        .map(|(&l, &r)| {
+            let (lf, rf) = (finite_f64(l), finite_f64(r));
+            lf * lf + rf * rf
+        })
+        .sum()
+}
+
+fn stereo_rms_range(left: &[f32], right: &[f32], start: usize, end: usize) -> f64 {
+    let count = end.saturating_sub(start);
+    if count == 0 {
+        return 0.0;
+    }
+    (stereo_sum_sq_range(left, right, start, end) / (2.0 * count as f64)).sqrt()
+}
+
+#[inline]
+fn soft_limit_stereo(l: f64, r: f64, knee: f64, ceiling: f64) -> (f32, f32) {
+    let peak = l.abs().max(r.abs());
+    if peak <= knee || peak == 0.0 {
+        (l as f32, r as f32)
+    } else {
+        let headroom = ceiling - knee;
+        let limited = knee + headroom * ((peak - knee) / headroom).tanh();
+        let scale = limited / peak;
+        (
+            (l * scale).clamp(-ceiling, ceiling) as f32,
+            (r * scale).clamp(-ceiling, ceiling) as f32,
+        )
+    }
+}
+
+/// Preprocess a stereo planar voice-timbre reference using [`VoiceTimbrePrepConfig::default`].
+pub fn preprocess_voice_timbre_reference(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+) -> Result<PreprocessedVoiceTimbre> {
+    preprocess_voice_timbre_reference_with_config(left, right, sample_rate, &VoiceTimbrePrepConfig::default())
+}
+
+/// Preprocess a stereo planar voice-timbre reference (silence trim, cleanest 6.5–8.0 s voiced
+/// window selection when longer than 8.0 s, active-voiced `-18 dBFS` RMS normalization with
+/// `+24 dB` gain cap, `-3 dBFS -> -1 dBTP` smooth `tanh` peak limiter, and 15 ms cosine fades).
+///
+/// Strictly intended for voice-timbre cloning references (`lends_voice == true`); never invoke on
+/// timeline-aligned / Exact Audio Lock / `fully_copy` / `partially_copy` tracks.
+pub fn preprocess_voice_timbre_reference_with_config(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+    config: &VoiceTimbrePrepConfig,
+) -> Result<PreprocessedVoiceTimbre> {
+    config.validate()?;
+    let n = left.len().min(right.len());
+    if sample_rate == 0 || n == 0 {
+        return Err(MediaError::Config(
+            "preprocess_voice_timbre_reference requires non-empty stereo PCM and sample_rate > 0".into(),
+        ));
+    }
+
+    let sr = f64::from(sample_rate);
+    let frame_samples = (sr * config.frame_ms / 1000.0).round().max(1.0) as usize;
+    let margin_samples = (sr * config.trim_margin_ms / 1000.0).round() as usize;
+    let max_samples = (sr * config.max_duration_s).round().max(1.0) as usize;
+    let min_samples = ((sr * config.min_window_s).round().max(1.0) as usize).min(max_samples);
+    let trim_thresh = db_to_lin(config.trim_threshold_db);
+    let voiced_thresh = db_to_lin(config.voiced_threshold_db);
+    let knee = db_to_lin(config.limiter_knee_db);
+    let ceiling = db_to_lin(config.limiter_ceiling_db);
+
+    let orig_rms_db = lin_to_db(stereo_rms_range(left, right, 0, n));
+
+    // Step 1: Trim leading & trailing silence (< trim_threshold_db over 20 ms frames + 50 ms margin).
+    let total_frames = n.div_ceil(frame_samples);
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    for f in 0..total_frames {
+        let s0 = f * frame_samples;
+        let s1 = (s0 + frame_samples).min(n);
+        if stereo_rms_range(left, right, s0, s1) >= trim_thresh {
+            if first_active.is_none() {
+                first_active = Some(f);
+            }
+            last_active = Some(f);
+        }
+    }
+
+    let (win_start, win_end, was_silent) = match (first_active, last_active) {
+        (None, _) | (_, None) => {
+            // Entire clip is silent or below noise floor: return safely without blowing up noise.
+            (0usize, n.min(max_samples), true)
+        }
+        (Some(first_f), Some(last_f)) => {
+            let trim_start = (first_f * frame_samples).saturating_sub(margin_samples);
+            let trim_end = (((last_f + 1) * frame_samples).min(n))
+                .saturating_add(margin_samples)
+                .min(n);
+            let trimmed_len = trim_end - trim_start;
+
+            // Step 2: If trimmed clip > max_duration_s (8.0 s), select cleanest 6.5–8.0 s window.
+            if trimmed_len <= max_samples {
+                (trim_start, trim_end, false)
+            } else {
+                let tf = trimmed_len.div_ceil(frame_samples);
+                let mut t_rms = Vec::with_capacity(tf);
+                let mut t_db = Vec::with_capacity(tf);
+                for i in 0..tf {
+                    let s0 = trim_start + i * frame_samples;
+                    let s1 = (s0 + frame_samples).min(trim_end);
+                    let r = stereo_rms_range(left, right, s0, s1);
+                    t_rms.push(r);
+                    t_db.push(lin_to_db(r).max(-120.0));
+                }
+                let mut is_voiced: Vec<bool> = t_rms.iter().map(|&r| r >= voiced_thresh).collect();
+                if !is_voiced.iter().any(|&v| v) {
+                    is_voiced = t_rms.iter().map(|&r| r >= trim_thresh).collect();
+                }
+
+                let (voiced_db_sum, voiced_db_cnt) = t_db
+                    .iter()
+                    .zip(&is_voiced)
+                    .filter(|&(_, &v)| v)
+                    .fold((0.0f64, 0usize), |(s, c), (&db, _)| (s + db, c + 1));
+                let clip_voiced_mean_db = if voiced_db_cnt > 0 {
+                    voiced_db_sum / (voiced_db_cnt as f64)
+                } else {
+                    config.voiced_threshold_db
+                };
+
+                // Boundary trough score [0, 1] at every frame cut point b in 0..=tf:
+                // clipped endpoints already carry natural guard silence (1.0); interior cuts
+                // score higher when adjacent frames dip well below active speech energy.
+                let mut trough = vec![0.0f64; tf + 1];
+                trough[0] = 1.0;
+                trough[tf] = 1.0;
+                for b in 1..tf {
+                    let pair_db = 0.5 * (t_db[b - 1] + t_db[b]);
+                    trough[b] = ((clip_voiced_mean_db - pair_db) / 15.0).clamp(0.0, 1.0);
+                }
+
+                // O(1) prefix sums for voiced count, voiced dB mean, and voiced dB variance.
+                let mut pref_v = vec![0usize; tf + 1];
+                let mut pref_db = vec![0.0f64; tf + 1];
+                let mut pref_db2 = vec![0.0f64; tf + 1];
+                for i in 0..tf {
+                    let v = is_voiced[i];
+                    pref_v[i + 1] = pref_v[i] + usize::from(v);
+                    pref_db[i + 1] = pref_db[i] + if v { t_db[i] } else { 0.0 };
+                    pref_db2[i + 1] = pref_db2[i] + if v { t_db[i] * t_db[i] } else { 0.0 };
+                }
+
+                let min_wf = (min_samples / frame_samples).max(1);
+                let max_wf = max_samples.div_ceil(frame_samples).min(tf);
+                let mut best_score = f64::NEG_INFINITY;
+                let mut best_rel: Option<(usize, usize)> = None;
+
+                for s in 0..tf {
+                    let start_samp = s * frame_samples;
+                    let e_lo = (s + min_wf).min(tf);
+                    let e_hi = (s + max_wf).min(tf);
+                    for e in e_lo..=e_hi {
+                        let end_samp = (e * frame_samples).min(trimmed_len);
+                        let samp_len = end_samp - start_samp;
+                        if samp_len < min_samples || samp_len > max_samples {
+                            continue;
+                        }
+                        let len_f = e - s;
+                        let vc = pref_v[e] - pref_v[s];
+                        let voiced_frac = (vc as f64) / (len_f as f64);
+                        let steadiness = if vc > 1 {
+                            let vcf = vc as f64;
+                            let mean = (pref_db[e] - pref_db[s]) / vcf;
+                            let var = ((pref_db2[e] - pref_db2[s]) / vcf - mean * mean).max(0.0);
+                            1.0 / (1.0 + var.sqrt() / 10.0)
+                        } else if vc == 1 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let boundary = 0.5 * (trough[s] + trough[e]);
+                        let len_bonus = if max_samples > min_samples {
+                            (samp_len - min_samples) as f64 / (max_samples - min_samples) as f64
+                        } else {
+                            0.0
+                        };
+                        let score = voiced_frac + 0.20 * steadiness + 0.15 * boundary + 0.02 * len_bonus;
+                        if score > best_score + 1e-12 {
+                            best_score = score;
+                            best_rel = Some((start_samp, end_samp));
+                        }
+                    }
+                }
+
+                let (rel_s, rel_e) = best_rel.unwrap_or((0, max_samples.min(trimmed_len)));
+                (trim_start + rel_s, trim_start + rel_e, false)
+            }
+        }
+    };
+
+    let out_len = win_end - win_start;
+    let out_frames = out_len.div_ceil(frame_samples);
+
+    // Step 3: Measure active-voiced RMS on the selected window, normalize to target_rms_db
+    // (capped at +max_gain_db), apply smooth tanh peak limiter, and apply 15 ms cosine fades.
+    let mut win_frame_rms = Vec::with_capacity(out_frames);
+    let mut voiced_mask = Vec::with_capacity(out_frames);
+    let mut voiced_count = 0usize;
+    for f in 0..out_frames {
+        let s0 = win_start + f * frame_samples;
+        let s1 = (s0 + frame_samples).min(win_end);
+        let r = stereo_rms_range(left, right, s0, s1);
+        let is_v = !was_silent && r >= voiced_thresh;
+        if is_v {
+            voiced_count += 1;
+        }
+        win_frame_rms.push(r);
+        voiced_mask.push(is_v);
+    }
+    let voiced_fraction = if out_frames > 0 {
+        (voiced_count as f64) / (out_frames as f64)
+    } else {
+        0.0
+    };
+
+    let active_mask: Vec<bool> = if was_silent {
+        vec![false; out_frames]
+    } else if voiced_count > 0 {
+        voiced_mask
+    } else if win_frame_rms.iter().any(|&r| r >= trim_thresh) {
+        win_frame_rms.iter().map(|&r| r >= trim_thresh).collect()
+    } else {
+        vec![true; out_frames]
+    };
+
+    let (input_voiced_rms_db, applied_gain_db) = if was_silent {
+        let r = stereo_rms_range(left, right, win_start, win_end);
+        (lin_to_db(r), 0.0)
+    } else {
+        let mut active_ss = 0.0f64;
+        let mut active_n = 0usize;
+        for (f, &active) in active_mask.iter().enumerate() {
+            if active {
+                let s0 = win_start + f * frame_samples;
+                let s1 = (s0 + frame_samples).min(win_end);
+                active_ss += stereo_sum_sq_range(left, right, s0, s1);
+                active_n += s1 - s0;
+            }
+        }
+        let r = if active_n > 0 {
+            (active_ss / (2.0 * active_n as f64)).sqrt()
+        } else {
+            0.0
+        };
+        let db = lin_to_db(r);
+        let gain_db = if r > 1e-6 {
+            (config.target_rms_db - db).min(config.max_gain_db)
+        } else {
+            0.0
+        };
+        (db, gain_db)
+    };
+    let gain = db_to_lin(applied_gain_db);
+
+    let mut out_l = Vec::with_capacity(out_len);
+    let mut out_r = Vec::with_capacity(out_len);
+    for i in win_start..win_end {
+        let (sl, sr_v) = soft_limit_stereo(
+            finite_f64(left[i]) * gain,
+            finite_f64(right[i]) * gain,
+            knee,
+            ceiling,
+        );
+        out_l.push(sl);
+        out_r.push(sr_v);
+    }
+
+    let fade_samples = ((sr * config.fade_ms / 1000.0).round() as usize).min(out_len / 2);
+    for i in 0..fade_samples {
+        let w = (0.5 * (1.0 - (PI * (i as f64) / (fade_samples as f64)).cos())) as f32;
+        out_l[i] *= w;
+        out_r[i] *= w;
+        let tail = out_len - 1 - i;
+        out_l[tail] *= w;
+        out_r[tail] *= w;
+    }
+
+    let out_rms_db = lin_to_db(stereo_rms_range(&out_l, &out_r, 0, out_len));
+    let out_voiced_rms_db = if was_silent {
+        out_rms_db
+    } else {
+        let mut active_ss = 0.0f64;
+        let mut active_n = 0usize;
+        for (f, &active) in active_mask.iter().enumerate() {
+            if active {
+                let s0 = f * frame_samples;
+                let s1 = (s0 + frame_samples).min(out_len);
+                active_ss += stereo_sum_sq_range(&out_l, &out_r, s0, s1);
+                active_n += s1 - s0;
+            }
+        }
+        if active_n > 0 {
+            lin_to_db((active_ss / (2.0 * active_n as f64)).sqrt())
+        } else {
+            out_rms_db
+        }
+    };
+    let out_peak = out_l
+        .iter()
+        .chain(&out_r)
+        .fold(0.0f32, |m, &v| m.max(v.abs()));
+
+    Ok(PreprocessedVoiceTimbre {
+        left: out_l,
+        right: out_r,
+        stats: VoiceTimbrePrepStats {
+            orig_samples: n,
+            out_samples: out_len,
+            sample_rate,
+            window_start_sample: win_start,
+            window_end_sample: win_end,
+            orig_rms_db,
+            input_voiced_rms_db,
+            out_rms_db,
+            out_voiced_rms_db,
+            applied_gain_db,
+            out_peak,
+            voiced_fraction,
+            was_silent,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +738,175 @@ mod tests {
             let (y, n_out) = resample_waveform(&x48, 1, 48_000, 16_000, win).unwrap();
             assert!(n_out == 1600 && y[64..1536].iter().enumerate().all(|(k, &v)| (v - (0.3 + 0.5 * (2.0 * PI * 440.0 * (k + 64) as f64 / 16_000.0).sin()) as f32).abs() < 1e-2));
         }
+    }
+
+    fn synth_tone_segment(sr: u32, start_s: f64, end_s: f64, rms_db: f64, freq_hz: f64, buf: &mut [f32]) {
+        // Peak amplitude of a sine wave for target RMS is `rms * sqrt(2)`.
+        let amp = db_to_lin(rms_db) * 2.0_f64.sqrt();
+        let i0 = (start_s * f64::from(sr)).round() as usize;
+        let i1 = ((end_s * f64::from(sr)).round() as usize).min(buf.len());
+        for (idx, slot) in buf[i0..i1].iter_mut().enumerate() {
+            let t = (i0 + idx) as f64 / f64::from(sr);
+            *slot = (amp * (2.0 * PI * freq_hz * t).sin()) as f32;
+        }
+    }
+
+    #[test]
+    fn voice_timbre_prep_trims_selects_clean_window_and_normalizes_14_3s_quiet_clip() {
+        let sr = 32_000u32;
+        let total_samples = (14.3 * f64::from(sr)).round() as usize;
+        let mut left = vec![0.0f32; total_samples];
+        // Emulate spk_4507: 0.6 s dead leading silence, choppy early phrases, a clean 7.2 s voiced
+        // span [2.6 s, 9.8 s] bounded by pauses, trailing speech with gaps, and 0.5 s trailing silence.
+        synth_tone_segment(sr, 0.6, 1.3, -30.0, 220.0, &mut left);
+        synth_tone_segment(sr, 1.7, 2.2, -30.0, 220.0, &mut left);
+        synth_tone_segment(sr, 2.6, 9.8, -30.0, 260.0, &mut left);
+        synth_tone_segment(sr, 10.4, 12.1, -30.0, 240.0, &mut left);
+        synth_tone_segment(sr, 12.6, 13.8, -30.0, 240.0, &mut left);
+        // Inject a sharp transient spike inside the clean span to exercise the -1 dBTP soft limiter.
+        let spike_i = (5.0 * f64::from(sr)) as usize;
+        left[spike_i] = 0.45;
+        let right = left.clone();
+
+        let out = preprocess_voice_timbre_reference(&left, &right, sr).unwrap();
+        let s = out.stats;
+        let out_dur = s.out_samples as f64 / f64::from(sr);
+        let win_start_s = s.window_start_sample as f64 / f64::from(sr);
+        let win_end_s = s.window_end_sample as f64 / f64::from(sr);
+
+        assert!(!s.was_silent);
+        assert_eq!(out.left.len(), out.right.len());
+        assert_eq!(out.left.len(), s.out_samples);
+        assert!(
+            (6.5..=8.0).contains(&out_dur),
+            "expected 6.5–8.0 s selected window, got {out_dur:.3} s ([{win_start_s:.2}, {win_end_s:.2}])"
+        );
+        // Selected window must snap cleanly around the 7.2 s pause-bounded span [2.6, 9.8].
+        assert!(
+            (2.50..=2.66).contains(&win_start_s) && (9.74..=9.90).contains(&win_end_s),
+            "expected window near [2.6, 9.8], got [{win_start_s:.3}, {win_end_s:.3}]"
+        );
+        assert!(s.voiced_fraction >= 0.95, "expected clean voiced window, got {:.3}", s.voiced_fraction);
+        assert!(
+            (s.out_voiced_rms_db - (-18.0)).abs() <= 0.5,
+            "expected out_voiced_rms_db within +-0.5 dB of -18 dBFS, got {:.2} dB",
+            s.out_voiced_rms_db
+        );
+        assert!(
+            (s.out_rms_db - (-18.0)).abs() <= 0.5,
+            "expected out_rms_db within +-0.5 dB of -18 dBFS, got {:.2} dB",
+            s.out_rms_db
+        );
+        assert!(
+            s.out_peak <= 0.892,
+            "soft limiter must clamp transient peaks <= 0.892 (-1 dBTP), got {}",
+            s.out_peak
+        );
+        // 15 ms cosine fade-in/out must start and end cleanly at zero.
+        assert_eq!(out.left[0], 0.0);
+        assert_eq!(out.right[0], 0.0);
+        assert_eq!(*out.left.last().unwrap(), 0.0);
+        assert_eq!(*out.right.last().unwrap(), 0.0);
+        // Deterministic repeat must be bit-identical.
+        let out2 = preprocess_voice_timbre_reference(&left, &right, sr).unwrap();
+        assert_eq!(out, out2);
+    }
+
+    #[test]
+    fn voice_timbre_prep_preserves_short_trimmed_clip_and_handles_silence_and_gain_cap() {
+        let sr = 32_000u32;
+        // 1. Clip <= 8.0 s after trimming keeps full trimmed span (no slicing).
+        let mut short = vec![0.0f32; 7 * sr as usize];
+        synth_tone_segment(sr, 0.8, 5.8, -26.0, 300.0, &mut short);
+        let res = preprocess_voice_timbre_reference(&short, &short, sr).unwrap();
+        let dur = res.stats.out_samples as f64 / f64::from(sr);
+        assert!(
+            (5.05..=5.15).contains(&dur),
+            "5.0 s speech + 2x50 ms margin should stay ~5.1 s, got {dur:.3} s"
+        );
+        assert!((res.stats.out_voiced_rms_db - (-18.0)).abs() <= 0.3);
+
+        // 2. Pure digital silence and -60 dBFS noise floor never panic or amplify noise.
+        let zeros = vec![0.0f32; 10 * sr as usize];
+        let z_out = preprocess_voice_timbre_reference(&zeros, &zeros, sr).unwrap();
+        assert!(z_out.stats.was_silent);
+        assert_eq!(z_out.stats.applied_gain_db, 0.0);
+        assert_eq!(z_out.stats.out_peak, 0.0);
+        assert_eq!(z_out.stats.out_samples, 8 * sr as usize);
+
+        let mut noise = vec![0.0f32; 10 * sr as usize];
+        synth_tone_segment(sr, 0.0, 10.0, -58.0, 180.0, &mut noise);
+        let n_out = preprocess_voice_timbre_reference(&noise, &noise, sr).unwrap();
+        assert!(n_out.stats.was_silent);
+        assert_eq!(n_out.stats.applied_gain_db, 0.0);
+        assert!(n_out.stats.out_peak < 0.01);
+
+        // 3. Explicit custom low threshold proves +24 dB max gain cap is strictly enforced.
+        let mut ultra_quiet = vec![0.0f32; 4 * sr as usize];
+        synth_tone_segment(sr, 0.5, 3.5, -50.0, 250.0, &mut ultra_quiet);
+        let cfg = VoiceTimbrePrepConfig {
+            trim_threshold_db: -60.0,
+            voiced_threshold_db: -55.0,
+            ..Default::default()
+        };
+        let q_out = preprocess_voice_timbre_reference_with_config(&ultra_quiet, &ultra_quiet, sr, &cfg).unwrap();
+        assert!(!q_out.stats.was_silent);
+        assert!((q_out.stats.applied_gain_db - 24.0).abs() < 1e-6);
+        assert!((q_out.stats.out_voiced_rms_db - (-26.0)).abs() <= 0.5);
+
+        // 4. Hot clip (-8 dBFS with >1.0 peaks) attenuates cleanly and never clips.
+        let mut hot = vec![0.0f32; 3 * sr as usize];
+        synth_tone_segment(sr, 0.2, 2.8, -8.0, 320.0, &mut hot);
+        let h_out = preprocess_voice_timbre_reference(&hot, &hot, sr).unwrap();
+        assert!(h_out.stats.applied_gain_db < -9.0);
+        assert!((h_out.stats.out_voiced_rms_db - (-18.0)).abs() <= 0.3);
+        assert!(h_out.stats.out_peak <= 0.892);
+
+        // 5. Empty input & sample_rate == 0 fail loudly.
+        assert!(preprocess_voice_timbre_reference(&[], &[], sr).is_err());
+        assert!(preprocess_voice_timbre_reference(&[0.1], &[0.1], 0).is_err());
+
+        // 6. Non-finite samples (NaN / Inf) are sanitized cleanly; arbitrary sample rates (48 kHz) work.
+        let sr48 = 48_000u32;
+        let mut dirty = vec![0.0f32; 4 * sr48 as usize];
+        synth_tone_segment(sr48, 0.5, 3.5, -28.0, 240.0, &mut dirty);
+        dirty[sr48 as usize] = f32::NAN;
+        dirty[sr48 as usize + 1] = f32::INFINITY;
+        let clean = preprocess_voice_timbre_reference(&dirty, &dirty, sr48).unwrap();
+        assert!(clean.left.iter().chain(&clean.right).all(|v| v.is_finite()));
+        assert!((clean.stats.out_voiced_rms_db - (-18.0)).abs() <= 0.3);
+        assert!(clean.stats.out_peak <= 0.892);
+    }
+
+    #[test]
+    fn voice_timbre_prep_prefers_steady_voiced_span_and_preserves_stereo_balance() {
+        let sr = 32_000u32;
+        let total = 15 * sr as usize;
+        let mut left = vec![0.0f32; total];
+        // First half [0.4, 7.4]: erratic alternating loud/quiet speech (-16 dBFS / -34 dBFS).
+        for sec in 0..7 {
+            let db = if sec % 2 == 0 { -16.0 } else { -34.0 };
+            synth_tone_segment(sr, 0.4 + f64::from(sec), 1.4 + f64::from(sec), db, 220.0, &mut left);
+        }
+        // Pause [7.4, 7.8] followed by steady clean speech [7.8, 14.8] at -28 dBFS.
+        synth_tone_segment(sr, 7.8, 14.8, -28.0, 260.0, &mut left);
+        // Asymmetric stereo panning (L = 1.0x, R = 0.5x) + transient to verify stereo-linked limiter.
+        let mut right: Vec<f32> = left.iter().map(|&v| v * 0.5).collect();
+        let spike_i = (10.0 * f64::from(sr)) as usize;
+        left[spike_i] = 0.8;
+        right[spike_i] = 0.4;
+
+        let out = preprocess_voice_timbre_reference(&left, &right, sr).unwrap();
+        let win_start_s = out.stats.window_start_sample as f64 / f64::from(sr);
+        let win_end_s = out.stats.window_end_sample as f64 / f64::from(sr);
+        assert!(
+            win_start_s >= 7.5 && win_end_s <= 14.9,
+            "expected steadier second span [7.8, 14.8], got [{win_start_s:.2}, {win_end_s:.2}]"
+        );
+        assert!(out.stats.out_peak <= 0.892);
+        // Stereo-linked limiter preserves exact 2:1 L/R ratio even on the heavily limited spike.
+        let rel_spike = spike_i - out.stats.window_start_sample;
+        let ratio = out.left[rel_spike] / out.right[rel_spike];
+        assert!((ratio - 2.0).abs() < 1e-4, "expected preserved 2.0 L/R ratio on spike, got {ratio}");
     }
 }
