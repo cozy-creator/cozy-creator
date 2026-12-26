@@ -1702,6 +1702,16 @@ pub(crate) trait RunJournal {
         self.journal_write(|tx| cancel_in(tx, id))
     }
 
+    /// `request_cancel` as the project locks: however the run ends, it's canceled for that (`end`), unless it was canceled before.
+    fn cancel_for_lock(&self, id: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
+            if run_in(tx, id)?.is_none_or(|row| row.cancel_requested) { return Ok(vec![]); }
+            let events = cancel_saying(tx, id, LOCKED)?;
+            tx.execute("UPDATE runs SET cancel_requested = 2 WHERE id = ?1 AND state <> 'settled'", [id])?;
+            Ok(events)
+        })
+    }
+
     /// Returns every unsettled run on `machine` to Calcifer's queue, saying `why` (`requeue_in`, cl-1132): it ended, or is no machine
     /// here. `said`: what each one's journal hasn't of its words. Answers the events, by run.
     fn requeue_machine(&self, machine: &str, why: &str, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
@@ -3570,8 +3580,14 @@ pub(crate) fn end_copied(tx: &Transaction<'_>, id: &str) -> Result<()> {
     end(tx, id, Status::Failed, Some(Reason { code: "project_copied".into(), message: message.into(), ..Default::default() })).map(drop)
 }
 
+/// Why a run ended that a lock canceled.
+const LOCKED: &str = "canceled: the project was locked";
+
 /// Settles the run: its outputs can no longer change, and its terminal event is the last.
-fn end(tx: &Transaction, id: &str, status: Status, reason: Option<Reason>) -> Result<Vec<Event>> {
+fn end(tx: &Transaction, id: &str, status: Status, mut reason: Option<Reason>) -> Result<Vec<Event>> {
+    if status == Status::Canceled && tx.query_row("SELECT cancel_requested = 2 FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false) {
+        reason = Some(Reason { code: "canceled".into(), message: LOCKED.into(), ..Default::default() });
+    }
     if tx.query_row("SELECT kind <> 'update' FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(true) {
         LAST_ENDED_MS.fetch_max(now_ms(), Ordering::Relaxed);
     }
@@ -3855,10 +3871,10 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         cancel_requested: row.cancel_requested,
         machine_state: row.machine_state.clone(),
         queue_position: None,
-        // The machine's own reason, with its traceback, when it is the run's.
+        // The machine's own reason, with its traceback, when it is the run's: it doesn't know of a lock.
         reason: row.reason.clone().map(|reason| {
             (row.outcome.as_ref().and_then(|o| o.reason.clone()))
-                .filter(|full| full.code == reason.code)
+                .filter(|full| full.code == reason.code && reason.message != LOCKED)
                 .unwrap_or(reason)
         }),
         output: items.collect::<rusqlite::Result<_>>()?,

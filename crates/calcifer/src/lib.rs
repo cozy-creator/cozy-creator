@@ -577,6 +577,17 @@ impl Drop for Driving {
     }
 }
 
+/// The machines with a run in `store` not yet settled, and their names for each.
+fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let mut machines: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in store.unsettled()? {
+        if let Some(row) = store.run(id.as_str())? && let Some(machine) = row.machine.clone() {
+            machines.entry(machine).or_default().push(row.sent_id().as_str().to_owned());
+        }
+    }
+    Ok(machines)
+}
+
 /// A project's unsettled runs on `$machine`, which doesn't answer, each settled canceled through `$store` (cl-1064): the
 /// project's own store, or a lock's transition's (cl-1259), whose journal methods are the same. Its driver let go, its events
 /// published; the machine cancels each when it next answers, before anything else is sent to it. Its numbers.
@@ -587,7 +598,7 @@ macro_rules! cancel_unanswered {
         for id in store.unsettled()? {
             let Some(row) = store.run(id.as_str())? else { continue };
             if row.machine.as_deref() != Some(machine) { continue; }
-            let mut events = store.request_cancel(id.as_str())?;
+            let mut events = store.cancel_for_lock(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
             calcifer.publish(&id, events); calcifer.wake(&id); canceled.push(row.number);
@@ -1337,14 +1348,14 @@ impl Calcifer {
         Ok(ended)
     }
 
-    pub(crate) fn cancel_for_lock(&self,project:&str)->Result<Vec<u64>,Error> {
+    pub(crate) fn cancel_all(&self,project:&str,locks:bool)->Result<Vec<u64>,Error> {
         let Some(owner)=self.owner_of(project) else {return Ok(vec![]);};
         let store=owner.store()?;
         let ids=store.unsettled()?.into_iter().chain(store.unsettled_here()?).collect::<Vec<_>>();
         let mut canceled=vec![];
         for id in ids {
             let Some(row)=store.run(id.as_str())? else {continue;};
-            let events=store.request_cancel(id.as_str())?;
+            let events=if locks {store.cancel_for_lock(id.as_str())?} else {store.request_cancel(id.as_str())?};
             self.publish(&id,events); self.wake(&id); canceled.push(row.number);
         }
         Ok(canceled)
@@ -1352,14 +1363,22 @@ impl Calcifer {
 
     /// Whether `project` has a run on `machine` not yet settled.
     pub(crate) fn unsettled_on(&self, project: &str, machine: &str) -> Result<bool, Error> {
-        let Some(owner) = self.owner_of(project) else { return Ok(false) };
-        let store = owner.store()?;
-        for id in store.unsettled()? {
-            if store.run(id.as_str())?.is_some_and(|row| row.machine.as_deref() == Some(machine)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.unsettled_by_machine(project)?.contains_key(machine))
+    }
+
+    /// [`Self::unsettled_on`] inside a lock's own transition, through its store (`cancel_unanswered_sealing`).
+    pub(crate) fn unsettled_on_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<bool, Error> {
+        Ok(unsettled_by_machine(store)?.contains_key(machine))
+    }
+
+    /// The machines with runs of `project` not yet settled, and their names for each.
+    pub(crate) fn unsettled_by_machine(&self, project: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?))
+    }
+
+    /// Whether a run of `project` is driven here still, other than those a lock let go of (`cancel_unanswered_for_lock`).
+    pub(crate) fn held_into(&self, project: &str) -> bool {
+        self.driven_into(project).iter().any(|id| !lock(&self.let_go).contains(id))
     }
 
     /// A lock ends `project`'s runs on `machine`, which doesn't answer (cl-1064): each settles here as canceled, never waiting for

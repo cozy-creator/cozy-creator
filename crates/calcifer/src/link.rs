@@ -329,9 +329,9 @@ impl Link {
         Ok(self.machine.mark_outputs_saved(req).await?)
     }
 
-    /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`).
-    pub(crate) async fn lock_vault_scope(&self, scope: &str) -> Result<(), LinkError> {
-        Ok(self.machine.lock_vault_scope(scope).await?)
+    /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`), and ends this computer's runs `cancel` there.
+    pub(crate) async fn lock_vault_scope(&self, scope: &str, cancel: &[String]) -> Result<(), LinkError> {
+        Ok(self.machine.lock_vault_scope(scope, cancel).await?)
     }
 
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
