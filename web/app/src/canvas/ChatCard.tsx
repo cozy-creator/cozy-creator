@@ -221,7 +221,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const typed = written()
   // What a person let it do waits for the files being saved: Stop takes it back.
   const saying = view.ui.saying
-  const busy = Boolean(live || saying || (work && (!work.asks || !typed.trim())))
+  const busy = Boolean(live || (work ? !work.asks || saying === work.answer || !typed.trim() : saying))
   const ready = Boolean(typed.trim()) && !busy
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
