@@ -817,6 +817,7 @@ cudaError_t launch_int8_sol_impl(
     int q_start_row,
     int sink_q_tokens,
     int sink_k_tokens,
+    int q_key_offset,
     const float* prev_k_mean,
     float* next_k_mean,
     cudaStream_t stream) {
@@ -925,7 +926,6 @@ cudaError_t launch_int8_sol_impl(
             (raw_sink_q_blk < layout.num_q_blk) ? raw_sink_q_blk : layout.num_q_blk;
         const int sink_k_end_blk =
             (raw_sink_k_blk < layout.num_k_blk) ? raw_sink_k_blk : layout.num_k_blk;
-        const int q_key_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
         err = launch_sol_route(
             q_c, k_c, thresh, exact_counts, exact_indices, exact_bitmask,
             batch, heads, eff_q_start, q_cta_start, layout.num_q_cta, layout.num_q_blk,
@@ -1072,6 +1072,10 @@ STRASSEN_EXPORT int attention_forward(
     auto* op = static_cast<__nv_bfloat16*>(desc->out);
     const bool ret_lse = (desc->lse_out != nullptr);
     cudaError_t err = cudaErrorInvalidValue;
+    if (desc->q_key_offset < 0 ||
+        (desc->q_key_offset > 0 && static_cast<int64_t>(desc->q_key_offset) + desc->seq_q > desc->seq_k)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
 
     switch (desc->mode) {
         case STRASSEN_ATTN_INT8_DENSE:
@@ -1105,13 +1109,13 @@ STRASSEN_EXPORT int attention_forward(
                             qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
                             desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                             desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                            desc->scale, 0.0f, desc->q_start_row, 0, 0,
+                            desc->scale, 0.0f, desc->q_start_row, 0, 0, 0,
                             desc->prev_k_mean, desc->next_k_mean, stream)
                       : strassen_attn::launch_int8_sol_impl<false, false>(
                             qp, kp, vp, op, nullptr, workspace, workspace_bytes,
                             desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                             desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                            desc->scale, 0.0f, desc->q_start_row, 0, 0,
+                            desc->scale, 0.0f, desc->q_start_row, 0, 0, 0,
                             desc->prev_k_mean, desc->next_k_mean, stream);
             break;
         case STRASSEN_ATTN_SOL_INT8:
@@ -1121,7 +1125,7 @@ STRASSEN_EXPORT int attention_forward(
                 const int ck_rc = ck_block_sparse_attention_int8_mma(
                     desc->q, desc->k, desc->v, desc->out, workspace, workspace_bytes,
                     desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
-                    desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                    desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens, desc->q_key_offset,
                     desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
                     desc->scale, desc->tau, stream);
                 if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
@@ -1142,13 +1146,13 @@ STRASSEN_EXPORT int attention_forward(
                             qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
                             desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                             desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                            desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                            desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens, desc->q_key_offset,
                             desc->prev_k_mean, desc->next_k_mean, stream)
                       : strassen_attn::launch_int8_sol_impl<true, false>(
                             qp, kp, vp, op, nullptr, workspace, workspace_bytes,
                             desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                             desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                            desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                            desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens, desc->q_key_offset,
                             desc->prev_k_mean, desc->next_k_mean, stream);
             break;
         case STRASSEN_ATTN_SAGE2_FP8:
@@ -1157,7 +1161,7 @@ STRASSEN_EXPORT int attention_forward(
                 qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
                 desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                 desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens, desc->q_key_offset,
                 desc->prev_k_mean, desc->next_k_mean, (desc->mode == STRASSEN_ATTN_SOL_WGMMA), stream);
             break;
         case STRASSEN_ATTN_FP8_DENSE:
@@ -1166,7 +1170,7 @@ STRASSEN_EXPORT int attention_forward(
                 qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
                 desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                 desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens, desc->q_key_offset,
                 (desc->mode == STRASSEN_ATTN_SOL_FP8), stream);
             break;
         default:
@@ -1245,12 +1249,12 @@ STRASSEN_EXPORT int attention_int8_mma(
                                 qp, kp, vp, op, lse_out, workspace, workspace_bytes,
                                 batch, heads, seq_q, seq_k, head_dim,
                                 q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                                scale, 0.0f, 0, 0, 0, prev_k_mean, next_k_mean, stream)
+                                scale, 0.0f, 0, 0, 0, 0, prev_k_mean, next_k_mean, stream)
                           : strassen_attn::launch_int8_sol_impl<false, false>(
                                 qp, kp, vp, op, nullptr, workspace, workspace_bytes,
                                 batch, heads, seq_q, seq_k, head_dim,
                                 q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                                scale, 0.0f, 0, 0, 0, prev_k_mean, next_k_mean, stream);
+                                scale, 0.0f, 0, 0, 0, 0, prev_k_mean, next_k_mean, stream);
     return static_cast<int>(err);
 }
 
@@ -1281,12 +1285,13 @@ STRASSEN_EXPORT int block_sparse_attention_int8_mma(
     cudaStream_t stream) {
     // Always execute the native full-rate INT8 QK + INT8 PV fast path over all rows [0..seq_q).
     // Explicit prefix-row skipping (`q_start_row`) is exposed via `attention_forward(StrassenAttnDesc*)`.
+    const int q_key_offset = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
     if (lse_out == nullptr && prev_k_mean == nullptr && next_k_mean == nullptr &&
         strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
         const int ck_rc = ck_block_sparse_attention_int8_mma(
             q, k, v, out, workspace, workspace_bytes,
-            batch, heads, seq_q, seq_k, head_dim, 0, sink_q_tokens, sink_k_tokens,
+            batch, heads, seq_q, seq_k, head_dim, 0, sink_q_tokens, sink_k_tokens, q_key_offset,
             q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
             scale, tau, stream);
         if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
@@ -1310,13 +1315,13 @@ STRASSEN_EXPORT int block_sparse_attention_int8_mma(
                                 qp, kp, vp, op, lse_out, workspace, workspace_bytes,
                                 batch, heads, seq_q, seq_k, head_dim,
                                 q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                                scale, tau, 0, sink_q_tokens, sink_k_tokens,
+                                scale, tau, 0, sink_q_tokens, sink_k_tokens, q_key_offset,
                                 prev_k_mean, next_k_mean, stream)
                           : strassen_attn::launch_int8_sol_impl<true, false>(
                                 qp, kp, vp, op, nullptr, workspace, workspace_bytes,
                                 batch, heads, seq_q, seq_k, head_dim,
                                 q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
-                                scale, tau, 0, sink_q_tokens, sink_k_tokens,
+                                scale, tau, 0, sink_q_tokens, sink_k_tokens, q_key_offset,
                                 prev_k_mean, next_k_mean, stream);
     return static_cast<int>(err);
 }

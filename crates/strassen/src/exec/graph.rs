@@ -1116,6 +1116,9 @@ pub enum AttentionMask {
         /// assuming cached tokens precede `Q[0]`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sink_q_tokens: Option<usize>,
+        /// The key that is the first query's own. `None`: the queries are the last keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_query: Option<usize>,
         tau: CanonicalF32,
     },
     RowBias,
@@ -1130,6 +1133,7 @@ impl AttentionMask {
             block_size: 64,
             sink_tokens,
             sink_q_tokens: None,
+            first_query: None,
             tau: CanonicalF32::new(tau),
         }
     }
@@ -1148,7 +1152,28 @@ impl AttentionMask {
             block_size: 64,
             sink_tokens: sink_k_tokens,
             sink_q_tokens: Some(sink_q_tokens),
+            first_query: None,
             tau: CanonicalF32::new(tau),
+        }
+    }
+
+    /// This mask for some of its `seq_q` queries over the same `seq_k` keys, or `None` if it can't be taken apart. Both
+    /// 8-bit kernels compute a range that begins at a multiple of 128 as they do within the whole.
+    pub fn of_queries(self, rows: std::ops::Range<usize>, seq_q: usize, seq_k: usize) -> Option<Self> {
+        match self {
+            Self::Dense => Some(self),
+            Self::SolBlockSparse { block_size, sink_tokens, sink_q_tokens, first_query, tau } => {
+                let first = first_query.unwrap_or(seq_k.saturating_sub(seq_q));
+                let exact = sink_q_tokens.unwrap_or(sink_tokens.saturating_sub(first));
+                Some(Self::SolBlockSparse {
+                    block_size,
+                    sink_tokens,
+                    sink_q_tokens: Some(exact.saturating_sub(rows.start).min(rows.len())),
+                    first_query: Some(first + rows.start),
+                    tau,
+                })
+            }
+            Self::Causal | Self::BlockSparse { .. } | Self::RowBias => None,
         }
     }
 
@@ -2657,6 +2682,13 @@ impl CanonicalHasher {
         }
     }
 
+    fn write_first_query(&mut self, first_query: Option<usize>) {
+        if let Some(first) = first_query {
+            self.write_u8(6);
+            self.write_usize(first);
+        }
+    }
+
     fn write_opt_weight(&mut self, w: Option<&WeightRef>) {
         match w {
             Some(wr) => {
@@ -2744,6 +2776,7 @@ impl CanonicalHasher {
                         block_size,
                         sink_tokens,
                         sink_q_tokens,
+                        first_query,
                         tau,
                     } => {
                         self.write_u8(5);
@@ -2757,6 +2790,7 @@ impl CanonicalHasher {
                             None => self.write_u8(0),
                         }
                         self.write_u32(tau.to_bits());
+                        self.write_first_query(first_query);
                     }
                 }
                 match p.scale {
@@ -2783,6 +2817,7 @@ impl CanonicalHasher {
                         block_size,
                         sink_tokens,
                         sink_q_tokens,
+                        first_query,
                         tau,
                     } => {
                         self.write_u8(5);
@@ -2796,6 +2831,7 @@ impl CanonicalHasher {
                             None => self.write_u8(0),
                         }
                         self.write_u32(tau.to_bits());
+                        self.write_first_query(first_query);
                     }
                 }
                 match p.scale {
@@ -3336,6 +3372,7 @@ impl CanonicalHasher {
                         block_size,
                         sink_tokens,
                         sink_q_tokens,
+                        first_query,
                         tau,
                     } => {
                         self.write_u8(5);
@@ -3349,6 +3386,7 @@ impl CanonicalHasher {
                             None => self.write_u8(0),
                         }
                         self.write_u32(tau.to_bits());
+                        self.write_first_query(*first_query);
                     }
                 }
                 match scale {

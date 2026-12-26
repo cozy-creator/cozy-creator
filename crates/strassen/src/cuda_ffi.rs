@@ -9746,6 +9746,7 @@ impl StrassenKernelOps {
             q_start_row: 0,
             sink_q_tokens: 0,
             sink_k_tokens: 0,
+            q_key_offset: 0,
             q_seq_stride: 0,
             k_seq_stride: 0,
             v_seq_stride: 0,
@@ -9773,6 +9774,7 @@ impl StrassenKernelOps {
     /// Execute unified quantized dense or block-sparse attention via `attention_forward`
     /// (`Int8Mma`/`BlockSparseInt8Mma` on SM80+, `Int8Fp8Wgmma`/`BlockSparseInt8Fp8Wgmma` on SM90a,
     /// `Fp8Tcgen05`/`BlockSparseFp8Tcgen05` on SM100a/103a) with explicit native `q_start_row` prefix-skip.
+    /// `q_key_offset` is the key that is the first query's own.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_fwd(
         &self,
@@ -9794,6 +9796,7 @@ impl StrassenKernelOps {
         q_start_row: i32,
         sink_q_tokens: i32,
         sink_k_tokens: i32,
+        q_key_offset: i32,
         q_seq_stride: i64,
         k_seq_stride: i64,
         v_seq_stride: i64,
@@ -9825,6 +9828,7 @@ impl StrassenKernelOps {
             q_start_row,
             sink_q_tokens,
             sink_k_tokens,
+            q_key_offset,
             q_seq_stride,
             k_seq_stride,
             v_seq_stride,
@@ -9993,76 +9997,6 @@ impl StrassenKernelOps {
         }
         check_cu("attention_int8_mma", rc)?;
         crate::telemetry::inc_attn_int8_dense();
-        Ok(())
-    }
-
-    /// Execute Category B Sol block-sparse (64x64 exact FP32 threshold + fused approx K_c/V_m) attention.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attn_sol_bf16(
-        &self,
-        q: CuDevicePtr,
-        k: CuDevicePtr,
-        v: CuDevicePtr,
-        out: CuDevicePtr,
-        lse_out: Option<CuDevicePtr>,
-        workspace: CuDevicePtr,
-        workspace_bytes: usize,
-        batch: i32,
-        heads: i32,
-        seq_q: i32,
-        seq_k: i32,
-        head_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        v_seq_stride: i64,
-        o_seq_stride: i64,
-        scale: f32,
-        tau: f32,
-        sink_q_tokens: i32,
-        sink_k_tokens: i32,
-        prev_k_mean: Option<CuDevicePtr>,
-        next_k_mean: Option<CuDevicePtr>,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.attn_sol().sol_bf16 else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing block_sparse_attention_int8_mma; rebuild with crates/strassen/scripts/build_sidecar.sh"
-                    .into(),
-            ));
-        };
-        let lse_ptr = lse_out.map_or(std::ptr::null_mut(), |p| p as *mut f32);
-        let prev_ptr = prev_k_mean.map_or(std::ptr::null(), |p| p as *const f32);
-        let next_ptr = next_k_mean.map_or(std::ptr::null_mut(), |p| p as *mut f32);
-        // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
-        check_cu("block_sparse_attention_int8_mma", unsafe {
-            func(
-                q as *const c_void,
-                k as *const c_void,
-                v as *const c_void,
-                out as *mut c_void,
-                lse_ptr,
-                workspace as *mut c_void,
-                workspace_bytes,
-                batch,
-                heads,
-                seq_q,
-                seq_k,
-                head_dim,
-                q_seq_stride,
-                k_seq_stride,
-                v_seq_stride,
-                o_seq_stride,
-                scale,
-                tau,
-                sink_q_tokens,
-                sink_k_tokens,
-                1, // Reserved ABI slot. Class A always uses INT8 PV.
-                prev_ptr,
-                next_ptr,
-                stream.raw(),
-            )
-        })?;
-        crate::telemetry::inc_attn_sol_int8();
         Ok(())
     }
 

@@ -180,6 +180,7 @@ typedef struct StrassenAttnDesc {
     int32_t q_start_row;
     int32_t sink_q_tokens;
     int32_t sink_k_tokens;
+    int32_t q_key_offset;
     int64_t q_seq_stride;
     int64_t k_seq_stride;
     int64_t v_seq_stride;
@@ -587,7 +588,7 @@ STRASSEN_KERNEL(fn_type = "FnStrassenComfyKitchenSageWorkspaceBytes", unit = "sh
 STRASSEN_EXPORT CuResult ck_attention_int8_workspace_bytes(int batch, int heads, int kv_heads, int seq_q, int seq_k, int head_dim, size_t* out_bytes);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenComfyKitchenSolInt8Bf16", unit = "shims/comfy_kitchen.cu", group = "attn_sol", precision = "comfy_kitchen", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "bf16,int8", head_dims = "128", optional = true, guard = "COMFY_KITCHEN_SAGE_SOL", required_symbol = true)
-STRASSEN_EXPORT CuResult ck_block_sparse_attention_int8_mma(const void* q, const void* k, const void* v, void* out, void* workspace, size_t workspace_bytes, int batch, int heads, int seq_q, int seq_k, int head_dim, int q_start_row, int sink_q_tokens, int sink_k_tokens, int64_t q_seq_stride, int64_t k_seq_stride, int64_t v_seq_stride, int64_t o_seq_stride, float scale, float tau, cudaStream_t stream);
+STRASSEN_EXPORT CuResult ck_block_sparse_attention_int8_mma(const void* q, const void* k, const void* v, void* out, void* workspace, size_t workspace_bytes, int batch, int heads, int seq_q, int seq_k, int head_dim, int q_start_row, int sink_q_tokens, int sink_k_tokens, int q_key_offset, int64_t q_seq_stride, int64_t k_seq_stride, int64_t v_seq_stride, int64_t o_seq_stride, float scale, float tau, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenComfyKitchenSolWorkspaceBytes", unit = "shims/comfy_kitchen.cu", group = "attn_sol", precision = "comfy_kitchen", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "bf16,int8", head_dims = "128", optional = true, guard = "COMFY_KITCHEN_SAGE_SOL", required_symbol = true)
 STRASSEN_EXPORT CuResult ck_block_sparse_attention_workspace_bytes(int batch, int heads, int seq_q, int seq_k, int head_dim, size_t* out_bytes);
