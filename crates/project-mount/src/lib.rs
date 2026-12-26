@@ -334,10 +334,12 @@ impl Provider {
 
     /// Creates only a new encrypted backing directory, never an existing plaintext project.
     /// Lite format encrypts file names and contents while preserving encrypted hierarchy.
+    /// If securefs fails, what it began goes, and nothing else: nobody has a key for it. A Mac's image isn't cleared away yet.
     pub fn create(&self, backing: &Path, secret: &[u8]) -> Result<()> {
         validate_secret(secret)?;
         sys::validate_create(&self.ext)?;
-        if backing.exists() {
+        let existed = backing.exists();
+        if existed {
             if fs::symlink_metadata(backing)
                 .map_err(io_error("read backing directory"))?
                 .file_type()
@@ -358,6 +360,18 @@ impl Provider {
         if sys::is_native(&self.ext) {
             return sys::create_native(self, backing, secret);
         }
+        let made = self.create_in(backing, secret);
+        if made.is_err() {
+            // What securefs began, by its name: the place was empty. A folder with anything else in it stays.
+            let _ = fs::remove_file(backing.join(".config.pb"));
+            if !existed {
+                let _ = fs::remove_dir(backing);
+            }
+        }
+        made
+    }
+
+    fn create_in(&self, backing: &Path, secret: &[u8]) -> Result<()> {
         let mut command = self.command("create");
         // The secret is the keybag's 256 random bits: securefs's own password stretching adds nothing and cost
         // ~3 s on every create and mount (cl-995). A backing made before keeps its stored parameters and still mounts.
@@ -379,18 +393,16 @@ impl Provider {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(io_error("create encrypted filesystem"))?;
-        // A create's words are about an empty backing: never a project file's name.
-        let said = child.stderr.take().map(tail_of);
         let sent = child
             .stdin
             .take()
             .ok_or(Error::Invalid("securefs stdin is unavailable"))
             .and_then(|mut input| write_secret(&mut input, secret, 2));
         if let Err(error) = sent {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+            return Err(self.untaken("create", &mut child, error));
         }
+        // A create's words are about an empty backing: never a project file's name.
+        let said = child.stderr.take().map(tail_of);
         let status = child
             .wait()
             .map_err(io_error("wait for encrypted filesystem creation"))?;
@@ -451,9 +463,7 @@ impl Provider {
             });
             drop(stdin);
             if let Err(error) = sent {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
+                return Err(self.untaken("mount", &mut child, error));
             }
             (
                 child,
@@ -497,8 +507,7 @@ impl Provider {
                 .ok_or(Error::Invalid("provider stdin is unavailable"))?;
             if let Err(error) = write_secret(&mut input, secret, 1) {
                 drop(input);
-                let _ = child.wait();
-                return Err(error);
+                return Err(self.untaken("mount", &mut child, error));
             }
             (child, Some(input), None)
         };
@@ -732,6 +741,27 @@ impl Provider {
             code: status.code(),
             said,
             requirements: requirements(),
+        }
+    }
+
+    /// Why `child` didn't take its secret: what it says of its own end, else `error`. It's ended first, as securefs takes the end of a pipe
+    /// for the end of the secret.
+    pub(crate) fn untaken(
+        &self,
+        operation: &'static str,
+        child: &mut Child,
+        error: Error,
+    ) -> Error {
+        let _ = child.kill();
+        let said = child
+            .stderr
+            .take()
+            .map(|stderr| said_within(stderr, CONTROL_ACK));
+        match child.wait() {
+            Ok(status) if status.code().is_some_and(|code| code != 0) => {
+                self.failure_said(operation, status, &said.unwrap_or_default())
+            }
+            _ => error,
         }
     }
 
@@ -1238,10 +1268,11 @@ fn supervise(arguments: &[OsString]) -> Result<()> {
         .stdin
         .take()
         .ok_or(Error::Invalid("securefs stdin is unavailable"))?;
-    provider_input
-        .write_all(&secret)
-        .map_err(io_error("unlock securefs"))?;
+    let sent = provider_input.write_all(&secret);
     drop(provider_input);
+    if let Err(error) = sent.map_err(io_error("unlock securefs")) {
+        return Err(provider.untaken("mount", &mut child.child, error));
+    }
     drop(secret);
     // What securefs says before its view is mounted is its cause if the mount fails (a driver, a path, a DLL): kept till then.
     // After, a filesystem error can name a project's file, so nothing it says is kept.
@@ -1514,15 +1545,17 @@ pub(crate) fn validate_secret(secret: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `copies` lines of `secret` in one write. From a pipe securefs reads one line, on Windows two, and then ends: a second write could come
+/// after that (cl-1703). It takes the end of the pipe for the end of a line, so half a line must never get there.
 fn write_secret(output: &mut impl Write, secret: &[u8], copies: usize) -> Result<()> {
+    let mut lines = Zeroizing::new(Vec::with_capacity((secret.len() + 1) * copies));
     for _ in 0..copies {
-        output
-            .write_all(secret)
-            .and_then(|_| output.write_all(b"\n"))
-            .map_err(io_error("send project unlock material"))?;
+        lines.extend_from_slice(secret);
+        lines.push(b'\n');
     }
     output
-        .flush()
+        .write_all(&lines)
+        .and_then(|()| output.flush())
         .map_err(io_error("send project unlock material"))
 }
 
@@ -1633,6 +1666,35 @@ mod windows_isolation_tests {
                 "expected SID {bad:?} to be rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    /// securefs as it is on Linux: gone after the first thing it reads.
+    struct Once(Vec<u8>);
+
+    impl Write for Once {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.0.is_empty() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_secret_is_sent_whole_in_one_write() {
+        let mut securefs = Once(vec![]);
+        write_secret(&mut securefs, b"secret", 2).unwrap();
+        assert_eq!(securefs.0, b"secret\nsecret\n");
     }
 }
 
