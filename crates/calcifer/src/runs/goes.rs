@@ -130,6 +130,26 @@ mod tests {
     }
 
     #[test]
+    fn a_go_is_told_only_of_those_who_are_in_it() {
+        let segment = |happens: &str, ends: &str| Segment { happens: happens.into(), ends: ends.into() };
+        let people = ["the young woman: red hair", "the baker: a stout man", "the small white dog: brown ears", "<Tom>", "der Uhrmacher: siebzig", "パン屋: 太った男"];
+        let same = Same { people: people.map(str::to_owned).into(), ..Default::default() };
+        let segments = vec![
+            segment("The young woman walks past the harbour.", "The woman stands at the stall."),
+            segment("The baker hands her a loaf.", "The baker waves."),
+            segment("She strokes a dog.", "She smiles at the Uhrmachers Frau and at パン屋の娘."),
+        ];
+        let mut goes = asked(json!({"duration_s": 40.0, "prompt": "a walk"}), true).unwrap();
+        assert!(goes.divided(Divided { same, segments, ..Default::default() }));
+        for (n, there) in [(0, vec![0, 3]), (1, vec![0, 1, 3]), (2, vec![0, 1, 2, 3, 4, 5])] {
+            let words = goes.go(true).2;
+            let told: Vec<usize> = (0..people.len()).filter(|who| words.contains(people[*who])).collect();
+            assert_eq!(told, there, "go {n}: {words}");
+            goes.done(&outcome("film", 300 * (n + 1)), n + 1).unwrap();
+        }
+    }
+
+    #[test]
     fn undivided_every_go_has_the_words_as_they_are() {
         let mut goes = asked(json!({"duration_s": 28.0, "prompt": "a fox runs"}), false).unwrap();
         assert_eq!((goes.count(), goes.divide), (2, false));
