@@ -211,7 +211,8 @@ function faceNow(seen: Seen): Face {
   if (waiting) return face("queued", waitFor(run.waiting))
   if (progress?.stage || progress?.total) {
     const { words, count } = stageParts(progress, run.display_label || undefined)
-    const phase = bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
+    // Paused, it waits for GPUs others have (cl-1707).
+    const phase = phaseOf(progress.stage) === "paused" ? "queued" : bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
     const numbers = [count, progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""].filter(Boolean).join(" · ")
     return face(phase, count || !numbers ? words : `${words},`, where, numbers || undefined)
   }
