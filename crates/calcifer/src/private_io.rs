@@ -4,6 +4,7 @@ use api::{
     error::{Error, Kind},
     machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage},
 };
+use crate::project::Located;
 use project_vault::{KEYBAG_FILE, Keybag};
 use std::{
     collections::HashMap,
@@ -104,7 +105,7 @@ fn error(detail: &'static str) -> Error {
 
 /// Its folder isn't where it's open, or wasn't for a moment: no run fails for that.
 pub(crate) const MOVED_AWAY: &str = "project_moved";
-fn moved_away(detail: &'static str) -> Error { Error::new(Kind::Conflict, MOVED_AWAY, detail) }
+pub(crate) fn moved_away(detail: &'static str) -> Error { Error::new(Kind::Conflict, MOVED_AWAY, detail) }
 /// A look at a project's folder failed with `why`: the folder can go between two looks.
 fn unread(why: impl Into<std::io::Error>, detail: &'static str) -> Error {
     match why.into().kind() {
@@ -115,8 +116,9 @@ fn unread(why: impl Into<std::io::Error>, detail: &'static str) -> Error {
 
 /// Native project identity is checked before creating or reusing its owner proof. Preparation,
 /// source planning and uploads use this same scope, before any placement is accepted.
-pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result<Scope, Error> {
-    let logical = crate::project::vault::logical(project_root);
+pub(crate) fn scope_for_project(project: &Located) -> Result<Scope, Error> {
+    let project_id = &*project.id;
+    let logical = crate::project::vault::logical(&project.root);
     let scope = if crate::project::vault::encrypted(&logical) {
         // "Unlock it" only to a locked project: one closing or converting its storage has a moment to wait (cl-1064).
         of_output(&crate::project::landing(&logical))?.ok_or_else(|| match crate::project::vault::is_locked(&logical) {
@@ -124,12 +126,14 @@ pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result
             false => error("This encrypted project's storage is changing (it's locking or converting). Try again when that finishes."),
         })?
     } else {
-        let view = platform::durable::canonical(project_root).map_err(|_| moved_away("This project's files aren't available right now. Try again in a moment."))?;
-        if crate::project::vault::plain_project_id(&view).as_deref() != Some(project_id) {
+        let view = platform::durable::canonical(&project.root).map_err(|_| moved_away("This project's files aren't available right now. Try again in a moment."))?;
+        // Looked for before the folder is known to be the project's, and written after: a copy on its way there takes nothing of it.
+        let kept = retained_marker(&view, project_id);
+        if !project.is_in(&view) {
             return Err(moved_away("The project changed while the run was being sent. Try again."));
         }
-        match retained_scope(&view, project_id)? {
-            Some(scope) => scope,
+        match kept? {
+            Some(marker) => granted(marker, view)?,
             None => descriptor_for_mounted(&view, project_id, 1)?,
         }
     };
@@ -140,41 +144,38 @@ pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result
 /// Called with the admitted project's identity/root and a [`crate::placement::Placed`] proof token
 /// after its bounded DB operation has ended.
 pub(crate) async fn execution_link(
-    project_id: &str,
-    project_root: &Path,
+    project: &Located,
     placed: &crate::placement::Placed,
     base: &crate::link::Link,
 ) -> Result<crate::link::Link, Error> {
-    execution_link_inner(project_id, project_root, placed.machine(), base).await
+    execution_link_inner(project, placed.machine(), base).await
 }
 
 /// For reading outputs of a run already dispatched (for example, work that started on a peer before
 /// the project was encrypted): never used for placing or dispatching new work.
 pub(crate) async fn existing_run_link(
-    project_id: &str,
-    project_root: &Path,
+    project: &Located,
     machine: &str,
     base: &crate::link::Link,
 ) -> Result<crate::link::Link, Error> {
-    if project_id.is_empty() || !project_root.is_absolute() {
+    if project.id.is_empty() || !project.root.is_absolute() {
         return Err(error("This project isn't open right now. Open it, then try again."));
     }
-    execution_link_inner(project_id, project_root, machine, base).await
+    execution_link_inner(project, machine, base).await
 }
 
 async fn execution_link_inner(
-    project_id: &str,
-    project_root: &Path,
+    project: &Located,
     machine: &str,
     base: &crate::link::Link,
 ) -> Result<crate::link::Link, Error> {
-    let scope = scope_for_project(project_id, project_root)?;
+    let scope = scope_for_project(project)?;
     // Never send this computer's mounted path or proof token to a remote worker.
     // Canonical inputs, history and downloaded results remain in this project.
     // Encrypted projects execute inside their isolated `Cozy-Project-Scope` remote vault derived
     // from the unlocked `ProjectSecret` in RAM (never falling back to a scratch scope).
     if machine != "local" {
-        let logical = crate::project::vault::logical(project_root);
+        let logical = crate::project::vault::logical(&project.root);
         if crate::project::vault::encrypted(&logical) {
             let worker_scope = crate::project::vault::worker_scope_for_project(&logical)
                 .ok_or_else(crate::project::vault::reauth_required_for_remote)?;
@@ -184,7 +185,7 @@ async fn execution_link_inner(
     }
     // Proved once for this worker and this proof, not before each call: every protected request is checked there anyway, and an export
     // that waited on two more round trips landed after its take was listed.
-    let proved = (project_id.to_owned(), scope.token.clone(), base.worker());
+    let proved = (project.id.clone(), scope.token.clone(), base.worker());
     let selected = base.with_private(scope);
     if PROVED.lock().unwrap().contains(&proved) { return Ok(selected); }
     selected.probe_private().await.map_err(|failure| match failure {
@@ -225,8 +226,8 @@ pub(crate) fn descriptor_for_mounted(
     };
     let path = view.join(LOCAL_PRIVATE_MARKER);
     // A copy that was just given an id of its own holds its original's marker.
-    let copy = storage.ordinary && crate::project::vault::plain_project_id(&view).as_deref() == Some(project_id);
-    if path.exists() && !copy {
+    let copy = || storage.ordinary && crate::project::vault::plain_project_id(&view).as_deref() == Some(project_id);
+    if path.exists() && !copy() {
         let old = read_marker(&view)?;
         if old.storage.project_id != project_id {
             return Err(error(
@@ -295,18 +296,29 @@ fn read_marker(view: &Path) -> Result<LocalPrivateMarker, Error> {
 /// another computer, it takes the place it's in now. The caller first obtains `project_id` from its canonical document, never from
 /// the marker itself, and refuses a project still working in its old place.
 pub(crate) fn retained_scope(root: &Path, project_id: &str) -> Result<Option<Scope>, Error> {
+    let Some(marker) = retained_marker(root, project_id)? else { return Ok(None) };
+    let view = platform::durable::canonical(root).map_err(|why| unread(why, "the retained project is unavailable"))?;
+    granted(marker, view).map(Some)
+}
+
+/// `project_id`'s own marker in `root`, only read.
+fn retained_marker(root: &Path, project_id: &str) -> Result<Option<LocalPrivateMarker>, Error> {
     if !root.join(LOCAL_PRIVATE_MARKER).exists() { return Ok(None); }
-    let mut marker = read_marker(root)?;
+    let marker = read_marker(root)?;
     if marker.storage.project_id != project_id { return Ok(None); }
     validate_retained(&marker, project_id)?;
-    let view = platform::durable::canonical(root).map_err(|why| unread(why, "the retained project is unavailable"))?;
+    Ok(Some(marker))
+}
+
+/// What `marker`, read in `view`, grants there: it says that place from now on.
+fn granted(mut marker: LocalPrivateMarker, view: PathBuf) -> Result<Scope, Error> {
     if marker.storage.view_root != view {
         moved(&marker.storage.view_root, &view)?;
         marker.storage.view_root.clone_from(&view);
     }
     let scope = Scope { storage: marker.storage, token: marker.token };
     SCOPES.lock().unwrap().insert(view, scope.clone());
-    Ok(Some(scope))
+    Ok(scope)
 }
 
 fn validate_retained(marker: &LocalPrivateMarker, project_id: &str) -> Result<(), Error> {
@@ -349,7 +361,7 @@ pub(crate) fn of_output(out_dir: &Path) -> Result<Option<Scope>, Error> {
     let logical = crate::project::vault::logical(project);
     if !crate::project::vault::encrypted(&logical) {
         let id = crate::project::vault::plain_project_id(&logical).ok_or_else(|| moved_away("This project isn't open right now. Open it, then try again."))?;
-        return scope_for_project(&id, &logical).map(Some);
+        return scope_for_project(&Located::named(&id, &logical)).map(Some);
     }
     let view = crate::project::vault::resolve_path(&logical)?;
     let info = Keybag::load(&logical.join(KEYBAG_FILE))

@@ -2149,8 +2149,7 @@ impl Machines {
             let scoped = (|| {
                 self.calcifer.owner_of(project).filter(|owner| owner.in_place())?;
                 let store = self.calcifer.project_store(project).ok()?;
-                let (id, root) = store.execution_scope();
-                let scope = crate::private_io::scope_for_project(id, root).ok()?;
+                let scope = crate::private_io::scope_for_project(&store.located()).ok()?;
                 Some(self.calcifer.link("local").ok()??.with_private(scope))
             })();
             let Some(link) = scoped else { return listed };
@@ -3102,8 +3101,7 @@ pub(crate) async fn packages(
     if let Some(project) = project.filter(|_| machine.kind == MachineKind::Local) {
         let scope = {
             let store = api.projects.store(&api, &project).await.map_err(Refusal)?;
-            let (id, root) = store.execution_scope();
-            crate::private_io::scope_for_project(id, root).map_err(Refusal)?
+            crate::private_io::scope_for_project(&store.located()).map_err(Refusal)?
         };
         let held = api.machines.project_holds(scope).await;
         if let Some(status) = &mut machine.status {
