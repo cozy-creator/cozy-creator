@@ -197,13 +197,13 @@ async fn a_project_moved_by_hand_opens_and_works() {
     std::fs::rename(&root, &moved).unwrap();
     let (id, link) = working(&api, &moved).await.unwrap();
     assert_eq!(id, "moved-by-hand");
-    assert!(holds(&link, "made before the move").await);
     // Refused until its store has closed in the old place, as a client is, which asks again.
     let began = Instant::now();
     while let Err(refused) = sent(&link, "made after the move").await {
         assert!(matches!(refused, crate::link::LinkError::Held(_)) && began.elapsed().as_secs() < 30, "{refused:?}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(holds(&link, "made before the move").await);
     assert!(!root.exists(), "nothing is written where it was");
     off(&api).await;
 }
