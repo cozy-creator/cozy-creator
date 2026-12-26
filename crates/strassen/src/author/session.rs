@@ -1351,14 +1351,15 @@ impl AuthorSession {
     }
 
     /// What the expert slots were chosen for; everything if they are fixed, or there are none. Asked before each step:
-    /// while layers are streamed nothing is, so that the experts come back as soon as they fit. With slots nothing is now
-    /// and then, so that they come back within an answer that is long enough for it.
+    /// while layers are streamed nothing is, so that the experts come back as soon as they fit. With slots it's now and then
+    /// `due` to ask, so that they come back within an answer that is long enough for it.
     pub(crate) fn expert_fitted(&self, step: GraphFingerprint) -> ExpertFitted {
         let (fit, fixed) = (&self.expert_fit, self.expert_slots_are_fixed());
         let current = fit.weights == self.weights_revision_pair();
         let counted = |it: bool| fixed || (current && it);
-        let stays = fit.layers.is_empty() || fit.resident && !fit.is_due();
-        ExpertFitted { step: counted(stays && fit.seen.contains(&step)), draft_head: counted(fit.draft_head) }
+        let stays = fit.layers.is_empty() || fit.resident;
+        let step = counted(stays && fit.seen.contains(&step));
+        ExpertFitted { step, due: !fixed && fit.is_due(), draft_head: counted(fit.draft_head) }
     }
 
     /// The mixtures of `graph` whose experts can leave the card. Adapters are merged there, so adapted ones can't come from RAM.
@@ -1413,8 +1414,10 @@ impl AuthorSession {
         if fit.layers.is_empty() {
             return Ok(false);
         }
+        fit.within_answer = only_due;
         if fit.can_come_back(limits, state) {
-            fit.copied = self.backend.expert_bytes_copied(&fit.layers);
+            let idle = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(kept);
+            fit.count_copies(self.backend.expert_bytes_copied(&fit.layers), idle);
         } else if only_due {
             return Ok(false);
         }

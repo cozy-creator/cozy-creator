@@ -1477,7 +1477,7 @@ pub trait RequestHost {
     /// What the expert slots were chosen for.
     #[allow(private_interfaces)]
     fn expert_fit(&self, _step: GraphFingerprint) -> ExpertFitted {
-        ExpertFitted { step: true, draft_head: true }
+        ExpertFitted { step: true, due: false, draft_head: true }
     }
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
     /// fit beside them. True if they changed.
