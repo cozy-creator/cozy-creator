@@ -611,9 +611,9 @@ pub(super) struct Said {
     /// Its answer's number, to go on from.
     pub(super) number: u64,
     pub(super) reply: Reply,
-    /// The conversation's tokens, its answer included, the longest that's read here, and the longest it's to get before it's summed up.
+    /// The conversation's tokens, its answer included, the longest that fits its GPU, and the longest it's to get before it's summed up.
     pub(super) tokens: u64,
-    pub(super) limit: u64,
+    pub(super) fits: u64,
     pub(super) target: u64,
     /// The summary of the messages before that it's the first to go on from, and how many files that says its model no longer sees.
     pub(super) summary: Option<(String, usize)>,
@@ -720,7 +720,7 @@ impl<'a> ChatBox<'a> {
             let run = self.target.show(self.project, &run.to_string())?;
             said.reply.settle(&run);
             let count = |key: &str| run["result"]["context"][key].as_u64().unwrap_or(0);
-            (said.tokens, said.limit, said.target) = (count("tokens"), count("limit"), count("target"));
+            (said.tokens, said.fits, said.target) = (count("tokens"), count("fits"), count("target"));
         }
         if !answer["failure"].is_null() {
             let of = |key: &str| answer["failure"][key].as_str().unwrap_or_default().to_owned();
