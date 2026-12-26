@@ -21,7 +21,7 @@ use ::api::{
 };
 use base64::Engine as _;
 use serde_json::{Map, Value};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{api::Api, store::RunJournal};
 
@@ -717,9 +717,9 @@ pub(crate) async fn run_json_call(
             priority,
             priority > ::api::machine::Priority::Batch,
             cancel,
+            in_line,
         )
         .await?;
-        drop(in_line);
         asked.result_value().await
     }
     .await;
@@ -781,6 +781,7 @@ async fn ask_calcifer_run(
         req.priority,
         req.allow_rent,
         req.cancel,
+        None,
     )
     .await
 }
@@ -801,6 +802,7 @@ async fn submit_internal_run(
     priority: ::api::machine::Priority,
     allow_rent: bool,
     mut cancel: Option<watch::Receiver<bool>>,
+    mut in_line: Option<oneshot::Sender<()>>,
 ) -> Result<Asked, Error> {
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
@@ -886,6 +888,8 @@ async fn submit_internal_run(
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
         let (submitted, guard) = submitting.await.map_err(|e| Error::internal("vlm_submit", e.to_string()))??;
+        // It's in line, or can't be before its machine is ready.
+        drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {
             PrepareStep::Ready => break (submitted, guard, tail),
             PrepareStep::Exhausted => {

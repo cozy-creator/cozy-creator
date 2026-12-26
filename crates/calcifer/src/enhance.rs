@@ -196,7 +196,7 @@ pub(crate) struct Place {
     /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
     pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
-    /// Dropped once a run for it is in line, this one's or an earlier one's: who waits for that hears it.
+    /// Dropped once a run for it is in line, this one's or an earlier one's, or can't be yet as its machine is made ready: who waits for that hears it.
     pub in_line: Option<oneshot::Sender<()>>,
 }
 

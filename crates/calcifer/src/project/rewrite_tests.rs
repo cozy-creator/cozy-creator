@@ -795,6 +795,14 @@ fn takes_are_numbered_in_the_order_asked() {
     });
 }
 
+/// The boxes `shot`, which waits for its rewrite, and `plain`, which takes none, rendered at once.
+async fn two_boxes(api: &Arc<Api>, project: &Project) {
+    let nodes = json!({"shot": {TOOL: {"prompt": WORDS}, "rewriter": "qwen4"}, "plain": {TOOL: {"prompt": WORDS}, "rewriter": "off"}});
+    let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+    assert!(applied.errors.is_empty(), "{applied:?}");
+    asked(api, project, json!({"names": ["shot", "plain"]})).await.unwrap();
+}
+
 /// Of two boxes rendered at once, the one that takes no rewrite is sent while the other still waits for its, and says so (cl-1714). That one goes
 /// with the new words once they're made, with those typed if they can't be, and not at all if it's stopped.
 #[test]
@@ -807,10 +815,7 @@ fn a_take_that_is_ready_waits_for_no_rewrite() {
         ] {
             let root = tempfile::tempdir().unwrap();
             let (api, project, _) = stage(root.path()).await;
-            let nodes = json!({"shot": {TOOL: {"prompt": WORDS}, "rewriter": "qwen4"}, "plain": {TOOL: {"prompt": WORDS}, "rewriter": "off"}});
-            let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
-            assert!(applied.errors.is_empty(), "{applied:?}");
-            asked(&api, &project, json!({"names": ["shot", "plain"]})).await.unwrap();
+            two_boxes(&api, &project).await;
             until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
             let says = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().map(|item| (item.name, item.rewriting)).collect::<BTreeMap<_, _>>();
             until("said", || says() == BTreeMap::from([("plain".into(), false), ("shot".into(), true)])).await;
@@ -831,6 +836,25 @@ fn a_take_that_is_ready_waits_for_no_rewrite() {
             assert!(says().values().all(|rewriting| !rewriting));
             api.down().await.unwrap();
         }
+    });
+}
+
+/// A rewrite that can't be in line yet, as its machine moves to another Cozy first, holds up no take that's ready.
+#[test]
+fn a_rewrite_whose_machine_is_updated_first_holds_up_no_take() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        api.machines.record_test_frame("rental", v1::StatusFrame { node: v1::NodeStatus { version: api::VERSION.into(), ..Default::default() }, ..Default::default() });
+        api.calcifer.maintenance_store().submit(&format!("{}rental", crate::rc::BOOT_MOVE), "", NewRun {
+            project: None, id: api::ids::RunId::mint([7; 12]), kind: api::calcifer::Kind::Update, target: String::new(), hub: None, machine: Some("rental".into()), pinned: true,
+            spec: v1::RunSpec::default(), out_dir: std::path::PathBuf::new(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        two_boxes(&api, &project).await;
+        until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert!(store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.iter().all(|run| !run.target.contains("prompt-enhancer")));
+        api.down().await.unwrap();
     });
 }
 
