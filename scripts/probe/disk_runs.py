@@ -69,10 +69,11 @@ for side in SIDES:
             time.sleep(1); c = p.cozy("run", "cancel", number or "1", "--json", timeout=60); say(f"{tag}: stopped while the disk refuses: exit {c.code} in {c.ms:.0f} ms {(c.err or c.out)[-200:].strip()!r}")
             until = time.time() + 1.5; ended = None
             while time.time() < until and not ended: s = [r for r in p.runs() if str(r.get("number")) == str(number)]; ended = s and s[0].get("status") in ("canceled",) and time.time() - began
-            say(f"{tag}: the stopped run is shown as canceled after {ended} s, the disk refuses for {refuses} s")
+            _, rows, _ = listed(db, T / "then"); say(f"{tag}: the stopped run is shown as canceled after {ended} s, the disk refuses for {refuses} s; the engine's rows say {[re.findall(r"'(queued|starting|running|completed|failed|canceled)'", x)[:1] for x in rows.get('executions', [])]}; {sum(float(open(f'/proc/{h.pid()}/stat').read().rsplit(')', 1)[1].split()[i]) for i in (11, 12))} ticks of Calcifer's so far")
+            t0 = float(open(f'/proc/{h.pid()}/stat').read().rsplit(')', 1)[1].split()[11]); time.sleep(0.5); say(f"{tag}: in half a second Calcifer works {float(open(f'/proc/{h.pid()}/stat').read().rsplit(')', 1)[1].split()[11]) - t0} ticks of 50")
         time.sleep(max(0, began + refuses - time.time())); disk.set([]); hit = lost()[len(before):]; healed = time.time(); during = [g for g in got if g[0] < healed]
-        time.sleep(4); stop.set(); [t.join(60) for t in threads]
-        say(f"{tag}: refused for {refuses} s, {len(hit)} errors in the kernel's log; {len(during)} runs came back meanwhile, {len(got)} in all, not well: {[(c, str(o)[-160:]) for _, c, _, o in got if c][:3]}")
+        refuses < 3 and p.cozy("run", "cancel", number or "1", "--json", timeout=60); time.sleep(4); stop.set(); [t.join(60) for t in threads]
+        say(f"{tag}: refused for {refuses} s, {len(hit)} errors in the kernel's log; {len(during)} runs came back meanwhile, {len(got)} in all, not well: {[(c, (o.json() or {}).get("reason"), o.err[-200:]) for _, c, _, o in got if c][:3]}")
         if not check(f"{tag}: the disk refused a write", bool(hit)): h.kill(); disk.off(); continue
         last = p.echo("last"); check(f"{tag}: a run answers afterwards", last.code == 0, last); time.sleep(0.5)
         done = {r.get("number"): r.get("status") for r in p.runs()}; h.kill(); was_sound, was, why = listed(db, T / "was"); disk.off(); disk.mount(); sound, now, why = listed(db, T / "now")
