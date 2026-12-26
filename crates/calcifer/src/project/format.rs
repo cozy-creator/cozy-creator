@@ -130,6 +130,12 @@ const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
+/// Whether a rewrite written from `held` is one of what the box says `now`. One that was saved without a length and sound stands whatever they
+/// are: else finished takes of it would look outdated, and rendered again they'd be other videos (xs-291).
+pub(super) fn basis_holds(held: Option<&str>, now: Option<&str>) -> bool {
+    held == now || held.is_some() && held == now.and_then(|now| Some(now.split_once('+')?.0))
+}
+
 pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, EnhancedPrompt>, Error> {
     let mut out = BTreeMap::new();
     let Some(value) = value else { return Ok(out) };
@@ -1068,6 +1074,7 @@ impl Doc {
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
     /// A rename of a referenced box changes nothing; changing any prompt/setting/model/rewriter
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
+    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675).
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
@@ -1107,7 +1114,12 @@ impl Doc {
         if let Some(rewriter) = asset.rewriter.as_deref().filter(|s| !s.trim().is_empty()) {
             payload.insert("rewriter".to_owned(), json!(rewriter));
         }
-        Some(digest(&Value::Object(payload))[..BASIS_PART].to_owned())
+        let set = |field: &str| [field, field.trim_end_matches("_s")].into_iter().find_map(|name| written.get(name).filter(|value| !value.is_null()));
+        let heard = ["duration_s", "generate_audio", "hear_source_audio"].into_iter().filter_map(|field| {
+            let value = set(field)?;
+            Some(value.as_f64().map_or_else(|| format!("{field}={value}"), |number| format!("{field}={number}")))
+        });
+        Some(format!("{}+{}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
@@ -1462,7 +1474,7 @@ impl Doc {
         let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
-                .is_some_and(|ep| ep.basis.is_some() && ep.basis == basis);
+                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()));
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let (state, files) = self.standing_state(i, lock);
@@ -2473,9 +2485,8 @@ mod tests {
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
     }
 
-    /// Else a box whose rewrite an earlier build saved gets another one, and with it another video for the same seed (xs-291).
     #[test]
-    fn a_saved_rewrite_stands_whatever_length_and_sound_are_set() {
+    fn a_rewrite_stands_for_the_length_and_sound_it_was_written_for() {
         let dir = tempfile::tempdir().unwrap();
         let basis = |more: Vec<(&str, Value)>| {
             let fields = [("node_kind", json!("video")), ("tool", json!("minimax-h3/generate")), ("prompt", json!("she runs over the bridge"))];
@@ -2484,8 +2495,19 @@ mod tests {
             let lock = Lock::default();
             Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap().stand(&lock)[0].basis.clone().unwrap()
         };
-        assert_eq!(basis(vec![("duration_s", json!(8)), ("hear_source_audio", json!(true)), ("generate_audio", json!(false))]), basis(vec![]));
-        assert_ne!(basis(vec![("aspect_ratio", json!("1:1"))]), basis(vec![]));
+        let holds = |held: &str, now: &str| basis_holds(Some(held), Some(now));
+        let (unset, silent) = (basis(vec![]), basis(vec![("generate_audio", json!(false))]));
+        assert!(holds(&unset, &unset) && holds(&silent, &silent));
+        assert!(!holds(&silent, &basis(vec![("generate_audio", json!(true))])) && !holds(&silent, &unset) && !holds(&unset, &silent));
+        assert!(!holds(&unset, &basis(vec![("hear_source_audio", json!(true))])) && !holds(&unset, &basis(vec![("duration_s", json!(8))])));
+        // Set and unset again, by its other name, and as another kind of number.
+        assert_eq!(basis(vec![("generate_audio", Value::Null)]), unset);
+        assert_eq!(basis(vec![("duration", json!(15))]), basis(vec![("duration_s", json!(15.0))]));
+        // Else a box whose rewrite an earlier build saved gets another one, and with it another video for the same seed (xs-291).
+        let earlier = unset.split_once('+').unwrap().0;
+        assert!(holds(earlier, &unset) && holds(earlier, &silent) && holds(earlier, &basis(vec![("duration_s", json!(8))])));
+        let square = basis(vec![("aspect_ratio", json!("1:1"))]);
+        assert!(!holds(&unset, &square) && !holds(earlier, &square) && !basis_holds(None, Some(&unset)));
     }
 
     #[test]

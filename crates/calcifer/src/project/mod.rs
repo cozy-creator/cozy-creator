@@ -7344,7 +7344,7 @@ impl Walk {
                             .filter(|ep| {
                                 ep.active
                                     && !ep.is_empty()
-                                    && ep.basis.as_deref() == standing.basis.as_deref()
+                                    && format::basis_holds(ep.basis.as_deref(), standing.basis.as_deref())
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
                                     && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
