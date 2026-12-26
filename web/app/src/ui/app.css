@@ -1011,6 +1011,7 @@ code {
 .run-face a.face-leads {
   color: var(--ember2);
   text-decoration: none;
+  pointer-events: auto;
 }
 .run-face a.face-leads:hover {
   text-decoration: underline;
