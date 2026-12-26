@@ -1095,7 +1095,7 @@ impl Runs {
             let bound = self
                 .service
                 .engine
-                .read_journal(|journal| journal.preparations_of(&actor, &installed.alias))
+                .planned(|at| crate::plans::all(at, &actor, &installed.alias))
                 .map_err(problem)?;
             let downloaded = gpu.as_ref().is_some_and(|gpu| bound.iter().any(|bound| gpu.downloaded_now(bound)));
             let base = match downloaded {
