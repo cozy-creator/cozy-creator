@@ -730,6 +730,26 @@ pub struct Callable {
     /// Optional explicit declaration of whether this callable supports instruction-based `<edit:...>` editing.
     #[serde(default, deserialize_with = "or_default")]
     pub supports_edit: Option<bool>,
+    /// How it goes on from its own take, so that several goes make any length. None: a take is what one go makes.
+    #[serde(default, deserialize_with = "or_default")]
+    pub goes_on: Option<GoesOn>,
+}
+
+/// What a function makes in one go, and how the next goes on from it (`cozy_plugin_spec::GoesOnSpec`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GoesOn {
+    /// The field that says how long, in seconds; its bounds are what one go makes.
+    pub length: String,
+    /// The field that takes the take it goes on from.
+    pub pickup: String,
+    pub fps: u32,
+    /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
+    pub every: u32,
+    pub offset: u32,
+    pub least: u32,
+    pub most: u32,
+    /// The frames carried in from the go before.
+    pub carries: u32,
 }
 
 /// `@app.tool`: what a box of it is, beyond its types.

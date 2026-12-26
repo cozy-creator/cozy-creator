@@ -15,6 +15,7 @@
 #![deny(unused_variables)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod divide;
 pub mod image_cap;
 pub mod official;
 pub mod validate;
@@ -450,6 +451,43 @@ pub mod ops {
     use super::*;
 
     #[entrypoint(package = "_/prompt-enhancer")]
+    async fn divide(req: &mut Request<'_>, input: prompt_enhancer::DivideInput) -> Result<divide::Divided> {
+        let refused = |detail: &str| AuthorError::InvalidOp { op: "divide".into(), detail: detail.to_owned() };
+        if input.prompt.trim().is_empty() {
+            return Err(refused("prompt must be non-empty"));
+        }
+        let checkpoint = input.checkpoint.as_deref().map(str::trim).filter(|named| !named.is_empty())
+            .unwrap_or_else(|| default_qwen4_checkpoint());
+        let mut last = None;
+        for attempt in 0..2 {
+            let mut payload = divide::asked(&input.prompt, &input.segments, &input.pictures);
+            payload.insert("seed".into(), attempt.into());
+            let env = ChildAskEnvelope {
+                envelope: true,
+                payload: Value::Object(payload),
+                models: build_models_override(checkpoint, &[]),
+                saved: vec![],
+            };
+            let reply = req.spawn(QWEN4_ASK_OP, env).await?;
+            let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
+                .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
+            match read {
+                Ok((divided, true)) => return Ok(divided),
+                Ok((divided, false)) => last = Some(Ok(divided)),
+                Err(why) => last = last.filter(std::result::Result::is_ok).or(Some(Err(why))),
+            }
+        }
+        match last {
+            Some(Ok(divided)) => {
+                req.warn("prompt", "something the prompt has in quotation marks isn't in the segments".into());
+                Ok(divided)
+            }
+            Some(Err(why)) => Err(refused(&why)),
+            None => Err(refused("the language model gave no reply")),
+        }
+    }
+
+    #[entrypoint(package = "_/prompt-enhancer")]
     async fn enhance(
         req: &mut Request<'_>,
         input: prompt_enhancer::EnhanceInput,
@@ -676,7 +714,7 @@ pub mod ops {
     }
 }
 
-pub use ops::{ENHANCE, ENHANCE_REGISTRATION};
+pub use ops::{DIVIDE, DIVIDE_REGISTRATION, ENHANCE, ENHANCE_REGISTRATION};
 
 /// Declarative weightless [`TypedEntrypointPackage`] for `_/prompt-enhancer`.
 ///
@@ -685,6 +723,7 @@ pub use ops::{ENHANCE, ENHANCE_REGISTRATION};
 pub fn package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&prompt_enhancer::SPEC)
         .with_entrypoint(&ENHANCE_REGISTRATION, prepare_enhance)
+        .with_entrypoint(&DIVIDE_REGISTRATION, |_, _| Ok(EntrypointPrepareHints::typed("divide")))
 }
 
 #[cfg(test)]

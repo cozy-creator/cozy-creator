@@ -4,11 +4,43 @@ use super::{Rate, Source, Timeline};
 use crate::{FrameGrid, MediaError, Result};
 use serde::Serialize;
 
-// Contract of H3's public generate/pickup and edit entrypoints. The shared
-// frame grid accounts for the extra five VAE frames in every valid length.
-const GRID: FrameGrid = FrameGrid::new(17, 5, 124, 362);
-const FPS: u32 = 24;
-const CARRY: u32 = 22;
+/// What a model makes in one go, and how the next go goes on from it. A model's package says it (`cl-1580`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Goes {
+    pub fps: u32,
+    /// The frames of one go, those carried into it included.
+    pub grid: FrameGrid,
+    /// How many frames of the go before are carried into the next.
+    pub carries: u32,
+}
+
+impl Goes {
+    /// The frames one go adds to what it goes on from: whole steps of the grid.
+    const fn most_added(&self) -> u32 {
+        (self.grid.max_frames - self.carries) / self.grid.stride * self.grid.stride
+    }
+
+    /// Where each go of a shot of `frames` ends: as few as fit, about as long as each other, and all but the last where the
+    /// model can end one, so that the next takes over exactly what it left. `continues`: the first goes on from something too.
+    /// It's the same on every card.
+    pub fn ends(&self, frames: u32, continues: bool) -> Vec<u32> {
+        let (step, added) = (self.grid.stride, self.most_added());
+        let (offset, most) = if continues { (0, added) } else { (self.grid.offset, self.grid.max_frames) };
+        let count = 1 + frames.saturating_sub(most).div_ceil(added);
+        let mut ends = Vec::with_capacity(count as usize);
+        let mut end = 0;
+        for left in (2..=count).rev() {
+            let (offset, most) = if end == 0 { (offset, most) } else { (0, added) };
+            let rest = frames - end;
+            let least = rest.saturating_sub((left - 1) * added).saturating_sub(offset).div_ceil(step);
+            let even = (rest / left).saturating_sub(offset).saturating_add(step / 2) / step;
+            end += even.max(least).min((most - offset) / step) * step + offset;
+            ends.push(end);
+        }
+        ends.push(frames);
+        ends
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,8 +65,6 @@ pub struct Window {
     /// H3 returns a joined pickup, so result_start is also its pickup.out_frame.
     pub result_start: u32,
     pub result_end: u32,
-    /// Only set on Generate. Edit infers its exact length from the selected plate.
-    pub duration_s: Option<u32>,
     pub carried_frames: u32,
     pub padded_frames: u32,
     pub model_frames: u32,
@@ -63,12 +93,12 @@ impl Source {
 
 impl Timeline {
     /// Validate the whole delivery, including unsupported handoffs, before the first job.
-    pub fn plan(&self) -> Result<Plan> {
+    pub fn plan(&self, goes: &Goes) -> Result<Plan> {
         let spans = self.ordered()?;
         if !self.generate.is_empty()
-            && u64::from(self.fps.num) != u64::from(self.fps.den) * u64::from(FPS)
+            && u64::from(self.fps.num) != u64::from(self.fps.den) * u64::from(goes.fps)
         {
-            return Err(MediaError::Config("H3 generation requires a 24 fps timeline.".into()));
+            return Err(MediaError::Config(format!("This model needs a timeline of {} fps.", goes.fps)));
         }
         let mut plan = Plan {
             fps: self.fps,
@@ -89,14 +119,14 @@ impl Timeline {
             plan.keep(cursor, span.start)?;
             let continues = span.start > 0 && !span.cut;
             if let Some((a, b)) = interval(span.start, span.end)? {
-                if continues || span.end - span.start > GRID.max_frames {
+                if continues || span.end - span.start > goes.grid.max_frames {
                     return Err(MediaError::Config(format!(
-                        "Edit {} needs a hard cut and at most {} source frames. H3 edit has no pickup input.",
-                        span.id, GRID.max_frames
+                        "Edit {} needs a hard cut and at most {} source frames. An edit can't go on from another one.",
+                        span.id, goes.grid.max_frames
                     )));
                 }
                 let count = b - a;
-                let model_frames = GRID.align_clamped(count);
+                let model_frames = goes.grid.align_clamped(count);
                 plan.push(Window {
                     kind: Kind::Edit,
                     start: span.start,
@@ -107,13 +137,12 @@ impl Timeline {
                     predecessor: None,
                     result_start: 0,
                     result_end: count,
-                    duration_s: None,
                     carried_frames: 0,
                     padded_frames: model_frames - count,
                     model_frames,
                 })?;
             } else {
-                plan.generate(i, span.start, span.end, continues)?;
+                plan.generate(goes, i, span.start, span.end, continues)?;
             }
             cursor = span.end;
         }
@@ -154,66 +183,73 @@ impl Plan {
             predecessor: None,
             result_start: a,
             result_end: b,
-            duration_s: None,
             carried_frames: 0,
             padded_frames: 0,
             model_frames: 0,
         })
     }
 
-    fn generate(&mut self, span: usize, mut start: u32, end: u32, mut pickup: bool) -> Result<()> {
-        while start < end {
-            let (predecessor, carried_frames, result_start) = if pickup {
+    fn generate(&mut self, goes: &Goes, span: usize, start: u32, end: u32, continues: bool) -> Result<()> {
+        let mut from = 0;
+        for to in goes.ends(end - start, continues) {
+            let (predecessor, carried_frames, result_start) = if continues || from > 0 {
                 let prev = self.windows.last()
-                    .filter(|w| w.kind == Kind::Generate && w.result_end >= CARRY)
+                    .filter(|w| w.kind == Kind::Generate && w.result_end >= goes.carries)
                     .ok_or_else(|| MediaError::Config(format!(
-                        "Continuation at frame {start} needs {CARRY} generated frames in this shot. Add a hard cut."
+                        "Continuation at frame {} needs {} generated frames in this shot. Add a hard cut.",
+                        start + from, goes.carries
                     )))?;
-                (Some(self.windows.len() - 1), CARRY, prev.result_end)
+                (Some(self.windows.len() - 1), goes.carries, prev.result_end)
             } else {
                 (None, 0, 0)
             };
-            let max = GRID.max_frames - carried_frames;
-            let remaining = end - start;
-            // Leave enough for a useful final pickup instead of a one-frame last call.
-            let count = if remaining > max {
-                max.min(remaining - (sample_frames(5, CARRY) - CARRY))
-            } else {
-                remaining
-            };
-            let (duration_s, model_frames) = (5..=15)
-                .map(|seconds| (seconds, sample_frames(seconds, carried_frames)))
-                .find(|&(_, frames)| frames >= count + carried_frames)
-                .ok_or_else(|| MediaError::Geometry("No H3 duration fits the window.".into()))?;
+            let count = to - from;
+            let model_frames = goes.grid.align_clamped(carried_frames + count);
             self.push(Window {
                 kind: Kind::Generate,
-                start,
-                end: start + count,
+                start: start + from,
+                end: start + to,
                 source_start: None,
                 source_end: None,
                 span: Some(span),
                 predecessor,
                 result_start,
                 result_end: result_start + count,
-                duration_s: Some(duration_s),
                 carried_frames,
                 padded_frames: model_frames - count - carried_frames,
                 model_frames,
             })?;
-            start += count;
-            pickup = true;
+            from = to;
         }
         Ok(())
     }
 }
 
-fn sample_frames(seconds: u32, carry: u32) -> u32 {
-    if carry == 0 {
-        GRID.align_clamped(seconds * FPS)
-    } else {
-        // The public pickup route rounds the new frames to the nearest whole
-        // chunk, capped by the available frame budget after the carried head.
-        let chunks = (seconds * FPS + GRID.stride / 2) / GRID.stride;
-        (carry + chunks * GRID.stride).min(GRID.max_frames)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H3: Goes = Goes { fps: 24, grid: FrameGrid::new(17, 5, 124, 362), carries: 22 };
+
+    #[test]
+    fn a_shot_is_cut_into_as_few_goes_as_fit_each_ending_where_the_model_can() {
+        assert_eq!(H3.ends(360, false), [360]);
+        assert_eq!(H3.ends(1440, false), [294, 583, 872, 1161, 1440]);
+        for grid in [H3, Goes { fps: 25, grid: FrameGrid::new(8, 1, 97, 257), carries: 25 }] {
+            for (frames, continues) in (1..4000).flat_map(|frames| [(frames, false), (frames, true)]) {
+                let ends = grid.ends(frames, continues);
+                assert_eq!(ends.last(), Some(&frames));
+                let first = if continues { grid.most_added() } else { grid.grid.max_frames };
+                assert_eq!(ends.len() as u32, 1 + frames.saturating_sub(first).div_ceil(grid.most_added()));
+                let mut from = 0;
+                for (n, &to) in ends.iter().enumerate() {
+                    let carried = if continues || n > 0 { grid.carries } else { 0 };
+                    let made = carried + to - from;
+                    assert!(to > from && made <= grid.grid.max_frames, "{frames} {continues}: {ends:?}");
+                    assert!(n + 1 == ends.len() || made == grid.grid.align_clamped(made), "{frames} {continues}: {ends:?}");
+                    from = to;
+                }
+            }
+        }
     }
 }
