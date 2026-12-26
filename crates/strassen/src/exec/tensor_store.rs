@@ -340,6 +340,9 @@ enum Bytes {
 impl HostBytes {
     /// `len` page-locked bytes, if the machine has room for them. Who asks has them in the budget.
     pub(crate) fn lock(driver: &Arc<CudaDriver>, context: ContextHandle, len: usize) -> Option<Self> {
+        if len > 0 {
+            return None;
+        }
         let mut ram = RamToLock::counted_elsewhere(len)?;
         let filled = ram.as_uninit().zero();
         let locked = driver.push_context(context).and_then(|_current| ram.lock(Arc::clone(driver), filled));
