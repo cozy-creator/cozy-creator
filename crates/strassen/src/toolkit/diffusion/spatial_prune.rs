@@ -1667,20 +1667,10 @@ impl Default for WhiteMarginPruneConfig {
 }
 
 impl WhiteMarginPruneConfig {
-    /// Resolve the default character-reference white-margin pruning policy for an
-    /// [`crate::adapter::InferenceProfile`]:
-    /// - `Exact`: `None` (exact unpruned baseline control).
-    /// - `Quality`, `Fast`, `Aggressive`: `Some(Self::default())` (activates strictly on
-    ///   pure-white studio sheets with `>= 25%` border-connected white margin; normal scenes are
-    ///   100% untouched).
-    pub fn for_profile(profile: crate::adapter::InferenceProfile) -> Option<Self> {
-        use crate::adapter::InferenceProfile;
-        match profile {
-            InferenceProfile::Exact => None,
-            InferenceProfile::Quality
-            | InferenceProfile::Fast
-            | InferenceProfile::Aggressive => Some(Self::default()),
-        }
+    /// Off in every profile: a model gets the whole reference picture, as in the official pipeline. White clothes that run out of the picture
+    /// count as margin here, so the pruning can cut into them.
+    pub fn for_profile(_profile: crate::adapter::InferenceProfile) -> Option<Self> {
+        None
     }
 }
 
@@ -3120,10 +3110,9 @@ mod tests {
             res.kept_tokens
         );
 
-        // Profile gate: disabled ONLY on `Exact`; active on `Quality`/`Fast`/`Aggressive`.
-        assert!(WhiteMarginPruneConfig::for_profile(InferenceProfile::Exact).is_none());
-        assert!(WhiteMarginPruneConfig::for_profile(InferenceProfile::Quality).is_some());
-        assert!(WhiteMarginPruneConfig::for_profile(InferenceProfile::Fast).is_some());
-        assert!(WhiteMarginPruneConfig::for_profile(InferenceProfile::Aggressive).is_some());
+        // No profile has it on.
+        for profile in [InferenceProfile::Exact, InferenceProfile::Quality, InferenceProfile::Fast, InferenceProfile::Aggressive] {
+            assert!(WhiteMarginPruneConfig::for_profile(profile).is_none());
+        }
     }
 }
