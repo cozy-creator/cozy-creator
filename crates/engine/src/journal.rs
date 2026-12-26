@@ -728,6 +728,8 @@ pub(crate) struct Journal {
     unsaid: std::collections::HashMap<String, String>,
     /// The highest id a run was given, written or not (`insert`).
     last_id: std::cell::Cell<i64>,
+    /// Its WAL, emptied once a retirement deletes a project's rows (cl-984). Its status reader's too.
+    wal: std::sync::Arc<platform::durable::wal::Wal>,
 }
 
 /// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
@@ -766,8 +768,6 @@ pub(crate) enum DeleteLeaseOutcome {
 /// 2: a plan may be kept in memory only (`ahead::Lists::unwritten`).
 pub(crate) const JOURNAL_FORMAT: u32 = 2;
 const FILE: &str = "executions.sqlite3";
-/// The journal's WAL, emptied once a retirement deletes a project's rows (cl-984).
-static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("the machine journal");
 /// One unreadable row (written by a newer machine, or damaged) must not hide every other run.
 fn readable(rows: Vec<String>) -> Vec<Execution> {
     rows.into_iter()
@@ -814,7 +814,7 @@ struct Unrecorded {
 }
 const HELD: &str = "waiting for another program, which has this machine's records open";
 const FULL: &str = "waiting for room: the disk is full";
-const FAILING: &str = "waiting for the disk, which can't be written to now";
+const FAILING: &str = "waiting for the disk, which can't be written to now. If it stays so though the disk is all right again, restart Cozy";
 impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)
@@ -1183,6 +1183,10 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
 }
 
+fn owed_wal() -> std::sync::Arc<platform::durable::wal::Wal> {
+    std::sync::Arc::new(platform::durable::wal::Wal::new("the machine journal"))
+}
+
 /// The tables with rows in a project's name (`private_io::resource_key`), and the column that has it.
 const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
     ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
@@ -1190,6 +1194,11 @@ const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", 
 const PLANS: [(&str, &str); 3] = [("resolutions", "actor"), ("held_names", "name"), ("preparations", "actor")];
 /// An installation of a package that's in its encrypted project, whose row only an earlier build wrote here (`plans`).
 const IN_PROJECT: &str = "json_extract(record,'$.in_project') IS NOT NULL";
+
+/// A connection to the journal's file in `root`, which waits a moment for another's lock.
+fn connect(root: &Path) -> io::Result<Connection> {
+    platform::durable::sealed::open(&root.join(FILE), rusqlite::OpenFlags::default(), std::time::Duration::from_secs(5)).map_err(db_error)
+}
 
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`): those of a step that failed or that nobody waited for too.
@@ -1203,17 +1212,28 @@ impl Journal {
 
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
+        let connection = connect(root)?;
         // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
         platform::durable::set_mode(&root.join(FILE), 0o600)?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
+        // While the disk refuses it, a stop still reaches its run, and nothing that needs the disk counts as done.
+        platform::durable::sealed::goes_on(&connection).map_err(db_error)?;
+        // From here on: it also opens while the disk refuses it.
+        let durable = platform::durable::Durable::on_disk(root.join(FILE));
+        platform::durable::sealed::flushed_by(&connection, &durable).map_err(db_error)?;
+        // What an earlier engine left counts as a commit then, which is waited for like any other.
+        if durable.refused().is_some() { durable.committed(); }
+        // What a torn log leaves beside it is no use to anybody, and would keep rows of a project that locks later (`retire_project`).
+        for kept in platform::durable::torn::kept(&root.join(FILE)) {
+            for file in [kept.database, kept.log] {
+                if let Err(error) = fs::remove_file(file) { tracing::warn!("a damaged copy of the machine journal stays: {error}"); }
+            }
+        }
         let workspace_id = init_schema(&connection)?;
         reopened(&connection)?;
         platform::durable::sync_dir(root)?;
-        let durable = platform::durable::Durable::on_disk(root.join(FILE));
-        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,
@@ -1222,6 +1242,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1269,6 +1290,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1299,6 +1321,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1555,6 +1578,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1587,6 +1611,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1617,13 +1642,12 @@ impl Journal {
     /// committed state while a commit waits for the disk, so Status and a run's state never wait on a writer. Every write is the
     /// writer's (`Engine::with_journal`); one misplaced here waits on the writer's lock like any second writer, as SQLite allows
     /// (cl-1225). Opened after `open`, which made the schema.
-    pub(crate) fn open_reader(root: &Path) -> io::Result<Self> {
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+    pub(crate) fn open_reader(root: &Path, writer: &Self) -> io::Result<Self> {
+        let connection = connect(root)?;
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default(), last_id: Default::default() })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default(), last_id: Default::default(), wal: writer.wal.clone() })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -1722,13 +1746,13 @@ impl Journal {
         if self.in_memory {
             return true;
         }
-        WAL.empty(&self.connection)
+        self.wal.empty(&self.connection)
     }
 
     /// Whether this write should retry the WAL's owed emptying now, taking the retry: the first write after it became owed, then
     /// one a second at most (`Wal::retry`).
-    pub(crate) fn wal_retry() -> bool {
-        WAL.retry()
+    pub(crate) fn wal_retry(&self) -> bool {
+        self.wal.retry()
     }
 
     pub(crate) fn workspace_id(&self) -> &str {
