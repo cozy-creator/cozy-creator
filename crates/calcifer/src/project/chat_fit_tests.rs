@@ -584,7 +584,9 @@ fn a_restart_or_a_move_goes_on_with_the_summary_under_way() {
                 let now = was.with_file_name("elsewhere");
                 chat.answering.abort();
                 std::fs::rename(&was, &now).unwrap();
+                let there = Arc::downgrade(&chat.project);
                 chat.project = chat.api.projects.open(&chat.api, &now).unwrap();
+                chat.till("nothing to go on where it was", |_| there.strong_count() == 0).await;
                 chat.model.sums(Sums::Well);
                 chat.answering = answering(chat.api.clone(), id, chat.model.clone());
             } else {
