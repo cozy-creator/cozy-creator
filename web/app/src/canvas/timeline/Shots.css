@@ -221,6 +221,21 @@
   color: var(--ink);
   font-size: var(--body);
 }
+.shot-warned {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px 0;
+  color: var(--mute);
+  font-size: var(--small);
+}
+.shot-warned .icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--ood);
+}
 .shot-set {
   display: flex;
   align-items: center;

@@ -13,7 +13,8 @@ const SETTLE_MS = 1200
 const undivided = new WeakMap<Client, Set<string>>()
 
 /** Has Qwen4 read the first of `shots` it hasn't, once its words settle, and hands on what it answers. A shot
- *  whose length is `unsaid` gets the one Qwen4 chooses. Answers which shot is being read, or was left as no machine is free. */
+ *  whose length is `unsaid` gets the one Qwen4 chooses. Answers which shot is being read, or was left as no machine is free, and
+ *  what Qwen4 warned of in a shot as it is now. */
 export function useDivision(name: string, tool: string, shots: GenerationSpan[], unsaid: (shot: GenerationSpan) => boolean, heard: (shot: GenerationSpan, answer: Division) => void) {
   const { client } = useConnection()
   const store = useCanvasStore()
@@ -40,7 +41,9 @@ export function useDivision(name: string, tool: string, shots: GenerationSpan[],
         if (!store.projectId || !(await store.ready(name)) || stop.signal.aborted) return
         const answer = await client.divideShot(store.projectId, store.servedName(name), shot.id, latest.current.unsaid(shot), stop.signal)
         if (stop.signal.aborted) return
-        answered.current.set(key, { shot, answer: { ...answer, segments: answer.segments ?? [] } })
+        const held = { shot, answer: { ...answer, segments: answer.segments ?? [] } }
+        // The shot it was asked about, and the shot as long as Qwen4 chose.
+        for (const known of [key, keyOf({ ...shot, end: answer.end ?? shot.end })]) answered.current.set(known, held)
         setState(undefined)
         latest.current.heard(shot, answer)
       } catch (error) {
@@ -55,5 +58,5 @@ export function useDivision(name: string, tool: string, shots: GenerationSpan[],
       stop.abort()
     }
   }, [client, store, name, tool, key, machines])
-  return state
+  return { state, warned: (shot: GenerationSpan) => answered.current.get(keyOf(shot))?.answer.warnings ?? [] }
 }

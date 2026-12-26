@@ -97,6 +97,8 @@ export interface Division {
   end?: number
   same?: Same
   segments?: Part[]
+  /** What a person should know of it, as a spoken line that got lost. */
+  warnings?: string[]
 }
 
 export function dividedAs(plan: VideoPlan, id: string, answer: Division, from: number): VideoPlan {
