@@ -277,6 +277,14 @@ pub trait WeightResolver {
         false
     }
 
+    /// Decode a small weight tensor (such as a 1D per-head Q/K norm vector) to `Vec<f32>`.
+    fn read_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
+        Err(AuthorError::Unsupported {
+            op: format!("{slot}.{key}"),
+            detail: "this weight resolver does not support reading weight values as f32".into(),
+        })
+    }
+
     /// Rows of `cols` values from a table that stays in the file: `[rows.len(), cols]` as `dtype`, times `scale`.
     fn load_weight_rows(
         &self,
@@ -5114,6 +5122,7 @@ impl<'p> Net<'p> {
         select_blocks: Option<Value<'p>>,
         select_block_size: usize,
         mask_dense_up_to: usize,
+        right_pad_queries: bool,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
@@ -5256,6 +5265,7 @@ impl<'p> Net<'p> {
                 has_scatter_pos,
                 select_block_size: eff_select_block_size,
                 mask_dense_up_to,
+                right_pad_queries,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],

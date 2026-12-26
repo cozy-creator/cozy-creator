@@ -33,7 +33,6 @@ const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
     weights_output("nvfp4"),
     weights_output("q4_k"),
     weights_output("q8_0"),
-    weights_output("svdq-nvfp4"),
     weights_output("w4a8"),
 ];
 
@@ -51,15 +50,20 @@ const KLEIN_RECIPE_INCLUDE: &[&str] = &[
     "transformer.*blocks.*.attn.to_[qkv].weight",
     "transformer.*blocks.*.attn.to_out.0.weight",
     "transformer.*blocks.*.ff.linear_*.weight",
-    "transformer.*_stream_modulations.*.linear.weight",
-    "transformer.context_embedder.weight",
-    "transformer.norm_out.linear.weight",
     "text_encoder.blk.[0-9].attn_[qkvo]*.weight",
     "text_encoder.blk.[0-9].ffn_[gud]*.weight",
     "text_encoder.blk.[12][0-9].attn_[qkvo]*.weight",
     "text_encoder.blk.[12][0-9].ffn_[gud]*.weight",
     "text_encoder.blk.3[01].attn_[qkvo]*.weight",
     "text_encoder.blk.3[01].ffn_[gud]*.weight",
+];
+
+// Exclude high-dynamic-range AdaLN modulation heads (28×–99× row spread),
+// `norm_out.linear` (26×), and `context_embedder` (`cr-668`).
+const KLEIN_RECIPE_EXCLUDE: &[&str] = &[
+    "transformer.*_stream_modulations.*.linear.weight",
+    "transformer.context_embedder.weight",
+    "transformer.norm_out.linear.weight",
 ];
 
 const UPSAMPLER_RECIPE_INCLUDE: &[&str] = &[
@@ -91,7 +95,7 @@ const fn klein_quant_recipe(
             encoding,
             components: &["transformer", "text_encoder"],
             include: KLEIN_RECIPE_INCLUDE,
-            exclude: &[],
+            exclude: KLEIN_RECIPE_EXCLUDE,
             encodings,
             output_precision: Some("preserve"),
             hook: None,
@@ -149,24 +153,19 @@ const RECIPES: &[RecipeSpec] = &[
     },
     klein_quant_recipe(
         "fp8", "fp8", "FP8",
-        "sha256:7df4c3228ddbd70340b44c083587d35de0354c6376959a9fbec0913868e8563c",
+        "sha256:6073fbeba12c0d7b44f18140f299b015b0fafb706618b332ac3bd7f1fe674648",
         None, "fp8.rowwise", &[("text_encoder.*", "ggml.q8_0")],
     ),
     klein_quant_recipe(
         "int8", "int8", "INT8",
-        "sha256:e84a3c1cc5d990e969285fc43490e6217bb18b43a07cd712bca190586463c405",
+        "sha256:21c8e9683e15f2f0161cedc1781ef742da8d50e6678af5964fd17c1ffc325588",
         None, "int8.convrot", &[("text_encoder.*", "ggml.q8_0")],
     ),
     klein_quant_recipe(
         "nvfp4", "nvfp4", "NVFP4",
-        "sha256:b801c7bfe72c1e14e5411197fe5e1d07b3c28b00b038cd3cb027c99251f0c044",
+        "sha256:494458100d56cf3062765fc8677b5e357ae1949e4d9860d199d79fbaf308cdc7",
         None, "int8.convrot",
         &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "nvfp4")],
-    ),
-    klein_quant_recipe(
-        "svdq_nvfp4", "svdq-nvfp4", "SVDQ_NVFP4",
-        "", Some("flux_3_klein.quantize:calibrate"), "int8.convrot",
-        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "svdq.nvfp4")],
     ),
     upsampler_quant_recipe(
         "upsampler_q8_0", "q8_0", "UPSAMPLER_Q8_0",
@@ -180,7 +179,7 @@ const RECIPES: &[RecipeSpec] = &[
     ),
     klein_quant_recipe(
         "w4a8", "w4a8", "W4A8",
-        "sha256:bf94b2a75917ecb8f4c71458749e6cdafe8dccca34ec8b9ddc010dd63f7fc7d6",
+        "sha256:6f446795fb18e4099a3fefcf339d606b67284ef4049c3f987401476bcf841432",
         None, "int8.convrot",
         &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "w4a8.convrot")],
     ),

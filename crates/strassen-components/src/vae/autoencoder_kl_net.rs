@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use strassen::author::{
@@ -21,10 +20,10 @@ use strassen::prelude::{
     Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
 use strassen_media::tiling::tile_spans_1d;
-use tensorfs::format::{Component, Dtype as CozyDtype, Tensor as CozyTensor};
+use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
+use crate::fixture::convert_bytes_to_f32;
 use crate::{Error, Result};
 
 fn default_in_channels() -> u64 {
@@ -563,52 +562,9 @@ pub fn mount_autoencoder_kl_slot(
         })?;
     let comp_name = comp.name.clone();
     let cfg = AutoencoderKlConfig::from_config(comp)?;
+    // Preserve native checkpoint weight dtypes verbatim (e.g. full IEEE FP32 for
+    // `AutoencoderKLFlux2`, matching BFL & Diffusers `force_upcast: true` — `cr-668`).
     store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
-
-    // CUDA `group_norm` supports BF16/FP16 only: non-BN VAE weights stored in F32 are converted once
-    // at mount into BF16 overrides (`tfs-323`), each read and converted by one of a few threads.
-    let stored_f32: Vec<&CozyTensor> = comp
-        .tensors
-        .iter()
-        .filter(|t| t.dtype == CozyDtype::F32 && !t.key.starts_with("bn."))
-        .collect();
-    let read_bf16 = |t: &CozyTensor| -> AuthorResult<Vec<u8>> {
-        let failed = |what: &str, e: &dyn std::fmt::Display| AuthorError::InvalidOp {
-            op: "mount_autoencoder_kl_slot".into(),
-            detail: format!("{what} {comp_name}.{}: {e}", t.key),
-        };
-        let raw = checkpoint
-            .read(&comp_name, &t.key)
-            .map_err(|e| failed("read", &e))?;
-        convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| failed("convert to bf16", &e))
-    };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(stored_f32.len());
-    let next = AtomicUsize::new(0);
-    let converted = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    std::iter::from_fn(|| stored_f32.get(next.fetch_add(1, Ordering::Relaxed)))
-                        .map(|t| Ok((*t, read_bf16(t)?)))
-                        .collect::<AuthorResult<Vec<_>>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|w| {
-                w.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect::<AuthorResult<Vec<_>>>()
-    })?;
-    for (t, bf16) in converted.into_iter().flatten() {
-        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-        store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
-    }
 
     if cfg.has_batch_norm {
         let packed = cfg.packed_latent_channels();
@@ -663,6 +619,15 @@ pub fn mount_autoencoder_kl_slot(
 // Paper-Port `Ops<'g>` Encoder, Decoder & On-Device `AutoencoderKLFlux2`
 // ============================================================================
 
+fn vae_weight_dtype(ops: &Ops<'_>, probe_key: &str, fallback: DType) -> DType {
+    match ops.weight_encoding(probe_key).ok() {
+        Some(WeightEncoding::F32) => DType::F32,
+        Some(WeightEncoding::Bf16) => DType::Bf16,
+        Some(WeightEncoding::F16) => DType::Fp16,
+        _ => fallback,
+    }
+}
+
 /// `Ops<'g>`-native `AutoencoderKL` encode (`[N, in_c, H, W]` -> `[N, z_c, H/scale, W/scale]`).
 pub fn autoencoder_kl_encode_ops<'g>(
     ops: &Ops<'g>,
@@ -687,6 +652,12 @@ pub fn autoencoder_kl_encode_ops<'g>(
         });
     }
 
+    let w_dt = vae_weight_dtype(ops, "encoder.conv_in.weight", ops.dtype(rgb)?);
+    let rgb = if ops.dtype(rgb)? == w_dt {
+        rgb
+    } else {
+        ops.cast(rgb, w_dt)?
+    };
     let enc = ops.sub("encoder");
     let first_c = cfg.block_out_channels[0];
     let last_c = *cfg.block_out_channels.last().unwrap();
@@ -754,7 +725,12 @@ pub fn autoencoder_kl_decode_ops<'g>(
         });
     }
 
-    let mut z = latent;
+    let w_dt = vae_weight_dtype(ops, "decoder.conv_in.weight", ops.dtype(latent)?);
+    let mut z = if ops.dtype(latent)? == w_dt {
+        latent
+    } else {
+        ops.cast(latent, w_dt)?
+    };
     if cfg.apply_scaling {
         if (cfg.scaling_factor - 1.0).abs() > 1e-9 {
             z = ops.scale(z, (1.0 / cfg.scaling_factor) as f32)?;
@@ -852,7 +828,8 @@ pub fn flux2_latent_nchw_to_tokens<'g>(
 }
 
 /// Denormalize `[rows*cols, z_c*p*p]` FLUX.2/FLUX.3 tokens via `bn.inv` (when mounted) and
-/// unpatchify back to `[1, z_c, rows*p, cols*p]` NCHW in `DType::Bf16`.
+/// unpatchify back to `[1, z_c, rows*p, cols*p]` NCHW matching the decoder's native weight dtype
+/// (`DType::F32` for FP32 `AutoencoderKLFlux2`, `DType::Bf16`/`Fp16` for half-precision checkpoints).
 pub fn flux2_tokens_to_latent_nchw<'g>(
     ops: &Ops<'g>,
     tokens: Value<'g>,
@@ -881,8 +858,9 @@ pub fn flux2_tokens_to_latent_nchw<'g>(
     {
         grid = ops.batch_norm_2d("bn.inv", grid, 0.0, false)?;
     }
-    if ops.dtype(grid)? != DType::Bf16 {
-        grid = ops.cast(grid, DType::Bf16)?;
+    let target_dt = vae_weight_dtype(ops, "decoder.conv_in.weight", DType::F32);
+    if ops.dtype(grid)? != target_dt {
+        grid = ops.cast(grid, target_dt)?;
     }
     let p = cfg.patch_size;
     if p == 1 {
@@ -1132,19 +1110,26 @@ fn mid_attention_ops<'g>(
     let q = ops.reshape(ops.linear_opt_bias("to_q", flat, c)?, [n, seq, 1, c])?;
     let k = ops.reshape(ops.linear_opt_bias("to_k", flat, c)?, [n, seq, 1, c])?;
     let v = ops.reshape(ops.linear_opt_bias("to_v", flat, c)?, [n, seq, 1, c])?;
-    let sh_prec = PrecisionReq::exact_dense().with_accumulation(
-        AccumulationMask::F32
-            .union(AccumulationMask::BF16)
-            .union(AccumulationMask::F16),
-    );
-    let attn = ops.with_precision(sh_prec).attention(
-        q,
-        &[(k, v)],
-        &Attn {
-            approx: Approx::MayApproximate {
+    let (attn_prec, attn_approx) = if ops.dtype(x)? == DType::F32 {
+        (PrecisionReq::exact_dense(), Approx::Exact)
+    } else {
+        (
+            PrecisionReq::exact_dense().with_accumulation(
+                AccumulationMask::F32
+                    .union(AccumulationMask::BF16)
+                    .union(AccumulationMask::F16),
+            ),
+            Approx::MayApproximate {
                 protect_layers: false,
                 protect_steps: false,
             },
+        )
+    };
+    let attn = ops.with_precision(attn_prec).attention(
+        q,
+        &[(k, v)],
+        &Attn {
+            approx: attn_approx,
             ..Attn::new(1, 1, c)
         },
     )?;
@@ -1158,7 +1143,8 @@ fn mid_attention_ops<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tensorfs::format::{Body, Location};
+    use crate::fixture::convert_bytes_to_bf16;
+    use tensorfs::format::{Body, Dtype as CozyDtype, Location, Tensor as CozyTensor};
     use strassen::author::MemoryWeightResolver;
     use strassen::exec::{
         ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared,
@@ -1475,20 +1461,28 @@ mod tests {
         let cfg = mount_autoencoder_kl_slot(&store, "vae", ck, "vae").unwrap();
         assert!(cfg.has_batch_norm);
 
-        // Plain F32 non-BN weights converted to BF16 overrides.
+        // Plain F32 weights preserved verbatim as F32 (`cr-668`, matching BFL/Diffusers `force_upcast`).
         assert_eq!(
             store.resolve("vae", "decoder.conv_out.weight").unwrap().encoding,
-            WeightEncoding::Bf16
+            WeightEncoding::F32
         );
         assert_eq!(
             store.load_weight_bytes("vae", "decoder.conv_out.weight").unwrap(),
-            convert_bytes_to_bf16("F32", &f32_a).unwrap()
+            f32_a
+        );
+        assert_eq!(
+            store.resolve("vae", "decoder.conv_out.bias").unwrap().encoding,
+            WeightEncoding::F32
         );
         assert_eq!(
             store.load_weight_bytes("vae", "decoder.conv_out.bias").unwrap(),
-            convert_bytes_to_bf16("F32", &f32_b).unwrap()
+            f32_b
         );
         // BF16 weights preserved verbatim.
+        assert_eq!(
+            store.resolve("vae", "encoder.conv_in.weight").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
         assert_eq!(
             store.load_weight_bytes("vae", "encoder.conv_in.weight").unwrap(),
             bf16_keep
@@ -1565,5 +1559,124 @@ mod tests {
         let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
         let dec_g = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)).unwrap();
         check_sm120(&dec_g, &[1, 4, 8, 8]);
+    }
+
+    #[test]
+    fn autoencoder_kl_flux2_f32_binds_cleanly_on_sm89_and_sm120() {
+        // Real AutoencoderKLFlux2 mid-block width (`512` > 256) with native F32 weights:
+        // verifies `group_norm_f32`, `conv2d_f32`, `cublaslt_matmul_f32`, and
+        // `single_head_sdpa_tiled_f32` bind cleanly on both Sm89 and Sm120 with ZERO BF16 casts.
+        let cfg = AutoencoderKlConfig {
+            in_channels: 3,
+            latent_channels: 4,
+            out_channels: 3,
+            block_out_channels: vec![32, 512],
+            decoder_block_out_channels: None,
+            layers_per_block: 1,
+            norm_num_groups: 32,
+            ..AutoencoderKlConfig::flux2()
+        };
+        let mut r = MemoryWeightResolver::new();
+        let add_f32 = |r: &mut MemoryWeightResolver, key: &str, w_shape: Vec<usize>, b_dim: usize| {
+            r.insert_shaped("model", format!("{key}.weight"), w_shape, WeightEncoding::F32)
+                .unwrap();
+            r.insert_shaped("model", format!("{key}.bias"), vec![b_dim], WeightEncoding::F32)
+                .unwrap();
+        };
+        let add_resnet_f32 = |r: &mut MemoryWeightResolver, prefix: &str, in_c: usize, out_c: usize| {
+            add_f32(r, &format!("{prefix}.norm1"), vec![in_c], in_c);
+            add_f32(r, &format!("{prefix}.conv1"), vec![out_c, in_c, 3, 3], out_c);
+            add_f32(r, &format!("{prefix}.norm2"), vec![out_c], out_c);
+            add_f32(r, &format!("{prefix}.conv2"), vec![out_c, out_c, 3, 3], out_c);
+            if in_c != out_c {
+                add_f32(r, &format!("{prefix}.conv_shortcut"), vec![out_c, in_c, 1, 1], out_c);
+            }
+        };
+        let add_mid_f32 = |r: &mut MemoryWeightResolver, prefix: &str, c: usize| {
+            add_resnet_f32(r, &format!("{prefix}.mid_block.resnets.0"), c, c);
+            add_f32(r, &format!("{prefix}.mid_block.attentions.0.group_norm"), vec![c], c);
+            for p in ["to_q", "to_k", "to_v", "to_out.0"] {
+                add_f32(r, &format!("{prefix}.mid_block.attentions.0.{p}"), vec![c, c], c);
+            }
+            add_resnet_f32(r, &format!("{prefix}.mid_block.resnets.1"), c, c);
+        };
+        // Encoder F32 weights
+        add_f32(&mut r, "encoder.conv_in", vec![32, 3, 3, 3], 32);
+        add_resnet_f32(&mut r, "encoder.down_blocks.0.resnets.0", 32, 32);
+        add_f32(&mut r, "encoder.down_blocks.0.downsamplers.0.conv", vec![32, 32, 3, 3], 32);
+        add_resnet_f32(&mut r, "encoder.down_blocks.1.resnets.0", 32, 512);
+        add_mid_f32(&mut r, "encoder", 512);
+        add_f32(&mut r, "encoder.conv_norm_out", vec![512], 512);
+        add_f32(&mut r, "encoder.conv_out", vec![8, 512, 3, 3], 8);
+        add_f32(&mut r, "quant_conv", vec![8, 8, 1, 1], 8);
+        // Decoder F32 weights
+        add_f32(&mut r, "post_quant_conv", vec![4, 4, 1, 1], 4);
+        add_f32(&mut r, "decoder.conv_in", vec![512, 4, 3, 3], 512);
+        add_mid_f32(&mut r, "decoder", 512);
+        add_resnet_f32(&mut r, "decoder.up_blocks.0.resnets.0", 512, 512);
+        add_resnet_f32(&mut r, "decoder.up_blocks.0.resnets.1", 512, 512);
+        add_f32(&mut r, "decoder.up_blocks.0.upsamplers.0.conv", vec![512, 512, 3, 3], 512);
+        add_resnet_f32(&mut r, "decoder.up_blocks.1.resnets.0", 512, 32);
+        add_resnet_f32(&mut r, "decoder.up_blocks.1.resnets.1", 32, 32);
+        add_f32(&mut r, "decoder.conv_norm_out", vec![32], 32);
+        add_f32(&mut r, "decoder.conv_out", vec![3, 32, 3, 3], 3);
+        // BN forward + inverse F32 stats
+        for p in ["bn", "bn.inv"] {
+            for k in ["weight", "bias", "running_mean", "running_var"] {
+                r.insert_shaped("model", format!("{p}.{k}"), vec![16], WeightEncoding::F32)
+                    .unwrap();
+            }
+        }
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 32,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let rgb_f32 = TensorDesc::new(vec![1, 3, 8, 8], DType::F32, Layout::Nchw);
+        let enc_g = Ops::record(&[("rgb", rgb_f32)], &r, |ops, xs| {
+            flux2_vae_encode_tokens(ops, xs[0], &cfg)
+        })
+        .unwrap();
+        assert_eq!(enc_g.value_desc(enc_g.outputs[0]).unwrap().dtype, DType::F32);
+
+        let toks_f32 = TensorDesc::contiguous(vec![4, 16], DType::F32);
+        let dec_g = Ops::record(&[("tokens", toks_f32)], &r, |ops, xs| {
+            flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)
+        })
+        .unwrap();
+        assert_eq!(dec_g.value_desc(dec_g.outputs[0]).unwrap().dtype, DType::F32);
+
+        for g in [&enc_g, &dec_g] {
+            // Must never cast down to BF16 inside F32 AutoencoderKLFlux2.
+            assert!(
+                !g.nodes.iter().any(|n| matches!(
+                    n.op,
+                    strassen::exec::OpKind::Cast { target: DType::Bf16 }
+                )),
+                "F32 AutoencoderKLFlux2 graph must not cast to BF16"
+            );
+            for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder = compile_plan_ladder_prepared(g, target, &budget, |_, _| Ok(1 << 20))
+                    .expect("F32 AutoencoderKLFlux2 plans cleanly");
+                let plan = ladder.plans().unwrap()[0];
+                bind_cuda_plan(g, plan).expect("F32 AutoencoderKLFlux2 binds cleanly");
+                let kernels: Vec<&str> = plan
+                    .arena
+                    .kernel_choices
+                    .iter()
+                    .map(|c| c.kernel_id.as_str())
+                    .collect();
+                assert!(kernels.contains(&"group_norm_f32"), "missing group_norm_f32 on {target}");
+                assert!(kernels.contains(&"cuda_backend::conv2d_f32"), "missing conv2d_f32 on {target}");
+                assert!(kernels.contains(&"cublaslt_matmul_f32"), "missing cublaslt_matmul_f32 on {target}");
+                assert!(
+                    kernels.contains(&"cuda_backend::single_head_sdpa_tiled_f32"),
+                    "missing single_head_sdpa_tiled_f32 on {target}"
+                );
+            }
+        }
     }
 }

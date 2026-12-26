@@ -332,14 +332,86 @@ fn klein_parallel_block<'g>(
     klein_parallel_block_kv(blk, x, mod3, cos, sin, batch, layer, attention, cfg, KleinBlockKvMode::None).map(|(o, _)| o)
 }
 
+/// The 4 distinct parallel-block streams in FLUX.3 Klein, assigned disjoint global block IDs
+/// (`0 .. 3 * num_mode_blocks + num_single_blocks`) so outlier attention protection never collides
+/// across streams (`cr-668`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KleinBlockStream {
+    Image,
+    ImageCond,
+    Text,
+    Single,
+}
+
+impl KleinBlockStream {
+    pub const ALL: [Self; 4] = [Self::Image, Self::ImageCond, Self::Text, Self::Single];
+
+    pub const fn collection(self) -> &'static str {
+        match self {
+            Self::Image => "mode_blocks.image",
+            Self::ImageCond => "mode_blocks.image_cond",
+            Self::Text => "txt_mode_blocks",
+            Self::Single => "single_transformer_blocks",
+        }
+    }
+
+    pub const fn num_blocks(self, cfg: &Flux3KleinConfig) -> usize {
+        match self {
+            Self::Image | Self::ImageCond | Self::Text => cfg.num_mode_blocks,
+            Self::Single => cfg.num_single_blocks,
+        }
+    }
+
+    /// Globally unique block ID across all 4 streams (no local-index collisions).
+    pub const fn global_block_id(self, cfg: &Flux3KleinConfig, local_idx: usize) -> usize {
+        let m = cfg.num_mode_blocks;
+        match self {
+            Self::Image => local_idx,
+            Self::ImageCond => m + local_idx,
+            Self::Text => 2 * m + local_idx,
+            Self::Single => 3 * m + local_idx,
+        }
+    }
+}
+
+/// Scan BOTH `attn.norm_q.weight` and `attn.norm_k.weight` across all 4 FLUX.3 Klein block
+/// streams using [`strassen::adapter::has_outlier_key_gain`] (`crest >= 3.0`), returning the
+/// sorted, globally unique block IDs that must run Exact lossless attention under `Int8Mma`
+/// (e.g. `mode_blocks.image_cond.1` and `single_transformer_blocks.23` — `cr-668`).
+pub fn detect_flux3_outlier_blocks(
+    mut read_f32: impl FnMut(&str) -> Option<Vec<f32>>,
+    cfg: &Flux3KleinConfig,
+) -> Vec<usize> {
+    let mut outliers = Vec::new();
+    for stream in KleinBlockStream::ALL {
+        let coll = stream.collection();
+        for local_idx in 0..stream.num_blocks(cfg) {
+            let q_key = format!("{coll}.{local_idx}.attn.norm_q.weight");
+            let k_key = format!("{coll}.{local_idx}.attn.norm_k.weight");
+            let is_outlier = read_f32(&q_key)
+                .is_some_and(|w| strassen::adapter::has_outlier_key_gain(&w))
+                || read_f32(&k_key)
+                    .is_some_and(|w| strassen::adapter::has_outlier_key_gain(&w));
+            if is_outlier {
+                outliers.push(stream.global_block_id(cfg, local_idx));
+            }
+        }
+    }
+    outliers.sort_unstable();
+    outliers.dedup();
+    outliers
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_mode_blocks<'g>(
-    ops: &Ops<'g>, collection: &str, mut h: Value<'g>, mod_row: Value<'g>,
+    ops: &Ops<'g>, stream: KleinBlockStream, mut h: Value<'g>, mod_row: Value<'g>,
     cos: Value<'g>, sin: Value<'g>, attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<Value<'g>> {
     let mod3 = slice_mod(ops, mod_row, cfg.dim)?;
+    let collection = stream.collection();
     for idx in 0..cfg.num_mode_blocks {
-        h = ops.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, 1, idx, attention, cfg))?;
+        let layer_id = stream.global_block_id(cfg, idx);
+        h = ops.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, 1, layer_id, attention, cfg))?;
     }
     Ok(h)
 }
@@ -366,8 +438,9 @@ fn run_joint_blocks_and_head<'g>(
     let (d, img_tokens) = (cfg.dim, ops.shape(img_h)?[0]);
     let (mut joint, joint_mod) = build_joint_inputs(ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, d)?;
     for idx in 0..cfg.num_single_blocks {
+        let layer_id = KleinBlockStream::Single.global_block_id(cfg, idx);
         joint = ops.block(idx, "single_transformer_blocks", |blk| {
-            klein_parallel_block(blk, joint, joint_mod, cos_joint, sin_joint, 1, idx, attention, cfg)
+            klein_parallel_block(blk, joint, joint_mod, cos_joint, sin_joint, 1, layer_id, attention, cfg)
         })?;
     }
     let target_img = ops.reshape(ops.slice(joint, 0, 0, img_tokens)?, [1, img_tokens, d])?;
@@ -414,24 +487,27 @@ pub fn flux3_klein_forward_preprojected<'g>(
     let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
 
     let ref_pre = match ref_latents {
-        Some(rl) => Some((
-            ops.sub("x_embedders").linear("image_cond", rl, d)?,
-            ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
-            ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
-            ops.shape(rl)?[0],
-        )),
-        None => None,
-    };
-
-    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, attention, cfg)?;
-    let ref_pair = match ref_pre {
-        Some((ref_in, em, sm, rt)) => {
-            let s = img_tokens + txt_tokens;
-            Some((run_mode_blocks(ops, "mode_blocks.image_cond", ref_in, em, ops.slice(cos_joint, 0, s, rt)?, ops.slice(sin_joint, 0, s, rt)?, attention, cfg)?, sm))
+        Some(rl) => {
+            let rl_bf16 = if ops.dtype(rl)? == DType::Bf16 { rl } else { ops.cast(rl, DType::Bf16)? };
+            Some((
+                ops.sub("x_embedders").linear("image_cond", rl_bf16, d)?,
+                ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
+                ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
+                ops.shape(rl)?[0],
+            ))
         }
         None => None,
     };
-    let txt_h = run_mode_blocks(ops, "txt_mode_blocks", txt_in, early_mod_txt, ops.slice(cos_joint, 0, img_tokens, txt_tokens)?, ops.slice(sin_joint, 0, img_tokens, txt_tokens)?, attention, cfg)?;
+
+    let img_h = run_mode_blocks(ops, KleinBlockStream::Image, img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, attention, cfg)?;
+    let ref_pair = match ref_pre {
+        Some((ref_in, em, sm, rt)) => {
+            let s = img_tokens + txt_tokens;
+            Some((run_mode_blocks(ops, KleinBlockStream::ImageCond, ref_in, em, ops.slice(cos_joint, 0, s, rt)?, ops.slice(sin_joint, 0, s, rt)?, attention, cfg)?, sm))
+        }
+        None => None,
+    };
+    let txt_h = run_mode_blocks(ops, KleinBlockStream::Text, txt_in, early_mod_txt, ops.slice(cos_joint, 0, img_tokens, txt_tokens)?, ops.slice(sin_joint, 0, img_tokens, txt_tokens)?, attention, cfg)?;
     run_joint_blocks_and_head(ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, attention, cfg)
 }
 
@@ -447,13 +523,14 @@ pub fn flux3_klein_conditions_forward<'g>(
     let txt_in = flux3_klein_project_text(ops, cfg, text_embeds)?;
     let ref_out = match ref_inputs {
         Some((rl, cr, sr)) => {
+            let rl_bf16 = if ops.dtype(rl)? == DType::Bf16 { rl } else { ops.cast(rl, DType::Bf16)? };
             let em = ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
             let sm = ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
-            Some((run_mode_blocks(ops, "mode_blocks.image_cond", ops.sub("x_embedders").linear("image_cond", rl, d)?, em, cr, sr, attention, cfg)?, sm))
+            Some((run_mode_blocks(ops, KleinBlockStream::ImageCond, ops.sub("x_embedders").linear("image_cond", rl_bf16, d)?, em, cr, sr, attention, cfg)?, sm))
         }
         None => None,
     };
-    let mut outs = vec![run_mode_blocks(ops, "txt_mode_blocks", txt_in, early_mod_txt, cos_txt, sin_txt, attention, cfg)?, single_mod_txt];
+    let mut outs = vec![run_mode_blocks(ops, KleinBlockStream::Text, txt_in, early_mod_txt, cos_txt, sin_txt, attention, cfg)?, single_mod_txt];
     if let Some((rh, sm)) = ref_out { outs.extend([rh, sm]); }
     Ok(outs)
 }
@@ -486,7 +563,7 @@ pub fn flux3_klein_step_image_prologue<'g>(
     let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
     let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
     let img_in = ops.sub("x_embedders").linear("image", x_bf16, d)?;
-    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, cos_img, sin_img, attention, cfg)?;
+    let img_h = run_mode_blocks(ops, KleinBlockStream::Image, img_in, early_mod_img, cos_img, sin_img, attention, cfg)?;
     Ok(vec![img_h, single_mod_img, mod_final])
 }
 
@@ -542,9 +619,10 @@ pub fn flux3_klein_single_block_capture<'g>(
     } else {
         KleinBlockKvMode::None
     };
+    let layer_id = KleinBlockStream::Single.global_block_id(cfg, idx);
     let (next_joint, kv_opt) = ops.block(idx, "single_transformer_blocks", |blk| {
         klein_parallel_block_kv(
-            blk, joint, joint_mod, cos_joint, sin_joint, batch, idx, attention, cfg, kv_mode,
+            blk, joint, joint_mod, cos_joint, sin_joint, batch, layer_id, attention, cfg, kv_mode,
         )
     })?;
     if let Some((k_p, v_p)) = kv_opt {
@@ -579,6 +657,7 @@ pub fn flux3_klein_single_block_reuse<'g>(
         mod3.scale = ops.expand(mod3.scale, &[batch, d])?;
         mod3.gate = ops.expand(mod3.gate, &[batch, d])?;
     }
+    let layer_id = KleinBlockStream::Single.global_block_id(cfg, idx);
     ops.block(idx, "single_transformer_blocks", |blk| {
         klein_parallel_block_kv(
             blk,
@@ -587,7 +666,7 @@ pub fn flux3_klein_single_block_reuse<'g>(
             cos_img,
             sin_img,
             batch,
-            idx,
+            layer_id,
             attention,
             cfg,
             KleinBlockKvMode::Reuse {
@@ -646,7 +725,7 @@ pub fn flux3_klein_cached_step_forward<'g>(
     let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
     let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
     let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
-    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, attention, cfg)?;
+    let img_h = run_mode_blocks(ops, KleinBlockStream::Image, img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, attention, cfg)?;
 
     let Some((neg_txt, neg_mod_txt, cos_neg, sin_neg, guidance)) = neg_branch else {
         return run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, attention, cfg);
@@ -658,7 +737,8 @@ pub fn flux3_klein_cached_step_forward<'g>(
         let mut joint2 = ops.concat(&[cond_j, uncond_j], 0)?;
         let joint_mod2 = concat_mods(ops, &[cond_m, uncond_m])?;
         for idx in 0..cfg.num_single_blocks {
-            joint2 = ops.block(idx, "single_transformer_blocks", |blk| klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, idx, attention, cfg))?;
+            let layer_id = KleinBlockStream::Single.global_block_id(cfg, idx);
+            joint2 = ops.block(idx, "single_transformer_blocks", |blk| klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, layer_id, attention, cfg))?;
         }
         let both_img = ops.reshape(ops.concat(&[ops.slice(joint2, 0, 0, img_tokens)?, ops.slice(joint2, 0, joint_seq, img_tokens)?], 0)?, [2, img_tokens, d])?;
         let final_mod = Mod {
@@ -704,7 +784,7 @@ pub fn flux3_klein_cached_step_pair<'g>(
     let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
     let img_h = run_mode_blocks(
         ops,
-        "mode_blocks.image",
+        KleinBlockStream::Image,
         img_in,
         early_mod_img,
         ops.slice(cos_joint, 0, 0, img_tokens)?,
@@ -720,8 +800,9 @@ pub fn flux3_klein_cached_step_pair<'g>(
         let mut joint2 = ops.concat(&[cond_j, uncond_j], 0)?;
         let joint_mod2 = concat_mods(ops, &[cond_m, uncond_m])?;
         for idx in 0..cfg.num_single_blocks {
+            let layer_id = KleinBlockStream::Single.global_block_id(cfg, idx);
             joint2 = ops.block(idx, "single_transformer_blocks", |blk| {
-                klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, idx, attention, cfg)
+                klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, layer_id, attention, cfg)
             })?;
         }
         let both_img = ops.reshape(
@@ -921,5 +1002,174 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rope_row(&comp, 12, half), rope_row(&expected_mid, 0, half));
+    }
+
+    #[test]
+    fn flux3_outlier_detection_uses_globally_unique_ids_and_routes_only_outliers_to_exact() {
+        use std::collections::BTreeSet;
+        use strassen::adapter::{AttentionBackend, AttentionPolicy};
+        use strassen::exec::{OpKind, OperandQuant};
+
+        // 1. All 43 block IDs across the 4 streams are strictly unique (0..43, zero collisions).
+        let full_cfg = Flux3KleinConfig::distilled();
+        let mut seen = BTreeSet::new();
+        for stream in KleinBlockStream::ALL {
+            for i in 0..stream.num_blocks(&full_cfg) {
+                let id = stream.global_block_id(&full_cfg, i);
+                assert!(seen.insert(id), "collision on global block ID {id} for {stream:?}[{i}]");
+            }
+        }
+        assert_eq!(seen.len(), 3 * full_cfg.num_mode_blocks + full_cfg.num_single_blocks);
+        assert_eq!(KleinBlockStream::ImageCond.global_block_id(&full_cfg, 1), 6);
+        assert_eq!(KleinBlockStream::Single.global_block_id(&full_cfg, 23), 38);
+
+        // 2. Outlier detector checks BOTH `norm_q` AND `norm_k` across all 4 streams:
+        //    spike `mode_blocks.image_cond.1.attn.norm_q.weight` (crest ~3.5) and
+        //    `single_transformer_blocks.23.attn.norm_k.weight` (crest ~3.6).
+        let mut spiked_q = vec![1.0_f32; 128];
+        spiked_q[0] = 3.8; // crest = 3.8 / sqrt((127 + 14.44)/128) ~= 3.61 >= 3.0
+        let mut spiked_k = vec![1.0_f32; 128];
+        spiked_k[7] = 4.0;
+        let flat = vec![1.0_f32; 128];
+        let detected = detect_flux3_outlier_blocks(
+            |key| match key {
+                "mode_blocks.image_cond.1.attn.norm_q.weight" => Some(spiked_q.clone()),
+                "single_transformer_blocks.23.attn.norm_k.weight" => Some(spiked_k.clone()),
+                _ => Some(flat.clone()),
+            },
+            &full_cfg,
+        );
+        assert_eq!(detected, vec![6, 38]);
+
+        // 3. Under `Int8Mma`, ONLY global outlier blocks (`ImageCond[1] = 3`, `Single[1] = 7`)
+        //    must get Exact attention while non-outliers (including local index `1` on `Image` &
+        //    `Text`, proving zero cross-stream collision!) stay on `Int8Mma`.
+        let tiny_cfg = Flux3KleinConfig {
+            dim: 256, num_heads: 2, head_dim: 128, mlp_ratio: 1.0,
+            in_channels: 128, cond_in_channels: 128, out_channels: 128,
+            joint_attention_dim: 256, timestep_channels: 256,
+            num_mode_blocks: 2, num_single_blocks: 2, eps: 1e-6,
+            rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map: false,
+        };
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&tiny_cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            r.insert_shaped("model", &t.key, shape, WeightEncoding::Bf16).unwrap();
+        }
+        let int8_pol = AttentionPolicy::auto()
+            .with_backend(AttentionBackend::Int8Mma)
+            .with_min_seq_len(0);
+        let outliers = vec![
+            KleinBlockStream::ImageCond.global_block_id(&tiny_cfg, 1), // 3
+            KleinBlockStream::Single.global_block_id(&tiny_cfg, 1),    // 7
+        ];
+        assert_eq!(outliers, vec![3, 7]);
+        let attention = DenseAttention::from_policy(int8_pol).with_outlier_layers(outliers);
+
+        let half_hd = tiny_cfg.head_dim / 2;
+        let descs = vec![
+            ("latent", TensorDesc::contiguous(vec![128, tiny_cfg.in_channels], DType::Bf16)),
+            ("text_embeds", TensorDesc::contiguous(vec![128, tiny_cfg.joint_attention_dim], DType::Bf16)),
+            ("t_sin", TensorDesc::contiguous(vec![1, tiny_cfg.timestep_channels], DType::Bf16)),
+            ("t_zero_sin", TensorDesc::contiguous(vec![1, tiny_cfg.timestep_channels], DType::Bf16)),
+            ("cos_joint", TensorDesc::contiguous(vec![384, half_hd], DType::F32)),
+            ("sin_joint", TensorDesc::contiguous(vec![384, half_hd], DType::F32)),
+            ("ref_latents", TensorDesc::contiguous(vec![128, tiny_cfg.cond_in_channels], DType::F32)),
+        ];
+        let g = Ops::record(&descs, &r, |ops, v| {
+            flux3_klein_forward(ops, &tiny_cfg, v[0], v[1], v[2], v[3], v[4], v[5], None, Some(v[6]), &attention)
+        })
+        .unwrap();
+
+        let mut attn_exact_flags: Vec<(String, bool)> = Vec::new();
+        for node in &g.nodes {
+            if matches!(node.op, OpKind::Attention(_)) {
+                let allows_int8 = node.precision.allowed_operand_quant.contains(OperandQuant::Int8);
+                attn_exact_flags.push((node.name.clone(), !allows_int8));
+            }
+        }
+        assert_eq!(attn_exact_flags.len(), 8);
+        for (name, is_exact) in &attn_exact_flags {
+            let should_be_exact = name.starts_with("mode_blocks.image_cond.1.")
+                || name.starts_with("single_transformer_blocks.1.");
+            assert_eq!(
+                *is_exact, should_be_exact,
+                "attention node {name}: expected exact={should_be_exact}, got exact={is_exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn flux3_klein_f32_qk_norm_weights_bind_cleanly_on_sm89_and_sm120() {
+        let cfg = Flux3KleinConfig {
+            dim: 256, num_heads: 2, head_dim: 128, mlp_ratio: 1.0,
+            in_channels: 128, cond_in_channels: 128, out_channels: 128,
+            joint_attention_dim: 256, timestep_channels: 256,
+            num_mode_blocks: 1, num_single_blocks: 1, eps: 1e-6,
+            rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map: true,
+        };
+        let manifest = derive_manifest_from_author_forward(&cfg).unwrap();
+        let mut r = MemoryWeightResolver::new();
+        for t in &manifest.weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.key.ends_with(".norm_q.weight") || t.key.ends_with(".norm_k.weight") {
+                WeightEncoding::F32
+            } else if t.quantizable {
+                WeightEncoding::Int8
+            } else {
+                WeightEncoding::Bf16
+            };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let g = record_manifest_graph(&cfg, &r).unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(1 << 20)).unwrap();
+            let plan = ladder.plans().unwrap()[0];
+            bind_cuda_plan(&g, plan).expect("F32 norm_q/norm_k FLUX.3 Klein binds cleanly");
+            let qk_kernels: Vec<&str> = plan
+                .arena
+                .kernel_choices
+                .iter()
+                .filter(|c| c.kernel_id.starts_with("qk_norm_rope"))
+                .map(|c| c.kernel_id.as_str())
+                .collect();
+            assert_eq!(qk_kernels.len(), 4);
+            assert!(
+                qk_kernels.iter().all(|&k| k == "qk_norm_rope_bf16_w_f32"),
+                "expected qk_norm_rope_bf16_w_f32 on {target}, got {qk_kernels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_quantizable_block_linear_excludes_modulations_norm_out_and_context_embedder() {
+        use crate::config::is_quantizable_block_linear;
+        // Excluded sensitive high-dynamic-range heads (`cr-668`).
+        for key in [
+            "early_stream_modulations.image.linear.weight",
+            "early_stream_modulations.image_cond.linear.weight",
+            "early_stream_modulations.txt.linear.weight",
+            "single_stream_modulations.image.linear.weight",
+            "single_stream_modulations.txt.linear.weight",
+            "norm_out.linear.weight",
+            "context_embedder.weight",
+            "single_transformer_blocks.23.attn.norm_q.weight",
+            "mode_blocks.image_cond.1.attn.norm_k.weight",
+        ] {
+            assert!(!is_quantizable_block_linear(key), "{key} must NOT be quantizable");
+        }
+        // Regular block linears remain quantizable.
+        for key in [
+            "mode_blocks.image.0.attn.to_q.weight",
+            "mode_blocks.image_cond.1.attn.to_out.0.weight",
+            "txt_mode_blocks.0.ff.linear_in.weight",
+            "single_transformer_blocks.23.ff.linear_out.weight",
+        ] {
+            assert!(is_quantizable_block_linear(key), "{key} must remain quantizable");
+        }
     }
 }

@@ -22,7 +22,9 @@ use strassen_media::edit_frame::{
     plan_unpadded_overlap_placement, prepare_unpadded_overlap_rgba8,
 };
 use strassen_media::edit_preserve::SourceImage;
-use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
+use strassen_media::image::{
+    composite_channel_over_white, composite_rgba8_over_white, f32_chw_to_rgba_u8,
+};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 
 use crate::ctx::InvocationEnv;
@@ -559,6 +561,67 @@ pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
     )?)
 }
 
+/// Convert RGB8 (`3`) or straight RGBA8 (`4`) directly to planar `[dst_channels, H, W]` IEEE FP32
+/// little-endian bytes in `[-1, 1]` (full FP32 precision for `AutoencoderKLFlux2`, `cr-668`).
+pub fn rgb_or_rgba_bytes_to_planar_f32_neg1_pos1(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    require_dims("rgb_or_rgba_bytes_to_planar_f32_neg1_pos1", width, height)?;
+    if !matches!(src_channels, 3 | 4) || !matches!(dst_channels, 3 | 4) {
+        return Err(ModelError::InvalidInput(format!(
+            "planar F32 expects channels in {{3, 4}}, got {src_channels} -> {dst_channels}"
+        )));
+    }
+    let hw = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ModelError::InvalidInput("planar F32 pixel overflow".into()))?;
+    let expected_in = hw
+        .checked_mul(src_channels)
+        .ok_or_else(|| ModelError::InvalidInput("planar F32 input byte overflow".into()))?;
+    let out_bytes = hw
+        .checked_mul(dst_channels)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| ModelError::InvalidInput("planar F32 output byte overflow".into()))?;
+    if pixels.len() != expected_in {
+        return Err(ModelError::InvalidInput(format!(
+            "planar F32 {width}x{height}x{src_channels} expects {expected_in} bytes, got {}",
+            pixels.len()
+        )));
+    }
+    let (mut out, plane) = (vec![0u8; out_bytes], hw * 4);
+    let to_f32 = |b: u8| (f32::from(b) / 127.5 - 1.0).to_le_bytes();
+    let one = 1.0_f32.to_le_bytes();
+    for i in 0..hw {
+        let p = &pixels[i * src_channels..i * src_channels + src_channels];
+        let (r, g, b) = if src_channels == 4 && dst_channels == 3 {
+            (
+                composite_channel_over_white(p[0], p[3]),
+                composite_channel_over_white(p[1], p[3]),
+                composite_channel_over_white(p[2], p[3]),
+            )
+        } else {
+            (p[0], p[1], p[2])
+        };
+        let o = i * 4;
+        out[o..o + 4].copy_from_slice(&to_f32(r));
+        out[plane + o..plane + o + 4].copy_from_slice(&to_f32(g));
+        out[2 * plane + o..2 * plane + o + 4].copy_from_slice(&to_f32(b));
+        if dst_channels == 4 {
+            let a_bytes = if src_channels == 4 {
+                to_f32(p[3])
+            } else {
+                one
+            };
+            out[3 * plane + o..3 * plane + o + 4].copy_from_slice(&a_bytes);
+        }
+    }
+    Ok(out)
+}
+
 /// Convert planar `[channels, H, W]` (`channels` in `{3, 4}`) FP32 in `[-1, 1]` to RGBA8.
 pub fn planar_f32_neg1_pos1_to_rgba8(
     planar: &[f32],
@@ -629,6 +692,31 @@ pub fn bytes_to_vae_bf16_nchw(
         strassen::prelude::TensorDesc::new(
             vec![1, dst_channels, h as usize, w as usize],
             DType::Bf16,
+            strassen::Layout::Nchw,
+        ),
+        bytes,
+    )
+}
+
+/// Pack RGB8 (`src_channels = 3`) or RGBA8 (`src_channels = 4`) pixel bytes into a
+/// `[1, dst_channels, H, W]` IEEE FP32 NCHW [`strassen::prelude::HostTensor`] normalized to `[-1, 1]`.
+pub fn bytes_to_vae_f32_nchw(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    w: u32,
+    h: u32,
+    op: &str,
+) -> strassen::prelude::Result<strassen::prelude::HostTensor> {
+    let bytes = rgb_or_rgba_bytes_to_planar_f32_neg1_pos1(pixels, src_channels, dst_channels, w, h)
+        .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+            op: op.to_owned(),
+            detail: e.to_string(),
+        })?;
+    strassen::prelude::HostTensor::from_raw(
+        strassen::prelude::TensorDesc::new(
+            vec![1, dst_channels, h as usize, w as usize],
+            DType::F32,
             strassen::Layout::Nchw,
         ),
         bytes,
@@ -1231,7 +1319,24 @@ where
 /// host tensors (plus optional white-composited RGB8 `Media::Image` handles for VLM encoders).
 pub async fn prepare_staged_image_references<FE, FS>(
     req: &mut strassen::prelude::Request<'_>, layout: &ImageDitResolvedLayout,
-    policy: ImageRefPrepPolicy<'_>, mut cond_dims_for_edit: FE, mut prep_standard: FS,
+    policy: ImageRefPrepPolicy<'_>, cond_dims_for_edit: FE, prep_standard: FS,
+) -> strassen::prelude::Result<PreparedImageReferences>
+where
+    FE: FnMut(&ResolvedImageRef, (u32, u32)) -> strassen::prelude::Result<(u32, u32)>,
+    FS: FnMut(&[u8], (u32, u32), &ResolvedImageRef) -> strassen::prelude::Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)>,
+{
+    prepare_staged_image_references_with_dtype(
+        req, layout, policy, DType::Bf16, cond_dims_for_edit, prep_standard,
+    )
+    .await
+}
+
+/// Open, edit-frame/prep, and pack all staged image references in `layout` into NCHW VAE
+/// host tensors in `vae_dtype` (`DType::Bf16` or `DType::F32`), plus optional white-composited
+/// RGB8 `Media::Image` handles for VLM encoders.
+pub async fn prepare_staged_image_references_with_dtype<FE, FS>(
+    req: &mut strassen::prelude::Request<'_>, layout: &ImageDitResolvedLayout,
+    policy: ImageRefPrepPolicy<'_>, vae_dtype: DType, mut cond_dims_for_edit: FE, mut prep_standard: FS,
 ) -> strassen::prelude::Result<PreparedImageReferences>
 where
     FE: FnMut(&ResolvedImageRef, (u32, u32)) -> strassen::prelude::Result<(u32, u32)>,
@@ -1283,7 +1388,17 @@ where
                 detail: e.to_string(),
             })?,
         );
-        vae_inputs.push(bytes_to_vae_bf16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?);
+        let ht = match vae_dtype {
+            DType::F32 => bytes_to_vae_f32_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?,
+            DType::Bf16 => bytes_to_vae_bf16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?,
+            other => {
+                return Err(strassen::prelude::AuthorError::InvalidOp {
+                    op: vae_op,
+                    detail: format!("unsupported VAE reference input dtype {other}"),
+                });
+            }
+        };
+        vae_inputs.push(ht);
         grids.push((grid_h, grid_w));
     }
     Ok(PreparedImageReferences {
