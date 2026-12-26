@@ -21,19 +21,20 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, resize_unpadded_overlap_rgb8, resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
+use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
 use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
     BoundaryWirePolicy, ModelError, ResolvedImageRef, Result as ModelResult, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
-    should_apply_in_place_edit_snapback, stage_image_references,
+    TypedPrepareCtx, WeightSlots, image_dit_package, readback_tensor_bf16_bytes,
+    resolve_prepared_or, should_apply_in_place_edit_snapback, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::mount_h3_vae_on_store;
-use crate::image_h3::pack_h3_image_condition_and_target_latents_with_prune;
+use crate::image_h3::pack_h3_image_condition_and_target_latents_with_pruning;
 use crate::p_h3_image::{
     PH3_IMAGE_AUDIO_DIM, PH3_IMAGE_DEFAULT_MEGAPIXELS, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
     PH3_IMAGE_DUMMY_AUDIO_ROWS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_NOISE_AUG,
@@ -380,6 +381,7 @@ async fn run_ph3_entrypoint<'r>(
         !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
+    let white_margin_cfg = WhiteMarginPruneConfig::for_profile(profile);
     let kv_policy = H3ImageKvPolicy::for_profile(profile, steps_per_img);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-4B text encoding, TextConnector, token_refiner,
@@ -520,12 +522,7 @@ async fn run_ph3_entrypoint<'r>(
             req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
         )
         .await?;
-        let raw_host = req.readback(&hidden).await?;
-        let raw_bf16 = if raw_host.dtype() == DType::Bf16 {
-            raw_host.bytes().to_vec()
-        } else {
-            HostTensor::from_f32_as(&raw_host.to_f32()?, raw_host.shape().to_vec(), DType::Bf16)?.bytes().to_vec()
-        };
+        let raw_bf16 = readback_tensor_bf16_bytes(req, &hidden).await?;
         let projected_f32 = meta
             .connector
             .forward_concat_bf16(req, PH3_TEXT_CONNECTOR_SLOT, &raw_bf16, seq_len)
@@ -569,22 +566,11 @@ async fn run_ph3_entrypoint<'r>(
             None => None,
         };
         let target_init = upscale_init.as_deref().unwrap_or(&draws.target_noise);
-        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
-        if prune_cfg.is_some() {
-            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_grids.iter()) {
-                ref_rgb_guides.push(
-                    SpatialRgbGuide::from_rgb8(
-                        rgb,
-                        *vw as usize,
-                        *vh as usize,
-                        (lh / 2) as usize,
-                        (lw / 2) as usize,
-                    )
-                    .map_err(|e| invalid_op("p_h3_image::rgb_guide", e))?,
-                );
-            }
-        }
-        let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
+        let need_rgb_guides = prune_cfg.is_some() || white_margin_cfg.is_some();
+        let ref_rgb_guides = build_rgb8_spatial_guides(
+            need_rgb_guides, &ref_vae_resized, &ref_grids, 2, None, "p_h3_image::rgb_guide",
+        )?;
+        let packed_latents = pack_h3_image_condition_and_target_latents_with_pruning(
             &ref_slices,
             &ref_noise_slices,
             target_init,
@@ -592,25 +578,28 @@ async fn run_ph3_entrypoint<'r>(
             target_lat_w,
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
+            white_margin_cfg.as_ref(),
+            need_rgb_guides.then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
         )
-        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
-            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
-                / packed_latents.spatial_stats.tokens_before as f64;
+        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
+        for log in &packed_latents.white_margin_pruned {
             tracing::info!(
-                refs_compressed = packed_latents.spatial_stats.refs_compressed,
-                tokens_before = packed_latents.spatial_stats.tokens_before,
-                tokens_after = packed_latents.spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = packed_latents.spatial_stats.full_res_tokens,
-                pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !ref_rgb_guides.is_empty(),
-                "p-h3-image spatial reference token compression complete"
+                ref_idx = log.ref_idx,
+                kept = log.kept_tokens,
+                total = log.total_tokens,
+                dropped = log.dropped_tokens,
+                dropped_pct = format_args!("{:.1}", log.dropped_pct()),
+                "white-margin prune: ref #{} kept {}/{} tokens ({:.1}% dropped)",
+                log.ref_idx,
+                log.kept_tokens,
+                log.total_tokens,
+                log.dropped_pct()
             );
         }
+        log_spatial_prune_stats(
+            "p-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
+        );
         let (cond_rows_f32, target_rows_f32, cond_rows, ref_compressed_coords) = (
             packed_latents.cond_rows,
             packed_latents.target_rows,

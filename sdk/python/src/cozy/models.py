@@ -1102,6 +1102,9 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     aspect_ratio: str | None
     negative_prompt: str | None
     edit_mode: str | None
+    duration_s: float | None
+    generate_audio: bool | None
+    hear_source_audio: bool | None
     checkpoint: str | None
     loras: Sequence[str]
     inferable_params: Sequence[JsonValue]

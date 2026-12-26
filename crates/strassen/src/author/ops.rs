@@ -454,6 +454,26 @@ impl DenseAttention {
         Self(policy)
     }
 
+    /// Return a copy of this attention selection with additional layer indices protected at
+    /// lossless 16-bit precision whenever attention was resolved automatically (i.e. not
+    /// explicitly pinned by the caller via `--attention-backend`).
+    pub fn with_outlier_layers(mut self, layers: impl IntoIterator<Item = usize>) -> Self {
+        if !self.0.explicit_backend {
+            for layer in layers {
+                if !self.0.outlier_layers.contains(&layer) {
+                    self.0.outlier_layers.push(layer);
+                }
+            }
+        }
+        self
+    }
+
+    /// Returns `true` if `layer` is currently protected as a 16-bit lossless outlier layer.
+    #[inline]
+    pub fn is_outlier_layer(&self, layer: usize) -> bool {
+        self.0.outlier_layers.contains(&layer)
+    }
+
     fn resolve_params<'g>(
         &self,
         ops: &Ops<'g>,

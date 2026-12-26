@@ -1396,6 +1396,9 @@ impl NodeScheduler {
         rx.recv().unwrap_or_default()
     }
 
+    /// Returns once it has taken in what the workers said before now, or as it ends.
+    pub(crate) fn caught_up(&self) { drop(self.short_of_ram()); }
+
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
     /// incremented worker incarnations (used after Strassen/sidecar hot-swap or self-healing).
     pub(crate) fn retire_idle_workers(&self) {

@@ -526,6 +526,9 @@ pub mod ops {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            duration_s: input.duration_s.filter(|d| d.is_finite() && *d > 0.0),
+            generate_audio: input.generate_audio,
+            hear_source_audio: input.hear_source_audio,
         };
 
         // 1. Cap every attached reference image at 1024 px long edge on CPU (0 GPU lease!).
@@ -684,7 +687,7 @@ pub mod ops {
             }
             payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
             payload.insert("thinking".into(), Value::Bool(false));
-            payload.insert("max_tokens".into(), json!(1024));
+            payload.insert("max_tokens".into(), json!(2048));
             payload.insert("temperature".into(), json!(0.35));
             payload.insert("top_p".into(), json!(0.9));
             payload.insert("top_k".into(), json!(40));
@@ -1239,5 +1242,60 @@ mod tests {
             serde_json::from_value(ok_locked.expect("official locked succeeds")).unwrap();
         assert_eq!(out_locked.prompt, "A sweeping panoramic neon skyline.");
         assert!(out_locked.params.is_empty());
+    }
+
+    #[test]
+    fn enhance_qwen4_uses_2048_max_tokens_forwards_duration_and_audio_flags_and_blocks_hallucinated_dialogue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "A woman walks steadily down a rain-slicked alley.",
+            "target_model": "minimax-h3/generate",
+            "duration_s": 15.0,
+            "generate_audio": true,
+            "hear_source_audio": false
+        });
+
+        let (ok, calls) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [
+                    "integrated_multimodal_description: [Shot 1] One continuous unbroken single take with zero camera cuts or scene transitions. The woman remains silent with lips closed as she walks down the rain-slicked alley.\n\noverall_soundscape: No dialogue, speech, or human vocalizations; only steady rain and soft footsteps.\n\nnon_diegetic_music: N/A"
+                ],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("valid silent 15s rewrite succeeds")).unwrap();
+        assert!(out.prompt.contains("One continuous unbroken single take"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].payload["payload"]["max_tokens"], json!(2048));
+        let sent_user_json: Value = serde_json::from_str(
+            calls[0].payload["payload"]["prompt"]
+                .as_str()
+                .expect("user JSON prompt"),
+        )
+        .expect("parse canonical JSON forwarded to Qwen-4");
+        assert_eq!(sent_user_json["duration_s"], json!(15.0));
+        assert_eq!(sent_user_json["generate_audio"], json!(true));
+        assert_eq!(sent_user_json["hear_source_audio"], json!(false));
+
+        // Hallucinated `<d>` / `(S1)` on a non-speech prompt must fail validation loudly.
+        let (bad_dialogue, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [
+                    "integrated_multimodal_description: [Shot 1] The woman (S1) says <d>[English] What a storm.</d>\n\noverall_soundscape: Rain.\n\nnon_diegetic_music: N/A"
+                ],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            bad_dialogue.is_err(),
+            "enhancer must reject hallucinated <d>/(S1) when user did not request speech"
+        );
     }
 }

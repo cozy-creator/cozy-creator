@@ -480,8 +480,10 @@ pub struct H3ReferenceMemoKey {
 /// Bounded host-RAM LRU cache of normalized MiniMax-H3 visual condition latents (0 bytes VRAM).
 pub type H3ReferenceMemo = HostLatentMemo<H3ReferenceMemoKey, [usize; 5]>;
 
-/// Preload block `norm1`/`norm2` weights and align tiny 1D non-BF16 norm/bias vectors inside
-/// `transformer_blocks.*` / `token_refiner.*` to `BF16` on an already-mounted DiT slot.
+/// Preload block `norm1`/`norm2` weights, align tiny 1D non-BF16 norm/bias vectors inside
+/// `transformer_blocks.*` / `token_refiner.*` to `BF16`, and preserve/promote `time_embedder.*`
+/// in `F32` on `Full`-modulation checkpoints (`cr-669`, matching upstream `transformer_minimax_h3.py`)
+/// on an already-mounted DiT slot.
 pub fn align_h3_dit_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -489,6 +491,12 @@ pub fn align_h3_dit_on_store(
     comp_name: &str,
 ) -> Result<()> {
     align_checkpoint_tensors_on_store(store, slot, ck, comp_name, |meta| {
+        if meta.key.starts_with("time_embedder.")
+            && matches!(meta.body, tensorfs::format::Body::Data(_))
+        {
+            return (meta.dtype != tensorfs::format::Dtype::F32)
+                .then_some(tensorfs::format::Dtype::F32);
+        }
         let is_block_norm = meta.shape.len() == 1
             && meta.key.starts_with("transformer_blocks.")
             && (meta.key.ends_with(".norm1.weight") || meta.key.ends_with(".norm2.weight"));

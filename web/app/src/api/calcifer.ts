@@ -2889,7 +2889,11 @@ no_room?: NoRoom | null,
 /**
  * None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
  */
-no_machine?: NoMachine | null, };
+no_machine?: NoMachine | null,
+/**
+ * It waits for rewrites: its own prompt's, or those of others it goes with.
+ */
+rewriting: boolean, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
