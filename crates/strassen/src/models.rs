@@ -23,6 +23,9 @@ pub struct DenoiseGeometry {
     /// sizes above.
     #[serde(default)]
     pub sequence_tokens: Option<(u32, u32)>,
+    /// Whether its attention computes in 8 bits, which keeps copies of Q, K and V beside them.
+    #[serde(default)]
+    pub quantized_attention: bool,
 }
 
 impl DenoiseGeometry {
@@ -43,6 +46,7 @@ impl DenoiseGeometry {
             text_tokens,
             reference_tokens,
             sequence_tokens: None,
+            quantized_attention: false,
         }
     }
 
@@ -56,6 +60,7 @@ impl DenoiseGeometry {
             text_tokens: 512,
             reference_tokens: 0,
             sequence_tokens: None,
+            quantized_attention: false,
         }
     }
 
@@ -69,6 +74,7 @@ impl DenoiseGeometry {
             text_tokens: 128,
             reference_tokens: 0,
             sequence_tokens: None,
+            quantized_attention: false,
         }
     }
 
@@ -108,6 +114,11 @@ impl DenoiseGeometry {
 
     pub const fn with_sequence_tokens(mut self, fewest: u32, most: u32) -> Self {
         self.sequence_tokens = Some((fewest, most));
+        self
+    }
+
+    pub const fn with_quantized_attention(mut self, quantized_attention: bool) -> Self {
+        self.quantized_attention = quantized_attention;
         self
     }
 

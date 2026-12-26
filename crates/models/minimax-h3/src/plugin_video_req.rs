@@ -2041,8 +2041,19 @@ impl MinimaxH3PreparedRequest {
                 r.step_rows().ok(),
             ),
         };
+        let backend = match self {
+            Self::Standard(r) => r.attention_backend,
+            Self::Upscale(r) => r.attention_backend,
+            Self::Orbit(_) => None,
+        };
+        let quantized = backend.map_or(
+            !matches!(self.default_profile(), InferenceProfile::Exact | InferenceProfile::Quality),
+            AttentionBackend::is_quantized,
+        );
         match rows.map(|(fewest, most)| (u32::try_from(fewest), u32::try_from(most))) {
-            Some((Ok(fewest), Ok(most))) => geometry.with_sequence_tokens(fewest, most),
+            Some((Ok(fewest), Ok(most))) => {
+                geometry.with_sequence_tokens(fewest, most).with_quantized_attention(quantized)
+            }
             _ => geometry,
         }
     }
@@ -2142,9 +2153,14 @@ mod tests {
             req.profile = profile;
             assert_eq!(tokens(&req), laid_out);
         }
-        // `full` keeps at least 35 % of a clip, however little moves in it.
+        let in_8_bits = |req: &MinimaxH3Request| {
+            MinimaxH3PreparedRequest::Standard(Box::new(req.clone())).denoise_geometry().quantized_attention
+        };
+        assert!(in_8_bits(&req));
+        // `full` keeps at least 35 % of a clip, however little moves in it, and computes attention in 16 bits.
         req.profile = InferenceProfile::Quality;
         assert_eq!(range(&req), (laid_out - 12 * clip_rows + 924, laid_out));
+        assert!(!in_8_bits(&req));
         req.profile = InferenceProfile::Fast;
 
         // Beside the clip's own rows cr-595 measured 38,228: the same but for the prompt's words.

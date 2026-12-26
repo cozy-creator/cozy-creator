@@ -146,17 +146,23 @@ pub fn estimate_invoke_activation_working_set(
             |(fewest, most)| (fewest.into(), most.into()),
         );
         let h = (hidden_dim as u64).max(256);
-        // Bytes for each token and unit of width, with the MLP whole and cut. MiniMax H3, the only model that states its
-        // tokens, takes 124 KB a token at 5,376 (measured, cr-590), and 69 with its MLP cut, which attention needs
-        // (calculated, cr-621). With several cards the buffers to exchange them come on top: Q, K, V and O by heads, and
-        // packed without a card's own share, in BF16 and at H3's attention width of 4/3 (`UlyssesRankWorkspace`). That's
-        // 86 KB a token on two cards (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors
-        // `[tokens of the card, h]`, and a quarter of that.
+        // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
+        // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
+        // Cut, attention needs the most: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V,
+        // together 90 (measured, cr-619). With several cards the buffers to exchange them come on top: Q, K, V and the
+        // result by heads, and packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards
+        // (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors `[tokens of the card, h]`, and a
+        // quarter of that.
         let cards = ranks.max(1) as u64;
-        let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(3 * cards) } else { 0 };
-        let (whole, cut) = if g.sequence_tokens.is_some() { (23 + exchange, 13 + exchange) } else { (16, 4) };
+        let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(cards) } else { 0 };
+        let (whole, cut) = match (g.sequence_tokens, g.quantized_attention) {
+            (None, _) => (48, 12),
+            (Some(_), false) => (69 + exchange, 38 + exchange),
+            (Some(_), true) => (69 + exchange, 50 + exchange),
+        };
         let bytes = |tokens: u64, each: u64| {
-            vmm_align_saturating(tokens.div_ceil(cards).max(1).saturating_mul(h).saturating_mul(each)).max(min_page)
+            let tokens = tokens.div_ceil(cards).max(1);
+            vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3)).max(min_page)
         };
         (bytes(most, whole), bytes(fewest, cut))
     } else {
@@ -1559,13 +1565,13 @@ mod tests {
         let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
         // 15 s with a clip as long doesn't fit in 10 GiB, though it would by the video's size.
         let sized = strassen::DenoiseGeometry::video(1344, 768, 362);
-        let video = |tokens| sized.with_sequence_tokens(tokens, tokens);
+        let video = |tokens| sized.with_sequence_tokens(tokens, tokens).with_quantized_attention(true);
         assert!(admit(10, sized).is_ok());
         assert!(refused(admit(10, video(233_174))));
         // An upscale to 2160p computes one window at a time, and that does fit.
         let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
         assert!(refused(admit(12, upscale)));
-        assert!(admit(12, upscale.with_sequence_tokens(133_200, 133_200)).is_ok());
+        assert!(admit(12, upscale.with_sequence_tokens(97_920, 97_920).with_quantized_attention(true)).is_ok());
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
         let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
@@ -1582,13 +1588,17 @@ mod tests {
             assert!(held + page >= exchanged, "{cards} cards: {held} for {exchanged}");
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
         }
-        // 5 s runs at 6 GiB, and 15 s doesn't. With a clip as long 5 s does if the clip can be thinned enough: what the
-        // others are asked for then holds all of it.
+        // On an RTX 4090 the least plan for 5 s with a clip as long took 7,040 MiB beside its weights. It ran at 8 GiB and
+        // couldn't at 6 (cr-619).
+        let least = estimate_invoke_activation_working_set(Some(video(81_162)), 5376, 0, 1).1;
+        assert!((6900 * MIB..=7040 * MIB).contains(&least), "{} MiB", least / MIB);
+        assert!(admit(8, video(81_162)).is_ok());
+        assert!(refused(admit(6, video(81_162))));
         assert!(admit(6, video(37_838)).is_ok());
-        assert!(refused(admit(6, video(109_190))));
-        assert!(refused(admit(6, video(81_182))));
+        // Attention in 16 bits needs less. A clip counts as thinned out as it can be, but others make room for all of it.
         let thinned = admit(6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
+        assert!(thinned.min_activation_bytes < 3800 * MIB);
     }
 
     #[test]
