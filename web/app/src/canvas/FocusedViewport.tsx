@@ -165,6 +165,9 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             const lookOnItsWay = activeLook
               ? Boolean(lookPending.length || (onItsWay && !takingOf(view).length) || (onItsWay && watch && watch.number === undefined))
               : onItsWay
+            // One on its way is its number too, as the rail has it: what it's doing, its render's row says.
+            const pending = activeLook ? lookPending : takingOf(view)
+            const coming = (pending.find((take) => take.id === watch?.id) ?? pending[0])?.number
             const statusText = writing
               ? activeDraft
                 ? `v${activeDraft.number} · Draft`
@@ -175,8 +178,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
                 ? `v${failedTake.number} · Failed`
                 : version !== undefined
                   ? `v${version}`
-                  : lookOnItsWay
-                    ? "Rendering"
+                  : coming !== undefined
+                    ? `v${coming}`
                     : null
             const labelText = activeLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
             return labelText ? (
