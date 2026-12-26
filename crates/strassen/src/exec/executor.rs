@@ -134,6 +134,11 @@ impl ExecError {
         self
     }
 
+    /// Whether RAM was short, not the card.
+    pub(crate) fn lacks_ram(&self) -> bool {
+        self.out_of_memory().is_some_and(|full| full.short.memory == Memory::Ram)
+    }
+
     fn short_mut(&mut self) -> Option<&mut Shortage> {
         match self {
             Self::OutOfMemory { short, .. } | Self::OutOfPinnedRam { short, .. } | Self::LadderExhausted { short, .. } => Some(short),
@@ -1514,9 +1519,11 @@ impl OomStepDownRunner {
                 freed
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
+            // Each smaller plan sends more of what travels to RAM.
+            let no_ram_to_travel = !graph.travels.is_empty() && outcome.as_ref().is_err_and(ExecError::lacks_ram);
             // A smaller plan begins with the weights that are there: most of them are its own too. All of them
             // leave only before the smallest gives up.
-            if last_try && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
+            if last_try && !no_ram_to_travel && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
                 let lacked = err.to_string();
                 backend.drain_and_release_ephemeral();
                 outcome = attempt_releasing(backend, attempt, release);
@@ -1576,9 +1583,10 @@ impl OomStepDownRunner {
                 // How much smaller a plan has to be isn't known: each further try goes further down.
                 _ => ladder.last().min(rung + attempts.len()),
             };
-            let ends = self.first_plan_only || next <= rung;
+            let keeps_weights = self.first_plan_only || no_ram_to_travel;
+            let ends = keeps_weights || next <= rung;
             let short = backend.measured(short);
-            if ends && !self.first_plan_only {
+            if ends && !keeps_weights {
                 backend.drain_and_release_ephemeral();
             } else {
                 backend.drain_ephemeral_keep_pinned();
