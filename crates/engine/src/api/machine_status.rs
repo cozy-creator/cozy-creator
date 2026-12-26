@@ -300,23 +300,22 @@ fn files_memory(service: &crate::service::Service) -> Option<u64> {
 }
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
-    let store = identity.store.clone();
     let identity_limit = identity.gpus.iter()
         .find_map(|g| crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes))
         .unwrap_or(0);
-    blocking(runs, move |runs| held_by(runs, &store, actor, identity_limit)).await
+    blocking(runs, move |runs| held_by(runs, actor, identity_limit)).await
 }
 
 /// Everybody's Status waits for no project's folder; a project's own request may ask its own.
-pub(crate) fn held_by(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
-    let read = || read_held(runs, store, actor, identity_limit);
+pub(crate) fn held_by(runs: &Arc<Runs>, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
+    let read = || read_held(runs, actor, identity_limit);
     match crate::private_io::current() {
         None => crate::private_journal::for_all(read),
         Some(_) => read(),
     }
 }
 
-fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
+fn read_held(runs: &Arc<Runs>, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
     let service = &runs.service;
     let machine = service.publisher().map(|publisher| publisher.machine().clone());
     let reader = crate::runs::actor_id(actor);
@@ -338,7 +337,7 @@ fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, id
             runs: Vec::new(),
             environments: Vec::new(),
             warm: Vec::new(),
-            models: crate::held_models::listing(store, machine.as_ref()),
+            models: crate::held_models::listing(&service.engine.store, machine.as_ref()),
             memory: runs.memory(),
             lost: runs.lost(),
             out: runs.out_of_service(),
@@ -395,7 +394,7 @@ fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, id
         runs: runs.live(actor)?,
         environments: runs.environments(actor)?,
         warm: runs.warm(actor)?,
-        models: crate::held_models::listing(store, machine.as_ref()),
+        models: crate::held_models::listing(&service.engine.store, machine.as_ref()),
         memory: runs.memory(),
         lost: runs.lost(),
         out: runs.out_of_service(),

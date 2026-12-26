@@ -663,17 +663,16 @@ mod tests {
         runs.service.engine.fail_unstarted(&ended, "failed", "it ended").unwrap();
         let waits = accept(&runs, "waits", "", Some(&one));
         let held = std::fs::read(one.view_root.join(LOCAL_PRIVATE_MARKER)).unwrap();
-        let store = dir.path().join("store");
         std::thread::scope(|threads| {
             let silent = crate::execution::tests::Silent::at(&one.view_root);
             let reading = threads.spawn(|| runs.service.engine.get(&ended).unwrap().state);
             let waiting = silent.looked();
             let status = || {
                 let (tell, told) = std::sync::mpsc::channel();
-                let (runs, store) = (&runs, &store);
+                let runs = &runs;
                 threads.spawn(move || {
                     let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
-                    tell.send(crate::api::machine_status::held_by(runs, store, actor, 0).map(|held| held.queue.len()))
+                    tell.send(crate::api::machine_status::held_by(runs, actor, 0).map(|held| held.queue.len()))
                 });
                 told.recv_timeout(std::time::Duration::from_secs(10)).ok().map(Result::unwrap)
             };
@@ -732,7 +731,7 @@ mod tests {
             })
         });
         let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
-        let status = crate::api::machine_status::held_by(&runs, &dir.path().join("store"), actor, 0).map(|held| held.queue.len());
+        let status = crate::api::machine_status::held_by(&runs, actor, 0).map(|held| held.queue.len());
         assert!(status.is_ok(), "{:?}", status.err().map(|why| (why.code.clone(), why.message.clone())));
     }
 

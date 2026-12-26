@@ -531,22 +531,21 @@ impl PromptFor<'_> {
             .media
             .iter()
             .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
-        // The official one's own checkpoint is sent by name too: its machine would find the same, and a quote reads it here.
+        // The official one's checkpoint is sent by its name, and by the part of it that's read, chosen or not: its machine would find
+        // the same, and a quote reads it here.
         let (checkpoint_override, official_checkpoint, loras_override, official_label) =
             if mode == EnhancerMode::Official
                 && let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(self.package, self.interface, self.entrypoint)
             {
-                let ckpt_ov = cfg
-                    .slots_for(has_images)
-                    .iter()
-                    .find_map(|leaf| slot_override_ref(self.made, leaf));
+                let slots = || cfg.slots_for(has_images).iter().filter_map(|leaf| self.callable.models.iter().find(|slot| slot.param.eq_ignore_ascii_case(leaf)));
+                let of = |checkpoint: &str, slot: &::api::interface::Slot| ::api::model_ref::with_components(checkpoint, &slot.components);
+                let ckpt_ov = slots().find_map(|slot| Some(of(&slot_override_ref(self.made, &slot.param)?, slot)));
                 let label = if cfg.label.trim().is_empty() {
                     "Official".to_owned()
                 } else {
                     cfg.label.clone()
                 };
-                let slots = cfg.slots_for(has_images).iter().filter_map(|leaf| self.callable.models.iter().find(|slot| slot.param.eq_ignore_ascii_case(leaf)));
-                let own = slots.filter_map(checkpoint_of).next();
+                let own = slots().find_map(|slot| Some(of(slot.default.as_deref().map(str::trim).filter(|model| !model.is_empty())?, slot)));
                 (ckpt_ov, own, Vec::new(), Some(label))
             } else {
                 (None, None, Vec::new(), None)
@@ -1300,12 +1299,6 @@ pub(crate) fn typed_words(typed: &Map<String, Value>, sent: &Map<String, Value>)
         .filter(|&(field, words)| words != words_in(sent, field))
         .map(|(field, words)| (field.clone(), words.to_owned()))
         .collect()
-}
-
-/// What `slot` loads by itself, with the components read of it where that's not all of it.
-fn checkpoint_of(slot: &::api::interface::Slot) -> Option<String> {
-    let model = slot.default.as_deref().map(str::trim).filter(|model| !model.is_empty())?;
-    Some(::api::model_ref::with_components(model, &slot.components))
 }
 
 fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<String> {
