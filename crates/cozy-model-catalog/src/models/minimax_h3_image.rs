@@ -40,6 +40,21 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         ..SlotSpec::EMPTY
     },
     SlotSpec {
+        name: "vae",
+        kind: SlotKind::Vae,
+        required: false,
+        default_ref: None,
+        class: Some("H3ImageDecoder"),
+        components: &["vae_decoder"],
+        component_use: &[
+            ("decode", &["vae_decoder"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        label: Some("VAE decoder"),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
         name: "vae_encoder",
         kind: SlotKind::Checkpoint,
         required: false,
@@ -127,10 +142,6 @@ const H3_IMAGE_DIT_INCLUDE: &[&str] = &[
     "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight",
     "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight",
     "transformer.context_embedder.weight",
-    "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight",
-    "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight",
-    "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight",
-    "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight",
 ];
 
 const fn h3_image_pe_recipe(
@@ -156,7 +167,7 @@ const fn h3_image_dit_recipe(
         name, lane, export, fingerprint, calibrate: None, model_class: "H3Image",
         component_use: &[("decode", &["vae_decoder"]), ("denoise", &["transformer"])],
         plan: QuantizePlanSpec {
-            kind: "quantization", encoding: "int8.convrot", components: &["transformer", "vae_decoder"],
+            kind: "quantization", encoding: "int8.convrot", components: &["transformer"],
             include: H3_IMAGE_DIT_INCLUDE, exclude: &[], encodings,
             output_precision: Some("preserve"), hook: None,
         },

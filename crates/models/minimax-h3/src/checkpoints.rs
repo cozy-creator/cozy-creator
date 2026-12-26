@@ -525,11 +525,57 @@ pub fn mount_h3_dit_on_store(
     align_h3_dit_on_store(store, slot, &ck, comp_name)
 }
 
+/// Returns `true` for MiniMax-H3 ViT decoder residual-stream, LayerScale, normalization, and
+/// boundary projection tensors that MUST stay in `F32` (never downcast to `BF16`/`F16`) to
+/// prevent BF16 ULP crushing of tiny (`~0.003`) LayerScale updates and 7-bit RGB output banding
+/// (`cr-666`, matching HF Diffusers `AutoencoderKLMiniMaxH3Image` & SGLang).
+fn is_h3_vit_decoder_f32_tensor(key: &str) -> bool {
+    if key.starts_with("post_quant_conv.") {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("decoder.") else {
+        return false;
+    };
+    matches!(
+        rest,
+        "proj_in.weight"
+            | "proj_in.bias"
+            | "register_tokens"
+            | "norm_out.weight"
+            | "norm_out.bias"
+            | "proj_out.weight"
+            | "proj_out.bias"
+    ) || rest.ends_with(".scale1")
+        || rest.ends_with(".scale2")
+        || rest.ends_with(".norm1.weight")
+        || rest.ends_with(".norm1.bias")
+        || rest.ends_with(".norm2.weight")
+        || rest.ends_with(".norm2.bias")
+        || rest.ends_with(".norm_out.weight")
+        || rest.ends_with(".norm_out.bias")
+        || rest.ends_with(".proj_in.weight")
+        || rest.ends_with(".proj_in.bias")
+        || rest.ends_with(".proj_out.weight")
+        || rest.ends_with(".proj_out.bias")
+}
+
+fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
+    key.starts_with("decoder.")
+        && (key.ends_with(".norm_q.weight")
+            || key.ends_with(".norm_q.bias")
+            || key.ends_with(".norm_k.weight")
+            || key.ends_with(".norm_k.bias"))
+}
+
 /// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component verbatim
 /// into [`strassen::author::CheckpointWeightStore`] without bulk host-side conversion, returning
-/// the native activation [`strassen::DType`] matching its stored weights and aligning only tiny
-/// (`<= 262_144` elements, e.g. 1D norm/bias or `1x1` `post_quant_conv`) mismatched tensors via a
-/// single batched parallel `read_targets_host` call.
+/// the native activation [`strassen::DType`] matching its stored ViT/CNN block weights:
+/// - Preserves (and promotes when needed) ViT decoder residual-stream LayerScale (`scale1`/`scale2`),
+///   normalization (`norm1`/`norm2`/`norm_out`), and boundary projection (`post_quant_conv`,
+///   `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never downcasting `F32` norms or
+///   LayerScales to `BF16`/`F16`, `cr-666`).
+/// - Aligns only tiny (`<= 262_144` elements) mismatched block biases and encoder tensors via a
+///   single batched parallel `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -571,14 +617,15 @@ pub fn mount_h3_vae_on_store(
         } else {
             comp.tensors
                 .iter()
-                .find(|t| {
-                    matches!(
-                        t.key.as_str(),
-                        "decoder.transformer_blocks.0.attn.to_q.weight"
-                            | "decoder.proj_in.weight"
-                            | "post_quant_conv.weight"
-                    )
+                .find(|t| t.key == "decoder.transformer_blocks.0.attn.to_q.weight")
+                .or_else(|| {
+                    comp.tensors.iter().find(|t| {
+                        t.key.starts_with("decoder.transformer_blocks.")
+                            && t.key.ends_with(".attn.to_q.weight")
+                    })
                 })
+                .or_else(|| comp.tensors.iter().find(|t| t.key == "decoder.proj_in.weight"))
+                .or_else(|| comp.tensors.iter().find(|t| t.key == "post_quant_conv.weight"))
                 .or_else(|| {
                     comp.tensors
                         .iter()
@@ -598,16 +645,38 @@ pub fn mount_h3_vae_on_store(
         _ => tensorfs::format::Dtype::BF16,
     };
     align_checkpoint_tensors_on_store(store, slot, &ck, comp_name, |meta| {
-        if (is_decoder_slot && meta.key.starts_with("encoder."))
-            || (is_encoder_slot && meta.key.starts_with("decoder."))
+        if (is_decoder_slot
+            && (meta.key.starts_with("encoder.") || meta.key.starts_with("quant_conv.")))
+            || (is_encoder_slot
+                && (meta.key.starts_with("decoder.") || meta.key.starts_with("post_quant_conv.")))
         {
             return None;
         }
+        if !is_encoder_slot {
+            if is_h3_vit_decoder_f32_tensor(&meta.key) {
+                let paired_encoded = meta.key.strip_suffix(".bias").is_some_and(|stem| {
+                    comp.tensors.iter().any(|t| {
+                        t.key.strip_suffix(".weight") == Some(stem)
+                            && !matches!(t.body, tensorfs::format::Body::Data(_))
+                    })
+                });
+                let desired_tfs = if paired_encoded {
+                    want_tfs.clone()
+                } else {
+                    tensorfs::format::Dtype::F32
+                };
+                return (meta.dtype != desired_tfs).then_some(desired_tfs);
+            }
+            if is_h3_vit_decoder_qk_norm_tensor(&meta.key)
+                && meta.dtype == tensorfs::format::Dtype::F32
+            {
+                return None;
+            }
+        }
         let numel: u64 = meta.shape.iter().copied().product();
         // If this is a `.bias` paired with a large plain `.weight` whose stored dtype differs from
-        // `want_tfs` (e.g., `decoder.proj_out.weight` in native F16 while ViT blocks are INT8/BF16),
-        // `linear_auto_cast` dispatches in the weight's native dtype — so the bias MUST match the
-        // weight's dtype rather than `want_tfs`.
+        // `want_tfs` (e.g., native F16 dense weights alongside quantized/BF16 blocks), keep the
+        // bias aligned with the paired weight's native dtype rather than `want_tfs`.
         let desired_tfs = if let Some(stem) = meta.key.strip_suffix(".bias")
             && let Some(w_meta) = comp
                 .tensors
@@ -625,4 +694,148 @@ pub fn mount_h3_vae_on_store(
         (meta.dtype != desired_tfs).then_some(desired_tfs)
     })?;
     Ok(native)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use strassen::author::{CheckpointWeightStore, WeightResolver};
+    use strassen::exec::WeightEncoding;
+    use tensorfs::format::{
+        Body, COZY_ARCH_MINIMAX_H3_VIDEO_VAE, ClassRef, Component, ComponentV2, Config, Dtype,
+        GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, SLAB_ALIGN,
+        Tensor as TfsTensor,
+    };
+
+    use super::*;
+
+    fn encode_f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn encode_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter()
+            .flat_map(|v| {
+                let bits = v.to_bits();
+                let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                ((round >> 16) as u16).to_le_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mount_h3_vae_on_store_preserves_f32_decoder_residual_and_boundary_tensors() {
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+
+        let scale_exact = [0.003_f32, -0.003, 0.0015, 0.0045];
+        let specs: Vec<(&str, Dtype, Vec<u64>, Vec<u8>)> = vec![
+            // Alphabetically before `decoder.transformer_blocks.*` to also verify `native` probing.
+            ("decoder.norm_out.bias", Dtype::F32, vec![4], encode_f32_bytes(&[0.0; 4])),
+            ("decoder.norm_out.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+            ("decoder.proj_in.bias", Dtype::BF16, vec![4], encode_bf16_bytes(&[0.0; 4])),
+            ("decoder.proj_in.weight", Dtype::BF16, vec![4, 2], encode_bf16_bytes(&[0.5; 8])),
+            ("decoder.proj_out.bias", Dtype::BF16, vec![12], encode_bf16_bytes(&[0.0; 12])),
+            ("decoder.proj_out.weight", Dtype::BF16, vec![12, 4], encode_bf16_bytes(&[0.25; 48])),
+            ("decoder.register_tokens", Dtype::BF16, vec![1, 1, 4], encode_bf16_bytes(&[0.0; 4])),
+            ("decoder.transformer_blocks.0.attn.to_q.bias", Dtype::F32, vec![4], encode_f32_bytes(&[0.0; 4])),
+            ("decoder.transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![4, 4], encode_bf16_bytes(&[0.1; 16])),
+            ("decoder.transformer_blocks.0.norm1.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+            ("decoder.transformer_blocks.0.norm2.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+            ("decoder.transformer_blocks.0.scale1", Dtype::F32, vec![4], encode_f32_bytes(&scale_exact)),
+            ("decoder.transformer_blocks.0.scale2", Dtype::F32, vec![4], encode_f32_bytes(&scale_exact)),
+            ("post_quant_conv.bias", Dtype::BF16, vec![2], encode_bf16_bytes(&[0.0; 2])),
+            ("post_quant_conv.weight", Dtype::BF16, vec![2, 2, 1, 1], encode_bf16_bytes(&[1.0; 4])),
+            ("encoder.down_blocks.0.resnets.0.conv1.weight", Dtype::BF16, vec![4, 4, 1, 1, 1], encode_bf16_bytes(&[0.1; 16])),
+            ("encoder.down_blocks.0.resnets.0.norm1.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+        ];
+
+        let mut blob = Vec::new();
+        let mut tensors = Vec::with_capacity(specs.len());
+        for (key, dtype, shape, bytes) in specs {
+            let aligned_off = blob.len().next_multiple_of(256);
+            blob.resize(aligned_off, 0);
+            let offset = blob.len() as u64;
+            let length = bytes.len() as u64;
+            blob.extend_from_slice(&bytes);
+            tensors.push(TfsTensor {
+                key: key.to_owned(),
+                dtype,
+                shape,
+                body: Body::Data(Location { chunk: 0, offset, length }),
+            });
+        }
+        let aligned_len = (blob.len() as u64).max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
+        blob.resize(aligned_len as usize, 0);
+        let obj = tfs.put_bytes(&blob).unwrap();
+        let num_tensors = tensors.len();
+        let comp = ComponentV2 {
+            component: Component {
+                name: "vae".into(),
+                class: ClassRef::new("test", "1", "vae"),
+                config: Config::default(),
+                tensors,
+                assets: BTreeMap::new(),
+                ..Default::default()
+            },
+            arch: COZY_ARCH_MINIMAX_H3_VIDEO_VAE.into(),
+            groups: BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: obj.length },
+            )]),
+            tensor_groups: vec![GROUP_PINNED_SHARED; num_tensors],
+        };
+        let header = Header::new_v2(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let href = tfs.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(tfs.checkpoint_by_digest(&href.sha256).unwrap());
+
+        let ws = CheckpointWeightStore::new();
+        let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae").unwrap();
+        assert_eq!(dec_dt, strassen::DType::Bf16);
+
+        for f32_key in [
+            "decoder.transformer_blocks.0.scale1",
+            "decoder.transformer_blocks.0.scale2",
+            "decoder.transformer_blocks.0.norm1.weight",
+            "decoder.transformer_blocks.0.norm2.weight",
+            "decoder.norm_out.weight",
+            "decoder.norm_out.bias",
+            "decoder.proj_in.weight",
+            "decoder.proj_in.bias",
+            "decoder.proj_out.weight",
+            "decoder.proj_out.bias",
+            "decoder.register_tokens",
+            "post_quant_conv.weight",
+            "post_quant_conv.bias",
+        ] {
+            let meta = ws.resolve("vae_decoder", f32_key).unwrap();
+            assert_eq!(
+                meta.encoding,
+                WeightEncoding::F32,
+                "{f32_key} must stay F32 on decoder slot, got {:?}",
+                meta.encoding
+            );
+        }
+        // LayerScale values must survive bit-for-bit in F32 (never BF16-rounded).
+        let read_s1 = ws.read_f32("vae_decoder", "decoder.transformer_blocks.0.scale1").unwrap();
+        assert_eq!(read_s1, scale_exact);
+        // Attention block weights and biases stay BF16 for Tensor Core GEMMs.
+        assert_eq!(
+            ws.resolve("vae_decoder", "decoder.transformer_blocks.0.attn.to_q.weight").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
+        assert_eq!(
+            ws.resolve("vae_decoder", "decoder.transformer_blocks.0.attn.to_q.bias").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
+
+        // Encoder slot must keep GroupNorm weights aligned to native BF16 (CUDA GroupNorm is half-only).
+        let enc_dt = mount_h3_vae_on_store(&ws, "vae_encoder", ck, "vae").unwrap();
+        assert_eq!(enc_dt, strassen::DType::Bf16);
+        assert_eq!(
+            ws.resolve("vae_encoder", "encoder.down_blocks.0.resnets.0.norm1.weight").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
+    }
 }

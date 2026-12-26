@@ -727,4 +727,46 @@ mod tests {
             assert_eq!(caps.concurrency, ConcurrencyMode::Exclusive, "{flagship}/quantize must be exclusive");
         }
     }
+
+    #[test]
+    fn minimax_h3_image_recipes_preserve_vae_decoder_and_expose_optional_vae_slot() {
+        let spec = &models::minimax_h3_image::SPEC;
+        for lane in ["int8", "nvfp4"] {
+            let recipe = spec
+                .recipes
+                .iter()
+                .find(|r| r.lane == lane)
+                .unwrap_or_else(|| panic!("missing minimax-h3-image `{lane}` recipe"));
+            assert_eq!(
+                recipe.plan.components,
+                &["transformer"],
+                "minimax-h3-image `{lane}` recipe must not quantize `vae_decoder` (cr-666)"
+            );
+            assert!(
+                recipe
+                    .plan
+                    .include
+                    .iter()
+                    .all(|pat| !pat.starts_with("vae_decoder.")),
+                "minimax-h3-image `{lane}` recipe must exclude `vae_decoder.*` patterns"
+            );
+        }
+
+        let generate = spec.entrypoint("generate").expect("generate entrypoint");
+        let slots = generate.slots.expect("minimax-h3-image/generate slots");
+        let vae = slots
+            .iter()
+            .find(|s| s.name == "vae")
+            .expect("minimax-h3-image/generate must expose optional companion `vae` slot");
+        assert!(!vae.required, "companion `vae` slot must be optional");
+        assert_eq!(vae.default_ref, None, "companion `vae` slot must have no forced default_ref");
+        assert_eq!(vae.components, &["vae_decoder"]);
+
+        let primary_slots: Vec<&str> = slots
+            .iter()
+            .filter(|s| s.required && s.primary == Some(true))
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(primary_slots, vec!["model"]);
+    }
 }

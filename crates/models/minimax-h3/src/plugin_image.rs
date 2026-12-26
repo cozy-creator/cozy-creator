@@ -724,7 +724,11 @@ fn mount_h3_image_vae_and_meta(
 ) -> ModelResult<()> {
     let primary_ck = weights.require_checkpoint("transformer")?;
     let ResolvedH3ImageVae { encoder, decoder_checkpoint: dec_ck, decoder_component: dec_comp_name } =
-        resolve_h3_image_vae_components(primary_ck, weights.checkpoint("vae"), weights.checkpoint_by_leaf("vae_encoder"))?;
+        resolve_h3_image_vae_components(
+            primary_ck,
+            weights.checkpoint("vae").or_else(|| weights.checkpoint_by_leaf("vae")),
+            weights.checkpoint_by_leaf("vae_encoder"),
+        )?;
 
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
     let mut cfg = MinimaxH3ImageConfig::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -789,7 +793,7 @@ fn h3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
     weights.checkpoint("transformer").map(|primary_ck| {
         match resolve_h3_image_vae_components(
             primary_ck,
-            weights.checkpoint("vae"),
+            weights.checkpoint("vae").or_else(|| weights.checkpoint_by_leaf("vae")),
             weights.checkpoint_by_leaf("vae_encoder"),
         ) {
             Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => {
