@@ -759,7 +759,7 @@ pub(super) fn plan_analyzed_range(
         let Some(in_d) = graph.value_desc(node_gn.inputs[0]) else {
             continue;
         };
-        if !matches!(in_d.dtype, DType::Bf16 | DType::Fp16) {
+        if !matches!(in_d.dtype, DType::Bf16 | DType::Fp16 | DType::F32) {
             continue;
         }
         let gn_out = node_gn.outputs[0];

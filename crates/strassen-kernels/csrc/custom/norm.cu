@@ -788,6 +788,36 @@ STRASSEN_EXPORT int group_norm_f16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int group_norm_f32(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* out,
+    int batch,
+    int channels,
+    int64_t hw,
+    int groups,
+    float eps,
+    int apply_silu,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || hw <= 0 || groups <= 0 || (channels % groups) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>(batch * groups);
+    group_norm_kernel<float><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const float*>(x),
+        static_cast<const float*>(weight),
+        static_cast<const float*>(bias),
+        static_cast<float*>(out),
+        channels,
+        hw,
+        groups,
+        eps,
+        apply_silu);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int layer_norm_bf16(
     const void* x,
     const void* weight,

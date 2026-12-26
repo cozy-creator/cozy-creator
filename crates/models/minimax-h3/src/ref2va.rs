@@ -519,6 +519,35 @@ pub fn trim_stereo_audio_latent_ticks(
     trimmed
 }
 
+/// Keep the **trailing** `target_ticks` per stereo channel (`[2 * src_ticks, a_channels]` ->
+/// `[2 * target_ticks, a_channels]`), used after encoding a 5 s causal audio lead-in so the
+/// AudioVAE Transformer `pre_block` enters a pickup/retake seam with warm context (`cr-669`).
+pub fn slice_trailing_stereo_audio_latent_ticks(
+    rows: Vec<f32>,
+    a_channels: usize,
+    target_ticks: usize,
+) -> Vec<f32> {
+    let stereo_channels = H3_AUDIO_CHANNELS as usize;
+    if a_channels == 0 || stereo_channels == 0 {
+        return rows;
+    }
+    let stereo_stride = stereo_channels * a_channels;
+    if !rows.len().is_multiple_of(stereo_stride) {
+        return rows;
+    }
+    let src_ticks = rows.len() / stereo_stride;
+    if src_ticks <= target_ticks {
+        return rows;
+    }
+    let skip_ticks = src_ticks - target_ticks;
+    let mut sliced = Vec::with_capacity(stereo_channels * target_ticks * a_channels);
+    for ch in 0..stereo_channels {
+        let start = (ch * src_ticks + skip_ticks) * a_channels;
+        sliced.extend_from_slice(&rows[start..start + target_ticks * a_channels]);
+    }
+    sliced
+}
+
 impl Ref2VaPackedPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn build(

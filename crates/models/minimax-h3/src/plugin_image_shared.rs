@@ -200,6 +200,8 @@ pub(crate) async fn resolve_adaln_source(
     if let Some(src) = static_src {
         return Ok(src.clone());
     }
+    // `PrecomputedAdalnTables::compute_on_request` runs `sinusoid -> linear_1 -> silu -> linear_2 -> silu`
+    // in F32 and casts `temb` to `DType::Bf16` strictly after the final `silu` (`cr-669`).
     let pre = PrecomputedAdalnTables::compute_on_request(req, "model", dit_cfg, req_t, req_pairs, DType::Bf16).await?;
     Ok(H3AdalnSource::Precomputed(pre))
 }
