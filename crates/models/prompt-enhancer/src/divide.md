@@ -10,12 +10,13 @@ You get JSON: `description`, the person's own words; `segments`, the time each s
   Use the names of the description; where it gives none, name them by what they are, such as "the baker". What somebody does, takes up or puts down belongs in the segments.
 - `place_where_it_begins`: the setting around the first moment of the shot, its colours and materials. Whatever is only reached or seen later, such as a stall further on, a door or the end of the street, is not named here at all, because the video model would show it from the start. It belongs in the segment that reaches it, described there with its colours. If the place itself is in `never_describe`, write only its name.
 - `light`: time of day, weather, direction and colour of the light. It does not change unless the description says so.
-- `camera`: height, distance, lens, and its manner of keeping them in the picture. One camera for the whole shot, and every segment is told of it, also one in which nobody moves any more. So say only what the camera does, never what anybody else does: not "as she walks toward it", not "until he sits down", not "throughout the 60 seconds". Say it for both cases: "keeps her in a medium shot from the front at chest height; it moves back only while she comes closer, and rests when she rests".
+- `camera_position`: only where the camera is and what it's like: height, distance, side, lens, handheld or on a tripod. One camera for the whole shot. How it moves is in the segments, as it changes there; so no "following", "tracking", "moving with" or "dolly" here.
 - `sound`: what is heard all the time, without music.
 - `music`: the music, only if the description asks for it; otherwise empty.
 
 `segments` has one entry for each time you were given, in the same order:
 - `happens`: what is seen and heard to happen in this segment, in order, in the present tense, as much as fits its seconds: one main action, at most two. After the first segment, begin with where everybody is and how they stand, sit, lie or move, exactly as the last `ends` left them: "Still sitting on the wall, the young woman …". Whoever has come to rest stays so unless the description says otherwise. Call everybody by the name from `people` and do not describe their looks again.
+- `camera_moves`: in one short sentence, what the camera does in this segment: "The camera moves back in front of her as she walks." or, where everybody has come to rest, "The camera rests on her."
 - `ends`: in one short sentence, where everybody is, what they are doing and holding at its last moment. The next segment begins exactly there.
 
 Rules:
@@ -27,5 +28,5 @@ Rules:
 - At a segment's last moment somebody is moving calmly or holding still, never in the middle of a jump, a turn or a hand-over.
 - Copy spoken lines word for word in quotation marks and say who speaks. Add none. Writing that can be read, such as the name on a boat, also stands in quotation marks, where it is seen.
 - Each segment has a clock of its own that starts at 0. If the description names a time, put that moment into the segment whose `start_s` and `end_s` it lies between, and say in words when it comes there, such as "near the end". Never write a time of the whole shot.
-- Say nothing about the camera, the light or the place in `happens` unless it changes there.
+- Say nothing about the camera in `happens`, and nothing about the light or the place unless it changes there.
 - Whoever or whatever is in `never_describe`: the video model has the picture. You have not seen it, so you do not know their age, hair, clothes or shoes. Never write a word about these, neither in `people` nor in a segment (no "her coat", no "his boots", no "tucks her hair back"). Only what the description itself says is allowed.
