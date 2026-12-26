@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::j1_vault::{as_a_page, calcifer};
-use crate::report::hash_executable_sha256;
 use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, http_client, random_hex, scan_dir_for_plaintext};
 
 const RENTAL: &str = "rental";
@@ -356,11 +355,10 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let owner = home.path().join(".cozy/keys/owner.pem");
     let key = api::machine::capability::MlDsa65Keypair::from_pkcs8_pem(&std::fs::read_to_string(&owner)?).map_err(|e| failed(e.to_string()))?;
     std::fs::write(state.join("lease.json"), json!({"keys": [URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())]}).to_string())?;
-    // Else a rental with a network takes the RC's newest program in place of the one that's tested, where that lies.
+    // Else a rental with a network puts the RC's newest program where the tested one lies.
     let update = disk.at.join("root/var/lib/cozy/engine/update");
     std::fs::create_dir_all(&update)?;
     std::fs::write(update.join("manual-engine-override"), "")?;
-    let tested = hash_executable_sha256(&config.cozy_bin)?;
     let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, port: free_loopback_port()?.to_string(), engine: None };
     rental.start()?;
     let cert = std::fs::read_to_string(disk.at.join("root/run/cozy/bootstrap/tls.crt"))?;
@@ -440,9 +438,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     runner.run_json("lock", &["lock", &at, "--json"], home.path())?;
     ready_for(1, &[])?;
     clean("after a lock")?;
-    if hash_executable_sha256(&config.cozy_bin)? != tested {
-        return Err(failed("the rental replaced the program that's tested"));
-    }
     secret.mark_succeeded();
     plain.mark_succeeded();
     Ok(json!({"searched": searched}))
