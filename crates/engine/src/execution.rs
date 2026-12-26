@@ -1613,6 +1613,26 @@ impl Engine {
         Ok(crate::ephemeral::Part::File(crate::storage::file(&store, object)?))
     }
 
+    /// Gives a run object that is a plain file of its store a second name, `dest`. False for one kept in any other way.
+    pub(crate) fn link_run_part(&self, run: &str, object: &tensorfs::format::ObjectRef, dest: &Path) -> io::Result<bool> {
+        let scope = self.private_storage(run)?;
+        if scope.as_ref().is_some_and(|scope| !scope.ordinary)
+            || self.backend.sealed_vault.is_some()
+            || !matches!(self.open_run_part(Some(run), object)?, crate::ephemeral::Part::File(_))
+        {
+            return Ok(false);
+        }
+        let store = match &scope {
+            Some(scope) => crate::private_io::store(scope)?,
+            None => self.run_store().clone(),
+        };
+        std::fs::hard_link(store.path(object).map_err(crate::storage::io_error)?, dest)?;
+        if !store.flushes() {
+            platform::durable::ordered(&std::fs::File::open(dest)?)?;
+        }
+        Ok(true)
+    }
+
     /// Opens an opaque client-sealed `CZVB1` blob (`Cozy-Sealed: czvb1`) directly as raw bytes.
     pub(crate) fn open_client_sealed_part(
         &self,
@@ -5565,7 +5585,11 @@ pub(crate) mod tests {
 
     /// Project `project` open in the folder `at`, at its `generation`.
     fn project_open(project: &str, at: &Path, generation: u64) -> api::machine::LocalPrivateStorage {
-        let storage = api::machine::LocalPrivateStorage { project_id: project.to_owned(), generation, view_root: at.to_owned(), ordinary: true };
+        project_open_as(project, at, generation, true)
+    }
+
+    fn project_open_as(project: &str, at: &Path, generation: u64, ordinary: bool) -> api::machine::LocalPrivateStorage {
+        let storage = api::machine::LocalPrivateStorage { project_id: project.to_owned(), generation, view_root: at.to_owned(), ordinary };
         let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: format!("{generation:064x}") };
         fs::write(at.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
         crate::private_io::register(&storage, &marker.token, "actor").unwrap();
@@ -5639,6 +5663,27 @@ pub(crate) mod tests {
         let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
         fs::create_dir(base.join("was")).unwrap();
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
+    }
+
+    /// cr-571: a result of an ordinary project is one file with two names, the store's and the project's. Any other is read instead.
+    #[test]
+    fn a_result_is_linked_into_an_ordinary_project_and_read_into_any_other() {
+        let made = b"what the run makes".as_slice();
+        let object = tensorfs::format::ObjectRef { sha256: tensorfs::sha256::hex(&tensorfs::sha256::digest(made)), length: made.len() as u64 };
+        for ordinary in [true, false] {
+            let (_dir, engine, project, at, _) = a_project_to_move();
+            let storage = project_open_as(&project, &at, 1, ordinary);
+            let run = goes_in(&engine, "run", &storage);
+            crate::products::retain(&engine, "actor", &run, "owner", &mut &made[..], &object).unwrap();
+            let file = at.join("result.linked");
+            assert_eq!(engine.link_run_part(&run, &object, &file).unwrap(), ordinary);
+            assert_eq!(fs::read(&file).ok().as_deref(), ordinary.then_some(made));
+            #[cfg(unix)]
+            if ordinary {
+                assert_eq!(std::os::unix::fs::MetadataExt::nlink(&fs::metadata(&file).unwrap()), 2);
+            }
+            ends(&engine, &run);
+        }
     }
 
     /// What fails for a project is in the machine's log by its kind, and never where the project is; what fails for a run of none,

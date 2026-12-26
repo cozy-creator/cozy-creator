@@ -2006,6 +2006,16 @@ impl InProcessMachine {
         .await
     }
 
+    /// Gives the output `digest` a second name, `dest`, instead of a copy. False when it can't have one: then `read_output` has it.
+    pub async fn link_output(&self, target: &OutputTarget, digest: &str, dest: &Path) -> Result<bool, InProcessError> {
+        let (target, digest, dest, actor) = (target.clone(), digest.to_owned(), dest.to_owned(), self.actor);
+        self.scoped(move |live| async move {
+            let index = (target.index > 0).then_some(target.index);
+            Ok(blocking(&live.runs, move |runs| runs.link_output(actor, &target.run, &target.output, index, &digest, &dest)).await?)
+        })
+        .await
+    }
+
     /// Reads `[range.0, range.1)` (or the whole output when `range.1 <= range.0`) of an output
     /// at revision `rev` (0 = newest).
     pub async fn read_output(
