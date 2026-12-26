@@ -216,12 +216,6 @@ fn stands_in(said: &str, written: &str) -> bool {
     !said.is_empty() && written.match_indices(&said).any(|(at, _)| whole(at))
 }
 
-/// Whether a number of `said` is `value`, where it has any in digits: "5 second" isn't 15.
-fn agrees(said: &str, value: f64) -> bool {
-    let mut numbers = said.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|part| part.trim_matches('.').parse::<f64>().ok()).peekable();
-    numbers.peek().is_none() || numbers.any(|number| number == value)
-}
-
 /// What a person asked a call for, as far as it decides what may be set without their words.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Written {
@@ -239,7 +233,7 @@ impl InferableParamSpec {
         let value = sanitize_param_value(value, self)?;
         let megapixels = self.name == "megapixels";
         // A poster's megapixels are nobody's words, a length is.
-        let names_it = megapixels || value.as_f64().is_none_or(|value| agrees(said, value));
+        let names_it = megapixels || value.as_f64().is_none_or(|value| self.agrees(said, value));
         if stands_in(said, &written.prompt) && names_it {
             return Some(Chosen { value, said: said.trim().to_owned() });
         }
@@ -255,6 +249,14 @@ impl InferableParamSpec {
             }
         }
         Some(Chosen { value, said: String::new() })
+    }
+
+    /// Whether a number of `said` is `value`, where it has any in digits: "5 second" isn't 15, and "60 seconds" is the most there is.
+    fn agrees(&self, said: &str, value: f64) -> bool {
+        let digits = said.split(|c: char| !c.is_ascii_digit() && c != '.');
+        let mut numbers = digits.filter_map(|part| part.trim_matches('.').parse::<f64>().ok()).peekable();
+        let within = |number: f64| number.max(self.min.unwrap_or(number)).min(self.max.unwrap_or(f64::INFINITY));
+        numbers.peek().is_none() || numbers.any(|number| within(number) == value)
     }
 
     /// The JSON schema of its value.
@@ -899,6 +901,7 @@ mod tests {
         assert_eq!(settle(&length, json!(5), "", shot), None);
         assert_eq!(settle(&length, json!(5), "5 seconds", "5 seconds of rain").unwrap().1, "5 seconds");
         assert_eq!(settle(&length, json!(60), "60 seconds", "60 seconds of rain"), None);
+        assert_eq!(settle(&length, json!(15), "60 seconds", "60 seconds of rain").unwrap().0, json!(15.0), "the longest it makes");
 
         for (package, function) in [("qwen-image-2", "image"), ("flux.3-klein", "image"), ("flux.3-klein", "generate"), ("p-h3-image", "generate")] {
             let size = spec(package, function, "megapixels");
