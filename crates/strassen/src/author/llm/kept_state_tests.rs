@@ -1593,7 +1593,11 @@ fn a_chat_that_grows_keeps_its_plan() {
 
 /// So long that a short answer needs more room, which `model` doesn't end before.
 fn nearly_full<'r>(model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
-    let mut prompts = (3..29).map(|k| (0..250).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
+    nearly_full_of(256, model, req)
+}
+
+fn nearly_full_of<'r>(room: u32, model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
+    let mut prompts = (3..29).map(|k| (0..room - 6).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
     let goes_on = |ids: &Vec<u32>| {
         let mut s = req.session("m");
         say(model, req, &mut s, ids, 13, DraftPolicy::Off).unwrap().stop == StopReason::MaxTokens
@@ -1643,15 +1647,18 @@ fn an_answer_goes_on_while_its_state_grows() {
 #[test]
 fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
     everywhere(|host, model| {
-        let ids = with_request(host, |req| nearly_full(model, req));
+        // On a card only what takes more than 1 MiB has pages of its own, and can grow.
+        let room = if host.is_cuda_host() { 12_288 } else { 256 };
+        let ids = with_request(host, |req| nearly_full_of(room, model, req));
+        let start = ids.len() - 50;
         for draft in [DraftPolicy::Off, DraftPolicy::Force(3)] {
             host.session_mut().clear_llm_prefix_cache();
-            save(host, model, &ids[..200]);
+            save(host, model, &ids[..start]);
             let before = saved_bytes(host.session_mut());
             let want = with_request(host, |req| ask(model, req, &ids, 13, DraftPolicy::Off, false).tokens);
             let answer = |host: &mut SessionRequestHost<'_>| {
                 let got = with_request(host, |req| ask(model, req, &ids, 13, draft, true));
-                assert_eq!((got.tokens, got.usage.cached >= 200), (want.clone(), true), "{draft:?}");
+                assert_eq!((got.tokens, got.usage.cached as usize >= start), (want.clone(), true), "{draft:?}");
             };
             answer(host);
             let after = saved_bytes(host.session_mut());
