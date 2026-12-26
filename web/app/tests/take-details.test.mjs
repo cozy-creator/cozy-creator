@@ -72,6 +72,7 @@ const {
   resolveTakeDetailsUiState,
 } = await import("../src/canvas/TakeDetails.tsx")
 const { takeNow } = await import("../src/canvas/TakeProgress.tsx")
+const { stageParts } = await import("../src/panels/runs/words.ts")
 
 const TOOLS = new Map([
   [
@@ -116,6 +117,11 @@ describe("a take on its way says what it's doing (cr-586)", () => {
 
   it("shows a loop's steps as rendering", () => {
     assert.deepEqual(now("denoising", 2, 8), { phase: "Rendering", share: 0.25 })
+  })
+
+  it("says that it's paused, and how far it had got (cl-1707)", () => {
+    assert.deepEqual(now("paused", 4, 8), { phase: "Paused", share: 0.5 })
+    assert.deepEqual(stageParts({ stage: "paused", completed: 4, total: 8, bytes_done: 0, bytes_total: 0 }), { words: "Paused,", count: "step 4 of 8" })
   })
 })
 

@@ -26,7 +26,7 @@ use crate::{
     scheduler::{
         leases::{WorkerLeaseOwner, WorkerLeaseTable},
         shell::{
-            GangExecOutcome, GangGrant, GangInvokePayload, JobAction, JobMeta, NodeScheduler,
+            GangExecOutcome, GangGrant, GangInvokePayload, JobAction, JobMeta, NodeScheduler, Resume,
             SchedulerReleaseOutcome, SpawnedWorker, WorkerSpawner,
         },
         types::{FreeMemory, GpuDeviceInfo, GpuStatusOverlay, JobSpec, PairwiseTopology, Priority, Tick},
@@ -5064,19 +5064,25 @@ impl Pool {
             ) {
                 Ok(PermanentGangStep::Done(out)) => return Ok(out),
                 Ok(PermanentGangStep::Paused(resume_rx)) => {
-                    match resume_rx.recv() {
-                        Ok(Ok(next_grant)) => {
+                    let mut resumed = resume_rx.recv();
+                    if matches!(resumed, Ok(Resume::Waits)) {
+                        let _ = engine.observe_pause(id, true);
+                        resumed = resume_rx.recv();
+                        let _ = engine.observe_pause(id, false);
+                    }
+                    match resumed {
+                        Ok(Resume::Goes(Ok(next_grant))) => {
                             grant = next_grant;
                             continue;
                         }
-                        Ok(Err(reason)) => {
+                        Ok(Resume::Goes(Err(reason))) => {
                             if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) {
                                 engine.finish(id, Outcome::Canceled)?;
                                 return Ok(None);
                             }
                             return Err(io::Error::other(format!("paused run could not resume: {reason}")));
                         }
-                        Err(_) => {
+                        Ok(Resume::Waits) | Err(_) => {
                             return Err(io::Error::other("scheduler stopped while paused run waited to resume"));
                         }
                     }
@@ -7528,7 +7534,7 @@ impl Drop for Queued {
 
 enum PermanentGangStep {
     Done(Option<Postprocess>),
-    Paused(std::sync::mpsc::Receiver<Result<GangGrant, String>>),
+    Paused(std::sync::mpsc::Receiver<Resume>),
 }
 
 #[derive(Debug)]

@@ -1,4 +1,5 @@
 import type { Asset } from "../api/calcifer"
+import { phaseOf } from "../panels/runs/words"
 import { isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { faceOf } from "./shown"
 
@@ -17,14 +18,15 @@ export function nodeState(asset: Asset | undefined, { waiting = false, failureSh
   return null
 }
 
-/** A box's state on this page: asked and not answered, in its project's line, or on its machine and not started is waiting; an approved
- *  box looked at shows nothing wrong. */
+/** A box's state on this page: asked and not answered, in its project's line, on its machine and not started, or paused is waiting; an
+ *  approved box looked at shows nothing wrong. */
 export function viewState(view: NodeRecord): NodeState | null {
   const asset = view.asset
   const run = view.run
   // One rendered here (an Edit's cut) has no machine to wait for.
   const notStarted = asset?.standing === "making" && asset.rendering == null && (!run?.machine || run.queue_position != null || run.machine_state === "queued")
-  const waiting = Boolean(view.ui.queued) || isRenderAsked(view) || notStarted
+  const paused = asset?.standing === "making" && phaseOf(run?.progress?.stage ?? "") === "paused"
+  const waiting = Boolean(view.ui.queued) || isRenderAsked(view) || notStarted || paused
   return nodeState(asset, { waiting, failureShown: !(asset?.pinned && faceOf(view) === "media") })
 }
 

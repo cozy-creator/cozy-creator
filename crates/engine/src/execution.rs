@@ -3810,14 +3810,19 @@ impl Engine {
     /// weights queued and owned by no dispatcher yet, so a queued run is observed whoever owns it (cl-691: its bytes froze at their
     /// first value). An install it waits on meanwhile stays said (`observe_install`).
     pub(crate) fn observe_waits(&self, id: &str, waits: Option<Waits>) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default()))
+        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.is_some_and(|held| held.paused)))
     }
 
     /// The machine's install run `id` waits on while another job builds it (cl-1218): its item's id there and its package, shown
     /// over its own progress as a download it waits on is; `None` once it is built. Downloads it waits on meanwhile stay said.
     pub(crate) fn observe_install(&self, id: &str, install: Option<(&str, &str)>) -> io::Result<()> {
         let installs: Vec<(String, String)> = install.into_iter().map(|(on, package)| (on.to_owned(), package.to_owned())).collect();
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs))
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.is_some_and(|held| held.paused)))
+    }
+
+    /// Whether run `id` is paused while others have its GPUs (cl-1707): its box says so, with the steps it has done, until it goes on.
+    pub(crate) fn observe_pause(&self, id: &str, paused: bool) -> io::Result<()> {
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused))
     }
 
     /// What run `id` waits on becomes what `change` makes of what it waited on.
@@ -6901,6 +6906,20 @@ pub(crate) mod tests {
         assert_eq!(after.completed_units, 396);
         assert_eq!(after.progress.as_deref(), Some(done_detail.as_str()));
         assert!(after.revision > rev_mid);
+
+        // Paused, it says so with the steps it has done, and goes on from what it said before.
+        let step = json!({"stage": "Turn / denoising", "step_ms": 900.0, "position": 4, "total": 8}).to_string();
+        engine.observe_progress(id, 400, step.clone()).unwrap();
+        engine.observe_pause(id, true).unwrap();
+        let paused = engine.get(id).unwrap();
+        let said: Value = serde_json::from_str(paused.progress.as_deref().unwrap()).unwrap();
+        assert_eq!((said["stage"].as_str(), said["position"].as_u64(), said["total"].as_u64()), (Some("Turn / paused"), Some(4), Some(8)));
+        assert_eq!(said["step_ms"].as_f64(), Some(0.0), "no step runs");
+        assert_eq!(paused.completed_units, 400);
+        engine.observe_waits(id, None).unwrap();
+        assert_eq!(engine.get(id).unwrap().progress, paused.progress, "it waits on no download, and is still paused");
+        engine.observe_pause(id, false).unwrap();
+        assert_eq!(engine.get(id).unwrap().progress, Some(step));
     }
 
     /// cr-634: a change of its record hid what a run had said until its next word.

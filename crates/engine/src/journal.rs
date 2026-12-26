@@ -564,42 +564,51 @@ pub(crate) struct Waits {
     pub models: Vec<String>,
     pub left: u64,
     pub installs: Vec<(String, String)>,
+    /// It's paused between two steps while others have its GPUs (cl-1707).
+    pub paused: bool,
 }
 
 impl Waits {
     /// It waits on the same downloads and installs as `other`, whatever bytes each has left.
     pub(crate) fn same(&self, other: &Waits) -> bool {
-        self.on == other.on && self.models == other.models && self.installs == other.installs
+        self.on == other.on && self.models == other.models && self.installs == other.installs && self.paused == other.paused
     }
 
-    /// `downloads` and `installs` as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`); none once
-    /// it waits on neither.
-    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>) -> Option<Waits> {
-        match (downloads, installs.is_empty()) {
+    /// `downloads`, `installs` and a pause as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`,
+    /// `observe_pause`); none once it waits on none.
+    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>, paused: bool) -> Option<Waits> {
+        match (downloads, installs.is_empty() && !paused) {
             (None, true) => None,
-            (downloads, _) => Some(Waits { installs, ..downloads.unwrap_or_default() }),
+            (downloads, _) => Some(Waits { installs, paused, ..downloads.unwrap_or_default() }),
         }
     }
 
     /// Its downloads alone, as their observer said them; none: it waits on none.
     pub(crate) fn downloads(&self) -> Option<Waits> {
-        (!self.on.is_empty()).then(|| Waits { installs: vec![], ..self.clone() })
+        (!self.on.is_empty()).then(|| Waits { installs: vec![], paused: false, ..self.clone() })
     }
 
     /// The progress detail they show over the run's own `detail`: its enclosing scope (what the stage is part of) and that it waits
     /// on them, by name, with no bytes of its own: they are the downloads'. An install it waits on says first: its weights come
-    /// meanwhile (cl-966).
+    /// meanwhile (cl-966). Paused, it keeps its count of steps and its preview, but no step's time: none runs.
     pub(crate) fn over(&self, detail: &str) -> String {
-        let own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let mut own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let scoped = |own: &Value, label: String| match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
+            Some((scope, _)) => format!("{scope} / {label}"),
+            None => label,
+        };
+        if self.paused && self.installs.is_empty() && self.on.is_empty() {
+            own["stage"] = scoped(&own, "paused".to_owned()).into();
+            own["step_ms"] = 0.0.into();
+            own["step_steady_ms"] = 0.0.into();
+            return own.to_string();
+        }
         let packages: Vec<String> = self.installs.iter().map(|(_, package)| package.clone()).collect();
         let label = match packages.is_empty() {
             true => format!("waiting for {} to download", said(&self.models)),
             false => format!("waiting for {} to install", said(&packages)),
         };
-        let stage = match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
-            Some((scope, _)) => format!("{scope} / {label}"),
-            None => label,
-        };
+        let stage = scoped(&own, label);
         let on: Vec<&String> = self.installs.iter().map(|(on, _)| on).chain(&self.on).collect();
         serde_json::json!({"stage": stage, "waiting_on": on, "bytes_left": self.left, "step_ms": 0.0}).to_string()
     }

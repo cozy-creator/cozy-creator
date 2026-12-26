@@ -529,6 +529,10 @@ impl Clock {
         // that passes inside a stage (a model paged in each step, a kernel compiling) is that stage still: it never starts it again.
         let (stage, passing) = steady(&progress.stage);
         let own = stage.rsplit(" / ").next().unwrap_or(stage);
+        // It's where it was, and goes on from there (cl-1707).
+        if own == "paused" {
+            return;
+        }
         if self.started.is_none() && self.prior.as_ref().is_some_and(|prior| prior.stages.iter().any(|stage| stage.name == own)) {
             self.started = Some(at);
         }
@@ -748,6 +752,22 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_run_keeps_the_pace_of_its_steps() {
+        let mut clock = Clock::new(None);
+        clock.started(0.0);
+        let mut step = |stage: &str, completed, step_ms, at| {
+            clock.observe(&Progress { stage: stage.into(), completed, total: 8, step_ms, ..Default::default() }, at, at);
+            clock.estimate(at).map(|estimate| estimate.left_ms)
+        };
+        for completed in 1..=4 {
+            step("denoising", completed, 1_000.0, completed as f64 * 1_000.0);
+        }
+        assert_eq!(step("paused", 4, 0.0, 4_000.0), Some(4_000.0));
+        // The step after it is slow: its model came back to the GPU.
+        assert_eq!(step("denoising", 5, 9_000.0, 30_000.0), Some(3_000.0));
+    }
 
     #[test]
     fn only_steps_say_how_long_a_run_nothing_is_known_of_still_takes() {
