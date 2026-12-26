@@ -9,7 +9,12 @@ def check(what, ok, *more):
     print("CHECK", "ok  " if ok else "FAIL", tag, what, *[str(m)[:1500] for m in more], flush=True)
     if not ok: FAILS.append(what)
 def up(): o = h.cozy("open", "--port", "18818", "--json"); return o.returncode
-def down(): o = h.cozy("down", "-y"); say("Calcifer stopped", o.returncode, (o.stdout + o.stderr).strip()[-160:]); time.sleep(1)
+def down():
+    alive = lambda: subprocess.run(["pgrep", "-f", COZY], capture_output=True, text=True).stdout.split()
+    subprocess.run(["pkill", "-TERM", "-f", COZY]); end = time.time() + 30
+    while alive() and time.time() < end: time.sleep(.3)
+    if alive(): raise SystemExit("Calcifer wasn't stopped")
+    say("Calcifer stopped")
 up(); chats = [f"ask{i}{tag}" for i in range(1, 6)]; lamps = {c: f"lamp{c[3:]}" for c in chats}; card_ = f"kite{tag}"
 picture_ = lambda said: {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": said}}
 o = h.cozy("apply", "-f", "-", cwd=proj, stdin=json.dumps({**{l: picture_("a lamp") for l in lamps.values()}, card_: picture_("a kite"), **{c: {"kind": "text", "qwen3.5/write": {"prompt": "", "tools": {"functions": ["render"]}}} for c in chats}})); say("made", o.returncode, o.stdout[-300:])
