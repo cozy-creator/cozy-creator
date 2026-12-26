@@ -1945,6 +1945,9 @@ impl<'g> Ops<'g> {
     pub fn embedding(&self, table: &str, ids: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.embedding(table, ids)
     }
+    pub(crate) fn rows_off_card(&self, table: &str) -> AuthorResult<Option<(String, usize, DType)>> {
+        self.net.rows_off_card(table)
+    }
     /// Indexed row gather along `axis` (`inputs = [x, indices]`, `f0fb08ccc` §4/§5).
     pub fn gather_rows(
         &self,

@@ -479,90 +479,202 @@ impl WeightResolver for Qwen2ManifestProbe {
     }
 }
 
-/// Derive the canonical 297-tensor [`WeightManifest`] directly from recording the per-block
-/// prefix and step forward passes via [`derive_manifest_from_graphs`].
+/// Derive the canonical 297-tensor [`WeightManifest`] directly from recording [`forward_prefix`]
+/// and [`forward_step`] via [`derive_manifest_from_graphs`].
 #[cfg(test)]
 pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightManifest> {
-    let (d, heads, hd, in_c, ctx_c, t_c) = (
-        cfg.hidden_dim() as usize,
-        cfg.num_attention_heads as usize,
-        cfg.attention_head_dim as usize,
-        cfg.packed_in_channels() as usize,
-        cfg.context_in_dim as usize,
-        cfg.timestep_embed_dim as usize,
-    );
+    let (hd, ctx_c, t_c) =
+        (cfg.attention_head_dim as usize, cfg.context_in_dim as usize, cfg.timestep_embed_dim as usize);
     let probe = Qwen2ManifestProbe;
-    let mut graphs = Vec::with_capacity(3 + cfg.num_layers * 2);
-
-    let pe_descs = [
-        ("p", TensorDesc::contiguous(vec![1, 2, ctx_c], DType::Bf16)),
-        ("t0", TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
+    let bf16 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
+    let f32 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+    let inputs = [
+        ("p", bf16(&[1, 2, ctx_c])),
+        ("t0", bf16(&[1, t_c])),
+        ("cp", f32(&[2, hd / 2])),
+        ("sp", f32(&[2, hd / 2])),
     ];
-    graphs.push(Ops::record_multi(&pe_descs, &probe, |ops, i| {
-        forward_prefix_embed(
-            ops,
-            i[0],
-            None,
-            i[1],
-            &[PrefixScatterRun::Text {
-                src_start: 0,
-                len: 2,
-            }],
-            cfg,
-        )
-    })?);
+    let pass = Ops::record_multi(&inputs, &probe, |ops, i| {
+        let runs = [PrefixScatterRun::Text { src_start: 0, len: 2 }];
+        let segments = [PrefixSegment { start: 0, end: 2, is_text: true }];
+        forward_prefix(ops, i[0], None, i[1], i[2], i[3], &runs, &segments, cfg)
+    })?;
+    let step = record_step(cfg, &probe, 2, 2)?;
+    derive_manifest_from_graphs(&[&pass, &step], Some(WeightSlot::DEFAULT), is_quantizable_block_linear)
+}
 
-    let pb_descs = [
-        ("h", TensorDesc::contiguous(vec![1, 2, d], DType::Bf16)),
-        ("m", TensorDesc::contiguous(vec![1, 4 * d], DType::Bf16)),
-        ("cp", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
-        ("sp", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
+/// [`forward_step`] over `target` tokens after `prefix` tokens of prompt and references.
+#[cfg(test)]
+fn record_step(
+    cfg: &QwenImage2Config,
+    weights: &dyn WeightResolver,
+    prefix: usize,
+    target: usize,
+) -> AuthorResult<strassen::exec::graph::OpGraph> {
+    let (heads, hd) = (cfg.num_attention_heads as usize, cfg.attention_head_dim as usize);
+    let latents = vec![1, target, cfg.packed_in_channels() as usize];
+    let mut inputs = vec![
+        ("x".to_owned(), TensorDesc::contiguous(latents, DType::F32)),
+        ("t".to_owned(), TensorDesc::contiguous(vec![1, cfg.timestep_embed_dim as usize], DType::Bf16)),
+        ("ct".to_owned(), TensorDesc::contiguous(vec![target, hd / 2], DType::F32)),
+        ("st".to_owned(), TensorDesc::contiguous(vec![target, hd / 2], DType::F32)),
     ];
-    let segs = [PrefixSegment {
-        start: 0,
-        end: 2,
-        is_text: true,
-    }];
-    for idx in 0..cfg.num_layers {
-        let compute_next_h = idx + 1 < cfg.num_layers;
-        graphs.push(Ops::record_multi(&pb_descs, &probe, |ops, i| {
-            forward_prefix_block(ops, idx, i[0], slice_block_mods(ops, i[1], cfg)?, i[2], i[3], &segs, compute_next_h, cfg)
-        })?);
+    let kv = TensorDesc::contiguous(vec![1, prefix, heads, hd], DType::Bf16);
+    inputs.extend((0..2 * cfg.num_layers).map(|i| (format!("kv{i}"), kv.clone())));
+    let inputs: Vec<(&str, TensorDesc)> = inputs.iter().map(|(name, desc)| (name.as_str(), desc.clone())).collect();
+    Ops::record(&inputs, weights, |ops, i| {
+        let kv: Vec<_> = i[4..].as_chunks::<2>().0.iter().map(|&[k, v]| (k, v)).collect();
+        forward_step(ops, i[0], i[1], i[2], i[3], &kv, cfg, None, &DenseAttention::default())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use strassen::exec::graph::{OpGraph, OpKind};
+    use strassen::exec::{CompiledPlan, ExecTarget, PlanError, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
+    use strassen::HardwareBudget;
+
+    use super::*;
+    use crate::build_joint_layout;
+
+    /// The model's weights, with the blocks' linear layers in one encoding.
+    struct Blocks(BTreeMap<String, Vec<usize>>, WeightEncoding);
+
+    impl WeightResolver for Blocks {
+        fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+            let encoding = if is_quantizable_block_linear(key) { self.1 } else { WeightEncoding::Bf16 };
+            WeightMeta::from_shape(self.0[key].clone(), encoding)
+        }
+
+        fn contains(&self, _slot: &str, key: &str) -> bool {
+            self.0.contains_key(key)
+        }
     }
 
-    let se_descs = [
-        ("x", TensorDesc::contiguous(vec![1, 2, in_c], DType::F32)),
-        ("t", TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
-    ];
-    graphs.push(Ops::record_multi(&se_descs, &probe, |ops, i| {
-        forward_step_embed(ops, i[0], i[1], cfg)
-    })?);
-
-    let sb_descs = [
-        ("h", TensorDesc::contiguous(vec![1, 2, d], DType::Bf16)),
-        ("m", TensorDesc::contiguous(vec![1, 4 * d], DType::Bf16)),
-        ("ct", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
-        ("st", TensorDesc::contiguous(vec![2, hd / 2], DType::F32)),
-        ("kp", TensorDesc::contiguous(vec![1, 2, heads, hd], DType::Bf16)),
-        ("vp", TensorDesc::contiguous(vec![1, 2, heads, hd], DType::Bf16)),
-    ];
-    let attn = DenseAttention::default();
-    for idx in 0..cfg.num_layers {
-        graphs.push(Ops::record(&sb_descs, &probe, |ops, i| {
-            forward_step_block(ops, idx, i[0], slice_block_mods(ops, i[1], cfg)?, i[2], i[3], Some((i[4], i[5])), cfg, &attn)
-        })?);
+    /// The plans for `graph` on a card with `room` bytes, the largest first. None if it can't hold the graph.
+    fn plans_in(graph: &OpGraph, room: u64) -> Option<Vec<CompiledPlan>> {
+        let budget = HardwareBudget {
+            usable_vram_bytes: room,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut choices = select_kernels_for_graph(graph, ExecTarget::Sm120).unwrap();
+        // The rows of a linear layer quantized to INT8.
+        let quantized = |node: &strassen::exec::graph::OpNode| match &node.op {
+            OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
+            _ => 0,
+        };
+        resolve_workspaces(graph, &mut choices, |node, choice| {
+            Ok(if choice.kernel_id == "gemm_int8_mma" { quantized(node) } else { 0 })
+        })
+        .unwrap();
+        let ladder = match plan_residency_ladder(graph, &allocate_arena(graph, &choices).unwrap(), &budget) {
+            Err(PlanError::InfeasibleFloor { .. }) => return None,
+            ladder => ladder.unwrap(),
+        };
+        let plans: Vec<CompiledPlan> = ladder.plans().unwrap().into_iter().cloned().collect();
+        for plan in &plans {
+            verify_schedule(graph, plan).unwrap();
+        }
+        Some(plans)
     }
 
-    let out_descs = [
-        ("x", TensorDesc::contiguous(vec![1, 2, in_c], DType::F32)),
-        ("h", TensorDesc::contiguous(vec![1, 2, d], DType::Bf16)),
-        ("nos", TensorDesc::contiguous(vec![1, d], DType::Bf16)),
-        ("dt", TensorDesc::contiguous(vec![1], DType::F32)),
-    ];
-    graphs.push(Ops::record(&out_descs, &probe, |ops, i| {
-        forward_step_out_and_euler(ops, i[0], i[1], i[2], i[3], cfg, None)
-    })?);
+    fn plans(graph: &OpGraph, room: u64) -> Vec<CompiledPlan> {
+        plans_in(graph, room).unwrap()
+    }
 
-    let refs: Vec<&_> = graphs.iter().collect();
-    derive_manifest_from_graphs(&refs, Some(WeightSlot::DEFAULT), is_quantizable_block_linear)
+    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes.
+    fn need(graph: &OpGraph, kept: u64) -> u64 {
+        plans(graph, 1 << 42).iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept
+    }
+
+    /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
+    fn graphs(blocks: WeightEncoding, megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64) {
+        let cfg = QwenImage2Config::base_21();
+        let shapes = derive_manifest(&cfg).unwrap().weights.into_iter();
+        let shapes = shapes.map(|t| (t.key, t.shape.to_u64_vec().iter().map(|&n| n as usize).collect()));
+        let weights = Blocks(shapes.collect(), blocks);
+        let side = (f64::from(megapixels << 20).sqrt() / 32.0).round() as u32 * 2;
+        let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
+        // Four tokens of a picture take one place in the text.
+        let refs = grids.iter().map(|&(h, w)| (h * w) as usize).sum::<usize>();
+        let mut pads = vec![false; 100];
+        for &(h, w) in &grids {
+            pads.extend(vec![true; (h * w / 4) as usize]);
+            pads.push(false);
+        }
+        let text = pads.len();
+        let joint =
+            build_joint_layout(text, (side, side), &grids, Some(&pads), false, cfg.axes_dims_rope).unwrap();
+        let (prefix, target) = (joint.prefix_len, joint.target_len);
+        assert_eq!(prefix, 100 + references + refs);
+        let bf16 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
+        let f32 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let (hd, t_c) = (cfg.attention_head_dim as usize, cfg.timestep_embed_dim as usize);
+        let inputs = [
+            ("p", bf16(&[1, text, cfg.context_in_dim as usize])),
+            ("r", bf16(&[1, refs, cfg.packed_in_channels() as usize])),
+            ("t0", bf16(&[1, t_c])),
+            ("cp", f32(&[prefix, hd / 2])),
+            ("sp", f32(&[prefix, hd / 2])),
+        ];
+        let pass = Ops::record_multi(&inputs, &weights, |ops, i| {
+            let (runs, segments) = (&joint.prefix_runs, &joint.token_metadata.prefix_segments);
+            forward_prefix(ops, i[0], Some(i[1]), i[2], i[3], i[4], runs, segments, &cfg)
+        })
+        .unwrap();
+        let step = record_step(&cfg, &weights, prefix, target).unwrap();
+        let kv = 2 * cfg.num_layers as u64 * prefix as u64 * cfg.hidden_dim() * 2;
+        (pass, step, kv)
+    }
+
+    /// As a request runs them: the pass hands on what it makes, and a step reads it where it lies.
+    fn held_once(pass: OpGraph, step: OpGraph) -> [OpGraph; 2] {
+        let made = pass.outputs.iter().copied().collect();
+        let read = step.inputs[4..].iter().copied().collect();
+        [pass.with_leaving(made), step.with_in_place(read)]
+    }
+
+    #[test]
+    fn a_references_keys_and_values_are_held_once() {
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        println!("GiB a card must have free: the pass over the references, and a step");
+        for blocks in [WeightEncoding::Int8, WeightEncoding::Bf16] {
+            for (references, megapixels) in (1..=4).flat_map(|n| [1, 2, 4, 16].map(|mp| (n, mp))) {
+                let (pass, step, kv) = graphs(blocks, megapixels, references);
+                let (pass_twice, step_twice) = (need(&pass, kv), need(&step, kv));
+                let [pass, step] = held_once(pass, step).map(|graph| need(&graph, kv));
+                println!(
+                    "{blocks:?}, {references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}",
+                    gib(pass_twice), gib(step_twice), gib(pass), gib(step), gib(kv),
+                );
+                // But for a block's own.
+                assert!(pass_twice - pass > kv / 10 * 9 && step_twice - step > kv / 10 * 9);
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_is_made_whole_from_6_gib_on_however_large_its_keys_and_values_are() {
+        const MIB: u64 = 1 << 20;
+        // What plans get of limits of 4, 6, 8 and 12 GiB: 775 MiB less (measured at 6).
+        let rooms = [4, 6, 8, 12].map(|gib| (gib * 1024 - 775) * MIB);
+        for (references, megapixels) in [(1, 1), (2, 1), (1, 4), (5, 1), (8, 1)] {
+            let (pass, step, kv) = graphs(WeightEncoding::Int8, megapixels, references);
+            let graphs = held_once(pass, step).map(OpGraph::with_room_beside);
+            println!("{references} references at {megapixels} MP, {} MiB of keys and values", kv / MIB);
+            for room in rooms {
+                let [pass, step] = [0, 1].map(|at| plans_in(&graphs[at], room).map(|plans| plans[0].clone()));
+                let of = |plan: &Option<CompiledPlan>| {
+                    plan.as_ref().map(|plan| (plan.residency_mode, plan.peak_total_vram_bytes / MIB, plan.bytes_moved_per_step / MIB))
+                };
+                println!("  {} MiB: the pass {:?}, a step {:?}", room / MIB, of(&pass), of(&step));
+                assert!(room < rooms[1] || pass.is_some() && step.is_some(), "{references} references at {megapixels} MP");
+            }
+        }
+    }
 }

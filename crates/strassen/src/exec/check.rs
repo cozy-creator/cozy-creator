@@ -4,7 +4,7 @@
 //! transfer AND complete descriptor, reservation backing, weight-key, kernel-legality, node
 //! coverage, generation, and physical-tiling integrity before device preparation:
 //! 1. Graph fingerprint, target identity, and exact `VmmReservation` backing bounds for every
-//!    `ArenaSlice`, pinned weight, pinned prefix block, and `WeightH2D` staging/ring slot.
+//!    `ArenaSlice`, pinned weight, resident block, and `WeightH2D` staging/ring slot.
 //! 2. Exact `(slot, key, bytes, encoding)` weight bindings on every `WeightH2D` and `ComputeNode`
 //!    against `OpGraph` (catches swapping two same-size weight keys or mismatched encodings).
 //! 3. Legal kernel selection for every `ComputeNode` against `KERNEL_TABLE`, `plan.target`,
@@ -31,12 +31,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     BlockId, DType, ElementwiseOp, GateMode, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode,
-    SlotId, StateId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_weights_bytes,
+    SlotId, StateId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_bytes,
 };
 use crate::exec::kernels::{ExecTarget, is_cuda_ggml_linear_kernel, select_kernel};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
-    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
+    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, copied_bytes, tiled_tensor_desc,
 };
 use crate::exec::schedule_opt::{
     F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
@@ -238,6 +238,8 @@ pub enum CheckError {
         ready_event: EventId,
         free_event: EventId,
     },
+    #[error("a wait on {0} comes before the event is recorded, and so waits for nothing")]
+    WaitBeforeRecord(EventId),
     #[error("copy stream has undrained SignalCopyReady event(s) at TerminalJoin: {undrained:?}")]
     UndrainedCopyStream { undrained: Vec<EventId> },
     #[error(
@@ -438,6 +440,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut pinned_non_block_backing: u64 = 0;
     let mut has_pinned_non_block_res = false;
     let mut pinned_block_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
+    let mut block_values_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
     let mut ring_slot_backing: BTreeMap<SlotId, u64> = BTreeMap::new();
     let mut ulysses_comm_backing: u64 = 0;
     let mut has_ulysses_comm_res = false;
@@ -485,6 +488,13 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 {
                     return Err(CheckError::InvalidVmmReservation {
                         context: format!("duplicate PinnedBlock({block_id}) reservation"),
+                    });
+                }
+            }
+            VmmHandleRole::BlockValues(block_id) => {
+                if block_values_backing.insert(block_id, res.aligned_bytes).is_some() {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: format!("duplicate BlockValues({block_id}) reservation"),
                     });
                 }
             }
@@ -588,7 +598,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         )?;
     }
 
-    // Verify pinned non-block weights and pinned prefix blocks fit strictly in their reservations.
+    // Verify pinned non-block weights and resident blocks fit strictly in their reservations.
     if graph.pinned_weight_bytes > pinned_non_block_backing {
         return Err(CheckError::BackingOutOfBounds {
             context: "graph.pinned_weight_bytes".to_owned(),
@@ -596,16 +606,13 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
             reservation_bytes: pinned_non_block_backing,
         });
     }
-    if plan.pinned_prefix_blocks > graph.blocks.len() {
+    let blocks = graph.blocks.len();
+    if !plan.streamed_blocks.is_sorted_by(|a, b| a < b) || plan.streamed_blocks.last().is_some_and(|&at| at >= blocks) {
         return Err(CheckError::InvalidVmmReservation {
-            context: format!(
-                "pinned_prefix_blocks {} exceeds graph.blocks len {}",
-                plan.pinned_prefix_blocks,
-                graph.blocks.len()
-            ),
+            context: format!("streamed blocks {:?} of {blocks} are not in order", plan.streamed_blocks),
         });
     }
-    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+    for block in plan.resident_blocks(graph) {
         if block.weight_bytes > 0 {
             let backed = pinned_block_backing.get(&block.id).copied().unwrap_or(0);
             if block.weight_bytes > backed {
@@ -618,19 +625,28 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
+    for (at, block) in graph.blocks.iter().enumerate().filter(|&(at, _)| !plan.streams(at)) {
+        let required_bytes = graph.travelling(at).map(|(_, bytes)| bytes).sum();
+        let reservation_bytes = block_values_backing.get(&block.id).copied().unwrap_or(0);
+        if required_bytes > reservation_bytes {
+            let context = format!("what travels with block {}", block.id);
+            return Err(CheckError::BackingOutOfBounds { context, required_bytes, reservation_bytes });
+        }
+    }
+
     // Build exact pinned weight identity set `(slot, key, bytes, encoding)`.
     let mut pinned_weight_set: BTreeSet<WeightIdentity> = BTreeSet::new();
     for w in &graph.pinned_weights {
         pinned_weight_set.insert(weight_identity(w));
     }
-    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+    for block in plan.resident_blocks(graph) {
         for w in &block.weights {
             pinned_weight_set.insert(weight_identity(w));
         }
     }
 
-    let blocks_by_id: BTreeMap<BlockId, &crate::exec::graph::BlockSummary> =
-        graph.blocks.iter().map(|b| (b.id, b)).collect();
+    let blocks_by_id: BTreeMap<BlockId, usize> =
+        graph.blocks.iter().enumerate().map(|(at, block)| (block.id, at)).collect();
 
     // 1. Partition into independent Copy and Compute stream timelines while checking stream tags.
     let mut copy_ops: Vec<(usize, &ScheduleOp)> = Vec::new();
@@ -691,6 +707,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut copy_free_waits: Vec<(EventId, SlotRef)> = Vec::new();
     let mut running_free_waits: Vec<EventId> = Vec::new();
     let mut slot_gen_weights: BTreeMap<SlotRef, BTreeSet<WeightIdentity>> = BTreeMap::new();
+    let mut slot_of_input: BTreeMap<ValId, SlotRef> = BTreeMap::new();
     let mut h2d_node_exec_counts: BTreeMap<NodeId, usize> = BTreeMap::new();
 
     for (copy_pos, (_, op)) in copy_ops.iter().enumerate() {
@@ -699,6 +716,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 node_id,
                 block,
                 weights,
+                inputs,
                 slot,
                 bytes,
                 ..
@@ -742,7 +760,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
 
                 // Verify ring/staging slot VMM reservation covers this H2D transfer including the
                 // 256-byte per-weight staging alignment applied by `weight_h2d` (`#5365` MF1).
-                let staged_required = staged_weights_bytes(weights).unwrap_or(u64::MAX).max(*bytes);
+                let staged_required = staged_bytes(weights, inputs).unwrap_or(u64::MAX).max(*bytes);
                 if staged_required > 0 {
                     let backed = ring_slot_backing.get(&slot.slot).copied().unwrap_or(0);
                     if staged_required > backed {
@@ -783,7 +801,10 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                                 ),
                             });
                         }
-                        if weights.len() != 1 || &weights[0] != expected_w || *bytes != expected_w.bytes
+                        if weights.len() != 1
+                            || &weights[0] != expected_w
+                            || *bytes != expected_w.bytes
+                            || !inputs.is_empty()
                         {
                             return Err(CheckError::WeightBindingMismatch {
                                 context: format!("WeightH2D({slot}, node {nid})"),
@@ -796,17 +817,20 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         *h2d_node_exec_counts.entry(*nid).or_insert(0) += 1;
                     }
                     (None, Some(bid)) => {
-                        let blk = blocks_by_id.get(bid).ok_or_else(|| {
+                        let &at = blocks_by_id.get(bid).ok_or_else(|| {
                             CheckError::WeightBindingMismatch {
                                 context: format!("WeightH2D({slot})"),
                                 detail: format!("unknown block {bid}"),
                             }
                         })?;
-                        if weights != &blk.weights || *bytes != blk.weight_bytes {
+                        if *weights != graph.blocks[at].weights
+                            || *inputs != graph.block_takes(at)
+                            || *bytes != copied_bytes(graph, at)
+                        {
                             return Err(CheckError::WeightBindingMismatch {
                                 context: format!("WeightH2D({slot}, block {bid})"),
                                 detail: format!(
-                                    "streamed weights/bytes do not match block {bid} descriptor"
+                                    "streamed weights/inputs/bytes do not match block {bid} descriptor"
                                 ),
                             });
                         }
@@ -823,6 +847,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 let staged_ids: BTreeSet<WeightIdentity> =
                     weights.iter().map(weight_identity).collect();
                 slot_gen_weights.insert(*slot, staged_ids);
+                slot_of_input.extend(inputs.iter().map(|&(val, _)| (val, *slot)));
 
                 state.live_generation = Some(slot.generation);
                 state.signaled_ready = false;
@@ -957,7 +982,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
             }
         }
         let final_compute_pos = compute_ops.len();
-        for &out_val in &graph.outputs {
+        for &out_val in graph.outputs.iter().filter(|out| !graph.leaving.contains(out)) {
             last_use_compute_pos.insert(out_val, final_compute_pos);
         }
         tile_last_use_per_op.push(last_use_compute_pos);
@@ -1598,9 +1623,17 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     }
                 }
 
-                // B. Verify weight staging slot readiness, live generation, non-freed state, AND
+                // B. Verify staging slot readiness, live generation, non-freed state, AND
                 //    exact `(slot, key, bytes, encoding)` weight bindings against OpGraph.
-                if let Some(slot_ref) = weight_slot {
+                let away = |val: &&ValId| graph.in_place.contains(*val) && plan.away(graph, **val);
+                let read = node.inputs.iter().filter(away).map(|val| {
+                    slot_of_input.get(val).ok_or_else(|| CheckError::WeightBindingMismatch {
+                        context: ctx.clone(),
+                        detail: format!("input {val} is in RAM and no slot has it"),
+                    })
+                });
+                for slot_ref in read.chain(weight_slot.iter().map(Ok)) {
+                    let slot_ref = slot_ref?;
                     let Some(&live_ready) = ready_gen.get(&slot_ref.slot) else {
                         return Err(CheckError::MissingCopyReadyWait {
                             node_id: *node_id,
@@ -1837,6 +1870,22 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
+    // A wait issued before its event is recorded waits for nothing.
+    let mut recorded: BTreeSet<EventId> = BTreeSet::new();
+    for op in &plan.schedule {
+        match op {
+            ScheduleOp::SignalCopyReady { event, .. } | ScheduleOp::SignalCopyFree { event, .. } => {
+                recorded.insert(*event);
+            }
+            ScheduleOp::WaitCopyReady { event, .. } | ScheduleOp::WaitCopyFree { event, .. }
+                if !recorded.contains(event) =>
+            {
+                return Err(CheckError::WaitBeforeRecord(*event));
+            }
+            _ => {}
+        }
+    }
+
     // 8. Verify TerminalJoin drained 100% of Copy-stream work.
     let undrained: Vec<EventId> = copy_ready_events
         .keys()
@@ -2033,6 +2082,19 @@ fn verify_segment_opts(
             }
             Ok(())
         };
+
+        for (i, op) in plan.schedule[seg.start_op..seg.end_op].iter().enumerate() {
+            let at = seg.start_op + i;
+            if let ScheduleOp::ComputeNode { output_slices, .. } = op
+                && output_slices.iter().any(|(v, _)| graph.leaving.contains(v))
+                && (opt.skip_ops.contains(&at) || opt.decode_fusions.skip_ops.contains(&at))
+            {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.skip_ops[{at}]"),
+                    detail: "an output that leaves the arena is made by a merged step".to_owned(),
+                });
+            }
+        }
 
         // Check every alias slice is backed and never aliases a graph output or graph input.
         for (&val, slice) in &opt.alias_slice {

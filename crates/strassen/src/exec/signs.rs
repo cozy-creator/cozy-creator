@@ -196,7 +196,7 @@ mod tests {
             block_compute_ms_hint: 1.0,
         };
         let backend = LiveExecBackend::new(crate::Engine::cpu(SmArch::Sm120));
-        compile_plan_for(&graph, &backend, &budget).unwrap().plans.remove(0).signs
+        compile_plan_for(&graph, &backend, &budget).unwrap().primary().unwrap().signs.clone()
     }
 
     #[test]
@@ -298,7 +298,7 @@ mod tests {
                 LiveBackendConfig { enable_cuda_graphs: true, ..LiveBackendConfig::default() },
             );
             backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
-            let mut plan = compile_plan_for(&graph, &backend, &budget).unwrap().plans.remove(0);
+            let mut plan = compile_plan_for(&graph, &backend, &budget).unwrap().primary().unwrap().clone();
             assert_eq!(plan.signs.after, [], "too little work for a sign of its own");
             plan.signs.after = after;
             let runs: Vec<_> = (0..3)

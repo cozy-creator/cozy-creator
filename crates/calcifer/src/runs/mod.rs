@@ -2534,10 +2534,12 @@ pub(crate) mod tests {
     }
 
     /// An answer comes though its run's end was among the events its reader fell behind, and nothing else has the project open: for a question
-    /// Cozy asks itself and at the Responses endpoint, also if the project was moved meanwhile. If the run was deleted, it ends too.
+    /// Cozy asks itself, one at the Responses endpoint and a summary asked for there, also if the project was moved meanwhile. If the run was
+    /// deleted, it ends too.
     #[test]
     fn an_answer_comes_though_its_runs_end_was_missed() {
         use axum::{body::Bytes, extract::{Path, State}, response::IntoResponse as _};
+        use base64::Engine as _;
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
@@ -2546,7 +2548,8 @@ pub(crate) mod tests {
             let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental"]}));
             assert!(keep.send().await.unwrap().status().is_success());
             let mut film = dir.path().join("film");
-            for (asks_itself, meanwhile) in [(true, ""), (true, "deleted"), (true, "moved"), (false, ""), (false, "deleted"), (false, "moved")] {
+            for (asker, meanwhile) in ["Cozy", "app", "summary"].into_iter().flat_map(|asker| ["", "deleted", "moved"].map(|meanwhile| (asker, meanwhile))) {
+                let asks_itself = asker == "Cozy";
                 let (asking, project, on) = (api.clone(), id.clone(), vec![super::On::Machine("rental".into())]);
                 let mut answer = Box::pin(async move {
                     if asks_itself {
@@ -2558,8 +2561,13 @@ pub(crate) mod tests {
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }
                     let body = Bytes::from(serde_json::json!({"model": "qwen3/write", "input": "a cat"}).to_string());
-                    let reply = crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response();
-                    String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+                    let reply = match asker {
+                        "summary" => crate::responses::compact(State(asking), Path(project), Ok(body)).await.into_response(),
+                        _ => crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response(),
+                    };
+                    let said = String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+                    let left = serde_json::from_str::<serde_json::Value>(&said).unwrap()["output"][0]["encrypted_content"].as_str().map(|item| base64::engine::general_purpose::STANDARD.decode(item).unwrap());
+                    left.map_or(said, |left| String::from_utf8(left).unwrap())
                 });
                 let run = tokio::select! {
                     said = &mut answer => panic!("answered before its run ended: {said}"),
@@ -2567,7 +2575,7 @@ pub(crate) mod tests {
                 };
                 // Not asked for its next event from here on.
                 if meanwhile == "moved" {
-                    let next = film.with_file_name(format!("moved_{asks_itself}"));
+                    let next = film.with_file_name(format!("moved_{asker}"));
                     std::fs::rename(&film, &next).unwrap();
                     assert_eq!(api.projects.store(&api, next.to_str().unwrap()).await.unwrap().project_id(), id);
                     film = next;
@@ -2587,7 +2595,7 @@ pub(crate) mod tests {
                 }
                 api.projects.close_lingering(std::time::Instant::now() + std::time::Duration::from_secs(5));
                 let said = tokio::time::timeout(std::time::Duration::from_secs(20), answer).await.expect("it waits for an end that came");
-                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{meanwhile}: {said}");
+                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{asker}, {meanwhile}: {said}");
                 assert!(deleted || !asks_itself || said.contains("rental"), "where it ran, {meanwhile}: {said}");
             }
             api.down().await.unwrap();

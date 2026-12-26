@@ -62,8 +62,8 @@ pub use delta_net::{
 pub use dma_stage::{DEFAULT_PINNED_DMA_SLOT_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig};
 pub use executor::{
     CompiledPlanCache, CompiledPlanCacheStats, CompiledPlanKey, CpuFaultInjector, CpuRefBackend,
-    DEFAULT_COMPILED_PLAN_CACHE_CAP, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
-    StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
+    DEFAULT_COMPILED_PLAN_CACHE_CAP, ExecBackend, ExecError, ExecOutput, Fit,
+    OomStepDownRunner, Stays, StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
 };
 pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, AttnBiasKind,
@@ -72,7 +72,7 @@ pub use graph::{
     OpNode, OpTag, OperandQuant, OperandQuantMask, PrecisionEffects, PrecisionMismatch,
     PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask,
     StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding,
-    WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
+    WeightFidelity, WeightFidelityMask, WeightRef, staged_bytes, staged_weights_bytes,
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,

@@ -273,6 +273,45 @@ pub struct TakeNow {
     /// A Character's: the destination Look id (`"default"` or a named Look's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// A chat's: it waits for a summary of older messages, as the conversation no longer fits its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summing: Option<SumNow>,
+    /// A chat's: the summary it goes on from in place of older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryNow>,
+}
+
+/// A summary of a chat's older messages under way (cl-1543).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SumNow {
+    /// The answer it's made after, by its id, ahead of the next question. Empty: the question that says it asked for it. A cancel of that
+    /// take stops it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    /// The run that writes it, whose words come as any run's do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+}
+
+/// What a chat's model reads in place of older messages, in its own words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SummaryNow {
+    pub text: String,
+    /// The files in those messages it doesn't see any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<Unseen>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Unseen {
+    /// What it was called where it was mentioned.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub kind: String,
+    pub sha256: String,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
@@ -807,6 +846,12 @@ pub struct VersionPrefix {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A chat's: the summary its question goes on from in place of older messages. Those stay, and so does going on from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryNow>,
+    /// A chat's: why its older messages couldn't be summed up after its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsummed: Option<String>,
     /// A chat's: the functions its answer calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,
@@ -987,6 +1032,9 @@ pub struct Asset {
     /// The answers of it whose calls Calcifer is doing there now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<WorkNow>,
+    /// The summaries of its older messages being made ahead of the next question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sums: Vec<SumNow>,
     /// Its memo key's inputs now; None while something it reads has no state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,

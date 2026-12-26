@@ -36,9 +36,9 @@ use crate::author::child::{
 use crate::exec::GraphFingerprint;
 use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
-use crate::author::kv_cache::KvCache;
+use crate::author::kv_cache::{KvCache, KvCacheNeeds, KvResidencyPolicy};
 use crate::author::llm::{
-    CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
+    CachedPrefixEntry, Chat, DetokenizeOpts, Drafted, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
     execute_encode_text, render_chat_template, start_generate,
 };
@@ -1297,7 +1297,7 @@ pub enum MemoryPhase {
     PreDenoise { rows: usize, ffn_dim: usize },
     /// Release finished ephemeral activation arenas while preserving warm pinned weights.
     ReleaseEphemera,
-    /// Preparing for (or retrying after typed OOM in) tiled VAE decode with desired headroom.
+    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::place_kv_cache`], with desired headroom.
     PreDecode {
         min_free_bytes: u64,
         aggressive: bool,
@@ -1313,6 +1313,17 @@ pub struct MemorySnapshot {
     pub free_vram_bytes: u64,
     /// Planner-recommended FFN row stripes (`>= 1`; computed for [`MemoryPhase::PreDenoise`], else `1`).
     pub ffn_row_stripes: usize,
+}
+
+/// The bytes there's room for beside a computation that has all its weights on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomBeside {
+    /// By the card's capacity: the same each time, and 0 if the computation alone is too large.
+    pub on_card: u64,
+    /// Of `on_card`, what is free now.
+    pub now: u64,
+    /// By the most that this machine may pin of its RAM: the same each time.
+    pub in_ram: u64,
 }
 
 pub trait RequestHost {
@@ -1344,6 +1355,11 @@ pub trait RequestHost {
         UlyssesRankConfig::single()
     }
     fn weight_resolver(&self) -> &dyn WeightResolver;
+    /// The room there is beside `graph` with all its weights on the card. If the card could have `wanted` bytes as well, models that nobody
+    /// uses at the moment leave for them, once. Nothing runs. A host that knows no card has room for everything.
+    fn room_beside(&mut self, _graph: &OpGraph, _wanted: u64) -> AuthorResult<RoomBeside> {
+        Ok(RoomBeside { on_card: u64::MAX, now: u64::MAX, in_ram: u64::MAX })
+    }
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -1355,6 +1371,10 @@ pub trait RequestHost {
     fn sync_compute(&mut self) -> AuthorResult<()> {
         Ok(())
     }
+    /// Whether a tensor lies on the GPU, where kernels can read it.
+    fn is_on_card(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_cuda_host(&self) -> bool {
         false
     }
@@ -1364,27 +1384,56 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
+    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
+    fn is_only_handle(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
-    /// Available device VRAM headroom in bytes for optional memory-increasing optimizations
-    /// (e.g. `DraftPolicy::Auto` speculative MTP drafting). Returns `None` when the host does
-    /// not expose a VRAM budget/headroom measurement (conservatively treated as ineligible).
-    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
-        None
+    /// What a round of drafts costs in undrafted steps, with a draft head's room beside the last step's weights and state,
+    /// if it's `on_card` while nothing is copied. `None` if that can't pay.
+    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        Some(on_card)
     }
     /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
     fn may_have_room_now(&self) -> bool {
         true
+    }
+    /// Whether the state of all running chats stayed on the device beside the last step of a language model.
+    fn running_chats_fit(&self) -> bool {
+        true
+    }
+    /// What one model and its conversation could have of the card at most, whatever holds it now.
+    /// `None`: this host has none.
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
+    /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
+    /// time as it can run with.
+    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        Ok((0, 0))
+    }
+    /// How many tokens a conversation can have here, by the model that reads it: worked out once.
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        None
     }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Brings values back that had to leave the device, if there's room for all of these beside a language model's step.
+    /// Each gets addresses for so many bytes.
+    fn bring_back(&mut self, _state: &[(u64, u64)]) -> AuthorResult<()> {
+        Ok(())
+    }
+    /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them.
+    fn leave_last(&mut self, _state: &[u64]) {}
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
-    /// With `keep_weights` it's refused as out of memory if weights would have to leave the device for it.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1393,7 +1442,7 @@ pub trait RequestHost {
         _first_to_host: bool,
         _allow_graph_capture: bool,
         _next: Option<usize>,
-        _keep_weights: bool,
+        _drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -3212,6 +3261,32 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
+    /// Where a cache goes that the steps `f` read: on the card if there's room for all of it now, otherwise in RAM, and `None` if it's better
+    /// to have none. The same model, inputs and machine always have one or never.
+    pub fn place_kv_cache<F>(&mut self, inputs: &[(&str, TensorDesc)], needs: KvCacheNeeds, f: F) -> AuthorResult<Option<KvResidencyPolicy>>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
+    {
+        let room = self.room_beside(inputs, needs.beside + needs.all(), f)?;
+        let place = needs.place(room);
+        let used = match place {
+            Some(KvResidencyPolicy::ForceVram) => "used, on the card",
+            Some(_) => "used, in RAM",
+            None => "not used: there's too little room for it",
+        };
+        tracing::info!(?room, ?needs, "the K/V cache is {used}");
+        Ok(place)
+    }
+
+    fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
+    {
+        let mut host = self.host.borrow_mut();
+        let graph = Ops::record_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?;
+        host.room_beside(&graph, wanted)
+    }
+
     /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral
     /// `DiskTier`) backed by Strassen's `DeviceTensorStore` and `varena::PinnedHostBudget`
     /// (`cr-577`).
@@ -3399,6 +3474,19 @@ impl<'r> Request<'r> {
             model,
             opts,
         )
+    }
+
+    /// How long the conversation in `s`, which `model` just answered, can get on this machine. Its
+    /// `limit` is what the model can read, or less where the card would run out first, which isn't
+    /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
+    /// what other models and conversations hold makes room. A longer one is refused
+    /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
+    /// Its `target` is the limit, and 131,072 at most, as a longer one takes too long to read again.
+    pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<crate::author::llm::Room>> {
+        let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
+        let tokens = s.consumed();
+        let limit = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
+        Ok(limit.map(|limit| crate::author::llm::Room { limit, target: limit.min(crate::author::llm::LONGEST_CHAT) }))
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -3823,6 +3911,7 @@ impl<'r> Request<'r> {
                 },
             )?
         };
+        let graph = large_outputs_leave(graph);
         let resolved_dynamic = collect_ordered_dynamic_inputs(
             op_name,
             &graph,
@@ -4497,6 +4586,8 @@ impl<'r> Request<'r> {
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
+        let stay = self.inputs_in_place(&graph, state_count, &input_handles[..bound_inputs.len()]);
+        let graph = if stay.is_empty() { graph } else { graph.with_in_place(stay).with_room_beside() };
 
         // Fast path: direct unaliased in-place `write_slice` state update with minimal undo region.
         if !has_extra_output {
@@ -4965,6 +5056,21 @@ impl<'r> Request<'r> {
         )
     }
 
+    /// Which inputs a step can read where they lie, instead of from a copy in its working memory: those on the card, and
+    /// those that only one block reads, which its plan brings there. `handles` are those of the inputs from `first` on,
+    /// which it doesn't change. Asked before each step: between two, they can go to host memory.
+    fn inputs_in_place(&self, graph: &OpGraph, first: usize, handles: &[u64]) -> BTreeSet<ValId> {
+        let h = self.host.borrow();
+        // Small ones may be what a kernel looks up in the arena before it launches.
+        let large = |val| graph.value_desc(val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let steady = graph.inputs[first..].iter().copied().zip(handles.iter().copied());
+        let mut steady: BTreeMap<ValId, u64> =
+            steady.filter(|&(val, _)| large(val) && !graph.outputs.contains(&val)).collect();
+        let travel = if h.is_cuda_host() { graph.of_one_block(steady.keys().copied().collect()) } else { BTreeMap::new() };
+        steady.retain(|val, &mut handle| travel.contains_key(val) || h.is_on_card(handle));
+        held_once(graph, steady.into_keys().collect()).unwrap_or_default()
+    }
+
     /// Unified device-resident sampling loop backing both [`Request::sample`] and
     /// [`Request::sample_streams`] (plus their resumable `cr-497` variants).
     #[allow(clippy::too_many_arguments)]
@@ -5192,8 +5298,14 @@ impl<'r> Request<'r> {
                         recorded_cases.len() - 1
                     };
 
+                    let first_cond = state_count + 4 + extra_scalars_len;
+                    let case = &mut recorded_cases[case_idx];
+                    let stay = self.inputs_in_place(&case.graph, first_cond, &cond_handles);
+                    if stay != case.graph.in_place {
+                        case.graph = case.graph.clone().with_in_place(stay).with_room_beside();
+                    }
                     let case = &recorded_cases[case_idx];
-                    let base_dynamic = state_count + 4 + extra_scalars_len + cond_handles.len();
+                    let base_dynamic = first_cond + cond_handles.len();
                     let mut in_handles = Vec::with_capacity(case.graph.inputs.len());
                     {
                         let h = self.host.borrow();
@@ -5869,6 +5981,35 @@ fn lineage_for_dynamic_input(item: &ResolvedDynamicInput) -> [u8; 32] {
     }
 }
 
+/// From so many bytes on it's worth the few milliseconds of launching a pass's kernels one by one, or of capturing a
+/// step's graph anew for the next request, that its working memory doesn't hold a second copy of them.
+const WORTH_HOLDING_ONCE: u64 = 512 << 20;
+
+fn held_once(graph: &OpGraph, vals: BTreeSet<ValId>) -> Option<BTreeSet<ValId>> {
+    let bytes = vals.iter().filter_map(|&val| graph.value_desc(val)?.byte_len().ok());
+    (bytes.sum::<u64>() >= WORTH_HOLDING_ONCE).then_some(vals)
+}
+
+/// What a pass makes for later ones and is done with before it ends, such as each block's keys and values.
+fn large_outputs_leave(graph: OpGraph) -> OpGraph {
+    // No merged step makes an output of these.
+    let own_step = |op: &OpKind| {
+        matches!(op, OpKind::QkNormRope { .. } | OpKind::Reshape { .. } | OpKind::Slice { .. } | OpKind::Permute { .. })
+    };
+    let read: BTreeSet<ValId> = graph.nodes.iter().flat_map(|node| node.inputs.iter().copied()).collect();
+    let made: BTreeSet<ValId> = graph
+        .nodes
+        .iter()
+        .filter(|node| own_step(&node.op))
+        .flat_map(|node| node.outputs.iter().copied())
+        .filter(|val| read.contains(val) && graph.outputs.contains(val))
+        .collect();
+    match held_once(&graph, made) {
+        Some(leaving) => graph.with_leaving(leaving).with_room_beside(),
+        None => graph,
+    }
+}
+
 fn materialize_bound_handles_raw<'r>(
     host: &SharedHost<'r>,
     items: &[BoundInput<'r>],
@@ -6109,9 +6250,9 @@ pub struct SessionRequestHost<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
     #[cfg(any(test, feature = "test-hooks"))]
-    speculative_vram_headroom_override: Option<u64>,
-    #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
+    #[cfg(test)]
+    card_bytes: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -6192,9 +6333,9 @@ impl<'a> SessionRequestHost<'a> {
             #[cfg(any(test, feature = "test-hooks"))]
             draft_proposals_log: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
-            speculative_vram_headroom_override: None,
-            #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
+            #[cfg(test)]
+            card_bytes: None,
             #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6655,21 +6796,19 @@ impl<'a> SessionRequestHost<'a> {
         Arc::clone(&self.speculative_repair_fault)
     }
 
-    /// Override reported device VRAM headroom (bytes) for speculative `DraftPolicy::Auto`
-    /// gating in deterministic CPU tests.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.speculative_vram_headroom_override = bytes;
-        self
-    }
-
     /// Simulate host-spilled KV/recurrent handles on CPU hosts for deterministic
     /// `DraftPolicy::Auto` gating tests.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
         self.simulate_kv_host_spilled = spilled;
+        self
+    }
+
+    /// A card of `bytes`, on a host without one.
+    #[cfg(test)]
+    pub(crate) fn with_card_bytes(mut self, bytes: u64) -> Self {
+        self.card_bytes = Some(bytes);
         self
     }
 
@@ -7076,7 +7215,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_write_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7107,7 +7246,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_append_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7125,7 +7264,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn kv_cache_prefetch_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7147,7 +7286,7 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<(HandleRecord, HandleRecord)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let (k_dev, v_dev) = {
             let cache = self
                 .kv_caches
@@ -7352,6 +7491,17 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some(results))
     }
 
+    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside> {
+        let (whole, missing) = self.session.whole_bytes(graph)?;
+        let on_card = self.session.request_spec().hw_budget.effective_cap_bytes().saturating_sub(whole);
+        let needed = missing.saturating_add(wanted);
+        if on_card >= wanted && self.speculative_vram_headroom_bytes().is_none_or(|free| free < needed) {
+            self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: needed, aggressive: false });
+        }
+        let now = self.speculative_vram_headroom_bytes().map_or(on_card, |free| free.saturating_sub(missing).min(on_card));
+        Ok(RoomBeside { on_card, now, in_ram: varena::most_pinned_host_bytes() })
+    }
+
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -7372,7 +7522,11 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
         for (&val_id, &hid) in graph.inputs.iter().zip(input_handles) {
             let dev_id = self.lookup_device("run_graph_handles", hid)?.clone();
-            input_map.insert(val_id, ExecInput::Device(dev_id));
+            let input = match graph.in_place.contains(&val_id) {
+                true => ExecInput::DeviceDirect(dev_id),
+                false => ExecInput::Device(dev_id),
+            };
+            input_map.insert(val_id, input);
         }
         let mut output_bindings = BTreeMap::new();
         for out_val in graph.unique_outputs() {
@@ -7385,7 +7539,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             true,
             None,
-            false,
+            Drafted::No,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -7425,6 +7579,10 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
+    fn is_on_card(&self, handle_id: u64) -> bool {
+        self.lookup_device("is_on_card", handle_id).is_ok_and(|dev| self.session.tensor_store().is_cuda_device(dev))
+    }
+
     fn is_cuda_host(&self) -> bool {
         self.session.target().is_cuda
     }
@@ -7443,6 +7601,11 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn is_only_handle(&self, handle_id: u64) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else { return false };
+        self.handles.values().filter(|other| other.id() == dev_id.id()).count() == 1
+    }
+
     fn is_handle_cuda_resident(&self, handle_id: u64) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -7450,37 +7613,25 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.tensor_store().is_cuda_device(dev_id)
     }
 
-    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ov) = self.speculative_vram_headroom_override {
-            return Some(ov);
+    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        self.session.drafting_cost(on_card)
+    }
+
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.card_bytes.is_some() {
+            return self.card_bytes;
         }
-        let hw = self.session.request_spec().hw_budget;
-        let cap_from_hw = hw.vram_cap_bytes.filter(|&b| b > 0);
-        let pinned = self.session.backend().resident_pinned_bytes();
-        if self.session.target().is_cuda {
-            let eng = self.session.backend().engine();
-            let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
-            let cap = match (cap_from_eng, cap_from_hw) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some((used, total)) = eng.mem_info() {
-                let ceiling = cap.map_or(total, |c| total.min(c));
-                let mem_free = ceiling.saturating_sub(used);
-                let capped_free = cap.map_or(mem_free, |c| c.saturating_sub(pinned));
-                let free = mem_free.min(capped_free);
-                // The system is asked how much RAM is free only if that matters, as this is called every round.
-                let experts = match free < super::llm::AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES {
-                    true => self.session.expert_bytes_that_can_leave(),
-                    false => 0,
-                };
-                return Some(free + experts);
-            }
-            return Some(hw.effective_cap_bytes().saturating_sub(pinned));
-        }
-        let eff = hw.effective_cap_bytes();
-        (eff > 0).then(|| eff.saturating_sub(pinned))
+        self.session.backend().engine().model_ceiling_bytes()
+    }
+
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph, head)
+    }
+
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        Some(self.session.lm_rooms())
     }
 
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
@@ -7534,6 +7685,19 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.may_have_room_now()
     }
 
+    fn running_chats_fit(&self) -> bool {
+        self.session.running_fit()
+    }
+
+    fn bring_back(&mut self, state: &[(u64, u64)]) -> AuthorResult<()> {
+        let state = state.iter().filter_map(|(id, reserve)| Some((self.handles.get(id)?.clone(), *reserve)));
+        self.session.bring_back(&state.collect::<Vec<_>>())
+    }
+
+    fn leave_last(&mut self, state: &[u64]) {
+        self.session.backend_mut().leave_last(state.iter().filter_map(|id| self.handles.get(id)));
+    }
+
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -7542,7 +7706,7 @@ impl RequestHost for SessionRequestHost<'_> {
         first_to_host: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
-        keep_weights: bool,
+        drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -7565,7 +7729,7 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             input_map.insert(val_id, exec_in);
         }
-        self.session.experts_make_way_for(self.handles.values().map(DeviceTensorId::id));
+        self.session.keep_running(self.handles.values().map(DeviceTensorId::id));
         let to_host = graph.outputs.first().filter(|_| first_to_host);
         let output_bindings = graph
             .unique_outputs()
@@ -7581,10 +7745,10 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             allow_graph_capture,
             next,
-            keep_weights,
+            drafted,
             self.encoder_parent.as_deref_mut(),
         )?;
-        self.session.note_lm_step();
+        self.session.expert_fit.steps += 1;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;
@@ -8226,16 +8390,14 @@ impl RequestHost for SessionRequestHost<'_> {
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_tensor(&dev)?;
+                self.session.retain_saved(&dev)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
             Ok(())
         });
         if staged.is_err() {
-            for dev in retained {
-                let _ = self.session.release_tensor(&dev);
-            }
+            self.session.release_saved(&retained);
             return staged;
         }
         for (entry, _) in prefixes {
@@ -8653,7 +8815,7 @@ mod step_sync_tests {
             1,
             OperationId::new("test", "step_sync"),
             HardwareBudget {
-                usable_vram_bytes: 1 << 30,
+                usable_vram_bytes: 8 << 30,
                 vram_cap_bytes: None,
                 pcie_h2d_gbps: 25.0,
                 steps: 4,
@@ -8661,6 +8823,60 @@ mod step_sync_tests {
             },
         );
         AuthorSession::new(engine, spec)
+    }
+
+    #[test]
+    fn room_is_made_once_and_only_where_all_of_it_fits() {
+        let resolver = MemoryWeightResolver::new();
+        // On a card of 1 GiB.
+        let ask = |free: u64, wanted: u64| {
+            let mut asked = Vec::new();
+            let mut session = test_session();
+            let mut host = SessionRequestHost::new(&mut session)
+                .with_resolver(&resolver)
+                .with_speculative_vram_headroom_bytes(Some(free))
+                .with_relieve_vram_cb(|bytes, hard| asked.push((bytes, hard)));
+            let x = TensorDesc::contiguous([512, 512], DType::F32);
+            let room = with_request(&mut host, |req| req.room_beside(&[("x", x)], wanted, |ops, v| ops.add(v[0], v[0])));
+            drop(host);
+            (room.unwrap(), asked)
+        };
+        let (free, asked) = ask(1 << 30, 512 << 20);
+        assert!(free.on_card > 512 << 20 && free.now == free.on_card && asked.is_empty(), "{free:?}, {asked:?}");
+        let (full, asked) = ask(100 << 20, 512 << 20);
+        assert_eq!((full.on_card, full.in_ram), (free.on_card, free.in_ram), "what is free now doesn't count");
+        assert!(full.now < 100 << 20 && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{full:?}, {asked:?}");
+        assert_eq!(ask(100 << 20, 1 << 30), (full, vec![]), "nothing leaves for what the card can't have");
+    }
+
+    #[test]
+    fn only_the_weights_a_computation_reads_count_as_there() {
+        let store = crate::author::CheckpointWeightStore::new();
+        for key in ["steps.weight", "decoder.weight"] {
+            store.insert_f32("model", key, [64, 64], &[1.0; 4096]).unwrap();
+        }
+        let mut session = test_session();
+        session.backend_mut().set_retain_pinned_within_budget(true);
+        session.rebind_weights(Arc::new(store));
+        let mut asked = Vec::new();
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_speculative_vram_headroom_bytes(Some(0))
+            .with_relieve_vram_cb(|bytes, _| asked.push(bytes));
+        with_request(&mut host, |req| {
+            for key in ["steps", "decoder"] {
+                let ask = |req: &mut Request<'_>| {
+                    let x = TensorDesc::contiguous([1, 64], DType::F32);
+                    assert!(req.room_beside(&[("x", x)], 0, |ops, v| ops.linear("steps", v[0], 64)).unwrap().on_card > 0);
+                };
+                ask(req);
+                let x = block_on(req.import(HostTensor::from_f32(&[1.0; 64], [1, 64]).unwrap())).unwrap();
+                block_on(req.compute(&x, |ops, v| ops.linear(key, v, 64))).unwrap();
+                ask(req);
+            }
+        });
+        drop(host);
+        let [none, steps, still_steps, both] = asked[..] else { panic!("{asked:?}") };
+        assert_eq!((none - steps, steps, both), (4 * 4096, still_steps, steps), "the decoder's weights aren't the steps'");
     }
 
     #[test]
@@ -8759,6 +8975,146 @@ mod step_sync_tests {
                 vec![(1, 4, 1), (2, 4, 2), (3, 4, 3), (4, 4, 4)]
             );
             assert_eq!(syncs.load(Ordering::SeqCst), 4);
+        }
+    }
+
+    /// Says that its tensors are on a GPU, but for the second step of each run: they went to host memory before it.
+    struct OnCardHost<'a> {
+        inner: SessionRequestHost<'a>,
+        /// How many inputs each step reads where they lie.
+        in_place: Vec<usize>,
+        /// How many outputs leave the working memory early.
+        leaving: Vec<usize>,
+    }
+
+    impl RequestHost for OnCardHost<'_> {
+        fn is_on_card(&self, _: u64) -> bool {
+            self.in_place.len() != 1
+        }
+        fn run_graph_handles(&mut self, graph: &OpGraph, inputs: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
+            self.in_place.push(graph.in_place.len());
+            self.leaving.push(graph.leaving.len());
+            assert_eq!(graph.beside, graph.clone().with_room_beside().beside, "plans leave room for both");
+            // The CPU reads copies only.
+            self.inner.run_graph_handles(&graph.clone().with_in_place(BTreeSet::new()), inputs)
+        }
+        fn request_id(&self) -> u64 {
+            self.inner.request_id()
+        }
+        fn is_cancelled(&self) -> bool {
+            self.inner.is_cancelled()
+        }
+        fn cancel_token(&self) -> CancelToken {
+            self.inner.cancel_token()
+        }
+        fn next_child_id(&mut self) -> u64 {
+            self.inner.next_child_id()
+        }
+        fn weight_resolver(&self) -> &dyn WeightResolver {
+            self.inner.weight_resolver()
+        }
+        fn swap_lane(&mut self, lane: &mut LaneState) {
+            self.inner.swap_lane(lane);
+        }
+        fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
+            self.inner.import_host_tensor(tensor)
+        }
+        fn readback_handle(&mut self, handle: u64) -> AuthorResult<HostTensor> {
+            self.inner.readback_handle(handle)
+        }
+        fn release_handle(&mut self, handle: u64) {
+            self.inner.release_handle(handle);
+        }
+        fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> {
+            self.inner.create_noise(spec)
+        }
+        fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
+            self.inner.create_scalar_f32(value)
+        }
+        fn create_state(&mut self, initial: u64) -> AuthorResult<(u64, u64, TensorDesc)> {
+            self.inner.create_state(initial)
+        }
+        fn state_handle(&self, state: u64, version: u64) -> AuthorResult<u64> {
+            self.inner.state_handle(state, version)
+        }
+        fn commit_state(&mut self, state: u64, version: u64, next: u64) -> AuthorResult<u64> {
+            self.inner.commit_state(state, version, next)
+        }
+        fn abort_state(&mut self, state: u64, tentative: &[u64]) {
+            self.inner.abort_state(state, tentative);
+        }
+    }
+
+    #[test]
+    fn a_passs_large_outputs_leave_when_later_steps_read_them() {
+        // Two of 256 MiB, and two of half that. The last output is small, and nothing reads it.
+        for (row, left) in [(1 << 26, 2), (1 << 25, 0)] {
+            let resolver = MemoryWeightResolver::new();
+            let mut session = test_session();
+            let inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+            let mut host = OnCardHost { inner, in_place: Vec::new(), leaving: Vec::new() };
+            with_request(&mut host, |req| {
+                let x = req.zeros(TensorDesc::contiguous([1, row], DType::F32))?;
+                block_on(req.compute_many(&x, |o, x| {
+                    let key = o.reshape(x, [row, 1])?;
+                    let value = o.reshape(key, [1, row])?;
+                    Ok(vec![key, value, o.slice(value, 1, 0, 4)?])
+                }))
+                .map(|made| assert_eq!(made.len(), 3))
+            })
+            .unwrap();
+            assert_eq!(host.leaving, [left]);
+        }
+    }
+
+    #[test]
+    fn a_steps_large_inputs_are_read_where_they_lie_while_theyre_on_the_card() {
+        const STEPS: usize = 3;
+        let base = || {
+            let t = (0..=STEPS).map(|i| i as f32 / STEPS as f32).collect();
+            Sampler::new(SamplerKind::Euler, Grid::Times { t, increasing: true }, PredictionKind::Velocity).unwrap()
+        };
+        fn sum<'g>(o: &Ops<'g>, x: Value<'g>, keys: &[Value<'g>]) -> AuthorResult<Value<'g>> {
+            keys.iter().try_fold(x, |x, &key| o.add(x, o.slice(key, 1, 0, 4)?))
+        }
+        // 256 MiB each, and half of that together with a small one.
+        for (key, held) in [(1 << 26, 2), (1 << 25, 0)] {
+            for way in ["sample", "sample_streams", "advance"] {
+                let resolver = MemoryWeightResolver::new();
+                let mut session = test_session();
+                let mut host = OnCardHost {
+                    inner: SessionRequestHost::new(&mut session).with_resolver(&resolver),
+                    in_place: Vec::new(),
+                    leaving: Vec::new(),
+                };
+                with_request(&mut host, |req| {
+                    let f32s = |n| TensorDesc::contiguous([1, n], DType::F32);
+                    let x = req.zeros(f32s(4))?;
+                    let keys = vec![req.zeros(f32s(key))?, req.zeros(f32s(key))?];
+                    match way {
+                        "sample" => {
+                            block_on(req.sample(x, &base(), &keys, |o, x, _, keys| sum(o, x, &keys)))?;
+                        }
+                        "sample_streams" => {
+                            let dts = || StreamUpdateSchedule::from_dts(vec![0.5; STEPS]).unwrap();
+                            let sampler = MultiStreamSampler::from_base(base(), vec![dts(), dts()]).unwrap();
+                            let xs = vec![x, req.zeros(f32s(4))?];
+                            block_on(req.sample_streams(xs, &sampler, &keys, |o, xs, _, keys| {
+                                Ok(vec![Some(sum(o, xs[0], &keys)?), Some(xs[1])])
+                            }))?;
+                        }
+                        _ => {
+                            let mut state = block_on(req.state(x))?;
+                            for _ in 0..STEPS {
+                                block_on(req.advance(&mut state, &keys, |o, x, keys| sum(o, x, &keys)))?;
+                            }
+                        }
+                    }
+                    AuthorResult::Ok(())
+                })
+                .unwrap();
+                assert_eq!(host.in_place, [held, 0, held], "{way}");
+            }
         }
     }
 }

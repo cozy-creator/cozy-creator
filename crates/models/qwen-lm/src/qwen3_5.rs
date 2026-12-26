@@ -742,7 +742,7 @@ pub fn forward<'g>(
     let c = o.config::<Qwen35Config>()?;
     c.validate()?;
 
-    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3_5::forward")?;
+    let (_, _, x0) = embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, false, "qwen3_5::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
 
     for i in 0..c.trunk_layers {
@@ -811,6 +811,7 @@ pub fn draft_forward<'g>(
         t,
         c.nextn_table_or_target(),
         c.hidden_size,
+        c.tie_word_embeddings,
         false,
         "qwen3_5::draft_forward",
     )?;
@@ -892,6 +893,13 @@ pub fn draft_forward<'g>(
     Ok(LmOut { logits, hidden })
 }
 
+/// Of the 9B in Q8_0, 1.62 to 1.71 on an RTX 5090; drafted, 383 of 400 answers were right, undrafted 385 (cr-454). No other
+/// size or precision was measured.
+fn round_cost(facts: &SlotFacts) -> Option<f64> {
+    let config = facts.config::<Qwen35Config>().ok()?;
+    ((config.hidden_size, config.trunk_layers, facts.encoding()?) == (4096, 32, WeightEncoding::GgmlQ8_0)).then_some(1.7)
+}
+
 /// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk + multimodal vision tower
 /// + `ShiftedOwnKv` NextN draft).
 pub const MODEL: Lm = Lm {
@@ -904,6 +912,7 @@ pub const MODEL: Lm = Lm {
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
+        round_cost,
     }),
     chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };

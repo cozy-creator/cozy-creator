@@ -260,7 +260,7 @@ pub(super) struct ScheduleAnalysis<'a> {
 impl<'a> ScheduleAnalysis<'a> {
     pub(super) fn new(graph: &'a OpGraph, schedule: &'a [ScheduleOp]) -> Self {
         #[cfg(test)]
-        tests::analyzed(graph);
+        tests::analyzed();
 
         let graph_inputs: BTreeSet<_> = graph.inputs.iter().copied().collect();
         let graph_outputs: BTreeSet<_> = graph.outputs.iter().copied().collect();
@@ -297,8 +297,8 @@ impl<'a> ScheduleAnalysis<'a> {
                 producer.insert(v, idx);
             }
         }
-        // Outputs stay live past their final internal use, including passthrough inputs.
-        for &v in &graph_outputs {
+        // Outputs stay live past their final internal use, including passthrough inputs, but those that have left.
+        for &v in graph_outputs.difference(&graph.leaving) {
             if producer.contains_key(&v) || graph_inputs.contains(&v) {
                 last_use.insert(v, schedule.len());
             }
@@ -945,7 +945,7 @@ pub(super) fn plan_analyzed_range(
                     };
                     // Reject if `src` overlaps any live graph output (e.g. an upstream value
                     // aliased to `in_val` via Reshape/Slice).
-                    let overlaps_graph_output = graph_outputs.iter().any(|&go| {
+                    let overlaps_graph_output = graph_outputs.difference(&graph.leaving).any(|&go| {
                         let defined_at_or_before = graph_inputs.contains(&go)
                             || producer.get(&go).is_some_and(|&p| p <= idx);
                         defined_at_or_before
@@ -1804,15 +1804,12 @@ mod tests {
         )[0]
     }
 
-    /// Analyses by graph: a ladder's plans are built on several threads.
-    static ANALYSES: std::sync::Mutex<BTreeMap<usize, usize>> = std::sync::Mutex::new(BTreeMap::new());
-
-    pub(super) fn analyzed(graph: &OpGraph) {
-        *ANALYSES.lock().unwrap().entry(std::ptr::from_ref(graph).addr()).or_default() += 1;
+    thread_local! {
+        static ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn take_analyses(graph: &OpGraph) -> usize {
-        ANALYSES.lock().unwrap().remove(&std::ptr::from_ref(graph).addr()).unwrap_or(0)
+    pub(super) fn analyzed() {
+        ANALYSES.set(ANALYSES.get() + 1);
     }
 
     #[test]
@@ -1835,12 +1832,14 @@ mod tests {
         }
         gb.mark_output(x);
         let graph = gb.finish().unwrap();
-        take_analyses(&graph);
+        ANALYSES.set(0);
         let ladder = compile_cuda_ladder(&graph);
-        assert!(ladder.plans.iter().any(|p| p.segment_opts.len() > 1));
-        assert_eq!(take_analyses(&graph), ladder.plans.len());
+        assert_eq!(ANALYSES.get(), 0);
+        let plans = ladder.plans().unwrap();
+        assert!(plans.iter().any(|p| p.segment_opts.len() > 1));
+        assert_eq!(ANALYSES.get(), plans.len());
 
-        for plan in &ladder.plans {
+        for plan in plans {
             verify_schedule(&graph, plan).expect("each fallback must verify");
             for segment in &plan.segment_opts {
                 let independent = plan_schedule_opt_range_for_mode(
@@ -2797,8 +2796,8 @@ mod tests {
         assert_eq!(
             plan_4090.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 2,
-                tail_ring_slots: 2,
+                resident_blocks: 2,
+                ring_slots: 2,
             }
         );
         assert_eq!(plan_4090.quant_act_scratch_bytes, need_h);
@@ -2812,8 +2811,8 @@ mod tests {
         assert_eq!(
             plan_full_tight.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 3,
-                tail_ring_slots: 2,
+                resident_blocks: 3,
+                ring_slots: 2,
             }
         );
         assert_eq!(plan_full_tight.quant_act_scratch_bytes, need_h);

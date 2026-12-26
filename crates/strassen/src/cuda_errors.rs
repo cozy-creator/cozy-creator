@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{Error, Result};
+use crate::{Error, OutOfMemory, Result};
 
 /// Translate a CUDA Driver API `CUresult` numeric code into `(symbol_name, plain_english_hint)`.
 ///
@@ -134,7 +134,7 @@ pub fn check_cu(op: &str, code: i32) -> Result<()> {
     if code == 0 {
         Ok(())
     } else if code == 2 {
-        Err(Error::OutOfMemory(format_cu_error(op, code)))
+        Err(Error::OutOfMemory(OutOfMemory::gpu(format_cu_error(op, code))))
     } else {
         Err(Error::Kernel(format_cu_error(op, code)))
     }
@@ -179,7 +179,7 @@ pub fn check_cublas(op: &str, code: i32) -> Result<()> {
     if code == 0 {
         Ok(())
     } else if code == 3 {
-        Err(Error::OutOfMemory(format_cublas_error(op, code)))
+        Err(Error::OutOfMemory(OutOfMemory::gpu(format_cublas_error(op, code))))
     } else {
         Err(Error::Kernel(format_cublas_error(op, code)))
     }

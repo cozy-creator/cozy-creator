@@ -27,7 +27,12 @@ const LEAST_HEADROOM: u64 = 512 << 20;
 /// margin of a 31 GiB one. Live: both move.
 pub fn reserve(in_play: u64) -> u64 {
     let (swap, free) = host_memory::swap();
-    (in_play / 4).clamp(4 * GIB, 16 * GIB) + (swap / 4).saturating_sub(free)
+    idle_reserve(in_play) + (swap / 4).saturating_sub(free)
+}
+
+/// The reserve of a computer with `ram` bytes on which nothing else runs.
+pub(crate) fn idle_reserve(ram: u64) -> u64 {
+    (ram / 4).clamp(4 * GIB, 16 * GIB)
 }
 
 /// A contained machine's number and the reserve kept outside it: what it holds that the kernel

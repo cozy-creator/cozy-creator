@@ -208,7 +208,7 @@ pub use crate::author::facade::{
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::kv_cache::{
-    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvCache, KvCacheConfig, KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
     KvStorageDType, KvTier,
 };
 pub use crate::author::llm::{
@@ -218,7 +218,7 @@ pub use crate::author::llm::{
     KvRows, KvView, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,
     MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan,
     MediaTransform, Part, PatchGrid, Patches, Penalties, Pos, PromptBuilder, Reasoning, Sampling,
-    Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn, Tokens, Toks,
+    RoundCostFn, Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn, Tokens, Toks,
     Turn, Usage, UserPart,
 };
 pub use crate::author::{CallForm, Function, ToolChoice, Tools};
@@ -257,7 +257,7 @@ pub use crate::author::tile::{
 };
 pub use crate::exec::graph::{
     DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,
-    TensorDesc,
+    TensorDesc, WeightEncoding,
 };
 pub use crate::tokenizer::Tokenizer;
 pub use crate::toolkit::diffusion::pcrg::{
