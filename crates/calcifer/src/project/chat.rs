@@ -334,8 +334,8 @@ fn whose(mark: &str) -> String {
 pub(crate) struct Marked {
     pub text: String,
     borders: [String; 2],
-    /// In both of a part's marks as its model reads them. It's of the project's id and the question, so no page can know it and end its own
-    /// part, and the same question asked again is the same text.
+    /// In both of a part's marks as its model reads them. It's of the project's id and the question: no page can know it, and the same question
+    /// asked again is the same text.
     mark: String,
     /// What they did write, on one line.
     own: String,
