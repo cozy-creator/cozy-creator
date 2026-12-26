@@ -91,9 +91,8 @@ fn log_end(view: &std::path::Path) -> Result<u64, JourneyError> {
     Ok(32 + u64::from(u32::from_ne_bytes(pages.try_into().expect("four bytes"))) * 4120)
 }
 
-/// Shows the project `id` as a page does, so that it stays open as long as the answer is there. Its last close empties its log.
-async fn as_a_page(runner: &CozyRunner, id: &str) -> Result<reqwest::Response, JourneyError> {
-    let failed = |e: reqwest::Error| JourneyError::Assertion(format!("a page's stream failed: {e}"));
+/// Where Calcifer listens, and the token it wants.
+pub(super) fn calcifer(runner: &CozyRunner) -> Result<(String, String), JourneyError> {
     let dirs = match &runner.env().isolated_root {
         Some(home) => vec![home.join(".cozy/run")],
         None => [("XDG_RUNTIME_DIR", "cozy"), ("HOME", ".cozy/run")]
@@ -103,10 +102,17 @@ async fn as_a_page(runner: &CozyRunner, id: &str) -> Result<reqwest::Response, J
     };
     let record = dirs.iter().find_map(|dir| std::fs::read(dir.join("calcifer.lock.holder")).ok());
     let holder: Value = serde_json::from_slice(&record.ok_or_else(|| JourneyError::Assertion("no Calcifer says where it listens".into()))?)?;
-    let (address, token) = (holder["address"].as_str().unwrap_or_default(), holder["token"].as_str().unwrap_or_default());
+    let said = |key: &str| holder[key].as_str().unwrap_or_default().to_owned();
+    Ok((format!("http://{}", said("address")), said("token")))
+}
+
+/// Shows the project `id` as a page does, so that it stays open as long as the answer is there. Its last close empties its log.
+pub(super) async fn as_a_page(runner: &CozyRunner, id: &str) -> Result<reqwest::Response, JourneyError> {
+    let failed = |e: reqwest::Error| JourneyError::Assertion(format!("a page's stream failed: {e}"));
+    let (calcifer, token) = calcifer(runner)?;
     let client = http_client()?;
-    let events = format!("http://{address}/v1/events");
-    let mut page = client.get(&events).bearer_auth(token).header("Accept", "text/event-stream").send().await.map_err(failed)?;
+    let events = format!("{calcifer}/v1/events");
+    let mut page = client.get(&events).bearer_auth(&token).header("Accept", "text/event-stream").send().await.map_err(failed)?;
     let mut said = String::new();
     let stream = loop {
         if let Some((_, rest)) = said.split_once("\"stream\":\"")
@@ -117,7 +123,7 @@ async fn as_a_page(runner: &CozyRunner, id: &str) -> Result<reqwest::Response, J
         let some = page.chunk().await.map_err(failed)?;
         said += &String::from_utf8_lossy(&some.ok_or_else(|| JourneyError::Assertion(format!("a page's stream ended: {said}")))?);
     };
-    let shown = client.put(format!("{events}/{stream}")).bearer_auth(token).json(&json!({"projects": [id], "machines": false, "gpus": false}));
+    let shown = client.put(format!("{events}/{stream}")).bearer_auth(&token).json(&json!({"projects": [id], "machines": false, "gpus": false}));
     let held: Value = shown.send().await.map_err(failed)?.json().await.map_err(failed)?;
     if held["held"][0] != id {
         return Err(JourneyError::Assertion(format!("the page doesn't hold the project open: {held}")));
