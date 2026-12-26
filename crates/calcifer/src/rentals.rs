@@ -552,8 +552,8 @@ impl Machines {
             let (most, now) = (RentBody::of(&order)?.request.max_usd_micros_per_hour, shape.agreed.map(|agreed| agreed.usd_micros_per_hour));
             if let (Some(most), Some(now)) = (most, now) && most > now {
                 let mut dearer = order_pending(&order);
-                let [most, now] = [most, now].map(|micros| micros as f64 / 1e6);
-                dearer.message += &format!(" That one may cost up to ${most:.2}/h, more than the ${now:.2}/h agreed to now.");
+                let [most, now] = [most, now].map(::api::calcifer::usd_an_hour);
+                dearer.message += &format!(" That one may cost up to {most}/h, more than the {now}/h agreed to now.");
                 return Err(dearer);
             }
             return Ok((order, false));

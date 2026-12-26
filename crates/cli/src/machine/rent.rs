@@ -5,12 +5,12 @@ use std::{
 };
 
 use api::{
-    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSku, RentalSkus, Rented, RunQuote},
+    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSku, RentalSkus, Rented, RunQuote, usd_an_hour},
     config::Origin,
     error::{Error, Kind},
 };
 
-use super::{Following, list::state_cell, usd};
+use super::{Following, list::state_cell};
 use crate::{Context, calcifer_client::Client, output};
 
 #[derive(clap::Args, Debug)]
@@ -94,7 +94,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
                 output::refusal(ctx, &e);
                 return Ok(ExitCode::from(UNFOLLOWED));
             }
-            answer => answer.map_err(|e| priced_out(ctx, e))?,
+            answer => answer.map_err(|e| priced_out(ctx, &quoted.quote, e))?,
         },
         _ = &mut stop => {
             return Ok(interrupted_before_accept(ctx, &sku, gpus));
@@ -134,7 +134,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let mut record = output::Record::new()
         .field("machine", machine.called())
         .field("gpus", gpus)
-        .field("$/hour", usd(hourly(&machine, &rented.quote)));
+        .field("$/hour", usd_an_hour(hourly(&machine, &rented.quote)));
     if let Some(ssh) = machine.rental.as_ref().and_then(|r| r.ssh.as_deref()) {
         record = record.field("ssh", ssh);
     }
@@ -212,8 +212,8 @@ impl Notices {
 fn price(sku: &str, gpus: u32, q: &Quote, max: Option<i64>) -> String {
     let at = q.provider.iter().chain(&q.datacenter).map(|w| format!(" {w}")).collect::<String>();
     let at = if at.is_empty() { at } else { format!(" on{at}") };
-    let (what, now) = (format!("{gpus}× {}", sku.to_ascii_uppercase()), usd(q.usd_micros_per_hour));
-    match max.map(|max| (usd(max), max < q.usd_micros_per_hour)) {
+    let (what, now) = (format!("{gpus}× {}", sku.to_ascii_uppercase()), usd_an_hour(q.usd_micros_per_hour));
+    match max.map(|max| (usd_an_hour(max), max < q.usd_micros_per_hour)) {
         None => format!("{what} at {now}/h{at}"),
         Some((max, false)) => format!("{what} at {now}/h{at}, at most {max}/h"),
         Some((max, true)) => format!("{what} for at most {max}/h (the Hub's choice costs {now}/h now)"),
@@ -225,10 +225,10 @@ fn cap(ctx: &Context, quote: &Quote) -> Agreed {
     ctx.max_price.map_or(quote.agreed, |usd_micros_per_hour| Agreed { usd_micros_per_hour })
 }
 
-/// `e`, and what helps if the Hub had no machine within `--max-price`: it names the price now.
-fn priced_out(ctx: &Context, e: Error) -> Error {
+/// `e`, and the limit that would do if the Hub had no machine within `--max-price`.
+fn priced_out(ctx: &Context, quote: &Quote, e: Error) -> Error {
     match ctx.max_price {
-        Some(_) if e.code == "rental.price_rose" => e.remedy("Nothing was rented. Raise --max-price to rent one at that price"),
+        Some(_) if e.code == "rental.price_rose" => e.remedy(format!("Nothing was rented. {} an hour is enough now: raise --max-price to it", usd_an_hour(quote.usd_micros_per_hour))),
         _ => e,
     }
 }
@@ -543,7 +543,7 @@ fn catalog_row(sku: &RentalSku) -> [String; 6] {
     let price = sku
         .widths
         .first()
-        .map_or_else(|| "—".into(), |w| usd(w.price_usd_micros_per_hour));
+        .map_or_else(|| "—".into(), |w| usd_an_hour(w.price_usd_micros_per_hour));
     [
         sku.name.clone(),
         sku.accelerator_model.clone(),
@@ -677,7 +677,7 @@ mod tests {
             assert_eq!(std::mem::take(&mut *agreed.lock().unwrap()), [("/v1/machines".to_owned(), told)], "{max:?}");
             match ended {
                 Ok(_) => assert!(rents, "{max:?}"),
-                Err(e) => assert!(!rents && e.code == "rental.price_rose" && e.message.contains("$1.44") && e.remedy.as_deref().is_some_and(|r| r.contains("--max-price")), "{max:?}: {e:?}"),
+                Err(e) => assert!(!rents && e.code == "rental.price_rose" && e.message.contains("$1.44") && e.remedy.as_deref().is_some_and(|r| r.contains("$1.44 an hour is enough now: raise --max-price")), "{max:?}: {e:?}"),
             }
             let on = Some(api::calcifer::On::New("rtx-4090".into()));
             assert_eq!(crate::run::job(&ctx, api::calcifer::hub::job::MODEL_DOWNLOAD, &json!({}), on, None, None).await.unwrap_err().code, "not_here");
@@ -693,6 +693,11 @@ mod tests {
         assert_eq!(told(None), "1× RTX-4090 at $1.44/h");
         assert_eq!(told(Some("$1.50")), "1× RTX-4090 at $1.44/h, at most $1.50/h");
         assert_eq!(told(Some("1.1")), "1× RTX-4090 for at most $1.10/h (the Hub's choice costs $1.44/h now)");
+        // What is shown is enough as a limit.
+        for (micros, shown) in [(1_441_000, "$1.441"), (1_440_000, "$1.44"), (3_404_000, "$3.404"), (3_403_001, "$3.404"), (400, "$0.001"), (90_000_000, "$90.00")] {
+            assert_eq!(usd_an_hour(micros), shown);
+            assert!(super::super::usd_micros(shown).unwrap() >= micros, "{shown}");
+        }
         for bad in ["", "0", "-1", "nan", "inf", "1e30", "a dollar"] {
             assert!(super::super::usd_micros(bad).is_err(), "{bad:?}");
         }
