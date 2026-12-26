@@ -2,8 +2,8 @@
 from pathlib import Path
 exec((Path(__file__).with_name("web_saves.py")).read_text().split('\nfor kind in os.environ')[0])
 for turn in range(int(os.environ.get("TURNS", 3))):
-    for going in (True,):
-        tag = f"{turn}, {'a run going' if going else 'no run'}"; h, disk, p, root = project(os.environ.get("SIDE", "rc"), f"locks{turn}{int(going)}", "encrypted"); log = root / "project.db-wal"; package(h) if not (T / "pkg/interface.json").exists() else None; number = None
+    for going, side in ((True, "rc"), (True, "mine")):
+        tag = f"{side} {turn}"; h, disk, p, root = project(side, f"locks{turn}", "encrypted"); log = root / "project.db-wal"; package(h) if not (T / "pkg/interface.json").exists() else None; number = None
         c, o = edit(h, p, "before"); check(f"{tag}: an edit is saved on the sound disk", c == 0, o)
         if going: w = p.cozy("run", f"{T}/pkg/module.wasm/spin", "input=spin", "--detach", "--json"); number = re.search(r'"number":(\d+)', w.out); number = number and number[1]; time.sleep(2); check(f"{tag}: the run goes", number and any(str(r.get("number")) == number and r.get("status") == "in_progress" for r in p.runs()), (w, p.runs()))
         subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False); check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
