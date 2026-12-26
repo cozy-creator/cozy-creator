@@ -1675,6 +1675,8 @@ struct AudioSourceProbe {
     picture_at_s: f64,
     sound_at_s: f64,
     audio_channels: Option<u16>,
+    /// As ffprobe names it; `None` where the file has none.
+    audio_layout: Option<String>,
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -1685,6 +1687,18 @@ impl AudioSourceProbe {
             "pan=stereo|c0=c0|c1=c0"
         } else {
             "aformat=channel_layouts=stereo"
+        }
+    }
+
+    /// The filter that gives the sound a layout every player knows: its own if that's mono, 5.1 or 7.1,
+    /// else stereo. What else FFmpeg can write as AAC differs by version, and not every player reads it.
+    fn to_common_layout(&self) -> &'static str {
+        match (self.audio_layout.as_deref(), self.audio_channels) {
+            (Some("mono"), _) | (None, Some(1)) => "aformat=channel_layouts=mono",
+            // Its side channels are the back ones of AAC's 5.1.
+            (Some("5.1" | "5.1(side)"), _) | (None, Some(6)) => "aformat=channel_layouts=5.1",
+            (Some("7.1"), _) | (None, Some(8)) => "aformat=channel_layouts=7.1",
+            _ => self.to_stereo(),
         }
     }
 }
@@ -1747,6 +1761,7 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
             picture_at_s: 0.0,
             sound_at_s: 0.0,
             audio_channels: None,
+            audio_layout: None,
         });
     };
     let video = streams.iter().find(|s| {
@@ -1767,6 +1782,7 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
         picture_at_s,
         sound_at_s,
         audio_channels,
+        audio_layout: audio["channel_layout"].as_str().filter(|name| *name != "unknown").map(str::to_owned),
     })
 }
 
@@ -1810,7 +1826,7 @@ pub fn mux_video_with_source_audio(
     let clean_start = if start_s.is_finite() && start_s > 0.0 { start_s } else { 0.0 };
     let placed = placed("PTS", probe.picture_at_s + clean_start, Some(duration_s).filter(|s| s.is_finite() && *s > 0.0));
     // Mixed as floats: FFmpeg turns a mix of whole numbers down, 5.1.4 by 10 dB.
-    let stereo = format!("{placed},{},aformat=sample_fmts=fltp", probe.to_stereo());
+    let mixed = |layout: &str| format!("{placed},{layout},aformat=sample_fmts=fltp");
     let mux = |filters: &str, codec: &[&str]| -> Result<bool> {
         let mut args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin", "-copyts"].map(Into::into).into();
         args.extend(ffmpeg_input_args(video_mp4_path, false, true)?);
@@ -1828,11 +1844,9 @@ pub fn mux_video_with_source_audio(
         Ok(true)
     };
     if lossless_audio {
-        return mux(&format!("{stereo},aformat=sample_fmts=s32p"), &["-c:a", "alac"]);
+        return mux(&format!("{},aformat=sample_fmts=s32p", mixed(probe.to_stereo())), &["-c:a", "alac"]);
     }
-    // Some layouts AAC can't take, such as 5.1.4: those are mixed down to stereo.
-    let aac = ["-c:a", "aac", "-b:a", "192k"];
-    mux(&placed, &aac).or_else(|_| mux(&stereo, &aac))
+    mux(&mixed(probe.to_common_layout()), &["-c:a", "aac", "-b:a", "192k"])
 }
 
 #[cfg(feature = "ffmpeg")]
