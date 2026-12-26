@@ -458,9 +458,12 @@ pub mod ops {
         }
         let checkpoint = input.checkpoint.as_deref().map(str::trim).filter(|named| !named.is_empty())
             .unwrap_or_else(|| default_qwen4_checkpoint());
-        let mut last = None;
+        let mut best: Option<(divide::Divided, Vec<&'static str>)> = None;
+        let mut unread = String::new();
+        // One with something wrong is asked for once more, and told what. The better one goes.
         for attempt in 0..2 {
-            let mut payload = divide::asked(&input.prompt, &input.segments, &input.pictures);
+            let wrong = best.as_ref().map(|(_, wrong)| wrong.clone()).unwrap_or_default();
+            let mut payload = divide::asked(&input.prompt, &input.segments, &input.pictures, &wrong);
             payload.insert("seed".into(), attempt.into());
             let env = ChildAskEnvelope {
                 envelope: true,
@@ -472,19 +475,19 @@ pub mod ops {
             let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
                 .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
             match read {
-                Ok((divided, true)) => return Ok(divided),
-                Ok((divided, false)) => last = Some(Ok(divided)),
-                Err(why) => last = last.filter(std::result::Result::is_ok).or(Some(Err(why))),
+                Ok(read) if best.as_ref().is_none_or(|(_, had)| read.1.len() < had.len()) => best = Some(read),
+                Ok(_) => {}
+                Err(why) => unread = why,
+            }
+            if best.as_ref().is_some_and(|(_, wrong)| wrong.is_empty()) {
+                break;
             }
         }
-        match last {
-            Some(Ok(divided)) => {
-                req.warn("prompt", "something the prompt has in quotation marks isn't in the segments");
-                Ok(divided)
-            }
-            Some(Err(why)) => Err(refused(&why)),
-            None => Err(refused("the language model gave no reply")),
+        let Some((divided, wrong)) = best else { return Err(refused(&unread)) };
+        for wrong in wrong {
+            req.warn("prompt", format!("In the description as it's divided, {wrong}."));
         }
+        Ok(divided)
     }
 
     #[entrypoint(package = "_/prompt-enhancer")]

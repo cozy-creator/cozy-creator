@@ -92,7 +92,7 @@ fn goes(package: &str, function: &str) -> Option<Goes> {
     let interface = api::builtins::find(package)?.interface();
     let goes = interface.callables.iter().find(|callable| callable.name == function)?.goes_on.as_ref()?;
     let grid = FrameGrid::new(goes.every, goes.offset, goes.least, goes.most);
-    Some(Goes { fps: goes.fps, grid, carries: goes.carries })
+    Goes::new(goes.fps, grid, goes.carries)
 }
 
 /// A single approved interval. Never publish a composite containing unrendered draft spans.

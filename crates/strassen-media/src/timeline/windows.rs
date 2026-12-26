@@ -15,6 +15,24 @@ pub struct Goes {
 }
 
 impl Goes {
+    /// None: with these numbers some shot would have a go its model can't make.
+    pub fn new(fps: u32, grid: FrameGrid, carries: u32) -> Option<Self> {
+        let goes = Self { fps, grid, carries };
+        if fps == 0 || grid.stride == 0 || grid.offset > grid.max_frames || carries + grid.stride > grid.max_frames {
+            return None;
+        }
+        // Longer shots repeat what shots of up to three goes have.
+        let made = |frames: u32| {
+            let ends = goes.ends(frames, false);
+            let starts = std::iter::once(0).chain(ends.iter().copied());
+            starts.zip(&ends).enumerate().all(|(n, (start, &end))| {
+                let made = (if n > 0 { carries } else { 0 }) + (end - start).next_multiple_of(if n > 0 { grid.stride } else { 1 });
+                (grid.min_frames..=grid.max_frames).contains(&made) && made % grid.stride == grid.offset % grid.stride
+            })
+        };
+        (grid.max_frames + 1..=3 * grid.max_frames).all(made).then_some(goes)
+    }
+
     /// The frames one go adds to what it goes on from: whole steps of the grid.
     const fn most_added(&self) -> u32 {
         (self.grid.max_frames - self.carries) / self.grid.stride * self.grid.stride
@@ -230,6 +248,15 @@ mod tests {
     use super::*;
 
     const H3: Goes = Goes { fps: 24, grid: FrameGrid::new(17, 5, 124, 362), carries: 22 };
+
+    #[test]
+    fn numbers_a_model_cant_work_with_make_no_goes() {
+        let goes = |least: u32, most: u32, carries: u32| Goes::new(24, FrameGrid::new(17, 5, least, most), carries);
+        assert_eq!(goes(124, 362, 22), Some(H3));
+        // Not where the model can end a go; a go shorter than it makes; nothing left to add.
+        assert_eq!((goes(124, 362, 24), goes(209, 362, 22), goes(5, 22, 22), goes(5, 22, 5)), (None, None, None, Some(Goes { fps: 24, grid: FrameGrid::new(17, 5, 5, 22), carries: 5 })));
+        assert_eq!((Goes::new(0, H3.grid, 22), Goes::new(24, FrameGrid::new(0, 5, 124, 362), 22)), (None, None));
+    }
 
     #[test]
     fn a_shot_is_cut_into_as_few_goes_as_fit_each_ending_where_the_model_can() {
