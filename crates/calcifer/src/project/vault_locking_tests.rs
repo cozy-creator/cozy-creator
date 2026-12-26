@@ -943,7 +943,7 @@ async fn a_closed_projects_choice_of_machines_counts() {
     for named in [id, vault.root.to_str().unwrap()] {
         assert_eq!(goes(named).unwrap(), [On::Machine("chosen".into())]);
     }
-    let ahead = crate::enhance::Place { project: Some(id.into()), speculative: true, ..Default::default() };
+    let ahead = crate::enhance::Place { project: Some(id.into()), priority: ::api::machine::Priority::Batch, ..Default::default() };
     let ahead = tokio::time::timeout(Duration::from_secs(20), crate::vlm::run_json_call(&api, ahead, "qwen4/ask", Default::default()));
     assert_eq!(ahead.await.expect("sent somewhere").unwrap_err().code, "speculative_deferred");
 

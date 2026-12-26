@@ -3787,7 +3787,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     // What the ask finds is its answer's: the walk it joins or begins says only what it does.
     let lines = std::cell::RefCell::new(Vec::<Said>::new());
     let say = |message: String| lines.borrow_mut().push(Said { level: NoteLevel::Warning, message, names: vec![] });
-    for warning in placement_warnings {
+    for warning in placement_warnings.into_iter().chain(project.folder.machines_ended().filter(|_| any)) {
         say(warning);
     }
     let said = |name: &str, message: String| lines.borrow_mut().push(Said { level: NoteLevel::Info, message, names: vec![name.to_owned()] });
@@ -4067,6 +4067,9 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     let mut board = project.jobs.board();
     actions::scope(&mut board, ids);
     drop(walking);
+    if ask.target.any {
+        project.folder.machines_ended_said();
+    }
     Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, takes, queued, said: lines, next: vec!["cozy status".into()], board })
 }
 
@@ -8922,8 +8925,9 @@ pub(crate) fn chosen(api: &Api, folder: &Folder) -> Result<Vec<String>, Error> {
             live.push(name);
         }
     }
+    let keep = || if live.is_empty() { folder.end_machines(&kept) } else { folder.set_machines(&live) };
     if live != kept
-        && let Err(e) = folder.set_machines(&live)
+        && let Err(e) = keep()
     {
         crate::private_io::warn_of(&folder.dir, &format!("its machines keep their old names ({})", e.code), || e.message.clone());
     }

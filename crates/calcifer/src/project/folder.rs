@@ -39,6 +39,8 @@ const RUNS_OF: &str = "runs_calcifer";
 pub(super) const UNREAD: &str = "unread";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
+/// Those of `MACHINES` that ended last, while no run has said so.
+const MACHINES_ENDED: &str = "machines_ended";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
 const APPEARANCE: &str = "appearance";
 
@@ -2004,9 +2006,37 @@ impl Folder {
     pub(crate) fn set_machines(&self, machines: &[String]) -> Result<(), Error> {
         let kept = (!machines.is_empty()).then(|| serde_json::to_string(machines).expect("names serialize"));
         self.act(|| {
-            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((MACHINES.to_owned(), kept));
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.extend([(MACHINES.to_owned(), kept), (MACHINES_ENDED.to_owned(), None)]);
             Ok(())
         })
+    }
+
+    /// Its last machines, `named`, have ended: it has none chosen, which its next run says ([`Self::machines_ended`]).
+    pub(crate) fn end_machines(&self, named: &[String]) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.extend([(MACHINES.to_owned(), None), (MACHINES_ENDED.to_owned(), Some(named.join(", ")))]);
+            Ok(())
+        })
+    }
+
+    /// What its next run says of its machines, if its last ones ended since it chose them.
+    pub(crate) fn machines_ended(&self) -> Option<String> {
+        let named = self.reading_db(|conn| db::meta(conn, MACHINES_ENDED)).ok().flatten()?;
+        Some(format!("None of the machines chosen for this project is there any more ({named}), so its runs go to any of yours now."))
+    }
+
+    /// A run said it, if there was anything to say.
+    pub(crate) fn machines_ended_said(&self) {
+        if self.machines_ended().is_none() {
+            return;
+        }
+        let said = self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((MACHINES_ENDED.to_owned(), None));
+            Ok(())
+        });
+        if let Err(e) = said {
+            tracing::warn!(code = %e.code, "a project's next run says again that its machines ended");
+        }
     }
 
     /// How the page looks with it open (cl-1097); none: as everywhere. A local setting, as its machines are.

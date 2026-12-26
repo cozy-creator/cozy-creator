@@ -293,7 +293,10 @@ impl Model {
         }
         state.busy = *project.walking.lock().expect("walking lock");
         state.key = project.key();
-        state.machines = project.folder.machines().unwrap_or_default();
+        match project.folder.machines() {
+            Ok(machines) => state.machines = machines,
+            Err(e) => state.warnings.insert(0, api::calcifer::project::Warning::of_project(e.into_message())),
+        }
         state.board = board_of(project);
         let walk = project.folder.walk_now().unwrap_or_default();
         state.queue = queue(project, &walk);
