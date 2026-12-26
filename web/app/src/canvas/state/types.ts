@@ -7,7 +7,7 @@ export type NodeId = string & { readonly __brand: "NodeId" }
 
 export const asNodeId = (raw: string): NodeId => raw as NodeId
 
-/** Monotonic project order counter (`nextProjectOrder()`), never wall-clock `performance.now()`. */
+/** A revision of the project: one more with each commit, whoever made it (cl-1704). */
 export type MutationSeq = number
 
 export const NOT_YET: MutationSeq = Number.POSITIVE_INFINITY
@@ -70,8 +70,10 @@ export interface PendingWriteState {
   readonly baseRev: string | null
   readonly ownEtags: ReadonlySet<string>
   readonly lastOwnEtag: string | null
-  /** `NOT_YET` while `inFlightCount > 0`; finite `ackSeq` once drained; `-1` when no sent write awaits readback. */
+  /** `NOT_YET` while `inFlightCount > 0`; `acked` once drained; `-1` when no sent write awaits readback. */
   readonly seq: MutationSeq
+  /** The revision that has every write of it answered so far. */
+  readonly acked?: MutationSeq
 }
 
 /** Snapshot captured on delete so refusal or Undo restores the exact record and detached notes. */
@@ -125,9 +127,7 @@ export type NodeOverlay =
       readonly kind: "deleting"
       readonly serverName: string
       readonly snapshot: GoneSnapshot
-      readonly startedSeq: MutationSeq
       readonly ackSeq: MutationSeq | null
-      readonly sawConcurrentRecreate: boolean
       readonly baseRev: string | null
     }
 
@@ -143,7 +143,6 @@ export type PoseOverlay =
       readonly baseCanvasSeq: number
       readonly edits: ReadonlySet<string>
       readonly stage: "queued" | "in_flight" | "acked"
-      readonly ackSeq: MutationSeq | null
       readonly ackAt?: number
       readonly ackCanvasSeq?: number
     }

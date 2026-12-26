@@ -335,6 +335,8 @@ const asks = (path: string) => path.split("?")[0].endsWith("/held")
 export class Client {
   readonly transport: Transport
   private hooks: Hooks
+  /** By project, the highest revision that the answer to a write named: that write is in it. */
+  private revisions = new Map<string, number>()
 
   constructor(transport: Transport, hooks: Hooks) {
     this.transport = transport
@@ -343,6 +345,19 @@ export class Client {
 
   retireProject(id: string) { this.transport.retireProject(id) }
   allowProject(id: string) { this.transport.allowProject(id) }
+
+  /** The project's revision that has every write of it answered so far. */
+  wrote(id: string): number {
+    return this.revisions.get(id) ?? 0
+  }
+
+  /** Another Calcifer may answer from now on, and count from elsewhere. */
+  heardAnew() { this.revisions.clear() }
+
+  private heard(path: string, response: Response) {
+    const [revision, id] = [Number(response.headers.get("Cozy-Revision")), /^\/v1\/projects\/([^/?]+)/.exec(path)?.[1]]
+    if (revision && id) this.revisions.set(decodeURIComponent(id), Math.max(revision, this.wrote(decodeURIComponent(id))))
+  }
 
   /** What can't reach Calcifer tries again where that's safe, saying each attempt, then gives up. */
   private async send(path: string, init: RequestInit = {}, options: Options = {}): Promise<Response> {
@@ -357,6 +372,7 @@ export class Client {
       let failure: ApiError
       try {
         const response = await this.transport.fetch(path, options.once ? { ...init, signal: options.once } : init)
+        this.heard(path, response)
         if (response.ok || options.accept?.includes(response.status)) {
           if (attempt > 1) say(0)
           return response

@@ -135,7 +135,7 @@ async fn each_word_is_there_once_and_in_its_place() {
         let c = f.home.path().join("C");
         f.clone_to(&c).await;
         let computers = [calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await];
-        let read = |of: &Computer| (words(of, "one"), of.0.folder.reading_document(|_, heads| heads).unwrap());
+        let read = |of: &Computer| (words(of, "one"), of.0.folder.reading_document(|_, heads, _| heads).unwrap());
         let mut pages = [0, 1, 2].map(|at| read(&computers[at]));
         let mut trail = vec![];
         for _ in 0..30 {

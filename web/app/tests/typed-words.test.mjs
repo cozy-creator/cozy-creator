@@ -14,12 +14,11 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, carried, edits, merge, nextProjectOrder
+let vite, CanvasStore, ApiError, carried, edits, merge
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
   ;({ carried, edits, merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
-  ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
 })
 after(() => vite.close())
@@ -72,8 +71,9 @@ const serving = () => {
 const page = (calcifer) => {
   const [queue, notes, news] = [[], [], []]
   const own = { news, unread: false }
-  let held, asking, going
+  let held, asking, going, wrote = 0
   const client = {
+    wrote: () => wrote,
     patchAsset: (_project, _name, body) => new Promise((yes, no) => { held = { body, yes, no } }),
     readAssets: () => new Promise((yes, no) => {
       const { heads, asset } = calcifer.said()
@@ -83,12 +83,12 @@ const page = (calcifer) => {
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
   store.note = (text, error) => notes.push(error?.body?.code ?? text)
   store.attach(new Proxy({}, { get: () => () => undefined }))
-  store.ports = { ...store.ports, readAgain() { news.push({ row: calcifer.said(), began: nextProjectOrder() }) }, readWhole() {}, onFirstRead() {} }
+  store.ports = { ...store.ports, readAgain() { news.push({ row: calcifer.said() }) }, onFirstRead() {} }
   store.applyCanvas({ hero: { x: 0, y: 0 } })
   const hear = () => {
     if (!news.length) return
-    const { row: { heads, asset }, began = nextProjectOrder() } = news.shift()
-    store.applyState({ id: "p", name: "p", assets: [asset], queue: [], entities: [], heads, began, wholeBegan: began })
+    const { row: { heads, asset } } = news.shift()
+    store.applyState({ id: "p", name: "p", assets: [asset], queue: [], entities: [], heads, seq: Number(heads[0]) })
   }
   news.push({ row: calcifer.said() })
   hear()
@@ -104,6 +104,7 @@ const page = (calcifer) => {
     going.taken = true
     if (!held) return // nothing of it had changed, so nothing was sent
     try { held.yes(calcifer.patch(held.body, own)) } catch (error) { if (!(error instanceof ApiError)) throw error; held.no(error) }
+    wrote = calcifer.now.at
   }
   const answer = async () => {
     if (!going?.taken) return
@@ -255,8 +256,8 @@ it("keeps what was saved when news of another box comes that was told before", a
   const before = calcifer.said()
   type("prompt", "p, and more")
   await settle()
-  const began = nextProjectOrder(), other = { ...before.asset, name: "other", etag: "o1" }
-  store.applyState({ id: "p", name: "p", assets: [before.asset, other], queue: [], entities: [], heads: before.heads, began, wholeBegan: 1, beganOf: { other: began } })
+  const other = { ...before.asset, name: "other", etag: "o1" }
+  store.applyState({ id: "p", name: "p", assets: [before.asset, other], queue: [], entities: [], heads: before.heads, seq: 0, seqOf: { other: 1 } })
   assert.equal(prompt(), "p, and more")
 })
 
@@ -264,8 +265,7 @@ it("says that what's typed is lost with a box that was deleted, and only then", 
   for (const [does, said] of [[() => {}, []], [({ type }) => type("prompt", "p, and more"), ["hero was deleted, and what you typed in it is lost"]], [async ({ type, settle }) => { type("prompt", "p, and more"); await settle() }, []]]) {
     const hers = page(serving())
     await does(hers)
-    const began = nextProjectOrder()
-    hers.store.applyState({ id: "p", name: "p", assets: [], queue: [], entities: [], heads: ["9"], began, wholeBegan: began })
+    hers.store.applyState({ id: "p", name: "p", assets: [], queue: [], entities: [], heads: ["9"], seq: 9 })
     assert.deepEqual(hers.notes, said)
   }
 })

@@ -1,6 +1,6 @@
 // What the page reads that api/calcifer.ts, which api generates, does not declare: its own state, and JSON the API leaves
 // untyped, read as far as the page reads it.
-import type { NewMachine, ProjectEventCursor, ProjectState } from "./api/calcifer"
+import type { NewMachine, ProjectState } from "./api/calcifer"
 
 
 
@@ -42,10 +42,10 @@ export type Media = "image" | "video" | "audio"
 export type Rent = Omit<Extract<NewMachine, { kind: "rent" }>, "kind">
 
 /** A project as this page holds it, with a page-local read-start order and any entities named by an older project file. */
-/** `headsOf`: the project document's heads each asset read alone was read at; the rest were read at `heads`. `wholeBegan`: when the last
- *  read of the whole project began; a read of some of its boxes says nothing of the others (`began` is that read's). `beganOf`: when the
- *  read of each asset read alone since then began. `coveredOf`: the stream's event that read covers, as `covered` is the whole's. */
-export type Project = ProjectState & { began?: number; wholeBegan?: number; beganOf?: Record<string, number>; coveredOf?: Record<string, ProjectEventCursor>; entities?: Entity[]; headsOf?: Record<string, string[]> }
+/** `headsOf`: the project document's heads each asset read alone was read at; the rest were read at `heads`. `seqOf`: the project's revision that
+ *  what's said here of a name is from, be it a box or that there's none by it, where that's newer than the last read of the whole project
+ *  (`seq`). `headSeq`: the same of all that's said besides the boxes. */
+export type Project = ProjectState & { entities?: Entity[]; headsOf?: Record<string, string[]>; seqOf?: Record<string, number>; headSeq?: number }
 
 /** A callable function declared by `cozy.package/1` (`functions`) or legacy `cozy.package.interface/1` (`entrypoints`). */
 export interface TargetFunction {

@@ -129,7 +129,6 @@ function ProjectSync({ id }: { id: string }) {
       readAgain: (names, fresh) => bridge.readAgain(id, names, fresh),
       forget: (names) => bridge.forget(id, names),
       forgotten: (names) => bridge.forgotten(id, names),
-      readWhole: () => bridge.changed(id, {}),
     })
   }, [bridge, store, id])
   return null

@@ -62,7 +62,6 @@ export type OverlayEvent =
       readonly type: "user_delete"
       readonly serverName: string
       readonly snapshot: GoneSnapshot
-      readonly startedSeq: MutationSeq
       readonly baseRev: string | null
     }
   | {
@@ -83,12 +82,11 @@ export type OverlayEvent =
       readonly present: boolean
       readonly asset?: Asset
       readonly prevAssetEtag?: string | null
-      readonly snapshotSeq: MutationSeq
-      /** When this very row was read. */
+      /** The project's revision this row is from, or that there's none by the name it was looked for. */
       readonly rowSeq: MutationSeq
-      readonly wholeSnapshotSeq: MutationSeq
       readonly oldNamePresent?: boolean
-      readonly oldNameReusedByOther?: boolean
+      /** The same of a renamed box's name before. */
+      readonly oldNameSeq?: MutationSeq
     }
   | {
       readonly type: "server_error"
@@ -113,7 +111,6 @@ export type OverlayEffect =
     }
   | { readonly type: "commit_server_name"; readonly id: NodeId; readonly serverName: string }
   | { readonly type: "revert_local_name"; readonly id: NodeId; readonly toName: string }
-  | { readonly type: "read_whole_project" }
   | { readonly type: "notify_error"; readonly message: string; readonly error: unknown }
 
 export interface OverlayTransitionResult {
@@ -149,6 +146,7 @@ function toPendingWrite(overlay: NodeOverlay): PendingWriteState | undefined {
         ownEtags: overlay.ownEtags,
         lastOwnEtag: overlay.lastOwnEtag,
         seq: overlay.seq,
+        acked: overlay.acked,
       }
     case "creating":
       if (overlay.pendingWrite) {
@@ -246,8 +244,8 @@ function applyWriteMutation(
         const remaining = Math.max(0, current.inFlightCount - 1)
         const ownEtags = event.etag ? addToSet(current.ownEtags, event.etag) : current.ownEtags
         const lastOwnEtag = event.etag ?? current.lastOwnEtag
-        const seq = remaining > 0 ? NOT_YET : event.ackSeq
-        return { ...current, inFlightCount: remaining, ownEtags, lastOwnEtag, seq }
+        const acked = Math.max(current.acked ?? -1, event.ackSeq)
+        return { ...current, inFlightCount: remaining, ownEtags, lastOwnEtag, seq: remaining > 0 ? NOT_YET : acked, acked }
       }
       if (event.op === "patch") {
         const patches =
@@ -275,7 +273,7 @@ function applyWriteMutation(
         const seq = remaining > 0
           ? NOT_YET
           : hasKeys(nextSent)
-            ? (current.seq === NOT_YET ? (event.fallbackSeq ?? -1) : current.seq)
+            ? (current.seq === NOT_YET ? (current.acked ?? event.fallbackSeq ?? -1) : current.seq)
             : -1
         return { ...current, fieldDrafts: nextDrafts, sentFields: nextSent, inFlightCount: remaining, seq }
       }
@@ -299,38 +297,21 @@ function reconcileWriteSnapshot(
     return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
   }
   const asset = event.asset
-  // A read of other boxes says nothing of what was sent to this one, and a row that came as news may be from before it.
-  const has = (seq: MutationSeq) => event.rowSeq > seq || Boolean(asset.etag && asset.etag === w.lastOwnEtag)
-  const patches = w.patches.filter(
-    (p) => p.seq >= event.snapshotSeq || !(has(p.seq) || (p.adds !== undefined && asset.prefixes?.some((held) => held.number === p.adds))),
-  )
-  const maxPatchSeq = w.patches.reduce((max, p) => Math.max(max, p.seq), -1)
-  const effectiveSeq = Math.max(w.seq, maxPatchSeq)
-  const stale = effectiveSeq >= 0 && event.snapshotSeq <= effectiveSeq
-  const between = Boolean(asset.etag && asset.etag !== w.lastOwnEtag && w.ownEtags.has(asset.etag))
+  // A row from before a change of this page's says nothing of it: that lies over it still.
+  const has = (seq: MutationSeq) => event.rowSeq >= seq
+  const patches = w.patches.filter((p) => p.seq === NOT_YET || !(has(p.seq) || (p.adds !== undefined && asset.prefixes?.some((held) => held.number === p.adds))))
   const mine =
     forceMine ||
     w.inFlightCount > 0 ||
     Boolean(asset.etag && (asset.etag === w.lastOwnEtag || w.ownEtags.has(asset.etag)))
 
-  const settledOwnEtags =
-    !stale && !between && patches.length === 0 && w.inFlightCount === 0 && !hasKeys(w.sentFields)
-  const shouldClearSent = !stale && !between && (has(w.seq) || !hasKeys(w.sentFields)) && (asset.etag !== event.prevAssetEtag || w.seq >= 0 || settledOwnEtags)
-  const nextWrite: PendingWriteState = shouldClearSent
-    ? {
-        ...w,
-        patches,
-        sentFields: w.inFlightCount > 0 ? w.sentFields : {},
-        seq: w.inFlightCount > 0 ? w.seq : -1,
-        ownEtags: w.inFlightCount > 0 ? w.ownEtags : EMPTY_SET,
-        lastOwnEtag: w.inFlightCount > 0 ? w.lastOwnEtag : null,
-      }
-    : { ...w, patches }
+  // What's typed goes on from the words shown: while a change lies over the row, those aren't the row's.
+  const settled = !patches.length && w.inFlightCount === 0 && has(w.seq)
+  const nextWrite: PendingWriteState = settled ? { ...w, patches, sentFields: {}, seq: -1, acked: undefined, ownEtags: EMPTY_SET, lastOwnEtag: null } : { ...w, patches }
 
-  const runTypedOver = shouldClearSent && w.inFlightCount === 0
   return {
     overlay: overlayFromWrite(nextWrite),
-    effects: [{ type: "reconcile_asset", id, asset, mine, runTypedOver }],
+    effects: [{ type: "reconcile_asset", id, asset, mine, runTypedOver: settled }],
   }
 }
 
@@ -382,9 +363,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               kind: "deleting",
               serverName: event.serverName,
               snapshot: event.snapshot,
-              startedSeq: event.startedSeq,
               ackSeq: null,
-              sawConcurrentRecreate: false,
               baseRev: event.baseRev,
             },
             effects: [],
@@ -468,9 +447,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               kind: "deleting",
               serverName: event.serverName,
               snapshot: event.snapshot,
-              startedSeq: event.startedSeq,
               ackSeq: null,
-              sawConcurrentRecreate: false,
               baseRev: event.baseRev,
             },
             effects: [],
@@ -534,13 +511,11 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
           return { overlay, effects: [] }
         }
         case "server_snapshot": {
-          // Submitting, or stale read begun at/before create ack: keep creating record intact.
-          if (overlay.stage !== "acked" || event.snapshotSeq <= overlay.seq) {
+          // Submitting, or from before it was made: keep creating record intact.
+          if (overlay.stage !== "acked" || event.rowSeq < overlay.seq) {
             return { overlay, effects: [] }
           }
           if (!event.present || !event.asset) {
-            // A read of other boxes only says nothing of a file's new one.
-            if (overlay.initialAsset?.sha256 && event.wholeSnapshotSeq <= overlay.seq) return { overlay, effects: [] }
             return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
           }
           const carried = toPendingWrite(overlay)
@@ -633,9 +608,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               kind: "deleting",
               serverName: event.serverName,
               snapshot: event.snapshot,
-              startedSeq: event.startedSeq,
               ackSeq: null,
-              sawConcurrentRecreate: false,
               baseRev: event.baseRev,
             },
             effects: [],
@@ -701,11 +674,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
             return { overlay, effects: [] }
           }
 
-          const settled =
-            event.wholeSnapshotSeq > overlay.seq ||
-            (event.present &&
-              event.asset?.name === overlay.draftName &&
-              (!event.oldNamePresent || (event.snapshotSeq > overlay.seq && Boolean(event.oldNameReusedByOther))))
+          const settled = event.rowSeq >= overlay.seq && (!event.oldNamePresent || (event.oldNameSeq ?? 0) >= overlay.seq)
 
           if (!settled) {
             // Never drop box on partial offline read omitting renamed box (e2e 44082601717).
@@ -809,9 +778,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               kind: "deleting",
               serverName: event.serverName,
               snapshot: event.snapshot,
-              startedSeq: event.startedSeq,
               ackSeq: null,
-              sawConcurrentRecreate: false,
               baseRev: event.baseRev,
             },
             effects: [],
@@ -863,23 +830,12 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
             }
           }
           if (event.op !== "delete") return { overlay, effects: [] }
-          // e2e 43722005881: concurrent recreate seen before DELETE ack -> force read_whole_project.
-          const effects: OverlayEffect[] = overlay.sawConcurrentRecreate ? [{ type: "read_whole_project" }] : []
-          return {
-            overlay: { ...overlay, ackSeq: event.ackSeq, sawConcurrentRecreate: false },
-            effects,
-          }
+          return { overlay: { ...overlay, ackSeq: event.ackSeq }, effects: [] }
         }
         case "server_snapshot": {
-          if (!event.present || (overlay.ackSeq !== null && event.snapshotSeq > overlay.ackSeq)) {
-            // Tombstone settled: drop it (if `present`, reconcileSnapshot will spawn a fresh idle record).
+          // Gone, or another made by its name since (`reconcileSnapshot` spawns that one): the tombstone goes.
+          if (!event.present || (overlay.ackSeq !== null && event.rowSeq > overlay.ackSeq)) {
             return { overlay: { kind: "idle" }, effects: [], dropRecord: true }
-          }
-          if (event.present && event.snapshotSeq > overlay.startedSeq) {
-            if (overlay.ackSeq === null) {
-              return { overlay: { ...overlay, sawConcurrentRecreate: true }, effects: [] }
-            }
-            return { overlay, effects: [{ type: "read_whole_project" }] }
           }
           return { overlay, effects: [] }
         }

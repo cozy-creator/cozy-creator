@@ -4,11 +4,10 @@ import { Client } from "../api/client"
 import { EventStream } from "../api/events"
 import { forgetPictures } from "../api/kept"
 import { Outbox } from "../api/outbox"
-import { nextProjectOrder } from "../api/projectOrder"
-import { applyRunsToLists, hearing, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
+import { applyRunsToLists, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, type Said, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
-import type { Asset, Machine, MachineList, ProjectState, Run, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
+import type { Machine, MachineList, Run, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
 import type { Project } from "../types"
 import { revokeProjectMedia } from "../canvas/Media"
 import { clearSteady } from "../canvas/RunFace"
@@ -23,18 +22,6 @@ const MOST_ASSETS = 64
 /** Maximum detached idle project stores kept parked across project switches (cl-1399 WL-8 / cl-1404 WC-10). */
 const MAX_PARKED_CANVASES = 3
 
-/** Coalesced inline `project.changed` delta queued for the next animation frame (cl-1399 WL-4). */
-interface PendingInline {
-  rows: Map<string, Asset>
-  gone: Set<string>
-  state?: ProjectState
-  heads: Record<string, string[]>
-  cursor: ProjectEventCursor | null
-  began: number
-  /** The whole read it goes onto (`wholeBegan`). One that landed since has all of this, or later. */
-  onto?: number
-}
-
 /** What's to read of a project, and when it last was. */
 interface Owed {
   timer?: ReturnType<typeof setTimeout>
@@ -42,11 +29,12 @@ interface Owed {
   flying: boolean
   urgent: boolean
   names: Set<string>
-  gone: Set<string>
   head: boolean
   whole: boolean
   wholeCursor: ProjectEventCursor | null
 }
+
+const cursorOf = (said: Said[] = []) => said.flatMap(({ cursor }) => cursor ?? []).at(-1)
 
 /** Stream events into the query cache. The stream invalidates, so nothing goes stale by itself. */
 export class Bridge {
@@ -74,8 +62,8 @@ export class Bridge {
   private taken = new Map<string, Map<string, boolean>>()
   /** Absent newest-version tokens that already used their one-shot `READ_GAP_MS` bypass, by project id. */
   private fastRead = new Map<string, Set<string>>()
-  /** Inline `project.changed` deltas batched per animation frame (cl-1399 WL-4). */
-  private pendingInline = new Map<string, PendingInline>()
+  /** What `project.changed` said, for the next animation frame (cl-1399 WL-4). */
+  private pendingInline = new Map<string, Said[]>()
   private inlineFrame: { kind: "raf"; id: number } | { kind: "timer"; id: ReturnType<typeof setTimeout> } | null = null
   /** True only while waiting for the first `hello` of a fresh boot before any live stream or reconnect, so cold boot doesn't refetch what just resolved. */
   private awaitingInitialHello: boolean
@@ -129,29 +117,18 @@ export class Bridge {
    * What the stream said changed of a project: at once if none was read lately, else one read per `READ_GAP_MS`, so a burst shows as it goes,
    * in few reads. One at a time, and one more if it changed during that read. Only what changed is read, whatever else the project holds.
    */
-  changed(id: string, change: { assets?: string[] | null; gone?: string[]; head?: boolean; cursor?: ProjectEventCursor | null }) {
+  changed(id: string, change: { assets?: string[] | null; head?: boolean; cursor?: ProjectEventCursor | null }) {
     if (this.privateBlocked.has(id)) return
     let slot = this.owed.get(id)
-    if (!slot) this.owed.set(id, (slot = { read: 0, flying: false, urgent: false, names: new Set(), gone: new Set(), head: false, whole: false, wholeCursor: null }))
-    // What's said last of a box is what's read: changed, then gone, it's gone, and no read asks for it; gone, then back, it's read.
-    let gone = this.gone.get(id)
-    if (!gone) this.gone.set(id, (gone = new Set()))
-    const taken = this.taken.get(id)
+    if (!slot) this.owed.set(id, (slot = { read: 0, flying: false, urgent: false, names: new Set(), head: false, whole: false, wholeCursor: null }))
+    const [gone, taken] = [this.gone.get(id), this.taken.get(id)]
     for (const name of change.assets ?? []) {
       slot.names.add(name)
-      slot.gone.delete(name)
-      gone.delete(name)
+      gone?.delete(name)
       if (taken?.get(name)) taken.delete(name)
-    }
-    for (const name of change.gone ?? []) {
-      slot.gone.add(name)
-      slot.names.delete(name)
-      gone.add(name)
-      taken?.delete(name)
     }
     slot.head ||= Boolean(change.head)
     if (!change.assets) {
-      this.pendingInline.delete(id)
       const cursor = change.cursor ?? null
       if (!slot.whole) slot.wholeCursor = cursor
       else if (!cursor || !slot.wholeCursor || cursor.generation !== slot.wholeCursor.generation) slot.wholeCursor = null
@@ -178,11 +155,9 @@ export class Bridge {
     let taken = this.taken.get(id)
     if (!taken) this.taken.set(id, (taken = new Map()))
     const slot = this.owed.get(id)
-    const pending = this.pendingInline.get(id)
     for (const name of names) {
       taken.set(name, false)
       slot?.names.delete(name)
-      pending?.rows.delete(name)
     }
   }
 
@@ -247,7 +222,7 @@ export class Bridge {
       held.read = performance.now()
       await this.read(id, held)
       held.flying = false
-      if (held.whole || held.head || held.names.size || held.gone.size) this.go(id, held)
+      if (held.whole || held.head || held.names.size) this.go(id, held)
     }, delay)
   }
 
@@ -259,9 +234,8 @@ export class Bridge {
     const whole = held.whole || tooMany
     const cursor = held.wholeCursor
     const taken = this.taken.get(id)
-    const [names, gone, head] = [[...held.names].filter((name) => !taken?.has(name)), [...held.gone], held.head]
+    const [names, head] = [[...held.names].filter((name) => !taken?.has(name)), held.head]
     held.names.clear()
-    held.gone.clear()
     Object.assign(held, { head: false, whole: false, wholeCursor: null })
     const query = this.queries.getQueryCache().find({ queryKey: key })
     // Hidden projects keep their cached copy + cursor and catch up via SSE replay on show (cl-1360).
@@ -274,37 +248,24 @@ export class Bridge {
       await this.queries.refetchQueries({ queryKey: key })
       return
     }
-    const began = nextProjectOrder()
-    const heard = hearing(this.stream, id)
     try {
-      // What changed, in one read that says a box gone as an answer: one deleted as it's asked for is no 404 a browser logs (cl-973).
+      // What changed, in one read that says a box gone as an answer: one deleted as it's asked for is no 404 a browser logs (cl-973). One not
+      // found stays until the stream says it's gone: taken off now, one renamed would come as another box, and its Focus and what's typed in it go.
       const [read, said] = await Promise.all([
         names.length ? this.client.readAssets(id, names) : undefined,
         head ? this.client.projectHead(id) : undefined,
       ])
       if (this.privateBlocked.has(id) || (this.privacyEpoch.get(id) ?? 0) !== epoch) return
-      // What the stream brought meanwhile goes in first, not with the next frame: the state would count as new as this read with a box in it
-      // from before both, and what a person typed and saved since would go from their field for that frame (cl-1702).
+      // What the stream brought meanwhile goes in first, not with the next frame: it may be newer than this.
       this.clearInlineFlush()
       this.flushInline()
-      // A box the stream brought since is as it said, and one this page took off meanwhile stays off: this read is older. One the stream
-      // only named is read again after this.
-      const newer = new Set(heard.since(read?.covered).flatMap(({ event }) => [...(event.rows ?? []).map(({ name }) => name), ...(event.gone ?? [])]))
-      const asked = (read?.found ?? []).filter(({ name }) => !newer.has(name) && !this.taken.get(id)?.has(name))
-      const at = read?.heads ?? []
-      const heads: Record<string, string[]> = Object.fromEntries(at.length ? asked.map((asset) => [asset.name, at]) : [])
-      // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
-      // come as another box, and its Focus and what's typed in it would go.
-      const left = gone.filter((name) => this.gone.get(id)?.has(name))
-      const each = <T,>(what: T | null | undefined): Record<string, T> => (what == null ? {} : Object.fromEntries(asked.map(({ name }) => [name, what])))
-      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor, each(began), each(read?.covered)), began })
+      const all: Said[] = [...(read ? [{ seq: read.seq, rows: read.found, heads: read.heads, generation: read.covered?.generation }] : []), ...(said ? [{ seq: said.seq, head: said }] : [])]
+      if (all.length) this.queries.setQueryData<Project>(key, (state) => state && all.reduce(withAssets, state))
       if (cursor) this.stream.setCursor(id, cursor)
     } catch {
       // Whatever kept it from reading those, the next says why, of all of it.
       held.whole = true
       held.wholeCursor = null
-    } finally {
-      heard.done()
     }
   }
 
@@ -384,22 +345,9 @@ export class Bridge {
     this.pendingInline.clear()
     for (const [id, batch] of batches) {
       if (this.privateBlocked.has(id)) continue
-      const rows = [...batch.rows.values()]
-      if (!rows.length && !batch.gone.size && !batch.state && !batch.cursor) continue
-      this.queries.setQueryData<Project>(["project", id], (prev) =>
-        prev && prev.wholeBegan === batch.onto ? {
-          ...withAssets(
-            prev,
-            rows,
-            batch.gone,
-            batch.state ? { ...batch.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
-            batch.heads,
-            batch.cursor,
-          ),
-          began: batch.began,
-        } : prev,
-      )
-      if (batch.cursor) this.stream.setCursor(id, batch.cursor)
+      this.queries.setQueryData<Project>(["project", id], (state) => state && batch.reduce(withAssets, state))
+      const cursor = cursorOf(batch)
+      if (cursor) this.stream.setCursor(id, cursor)
     }
   }
 
@@ -419,6 +367,7 @@ export class Bridge {
         this.pendingInline.clear()
         this.clearInlineFlush()
         this.revs.clear()
+        this.client.heardAnew()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
         this.refreshGlobals(false)
@@ -512,7 +461,7 @@ export class Bridge {
       case "project.changed": {
         if (this.privateBlocked.has(event.id)) break
         const state = this.queries.getQueryData<Project>(["project", event.id])
-        const queuedCursor = this.pendingInline.get(event.id)?.cursor
+        const queuedCursor = cursorOf(this.pendingInline.get(event.id))
         // Guard multi-tab `{whole: true}` and stale/duplicate events: a tab already at `>= cursor`
         // ignores the signal instead of re-fetching the whole project (cl-1360).
         if (event.cursor && (isCursorAtOrPast(state?.covered, event.cursor) || isCursorAtOrPast(queuedCursor, event.cursor))) {
@@ -526,81 +475,52 @@ export class Bridge {
           break
         }
         // Apply inline rows, head, canvas, runs, and thumbs directly without `/read` or `?assets=false` (cl-1142, cl-1360).
-        if (event.rows != null || event.state != null || event.canvas != null || event.runs?.length || event.thumbs?.length) {
-          const began = nextProjectOrder()
-          // Of a box read since, what comes late from before that read is no news (cl-1702).
-          const news = (name: string) => !isCursorAtOrPast(state?.coveredOf?.[name], event.cursor)
-          const rows = (event.rows ?? []).filter(({ name }) => news(name))
-          const gone = (event.gone ?? []).filter(news)
-          const taken = this.taken.get(event.id)
-          let goneSet = this.gone.get(event.id)
-          if (!goneSet) this.gone.set(event.id, (goneSet = new Set()))
-          const filteredRows = rows.filter((row) => {
-            goneSet!.delete(row.name)
-            if (taken?.get(row.name)) taken.delete(row.name)
-            return !taken?.has(row.name)
-          })
-          for (const name of gone) {
-            goneSet.add(name)
-            taken?.delete(name)
-          }
-          const at = event.heads ?? []
-          const needsAssetFetch = Boolean(event.assets?.length && event.rows == null)
-          const needsHeadFetch = Boolean(event.head && event.state == null)
-          // With a read of the whole owed, what this covers leaves out what that's for.
-          const inlineCursor = needsAssetFetch || needsHeadFetch || this.owed.get(event.id)?.whole ? null : (event.cursor ?? null)
-          if (state || needsAssetFetch || needsHeadFetch) {
-            this.revs.set(event.id, revision)
-          }
-          if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
-            let batch = this.pendingInline.get(event.id)
-            if (!batch || batch.onto !== state.wholeBegan) {
-              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, onto: state.wholeBegan }
-              this.pendingInline.set(event.id, batch)
-            }
-            for (const row of filteredRows) {
-              batch.rows.set(row.name, row)
-              batch.gone.delete(row.name)
-              if (at.length) batch.heads[row.name] = at
-            }
-            for (const name of gone) {
-              batch.gone.add(name)
-              batch.rows.delete(name)
-              delete batch.heads[name]
-            }
-            if (event.state != null) batch.state = event.state
-            if (inlineCursor && (!batch.cursor || batch.cursor.generation !== inlineCursor.generation || inlineCursor.sequence > batch.cursor.sequence)) {
-              batch.cursor = inlineCursor
-            }
-            batch.began = began
-            this.scheduleInlineFlush()
-          }
-          if (event.canvas) {
-            this.canvases.get(event.id)?.applyRows(event.canvas, event.canvas_seq ?? 0)
-          }
-          if (event.runs?.length) {
-            for (const run of event.runs) {
-              const runKey = `${run.project_id ?? "job"}\0${run.id}`
-              this.runs.set(runKey, newerRun(this.runs.get(runKey), run))
-            }
-            this.flushRuns()
-          }
-          if (event.thumbs?.length) {
-            for (const sha256 of event.thumbs) {
-              heardThumb({ type: "thumb", project: event.id, sha256 })
-            }
-          }
-          if (needsAssetFetch || needsHeadFetch) {
-            this.changed(event.id, {
-              assets: needsAssetFetch ? event.assets : [],
-              head: needsHeadFetch,
-              cursor: event.cursor,
-            })
-          }
-          break
+        const { rows, gone = [], heads, state: top } = event
+        const taken = this.taken.get(event.id)
+        let goneSet = this.gone.get(event.id)
+        if (!goneSet) this.gone.set(event.id, (goneSet = new Set()))
+        for (const { name } of rows ?? []) {
+          goneSet.delete(name)
+          if (taken?.get(name)) taken.delete(name)
         }
-        this.revs.set(event.id, revision)
-        this.changed(event.id, event)
+        for (const name of gone) {
+          goneSet.add(name)
+          taken?.delete(name)
+        }
+        const needsAssetFetch = Boolean(event.assets?.length && rows == null)
+        const needsHeadFetch = Boolean(event.head && top == null)
+        // With a read of the whole owed, what this covers leaves out what that's for.
+        const cursor = needsAssetFetch || needsHeadFetch || this.owed.get(event.id)?.whole ? null : (event.cursor ?? null)
+        if (state || needsAssetFetch || needsHeadFetch) {
+          this.revs.set(event.id, revision)
+        }
+        if (state && event.seq != null && (rows?.length || gone.length || top || cursor)) {
+          const batch = this.pendingInline.get(event.id) ?? []
+          this.pendingInline.set(event.id, [...batch, { seq: event.seq, rows: rows ?? [], gone, head: top ?? undefined, heads, cursor }])
+          this.scheduleInlineFlush()
+        }
+        if (event.canvas) {
+          this.canvases.get(event.id)?.applyRows(event.canvas, event.canvas_seq ?? 0)
+        }
+        if (event.runs?.length) {
+          for (const run of event.runs) {
+            const runKey = `${run.project_id ?? "job"}\0${run.id}`
+            this.runs.set(runKey, newerRun(this.runs.get(runKey), run))
+          }
+          this.flushRuns()
+        }
+        if (event.thumbs?.length) {
+          for (const sha256 of event.thumbs) {
+            heardThumb({ type: "thumb", project: event.id, sha256 })
+          }
+        }
+        if (needsAssetFetch || needsHeadFetch) {
+          this.changed(event.id, {
+            assets: needsAssetFetch ? event.assets : [],
+            head: needsHeadFetch,
+            cursor: event.cursor,
+          })
+        }
         break
       }
     }

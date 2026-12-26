@@ -243,6 +243,49 @@ async fn a_project_put_back_from_its_copy_works() {
     off(&api).await;
 }
 
+/// Each write's answer names the project's revision that has it, and what's read then is at that. One given again names the newest. Put back from
+/// an older copy, the project goes on above all it said before, or a page would take what it says now for older (cl-1704).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_projects_revision_never_goes_down() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "revised");
+    let api = computer(temp.path());
+    api.projects.open(&api, &root).unwrap();
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/revised", listen.local_addr().unwrap());
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+    let write = async |method: reqwest::Method, path: &str, key: &str, body: serde_json::Value| {
+        let said = http.request(method, format!("{at}/{path}")).header("idempotency-key", key).json(&body).send().await.unwrap();
+        let revision = said.headers()["cozy-revision"].to_str().unwrap().parse::<u64>().unwrap();
+        (said.status().as_u16(), revision, said.text().await.unwrap())
+    };
+    let seq = async || http.get(&at).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["seq"].as_u64().unwrap();
+    let says = |words: &str| serde_json::json!({"fields": {"text": words}});
+
+    let (status, made, said) = write(reqwest::Method::POST, "assets", "one", serde_json::json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "a"}})).await;
+    assert!((200..300).contains(&status), "{status}: {said}");
+    assert_eq!(seq().await, made);
+    let backup = copy(&root, &temp.path().join("backups/film"));
+    let (_, first, once) = write(reqwest::Method::PATCH, "assets/note", "two", says("b")).await;
+    let (_, second, _) = write(reqwest::Method::PATCH, "assets/note", "three", says("c")).await;
+    assert!(made < first && first < second, "{made} {first} {second}");
+    let read = http.post(format!("{at}/read")).json(&serde_json::json!({"names": ["note"]})).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    assert_eq!((&read["seq"], &read["found"][0]["fields"]["text"]), (&second.into(), &"c".into()));
+    assert_eq!(write(reqwest::Method::PATCH, "assets/note", "two", says("b")).await, (200, second, once));
+    assert_eq!(write(reqwest::Method::PATCH, "assets/nothing", "four", says("d")).await.1, second);
+
+    std::fs::remove_dir_all(&root).unwrap();
+    copy(&backup, &root);
+    api.projects.open(&api, &root).unwrap();
+    let back = seq().await;
+    assert!(back > second, "{back} after {second}");
+    assert!(write(reqwest::Method::PATCH, "assets/note", "five", says("e")).await.1 > back);
+    server.abort();
+    off(&api).await;
+}
+
 /// What a copy's own render owes goes on after Cozy restarts, beside runs that came with the copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_resumes_its_own_render() {

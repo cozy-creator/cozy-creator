@@ -3,8 +3,7 @@ import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
 import { ApiError, type Client, type CropAssetResponse, type Write, type WriteInTurn } from "../api/client"
 import { type Action, type Doing, FILE_NOT_SAVED, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
-import { nextProjectOrder } from "../api/projectOrder"
-import { newerRun } from "../api/queries"
+import { newerRun, seqAt } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
 import { raceAbort } from "../api/upload"
 import type {
@@ -288,7 +287,6 @@ export interface CanvasPorts {
   focusFit?: () => void
   canvasAt: (x: number, y: number) => string | null
   readAgain: (names: string[], fresh?: boolean) => void
-  readWhole: () => void
   forget: (names: string[]) => void
   forgotten: (names: string[]) => void
   askMachine: () => void
@@ -310,7 +308,6 @@ const DEFAULT_PORTS: CanvasPorts = {
   enterFocus: () => {},
   canvasAt: () => null,
   readAgain: () => {},
-  readWhole: () => {},
   forget: () => {},
   forgotten: () => {},
   askMachine: () => {},
@@ -574,8 +571,6 @@ export class CanvasStore {
   private nextId = 0
   private nextPatchId = 0
   private state: Project | null = null
-  private began = 0
-  private wholeBegan = 0
   private cardsRead?: Record<string, Card>
   private serverRows: Map<string, Card> | null = null
   private canvasSeq = 0
@@ -1282,7 +1277,7 @@ export class CanvasStore {
     void this.keepDrafts(id, null)
     this.applyDraftSnapshot(id, to, () => {
       const held = this.heldDrafts(id)
-      held.refusedAt = nextProjectOrder()
+      held.refusedAt = this.wrote()
       for (const sent of held.owed) if (sent.draft) sent.draft = { ...sent.draft, active: false }
       const cur = this.draftTakes.get(id)
       if (cur) this.draftTakes.set(id, { ...cur, activeDraftId: null })
@@ -2000,8 +1995,6 @@ export class CanvasStore {
   applyState(state: Project) {
     if (this.retired) return
     this.state = state
-    this.began = state.began ?? 0
-    this.wholeBegan = state.wholeBegan ?? this.began
     const ahead = state.board?.ahead ?? []
     if (ahead.length || this.ahead.get().size) this.ahead.set(new Map(ahead.map((row) => [row.run, row])))
     if (this.serverRows && this.viewport) this.reconcile()
@@ -2189,9 +2182,7 @@ export class CanvasStore {
       noMachine,
       warnings,
       entityLinked,
-      began: this.began,
-      wholeBegan: this.wholeBegan,
-      beganOf: state.beganOf,
+      seqAt: (name) => seqAt(state, name),
     }
   }
 
@@ -2245,11 +2236,9 @@ export class CanvasStore {
     }
 
     // Execute pure effects emitted by transitionOverlay().
-    let needWholeRead = false
     const reconcileEffects = new Map<NodeId, Extract<OverlayEffect, { type: "reconcile_asset" }>>()
     for (const effect of result.effects) {
-      if (effect.type === "read_whole_project") needWholeRead = true
-      else if (effect.type === "reconcile_asset") reconcileEffects.set(effect.id, effect)
+      if (effect.type === "reconcile_asset") reconcileEffects.set(effect.id, effect)
     }
     for (const id of removedIds) {
       const was = prevRecords.get(id)
@@ -2260,7 +2249,6 @@ export class CanvasStore {
         this.removeRecord(id, was)
       } else this.purgeRecord(id)
     }
-    if (needWholeRead) this.ports.readWhole()
 
     // Finalize asset/entity presentation, render FSM, typedOver, failure toasts, and landing notifications.
     for (const [id, eff] of reconcileEffects) {
@@ -2373,7 +2361,7 @@ export class CanvasStore {
         ? (this.runs.get(latest.run) ?? (cur.run?.number === latest.run ? cur.run : undefined))
         : undefined
     const renderRes = reconcileRenderFromSnapshot(cur.render, asset, {
-      snapshotSeq: snapshot.began,
+      rowSeq: Math.min(snapshot.seqAt(asset.name), this.state?.headSeq ?? this.state?.seq ?? 0),
       queued: snapshot.queued.has(asset.name),
       here: Boolean(cur.ui.here),
       madeHere: madeHere(asset.tool),
@@ -2554,7 +2542,7 @@ export class CanvasStore {
 
     this.hearDrafts(id, asset.drafts ?? undefined)
     const held = this.heldDrafts(id)
-    if (held.refusedAt !== undefined && !held.owed.length && !((snapshot.beganOf?.[asset.name] ?? snapshot.wholeBegan) <= held.refusedAt)) {
+    if (held.refusedAt !== undefined && !held.owed.length && snapshot.seqAt(asset.name) >= held.refusedAt) {
       held.refusedAt = undefined
       if (this.getById(id)?.ui.hereWords) this.ensureDraftForId(id)
     }
@@ -3544,7 +3532,7 @@ export class CanvasStore {
         )
       },
       done: () => {
-        settle(nextProjectOrder())
+        settle(this.wrote())
         this.readAfter([id])
       },
       refused: (error) => {
@@ -3651,7 +3639,7 @@ export class CanvasStore {
     this.start(id, [id], {
       send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write),
       done: () => {
-        settle(nextProjectOrder())
+        settle(this.wrote())
         this.readAfter([id])
       },
       refused: (error) => {
@@ -3695,7 +3683,9 @@ export class CanvasStore {
         }),
       ),
     ]
-    if (names.length) this.ports.readAgain(names, fresh)
+    if (!names.length) return
+    this.caughtUp()
+    this.ports.readAgain(names, fresh)
   }
 
   // ─── Optimistic Row Patches (`over`) ──────────────────────────────────────
@@ -3785,7 +3775,7 @@ export class CanvasStore {
       done: (answer) => {
         if (!answer) return void (edit && this.history.forget(edit))
         const etag = "etag" in answer && typeof answer.etag === "string" ? answer.etag : undefined
-        const ackSeq = nextProjectOrder()
+        const ackSeq = this.wrote()
         if (shown) shown.ack(ackSeq, etag)
         else if (etag) this.applyOverlayEvent(id, { type: "server_ack", op: "patch", ackSeq, etag })
         this.readAfter([id])
@@ -5242,8 +5232,8 @@ export class CanvasStore {
             if (leaves && opts.first) this.silent.add(edit)
             else if (what === undefined ? this.silent.delete(edit) : !answer) this.history.unmade(edit)
           } else this.silent.delete(edit)
-          const ackSeq = nextProjectOrder()
-          this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer?.etag })
+          // With nothing to say nothing was sent: only the writes before it are to be read back.
+          this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq: answer ? this.wrote() : -1, etag: answer?.etag })
           for (const warning of answer?.warnings ?? []) this.note(warning)
           this.readAfter([id])
           this.keepWords(id)
@@ -5265,7 +5255,7 @@ export class CanvasStore {
               error,
               // As they are by now: what others changed since is in them.
               failedFields: Object.fromEntries(Object.entries({ ...failed, ...sentFieldsOf(cur) }).filter(([field]) => field in failed && !this.newest.get(id)?.[field])),
-              fallbackSeq: nextProjectOrder(),
+              fallbackSeq: this.wrote(),
             })
             if (now) this.typedAnswered(id, now, Object.fromEntries(from ?? []))
             this.note(`Couldn't ${what ?? `save ${cur.localName}`}`, error)
@@ -5848,7 +5838,6 @@ export class CanvasStore {
             baseCanvasSeq: this.canvasSeq,
             edits: EMPTY_SET,
             stage: "acked",
-            ackSeq: nextProjectOrder(),
             ackAt: performance.now(),
           },
           ui: { ...noteRec.ui, attachedHostId: undefined, attachedTo: undefined },
@@ -5872,7 +5861,6 @@ export class CanvasStore {
         type: "user_delete",
         serverName,
         snapshot,
-        startedSeq: nextProjectOrder(),
         baseRev: rec.serverAsset?.etag ?? null,
       })
       this.serverRows?.delete(name)
@@ -5889,13 +5877,9 @@ export class CanvasStore {
         send: (once, action) => this.client.deleteAsset(this.projectId!, currentServerName(), { once, edit, action }),
         done: () => {
           const targetName = currentServerName()
-          const effects = this.applyOverlayEvent(id, {
-            type: "server_ack",
-            op: "delete",
-            ackSeq: nextProjectOrder(),
-          })
+          this.applyOverlayEvent(id, { type: "server_ack", op: "delete", ackSeq: this.wrote() })
           this.ports.forgotten([targetName])
-          if (effects.some((e) => e.type === "read_whole_project")) this.ports.readWhole()
+          this.caughtUp()
         },
         landed: (error) => (error.status === 404 ? { name: currentServerName() } : undefined),
         refused: (error) => {
@@ -6119,7 +6103,6 @@ export class CanvasStore {
           type: "user_delete",
           serverName,
           snapshot: { localName: existing.localName, serverName, record: existing, detachedNotes: [] },
-          startedSeq: nextProjectOrder(),
           baseRev: existing.serverAsset?.etag ?? null,
         })
         this.serverRows?.delete(existing.localName)
@@ -6182,7 +6165,6 @@ export class CanvasStore {
             baseCanvasSeq: this.canvasSeq,
             edits: EMPTY_SET,
             stage: "acked",
-            ackSeq: nextProjectOrder(),
             ackAt: performance.now(),
           },
           ui: {
@@ -6202,15 +6184,10 @@ export class CanvasStore {
     const names = [...new Set([...snaps.map((s) => s.name), ...hiddenNames])]
     return {
       settle: () => {
-        const at = nextProjectOrder()
+        const at = this.wrote()
         for (const o of overlays) o.ack(at)
-        let readWhole = false
-        for (const { id } of hidden) {
-          const effects = this.applyOverlayEvent(id, { type: "server_ack", op: "delete", ackSeq: at })
-          if (effects.some((e) => e.type === "read_whole_project")) readWhole = true
-        }
+        for (const { id } of hidden) this.applyOverlayEvent(id, { type: "server_ack", op: "delete", ackSeq: at })
         this.ports.forgotten(hiddenNames)
-        if (readWhole) this.ports.readWhole()
         for (const id of backIds) {
           const cur = this.getById(id)
           if (cur) this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: at, serverName: cur.localName })
@@ -6218,13 +6195,14 @@ export class CanvasStore {
         for (const { id, to } of renamed) {
           this.applyOverlayEvent(id, { type: "server_ack", op: "rename", ackSeq: at, serverName: to })
         }
+        this.caughtUp()
         const there = names.filter((n) => !hiddenNames.includes(n))
         if (there.length) this.ports.readAgain(there, backIds.length > 0)
       },
       release: () => {
         for (const o of overlays) o.drop()
         for (const id of backIds) {
-          this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: nextProjectOrder() })
+          this.applyOverlayEvent(id, { type: "server_ack", op: "create", ackSeq: this.wrote() })
         }
         for (const { id } of hidden) {
           const effects = this.applyOverlayEvent(id, { type: "server_error", op: "delete", error: null })
@@ -6819,18 +6797,31 @@ export class CanvasStore {
     }
   }
 
+  /** The revision that has the write just answered. */
+  private wrote(): number {
+    return this.client.wrote(this.projectId!)
+  }
+
+  /** A write was answered: what came of its box before that answer, and has the write in it, is taken now. */
+  private caughtUp() {
+    const has = ({ overlay, serverName, localName }: NodeRecord) => {
+      const at = seqAt(this.state, serverName ?? localName)
+      if (overlay.kind === "deleting") return overlay.ackSeq !== null && at > overlay.ackSeq
+      return overlay.kind !== "idle" && [overlay.seq, ...(writeStateOf(overlay)?.patches ?? []).map(({ seq }) => seq)].some((seq) => seq >= 0 && at >= seq)
+    }
+    if (this.serverRows && this.viewport && [...this.records.values()].some(has)) this.reconcile()
+  }
+
   private heardOf(id: NodeId, served: string, signal: AbortSignal, refusal: unknown): Promise<void> {
     const cur = this.getById(id)
     if (!cur || (cur.serverName ?? cur.localName) !== served) return Promise.resolve()
-    const after = nextProjectOrder()
-    const was = this.state?.assets.find((asset) => asset.name === served)
+    const refused = this.wrote()
     this.ports.readAgain([served])
     return new Promise((done, failed) => {
       const look = () => {
         if (signal.aborted) return end(() => failed(signal.reason))
-        const read = this.began > after ? this.state?.assets.find((asset) => asset.name === served) : undefined
         const now = this.getById(id)
-        if (!now || (now.serverName ?? now.localName) !== served || (read && read !== was)) return end(done)
+        if (!now || (now.serverName ?? now.localName) !== served || seqAt(this.state, served) >= refused) return end(done)
         if (this.retired || !this.viewport) end(() => failed(refusal))
       }
       const end = (then: () => void) => {
@@ -6930,7 +6921,6 @@ export class CanvasStore {
           baseCanvasSeq: this.canvasSeq,
           edits: EMPTY_SET,
           stage: "acked",
-          ackSeq: nextProjectOrder(),
           ackAt: performance.now(),
         },
       })
@@ -6984,7 +6974,7 @@ export class CanvasStore {
           this.applyOverlayEvent(id, {
             type: "server_ack",
             op: "create",
-            ackSeq: nextProjectOrder(),
+            ackSeq: this.wrote(),
             serverName,
             etag: made.etag,
           })
@@ -7108,14 +7098,13 @@ export class CanvasStore {
   }
 
   pushesSent(pushes: Pushes, kept: Record<string, Card | null> = {}) {
-    const ackSeq = nextProjectOrder()
     const ackAt = performance.now()
     for (const [id, sentTarget] of pushes.ids) {
       const rec = this.getById(id)
       if (!rec || rec.pose.kind !== "moving") continue
       const serverName = rec.serverName ?? rec.localName
       const keptRow = serverName in kept ? kept[serverName] : undefined
-      const { pose } = ackMovePose(rec.pose, { sentTarget, sentEdits: rec.pose.edits, ackSeq, ackAt, keptRow })
+      const { pose } = ackMovePose(rec.pose, { sentTarget, sentEdits: rec.pose.edits, ackAt, keptRow })
       this.commitRecord({ ...rec, pose })
     }
     for (const [served, row] of Object.entries(kept)) {
@@ -7189,7 +7178,6 @@ export class CanvasStore {
       done: (answer) => {
         this.movesOwed = false
         if (answer?.seq !== undefined) this.heard(answer.seq)
-        const ackSeq = nextProjectOrder()
         const ackAt = performance.now()
         const kept = answer?.kept ?? {}
         for (const [id, { target, edits }] of sent) {
@@ -7200,7 +7188,6 @@ export class CanvasStore {
           const { pose } = ackMovePose(rec.pose, {
             sentTarget: target,
             sentEdits: edits,
-            ackSeq,
             ackAt,
             ackCanvasSeq: answer?.seq ?? this.canvasSeq,
             keptRow,
@@ -7297,9 +7284,10 @@ export class CanvasStore {
         this.applyOverlayEvent(id, {
           type: "server_ack",
           op: "rename",
-          ackSeq: nextProjectOrder(),
+          ackSeq: this.wrote(),
           serverName: free,
         })
+        this.caughtUp()
         this.keepWords(id)
         if (!naming) this.owedAs(from, free)
       },
@@ -7314,7 +7302,7 @@ export class CanvasStore {
           op: "rename",
           error,
           revertedToServerName: revertTo,
-          fallbackSeq: nextProjectOrder(),
+          fallbackSeq: this.wrote(),
         })
         const revertEffect = effects.find(
           (eff): eff is Extract<OverlayEffect, { type: "revert_local_name" }> => eff.type === "revert_local_name",

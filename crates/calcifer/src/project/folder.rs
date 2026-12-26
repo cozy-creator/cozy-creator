@@ -2105,6 +2105,7 @@ impl Folder {
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
+            stored.seq = self.onward(stored.seq);
             *held = Some(Held { seen, loads, stored, files, shown: 0 });
         }
         drop(reading);
@@ -2120,6 +2121,16 @@ impl Folder {
     /// Native CRDT conflicts are kept visible even though an ordinary value read chooses one: as the last commit found them.
     pub(crate) fn crdt_conflicts(&self) -> Result<Vec<String>, Error> {
         Ok(self.held()?.as_ref().map(|held| (*held.stored.conflicts).clone()).unwrap_or_default())
+    }
+
+    /// Revision `seq` as it's said of this project, and the highest said since Calcifer began: one put back from a copy, or written anew as it's
+    /// encrypted, goes on above that, or a page would take what it says for older than what it shows (cl-1704).
+    fn onward(&self, seq: u64) -> u64 {
+        static SAID: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
+        let mut said = SAID.lock().expect("revisions lock");
+        let highest = said.entry(self.shared.key.0.clone()).or_default();
+        *highest = if seq < *highest { *highest + 1 } else { seq };
+        *highest
     }
 
     /// The revision: one more with each commit.
@@ -2245,6 +2256,7 @@ impl Folder {
             held.shown += u64::from(shown);
             held.stored = after;
             held.files = files;
+            self.onward(held.stored.seq);
             // What it began from was all there was, and nothing read again since: this commit is the only change. Else the next read
             // reads it all, with what another connection committed.
             if current && held.seen == seen {
@@ -2265,6 +2277,7 @@ impl Folder {
         };
         // It's committed and everyone sees it, on the disk or not.
         let now = seq.unwrap_or(act.base.seq);
+        super::keyed::committed(now);
         for told in act.after.into_inner() {
             told(now);
         }
@@ -2705,18 +2718,18 @@ impl Folder {
         Ok(seen(&written))
     }
 
-    /// `seen` of its boxes and the project document's heads they're at, one snapshot.
-    pub(crate) fn reading_document<R>(&self, seen: impl FnOnce(&Written, Vec<String>) -> R) -> Result<R, Error> {
+    /// `seen` of its boxes, the project document's heads they're at and the project's revision, one snapshot.
+    pub(crate) fn reading_document<R>(&self, seen: impl FnOnce(&Written, Vec<String>, u64) -> R) -> Result<R, Error> {
         if let Some(act) = acting(self.id()) {
             let written = act.written.borrow();
-            return Ok(seen(written.as_ref().unwrap_or(&*act.base.written), (*act.base.heads).clone()));
+            return Ok(seen(written.as_ref().unwrap_or(&*act.base.written), (*act.base.heads).clone(), act.base.seq));
         }
-        let (written, heads) = {
+        let (written, heads, seq) = {
             let held = self.held()?;
             let held = held.as_ref().expect("held");
-            (held.stored.written.clone(), held.stored.heads.clone())
+            (held.stored.written.clone(), held.stored.heads.clone(), held.stored.seq)
         };
-        Ok(seen(&written, (*heads).clone()))
+        Ok(seen(&written, (*heads).clone(), seq))
     }
 
     /// The same snapshot as a node read, without opening a closed project's writer.

@@ -20,9 +20,8 @@ export interface ProjectSnapshot {
   readonly noMachine: ReadonlyMap<string, NoMachine>
   readonly warnings: ReadonlyMap<string, string[]>
   readonly entityLinked: ReadonlyMap<string, Standing | "failed">
-  readonly began: MutationSeq
-  readonly wholeBegan: MutationSeq
-  readonly beganOf?: Readonly<Record<string, MutationSeq>>
+  /** The project's revision that what's here of a name is from: a box, or that there's none by it. */
+  readonly seqAt: (name: string) => MutationSeq
 }
 
 export interface ReconcileResult {
@@ -33,36 +32,18 @@ export interface ReconcileResult {
   readonly activeRunOwners: Map<number, NodeId>
 }
 
-function hasActiveLocalNode(
-  records: ReadonlyMap<NodeId, NodeRecord>,
-  name: string,
-  excludingId: NodeId,
-  snapshotSeq: MutationSeq,
-): boolean {
-  for (const [id, rec] of records) {
-    if (id === excludingId || rec.overlay.kind === "deleting") continue
-    if (rec.localName !== name) continue
-    // A newly created node reusing `name` is settled once its creation is acked before `snapshotSeq`.
-    if (rec.overlay.kind === "creating" && (rec.overlay.stage !== "acked" || rec.overlay.seq >= snapshotSeq)) {
-      return false
-    }
-    return true
-  }
-  return false
-}
-
-/** Whether another settled active (non-deleting) record already owns `name` on the server as of `snapshotSeq`. */
+/** Whether another settled active (non-deleting) record already owns `name` on the server. */
 function isOwnedByOtherActive(
   records: ReadonlyMap<NodeId, NodeRecord> | undefined,
   name: string,
   excludingId: NodeId,
-  snapshotSeq: MutationSeq,
+  seqAt: ProjectSnapshot["seqAt"],
 ): boolean {
   if (!records) return false
   for (const [id, rec] of records) {
     if (id === excludingId || rec.overlay.kind === "deleting") continue
-    // A newly created node not yet acked before `snapshotSeq` cannot own the server's pre-existing `name` entry.
-    if (rec.overlay.kind === "creating" && (rec.overlay.stage !== "acked" || rec.overlay.seq >= snapshotSeq)) {
+    // One made since can't own what stood by this name before.
+    if (rec.overlay.kind === "creating" && (rec.overlay.stage !== "acked" || rec.overlay.seq > seqAt(name))) {
       continue
     }
     if (rec.localName === name || rec.serverName === name) return true
@@ -85,26 +66,26 @@ export function serverLookupName(
       return record.overlay.stage === "acked" ? (record.serverName ?? record.localName) : null
     case "renaming": {
       if (snapshot.presentNames.has(record.overlay.draftName)) return record.overlay.draftName
-      // Once acked and superseded by a strictly newer whole snapshot, never fall back to old/intermediate names.
-      if (record.overlay.stage === "acked" && snapshot.wholeBegan > record.overlay.seq) {
+      // Acked, and none by its new name since: it's gone, whatever is called as it was before.
+      if (record.overlay.stage === "acked" && snapshot.seqAt(record.overlay.draftName) >= record.overlay.seq) {
         return record.overlay.draftName
       }
       if (
         record.serverName &&
         record.serverName !== record.overlay.draftName &&
         snapshot.presentNames.has(record.serverName) &&
-        !isOwnedByOtherActive(records, record.serverName, record.id, snapshot.began)
+        !isOwnedByOtherActive(records, record.serverName, record.id, snapshot.seqAt)
       ) {
         return record.serverName
       }
       if (
         snapshot.presentNames.has(record.overlay.fromServerName) &&
-        !isOwnedByOtherActive(records, record.overlay.fromServerName, record.id, snapshot.began)
+        !isOwnedByOtherActive(records, record.overlay.fromServerName, record.id, snapshot.seqAt)
       ) {
         return record.overlay.fromServerName
       }
       for (const mid of record.overlay.intermediateNames) {
-        if (snapshot.presentNames.has(mid) && !isOwnedByOtherActive(records, mid, record.id, snapshot.began)) {
+        if (snapshot.presentNames.has(mid) && !isOwnedByOtherActive(records, mid, record.id, snapshot.seqAt)) {
           return mid
         }
       }
@@ -212,13 +193,11 @@ export function reconcileSnapshot(
       present: Boolean(incoming),
       asset: incoming,
       prevAssetEtag: record.serverAsset?.etag ?? null,
-      snapshotSeq: snapshot.began,
-      rowSeq: (incoming && snapshot.beganOf?.[incoming.name]) ?? snapshot.wholeBegan,
-      wholeSnapshotSeq: snapshot.wholeBegan,
-      oldNamePresent: record.overlay.kind === "renaming" && snapshot.presentNames.has(record.overlay.fromServerName),
-      oldNameReusedByOther:
-        record.overlay.kind === "renaming" &&
-        hasActiveLocalNode(records, record.overlay.fromServerName, id, snapshot.began),
+      rowSeq: lookupName ? snapshot.seqAt(lookupName) : 0,
+      ...(record.overlay.kind === "renaming" && {
+        oldNamePresent: record.overlay.fromServerName !== lookupName && snapshot.presentNames.has(record.overlay.fromServerName),
+        oldNameSeq: snapshot.seqAt(record.overlay.fromServerName),
+      }),
     })
 
     effects.push(...result.effects)
@@ -226,7 +205,7 @@ export function reconcileSnapshot(
     if (incoming && record.overlay.kind !== "deleting") {
       const staleCreating =
         record.overlay.kind === "creating" &&
-        (record.overlay.stage !== "acked" || snapshot.began <= record.overlay.seq)
+        (record.overlay.stage !== "acked" || snapshot.seqAt(incoming.name) < record.overlay.seq)
       if (!staleCreating) {
         for (const num of incoming.making ?? []) activeRunOwners.set(num, id)
       }

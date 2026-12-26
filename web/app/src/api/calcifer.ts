@@ -396,6 +396,10 @@ export type AssetsRead = { found: Array<Asset>, gone: Array<string>,
  */
 heads?: Array<string>,
 /**
+ * The project's revision they were read at, as a project's `seq`.
+ */
+seq: number,
+/**
  * These boxes are at least as new as this event; what a later one says of them is newer.
  */
 covered?: ProjectEventCursor | null, };
@@ -2677,6 +2681,11 @@ key: string, path: string, assets: Array<Asset>,
  */
 heads?: Array<string>,
 /**
+ * The project's revision its boxes were read at: one more with each commit, whoever made it. What's said of a box at a lower one is older.
+ * The answer to a write says in `Cozy-Revision` which revision has it.
+ */
+seq: number,
+/**
  * What is running and what is queued, in the order it goes.
  */
 queue?: Array<Queued>,
@@ -3617,6 +3626,10 @@ rows?: Array<Asset> | null,
  * Document heads at which `rows` were read.
  */
 heads?: Array<string>,
+/**
+ * The project's revision `rows`, `gone` and `state` were read at, as a project's `seq`. None when `whole` is true.
+ */
+seq?: number | null,
 /**
  * Those gone from it.
  */

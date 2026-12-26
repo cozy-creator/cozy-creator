@@ -146,10 +146,10 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
 fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>) -> Result<Model, Error> {
     let folder = &project.folder;
     let lock = folder.lock()?;
-    let (doc, etags, ids, heads) = folder.reading_document(|written, heads| {
+    let (doc, etags, ids, heads, seq) = folder.reading_document(|written, heads, seq| {
         let etags: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.etag())).collect();
         let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
-        Doc::of(folder, written, &lock).map(|doc| (doc, etags, ids, heads))
+        Doc::of(folder, written, &lock).map(|doc| (doc, etags, ids, heads, seq))
     })??;
     let stand = doc.stand(&lock);
     let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);
@@ -246,7 +246,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let failed: std::collections::BTreeSet<&str> = rows.iter().filter_map(|row| Some(row.failure.as_ref()?.message.as_str())).collect();
     warnings.retain(|warning| !failed.contains(warning.message.as_str()));
     let notes = rows.iter().flat_map(|row| row.unused.iter().map(|unused| api::calcifer::project::Warning::of(&row.name, unused.line(&row.name)))).collect();
-    let head = ProjectState { covered: None, id: project.id.clone(), code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads, queue: vec![], missing, orphans, busy: false, absent, run_files, cuts, warnings, notes, next, board: None, unsent: vec![], machines: vec![], appearance: None };
+    let head = ProjectState { covered: None, id: project.id.clone(), code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads, seq, queue: vec![], missing, orphans, busy: false, absent, run_files, cuts, warnings, notes, next, board: None, unsent: vec![], machines: vec![], appearance: None };
     Ok(Model { rev, heard, doc, lock, head, rows, stand, ids })
 }
 
@@ -319,6 +319,10 @@ impl Model {
         self.head.heads.clone()
     }
 
+    pub(super) fn seq(&self) -> u64 {
+        self.head.seq
+    }
+
     pub(super) fn row(&self, project: &Project, i: usize) -> Row {
         self.rows_of(project, &[i]).remove(0)
     }
@@ -356,6 +360,7 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
         assets: None,
         rows: None,
         heads: vec![],
+        seq: None,
         gone: vec![],
         head: false,
         state: None,
@@ -385,7 +390,7 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
         .filter_map(|name| now.model.doc.find(name))
         .collect();
     let rows = now.model.rows_of(&project, &indices);
-    let heads = now.model.heads();
+    let (heads, seq) = (now.model.heads(), Some(now.model.seq()));
     let state = head.then(|| {
         let mut s = now.model.state(&project, false);
         s.machines = super::chosen(api, &project.folder).unwrap_or_default();
@@ -400,6 +405,7 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
         assets: Some(assets),
         rows: Some(rows),
         heads,
+        seq,
         gone,
         head,
         state,
@@ -431,6 +437,7 @@ pub(crate) async fn replay_event(
         assets: None,
         rows: None,
         heads: vec![],
+        seq: None,
         gone: vec![],
         head: false,
         state: None,
@@ -459,7 +466,7 @@ pub(crate) async fn replay_event(
         }
     }
     let rows = model.rows_of(&project, &found_indices);
-    let heads = model.heads();
+    let (heads, seq) = (model.heads(), Some(model.seq()));
     let state = head.then(|| {
         let mut s = model.state(&project, false);
         s.machines = super::chosen(api, &project.folder).unwrap_or_default();
@@ -478,6 +485,7 @@ pub(crate) async fn replay_event(
         assets: Some(kept_names),
         rows: Some(rows),
         heads,
+        seq,
         gone,
         head,
         state,
