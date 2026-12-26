@@ -1219,34 +1219,47 @@ pub fn plan_persistent_tensor_host_ram_tier(
     }
 }
 
-/// Effective VRAM cap (`8.5 GiB`) at or below which [`recommend_ffn_row_stripes`] enforces an
-/// 8-way FFN row-stripe floor so large multi-stream DiTs stay within single-slot activation
-/// budgets without model-side VRAM thresholds (`cr-657`).
-const LOW_VRAM_FFN_STRIPE_CAP_BYTES: u64 = 8 * (1u64 << 30) + 512 * (1u64 << 20);
+/// Post-reserve effective VRAM cap (`7.0 GiB`, matching `8.5 GiB` raw VRAM minus `~1.5 GiB`
+/// driver/workspace reserve) at or below which [`recommend_ffn_row_stripes`] applies an 8-way FFN
+/// row-stripe floor for large FFN scratch (`>= 512 MiB`), so 6–8 GiB GPUs get 8-way video FFN
+/// striping while 10 GiB GPUs (`~8.27 GiB` usable) and 1 MP image DiTs (`~300 MiB` FFN scratch)
+/// avoid unnecessary weight re-reads (`cr-657`).
+const LOW_VRAM_FFN_STRIPE_USABLE_CAP_BYTES: u64 = 7 * (1u64 << 30);
+
+/// Minimum unstriped FFN activation working set (`512 MiB`) before the low-VRAM 8-way stripe
+/// floor engages in [`recommend_ffn_row_stripes`].
+const LOW_VRAM_FFN_STRIPE_MIN_WS_BYTES: u64 = 512 * (1u64 << 20);
 
 /// Recommend FFN row-stripe count (`1`, `2`, `4`, or `8`) from a resolved [`HardwareBudget`] and
 /// unstriped FFN activation working set (`rows * 5 * ffn_dim`) so model runners never hard-code
 /// VRAM thresholds locally.
+///
+/// The returned power-of-two stripe count is clamped to `<= (rows / 64).max(1)` (`1` when
+/// `rows < 128`) so callers gating striped FFN on `rows >= stripes * 64` never silently fall back
+/// to unstriped execution.
 pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: usize) -> usize {
     let cap = budget.effective_cap_bytes();
     let ffn_ws_bytes = (rows as u64)
         .saturating_mul(5)
         .saturating_mul(ffn_dim as u64);
-    if cap == 0 || ffn_ws_bytes == 0 {
+    if cap == 0 || ffn_ws_bytes == 0 || rows < 128 {
         return 1;
     }
-    let stripes = if ffn_ws_bytes.saturating_mul(5) > cap {
+    let mut stripes = if ffn_ws_bytes.saturating_mul(5) > cap {
         4
     } else if ffn_ws_bytes.saturating_mul(7) > cap {
         2
     } else {
         1
     };
-    if cap <= LOW_VRAM_FFN_STRIPE_CAP_BYTES {
-        stripes.max(8)
-    } else {
-        stripes
+    if cap <= LOW_VRAM_FFN_STRIPE_USABLE_CAP_BYTES && ffn_ws_bytes >= LOW_VRAM_FFN_STRIPE_MIN_WS_BYTES
+    {
+        stripes = stripes.max(8);
     }
+    // Largest power of two <= (rows / 64).max(1): 2 for 128..256, 4 for 256..512, >= 8 for >= 512.
+    let max_chunks = (rows / 64).max(1);
+    let max_stripes = 1usize << (usize::BITS - 1 - max_chunks.leading_zeros());
+    stripes.min(max_stripes)
 }
 
 /// Summary of the primary lookahead residency decision for a block sequence under `hw_budget`
@@ -3088,9 +3101,9 @@ mod host_ram_tier_tests {
     }
 
     #[test]
-    fn recommend_ffn_row_stripes_enforces_low_vram_floor_at_or_below_8_5_gib() {
+    fn recommend_ffn_row_stripes_covers_low_vram_video_image_10gib_row_clamp_and_cpu_test() {
+        const MIB: u64 = 1u64 << 20;
         const GIB: u64 = 1u64 << 30;
-        const HALF_GIB: u64 = 512 * (1u64 << 20);
         let mk_budget = |usable: u64, cap: Option<u64>| HardwareBudget {
             usable_vram_bytes: usable,
             vram_cap_bytes: cap,
@@ -3099,28 +3112,38 @@ mod host_ram_tier_tests {
             block_compute_ms_hint: 1.0,
         };
 
-        // Zero cap or zero FFN working set always returns 1.
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(0, None), 4096, 12_288), 1);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 0, 12_288), 1);
+        // Zero cap, zero FFN working set, or rows < 128 always return 1.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(0, None), 4096, 14_336), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 0, 14_336), 1);
         assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 4096, 0), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 127, 1_000_000), 1);
 
-        // Effective cap <= 8.5 GiB (native or capped) enforces the 8-stripe floor.
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 1024, 12_288), 8);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 1024, 12_288), 8);
-        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 1024, 12_288), 8);
-        assert_eq!(
-            recommend_ffn_row_stripes(&mk_budget(8 * GIB + HALF_GIB, None), 1024, 12_288),
-            8
-        );
+        // (a) 5s / 15s H3-Video @ 6 GiB & 8 GiB post-reserve usable (ffn_ws >= 512 MiB, usable <= 7 GiB) -> 8.
+        //     5s clip: 18_000 * 5 * 14_336 ~= 1.20 GiB; 15s clip: 45_000 * 5 * 14_336 ~= 3.00 GiB.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 18_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 45_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB, None), 18_000, 14_336), 8);
+        // Exact 512 MiB / 7 GiB / 512-row boundary engages 8 stripes; 1 byte below either threshold stays 1.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB, None), 512, 209_716), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB, None), 512, 209_715), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB + 1, None), 512, 209_716), 1);
 
-        // Effective cap > 8.5 GiB scales cleanly across 1 / 2 / 4 by FFN working set vs cap.
-        let just_above = mk_budget(8 * GIB + HALF_GIB + 1, None);
-        assert_eq!(recommend_ffn_row_stripes(&just_above, 1024, 12_288), 1);
+        // (b) 1 MP H3-Image @ 6 GiB (s_r ~= 4200, ffn_ws ~= 301 MiB < 512 MiB) -> 1 (no 8x weight re-read!).
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 4200, 14_336), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 4200, 14_336), 1);
 
-        let b12 = mk_budget(12 * GIB, None);
-        // 12 GiB / 7 ~= 1.714 GiB; 12 GiB / 5 = 2.4 GiB; ffn_ws = rows * 5 * 10_000.
-        assert_eq!(recommend_ffn_row_stripes(&b12, 30_000, 10_000), 1); // 1.50 GB (*7 <= 12 GiB)
-        assert_eq!(recommend_ffn_row_stripes(&b12, 40_000, 10_000), 2); // 2.00 GB (*7 > 12 GiB, *5 <= 12 GiB)
-        assert_eq!(recommend_ffn_row_stripes(&b12, 60_000, 10_000), 4); // 3.00 GB (*5 > 12 GiB)
+        // (c) 10 GiB GPU (~8.27 GiB post-reserve usable > 7 GiB) uses normal 1/2/4 ratios, NOT forced 8.
+        let b10_usable = mk_budget(8 * GIB + 276 * MIB, None);
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 10_000, 14_336), 1); // ~0.67 GiB (*7 <= 8.27 GiB)
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 18_000, 14_336), 2); // ~1.20 GiB (*7 > 8.27, *5 <= 8.27)
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 30_000, 14_336), 4); // ~2.00 GiB (*5 > 8.27 GiB)
+
+        // (d) Row-count clamp prevents `stripes * 64 > rows` inversion (e.g. 384 rows -> clamped <= 4, never 8).
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 384, 300_000), 4);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 128, 1_000_000), 2);
+
+        // (e) 64 MiB CPU test budget with small rows stays 1 (not forced 8).
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(64 * MIB, None), 64, 128), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(64 * MIB, None), 1024, 1024), 1);
     }
 }

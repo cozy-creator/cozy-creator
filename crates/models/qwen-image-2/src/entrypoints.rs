@@ -3245,17 +3245,26 @@ mod tests {
         };
         let two_tok_refs = HostTensor::from_f32_as(&[0.5_f32; 8], [1, 2, 4], DType::Bf16).unwrap();
 
-        let invalid_cases: Vec<(&str, Vec<u8>)> = vec![
+        #[derive(Clone, Copy)]
+        enum ExpectedErr {
+            Shape(&'static str),
+            Op(&'static str),
+        }
+
+        let invalid_cases: Vec<(&str, ExpectedErr, Vec<u8>)> = vec![
             (
                 "zero grid height",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(vec![(0, 2)], Some(vec![Some(vec![(0.0, 0.0)])]), Some(two_tok_refs.clone())),
             ),
             (
                 "zero grid width",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(vec![(2, 0)], Some(vec![Some(vec![(0.0, 0.0)])]), Some(two_tok_refs.clone())),
             ),
             (
                 "overflowing grid with compressed coords",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(
                     vec![(u32::MAX, u32::MAX)],
                     Some(vec![Some(vec![(0.0, 0.0), (0.5, 0.5)])]),
@@ -3264,6 +3273,7 @@ mod tests {
             ),
             (
                 "ref_compressed_coords len mismatch",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(0.0, 0.0)]), None]),
@@ -3272,10 +3282,12 @@ mod tests {
             ),
             (
                 "empty compressed coords",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(vec![(2, 2)], Some(vec![Some(vec![])]), Some(two_tok_refs.clone())),
             ),
             (
                 "compressed coords exceed grid area",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(0.0, 0.0); 5])]),
@@ -3284,6 +3296,7 @@ mod tests {
             ),
             (
                 "negative coord",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(-0.1, 0.0), (0.5, 0.5)])]),
@@ -3292,6 +3305,7 @@ mod tests {
             ),
             (
                 "coord at upper y bound",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(2.0, 0.0), (0.5, 0.5)])]),
@@ -3300,6 +3314,7 @@ mod tests {
             ),
             (
                 "coord at upper x bound",
+                ExpectedErr::Shape("qwen_image_2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(0.0, 2.0), (0.5, 0.5)])]),
@@ -3308,6 +3323,7 @@ mod tests {
             ),
             (
                 "missing ref_latents tensor",
+                ExpectedErr::Op("qwen-image-2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(0.0, 0.0), (0.5, 0.5)])]),
@@ -3316,6 +3332,7 @@ mod tests {
             ),
             (
                 "wrong ref_latents token count",
+                ExpectedErr::Shape("qwen-image-2::resume_checkpoint"),
                 pack_ref(
                     vec![(2, 2)],
                     Some(vec![Some(vec![(0.0, 0.0)])]),
@@ -3323,29 +3340,25 @@ mod tests {
                 ),
             ),
         ];
-        for (label, raw) in invalid_cases {
+        for (label, expected, raw) in invalid_cases {
             let err = decode_qwen2_resume_checkpoint(&raw, &ref_layout, &cfg, 64, 64, 2, 4)
                 .err()
                 .unwrap_or_else(|| panic!("expected rejection for {label}"));
-            assert!(
-                matches!(
-                    err,
-                    AuthorError::InvalidShape { ref op, .. }
-                        if op == "qwen_image_2::resume_checkpoint"
-                            || op == "qwen-image-2::resume_checkpoint"
-                ) || matches!(
-                    err,
-                    AuthorError::InvalidOp { ref op, .. }
-                        if op == "qwen_image_2::resume_checkpoint"
-                            || op == "qwen-image-2::resume_checkpoint"
-                ),
-                "unexpected error for {label}: {err:?}"
-            );
+            match (expected, &err) {
+                (ExpectedErr::Shape(exp_op), AuthorError::InvalidShape { op, .. })
+                | (ExpectedErr::Op(exp_op), AuthorError::InvalidOp { op, .. })
+                    if op == exp_op => {}
+                _ => panic!("unexpected error for {label}: {err:?}"),
+            }
         }
 
-        // Also directly assert non-finite coords (JSON serializes NaN/Inf as null, so test
-        // `validate_compressed_ref_coords` directly for NaN/Inf + zero-grid invariants).
+        // Also directly assert non-finite coords, zero-grid, and 64-bit `checked_add` total
+        // token overflow on `validate_compressed_ref_coords` (divisor 1).
         assert!(validate_compressed_ref_coords(&[(0, 2)], &[None], 1).is_err());
+        assert!(
+            validate_compressed_ref_coords(&[(u32::MAX, u32::MAX), (u32::MAX, u32::MAX)], &[None, None], 1)
+                .is_err()
+        );
         assert!(validate_compressed_ref_coords(&[(2, 2)], &[Some(vec![(f32::NAN, 0.0)])], 1).is_err());
         assert!(validate_compressed_ref_coords(&[(2, 2)], &[Some(vec![(f32::INFINITY, 0.0)])], 1).is_err());
     }

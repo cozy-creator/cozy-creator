@@ -1814,6 +1814,49 @@ mod tests {
                     matches!(err, strassen::prelude::AuthorError::InvalidOp { ref op, .. } if op == "test::bad_guides"),
                     "unexpected error: {err:?}"
                 );
+
+                // 6. `first_ref_source_rect = Some(...)` with `Rank3Batch1` and
+                //    `protect_first_ref = false` crops ref0 to `[1, rows * cols, ch]`, preserves
+                //    it uncompressed with exact `patch_places`, and still compresses ref1.
+                let src_vals: Vec<f32> = (0..24)
+                    .flat_map(|patch| [patch as f32, 1.0, 2.0, 3.0])
+                    .collect();
+                let src_r0 = req.import(HostTensor::from_f32(&src_vals, [1, 24, ch])?).await?;
+                let src_r1 = req.import(HostTensor::from_f32_as(&r2_vals, [1, 36, ch], DType::Bf16)?).await?;
+                let wall_4x6 = SpatialRgbGuide::from_rgba8_for_vae(
+                    &vec![255u8; 32 * 48 * 4], 48, 32, 4, 4, 6,
+                )
+                .unwrap();
+                let (src_out, src_coords, src_stats) = compress_staged_ref_latents(
+                    req,
+                    vec![src_r0, src_r1],
+                    &[(4, 6), (6, 6)],
+                    Some(&[wall_4x6, guides[1].clone()]),
+                    ch,
+                    StagedRefLatentRank::Rank3Batch1,
+                    false,
+                    Some((1, 1, 3, 2)),
+                    2,
+                    Some(&cfg),
+                    "test::rank3_source_rect",
+                )
+                .await?;
+                assert_eq!(src_out[0].shape(), &[1, 6, ch]);
+                assert_eq!(
+                    req.readback(&src_out[0]).await?.to_f32()?,
+                    [
+                        7.0, 1.0, 2.0, 3.0, 8.0, 1.0, 2.0, 3.0, 9.0, 1.0, 2.0, 3.0,
+                        13.0, 1.0, 2.0, 3.0, 14.0, 1.0, 2.0, 3.0, 15.0, 1.0, 2.0, 3.0,
+                    ]
+                );
+                let src_coords = src_coords.expect("source_rect + compressed ref1 must emit coords");
+                assert_eq!(
+                    src_coords[0].as_deref(),
+                    Some(&[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0), (2.0, 1.0), (2.0, 2.0), (2.0, 3.0)][..])
+                );
+                assert!(src_coords[1].is_some(), "ref1 must still compress alongside cropped ref0");
+                assert_eq!(src_stats.refs_compressed, 1);
+                assert_eq!(src_stats.tokens_before, 6 + 36);
                 Ok(())
             })
         })
