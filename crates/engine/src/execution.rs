@@ -2018,10 +2018,11 @@ impl Engine {
     }
 
     pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
-        match self.lists.keep_named(caller, name, &named) {
-            true => Ok(()),
-            false => self.plan_with(|at| crate::plans::bind_named(at, name, &named)),
+        if crate::ahead::hidden(caller) {
+            self.lists.keep_named(caller, name, &named);
+            return Ok(());
         }
+        self.plan_with(|at| crate::plans::bind_named(at, name, &named))
     }
 
     /// `name` reads as `named` from now on. Whether that's new: then no plan made under the old is used again (`Journal::move_catalog`). A
@@ -2835,11 +2836,15 @@ impl Engine {
     pub(crate) fn all_run_times(&self, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<api::machine::Timed>> {
         self.read_journal(|j| j.all_run_times(limit, memory_limit_bytes))
     }
-    pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
+    pub(crate) fn record_reads(&self, caller: &str, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
+        if crate::ahead::hidden(caller) {
+            self.lists.record_reads(function, reads);
+            return Ok(());
+        }
         self.with_journal_coalesced(|j| j.record_reads(function, reads))
     }
     pub(crate) fn function_reads(&self) -> io::Result<Vec<(String, crate::journal::FunctionRead)>> {
-        self.read_journal(|j| j.function_reads())
+        Ok(self.lists.with_reads(self.read_journal(|j| j.function_reads())?))
     }
     pub(crate) fn nonterminal(&self, limit: usize) -> io::Result<Vec<Execution>> {
         let scope = self.current_vault_scope();

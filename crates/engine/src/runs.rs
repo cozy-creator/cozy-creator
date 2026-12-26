@@ -1828,8 +1828,8 @@ impl Runs {
     /// absent bytes for the slot's, cl-1104).
     fn record_reads(&self, id: &str, installation: Option<&Installation>, selected: &[(String, Vec<String>)]) {
         let Ok(record) = self.service.engine.get(id) else { return };
-        let unwritten = record.submission.as_ref().is_some_and(|sent| self.service.engine.lists.unwritten(&sent.request_id));
-        if record.invocation.local_private.is_some() || unwritten {
+        let caller = record.submission.as_ref().map(|sent| sent.request_id.as_str()).unwrap_or_default();
+        if record.invocation.local_private.is_some() || self.service.engine.lists.unwritten(caller) {
             return;
         }
         let sent = crate::journal::function_key(&record.invocation.package, &record.invocation.entrypoint);
@@ -1853,7 +1853,7 @@ impl Runs {
             if reads.iter().all(known) {
                 continue;
             }
-            if let Err(error) = self.service.engine.record_reads(&function, &reads) {
+            if let Err(error) = self.service.engine.record_reads(caller, &function, &reads) {
                 crate::private_io::failed(&self.service.engine, id, "what it reads", &error);
             }
         }
@@ -4341,11 +4341,10 @@ mod model_need_tests {
         assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
-    /// The plan of an item kept only while its computer is connected, what the Hub answered for it and what its function reads are
-    /// nowhere in the journal. Any other's are kept for its call; and once an earlier build's plans are cleared, what the Hub answered
-    /// still makes them again without it.
+    /// What's planned ahead, what the Hub answered for it and what its function reads are nowhere in the journal. Quotes know what it reads,
+    /// but for an item kept only while its computer is connected, or on no list any more.
     #[test]
-    fn a_connected_items_plan_is_kept_in_memory() {
+    fn what_is_planned_ahead_stays_in_memory() {
         use api::machine as v1;
         use tensorfs::format::{Model, Tree};
         let signer = crate::api::auth::VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
@@ -4375,8 +4374,7 @@ mod model_need_tests {
                 }).unwrap();
                 tree
             });
-            let source = hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None };
-            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source.clone());
+            Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None });
             let engine = runs.service.engine.clone();
             let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
             let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
@@ -4420,17 +4418,18 @@ mod model_need_tests {
             let open = || rusqlite::Connection::open(&journal).unwrap();
             let rows = || ["preparations", "resolutions", "held_names", "function_reads"]
                 .map(|table| open().query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
-            assert_eq!((rows(), written()), ([!connected; 4], [!connected; 5]));
-            drop((engine, runs));
-            assert_eq!(written(), [!connected; 5]);
-            if !connected {
-                open().execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
-                drop(at);
-                let mut runs = local_package(dir.path(), "_/minimax-h3");
-                Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
-                assert_eq!(rows(), [false, false, true, false]);
-                prepared(&runs);
+            assert_eq!((rows(), written()), ([false; 4], [false; 5]));
+            assert_eq!(engine.function_reads().unwrap().is_empty(), connected);
+            let nobodys = || engine.lists.unwritten("cozy:prepare:guess");
+            assert_eq!(nobodys(), connected);
+            crate::ahead::put(&runs, signer, crate::ahead::PREPARE, vec![], lifecycle.admit().unwrap()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !nobodys() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            drop((engine, runs));
+            assert_eq!(written(), [false; 5]);
         }
     }
 

@@ -1,6 +1,6 @@
 //! What planning a run leaves for the next one: its plan, which plan a request came to, and what the Hub answered to a name. That of runs
-//! outside any project is in the machine's journal. A project's is in its own `objects.sqlite3` (`Engine::planned`), so nothing outside it
-//! says which tools and models its runs use. An encrypted project, which has its own packages in it, has their installations there too.
+//! outside any project is in the machine's journal, a project's in its own `objects.sqlite3` (`Engine::planned`). What's planned ahead of a
+//! run (`ahead`) is kept in memory only. An encrypted project, which has its own packages in it, has their installations there too.
 use rusqlite::{params, types::Type, Connection, Error, OptionalExtension, Result, Row};
 
 use crate::journal::{Installation, Preparation};
