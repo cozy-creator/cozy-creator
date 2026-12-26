@@ -2,10 +2,17 @@
 # run.sh <part>...: the newest published RC build of cozy (release profile, the built page inside), an isolated home, a scratch project, Chrome.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); export W=${RUNNER_TEMP:?}/speed; mkdir -p "$W/out"
+# BUILD=<sha>: a development build of that commit instead, for one whose page needs its own Calcifer.
+if [ -n "${BUILD:-}" ]; then
+  git fetch -q --depth 1 origin "$BUILD"; git worktree add -q "$RUNNER_TEMP/build" "$BUILD"; mkdir -p "$RUNNER_TEMP/build/web/app/dist"; echo '<!doctype html><title>x</title>' > "$RUNNER_TEMP/build/web/app/dist/index.html"
+  (cd "$RUNNER_TEMP/build" && cargo build --locked -p cozy --bin cozy --features dev-unpinned-kernels > "$W/out/build.log" 2>&1) || { tail -40 "$W/out/build.log"; exit 1; }
+  cp "$RUNNER_TEMP/build/target/debug/cozy" "$W/cozy"; rm -rf "$RUNNER_TEMP/build/target"; echo "built $BUILD"
+else
 base=https://github.com/cozy-creator/cozy-creator/releases/download/rc-0.30.0
 curl -fsSL "$base/SHA256SUMS" -o "$W/sums"
 read -r sum name < <(grep -E 'cozy-.*linux-x86_64$' "$W/sums" | head -1)
 curl -fsSL "$base/${name//+/%2B}" -o "$W/cozy"; echo "$sum  $W/cozy" | sha256sum -c -; chmod +x "$W/cozy"
+fi
 sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg >/dev/null; }
 python3 -m venv "$W/venv"; "$W/venv/bin/pip" -q install playwright numpy pillow
 # DISK=<ms>: the home and the projects on a disk that takes that long for each write, as a full or failing one does; 0 until a part disk=<ms>.
