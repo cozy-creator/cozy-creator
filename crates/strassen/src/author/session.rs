@@ -609,7 +609,7 @@ struct Ways {
     /// The graph with all of that on the card for the whole run, and whether it runs so.
     on_card: Arc<OpGraph>,
     stays: bool,
-    /// The tensors beside its plan then.
+    /// The tensors beside its plan then, or 0 if some were in RAM and nobody counted.
     kept: u64,
 }
 
@@ -2201,7 +2201,7 @@ impl AuthorSession {
         let other = done.as_ref().is_err_and(|err| if ways.stays { err.lacks_room_on_card() } else { err.lacks_ram() });
         if other && let Err(err) = &done {
             tracing::info!(ways.stays, "what blocks of a step read or make alone had no room: {err}");
-            if ways.stays {
+            if ways.stays && ways.kept > 0 {
                 self.backend.refuse(ways.kept);
             }
             ways.stays = !ways.stays;
