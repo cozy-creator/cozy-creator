@@ -782,6 +782,33 @@ mod wasm_target_tests {
         }
     }
 
+    /// cl-1585: a project's own package and what it says of itself are with the project's files, not with what's held for anyone.
+    #[tokio::test]
+    async fn a_projects_own_package_is_held_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = crate::private_io::descriptor_for_mounted(dir.path(), "own-package", 1).unwrap();
+        let root = scope.storage.view_root.clone();
+        let keep = |bytes: &[u8]| crate::runs::files::hold_for(&root, bytes).unwrap();
+        let module = b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00";
+        let sha256 = keep(module).to_string().trim_start_matches("sha256:").to_owned();
+        let member = Member { length: module.len() as u64, sha256, executable: false };
+        let tree = keep(&api::tree::document(&BTreeMap::from([("own.wasm".to_owned(), member)])));
+        // A name of its own each time: what a run before this one left with all others isn't taken for this one's.
+        let function = format!("f{}", dir.path().file_name().unwrap().to_string_lossy().trim_start_matches(".tmp").to_lowercase());
+        let sent = crate::private_io::context(Some(scope), async {
+            match resolve_local_wasm(&LocalCode { tree, at: "own.wasm".into() }, Some(function)).unwrap() {
+                Some(Resolved::Release { wasm: Some(own), .. }) => own.stage_card().unwrap().1,
+                _ => panic!("the project's own package"),
+            }
+        })
+        .await;
+        assert_eq!(sent.len(), 2);
+        for file in sent {
+            assert!(file.path.starts_with(&root) && crate::runs::files::held(&file.digest).is_none(), "{}", file.path.display());
+        }
+        crate::runs::files::release_private(&root).unwrap();
+    }
+
     /// `at` resolved in an uploaded tree of `files`, called for `invert`.
     fn resolved_in(files: &[(&str, &[u8])], at: &str) -> Result<Option<Resolved>, Error> {
         let dir = tempfile::tempdir().unwrap();

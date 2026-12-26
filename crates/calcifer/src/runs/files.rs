@@ -437,7 +437,12 @@ pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
 pub(crate) fn hold_in(api: &Arc<Api>, project: &str, bytes: &[u8]) -> Result<Digest, Error> {
     let root = crate::project::private_upload_root(api, project)?
         .ok_or_else(|| Error::new(Kind::Conflict, "project_storage_required", "The project's storage isn't available right now."))?;
-    hold_with(&private_store(&root)?, bytes)
+    hold_for(&root, bytes)
+}
+
+/// `bytes` held with the uploads of the project whose files are under `root`, where [`held_for`] looks first.
+pub(crate) fn hold_for(root: &Path, bytes: &[u8]) -> Result<Digest, Error> {
+    hold_with(&private_store(root)?, bytes)
 }
 
 /// `digest`'s upload as `length` bytes: going, or begun from what the store kept of an earlier one.

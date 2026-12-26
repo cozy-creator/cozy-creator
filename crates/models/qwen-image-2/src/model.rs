@@ -1,14 +1,12 @@
-//! Pure stateless per-block `strassen::prelude::Ops<'g>` forward passes for Qwen-Image 2.1
-//! (`QwenImage21Transformer2DModel`) streaming per-layer `(k_prefix, v_prefix)` through
-//! `strassen::KvCache` (`cr-612`, fixes `FIR-549` 31.42 GiB monolithic prefix KV OOM).
+//! Pure stateless `strassen::prelude::Ops<'g>` forward passes for Qwen-Image 2.1
+//! (`QwenImage21Transformer2DModel`), whose prompt and references leave their keys and values in a
+//! `strassen::KvCache` for the steps (`cr-612`).
 //!
 //! Zero runtime plumbing:
-//! - Prefix encoding runs per-block (`forward_prefix_embed` + `forward_prefix_block`), writing
-//!   each layer's `(k_prefix, v_prefix)` directly into 3-tier FP8/BF16 `strassen::KvCache` and
-//!   freeing temporary activations immediately between blocks.
-//! - Target denoising runs per-block (`forward_step_embed` + `forward_step_block` +
-//!   `forward_step_out_and_euler`) with overlapped `kv.prefetch_layer(idx + 1)` /
-//!   `kv.read_layer(idx)` and `DenseAttention::apply_with_kv_prefix`.
+//! - [`forward_prefix`] and [`forward_step`] are one computation each, for a card that holds all keys
+//!   and values.
+//! - The blocks they're made of (`forward_prefix_block`, `forward_step_block`, ...) also run one by one,
+//!   with one layer's keys and values on the card at a time.
 //! - AdaLN modulation & tanh residual gating run in exact F32 registers via fused
 //!   `adaln_layer_norm_bf16` / `fused_tanh_gate_residual_bf16`, Q/K/V and MLP gate/up linears
 //!   are emitted back-to-back to share a single `int8_rotate_quantize` FWHT256 pass, and the
@@ -30,7 +28,7 @@ use crate::is_quantizable_block_linear;
 use crate::{PrefixScatterRun, PrefixSegment, QWEN2_ROPE_THETA, QwenImage2Config};
 
 #[derive(Clone, Copy)]
-struct BlockMods<'g> {
+pub struct BlockMods<'g> {
     scale1: Value<'g>,
     gate1: Value<'g>,
     scale2: Value<'g>,
@@ -54,7 +52,8 @@ fn compute_mods_flat<'g>(
     Ok((mods_flat, norm_out_scale))
 }
 
-fn slice_block_mods<'g>(
+/// What every block reads of the `mods_flat` that [`forward_prefix_embed`] and [`forward_step_embed`] return.
+pub fn slice_block_mods<'g>(
     ops: &Ops<'g>,
     mods_flat: Value<'g>,
     cfg: &QwenImage2Config,
@@ -180,7 +179,7 @@ fn block_out_and_mlp<'g>(
 /// Step-invariant prefix embedding + timestep modulation prologue.
 ///
 /// Returns `[h0, mods_flat]` where `h0: [1, prefix_len, D]` (BF16) and `mods_flat: [1, 4 * D]`
-/// (BF16), consumed sequentially by [`forward_prefix_block`] (`0..cfg.num_layers`).
+/// (BF16), read by every [`forward_prefix_block`] through [`slice_block_mods`].
 pub fn forward_prefix_embed<'g>(
     ops: &Ops<'g>,
     prompt_embeds: Value<'g>,
@@ -275,7 +274,7 @@ pub fn forward_prefix_block<'g>(
     ops: &Ops<'g>,
     idx: usize,
     h: Value<'g>,
-    mods_flat: Value<'g>,
+    mods: BlockMods<'g>,
     cos_prefix: Value<'g>,
     sin_prefix: Value<'g>,
     prefix_segments: &[PrefixSegment],
@@ -289,7 +288,6 @@ pub fn forward_prefix_block<'g>(
     let prefix_len = ops.shape(h)?[1];
 
     ops.block(idx, "transformer_blocks", |blk| {
-        let mods = slice_block_mods(blk, mods_flat, cfg)?;
         if !compute_next_h {
             let (k, v) = block_kv_rope(blk, h, mods, cos_prefix, sin_prefix, prefix_len, cfg)?;
             return Ok(vec![k, v]);
@@ -330,6 +328,30 @@ pub fn forward_prefix_block<'g>(
     })
 }
 
+/// All of the step-invariant pass as one computation. Returns `[k_0, v_0, k_1, v_1, ...]`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_prefix<'g>(
+    ops: &Ops<'g>,
+    prompt_embeds: Value<'g>,
+    ref_latents: Option<Value<'g>>,
+    t_zero_sin: Value<'g>,
+    cos_prefix: Value<'g>,
+    sin_prefix: Value<'g>,
+    prefix_runs: &[PrefixScatterRun],
+    prefix_segments: &[PrefixSegment],
+    cfg: &QwenImage2Config,
+) -> AuthorResult<Vec<Value<'g>>> {
+    let embedded = forward_prefix_embed(ops, prompt_embeds, ref_latents, t_zero_sin, prefix_runs, cfg)?;
+    let (mut h, mods) = (embedded[0], slice_block_mods(ops, embedded[1], cfg)?);
+    let mut kv = Vec::with_capacity(2 * cfg.num_layers);
+    for idx in 0..cfg.num_layers {
+        let made = forward_prefix_block(ops, idx, h, mods, cos_prefix, sin_prefix, prefix_segments, true, cfg)?;
+        h = made[0];
+        kv.extend_from_slice(&made[1..]);
+    }
+    Ok(kv)
+}
+
 /// Per-step target latent embedding + timestep modulation prologue.
 ///
 /// Returns `[h0, mods_flat, norm_out_scale]` where `h0: [1, target_len, D]`,
@@ -359,7 +381,7 @@ pub fn forward_step_block<'g>(
     ops: &Ops<'g>,
     idx: usize,
     h: Value<'g>,
-    mods_flat: Value<'g>,
+    mods: BlockMods<'g>,
     cos_target: Value<'g>,
     sin_target: Value<'g>,
     kv_prefix: Option<(Value<'g>, Value<'g>)>,
@@ -368,22 +390,17 @@ pub fn forward_step_block<'g>(
 ) -> AuthorResult<Value<'g>> {
     let target_len = ops.shape(h)?[1];
     ops.block(idx, "transformer_blocks", |blk| {
-        let mods = slice_block_mods(blk, mods_flat, cfg)?;
         let (q, k, v) = block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg)?;
         let attn = attention.apply_with_kv_prefix(blk, idx, q, kv_prefix, (k, v))?;
         block_out_and_mlp(blk, h, attn, mods, target_len, cfg)
     })
 }
 
-/// Per-step output projection (`proj_out` or Fun-Acc PDD head `pdd:pdd_head.{step}`) fused with
-/// the exact FP32 Euler velocity update `latents_f32 + v_pred_f32 * dt_f32`.
-#[allow(clippy::too_many_arguments)]
-pub fn forward_step_out_and_euler<'g>(
+/// Per-step output projection (`proj_out` or Fun-Acc PDD head `pdd:pdd_head.{step}`) to the velocity.
+pub fn forward_step_out<'g>(
     ops: &Ops<'g>,
-    latents_f32: Value<'g>,
     h: Value<'g>,
     norm_out_scale: Value<'g>,
-    dt_f32: Value<'g>,
     cfg: &QwenImage2Config,
     pdd_step: Option<usize>,
 ) -> AuthorResult<Value<'g>> {
@@ -393,7 +410,7 @@ pub fn forward_step_out_and_euler<'g>(
         scale: norm_out_scale,
         rows: Rows::PerBatch,
     };
-    let v_pred = match pdd_step {
+    match pdd_step {
         Some(step) => ops.slot(PDD_SLOT)?.modulate_linear(
             &format!("pdd_head.{step}"),
             h,
@@ -401,9 +418,22 @@ pub fn forward_step_out_and_euler<'g>(
             Norm::LAYER,
             eps,
             out_c,
-        )?,
-        None => ops.modulate_linear("proj_out", h, &out_mod, Norm::LAYER, eps, out_c)?,
-    };
+        ),
+        None => ops.modulate_linear("proj_out", h, &out_mod, Norm::LAYER, eps, out_c),
+    }
+}
+
+/// [`forward_step_out`] fused with the exact FP32 Euler velocity update `latents_f32 + v_pred_f32 * dt_f32`.
+pub fn forward_step_out_and_euler<'g>(
+    ops: &Ops<'g>,
+    latents_f32: Value<'g>,
+    h: Value<'g>,
+    norm_out_scale: Value<'g>,
+    dt_f32: Value<'g>,
+    cfg: &QwenImage2Config,
+    pdd_step: Option<usize>,
+) -> AuthorResult<Value<'g>> {
+    let v_pred = forward_step_out(ops, h, norm_out_scale, cfg, pdd_step)?;
     let v_f32 = if ops.dtype(v_pred)? == DType::F32 {
         v_pred
     } else {
@@ -411,6 +441,28 @@ pub fn forward_step_out_and_euler<'g>(
     };
     let delta = ops.scale_by(v_f32, dt_f32)?;
     ops.add(latents_f32, delta)
+}
+
+/// All of a denoising step as one computation, from each block's `(k_prefix, v_prefix)` to the velocity.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_step<'g>(
+    ops: &Ops<'g>,
+    latents: Value<'g>,
+    t_sin: Value<'g>,
+    cos_target: Value<'g>,
+    sin_target: Value<'g>,
+    prefix_kv: &[(Value<'g>, Value<'g>)],
+    cfg: &QwenImage2Config,
+    pdd_step: Option<usize>,
+    attention: &DenseAttention,
+) -> AuthorResult<Value<'g>> {
+    let embedded = forward_step_embed(ops, latents, t_sin, cfg)?;
+    let (mut h, mods) = (embedded[0], slice_block_mods(ops, embedded[1], cfg)?);
+    for idx in 0..cfg.num_layers {
+        let kv = prefix_kv.get(idx).copied();
+        h = forward_step_block(ops, idx, h, mods, cos_target, sin_target, kv, cfg, attention)?;
+    }
+    forward_step_out(ops, h, embedded[2], cfg, pdd_step)
 }
 
 #[cfg(test)]
@@ -474,7 +526,7 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
     for idx in 0..cfg.num_layers {
         let compute_next_h = idx + 1 < cfg.num_layers;
         graphs.push(Ops::record_multi(&pb_descs, &probe, |ops, i| {
-            forward_prefix_block(ops, idx, i[0], i[1], i[2], i[3], &segs, compute_next_h, cfg)
+            forward_prefix_block(ops, idx, i[0], slice_block_mods(ops, i[1], cfg)?, i[2], i[3], &segs, compute_next_h, cfg)
         })?);
     }
 
@@ -497,7 +549,7 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
     let attn = DenseAttention::default();
     for idx in 0..cfg.num_layers {
         graphs.push(Ops::record(&sb_descs, &probe, |ops, i| {
-            forward_step_block(ops, idx, i[0], i[1], i[2], i[3], Some((i[4], i[5])), cfg, &attn)
+            forward_step_block(ops, idx, i[0], slice_block_mods(ops, i[1], cfg)?, i[2], i[3], Some((i[4], i[5])), cfg, &attn)
         })?);
     }
 

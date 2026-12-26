@@ -1013,8 +1013,6 @@ pub struct RunReport {
     pub width: u32,
     pub size: ReportedSize,
     pub timing: ReportedTiming,
-    #[serde(skip_serializing_if = "ReportedMemory::is_empty")]
-    pub memory: ReportedMemory,
     /// The kernels it served, by name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kernels: Vec<String>,
@@ -1116,23 +1114,6 @@ pub struct ReportedTiming {
     pub warm: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_vram_gib: Option<f64>,
-}
-
-/// The memory pressure it met: OOMs it retried, OOMs its allocator met or code caught, weights filled again during it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ReportedMemory {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retries: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ooms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub paged_gib: Option<f64>,
-}
-
-impl ReportedMemory {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 /// How it failed: out of the GPU's memory (`device`) or the host's (`host`), and the stage it was in.

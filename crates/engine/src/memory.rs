@@ -1,11 +1,11 @@
 //! Engine decides no GPU bytes: varena's core does, and Engine ends an idle executor only when
 //! a core's ask went unanswered (`gpu_service`). What is here is GPU status, and host RAM, which
-//! no core owns: the pressure watcher and each call's measured anonymous peak.
+//! no core owns: the pressure watcher and what the running calls hold.
 use crate::machine::receipt;
 use crate::sealed_vault::RunKey;
 use platform::contain::host_memory;
 use platform::contain::host_pressure::{self, Growth, HostMode, Nudge};
-use platform::signal::{wait_any, Signal, Waitable};
+use platform::signal::{wait_any, Signal};
 use platform::process::Exact;
 use std::{collections::BTreeMap, fs::{self, OpenOptions}, io::{self, Write}, path::PathBuf,
     sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}},
@@ -13,23 +13,18 @@ use std::{collections::BTreeMap, fs::{self, OpenOptions}, io::{self, Write}, pat
 
 const ROTATE_BYTES: u64 = 4 << 20;
 
-/// The measurements of one physical GPU. Allocation stays in each executor.
+/// One physical GPU's readings. Allocation stays in each executor.
 pub(crate) struct Gpu {
-    pub figures: Figures,
-    pub model: String,
     pub uuid: String,
     /// What the card has beyond the development `gpu_memory_limit`: never free here.
     absent: u64,
 }
 
 impl Gpu {
-    pub(crate) fn create(entry: &str, inventory: &[receipt::Gpu], limit: Option<u64>, peaks: &Peaks, log: &MemoryLog) -> Option<Self> {
+    pub(crate) fn create(entry: &str, inventory: &[receipt::Gpu], limit: Option<u64>) -> Option<Self> {
         let row = row(entry, inventory)?;
-        let figures = Figures::new().map_err(|error| log.note(serde_json::json!({"event": "gpu_figures_unavailable", "gpu": entry, "why": error.to_string()}))).ok()?;
         let absent = limit.map_or(0, |limit| row.memory_bytes.saturating_sub(limit));
-        let gpu = Self { figures, model: row.device_name.clone(), uuid: row.device_uuid.clone(), absent };
-        peaks.restore(&gpu.model, &gpu.figures);
-        Some(gpu)
+        Some(Self { uuid: row.device_uuid.clone(), absent })
     }
 
     /// A current driver reading, never a reservation or permission to allocate; under a
@@ -110,151 +105,31 @@ impl Registry {
     pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BTreeMap<u32, Tenant>>> { self.0.lock() }
 }
 
-#[derive(Default)]
-struct Book {
-    values: BTreeMap<String, u64>,
-    dispatched: BTreeMap<RunKey, String>,
-}
-
-/// Each `<package>|<shape>`'s measured anonymous host high-water.
-pub(crate) struct Figures {
-    book: Mutex<Book>,
-    changed: Signal,
-}
-
-impl Figures {
-    fn new() -> io::Result<Self> { Ok(Self { book: Mutex::default(), changed: Signal::new().map_err(io::Error::other)? }) }
-    pub(crate) fn dispatch(&self, request: RunKey, package: &str, shape: &str) {
-        self.book.lock().unwrap_or_else(|e| e.into_inner()).dispatched.insert(request, format!("{package}|{shape}"));
-    }
-    pub(crate) fn undispatch(&self, request: &RunKey) {
-        self.book.lock().unwrap_or_else(|e| e.into_inner()).dispatched.remove(request);
-    }
-    pub(crate) fn record_request(&self, request: &RunKey, host: u64) {
-        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(key) = book.dispatched.get(request).cloned() else { return };
-        larger(&mut book.values, key, host);
-        self.changed.set();
-    }
-    pub(crate) fn host_peak(&self, package: &str, shape: &str) -> Option<u64> {
-        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        let key = format!("{package}|{shape}");
-        if shape.is_empty() {
-            book.values.range(key.clone()..).take_while(|(k, _)| k.starts_with(&key)).map(|(_, v)| *v).max()
-        } else { book.values.get(&key).copied() }
-    }
-    fn restore(&self, peaks: &[Peak]) {
-        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        for peak in peaks { larger(&mut book.values, peak.key.clone(), peak.bytes); }
-    }
-    fn peaks(&self) -> Vec<Peak> {
-        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        book.values.iter().map(|(key, bytes)| Peak { key: key.clone(), bytes: *bytes }).collect()
-    }
-}
-fn larger(figures: &mut BTreeMap<String, u64>, key: String, bytes: u64) {
-    let value = figures.entry(key).or_insert(bytes); *value = (*value).max(bytes);
-}
-
-/// A request's anonymous host high-water at `<package>|<shape>`, as Engine persists it per GPU
-/// model.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Peak {
-    key: String,
-    bytes: u64,
-}
-
-impl Peak {
-    /// The largest of each key, in key order: what every GPU of one model persists.
-    pub(crate) fn merge(peaks: impl IntoIterator<Item = Peak>) -> Vec<Peak> {
-        let mut figures = BTreeMap::new();
-        for peak in peaks {
-            larger(&mut figures, peak.key, peak.bytes);
-        }
-        figures.into_iter().map(|(key, bytes)| Peak { key, bytes }).collect()
-    }
-}
-
-/// Measured peaks, persisted per GPU model as `<dir>/<model>.json`: the largest of each key across
-/// every GPU of the model. A key names its package release (`<construction>|<shape>`), so one file
-/// holds every release's. Each restore and each saved change is a memory-log note.
-pub(crate) struct Peaks {
-    dir: PathBuf,
-    saved: Mutex<BTreeMap<String, Vec<Peak>>>,
-    log: MemoryLog,
-}
-
-impl Peaks {
-    pub(crate) fn at(dir: PathBuf, log: MemoryLog) -> Self {
-        Self { dir, saved: Mutex::default(), log }
-    }
-
-    fn path(&self, model: &str) -> PathBuf {
-        let name: String = model.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        self.dir.join(format!("{name}.json"))
-    }
-
-    fn restore(&self, model: &str, figures: &Figures) {
-        let mut saved = self.saved.lock().unwrap();
-        let held = saved.entry(model.into()).or_insert_with(|| {
-            let read = fs::read(self.path(model)).ok().and_then(|bytes| serde_json::from_slice::<Vec<Peak>>(&bytes).ok());
-            Peak::merge(read.unwrap_or_default())
-        });
-        figures.restore(held);
-        self.log.note(serde_json::json!({"event": "peaks_restored", "model": model, "peaks": held.len()}));
-    }
-
-    /// Saves what the GPUs of `model`, each holding what was restored into it, now
-    /// hold, when it changed.
-    pub(crate) fn save<'a>(&self, model: &str, figures: impl Iterator<Item = &'a Figures>) {
-        let mut saved = self.saved.lock().unwrap();
-        let held = Peak::merge(figures.flat_map(Figures::peaks));
-        let before = saved.get(model).map_or(&[][..], Vec::as_slice);
-        if before == held {
-            return;
-        }
-        let changed: Vec<&Peak> = held.iter().filter(|peak| !before.contains(peak)).collect();
-        let written = fs::create_dir_all(&self.dir)
-            .map_err(platform::Error::from)
-            .and_then(|()| platform::durable::replace(&self.path(model), &serde_json::to_vec(&held).unwrap_or_default(), 0o600));
-        match written {
-            Ok(()) => {
-                self.log.note(serde_json::json!({"event": "peaks_saved", "model": model, "changed": changed}));
-                saved.insert(model.into(), held);
-            }
-            Err(error) => tracing::warn!("memory: {model}'s peaks not saved: {error}"),
-        }
-    }
-}
-
-/// One process on a call's GPU. A single process may own several GPUs; a group has one per rank.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Rank {
-    pub pid: u32,
-    pub gpu: String,
-}
-
-/// One call running on the machine's GPUs: every participant and its `<package>|<shape>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Call {
-    pub ranks: Vec<Rank>,
-    pub package: String,
-    pub shape: String,
-}
-
-/// Engine's calls running until they end, including each follower the host rule must watch. One starting wakes
+/// Engine's calls running until they end, each with the process that the host rule watches. One starting wakes
 /// `wait_busy`.
 #[derive(Clone, Default)]
-pub(crate) struct Running(Arc<(Mutex<BTreeMap<RunKey, Call>>, Condvar)>);
+pub(crate) struct Running(Arc<(Mutex<BTreeMap<RunKey, Option<u32>>>, Condvar)>);
+
+/// A call that runs until this drops.
+pub(crate) struct Call { running: Running, key: RunKey }
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+    }
+}
 
 impl Running {
-    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, BTreeMap<RunKey, Call>>> {
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, BTreeMap<RunKey, Option<u32>>>> {
         self.0.0.lock()
     }
 
-    pub(crate) fn start(&self, key: RunKey, call: Call) {
-        self.lock().unwrap_or_else(PoisonError::into_inner).insert(key, call);
+    /// `pid`: none for a call without a GPU, which the host rule doesn't watch.
+    #[must_use]
+    pub(crate) fn start(&self, key: RunKey, pid: Option<u32>) -> Call {
+        self.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), pid);
         self.0.1.notify_all();
+        Call { running: self.clone(), key }
     }
 
     /// Wakes every waiter on this `Running` table (used to break `wait_busy_or_stopped` on shutdown).
@@ -280,80 +155,37 @@ impl Running {
     }
 }
 
-/// A process running calls: measured anonymous peak, anonymous bytes now, and call count.
+/// A process running calls: its anonymous bytes now, and how many it runs. File-backed model pages remain in the OS budget.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct HostCall {
     pub pid: u32,
-    pub peak: Option<u64>,
     pub anon: u64,
     pub running: u64,
 }
 
-/// Every process of every call (each rank of a group), with the host peak its own GPU measured.
-/// One process on several GPUs is one row at the largest of their figures; the host rule
-/// deduplicates a process shared by calls. File-backed model pages remain in the OS budget.
-pub(crate) fn host_calls(running: &Running, gpus: &[Arc<Gpu>]) -> Vec<HostCall> {
-    let calls: Vec<Call> = running.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-    let mut rows = vec![];
-    for call in calls {
-        let mut processes = BTreeMap::<u32, Option<u64>>::new();
-        for rank in &call.ranks {
-            let gpu = gpus.iter().find(|gpu| gpu.uuid == rank.gpu);
-            let peak = gpu.and_then(|gpu| gpu.figures.host_peak(&call.package, &call.shape));
-            let held = processes.entry(rank.pid).or_default();
-            *held = (*held).max(peak);
-        }
-        rows.extend(processes.into_iter().map(|(pid, peak)| {
-            let anon = host_memory::resident(pid).map_or(0, |now| now.anon);
-            HostCall { pid, peak, anon, running: 1 }
-        }));
+pub(crate) fn host_calls(running: &Running) -> Vec<HostCall> {
+    let mut by = BTreeMap::<u32, u64>::new();
+    for pid in running.lock().unwrap_or_else(PoisonError::into_inner).values().flatten() {
+        *by.entry(*pid).or_default() += 1;
     }
-    rows
+    by.into_iter().map(|(pid, running)| HostCall { pid, anon: host_memory::resident(pid).map_or(0, |now| now.anon), running }).collect()
 }
 
-/// Memory observations wake the host rule and persistence, never page reclamation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Woke { Gpu, HostShort }
-pub(crate) enum Source { Gpu(Arc<Gpu>), Host(Arc<Host>) }
-impl Source {
-    fn waitable(&self) -> Waitable<'_> {
-        match self { Source::Gpu(gpu) => gpu.figures.changed.waitable(), Source::Host(host) => host.short.waitable() }
-    }
-    fn clear(&self) -> Woke {
-        match self {
-            Source::Gpu(gpu) => { gpu.figures.changed.clear(); Woke::Gpu }
-            Source::Host(host) => { host.short(); Woke::HostShort }
-        }
-    }
-}
-
-/// Blocks on every source until the returned guard drops; `wake` runs once per wake with what
-/// woke it. Every ready source is cleared on each wake, so none starves; one that broke (hung up,
-/// failed) is dropped, never spun on. It never times out.
-pub(crate) fn react(sources: Vec<Source>, wake: impl Fn(Woke) + Send + 'static) -> io::Result<Reacting> {
+/// `short` runs each time a look found the host short, until the returned guard drops. It never times out.
+pub(crate) fn react(host: Arc<Host>, short: impl Fn() + Send + 'static) -> io::Result<Reacting> {
     let stop = Arc::new(Signal::new().map_err(io::Error::other)?);
     let stopped = stop.clone();
     let thread = std::thread::Builder::new().name("memory-events".into()).spawn(move || {
-        let mut live: Vec<&Source> = sources.iter().collect();
         loop {
-            let waitables: Vec<Waitable<'_>> = std::iter::once(stopped.waitable()).chain(live.iter().map(|source| source.waitable())).collect();
-            let ready = match wait_any(&waitables) {
+            let ready = match wait_any(&[stopped.waitable(), host.short.waitable()]) {
                 Ok(ready) => ready,
                 Err(error) => return tracing::warn!("memory: events: {error}"),
             };
-            if ready.iter().any(|ready| ready.index == 0) {
+            if ready.iter().any(|ready| ready.index == 0 || ready.broken) {
                 return;
             }
-            let mut woke = vec![];
-            for ready in ready.iter().filter(|ready| !ready.broken) {
-                let what = live[ready.index - 1].clear();
-                if !woke.contains(&what) {
-                    woke.push(what);
-                }
-            }
-            let broken: Vec<usize> = ready.iter().filter(|ready| ready.broken).map(|ready| ready.index - 1).collect();
-            live = live.into_iter().enumerate().filter(|(i, _)| !broken.contains(i)).map(|(_, source)| source).collect();
-            woke.into_iter().for_each(&wake);
+            host.short();
+            short();
         }
     })?;
     Ok(Reacting { stop, thread: Mutex::new(Some(thread)) })
@@ -419,9 +251,8 @@ struct Shortage {
 
 /// The host rule (#1851) on the platform's watcher: each pressure event, or a nudge (Engine's
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
-/// must keep free, each process's measured anonymous peak less its anonymous bytes now plus
-/// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
-/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool lets one idle holder of RAM
+/// must keep free, the most they grew between two looks ([`Growth`]), against the live budget, page cache counted as room.
+/// Each look that finds it short, the events thread hears it ([`react`]): the pool lets one idle holder of RAM
 /// go, a process without a GPU first. Only a look begun after that counts for the next one. That and each run's end is a
 /// look too. No timer.
 pub(crate) struct Host {
@@ -435,11 +266,11 @@ pub(crate) struct Host {
 impl Host {
     /// Watches until [`Host::stop`] or drop; None (a memory-log note says why) where the platform
     /// gives no pressure events.
-    pub(crate) fn watch(mode: HostMode, gpus: Vec<Arc<Gpu>>, running: Running, log: &MemoryLog) -> Option<Arc<Host>> {
+    pub(crate) fn watch(mode: HostMode, running: Running, log: &MemoryLog) -> Option<Arc<Host>> {
         let notes = log.clone();
         let mut keep = Keep::default();
-        // The processes and peaks the last note named: a note when they change.
-        let mut noted: Vec<(u32, Option<u64>)> = vec![];
+        // The processes the last note named, and how many calls each ran: a note when they change.
+        let mut noted: Vec<(u32, u64)> = vec![];
         // The contained machine's limit the last note named.
         let mut limit: Option<u64> = None;
         Self::watch_with(mode, log, move || {
@@ -457,15 +288,15 @@ impl Host {
                 }
                 _ => (),
             }
-            let calls = host_calls(&running, &gpus);
-            let named: Vec<(u32, Option<u64>)> = calls.iter().map(|call| (call.pid, call.peak)).collect();
+            let calls = host_calls(&running);
+            let named: Vec<(u32, u64)> = calls.iter().map(|call| (call.pid, call.running)).collect();
             if named != noted {
                 notes.note(serde_json::json!({"event": "host_calls", "calls": calls}));
                 noted = named;
             }
             Look {
                 available: host_memory::read().room(),
-                need: i64::try_from(keep.look(calls)).unwrap_or(i64::MAX),
+                need: i64::try_from(keep.look(&calls)).unwrap_or(i64::MAX),
                 outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
                 reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
             }
@@ -566,11 +397,9 @@ impl Drop for Host {
     }
 }
 
-/// What the host keeps free for the calls running on it: each process's anonymous growth still
-/// to come (its requests' measured anonymous peak less its anonymous bytes now) and [`Growth`],
-/// the most a look saw them grow past what was measured to come (an unmeasured call's every
-/// byte). Page cache is never need: the budget holds it. With no call running nothing can grow,
-/// so nothing is kept: an idle executor the next call would use is not ended for growth to come.
+/// What the host keeps free for the calls running on it: [`Growth`], the most a look saw them grow. Page cache is never need:
+/// the budget holds it. With no call running nothing can grow, so nothing is kept: an idle executor the next call would use is
+/// not ended for growth to come.
 #[derive(Default)]
 struct Keep {
     growth: Growth,
@@ -580,31 +409,16 @@ struct Keep {
 
 impl Keep {
     /// A look at the processes running calls: what must stay free.
-    fn look(&mut self, calls: Vec<HostCall>) -> u64 {
-        // A process running several calls is one entry.
-        let mut by: BTreeMap<u32, HostCall> = BTreeMap::new();
-        for call in calls {
-            by.entry(call.pid)
-                .and_modify(|seen| {
-                    seen.peak = seen.peak.zip(call.peak).map(|(a, b)| a.max(b));
-                    seen.running += call.running;
-                })
-                .or_insert(call);
-        }
-        let (mut need, mut unforeseen) = (0u64, BTreeMap::new());
-        for call in by.values() {
-            let peak = call.peak.unwrap_or(0);
-            need = need.saturating_add(peak.saturating_sub(call.anon));
-            unforeseen.insert(call.pid.to_string(), call.anon.saturating_sub(peak));
-        }
+    fn look(&mut self, calls: &[HostCall]) -> u64 {
+        let now: BTreeMap<u32, u64> = calls.iter().map(|call| (call.pid, call.running)).collect();
         for (pid, was) in &self.running {
-            for _ in by.get(pid).map_or(0, |call| call.running)..*was {
+            for _ in now.get(pid).copied().unwrap_or(0)..*was {
                 self.growth.settle();
             }
         }
-        self.running = by.values().map(|call| (call.pid, call.running)).collect();
-        let growth = self.growth.observe(unforeseen);
-        if by.is_empty() { 0 } else { need.saturating_add(growth) }
+        self.running = now;
+        let growth = self.growth.observe(calls.iter().map(|call| (call.pid.to_string(), call.anon)).collect());
+        if calls.is_empty() { 0 } else { growth }
     }
 }
 
@@ -666,7 +480,7 @@ mod tests {
         // What the computer has more after each, the last first.
         let holders = Arc::new(Mutex::new(vec![8 * GIB, 3 * GIB, -GIB, 1 << 20]));
         let (watched, idle) = (Arc::clone(&host), Arc::clone(&holders));
-        let events = react(vec![Source::Host(Arc::clone(&host))], move |_| {
+        let events = react(Arc::clone(&host), move || {
             if watched.found().is_some() {
                 computer.lock().unwrap().outside += idle.lock().unwrap().pop().expect("a holder");
                 watched.went();
