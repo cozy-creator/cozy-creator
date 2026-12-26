@@ -2732,7 +2732,8 @@ mod tests {
     /// there isn't.
     #[test]
     fn a_step_is_planned_anew_when_the_room_for_it_changes() {
-        const ROWS: usize = 8192;
+        // So many that the groups differ by more than the pages that memory comes in.
+        const ROWS: usize = 1 << 16;
         let store = Arc::new(CheckpointWeightStore::new());
         for name in ["to_q", "to_k", "to_v", "to_out"] {
             store.insert_f32("model", format!("blocks.0.{name}.weight"), [64, 64], &vec![0.0; 64 * 64]).unwrap();
@@ -2748,7 +2749,9 @@ mod tests {
             })
         })
         .unwrap();
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut spec = make_spec(1, 25.0, 1);
+        spec.hw_budget.usable_vram_bytes = 1 << 30;
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         session.rebind_weights(store);
         let mut groups = |limit: Option<u64>| {
             session.backend_mut().config_mut().oom_limit_bytes = limit;
