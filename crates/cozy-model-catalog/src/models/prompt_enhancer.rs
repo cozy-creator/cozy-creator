@@ -6,7 +6,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 
-use crate::shared::RETIRED_INSTRUCTIONS;
+use crate::shared::{OPT_FLOAT_TYPE_JSON, RETIRED_INSTRUCTIONS};
 
 /// Ordered media item schema matching `api::canonical_prompt::CanonicalMedia`.
 pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"}]}}"#;
@@ -55,6 +55,13 @@ pub struct EnhanceInput {
     pub negative_prompt: Option<String>,
     /// Optional video-plate edit mode when editing a video plate.
     pub edit_mode: Option<String>,
+    /// Optional target clip duration in seconds (e.g. `5.0`, `10.0`, `15.0`) so video rewriters pace actions and dialogue cleanly.
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    pub duration_s: Option<f64>,
+    /// Optional target audio-synthesis flag (`true` = synthesize synchronized audio, `false` = do not synthesize audio).
+    pub generate_audio: Option<bool>,
+    /// Optional source-audio conditioning flag (`true` = condition on source video or `<Audio N>` audio, `false` = ignore source audio).
+    pub hear_source_audio: Option<bool>,
     /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
     pub checkpoint: Option<String>,
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
@@ -161,3 +168,43 @@ pub const SPEC: ModelSpec = ModelSpec {
     capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY
         .with_backends(cozy_plugin_spec::BACKENDS_ALL),
 };
+
+#[cfg(test)]
+mod tests {
+    use cozy_plugin_spec::ModelInputs as _;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn enhance_input_parses_and_validates_duration_and_audio_flags() {
+        let parsed = EnhanceInput::from_wire_value(json!({
+            "prompt": "A woman walks down a rainy street.",
+            "target_model": "minimax-h3/generate",
+            "duration_s": 15.0,
+            "generate_audio": true,
+            "hear_source_audio": false
+        }))
+        .expect("parse EnhanceInput with duration_s and audio flags");
+        assert_eq!(parsed.duration_s, Some(15.0));
+        assert_eq!(parsed.generate_audio, Some(true));
+        assert_eq!(parsed.hear_source_audio, Some(false));
+
+        let omitted = EnhanceInput::from_wire_value(json!({
+            "prompt": "A red fox in snow."
+        }))
+        .expect("parse EnhanceInput without optional video fields");
+        assert_eq!(omitted.duration_s, None);
+        assert_eq!(omitted.generate_audio, None);
+        assert_eq!(omitted.hear_source_audio, None);
+
+        assert!(
+            EnhanceInput::from_wire_value(json!({
+                "prompt": "Bad duration",
+                "duration_s": 0.0
+            }))
+            .is_err(),
+            "non-positive duration_s must be rejected"
+        );
+    }
+}

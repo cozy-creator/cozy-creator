@@ -1325,7 +1325,7 @@ pub fn prepare_ref2va_segment_request(
             false
         };
         let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(kind, PromptReferenceKind::Character, is_anchor);
+            classify_media_kind(kind, PromptReferenceKind::Subject, is_anchor);
         let name = match item
             .label
             .as_deref()
@@ -1432,7 +1432,7 @@ impl MinimaxH3Request {
             H3_DEFAULT_FULL_STEPS
         };
         let prompt_refs = vec![
-            PromptReference::new("Image 1", PromptReferenceKind::Character).with_source_index(0),
+            PromptReference::new("Image 1", PromptReferenceKind::Subject).with_source_index(0),
         ];
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
@@ -2328,8 +2328,8 @@ mod tests {
              from <Picture 1> while applying the requested edits and subject replacements."
         ));
         assert!(!p.contains("<Scene>: fully_preserved"));
-        assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
-        assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
+        assert!(p.contains("<Woman1> is the subject shown in <Picture 2>."));
+        assert!(p.contains("<Person2> is the subject shown in <Picture 3>."));
         assert!(p.contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains(&format!("<Person2>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
@@ -2465,7 +2465,7 @@ mod tests {
         assert!(
             donor_req
                 .effective_prompt
-                .contains("<Woman1> is the character shown in <Picture 1>.")
+                .contains("<Woman1> is the subject shown in <Picture 1>.")
         );
         assert!(
             donor_req
@@ -2542,7 +2542,7 @@ mod tests {
             "plate": "silent_plate",
             "edit": "character_swap",
             "prompt": {
-                "text": "subject_definitions:\n<Subject 1> is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
+                "text": "subject_definitions:\n<Subject 1> (S1) is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
                 "references": [
                     { "key": "Picture 1", "type": "image", "file": "eve_face" }
                 ]
@@ -2570,6 +2570,9 @@ mod tests {
         assert!(!req_q1_silent.effective_prompt.contains("Upbeat pop music"));
         assert!(!req_q1_silent.effective_prompt.contains("audio reuse"));
         assert!(!req_q1_silent.effective_prompt.contains("Soundtrack of the guide plate"));
+        assert!(!req_q1_silent.effective_prompt.contains("<d>"));
+        assert!(!req_q1_silent.effective_prompt.contains("(S1)"));
+        assert!(!req_q1_silent.effective_prompt.contains("Check this out"));
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`
