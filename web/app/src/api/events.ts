@@ -462,15 +462,20 @@ export class EventStream {
     this.holding = true
     this.shown.set(this.tab, this.presence())
     this.channel.postMessage({ who: true } satisfies Shared)
+    let atOnce = false
     for (let attempt = 1; ; attempt++) {
+      let live = false
       try {
-        if (await this.follow()) attempt = 1
+        live = await this.follow()
       } catch {
         this.say({ state: "signed_out" })
         return
       }
+      // After a stream that was live the first try comes at once, but not twice in a row: a Calcifer on its way out can still say hello.
+      atOnce = live && !atOnce
+      if (live) attempt = atOnce ? 0 : 1
       this.say({ state: "reconnecting", attempt })
-      await new Promise((done) => setTimeout(done, Math.min(5000, 250 * 2 ** (attempt - 1))))
+      if (attempt) await new Promise((done) => setTimeout(done, Math.min(5000, 250 * 2 ** (attempt - 1))))
     }
   }
 

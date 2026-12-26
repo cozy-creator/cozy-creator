@@ -397,6 +397,7 @@ impl Calcifer {
                             let dest = out_dir.join(file_name(run.number, name, index, &item.media_type));
                             remove(&suffixed(&dest, ".part"));
                             remove(&suffixed(&dest, HELD));
+                            remove(&suffixed(&dest, LINKED));
                             remove(&suffixed(&dest, ".manifest.part"));
                         }
                         match self.with_run_store(id.as_str(), |store| store.export_failed(id.as_str(), name, index, rev, &reason)) {
@@ -704,7 +705,16 @@ impl Calcifer {
             } else {
                 let appended = (run.id.clone(), item_id(run.number, item), item.rev);
                 let appended = lock(&self.exports.appended).get(&appended).copied();
-                match fetch_file(link, &target, item, &dest, appended, &moved, &gate).await {
+                // `files/` is read-only and named by its bytes, as the store is: one file serves both. A folder a person named gets its own.
+                let fetched = match crate::project::of_landing(&run.out_dir) {
+                    Some(_) => link_file(link, &target, item, &dest, &moved, &gate).await?,
+                    None => None,
+                };
+                let fetched = match fetched {
+                    Some(staged) => Ok(staged),
+                    None => fetch_file(link, &target, item, &dest, appended, &moved, &gate).await,
+                };
+                match fetched {
                     Ok(staged) => staged,
                     Err(Failure::Lost { code: "output_gone", why })
                         if run.machine.as_deref() == Some("local") =>
@@ -721,7 +731,11 @@ impl Calcifer {
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
             tokio::task::block_in_place(|| there().and_then(|()| self.land(run, item, &staged, &dest, measured.as_ref())))?;
+            // What a copy cut off earlier left, when this one was linked.
+            remove(&suffixed(&dest, ".part"));
             remove(&suffixed(&dest, HELD));
+            // A rename between two names of one file leaves both.
+            remove(&suffixed(&dest, LINKED));
             Ok(())
         };
         tokio::pin!(work);
@@ -1468,6 +1482,31 @@ async fn batch(gate: &Option<crate::project::RunOwner>) -> Result<Option<crate::
         Some(owner) => owner.writing().await.map(Some).map_err(|e| e.into_message()),
         None => Ok(None),
     }
+}
+
+/// The revision's file on this computer under a second name beside `dest`. Never `.part`: that one is written into, and this file is the store's.
+const LINKED: &str = ".linked";
+
+/// None where it can't have one: it's read then, with what an earlier attempt left in `.part`.
+async fn link_file(
+    link: &Link,
+    target: &machine_client::OutputAt,
+    item: &OutputRow,
+    dest: &Path,
+    moved: &Arc<AtomicU64>,
+    gate: &Option<crate::project::RunOwner>,
+) -> Result<Option<PathBuf>, Failure> {
+    let linked = suffixed(dest, LINKED);
+    let _batch = batch(gate).await.map_err(Failure::Again)?;
+    remove(&linked);
+    if link.link_output(target, &item.digest, &linked).await
+        && std::fs::metadata(&linked).is_ok_and(|meta| meta.len() == item.length)
+    {
+        moved.store(item.length, Ordering::Relaxed);
+        return Ok(Some(linked));
+    }
+    remove(&linked);
+    Ok(None)
 }
 
 /// This revision's bytes in `<file>.part`, checked against its digest. A revision that extends

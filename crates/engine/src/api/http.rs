@@ -2607,10 +2607,7 @@ mod tests {
         let (first, second) = (follows().await, follows().await);
         lists(&[&connected, &kept]).await;
         states(["going", "going"]).await;
-        // Its record has the list's digest.
-        let tensorfs = Some(v1::TensorFSOptions { endpoint: "https://hub.invalid".into(), ..Default::default() });
-        let request = crate::runs::identity(v1::RunSpec { kind: v1::RunKind::Warm, tensorfs, ..connected.spec.clone() }).unwrap();
-        assert_eq!(record(&ids[0]).unwrap().submission.unwrap().invocation_digest, runs.service.engine.lists.digest(&request));
+        assert_eq!(runs.service.engine.jobs(0).unwrap(), (false, 0));
 
         drop(first);
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2642,9 +2639,9 @@ mod tests {
         drop(ending);
         crate::ahead::ended(&runs, &ids[0]);
         states(["gone", "going"]).await;
+        // A call on its way may still be it.
         lists(&[]).await;
-        states(["gone", "over"]).await;
-        assert!(crate::ahead::remembers(&ids[1]), "a call on its way may still be it");
+        states(["gone", "remembered"]).await;
     }
 
     #[tokio::test]

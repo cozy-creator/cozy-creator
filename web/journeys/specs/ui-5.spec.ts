@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test"
+import { execFile } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import zlib from "node:zlib"
@@ -270,6 +271,151 @@ test("UI-5: Another writer's photo stays when a read of its box is answered late
 
     health.assertClean("UI-5 late read")
   } finally {
+    proj.cleanup()
+  }
+})
+
+test("UI-5: What is typed while an encrypted project is covered goes in where it was typed, and is dropped if the project is locked", async ({ page }, testInfo) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-5", testInfo)
+  const proj = createScratchProject("ui5_typing")
+  const other = createScratchProject("ui5_typing_other")
+  type Stream = { down: boolean; cut: Array<() => void>; vault: Array<() => void> | null }
+  const stream = <T,>(what: (stream: Stream) => T) => page.evaluate(`(${what})(window.eventStream)`) as Promise<T>
+  const prompt = () => {
+    const { nodes } = JSON.parse(runCozy(["get", "shot", "--json"], proj.projectDir))
+    return nodes.shot["qwen-image-2/image"].prompt as string
+  }
+  const field = page.locator('[data-focused-asset="shot"] .focus-body .mention-text').first()
+  const kept = page.getByText("What you type is kept")
+  try {
+    runCozy(["apply", "-f", "-"], proj.projectDir, 'hat:\n  kind: image\nshot:\n  kind: image\n  qwen-image-2/image:\n    prompt: "a red fox on a pier"\n')
+    // The page's event stream, for the test to break and to keep away, and what a project's vault says, for it to hold back.
+    await page.addInitScript(() => {
+      const own = window.fetch, stream: Stream = { down: false, cut: [], vault: null }
+      Object.assign(window, { eventStream: stream })
+      window.fetch = (input, init) => {
+        if (stream.vault && String(input).endsWith("/vault")) return new Promise<void>((go) => stream.vault?.push(go)).then(() => own(input, init))
+        if (!String(input).endsWith("/v1/events")) return own(input, init)
+        if (stream.down) return Promise.reject(new TypeError("Failed to fetch"))
+        const cut = new AbortController()
+        stream.cut.push(() => cut.abort())
+        return own(input, { ...init, signal: AbortSignal.any([cut.signal, ...(init?.signal ? [init.signal] : [])]) })
+      }
+    })
+    const breakOff = () => stream((stream) => {
+      stream.down = true
+      for (const cut of stream.cut.splice(0)) cut()
+    })
+    const back = () => stream((stream) => { stream.down = false })
+
+    await page.goto(`${proj.url}/nodes/shot`)
+    await expect(field).toBeVisible({ timeout: 20_000 })
+    await field.click()
+    await page.keyboard.press("End")
+    for (const _ of " on a pier") await page.keyboard.press("ArrowLeft")
+    await page.keyboard.type(", quick")
+    await breakOff()
+    await expect(field).toBeHidden()
+    await page.keyboard.type(" and  sly\nwith <hat>")
+    await expect(kept).toBeVisible()
+    expect(await page.locator("body").innerText()).not.toContain("pier")
+    await shots.snap(page, "typed_under_the_cover")
+    await back()
+    await expect(field).toBeVisible({ timeout: 20_000 })
+    await expect(kept).toHaveCount(0)
+    await page.keyboard.type(" sits")
+    // Two spaces after a name, as without a cover: closing it puts one there.
+    await expect.poll(prompt).toBe("a red fox, quick and  sly\nwith <hat>  sits on a pier")
+
+    await breakOff()
+    await expect(field).toBeHidden()
+    for (const _ of " sits") await page.keyboard.press("Backspace")
+    await page.keyboard.type(" waits")
+    await back()
+    await expect.poll(prompt, { timeout: 20_000 }).toBe("a red fox, quick and  sly\nwith <hat>  waits on a pier")
+
+    // Back at the page while its stream is still gone, though Calcifer answers: a lock wouldn't be heard, so it stays covered.
+    await breakOff()
+    await expect(field).toBeHidden()
+    const asked = page.waitForResponse((answer) => answer.url().endsWith("/vault"))
+    await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")) })
+    await asked
+    await page.evaluate(() => new Promise<void>((done) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => done())))))
+    await expect(field).toBeHidden()
+    await back()
+    await expect(field).toBeVisible({ timeout: 20_000 })
+
+    // A real restart, with a letter every 35 ms all the way.
+    const words = " for the boat that never came back from the far side of the bay"
+    await health.expectNoAnswer(async () => {
+      const restarted = new Promise<void>((done) => execFile("cozy", ["restart"], { cwd: proj.projectDir }, () => done()))
+      await page.keyboard.type(words, { delay: 35 })
+      await restarted
+      await expect(field).toBeVisible({ timeout: 20_000 })
+    })
+    await expect.poll(prompt, { timeout: 20_000 }).toBe(`a red fox, quick and  sly\nwith <hat>  waits${words} on a pier`)
+
+    // Another project opens at a box of the same name: what was typed for the first one doesn't go into it.
+    runCozy(["apply", "-f", "-"], other.projectDir, 'shot:\n  kind: image\n  qwen-image-2/image:\n    prompt: "another project"\n')
+    const goTo = (to: string) => page.evaluate((to) => { history.pushState({}, "", to); dispatchEvent(new PopStateEvent("popstate")) }, to)
+    await goTo(`${other.url}/nodes/shot`)
+    await expect(field).toHaveText("another project", { timeout: 20_000 })
+    await goTo(`${proj.url}/nodes/shot`)
+    await expect(field).toContainText("a red fox", { timeout: 20_000 })
+    await field.click()
+    // Typing goes on while the other one opens, covered until its vault has answered.
+    await stream((stream) => { stream.vault = [] })
+    await goTo(`${other.url}/nodes/shot`)
+    await expect(field).toBeHidden()
+    await page.keyboard.type(" secret")
+    await expect.poll(() => stream((stream) => stream.vault?.length)).toBeGreaterThan(0)
+    await stream((stream) => {
+      const held = stream.vault ?? []
+      stream.vault = null
+      for (const go of held) go()
+    })
+    await expect(field).toHaveText("another project", { timeout: 20_000 })
+    expect(runCozy(["get", "shot", "--json"], other.projectDir)).not.toContain("secret")
+    await goTo(`${proj.url}/nodes/shot`)
+    await expect(field).toContainText("a red fox", { timeout: 20_000 })
+    await field.click()
+    // What the page shows now may just be on its way to the stream that breaks off, and that one is gone.
+    await health.expectHttpStatus(404, async () => {
+      await breakOff()
+      await expect(field).toBeHidden()
+      await page.keyboard.type(" secret")
+      await expect(kept).toBeVisible()
+      await goTo(`${other.url}/nodes/shot`)
+      await back()
+      await expect(field).toHaveText("another project", { timeout: 20_000 })
+    })
+    await expect(page.getByText("What you typed just now is lost: another project is open.").first()).toBeVisible()
+    expect(runCozy(["get", "shot", "--json"], other.projectDir)).not.toContain("secret")
+    expect(prompt()).not.toContain("secret")
+    await goTo(`${proj.url}/nodes/shot`)
+    await expect(field).toContainText("a red fox", { timeout: 20_000 })
+    await field.click()
+
+    await breakOff()
+    await expect(field).toBeHidden()
+    await page.keyboard.type(" unseen")
+    await page.evaluate(() => {
+      new MutationObserver(() => { if (document.querySelector(".focus-viewport")) document.documentElement.dataset.uncovered = "" }).observe(document.body, { subtree: true, childList: true })
+    })
+    await health.expectHttpStatus(409, async () => {
+      runCozy(["lock", proj.projectDir], proj.supportDir)
+      await back()
+      await expect(page.getByText("This project is locked.")).toBeVisible({ timeout: 20_000 })
+      await expect(page.getByText("What you typed just now is lost: the project is locked.")).toBeVisible()
+      await shots.snap(page, "typed_and_locked")
+    })
+    expect(await page.locator("html").getAttribute("data-uncovered"), "a locked project showed for a moment").toBeNull()
+    expect(await page.content()).not.toContain("unseen")
+
+    health.assertClean("UI-5 typing under the cover")
+  } finally {
+    other.cleanup()
     proj.cleanup()
   }
 })

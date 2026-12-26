@@ -169,7 +169,7 @@ without writing its own terminal, keeps a bundle (`triage.rs`) before it settles
 carries any kill measurement, the process id and the end of its stderr. The outcome's
 `reason.detail` is read from it.
 
-Journal: `machine_metadata.journal_format` records the layout (1). A newer journal still opens;
+Journal: `machine_metadata.journal_format` records the layout (2). A newer journal still opens;
 a row this machine cannot decode is skipped (logged) instead of failing every list, and a state
 it does not know is `unknown`: listed, never dispatched, settled or overwritten.
 

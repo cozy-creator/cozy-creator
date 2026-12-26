@@ -295,7 +295,8 @@ export class Bridge {
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
       // come as another box, and its Focus and what's typed in it would go.
       const left = gone.filter((name) => this.gone.get(id)?.has(name))
-      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor, Object.fromEntries(asked.map((asset) => [asset.name, began]))), began })
+      const each = <T,>(what: T | null | undefined): Record<string, T> => (what == null ? {} : Object.fromEntries(asked.map(({ name }) => [name, what])))
+      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor, each(began), each(read?.covered)), began })
       if (cursor) this.stream.setCursor(id, cursor)
     } catch {
       // Whatever kept it from reading those, the next says why, of all of it.
@@ -526,8 +527,10 @@ export class Bridge {
         // Apply inline rows, head, canvas, runs, and thumbs directly without `/read` or `?assets=false` (cl-1142, cl-1360).
         if (event.rows != null || event.state != null || event.canvas != null || event.runs?.length || event.thumbs?.length) {
           const began = nextProjectOrder()
-          const rows = event.rows ?? []
-          const gone = event.gone ?? []
+          // Of a box read since, what comes late from before that read is no news (cl-1702).
+          const news = (name: string) => !isCursorAtOrPast(state?.coveredOf?.[name], event.cursor)
+          const rows = (event.rows ?? []).filter(({ name }) => news(name))
+          const gone = (event.gone ?? []).filter(news)
           const taken = this.taken.get(event.id)
           let goneSet = this.gone.get(event.id)
           if (!goneSet) this.gone.set(event.id, (goneSet = new Set()))

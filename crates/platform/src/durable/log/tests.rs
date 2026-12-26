@@ -2,7 +2,7 @@
 //! before, and forgets what the disk refuses.
 use super::Log;
 use crate::durable::{Durable, FileAt as _, sealed, torn::beside};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -699,4 +699,72 @@ fn a_step_that_wrote_nothing_asks_a_plain_log_again() {
         durable.wait(durable.committed_at(7)).unwrap();
     }
     assert_eq!((durable.sync_count(), durable.flushed_bytes()), (1, 6));
+}
+
+/// SQLite writes the header of the log's index twice. A checkpoint that meets a writer between the two, or finds that one died there,
+/// can't tell what the log holds: it copies nothing, and no save is refused for it.
+#[test]
+fn a_checkpoint_beside_a_half_written_index_refuses_no_save() {
+    for dies in [false, true] {
+        let project = Project::new();
+        let other = open(&project.path);
+        sealed::flushed_by(&other, &project.durable).unwrap();
+        put(&project.writer, 6).unwrap();
+        let ((tell, writer), (go, goes)) = (mpsc::channel(), mpsc::channel::<()>());
+        // The checkpoint has read the index, and flushes the log before it copies.
+        disk().as_mut().unwrap().during = Some(Box::new(move || {
+            if dies {
+                sealed::dies_between(&other)();
+                return;
+            }
+            let (stops, stopped) = mpsc::channel();
+            let writes = thread::spawn(move || {
+                sealed::BETWEEN.set(Some(Box::new(move || {
+                    stops.send(()).unwrap();
+                    let _ = goes.recv();
+                })));
+                put(&other, 7).unwrap();
+            });
+            stopped.recv().unwrap();
+            tell.send(writes).unwrap();
+        }));
+        let copied = || {
+            let ask = "PRAGMA wal_checkpoint(PASSIVE)";
+            let row = |row: &rusqlite::Row| Ok([row.get(1)?, row.get(2)?]);
+            project.writer.query_row(ask, [], row)
+        };
+        let met = copied().unwrap_err().sqlite_error_code();
+        assert_eq!(met, Some(ErrorCode::DatabaseBusy));
+        let mut last = 6;
+        if !dies {
+            go.send(()).unwrap();
+            writer.recv().unwrap().join().unwrap();
+            last = 7;
+        }
+        project.save(last + 1).unwrap();
+        let [pages, there]: [i64; 2] = copied().unwrap();
+        assert_eq!((there, project.cut()), (pages, last + 1));
+    }
+}
+
+/// The last connection to close takes a checkpoint that ends well for one that copied everything, and empties the log. If the index can't be
+/// read then, the log keeps all that it has.
+#[test]
+fn a_half_written_index_at_the_last_close_costs_no_save() {
+    let mut project = Project::new();
+    let nothing = Connection::open_in_memory().unwrap();
+    let last = std::mem::replace(&mut project.writer, nothing);
+    put(&last, 6).unwrap();
+    let was = project.files();
+    disk().as_mut().unwrap().during = Some(Box::new(sealed::dies_between(&last)));
+    drop(last);
+    assert!(
+        disk().as_ref().unwrap().during.is_none(),
+        "it flushed nothing"
+    );
+    assert!(
+        project.files() == was,
+        "the log lost what the database lacks"
+    );
+    assert_eq!(all(&project.path), 6);
 }

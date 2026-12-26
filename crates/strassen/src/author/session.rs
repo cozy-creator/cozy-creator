@@ -2081,12 +2081,9 @@ impl AuthorSession {
             return Ok(());
         }
         self.lacked_room_bytes = Some(bytes);
-        Err(ExecError::OutOfMemory {
-            location: "a step that may push no weights off the device".to_owned(),
-            requested_bytes: self.backend.resident_pinned_bytes().saturating_add(bytes),
-            available_bytes: self.backend.memory_limit().unwrap_or(0),
-        }
-        .into())
+        let location = "a step that may push no weights off the device".to_owned();
+        let asked = self.backend.resident_pinned_bytes().saturating_add(bytes);
+        Err(ExecError::past_limit(location, asked, self.backend.memory_limit().unwrap_or(0)).into())
     }
 
     /// Whether what [`Self::keep_loaded_weights`] last refused might fit by now, if experts leave for it.

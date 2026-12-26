@@ -45,9 +45,10 @@ pub const MAX_METAL_COMPUTE_ARGS: usize = 31;
 /// Convert a [`varena::metal::MetalError`] into [`crate::Error`].
 pub(crate) fn map_metal_err(err: MetalError) -> Error {
     match err {
-        MetalError::OutOfMemory { .. } => Error::OutOfMemory(err.to_string()),
+        MetalError::OutOfMemory { .. } | MetalError::AllocationFailed { .. } => {
+            Error::OutOfMemory(crate::OutOfMemory::gpu(err.to_string()))
+        }
         MetalError::Unavailable(msg) => Error::Unsupported(msg),
-        MetalError::AllocationFailed { .. } => Error::OutOfMemory(err.to_string()),
         MetalError::Invalid(msg) => Error::Config(msg.to_owned()),
     }
 }

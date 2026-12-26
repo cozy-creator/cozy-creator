@@ -528,10 +528,14 @@ pub(crate) enum H3ImageSampleOutcome {
 /// FP8 KV caching. Configurable on [`H3ImageKvPolicy`] so unit tests can set `0`.
 pub(crate) const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
+/// Whether H3-Image and P-H3-Image keep the K and V of the references between steps. Off in every profile: it saved a tenth of the time, and
+/// a pale second panel shone through under a menu that was to be kept (cr-612).
+const KEEPS_KV: bool = false;
+
 /// 3-tier [`strassen::KvCache`] conditioning-video prefix caching policy for `minimax-h3-image`
 /// and `p-h3-image` (`cr-612`):
 /// - `InferenceProfile::Exact`: disabled (100% unpruned + uncached bit-exact control).
-/// - `Quality` / `Fast`: FP8 E4M3FN 3-tier `KvCache` (`Auto` VRAM → PinnedHost → Disk) caching
+/// - `Quality` / `Fast`, where [`KEEPS_KV`]: FP8 E4M3FN 3-tier `KvCache` (`Auto` VRAM → PinnedHost → Disk) caching
 ///   ONLY strictly step-invariant conditioning reference tokens `U = [text_len..text_len+cond_len)`
 ///   (constant `t = 0.999`) while keeping step-varying text `P = [0..text_len)` live, with one
 ///   mid-loop refresh at `total_steps / 2` (guarded to `< total_steps - 1`) to refresh Step-0
@@ -567,7 +571,7 @@ impl H3ImageKvPolicy {
         match profile {
             InferenceProfile::Exact => Self::disabled(),
             InferenceProfile::Quality | InferenceProfile::Fast => Self {
-                enabled: true,
+                enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
                 encrypt_disk: false,
@@ -575,7 +579,7 @@ impl H3ImageKvPolicy {
                 refresh_step: mid_refresh,
             },
             InferenceProfile::Aggressive => Self {
-                enabled: true,
+                enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
                 encrypt_disk: false,
@@ -583,7 +587,7 @@ impl H3ImageKvPolicy {
                 refresh_step: None,
             },
             _ => Self {
-                enabled: true,
+                enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
                 encrypt_disk: false,
@@ -684,37 +688,12 @@ fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResul
     if ops.dtype(v)? != target { ops.cast(v, target) } else { Ok(v) }
 }
 
-/// On short-step image models (`num_steps <= 12`, i.e., 6-step `minimax-h3-image` and 8-step
-/// `p-h3-image`), allocating & zero-touching multi-GiB pinned host RAM (`ForceHost`) across
-/// capture + refresh steps costs more than running the monolithic whole-step CUDA Graph with
-/// `spatial_prune` (RTX 5090 4-ref empirical A/B: 61.9 s ForceHost vs 34.9 s Base). Therefore
-/// automatic placement only engages `KvCache` on short-step image models when all layers fit on
-/// the card (`Some(KvResidencyPolicy::ForceVram)`).
-const H3_IMAGE_SHORT_STEP_VRAM_ONLY_MAX_STEPS: usize = 12;
+/// With so few steps (H3-Image has 6, P-H3-Image 8) a cache pays only on the card: with four references on an RTX 5090 it took 61.9 s from RAM
+/// and 34.9 s without one.
+const H3_IMAGE_KV_ONLY_ON_CARD_MAX_STEPS: usize = 12;
 
-fn resolve_h3_image_kv_place(
-    place: Option<KvResidencyPolicy>,
-    num_steps: usize,
-    policy_override: KvResidencyPolicy,
-) -> Option<KvResidencyPolicy> {
-    if policy_override != KvResidencyPolicy::Auto {
-        return place.map(|_| policy_override);
-    }
-    if num_steps <= H3_IMAGE_SHORT_STEP_VRAM_ONLY_MAX_STEPS
-        && place != Some(KvResidencyPolicy::ForceVram)
-    {
-        return None;
-    }
-    place
-}
-
-/// Decide whether and where (`ForceVram`, `ForceHost`, or `None`) the H3 image conditioning KV
-/// cache fits beside a whole DiT step via Strassen's unified [`Request::place_kv_cache`] planner
-/// (`cr-595`, mirrors `runner.rs::h3_kv_cache_place` with zero manual weight-byte heuristics).
-///
-/// Under `KvResidencyPolicy::Auto`, short-step image runs (`num_steps <= 12`) ONLY accept
-/// `Some(KvResidencyPolicy::ForceVram)` and return `None` if `place_kv_cache` falls back to
-/// `ForceHost`, preserving fast whole-step CUDA Graphs + `spatial_prune` on 4+ ref sheets.
+/// Where the cache of the references' K and V lies, or `None` if there's better none. Whether there is one depends only on how large card and
+/// RAM are ([`Request::place_kv_cache`]), since it changes the picture.
 #[allow(clippy::too_many_arguments)]
 fn h3_image_kv_cache_place(
     req: &mut Request<'_>,
@@ -737,6 +716,7 @@ fn h3_image_kv_cache_place(
         // For 6–8 step image models, reloading all 50 DiT blocks every step when they cannot stay
         // resident beside the cache costs more than whole steps (cr-595).
         outweighs_loading: false,
+        only_on_card: num_steps <= H3_IMAGE_KV_ONLY_ON_CARD_MAX_STEPS,
     };
     let rope = TensorDesc::contiguous([total_tokens, cfg.rotary_dim() / 2], DType::F32);
     let inputs = [
@@ -748,16 +728,7 @@ fn h3_image_kv_cache_place(
     let place = req.place_kv_cache(&inputs, needs, |ops, v| {
         forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3])
     })?;
-    let resolved = resolve_h3_image_kv_place(place, num_steps, policy_override);
-    if place.is_some() && resolved.is_none() {
-        tracing::info!(
-            num_steps,
-            ?place,
-            cached_cond_tokens = u_len,
-            "H3-Image skipping ForceHost KvCache on short-step image model; keeping monolithic whole-step CUDA Graph + spatial_prune"
-        );
-    }
-    Ok(resolved)
+    Ok(place.map(|place| if policy_override == KvResidencyPolicy::Auto { place } else { policy_override }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2707,15 +2678,15 @@ mod tests {
 
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,
-        //     and `min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS` (1024).
+        //     and `min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS` (1024). No profile has the cache on.
         let pol_exact = H3ImageKvPolicy::for_profile(InferenceProfile::Exact, H3_IMAGE_STEPS);
         assert!(!pol_exact.enabled && pol_exact.refresh_step.is_none());
         let pol_qual_6 = H3ImageKvPolicy::for_profile(InferenceProfile::Quality, H3_IMAGE_STEPS);
-        assert!(pol_qual_6.enabled && pol_qual_6.refresh_step == Some(3) && pol_qual_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
+        assert!(!pol_qual_6.enabled && pol_qual_6.refresh_step == Some(3) && pol_qual_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
         let pol_fast_8 = H3ImageKvPolicy::for_profile(InferenceProfile::Fast, PH3_IMAGE_STEPS);
-        assert!(pol_fast_8.enabled && pol_fast_8.refresh_step == Some(4) && pol_fast_8.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
+        assert!(!pol_fast_8.enabled && pol_fast_8.refresh_step == Some(4) && pol_fast_8.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
         let pol_aggr_6 = H3ImageKvPolicy::for_profile(InferenceProfile::Aggressive, H3_IMAGE_STEPS);
-        assert!(pol_aggr_6.enabled && pol_aggr_6.refresh_step.is_none() && pol_aggr_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
+        assert!(!pol_aggr_6.enabled && pol_aggr_6.refresh_step.is_none() && pol_aggr_6.min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS);
         assert_eq!(H3ImageKvPolicy::for_profile(InferenceProfile::Quality, 2).refresh_step, None);
 
         // 3. `KvCache` BF16 single-step Capture-vs-Reuse numerical parity (with LIVE text `p_len=1`
@@ -3010,7 +2981,7 @@ mod tests {
         };
         let uncached_h3 = run_h3_with_policy(&mut host, H3ImageKvPolicy::disabled());
         // `min_cond_tokens = 1024` with `cond_len = 2` MUST fall back bit-identically to uncached!
-        let gated_h3 = run_h3_with_policy(&mut host, H3ImageKvPolicy::for_profile(InferenceProfile::Quality, H3_IMAGE_STEPS));
+        let gated_h3 = run_h3_with_policy(&mut host, H3ImageKvPolicy { enabled: true, ..H3ImageKvPolicy::for_profile(InferenceProfile::Quality, H3_IMAGE_STEPS) });
         assert_eq!(
             uncached_h3.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             gated_h3.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3322,14 +3293,7 @@ mod tests {
             "H3-Image KvCache cr-497 pause/resume with ref_compressed_coords must closely track uncached (max_diff={kv_resume_diff})"
         );
 
-        // 3e. `cr-595` + Fix 1A short-step `ForceVram`-only policy invariants + 6 MiB tight-card
-        //     fallback (matches `runner.rs:4022-4030`)!
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 6, KvResidencyPolicy::Auto), None);
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 8, KvResidencyPolicy::Auto), None);
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceVram), 6, KvResidencyPolicy::Auto), Some(KvResidencyPolicy::ForceVram));
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 16, KvResidencyPolicy::Auto), Some(KvResidencyPolicy::ForceHost));
-        assert_eq!(resolve_h3_image_kv_place(Some(KvResidencyPolicy::ForceHost), 6, KvResidencyPolicy::ForceHost), Some(KvResidencyPolicy::ForceHost));
-        assert_eq!(resolve_h3_image_kv_place(None, 6, KvResidencyPolicy::ForceVram), None);
+        // 3e. A card of 6 MiB has no room for the cache.
         {
             let mut tight_harness = LocalRunHarness::new().with_engine(
                 strassen::engine::Engine::cpu_with_vram_budget(strassen::SmArch::Sm120, 6 << 20),

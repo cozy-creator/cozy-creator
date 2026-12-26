@@ -2003,6 +2003,16 @@ impl InProcessMachine {
         .await
     }
 
+    /// Gives the output `digest` a second name, `dest`, instead of a copy. False when it can't have one: then `read_output` has it.
+    pub async fn link_output(&self, target: &OutputTarget, digest: &str, dest: &Path) -> Result<bool, InProcessError> {
+        let (target, digest, dest, actor) = (target.clone(), digest.to_owned(), dest.to_owned(), self.actor);
+        self.scoped(move |live| async move {
+            let index = (target.index > 0).then_some(target.index);
+            Ok(blocking(&live.runs, move |runs| runs.link_output(actor, &target.run, &target.output, index, &digest, &dest)).await?)
+        })
+        .await
+    }
+
     /// Reads `[range.0, range.1)` (or the whole output when `range.1 <= range.0`) of an output
     /// at revision `rev` (0 = newest).
     pub async fn read_output(
@@ -2925,8 +2935,8 @@ mod tests {
         assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
 
-    /// A list that names an item it named before means that one. After a restart each item is taken anew, whatever its earlier row said:
-    /// prepared once and not refused.
+    /// A list that names an item it named before means that one. After a restart each item is taken anew: prepared once and not refused.
+    /// No item is work here, nor in any file of the journal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_list_sent_again_is_prepared_once_after_a_restart_too() {
         let dir = tempfile::tempdir().unwrap();
@@ -2945,7 +2955,6 @@ mod tests {
             ..Default::default()
         };
         let (upcoming, prepare) = (vec![item("job", true), item("other-job", false)], vec![item("guess", true), item("other-guess", false)]);
-        let mut rows = vec![];
         for _ in 0..2 {
             let host = InProcessMachine::boot_local(local_options(dir.path(), 19)).await.unwrap();
             let (machine, runs) = (host.machine(), host.live().unwrap().runs.clone());
@@ -2966,13 +2975,14 @@ mod tests {
                 assert!(before.is_empty() || before == now, "{before:?} {now:?}");
                 before = now;
             }
-            assert_eq!(runs.live_ids(machine.actor).unwrap().len(), 4);
-            let id = format!("{}guess", crate::ahead::PREPARE);
-            rows.push(runs.service.engine.get_public(Some(&crate::runs::actor_id(machine.actor)), &id).unwrap().submission.unwrap().invocation_digest);
+            assert_eq!(crate::ahead::going(&runs, machine.actor).len(), 4);
+            assert_eq!(runs.service.engine.jobs(0).unwrap(), (false, 0));
+            let unsaid = || ["author/package", crate::ahead::UPCOMING, crate::ahead::PREPARE].iter().all(|name| !crate::journal::holds(dir.path(), name));
+            assert!(unsaid());
             drop(runs);
             stop(host);
+            assert!(unsaid());
         }
-        assert_ne!(rows[0], rows[1]);
     }
 
     #[ignore = "run by the_log_says_a_run_by_the_machines_own_number"]

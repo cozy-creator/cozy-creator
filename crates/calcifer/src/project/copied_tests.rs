@@ -912,13 +912,15 @@ async fn files_are_sent_to_a_project_where_it_is_now() {
         let _ = client.send(said[said.len() / 2..].into()).await;
         drop(client);
         let answer = answer.await.unwrap();
-        if how == "opened" {
-            assert_eq!(answer.unwrap(), StatusCode::CREATED);
+        if let ("opened", Ok(status)) = (how, &answer) {
+            assert_eq!(*status, StatusCode::CREATED);
         } else {
-            assert_eq!(answer.unwrap_err().code, if how == "copied" { "file_held" } else { "project_unknown" }, "{how}");
-            if how != "copied" { until(|| !ours(&root)).await; }
+            // Also as "opened", if it comes to the new place before its store has closed in the old one.
+            let told = if matches!(how, "opened" | "copied") { "file_held" } else { "project_unknown" };
+            assert_eq!(answer.unwrap_err().code, told, "{how}");
+            if told == "project_unknown" { until(|| !ours(&root)).await; }
             api.projects.open(&api, &root).unwrap();
-            // Its first sending may still let go of the store: refused until then, as a client is, which asks again.
+            // Refused until that has closed, as a client is, which asks again.
             until(|| crate::runs::files::hold_in(&api, &id, b"sent after").is_ok()).await;
             let (state, scope, name) = asks(&api, &id, &::api::ids::Digest::of(said.as_bytes()).to_string());
             let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_LENGTH, said.len().into())]);

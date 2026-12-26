@@ -482,7 +482,7 @@ impl Engine {
             }
             platform::durable::sync_dir(root)?;
             let mut journal = Journal::open(root)?;
-            journal.forget_lists()?;
+            journal.forget_lists(|header| store.holds(header))?;
             journal.interrupt_preparations(None, |_| false)?;
             let reader = Journal::open_reader(root)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
@@ -770,9 +770,26 @@ impl Engine {
         parent: &Execution,
         waiting: Option<&str>,
     ) -> io::Result<(Execution, bool)> {
+        self.accept_in_memory(actor, request_id, digest, invocation, Some(parent), waiting)
+    }
+
+    /// Admits a list's item (`ahead`), in memory only: its caller sends its list again after a restart.
+    pub(crate) fn accept_item(&self, actor: &str, id: &str, digest: &str, invocation: Invocation) -> io::Result<(Execution, bool)> {
+        self.accept_in_memory(actor, id, digest, invocation, None, Some(crate::journal::PREPARING))
+    }
+
+    fn accept_in_memory(
+        &self,
+        actor: &str,
+        request_id: &str,
+        digest: &str,
+        invocation: Invocation,
+        parent: Option<&Execution>,
+        waiting: Option<&str>,
+    ) -> io::Result<(Execution, bool)> {
         let scope = self.current_vault_scope();
         let mut owned = self.owned.lock();
-        let (record, is_new) = self.run_table.accept_child(
+        let (record, is_new) = self.run_table.accept(
             scope.clone(),
             actor,
             request_id,
@@ -787,6 +804,22 @@ impl Engine {
         drop(owned);
         self.notify_activity();
         Ok((record, is_new))
+    }
+
+    /// Every list's item here, whoever's.
+    pub(crate) fn items(&self) -> Vec<crate::run_table::Item> {
+        self.run_table.items()
+    }
+
+    /// Forgets item `run`, unless the thread that prepares it hasn't ended.
+    pub(crate) fn forget_item(&self, run: &RunKey) -> bool {
+        if self.preparations.lock().unwrap().contains_key(run) {
+            return false;
+        }
+        self.run_table.remove(run);
+        self.blobs.release_owner(run.scope.as_deref(), &run.id);
+        self.triage_memory.lock().unwrap().remove(run);
+        true
     }
 
     pub(crate) fn is_ephemeral_child(&self, id: &str) -> bool {
@@ -1187,7 +1220,8 @@ impl Engine {
             }
             preparations.insert(key.clone(), Preparation { stop: stop.clone(), canceled: false, committed: false, interrupted, halt: None });
         }
-        if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
+        // A list's item can be forgotten until it's registered above (`forget_item`): nobody has it any more.
+        if self.get(id).map_or_else(|gone| gone.kind() == io::ErrorKind::NotFound, |record| record.cancel_actor.is_some()) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
@@ -1613,6 +1647,26 @@ impl Engine {
         Ok(crate::ephemeral::Part::File(crate::storage::file(&store, object)?))
     }
 
+    /// Gives a run object that is a plain file of its store a second name, `dest`. False for one kept in any other way.
+    pub(crate) fn link_run_part(&self, run: &str, object: &tensorfs::format::ObjectRef, dest: &Path) -> io::Result<bool> {
+        let scope = self.private_storage(run)?;
+        if scope.as_ref().is_some_and(|scope| !scope.ordinary)
+            || self.backend.sealed_vault.is_some()
+            || !matches!(self.open_run_part(Some(run), object)?, crate::ephemeral::Part::File(_))
+        {
+            return Ok(false);
+        }
+        let store = match &scope {
+            Some(scope) => crate::private_io::store(scope)?,
+            None => self.run_store().clone(),
+        };
+        std::fs::hard_link(store.path(object).map_err(crate::storage::io_error)?, dest)?;
+        if !store.flushes() {
+            platform::durable::ordered(&std::fs::File::open(dest)?)?;
+        }
+        Ok(true)
+    }
+
     /// Opens an opaque client-sealed `CZVB1` blob (`Cozy-Sealed: czvb1`) directly as raw bytes.
     pub(crate) fn open_client_sealed_part(
         &self,
@@ -1885,6 +1939,21 @@ impl Engine {
         Ok(found)
     }
 
+    /// What planning run `caller` finds under `name`, and when that was read (`Journal::named`).
+    pub(crate) fn named(&self, caller: &str, name: &str) -> io::Result<Option<(String, i64)>> {
+        match self.lists.named(caller, name) {
+            Some(held) => Ok(Some(held)),
+            None => self.read_journal(|j| j.named(name)),
+        }
+    }
+
+    pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
+        match self.lists.keep_named(caller, name, &named) {
+            true => Ok(()),
+            false => self.with_journal(|j| j.bind_named(name, &named)),
+        }
+    }
+
     pub(crate) fn bind_preparation(
         &self,
         record: crate::journal::Preparation,
@@ -1989,10 +2058,10 @@ impl Engine {
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
         self.append_line(id, serde_json::json!({"level": "warning", "text": text, "code": code}))
     }
-    /// A list's item keeps none: nobody reads them, and it doesn't say whose it is (`private_io::said_openly`).
+    /// A run in memory only keeps none.
     fn append_line(&self, id: &str, line: serde_json::Value) -> io::Result<u64> {
         let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) || crate::ahead::hidden(self.run_name(id).sent_as()) {
+        if self.run_table.is_ephemeral_child(&key) {
             return Ok(0);
         }
         let private = self.private_storage(id).ok().flatten();
@@ -2446,6 +2515,9 @@ impl Engine {
     /// Run `id` prepares again if it waited `needs_access` (one sender of its access wins).
     pub(crate) fn unpark(&self, id: &str) -> io::Result<bool> {
         let key = self.run_key(id);
+        if self.run_table.contains(&key) {
+            return Ok(false);
+        }
         let unparked = crate::private_journal::unit(true, || {
             let mut owned = self.owned.lock();
             let unparked = self.with_journal(|j| j.unpark(id))?;
@@ -2551,7 +2623,7 @@ impl Engine {
                 let mut working = false;
                 let mut ended = since;
                 for scope_id in vault.unlocked_scopes() {
-                    if self.run_table.has_nonterminal_in_scope(Some(scope_id.as_str())) {
+                    if self.run_table.has_job_in_scope(Some(scope_id.as_str())) {
                         working = true;
                     }
                     if let Ok((w, e)) = crate::sealed_vault::within_scope(scope_id.clone(), || {
@@ -2567,7 +2639,7 @@ impl Engine {
         let scope = self.current_vault_scope();
         let (journal_working, ended) = self.read_journal(|j| j.jobs(since))?;
         Ok((
-            journal_working || self.run_table.has_nonterminal_in_scope(scope.as_deref()),
+            journal_working || self.run_table.has_job_in_scope(scope.as_deref()),
             ended,
         ))
     }
@@ -5576,7 +5648,11 @@ pub(crate) mod tests {
 
     /// Project `project` open in the folder `at`, at its `generation`.
     fn project_open(project: &str, at: &Path, generation: u64) -> api::machine::LocalPrivateStorage {
-        let storage = api::machine::LocalPrivateStorage { project_id: project.to_owned(), generation, view_root: at.to_owned(), ordinary: true };
+        project_open_as(project, at, generation, true)
+    }
+
+    fn project_open_as(project: &str, at: &Path, generation: u64, ordinary: bool) -> api::machine::LocalPrivateStorage {
+        let storage = api::machine::LocalPrivateStorage { project_id: project.to_owned(), generation, view_root: at.to_owned(), ordinary };
         let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: format!("{generation:064x}") };
         fs::write(at.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
         crate::private_io::register(&storage, &marker.token, "actor").unwrap();
@@ -5652,6 +5728,27 @@ pub(crate) mod tests {
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
     }
 
+    /// cr-571: a result of an ordinary project is one file with two names, the store's and the project's. Any other is read instead.
+    #[test]
+    fn a_result_is_linked_into_an_ordinary_project_and_read_into_any_other() {
+        let made = b"what the run makes".as_slice();
+        let object = tensorfs::format::ObjectRef { sha256: tensorfs::sha256::hex(&tensorfs::sha256::digest(made)), length: made.len() as u64 };
+        for ordinary in [true, false] {
+            let (_dir, engine, project, at, _) = a_project_to_move();
+            let storage = project_open_as(&project, &at, 1, ordinary);
+            let run = goes_in(&engine, "run", &storage);
+            crate::products::retain(&engine, "actor", &run, "owner", &mut &made[..], &object).unwrap();
+            let file = at.join("result.linked");
+            assert_eq!(engine.link_run_part(&run, &object, &file).unwrap(), ordinary);
+            assert_eq!(fs::read(&file).ok().as_deref(), ordinary.then_some(made));
+            #[cfg(unix)]
+            if ordinary {
+                assert_eq!(std::os::unix::fs::MetadataExt::nlink(&fs::metadata(&file).unwrap()), 2);
+            }
+            ends(&engine, &run);
+        }
+    }
+
     /// What fails for a project is in the machine's log by its kind, and never where the project is; what fails for a run of none,
     /// with all the error says.
     #[test]
@@ -5686,6 +5783,25 @@ pub(crate) mod tests {
         assert!(kept.contains(&format!("its size: no room in {}", was.display())), "the run's own history has it all: {kept}");
         assert!(kept.contains(&format!("upscale: its scratch: no room in {}", was.display())), "and what fails for a call of it: {kept}");
         assert!(!said.contains(was.parent().unwrap().to_str().unwrap()), "{said}");
+    }
+
+    /// A run that lacked memory is in the machine's log with which and how much, a project's as any other, and nothing its worker wrote.
+    #[test]
+    fn the_log_says_which_memory_a_run_lacked_and_nothing_else() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = executor_api::PhysicalGpuId::new("GPU-one");
+        let frame: executor_api::Frame = serde_json::from_value(serde_json::json!({
+            "reply": "invoke", "ok": true, "detail": "a red fox", "fields": { "path": "/home/ann/secret" },
+            "outcome": { "terminal": "failed", "origin": "runtime", "code": "host_out_of_memory", "message": "a red fox", "traceback": "/home/ann/secret" },
+            "short": { "memory": "ram", "at": "/home/ann/secret", "asked": 3 << 20, "free": 2 << 20, "limit": 9 << 20, "prompt": "a red fox" },
+        })).unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(crate::config::log_layer(dir.path()).unwrap()), || {
+            crate::private_io::out_of_memory("run-1", Some(&gpu), &frame.short.unwrap());
+        });
+        let said: String = fs::read_dir(dir.path()).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+        assert!(said.contains("RAM out of memory at other, asked 3 MiB, free 2 MiB, limit 9 MiB") && said.contains("run-1") && said.contains("GPU-one"), "{said}");
+        assert!(!said.contains("fox") && !said.contains("ann"), "{said}");
     }
 
     /// Its folder went while a run of it went: it isn't gone once it's open where it moved to, before anything ran there and after.
