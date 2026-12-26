@@ -516,6 +516,19 @@ async fn a_file_still_to_come_follows_its_moved_project() {
     }
 }
 
+/// What waits for a machine is placed anew once its project chooses others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_choice_of_machines_places_what_waits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "chooses-anew");
+    let api = computer(temp.path());
+    let id = api.projects.open(&api, &root).unwrap().id.clone();
+    machines_quiet(&api).await;
+    let chose = super::machines(axum::extract::State(api.clone()), axum::extract::Path(id), Ok(r#"{"machines": []}"#.into())).await;
+    assert!(chose.is_ok() && placing(&api).await);
+    off(&api).await;
+}
+
 /// Written into, `cp` ends at "File exists".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_on_its_way_to_where_a_project_was_is_left_alone() {

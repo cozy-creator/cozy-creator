@@ -828,27 +828,19 @@ async fn submit_internal_run(
                     .collect()
             })
             .unwrap_or_default();
-        let filtered: Vec<On> = if effective_on.is_empty()
-            || effective_on.iter().any(|o| matches!(o, On::Any))
-        {
-            idle_ready.into_iter().map(On::Machine).collect()
-        } else {
-            effective_on
-                .into_iter()
-                .filter(|o| match o {
-                    On::Machine(name) => idle_ready.iter().any(|r| r == name),
-                    _ => false,
-                })
-                .collect()
-        };
-        if filtered.is_empty() {
+        if effective_on.contains(&On::Any) {
+            effective_on.clear();
+        }
+        // Of its project's machines, when it names none.
+        effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
+        effective_on.retain(|on| matches!(on, On::Machine(name) if idle_ready.contains(name)));
+        if effective_on.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
                 "speculative_deferred",
                 "All ready machines are busy; prompt enhancement will run when you press Render.",
             ));
         }
-        effective_on = filtered;
     }
 
     let ask = RunRequest {
