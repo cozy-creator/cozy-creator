@@ -9341,17 +9341,19 @@ impl ExecBackend for LiveExecBackend {
         // Q1 Option-B: move coldest persistent request tensors to the planner-owned,
         // `PinnedHostBudget`-charged host-RAM tier before Ready if resident persistent tensors +
         // plan VRAM exceed the GPU cap (zero disk I/O, zero post-Ready allocations).
-        // Where the experts that stay were chosen, the weights of the model's other steps stay too.
+        self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes, 0, &BTreeSet::new())?;
+
+        // Where the experts that stay were chosen, idle tensors make way for what the step lacks before the weights of the
+        // model's other steps do.
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let others = (self.cuda_state.as_ref())
-                .filter(|state| self.model_fits || experts::beside_slots(&state.pinned, &required_pinned))
-                .map_or(0, |state| state.pinned.bytes_beside(&required_pinned));
-            self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes + others, 0, &BTreeSet::new())?;
-            return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes, others > 0);
+            let idle_first = self.cuda_state.as_ref().is_some_and(|state| {
+                (self.model_fits || experts::beside_slots(&state.pinned, &required_pinned))
+                    && state.pinned.bytes_beside(&required_pinned) > 0
+            });
+            return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes, idle_first);
         }
-        let others = if self.model_fits { self.cpu_pinned.bytes_beside(&required_pinned) } else { 0 };
-        self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes + others, 0, &BTreeSet::new())?;
+        let idle_first = self.model_fits && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
 
         // CPU execution path mirrors CUDA: hold exactly this plan's arena and pinned weights.
         let arena_len =
@@ -9374,7 +9376,7 @@ impl ExecBackend for LiveExecBackend {
             true => self.beyond_limit(missing_bytes.saturating_add(arena_len as u64)),
             false => u64::MAX,
         };
-        if others > 0 && self.retain_pinned_within_budget && lacking > 0 {
+        if idle_first && self.retain_pinned_within_budget && lacking > 0 {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
             if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
                 tracing::warn!("idle tensors stay on the device: {error}");
@@ -12397,7 +12399,7 @@ impl LiveExecBackend {
         let copy_stream = cuda.copy_stream();
 
         let usable_limit = self.memory_limit();
-        let tensor_bytes = self.tensor_store.resident_tensor_bytes().saturating_add(self.uncounted_bytes());
+        let mut tensor_bytes = self.tensor_store.resident_tensor_bytes().saturating_add(self.uncounted_bytes());
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
         state.prepared_outputs.clear();
         let mut exec_layout_changed = false;
@@ -12503,7 +12505,7 @@ impl LiveExecBackend {
             .unwrap_or(0);
         let pinned_plus_missing = state.pinned.total_bytes().saturating_add(missing_bytes);
         // What the step has on the card beside weights and arenas.
-        let beside_weights = ring_slots_bytes.saturating_add(cur_scratch_bytes).saturating_add(tensor_bytes);
+        let mut beside_weights = ring_slots_bytes.saturating_add(cur_scratch_bytes).saturating_add(tensor_bytes);
         let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
         let retained_arena_bytes = cur_arena_bytes.max(required_arena_bytes) as u64;
         let lacking = |arena: u64| {
@@ -12528,7 +12530,9 @@ impl LiveExecBackend {
             {
                 tracing::warn!("idle tensors stay on the GPU: {error}");
             }
-            lacking = lacking.saturating_sub(moved);
+            for held in [&mut lacking, &mut tensor_bytes, &mut beside_weights] {
+                *held = held.saturating_sub(moved);
+            }
         }
 
         // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, unread longest first;
@@ -12547,11 +12551,11 @@ impl LiveExecBackend {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_where(evicts);
-            if !victims.is_empty() {
+            if idle_first && !victims.is_empty() {
                 let kept = self.tensor_store.bytes_of(&self.active_direct_input_ids.union(&self.running).copied().collect());
                 let idle_tensors = self.tensor_store.resident_tensor_bytes().saturating_sub(kept);
                 let (weights, reads) = (evicted.len(), required_pinned.len());
-                tracing::info!(weights, freed_bytes, lacking, idle_tensors, reads, "weights left the card before a step that doesn't read them");
+                tracing::info!(weights, freed_bytes, lacking, idle_tensors, reads, "weights left the card before a step that doesn't read them, but another does");
             }
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_paths.clear();
