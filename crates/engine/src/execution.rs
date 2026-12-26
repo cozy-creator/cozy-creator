@@ -278,6 +278,12 @@ pub(crate) struct Engine {
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
+    /// The runs whose outcome is being written, or is written and not on the disk (`kept_outcome`). None can be told apart, so all wait, if
+    /// the disk refused what an earlier engine left, as this one began (`unsure_since_start`).
+    unsure_outcomes: Mutex<HashSet<RunKey>>,
+    unsure_since_start: AtomicBool,
+    /// The disk refused that a project's records are gone (`retired`).
+    retirement_refused: AtomicBool,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
     /// Each running run's text outputs so far (xs-209), and what it thought before them, dropped at its end:
@@ -409,6 +415,11 @@ fn stop_preparation<T>(
     Ok((record, prep_stop, halt))
 }
 
+/// Whether the disk refuses what an earlier engine left in `journal`, just opened: some of it may be in memory alone.
+fn is_unsure(journal: &Journal) -> bool {
+    journal.committed().0.refused().is_some()
+}
+
 /// See `Engine::hold_objects`.
 pub(crate) struct Custody<'a>(&'a Engine, Option<String>);
 impl Drop for Custody<'_> {
@@ -499,7 +510,7 @@ impl Engine {
             let mut journal = Journal::open(root)?;
             journal.forget_lists(|header| store.holds(header))?;
             journal.interrupt_preparations(None, |_| false)?;
-            let reader = Journal::open_reader(root)?;
+            let reader = Journal::open_reader(root, &journal)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
             (Some(Mutex::new(journal)), Some(Mutex::new(reader)))
@@ -509,6 +520,7 @@ impl Engine {
         } else {
             Arc::new(crate::blob_store::BlobStore::default_local(root))
         };
+        let unsure = journal.as_ref().is_some_and(|journal: &Mutex<Journal>| is_unsure(&journal.lock().unwrap()));
         let records = journal.as_ref().map(|journal: &Mutex<Journal>| journal.lock().unwrap().records()).unwrap_or_default();
         let backend = Arc::new(crate::run_table::JournalBackend {
             journal,
@@ -553,6 +565,9 @@ impl Engine {
             preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
+            unsure_outcomes: Mutex::default(),
+            unsure_since_start: unsure.into(),
+            retirement_refused: Default::default(),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
             run_stops: Mutex::new(HashMap::new()),
@@ -1365,7 +1380,7 @@ impl Engine {
         // before entering `with_journal` so zero async writes can land after `retire_project`.
         let _retiring = self.enter_retiring_project(project_id);
         self.flush_project(Some(project_id));
-        self.with_journal(|j| {
+        let ((), flush) = self.with_journal_deferred(|j| {
             if self.run_table.has_active_for_project(project_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
@@ -1384,6 +1399,29 @@ impl Engine {
             self.private_roots.lock().unwrap().remove(project_id);
             j.retire_project(project_id)
         })?;
+        // A disk that refuses it keeps no project open.
+        if let Err(error) = self.retired(flush) { tracing::warn!("a locked project's records are gone here, but not from the disk yet: {error}"); }
+        self.empty_wal();
+        Ok(())
+    }
+    /// Waits until the records of a project are gone from the disk, too. If that refuses it, dispatch goes on asking (`retire_refused`).
+    fn retired(&self, flush: JournalFlush) -> io::Result<()> {
+        let flushed = flush.wait();
+        if flushed.is_err() {
+            self.retirement_refused.store(true, Ordering::Release);
+            self.notify_activity();
+        }
+        flushed
+    }
+    /// What a project's end here left on the disk as that refused it goes as soon as it takes it. The error until then.
+    fn retire_refused(&self) -> io::Result<()> {
+        if !self.retirement_refused.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(error) = self.with_journal(|_| Ok(())) {
+            self.retirement_refused.store(true, Ordering::Release);
+            return Err(error);
+        }
         self.empty_wal();
         Ok(())
     }
@@ -1490,7 +1528,7 @@ impl Engine {
             Ok(!held)
         })?;
         drop(owned);
-        let flushed = flush.wait();
+        let flushed = self.retired(flush);
         if went {
             let left: Vec<RunKey> = left.into_iter().collect();
             for run in &left {
@@ -2032,6 +2070,17 @@ impl Engine {
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id)).or_else(|error| if crate::private_journal::lacks(&error) { Ok(None) } else { Err(error) })
     }
+    /// The same, for who goes by it: once it's on the disk, which may have refused it.
+    pub(crate) fn kept_outcome(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let (held, key) = (self.public_terminal(id)?, self.run_key(id));
+        let unsure = || self.unsure_outcomes.lock().unwrap();
+        if held.is_some() && (self.unsure_since_start.load(Ordering::Acquire) || unsure().contains(&key)) {
+            self.with_journal(|_| Ok(()))?;
+            self.unsure_since_start.store(false, Ordering::Release);
+            unsure().remove(&key);
+        }
+        Ok(held)
+    }
     pub(crate) fn bind_native_output_for(
         &self,
         execution_id: &str,
@@ -2299,7 +2348,13 @@ impl Engine {
             .and_then(|r| r.result)
             .map(|res| res.artifacts.into_iter().map(|a| a.path).collect())
             .unwrap_or_default();
-        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()))?;
+        let key = self.run_key(id);
+        self.unsure_outcomes.lock().unwrap().insert(key.clone());
+        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()));
+        if !committed.as_ref().is_err_and(crate::journal::unwritten) {
+            self.unsure_outcomes.lock().unwrap().remove(&key);
+        }
+        let committed = committed?;
         // Once the public terminal is committed, every output has been retained in the object
         // store; unlink `results/` copies immediately instead of waiting for `reclaim::sweep`.
         if self.private_storage(id).ok().flatten().is_none() && self.backend.sealed_vault.is_some() {
@@ -4820,7 +4875,7 @@ impl Engine {
         let mut due = self.unsettled.lock().unwrap().clone();
         let ends: Vec<RunKey> = self.unwritten_ends.lock().unwrap().keys().cloned().collect();
         due.extend(ends.iter().filter(|key| key.scope == self.current_vault_scope()).map(|key| self.of_project(&key.id)));
-        let mut failed = None;
+        let mut failed = self.retire_refused().err();
         for project in due {
             failed = failed.or(match project {
                 None => self.settle(None, true).1,
@@ -5283,7 +5338,7 @@ impl Engine {
             return Ok(false);
         }
         match record.invocation.parent.as_str() {
-            "" => Ok(self.public_terminal(id)?.is_some()),
+            "" => Ok(self.kept_outcome(id)?.is_some()),
             parent => Ok(self.get(parent).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |parent| parent.state.terminal())),
         }
     }
@@ -5757,6 +5812,112 @@ pub(crate) mod tests {
         let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
         fs::create_dir(base.join("was")).unwrap();
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
+    }
+
+    /// cl-1659: only a write that begins the journal's log anew is refused with the disk. It goes once the disk takes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_ends_though_the_journal_was_empty_as_the_disk_refused_it() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal(|_| Ok(())).unwrap();
+        engine.empty_wal();
+        disk.refuse(true);
+        for _ in 0..2 {
+            assert!(crate::journal::unwritten(&engine.finish(&run, failed()).unwrap_err()));
+        }
+        disk.refuse(false);
+        assert_eq!(engine.finish(&run, failed()).unwrap().state, State::Failed);
+    }
+
+    /// cl-1659: an earlier engine left an outcome, and there's no room to write its log anew. Nobody knows whether it's on the disk, so it's
+    /// told once all of that is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_an_earlier_engine_left_waits_for_the_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
+        let (dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        ends(&engine, &run);
+        engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap();
+        goes_in_none(&engine, "going");
+        let left = dir.path().join("left");
+        fs::create_dir(&left).unwrap();
+        for end in ["", "-wal"] {
+            fs::copy(engine.root.join(format!("executions.sqlite3{end}")), left.join(format!("executions.sqlite3{end}"))).unwrap();
+        }
+        fs::File::create(left.join("executions.sqlite3-shm")).unwrap();
+        // No new file in it, as on a full disk.
+        let mode = |mode| fs::set_permissions(&left, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let journal = Journal::open(&left);
+        mode(0o755);
+        assert!(is_unsure(&journal.unwrap()));
+
+        // As one that opened such a journal.
+        engine.unsure_since_start.store(true, Ordering::Release);
+        let disk = engine.with_journal_coalesced(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal_coalesced(|j| j.move_catalog()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        disk.refuse(false);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+        disk.refuse(true);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+    }
+
+    /// cl-1659: a project locks though the disk refuses that its records are gone here. They go as soon as it takes it, without another write.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_project_s_records_go_once_the_disk_takes_it() {
+        let (_dir, engine, project, at, _) = a_project_to_move();
+        let storage = project_open(&project, &at, 1);
+        let run = goes_in(&engine, "run", &storage);
+        ends(&engine, &run);
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        let named = || ["", "-wal"].iter().any(|end| {
+            let file = fs::read(engine.root.join(format!("executions.sqlite3{end}"))).unwrap();
+            file.windows(project.len()).any(|part| part == project.as_bytes())
+        });
+        assert!(named());
+        disk.refuse(true);
+        engine.close_private_storage(&project).unwrap();
+        assert!(crate::journal::unwritten(&engine.reconcile_if_needed().unwrap_err()) && named());
+        disk.refuse(false);
+        engine.reconcile_if_needed().unwrap();
+        assert!(!named());
+    }
+
+    /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. One from
+    /// before is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_the_disk_refused_is_not_told() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let (before, run) = (goes_in_none(&engine, "before"), goes_in_none(&engine, "run"));
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        for run in [&before, &run] {
+            let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+            engine.finish(run, Outcome::Completed(result)).unwrap();
+        }
+        engine.commit_public_terminal(&before, b"outcome".to_vec()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap_err()));
+        for _ in 0..3 {
+            assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        }
+        assert!(engine.result_copies_spent(&run).is_err());
+        assert!(engine.kept_outcome(&before).unwrap().is_some());
+        disk.refuse(false);
+        assert_eq!(engine.kept_outcome(&run).unwrap().as_deref(), Some(b"outcome".as_slice()));
     }
 
     /// cr-571: a result of an ordinary project is one file with two names, the store's and the project's. Any other is read instead.
