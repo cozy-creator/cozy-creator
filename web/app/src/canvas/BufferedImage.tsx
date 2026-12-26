@@ -1,5 +1,4 @@
 import { useLayoutEffect, useRef, useState } from "react"
-import { pictureAt } from "../api/kept"
 import { type Asking, asking } from "../api/thumbs"
 import { useConnection } from "../app/Connection"
 import { useCanvasStore } from "./context"
@@ -193,9 +192,14 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
         }
       } else {
         const request = (picture.request = new AbortController())
-        const blob = await pictureAt(client.transport, id, path, { signal: request.signal })
+        const response = await client.transport.fetch(path, { signal: request.signal })
+        if (!current()) { void response.body?.cancel(); return }
+        if (response.status === 202 || !response.ok) {
+          void response.body?.cancel()
+          return wait(response.status === 202 ? asked.pending : asked.failed)
+        }
+        const blob = await response.blob()
         if (!current()) return
-        if (!blob) return wait(asked.pending)
         if (picture.url) URL.revokeObjectURL(picture.url)
         src = picture.url = URL.createObjectURL(blob)
       }
