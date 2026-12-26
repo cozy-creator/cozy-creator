@@ -1706,6 +1706,8 @@ pub struct MinimaxH3UpscaleRequest {
     pub warnings: Vec<String>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
+    /// As in [`MinimaxH3Request`].
+    pub counted_tokens: Option<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1753,6 +1755,7 @@ fn build_upscale_request(
             warnings,
             profile,
             attention_backend: None,
+            counted_tokens: None,
         },
     )))
 }
@@ -1874,6 +1877,8 @@ pub struct OrbitRequest {
     pub seed: u64,
     pub turbo: bool,
     pub aspect_ratio: Option<String>,
+    /// As in [`MinimaxH3Request`].
+    pub counted_tokens: Option<u32>,
 }
 
 pub fn prepare_orbit_request(
@@ -1933,6 +1938,7 @@ pub fn prepare_orbit_request(
         seed: input.seed.unwrap_or(42),
         turbo: true,
         aspect_ratio,
+        counted_tokens: None,
     })))
 }
 
@@ -2005,7 +2011,7 @@ pub fn build_orbit_h3_request(
         req.turbo,
         req.loop_mode == OrbitLoopMode::Pinned,
     )?;
-    built.counted_tokens = built.step_rows().ok().and_then(|rows| u32::try_from(rows).ok());
+    built.counted_tokens = req.counted_tokens;
     Ok(built)
 }
 

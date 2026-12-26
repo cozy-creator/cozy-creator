@@ -188,8 +188,11 @@ fn finalize_h3_hints(
     }
 
     let geometry = req.denoise_geometry();
-    if let MinimaxH3PreparedRequest::Standard(r) = &mut req {
-        r.counted_tokens = geometry.sequence_tokens;
+    let counted = geometry.sequence_tokens;
+    match &mut req {
+        MinimaxH3PreparedRequest::Standard(r) => r.counted_tokens = counted,
+        MinimaxH3PreparedRequest::Upscale(r) => r.counted_tokens = counted,
+        MinimaxH3PreparedRequest::Orbit(r) => r.counted_tokens = counted,
     }
     hints.geometry = Some(geometry);
     hints.variant_override = match &req {

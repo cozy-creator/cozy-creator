@@ -3222,6 +3222,15 @@ fn ticks_before(frame: usize) -> (usize, usize) {
     (samples / tick, samples % tick)
 }
 
+fn log_step_tokens(counted: Option<u32>, plan: &Ref2VaPackedPlan, from_text_encoder: usize) {
+    tracing::info!(
+        ?counted,
+        laid_out = plan.total_tokens(),
+        from_text_encoder,
+        "MiniMax-H3 tokens of a step, as admission was told and as they are"
+    );
+}
+
 /// Stage 4: Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order, guide/carried/reference
 /// video Sol unprotection, modular PCRG static-patch pruning, `H3DualSchedule`, and delivery metadata.
 fn assemble_h3_denoise_plan<'r>(
@@ -3377,12 +3386,7 @@ fn assemble_h3_denoise_plan<'r>(
         }
     }
 
-    tracing::info!(
-        counted = ?eff_req.counted_tokens,
-        laid_out = plan.total_tokens(),
-        from_text_encoder = prompt.token_tags.len(),
-        "MiniMax-H3 tokens of a step, as admission was told and as they are"
-    );
+    log_step_tokens(eff_req.counted_tokens, &plan, prompt.token_tags.len());
 
     let schedule = H3DualSchedule::build(eff_req.steps, eff_req.turbo)
         .map_err(|e| invalid_op("H3DualSchedule::build", e))?;
@@ -4490,9 +4494,7 @@ async fn run_upscale_denoise_pass<'r>(
     req: &mut Request<'r>,
     meta: &H3VideoSessionMeta,
     adapters: &H3RequestAdapterBundle,
-    token_tags: &[u8],
-    comp_wh: (u32, u32),
-    win_pix_frames: u32,
+    packed_plan: &mut Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
     video_latents: Vec<f32>,
     audio_latents: Vec<f32>,
@@ -4500,19 +4502,13 @@ async fn run_upscale_denoise_pass<'r>(
     attn_policy: &AttentionPolicy,
     report_steps: bool,
 ) -> AuthorResult<Option<Vec<f32>>> {
-    let cfg = &meta.model_cfg;
-    let patch_u32 = [cfg.patch_size[0] as u32, cfg.patch_size[1] as u32, cfg.patch_size[2] as u32];
-    let mut packed_plan = Ref2VaPackedPlan::build(
-        token_tags, &[], comp_wh.0, comp_wh.1, win_pix_frames,
-        patch_u32, cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize,
-    ).map_err(|e| invalid_op("Ref2VaPackedPlan::build", e))?;
     packed_plan.video_latents = video_latents;
     packed_plan.audio_latents = audio_latents;
     packed_plan.build_timestep_plan(schedule).map_err(|e| invalid_op("build_timestep_plan", e))?;
-    let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), &packed_plan, schedule).await?;
+    let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), packed_plan, schedule).await?;
     let cond_opt = H3CondOptConfig::disabled();
     let out = denoise_h3_ref2va_on_request(
-        req, cfg, &packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
+        req, &meta.model_cfg, packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
         &adaln_src, attn_policy, &meta.outlier_key_blocks, meta.block_norm_weights.as_deref(),
         &cond_opt, report_steps,
     ).await?;
@@ -4542,14 +4538,22 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     let v_channels = meta.model_cfg.in_channels as usize;
     let frame_stride = (target_lat_h / 2) * (target_lat_w / 2) * (meta.model_cfg.video_patch_dim() as usize);
     let ((comp_h, comp_w), (kept_h, kept_w)) = (plan.computed_hw, plan.kept_hw);
+    // Every window has the same rows; only their values and timesteps differ.
+    let cfg = &meta.model_cfg;
+    let mut packed_plan = Ref2VaPackedPlan::build(
+        &token_tags, &[], comp_w, comp_h, win_pix_frames,
+        [cfg.patch_size[0] as u32, cfg.patch_size[1] as u32, cfg.patch_size[2] as u32],
+        cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize,
+    ).map_err(|e| invalid_op("Ref2VaPackedPlan::build", e))?;
     if is_leader {
+        log_step_tokens(up_req.counted_tokens, &packed_plan, token_tags.len());
         req.stage("denoising");
     }
 
     let refined_rows = if plan.windows.len() == 1 {
         let schedule = H3DualSchedule::upscale_2k(&plan).map_err(|e| invalid_op("H3DualSchedule::upscale_2k", e))?;
         run_upscale_denoise_pass(
-            req, meta, adapters, &token_tags, (comp_w, comp_h), win_pix_frames,
+            req, meta, adapters, &mut packed_plan,
             &schedule, video_rows, silent_audio_rows, &hs_dev, attn_policy, is_leader,
         ).await?
     } else {
@@ -4563,7 +4567,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
             for win in &plan.windows {
                 let (lo, hi) = (win.start_frame * frame_stride, (win.start_frame + win.num_frames) * frame_stride);
                 if let Some(out) = run_upscale_denoise_pass(
-                    req, meta, adapters, &token_tags, (comp_w, comp_h), win_pix_frames,
+                    req, meta, adapters, &mut packed_plan,
                     &step_sched, cur_rows[lo..hi].to_vec(), silent_audio_rows.clone(), &hs_dev, attn_policy, false,
                 ).await? {
                     win_outputs.push(out);

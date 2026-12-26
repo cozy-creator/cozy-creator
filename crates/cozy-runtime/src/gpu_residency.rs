@@ -148,9 +148,12 @@ pub fn estimate_invoke_activation_working_set(
         let h = (hidden_dim as u64).max(256);
         // Bytes for each token and unit of width, with the MLP whole and cut. MiniMax H3, the only model that states its
         // tokens, takes 124 KB a token at 5,376 (measured, cr-590), and 69 with its MLP cut, which attention needs
-        // (calculated, cr-621). With several cards, buffers of 86 KB a token to exchange them come on top (cr-590). For the
-        // others it's a guess: 8 BF16 tensors `[rank_tokens, h]`, and a quarter of that.
-        let exchange = if ranks > 1 { 16 } else { 0 };
+        // (calculated, cr-621). With several cards the buffers to exchange them come on top: Q, K, V and O by heads, and
+        // packed without a card's own share, in BF16 and at H3's attention width of 4/3 (`UlyssesRankWorkspace`). That's
+        // 86 KB a token on two cards (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors
+        // `[rank_tokens, h]`, and a quarter of that.
+        let cards = ranks.max(1) as u64;
+        let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(3 * cards) } else { 0 };
         let (whole, cut) = if g.sequence_tokens.is_some() { (23 + exchange, 13 + exchange) } else { (16, 4) };
         let bytes = |each: u64| vmm_align_saturating(rank_tokens.saturating_mul(h).saturating_mul(each)).max(min_page);
         let (peak_vmm, min_vmm) = (bytes(whole), bytes(cut));
@@ -1564,6 +1567,19 @@ mod tests {
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
         let (taken, _) = estimate_invoke_activation_working_set(Some(video.with_sequence_tokens(39_804)), 5376, 0, 2);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
+        // On every number of cards H3 offers, the least holds what the exchange allocates, and at most 2 % of it more.
+        for cards in [2, 4, 7, 8] {
+            let least = |ranks, tokens| {
+                estimate_invoke_activation_working_set(Some(video.with_sequence_tokens(tokens)), 5376, 0, ranks).1
+            };
+            let plan = strassen::dist::UlyssesPlan::new(cards, 20_000 * cards, 56, 128).unwrap();
+            let packed: usize = (1..cards).map(|other| plan.transfer_elems(0, other)).sum();
+            let exchanged = (4 * 2 * (plan.head_shard_elems(0) + packed)) as u64;
+            let held = least(cards, 20_000 * cards as u32) - least(1, 20_000);
+            let page = 2 * MIB;
+            assert!(held + page >= exchanged, "{cards} cards: {held} for {exchanged}");
+            assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
+        }
         // 5 s with a clip as long runs at 6 GiB, and 15 s without one doesn't.
         assert!(admit(6, video.with_sequence_tokens(58_797)).is_ok());
         assert!(refused(admit(6, video.with_sequence_tokens(109_190))));
