@@ -10,7 +10,7 @@
 //!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
 //! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
 //!   never written then looks as a power loss leaves it, if the pages around it are torn as well.
-use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
+use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file, views};
 use rusqlite::ffi;
 use std::{
     fs::{self, File},
@@ -25,9 +25,6 @@ const BLOCK: usize = 4096;
 /// it, the log's salts, and the checksum of all up to there.
 const HEADER: usize = 32;
 const PAGE_HEADER: usize = 24;
-
-/// Where an encrypted project has its files as they are on the disk, below the folder that it is.
-pub const BACKING: &str = "project.vault.data";
 
 /// A database and its log as they were before the log lost its end. The log's name is the database's with `-wal`, so SQLite opens the two.
 #[derive(Debug)]
@@ -610,7 +607,8 @@ fn read(file: &File, to: &mut [u8], at: usize) -> io::Result<()> {
 }
 
 /// Whether the disk gives every byte of the encrypted file that is shown as the one at `path`. The error of a read of that one doesn't
-/// say: the folder's provider takes a block of which its disk gives only a part for one that isn't as it was written.
+/// say: the folder's provider takes a block of which its disk gives only a part for one that isn't as it was written. If the encrypted
+/// file isn't found, that isn't the disk's doing, and the log says so: what is torn then stays so.
 fn stored(path: &Path, about: &fs::Metadata) -> bool {
     // 16 bytes, then each block with 28 more.
     let shown = |stored: u64| {
@@ -620,12 +618,20 @@ fn stored(path: &Path, about: &fs::Metadata) -> bool {
         );
         blocks * BLOCK as u64 + rest.saturating_sub(28)
     };
-    let backing = path.ancestors().map(|dir| dir.join(BACKING));
-    let mut dirs: Vec<_> = backing.filter(|dir| dir.is_dir()).take(1).collect();
+    let lost = |why: &str| {
+        let file = super::file_name(path);
+        tracing::error!("a {file} can't be read, and isn't put right: {why}");
+        false
+    };
+    let Some(files) = views::behind(folder(path)) else {
+        return lost("no encrypted files are known behind it");
+    };
+    let mut dirs = vec![files];
     let mut found = false;
     while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => return lost(&format!("its encrypted files can't be listed: {error}")),
         };
         // Its name there is encrypted too.
         for entry in entries.flatten() {
@@ -645,7 +651,7 @@ fn stored(path: &Path, about: &fs::Metadata) -> bool {
             }
         }
     }
-    found
+    found || lost("its encrypted file wasn't found")
 }
 
 #[cfg(all(test, unix))]

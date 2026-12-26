@@ -22,6 +22,7 @@ mod sys;
 pub mod sealed;
 #[cfg(feature = "sqlite")]
 pub mod torn;
+pub mod views;
 #[cfg(feature = "sqlite")]
 pub mod wal;
 
