@@ -510,9 +510,8 @@ unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
                 // A checkpoint also copies what another program saved.
                 let own = ends || index(database).is_some_and(|index| log.is_own(&index));
                 let flushed = log.flush(own);
-                // As a log begins anew nobody else asks the disk for it.
-                let asks = |index: &Index| !ends && (index.pages == 0 || !log.is_waited_for());
-                flushed.or_else(|why| match index(database).filter(asks) {
+                let asks = !ends && !log.is_waited_for();
+                flushed.or_else(|why| match index(database).filter(|_| asks) {
                     Some(index) => log.again(&index, false),
                     None => Err(why),
                 })
@@ -606,8 +605,8 @@ pub fn watched_by(database: &Connection, durable: &Durable) -> rusqlite::Result<
 
 /// From now on `database` takes saves though the disk refused some, as long as those can still be written once more. They count as saved
 /// only once all before them are on the disk (`Durable::wait`). Only one with which the log begins anew is refused: the disk has to have the
-/// new header first, or a power loss could leave the old log before it. Not in an encrypted folder: a log that an earlier process left may be written
-/// once more to its place, and a power loss could tear it.
+/// new header first, or a power loss could leave the old log before it. Not in an encrypted folder: a log that an earlier process left may be
+/// written once more to its place, and a power loss could tear it.
 pub fn goes_on(database: &Connection) -> rusqlite::Result<()> {
     // Its log is open once it was read.
     database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))?;
