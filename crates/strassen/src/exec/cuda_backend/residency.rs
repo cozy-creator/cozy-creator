@@ -858,7 +858,9 @@ mod tests {
         assert_eq!(rounds, [2 * WEIGHT, WEIGHT, 2 * WEIGHT, WEIGHT]);
         // Two that take turns.
         be.config.oom_limit_bytes = Some(steps[0].1.arena.total_arena_bytes + 6 * WEIGHT);
-        [1, 0, 1].map(|i| run(&mut be, i));
+        for i in [1, 0, 1] {
+            run(&mut be, i);
+        }
         assert_eq!([0, 1, 0, 1].map(|i| run(&mut be, i)), [WEIGHT; 4]);
         be.release_tensor(&state).unwrap();
     }
