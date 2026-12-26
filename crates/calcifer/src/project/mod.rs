@@ -2931,6 +2931,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     after: version.turn.as_ref().and_then(|turn| turn.after.clone()),
                     summary: chat::summary(version),
                     unsummed: version.turn.as_ref().and_then(|turn| turn.unsummed.as_ref()).filter(|failed| !failed.stopped).map(|failed| failed.why.clone()),
+                    slow: version.turn.as_ref().is_some_and(|turn| turn.ahead.is_none() && turn.room.is_some_and(Room::over)),
                     calls: version.turn.as_ref().map(chat::Turn::called).unwrap_or_default(),
                     ended: version.turn.as_ref().map(|turn| turn.ended.clone()).unwrap_or_default(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),

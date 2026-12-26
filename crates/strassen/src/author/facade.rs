@@ -3463,17 +3463,17 @@ impl<'r> Request<'r> {
         )
     }
 
-    /// How long the conversation in `s`, which `model` just answered, can get on this machine. Its
-    /// `limit` is what the model can read, or less where the card would run out first, which isn't
-    /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
-    /// what other models and conversations hold makes room. A longer one is refused
-    /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
-    /// Its `target` is the limit, and 131,072 at most, as a longer one takes too long to read again.
+    /// How long the conversation in `s`, which `model` just answered, can get on this machine and stay
+    /// fast. Its `fits` is what the model can read, or less where the card would run out first, which
+    /// isn't looked at before it's longer than 4,096 tokens. Counted is all the card could give it,
+    /// since what other models and conversations hold makes room. A longer one is read too, up to the
+    /// model's own length. Its `target` is as much, and 131,072 at most, as a longer one takes too long
+    /// to read again.
     pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<crate::author::llm::Room>> {
         let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
         let tokens = s.consumed();
-        let limit = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
-        Ok(limit.map(|limit| crate::author::llm::Room { limit, target: limit.min(crate::author::llm::LONGEST_CHAT) }))
+        let fits = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
+        Ok(fits.map(|fits| crate::author::llm::Room { fits, target: fits.min(crate::author::llm::LONGEST_CHAT) }))
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this

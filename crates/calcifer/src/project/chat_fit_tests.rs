@@ -57,7 +57,7 @@ impl Heard {
 struct Model {
     /// The most it reads, by function.
     limits: Mutex<BTreeMap<&'static str, u64>>,
-    /// The most its card has room for, which it finds out with more than 1,000.
+    /// The most that fits its card, which it finds out with more than 1,000. It reads more all the same.
     card: Mutex<Option<u64>>,
     /// The longest it's best to let a chat get, if that's less than it reads.
     target: Mutex<Option<u64>>,
@@ -119,9 +119,8 @@ impl Model {
         }
         let own = *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
         let read: u64 = said().map(tokens).sum();
-        let newest: u64 = all.rsplit(|message| message["role"] == "assistant").next().unwrap().iter().map(|message| tokens(words(&message["text"]))).sum();
-        let limit = self.card.lock().unwrap().filter(|_| read > 1_000).map_or(own, |card| card.min(own));
-        let refused = read >= own || (read >= limit && newest <= limit / 3 * 2);
+        let fits = self.card.lock().unwrap().filter(|_| read > 1_000).map_or(own, |card| card.min(own));
+        let refused = read >= own;
         let (text, finish) = match (summary, sums) {
             (true, Sums::Empty) => (String::new(), "stop"),
             (true, Sums::Cut) => ("The person said".into(), "length"),
@@ -132,11 +131,11 @@ impl Model {
             _ => ("noted ".repeat(300).trim_end().to_owned(), "stop"),
         };
         let outcome = if refused {
-            let message = format!("the conversation is {read} tokens and this model reads at most {limit}. Start a new one.");
+            let message = format!("the conversation is {read} tokens and this model reads at most {own}. Start a new one.");
             v1::Outcome { status: "failed".into(), reason: Some(v1::Reason { code: "context_length_exceeded".into(), message, origin: "request".into(), ..Default::default() }), ..Default::default() }
         } else {
-            let target = self.target.lock().unwrap().unwrap_or(limit);
-            let mut result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "limit": limit, "target": target}});
+            let target = self.target.lock().unwrap().unwrap_or(fits);
+            let mut result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "fits": fits, "target": target}});
             if finish == "capacity" {
                 result["capacity_resource"] = json!("kv_cache");
             }
@@ -464,7 +463,7 @@ fn a_summary_makes_way_for_other_runs() {
     });
 }
 
-/// Its model reads less than it did (another card, or another checkpoint) and refuses the question: it's summed up and asked again, once,
+/// Its model reads less than it did (another checkpoint) and refuses the question: it's summed up and asked again, once,
 /// and the person sees one answer.
 #[test]
 fn a_question_refused_as_too_long_is_asked_again() {
@@ -491,8 +490,8 @@ fn a_question_refused_as_too_long_is_asked_again() {
     });
 }
 
-/// The card has room for less than its model reads. A paste longer than that is read all the same: in a chat too short to know, and in one
-/// that does. What comes after it goes on from a summary.
+/// Less fits the card than its model reads. A paste longer than that is read all the same: in a chat too short to know, and in one that
+/// does. What comes after it goes on from a summary.
 #[test]
 fn a_paste_too_long_for_the_card_is_read() {
     deep(async {
@@ -507,6 +506,44 @@ fn a_paste_too_long_for_the_card_is_read() {
         assert!(shown.iter().all(|(_, _, _, _, failure)| failure.is_none()));
         assert_eq!(shown.iter().map(|(_, _, answer, summary, _)| (answer == FACTS, summary.is_some())).collect::<Vec<_>>(), [(false, false), (false, false), (true, true), (true, false)]);
         assert!(chat.model.heard().iter().all(|heard| !heard.refused));
+        chat.down().await;
+    });
+}
+
+/// A chat longer than fits its card goes on: one from a larger card is read whole once, and then summed up in parts that fit. One that no
+/// summary comes for goes on whole, and the person is told that it can be slow. So does an app that sends as much itself.
+#[test]
+fn a_chat_longer_than_fits_its_card_goes_on() {
+    deep(async {
+        let read = |heard: &Heard| heard.all().iter().map(|message| tokens(words(&message["text"]))).sum::<u64>();
+        let slow = async |chat: &Chat| chat.row("chat").await.prefixes.pop().unwrap().slow;
+        let chat = Chat::new(SMALL, 40_000).await;
+        chat.talks(9).await;
+        *chat.model.card.lock().unwrap() = Some(4_096);
+        for (question, summed) in [("RECALL", false), ("RECALL", true)] {
+            chat.asks(question).await;
+            let (_, _, answer, summary, failure) = chat.shown("chat").await.pop().unwrap();
+            assert_eq!((answer.as_str(), summary.is_some(), failure), (FACTS, summed, None));
+            assert!(!slow(&chat).await);
+        }
+        let heard = chat.model.heard();
+        assert!(heard.iter().all(|heard| !heard.refused && (!heard.summary || read(heard) < 4_096)));
+        assert!(chat.model.summaries() > 1);
+        chat.down().await;
+
+        let chat = Chat::new(SMALL, 40_000).await;
+        *chat.model.card.lock().unwrap() = Some(4_096);
+        chat.model.sums(Sums::Empty);
+        chat.talks(7).await;
+        chat.asks("RECALL").await;
+        let shown = chat.shown("chat").await;
+        assert!(shown.iter().all(|(_, _, _, summary, failure)| summary.is_none() && failure.is_none()));
+        assert!(shown.last().unwrap().2 == FACTS && slow(&chat).await);
+
+        let input: Vec<Value> = history(9).into_iter().chain([json!({"role": "user", "content": "RECALL"})]).collect();
+        let response: Value = chat.http.post(format!("{}/responses", app(&chat).await)).json(&json!({"model": SMALL, "input": input})).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&response["status"], kinds(&response)), (&json!("completed"), vec!["message"]), "{response}");
+        assert!(read(chat.model.heard().last().unwrap()) > 4_096);
         chat.down().await;
     });
 }

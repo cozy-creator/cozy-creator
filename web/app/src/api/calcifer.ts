@@ -4420,6 +4420,10 @@ summary?: SummaryNow | null,
  */
 unsummed?: string | null,
 /**
+ * A chat's: it's longer than fits the GPU that answered, and not summed up, so the next answers can be slow.
+ */
+slow?: boolean,
+/**
  * A chat's: the functions its answer calls.
  */
 calls?: Array<Called>,
