@@ -1285,7 +1285,8 @@ impl AuthorSession {
         Ok(made)
     }
 
-    /// `handle`'s tensor with more rows along `axis`, zeros, where it lies; `None` if it can't.
+    /// `handle`'s tensor with more rows along `axis`, zeros, where it lies; `None` if it can't. Saved chats that have it too
+    /// get the longer one.
     pub fn grow_tensor(
         &mut self,
         handle: &DeviceTensorId,
@@ -1293,7 +1294,10 @@ impl AuthorSession {
         axis: usize,
     ) -> AuthorResult<Option<DeviceTensorId>> {
         let grown = self.backend.grow_tensor(handle, desc, axis)?;
-        self.backend.running.extend(grown.iter().map(DeviceTensorId::id));
+        if let Some(grown) = &grown {
+            self.backend.running.insert(grown.id());
+            self.llm_prefix_cache.grew(handle.id(), grown);
+        }
         Ok(grown)
     }
 
@@ -1524,10 +1528,10 @@ impl AuthorSession {
         self.release_saved(&evicted);
     }
 
-    /// For what a [`CachedPrefixEntry`] keeps, before it's stored.
-    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId) -> AuthorResult<usize> {
+    /// For what a [`CachedPrefixEntry`] of `tokens` tokens keeps, before it's stored.
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId, tokens: usize) -> AuthorResult<usize> {
         self.backend.left_behind.insert(handle.id());
-        Ok(self.backend.retain_saved(handle)?)
+        Ok(self.backend.retain_saved(handle, tokens)?)
     }
 
     pub(crate) fn release_saved(&mut self, handles: &[DeviceTensorId]) {

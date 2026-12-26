@@ -388,10 +388,20 @@ struct TensorEntry {
     refcount: usize,
     /// How many of `refcount` are [saved chats'](DeviceTensorStore::retain_saved).
     saved: usize,
+    /// Its rows of the tokens before this one are a saved chat's, or were. Nobody writes them any more.
+    saved_to: usize,
+    /// The running chat that writes the rows behind those, by its request and its handle.
+    writer: Option<(u64, u64)>,
     touch_seq: u64,
     /// [`DeviceTensorStore::stays_on_device`].
     stays: bool,
     backing: TensorBacking,
+}
+
+impl TensorEntry {
+    fn only_saved(&self) -> bool {
+        self.saved > 0 && self.writer.is_none()
+    }
 }
 
 /// Runtime-owned store for device-resident immutable tensors, generation fencing
@@ -686,6 +696,8 @@ impl DeviceTensorStore {
                 byte_len: declared,
                 refcount: 1,
                 saved: 0,
+                saved_to: 0,
+                writer: None,
                 touch_seq,
                 stays: false,
                 backing,
@@ -914,12 +926,12 @@ impl DeviceTensorStore {
         }
     }
 
-    /// The GPU memory of a tensor that nobody but `handle` holds.
+    /// The GPU memory of a tensor that nobody but `handle` and saved chats hold.
     #[cfg(feature = "cuda")]
     pub(crate) fn sole_cuda_device(&mut self, handle: &DeviceTensorId) -> Option<&mut DeviceBuf> {
         self.lookup_entry(handle, "sole_cuda_device").ok()?;
         match self.entries.get_mut(&handle.id)? {
-            TensorEntry { refcount: 1, backing: TensorBacking::CudaDevice(buf), .. } => Some(buf),
+            TensorEntry { refcount, saved, backing: TensorBacking::CudaDevice(buf), .. } if *refcount == *saved + 1 => Some(buf),
             _ => None,
         }
     }
@@ -934,7 +946,8 @@ impl DeviceTensorStore {
         self.entries.values().filter_map(place).collect()
     }
 
-    /// `handle`'s tensor under another shape that its memory has room for. `handle` is gone then.
+    /// `handle`'s tensor under another shape that its memory has room for. `handle` is gone then, and those of the saved
+    /// chats that have the tensor too: they need the new one.
     #[cfg(feature = "cuda")]
     pub(crate) fn reshape_cuda_device(
         &mut self,
@@ -951,7 +964,11 @@ impl DeviceTensorStore {
             });
         };
         self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
-        self.insert_resident(desc, bytes, entry.backing, "reshape_cuda_device")
+        let TensorEntry { refcount, saved, saved_to, writer, backing, .. } = entry;
+        let new = self.insert_resident(desc, bytes, backing, "reshape_cuda_device")?;
+        let entry = self.entries.get_mut(&new.id).expect("inserted");
+        (entry.refcount, entry.saved, entry.saved_to, entry.writer) = (refcount, saved, saved_to, writer);
+        Ok(new)
     }
 
     pub(crate) fn touch_handle(&mut self, handle: &DeviceTensorId) {
@@ -1003,7 +1020,7 @@ impl DeviceTensorStore {
                     desc: e.desc.clone(),
                     byte_len: e.byte_len,
                 };
-                Some((is_protected, e.saved == 0, e.touch_seq, id, handle))
+                Some((is_protected, !e.only_saved(), e.touch_seq, id, handle))
             })
             .collect();
         // Evict non-protected coldest tensors first; fall back to protected inputs only if still
@@ -1406,11 +1423,35 @@ impl DeviceTensorStore {
         Ok(entry.refcount)
     }
 
-    /// Retains a tensor for a saved chat, until [`Self::release_saved`].
-    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+    /// Retains a tensor for a saved chat of `tokens` tokens, until [`Self::release_saved`].
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId, tokens: usize) -> Result<usize, ExecError> {
         let refs = self.retain_tensor(handle)?;
-        self.entries.get_mut(&handle.id).expect("retained").saved += 1;
+        let entry = self.entries.get_mut(&handle.id).expect("retained");
+        entry.saved += 1;
+        entry.saved_to = entry.saved_to.max(tokens);
         Ok(refs)
+    }
+
+    /// Whether `writer` may write the rows of the tokens from `from` on, though saved chats have the tensor too. Only one
+    /// may, for as long as it holds the tensor, and only behind all that was saved.
+    pub(crate) fn write_behind(&mut self, handle: &DeviceTensorId, writer: (u64, u64), from: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(&handle.id).filter(|entry| entry.writer.is_none_or(|now| now == writer)) else {
+            return false;
+        };
+        entry.writer = (from >= entry.saved_to).then_some(writer);
+        entry.writer.is_some()
+    }
+
+    /// Whether [`Self::write_behind`] let `writer` do so, the last time it asked.
+    pub(crate) fn writes_behind(&self, handle: &DeviceTensorId, writer: (u64, u64)) -> bool {
+        self.entries.get(&handle.id).is_some_and(|entry| entry.writer == Some(writer))
+    }
+
+    /// The handle of the tensor's writer is a new one.
+    pub(crate) fn writer_is_now(&mut self, handle: &DeviceTensorId, writer: (u64, u64)) {
+        if let Some(entry) = self.entries.get_mut(&handle.id) {
+            entry.writer = Some(writer);
+        }
     }
 
     pub(crate) fn release_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
@@ -1420,10 +1461,10 @@ impl DeviceTensorStore {
         self.release_tensor(handle)
     }
 
-    /// Whether the tensor belongs to a saved chat, even if a running one still holds it: that one goes on in a copy. So
-    /// it's the first to leave the card.
+    /// Whether the tensor belongs to a saved chat and no running one writes behind it. So it's the first to leave the card,
+    /// even if a running one still holds it: that one goes on in a copy.
     pub(crate) fn is_saved(&self, id: u64) -> bool {
-        self.entries.get(&id).is_some_and(|entry| entry.saved > 0)
+        self.entries.get(&id).is_some_and(TensorEntry::only_saved)
     }
 
     pub fn release_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
@@ -1431,6 +1472,9 @@ impl DeviceTensorStore {
         let remaining = {
             let entry = self.entries.get_mut(&handle.id).expect("validated");
             entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount == entry.saved {
+                entry.writer = None;
+            }
             entry.refcount
         };
         if remaining == 0
