@@ -191,6 +191,35 @@ pub(super) fn snapshot(
     Ok(())
 }
 
+/// A Character as everything but the project's document has it: `rawPins` holds a pin for each photo, or isn't there if none has one. A list
+/// that isn't in step with the photos doesn't say which is whose, so then none has: two computers that each took a photo out left one so
+/// before the document kept the pins by photo (cl-1687).
+pub(super) fn listed(mut character: Value) -> Value {
+    let Some(raws) = character["raws"].as_array().cloned() else { return character };
+    let Some(fields) = character.as_object_mut() else { return character };
+    let pins = match (fields.remove("pins"), fields.remove("rawPins")) {
+        (Some(Value::Object(pins)), _) => raws.iter().map(|raw| raw.as_str().and_then(|raw| pins.get(raw)).cloned().unwrap_or_default()).collect(),
+        (_, Some(Value::Array(pins))) if pins.len() == raws.len() => pins,
+        _ => vec![],
+    };
+    if pins.iter().any(|pin| !pin.is_null()) {
+        fields.insert("rawPins".to_owned(), pins.into());
+    }
+    character
+}
+
+/// `listed`, as the document keeps it: `pins` by photo, so that what two computers change of the photos can't leave the pins behind. Always
+/// there, so that both write into the same one.
+pub(super) fn in_the_document(character: &Value) -> Value {
+    let mut character = listed(character.clone());
+    if let Some(raws) = character["raws"].as_array().cloned() && let Some(fields) = character.as_object_mut() {
+        let pins = fields.remove("rawPins").and_then(|pins| pins.as_array().cloned()).unwrap_or_default();
+        let pins = raws.iter().zip(pins).filter(|(_, pin)| !pin.is_null()).filter_map(|(raw, pin)| Some((raw.as_str()?.to_owned(), pin)));
+        fields.insert("pins".to_owned(), pins.collect::<serde_json::Map<_, _>>().into());
+    }
+    character
+}
+
 /// A Character with each photo and its pin as one item, `{ref, pin}`, so that a merge keeps them together. Without a pin for each photo, as
 /// `cozy apply` writes it, none has one.
 pub(super) fn paired(character: &Value) -> Value {

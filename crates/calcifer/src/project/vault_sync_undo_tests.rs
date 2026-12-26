@@ -561,6 +561,7 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         assert_eq!(status, 200, "{name}: {said}");
         serde_json::from_str::<Value>(&said).unwrap()
     };
+    let as_read = |field: &str, value: Value| if field == "character" { crate::project::character::listed(value) } else { value };
     let nowhere = json!(["0".repeat(64)]);
     // The page says `1` for the `1.0` that `cozy apply` wrote.
     let of_the_page = |names: &[&str]| names.iter().map(|name| json!({"ref": name, "strength": 1})).collect::<Value>();
@@ -607,14 +608,96 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         save(name, json!({"fields": {field: theirs}})).await;
         for _ in 0..2 {
             let said = save(name, json!({"fields": {field: mine}, "made_on": {field: heads}})).await;
+            let right = as_read(field, right.clone());
             assert_eq!((&said["fields"][field], &read(name, field).await.0), (&right, &right), "{case}");
         }
         // Made on what it's at, on heads nobody has, or on none, it's what was sent.
         for on in [read(name, field).await.1, nowhere.clone(), Value::Null] {
             let body = if on.is_null() { json!({"fields": {field: mine}}) } else { json!({"fields": {field: mine}, "made_on": {field: on}}) };
             save(name, body).await;
-            assert_eq!(read(name, field).await.0, mine, "{case}");
+            assert_eq!(read(name, field).await.0, as_read(field, mine.clone()), "{case}");
             save(name, json!({"fields": {field: theirs}})).await;
+        }
+    }
+}
+
+/// Two computers each change the photos of one Character and sync: each photo keeps its own pin, what either took out is gone, and it can be
+/// saved. As two lists, two of three photos without pins taken out left one photo and two pins, and no save went through any more (cl-1687).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_computers_change_the_photos_of_a_character() {
+    let pin = |of: char| json!({"sha256": format!("sha256:{}", of.to_string().repeat(64))});
+    let hero = |photos: &[(&str, Value)]| {
+        let (raws, pins): (Vec<_>, Vec<_>) = photos.iter().cloned().unzip();
+        json!({"raws": raws, "rawPins": pins, "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]})
+    };
+    let (n1, n2, n3) = (("<n1>", Value::Null), ("<n2>", Value::Null), ("<n3>", Value::Null));
+    let (p1, p2, p3, p4) = (("<n1.1>", pin('a')), ("<n2.1>", pin('b')), ("<n3.2>", pin('c')), ("<n4.1>", pin('d')));
+    for (start, one, other, right) in [
+        (vec![n1.clone(), n2.clone(), n3.clone()], vec![n2.clone(), n3.clone()], vec![n1.clone(), n3.clone()], vec![n3.clone()]),
+        (vec![p1.clone(), n2.clone(), n3.clone()], vec![p1.clone(), n3.clone()], vec![p1.clone(), n2.clone()], vec![p1.clone()]),
+        (vec![n1.clone(), n2.clone(), p3.clone()], vec![n2.clone(), p3.clone()], vec![n1.clone(), n2.clone(), p3.clone(), p4.clone()], vec![n2.clone(), p3.clone(), p4.clone()]),
+        (vec![p1.clone(), p2.clone()], vec![p2.clone()], vec![p1.clone(), p2.clone(), p3.clone()], vec![p2.clone(), p3.clone()]),
+        (vec![n1.clone(), n2.clone()], vec![n1.clone(), n2.clone(), p3.clone()], vec![p4.clone(), n1.clone(), n2.clone()], vec![p4.clone(), n1.clone(), n2.clone(), p3.clone()]),
+    ] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.added("hero", "", json!({"node_kind": "image", "character": hero(&start)}).as_object().unwrap()).unwrap();
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        for (of, photos) in [(&a, &one), (&b, &other)] {
+            let (status, said) = ask("PATCH", of, "assets/hero", json!({"fields": {"character": hero(photos)}})).await;
+            assert_eq!(status, 200, "{said}");
+        }
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let right = crate::project::character::listed(hero(&right));
+        for of in [&a, &b] {
+            let is = names::opened(&of.1).written.get("hero").unwrap().get("character").cloned().unwrap();
+            assert_eq!(is, right);
+            let mut next = is.clone();
+            next["looks"][0]["prompt"] = json!("in the rain");
+            let (status, said) = ask("PATCH", of, "assets/hero", json!({"fields": {"character": next}})).await;
+            assert_eq!(status, 200, "{said}");
+        }
+    }
+}
+
+/// Each computer adds a box of the same name and a photo of its own one to a Character, and one of the boxes is called anew as they sync. The
+/// photo goes with the new name, and so does its pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_follows_its_photo_to_a_new_name() {
+    let pin = json!({"sha256": format!("sha256:{}", "a".repeat(64))});
+    let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        for hero in ["hero", "rival"] {
+            written.added(hero, "", json!({"node_kind": "image", "character": {"raws": [], "looks": looks}}).as_object().unwrap()).unwrap();
+        }
+    });
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let mut photos = vec![];
+    for (of, hero) in [(&a, "hero"), (&b, "rival")] {
+        let (status, said) = ask("POST", of, "assets", json!({"name": "photo", "tool": "", "fields": {"text": "x"}})).await;
+        assert!((200..300).contains(&status), "{said}");
+        photos.push((hero, names::opened(&of.1).written.get("photo").unwrap().id.clone()));
+        let (status, said) = ask("PATCH", of, &format!("assets/{hero}"), json!({"fields": {"character": {"raws": ["<photo.1>"], "rawPins": [pin], "looks": looks}}})).await;
+        assert_eq!(status, 200, "{said}");
+    }
+    for of in [&a, &b, &a] {
+        f.sync_open(&of.1, &of.0).await.unwrap();
+    }
+    for of in [&a, &b] {
+        let is = names::opened(&of.1).written;
+        let called = |id: &str| is.boxes.iter().find(|held| held.id == id).unwrap().name.clone();
+        assert_ne!(called(&photos[0].1), called(&photos[1].1));
+        for (hero, id) in &photos {
+            let hero = is.get(hero).unwrap().get("character").unwrap();
+            assert_eq!((&hero["raws"], &hero["rawPins"]), (&json!([format!("<{}.1>", called(id))]), &json!([pin])));
         }
     }
 }

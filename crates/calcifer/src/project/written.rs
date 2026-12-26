@@ -60,6 +60,7 @@ impl Boxed {
     /// `field` set to `value`, where it was or at the end; a null takes it off.
     pub(crate) fn set(&mut self, field: &str, value: Value) {
         let at = self.fields.iter().position(|(held, _)| held == field);
+        let value = if field == "character" { super::character::listed(value) } else { value };
         match (at, value) {
             (Some(at), Value::Null) => drop(self.fields.remove(at)),
             (Some(at), value) => self.fields[at].1 = value,
