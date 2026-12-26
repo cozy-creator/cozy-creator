@@ -39,9 +39,15 @@ pub fn reference_canvas(width: u32, height: u32) -> strassen::Result<((u32, u32)
         .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
+/// BFL fit a lone picture under 4 MiP and each of several under 1 MiP. The picture to edit keeps the
+/// first rule, however many references come with it.
+pub fn fitted_as_single(total_cond_refs: usize, is_edit: bool) -> bool {
+    total_cond_refs <= 1 || is_edit
+}
+
 /// Exact prepared reference pixel dimensions matching single/multi-reference prep without decoding pixels.
-pub fn prepared_reference_dims(src_w: u32, src_h: u32, total_cond_refs: usize) -> strassen::Result<(u32, u32)> {
-    if total_cond_refs <= 1 {
+pub fn prepared_reference_dims(src_w: u32, src_h: u32, as_single: bool) -> strassen::Result<(u32, u32)> {
+    if as_single {
         Ok(reference_canvas(src_w, src_h)?.1)
     } else {
         fit_cropped_grid_dims(src_w, src_h, FLUX3_PATCH_PX, FLUX3_MULTI_REFERENCE_MAX_PIXELS)
@@ -339,7 +345,7 @@ mod tests {
         assert_eq!((cw, ch), (32, 32));
         assert_eq!((&crop_rgba[(16 * 32 + 4) * 4..][..4], crop_rgba[(16 * 32 + 28) * 4 + 3]), (&[255u8, 0, 0, 255][..], 0));
         let (down, dw, dh) = prepare_multi_reference_rgba(&half_split(1040, 1040, [0, 0, 0, 0]), 1040, 1040).unwrap();
-        assert_eq!((dw, dh), prepared_reference_dims(1040, 1040, 2).unwrap());
+        assert_eq!((dw, dh), prepared_reference_dims(1040, 1040, false).unwrap());
         assert_eq!((dw, dh), (1008, 1008));
         let mid_row = (dh as usize / 2) * dw as usize * 4;
         for px in down[mid_row..mid_row + dw as usize * 4].chunks_exact(4) {
