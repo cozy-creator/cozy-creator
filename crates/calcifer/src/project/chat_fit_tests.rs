@@ -2,7 +2,7 @@
 //! machine that stands in for a small model: it refuses what is longer than it reads, and knows only what it's sent.
 use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 
-use api::{calcifer::{GpuWait, project::{Asset, SumNow, SummaryNow}}, error::Error, machine as v1};
+use api::{calcifer::{GpuWait, project::{Asset, SumNow, SummaryNow}}, error::{Error, Kind}, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}, Json};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -382,7 +382,7 @@ fn a_long_chat_goes_on_from_its_own_summaries() {
 }
 
 /// A chat is summed up once an answer leaves little room, behind everything else. A question that fits is answered meanwhile; one that
-/// doesn't waits for that summary, which is then asked for ahead of others.
+/// doesn't waits for that summary, which is then asked for ahead of others, also where its machine has it in line already.
 #[test]
 fn a_question_waits_for_a_summary_only_if_it_has_to() {
     deep(async {
@@ -396,6 +396,8 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
         assert_eq!((sums.len(), &sums[0].answer), (1, &chat.id_of(7)));
         let runs = chat.runs().await;
         assert_eq!((runs.len(), runs[0].spec.priority), (1, v1::Priority::Batch));
+        let behind = runs[0].id.clone();
+        assert!(follow_tests::begin(&chat.api.calcifer, &behind));
 
         chat.sends("chat", "RECALL", Some(7), 1).await;
         chat.till("an answer meanwhile", |chat| chat.newest("chat") == 8 && chat.rests()).await;
@@ -405,6 +407,13 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
         chat.sends("chat", &long("RECALL"), Some(7), 1).await;
         chat.till("the question to wait", |chat| chat.summing().is_some()).await;
         assert_eq!(chat.summing().unwrap().answer, chat.id_of(7));
+        let in_line = |chat: &Chat| {
+            chat.api.calcifer.waits(&behind, "waits for a GPU".into(), WaitKind::Other, None);
+            chat.api.calcifer.waits(&behind, "waits for a GPU".into(), WaitKind::Gpus, Some(GpuWait { width: 1, left_ms: 0 }));
+            chat.api.calcifer.run_now(&behind).unwrap().cancel_requested
+        };
+        chat.till("it to be called off", in_line).await;
+        chat.api.calcifer.ended_here(&behind, Err(Error::new(Kind::Conflict, "canceled", "It was canceled.")));
         chat.till("it to go first", |chat| chat.keyed_now("compact-") == 2 && chat.summing().is_some()).await;
         let runs = chat.runs().await;
         assert_eq!((runs.len(), runs[0].spec.priority), (1, v1::Priority::Interactive));

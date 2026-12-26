@@ -417,19 +417,22 @@ impl Walk {
         let behind = self.host.speculative(&run.id);
         let ends = self.host.ended(&run.id);
         tokio::pin!(ends);
+        let mut moved = true;
         let other = loop {
-            if behind && awaited() && self.host.numbered(run.number).is_some_and(|run| run.status == Status::Queued) {
+            // A run its machine took can still be in line there.
+            if moved && behind && awaited() && self.host.numbered(run.number).is_some_and(|run| api.calcifer.waits_to_run(&run)) {
                 break None;
             }
-            tokio::select! {
+            moved = tokio::select! {
                 ended = &mut ends => return ended.map(Some),
-                _ = changed.changed() => {}
-                event = heard.recv() => if let Ok((id, Event::Waiting { gpus: Some(_), .. })) = event
-                    && id != run.id && !awaited() && self.host.any(&id).is_some_and(|other| other.machine == run.machine)
-                {
-                    break Some(id);
-                }
-            }
+                _ = changed.changed() => true,
+                event = heard.recv() => match event {
+                    Ok((id, event)) if id == run.id => matches!(event, Event::Queued { .. } | Event::Waiting { .. }),
+                    Ok((id, Event::Waiting { gpus: Some(_), .. })) if !awaited() && self.host.any(&id).is_some_and(|other| other.machine == run.machine) => break Some(id),
+                    Ok(_) => false,
+                    Err(_) => true,
+                },
+            };
         };
         api.calcifer.cancel(&run.id).map_err(|error| Error::new(Kind::Internal, "run_cancel", error.to_string()))?;
         let ended = ends.await?;
