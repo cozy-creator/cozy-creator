@@ -52,11 +52,14 @@ export function EnhancedPromptDrawer({
   view,
   prompt,
   blurTick,
+  quiet = false,
 }: {
   name: string
   view: NodeRecord
   prompt: string
   blurTick: number
+  /** It asks for the rewrite ahead of a render as ever, and shows nothing of it. */
+  quiet?: boolean
 }) {
   const store = useCanvasStore()
   const { client } = useConnection()
@@ -166,6 +169,7 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, triggerEnhance])
 
+  if (quiet) return null
   const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (

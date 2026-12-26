@@ -13,8 +13,8 @@ import { useClosesInPlace } from "./RenderOnNew"
 import { toolName } from "./shown"
 
 /** Model selector chip for the box's active tool, with opt-in `Auto` (`cozy/auto`) at top for image/video/audio cards,
- *  and an X that takes the tool off without deleting the node (Paul, 11-16). */
-function ToolName({ name }: { name: string }) {
+ *  and, unless it's `plain`, an X that takes the tool off without deleting the node (Paul, 11-16). */
+export function ToolName({ name, plain = false }: { name: string; plain?: boolean }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const tools = useSignal(store.tools)
@@ -84,17 +84,17 @@ function ToolName({ name }: { name: string }) {
           )}
         </>
       )}
-      <button
-        type="button"
-        title={`Take ${displayName} off`}
-        aria-label={`Remove ${asset.kind} tool`}
-        onClick={() => {
-          setOpen(false)
-          store.takeToolOff(name)
-        }}
-      >
-        <Icon name="close" />
-      </button>
+      {!plain && <button
+          type="button"
+          title={`Take ${displayName} off`}
+          aria-label={`Remove ${asset.kind} tool`}
+          onClick={() => {
+            setOpen(false)
+            store.takeToolOff(name)
+          }}
+        >
+          <Icon name="close" />
+        </button>}
       {canSwitch && open && (
         <div
           className="tool-switcher-menu canvas-control"

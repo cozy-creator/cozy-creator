@@ -21,7 +21,7 @@ import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .shots-status, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
@@ -192,14 +192,6 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </button>
           )}
         </div>
-        {video && !writing && !watched(view) && (
-          <div className="video-mode canvas-control" role="group" aria-label="Video view">
-            {["Player", "Timeline"].map((label, i) => (
-              <button type="button" key={label} className="tb" aria-pressed={!!view.ui.timelineOpen === !!i}
-                onClick={() => store.patchUi(name, { timelineOpen: !!i })}>{label}</button>
-            ))}
-          </div>
-        )}
         {canDownload && viewedFile && store.projectId && (
           <button
             type="button"

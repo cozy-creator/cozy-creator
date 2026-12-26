@@ -55,7 +55,7 @@ function movedShot(shot: GenerationSpan, by: number): GenerationSpan {
   return { ...moved(shot, by), ...(shot.segments && { segments: shot.segments.map((part) => moved(part, by)) }) }
 }
 
-/** What Qwen4 made of a shot goes with the words or the length it was made of. */
+/** What Qwen4 made of a shot goes with the words and the length it was made of. */
 export const undivided = ({ same: _same, segments: _segments, ...shot }: GenerationSpan): GenerationSpan => shot
 
 /** End to end from the start, in this order. */
@@ -74,13 +74,14 @@ export function resized(plan: VideoPlan, id: string, frames: number): VideoPlan 
   return closed(plan, shots)
 }
 
-/** `prompt` typed for shot `id`. A length it names is the shot's; one it no longer names is nobody's again. */
-export function said(plan: VideoPlan, id: string, prompt: string): VideoPlan {
+/** `prompt` typed for shot `id`. A length it names is the shot's; one it no longer names is nobody's again, and it lasts `usual` seconds. None
+ *  is shorter than `least`. */
+export function retold(plan: VideoPlan, id: string, prompt: string, usual = USUAL_S, least = 1): VideoPlan {
   const shot = plan.generate.find((held) => held.id === id)
   if (!shot || shot.prompt === prompt) return plan
   const next = { ...plan, generate: plan.generate.map((held) => (held === shot ? { ...undivided(held), prompt } : held)) }
   const [was, is] = [lengthIn(shot.prompt), lengthIn(prompt)]
-  return is === was ? next : resized(next, id, Math.round((is ?? USUAL_S) * rate(plan)))
+  return is === was ? next : resized(next, id, Math.round(Math.max(least, is ?? usual) * rate(plan)))
 }
 
 export function withShot(plan: VideoPlan, id: string, frames: number): VideoPlan {
@@ -88,27 +89,30 @@ export function withShot(plan: VideoPlan, id: string, frames: number): VideoPlan
   return closed(plan, [...plan.generate, { id, start, end: start + Math.max(1, frames), cut: true, prompt: "" }])
 }
 
-/** Without shot `id`: those after it move up. The last one stays, emptied. */
-export function withoutShot(plan: VideoPlan, id: string): VideoPlan {
-  const left = plan.generate.filter((shot) => shot.id !== id)
-  return left.length ? closed(plan, left) : { ...oneShot("", USUAL_S), fps: plan.fps }
+/** Without shot `id`: those after it move up. */
+export const withoutShot = (plan: VideoPlan, id: string): VideoPlan => closed(plan, plan.generate.filter((shot) => shot.id !== id))
+
+/** What Qwen4 answers for a shot asked about while it began at `from`: its parts, and how long it is if nobody had named a length. */
+export interface Division {
+  end?: number
+  same?: Same
+  segments?: Part[]
 }
 
-/** Shot `id` as Qwen4 divided it: the parts fill it. Its length changes only if nobody had named one (`end`). */
-export function dividedAs(plan: VideoPlan, id: string, answer: { end?: number; same?: Same; segments?: Part[] }): VideoPlan {
+export function dividedAs(plan: VideoPlan, id: string, answer: Division, from: number): VideoPlan {
   const shot = plan.generate.find((held) => held.id === id)
-  if (!shot || !answer.segments?.length) return plan
-  const long = answer.end ? answer.end - shot.start : lasts(shot)
-  const sized = long === lasts(shot) ? plan : resized(plan, id, long)
-  return { ...sized, generate: sized.generate.map((held) => (held.id === id ? { ...held, same: answer.same, segments: answer.segments } : held)) }
+  if (!shot) return plan
+  const by = shot.start - from
+  const sized = answer.end === undefined ? plan : resized(plan, id, answer.end - from)
+  if (!answer.segments?.length) return sized
+  const segments = answer.segments.map((part) => moved(part, by))
+  return { ...sized, generate: sized.generate.map((held) => (held.id === id ? { ...held, same: answer.same, segments } : held)) }
 }
 
 /** A part's words changed by hand. The rest of the division stays. */
 export function partSaid(plan: VideoPlan, id: string, at: number, prompt: string): VideoPlan {
   return { ...plan, generate: plan.generate.map((shot) => (shot.id === id && shot.segments ? { ...shot, segments: shot.segments.map((part, i) => (i === at ? { ...part, prompt } : part)) } : shot)) }
 }
-
-export const partAt = (shot: GenerationSpan, frame: number) => shot.segments?.findIndex((part) => part.start <= frame && frame < part.end) ?? -1
 
 /** `m:ss`, as the ruler says it. */
 export function clock(frames: number, fps: number): string {
