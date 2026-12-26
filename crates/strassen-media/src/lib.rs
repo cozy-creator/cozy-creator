@@ -89,12 +89,13 @@ pub use edit_frame::{
     settle_pure_outpaint,
 };
 pub use edit_preserve::{
-    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
-    KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
-    KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
-    Kept, SourceImage, blend_outpaint_mask_rgb8, is_transparent, keep_unchanged,
-    keep_unchanged_with_config, paste_original_rgba8, preserve_unchanged_rgb8,
-    preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
+    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_FEATHER_FRACTION,
+    KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE,
+    KEEP_MEASURE_SIDE, KEEP_MIN_STILL, KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E,
+    KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
+    is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
+    preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
+    snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,

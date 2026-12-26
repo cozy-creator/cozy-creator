@@ -5,13 +5,13 @@ use strassen_media::aspect::{
 };
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, PreparedEditFrame,
-    aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_options,
+    aspect_ratio_mismatches, crop_edit_frame_overlap_rgba8, outpaint_paste_allowed,
+    prepare_edit_frame, prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_options,
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
-    preserve_unchanged_rgba8_masked,
+    preserve_unchanged_rgba8_masked, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{composite_rgba8_over_white, rgb8_to_rgba8, rgba8_to_rgb8};
@@ -451,6 +451,119 @@ pub fn preserve_outpaint_rgba8(
     .0)
 }
 
+/// Returns `true` when automatic drift-less localized edit snapback (`cr-667`) should run after
+/// VAE decode for an in-place image edit across `_/minimax-h3-image`, `_/p-h3-image`,
+/// `_/qwen-image-2`, and `_/flux.3-klein`.
+///
+/// Explicitly excludes:
+/// - `upscale` requests (own semantics; `KEEP_MAX_UPSCALE = 1.25×` also skips),
+/// - Workflow (1) Pure Outpainting (`interior_preserve == true`), which keeps its `outpaint_mask`
+///   path untouched,
+/// - Workflow (2) Edit + Canvas Expansion (`edit_frame.has_outpaint()`), owned by `cr-664`/`cr-665`,
+/// - Reference-only generations without an `<edit:name>` target (`!has_edit_target`).
+pub fn should_apply_in_place_edit_snapback(
+    has_edit_target: bool,
+    upscale: bool,
+    interior_preserve: bool,
+    edit_frame: Option<EditFrame>,
+    has_primary_ref: bool,
+) -> bool {
+    has_edit_target
+        && !upscale
+        && !interior_preserve
+        && !edit_frame.is_some_and(|ef| ef.has_outpaint())
+        && has_primary_ref
+}
+
+/// Re-open the raw full-resolution primary edit reference (`<Picture 1>` / `<image1>`) directly
+/// from staged inputs at decode time for `cr-667` drift-less edit snapback.
+///
+/// - Works identically on fresh AND `cr-497` resumed runs with **0 bytes** in step checkpoints!
+/// - Preserves full native 16 MP resolution (never uses the 2048 px / 1 MP conditioning downscale).
+/// - Preserves source RGBA8 alpha so transparent cutouts auto-bypass safely on all 4 models.
+/// - Applies exact full-resolution unresized crop when `edit_frame` is a pure crop.
+pub async fn load_full_res_edit_snapback_source(
+    req: &mut strassen::prelude::Request<'_>,
+    primary_ref_artifact_id: &str,
+    edit_frame: Option<EditFrame>,
+    op: &str,
+) -> strassen::prelude::Result<SourceImage> {
+    let handle = req.staged_image(primary_ref_artifact_id)?;
+    let host_img = req.open_image(&handle).await?;
+    let (src_w, src_h) = (host_img.width(), host_img.height());
+    let rgba = host_img.to_rgba8()?;
+    let (pixels, w, h) = if let Some(ef) = edit_frame
+        && ef.is_pure_crop()
+    {
+        crop_edit_frame_overlap_rgba8(&rgba, src_w, src_h, &ef)
+            .map_err(|detail| author_op_err(op.to_owned(), detail))?
+    } else {
+        (rgba, src_w, src_h)
+    };
+    SourceImage::rgba8(w as usize, h as usize, pixels)
+        .map_err(|e| author_op_err(op.to_owned(), e))
+}
+
+/// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGB8 output and log
+/// alignment, keep-fraction, and bypass telemetry.
+pub fn apply_in_place_edit_snapback_rgb8(
+    source: &SourceImage,
+    output_rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    model_label: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
+    let t0 = std::time::Instant::now();
+    let (snapped, kept) =
+        snapback_localized_edit_rgb8(source, &output_rgb, width as usize, height as usize)
+            .map_err(|e| author_op_err(format!("{model_label}::edit_snapback"), e))?;
+    tracing::info!(
+        model = model_label,
+        src_w = source.width,
+        src_h = source.height,
+        out_w = width,
+        out_h = height,
+        kept_fraction = format_args!("{:.4}", kept.fraction),
+        scale = format_args!("{:.5}", kept.scale),
+        shift_x = format_args!("{:.2}", kept.shift.0),
+        shift_y = format_args!("{:.2}", kept.shift.1),
+        skipped = kept.skipped.as_deref().unwrap_or("none"),
+        elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+        "in-place drift-less edit snapback complete"
+    );
+    Ok(snapped)
+}
+
+/// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGBA8 output and log
+/// alignment, keep-fraction, and bypass telemetry.
+pub fn apply_in_place_edit_snapback_rgba8(
+    source: &SourceImage,
+    output_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    model_label: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
+    let t0 = std::time::Instant::now();
+    let (snapped, kept) =
+        snapback_localized_edit_rgba8(source, output_rgba, width as usize, height as usize)
+            .map_err(|e| author_op_err(format!("{model_label}::edit_snapback"), e))?;
+    tracing::info!(
+        model = model_label,
+        src_w = source.width,
+        src_h = source.height,
+        out_w = width,
+        out_h = height,
+        kept_fraction = format_args!("{:.4}", kept.fraction),
+        scale = format_args!("{:.5}", kept.scale),
+        shift_x = format_args!("{:.2}", kept.shift.0),
+        shift_y = format_args!("{:.2}", kept.shift.1),
+        skipped = kept.skipped.as_deref().unwrap_or("none"),
+        elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+        "in-place drift-less edit snapback complete"
+    );
+    Ok(snapped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +677,22 @@ mod tests {
 
         assert_eq!(preserve_outpaint_rgba8(vec![1, 2, 3, 255], 1, 1, None, None, "t").unwrap(), vec![1, 2, 3, 255]);
         assert_eq!(preserve_outpaint_rgb_as_rgba8(vec![1, 2, 3, 255], 1, 1, None, None, "t").unwrap(), vec![1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn in_place_edit_snapback_gate_scopes_strictly_to_non_outpaint_non_upscale_edits() {
+        let pure_crop = EditFrame::rect(0.1, 0.1, 0.8, 0.8);
+        let outpaint = EditFrame::rect(-0.25, 0.0, 1.5, 1.0);
+        // In-place edit (single or multi-ref), identity frame, and pure crop: ENABLED.
+        assert!(should_apply_in_place_edit_snapback(true, false, false, None, true));
+        assert!(should_apply_in_place_edit_snapback(true, false, false, Some(EditFrame::identity()), true));
+        assert!(should_apply_in_place_edit_snapback(true, false, false, Some(pure_crop), true));
+        // Excluded modes: no `<edit:name>`, upscale, Workflow (1) pure outpaint,
+        // Workflow (2) edit + canvas expansion, or missing primary reference.
+        assert!(!should_apply_in_place_edit_snapback(false, false, false, None, true));
+        assert!(!should_apply_in_place_edit_snapback(true, true, false, None, true));
+        assert!(!should_apply_in_place_edit_snapback(true, false, true, Some(outpaint.with_preserve_interior(true)), true));
+        assert!(!should_apply_in_place_edit_snapback(true, false, false, Some(outpaint), true));
+        assert!(!should_apply_in_place_edit_snapback(true, false, false, None, false));
     }
 }
