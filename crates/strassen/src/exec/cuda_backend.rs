@@ -1172,7 +1172,7 @@ struct CudaExecState {
     pinned: PinnedWeightCache<PinnedWeightBuf>,
     pinned_epoch: u64,
     expert_run: RunMark,
-    // Experts of layers that are getting another number of slots.
+    // Experts of layers that are getting another number of slots, or are streamed for now.
     experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     /// The merged copies in RAM that the running plan streams. While they're held here, nothing drops them.
@@ -1482,6 +1482,9 @@ pub struct LiveExecBackend {
     cost_tracker: RunCostTracker,
     /// Optional one-shot mid-run OOM injection for deterministic step-down verification.
     pub inject_oom_once_at_node: Option<NodeId>,
+    /// Plans that need more lack memory in the next so many tries, and nothing says how much.
+    #[cfg(test)]
+    pub(crate) inject_oom_above: Option<(u64, u32)>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
     /// Compares a captured graph that followed its inputs with a new capture, node by node.
@@ -1501,6 +1504,9 @@ pub struct LiveExecBackend {
     retain_pinned_within_budget: bool,
     /// Tensors of the running request, which stay on the card while experts can make way for its steps.
     pub(crate) running: BTreeSet<u64>,
+    /// Whether layers are streamed for now whose experts are to come back.
+    #[cfg(feature = "cuda")]
+    pub(crate) experts_streamed: bool,
     // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
     // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
     engine: Arc<Engine>,
@@ -1560,6 +1566,8 @@ impl LiveExecBackend {
             allocations_at_ready: 0,
             cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
+            #[cfg(test)]
+            inject_oom_above: None,
             inject_unplanned_alloc_at_node: None,
             check_followed_graphs: false,
             inject_node_left_as_it_was: false,
@@ -1568,6 +1576,8 @@ impl LiveExecBackend {
             work_since_sign: 0,
             retain_pinned_within_budget: false,
             running: BTreeSet::new(),
+            #[cfg(feature = "cuda")]
+            experts_streamed: false,
             engine,
         }
     }
@@ -1832,6 +1842,18 @@ impl LiveExecBackend {
         !self.retain_pinned_within_budget || self.beyond_limit(bytes) == 0
     }
 
+    /// Moves tensors that the running request doesn't keep, such as a saved chat, to RAM if a step that needs `bytes` has no
+    /// room beside the weights. Only a model whose experts can leave says what it keeps.
+    pub(crate) fn idle_tensors_make_way(&mut self, bytes: u64) {
+        let beyond = self.beyond_limit(bytes);
+        if beyond > 0 && self.retain_pinned_within_budget && !self.running.is_empty() {
+            let running = self.running.clone();
+            if let Err(error) = self.move_idle_tensors(beyond, &BTreeSet::new(), &running, &mut 0) {
+                tracing::warn!("idle tensors stay on the GPU: {error}");
+            }
+        }
+    }
+
     /// How much `bytes` more would be past the limit, beside the weights and tensors on the device. That much of the
     /// weights a step doesn't read leaves for it.
     fn beyond_limit(&self, bytes: u64) -> u64 {
@@ -1900,6 +1922,25 @@ impl LiveExecBackend {
         }
         let _ = layers;
         false
+    }
+
+    /// The bytes that the slots of each of these layers have copied in since it got them. The card has to be read for that.
+    pub(crate) fn expert_bytes_copied(&self, layers: &[ExpertLayer]) -> Vec<u64> {
+        #[cfg(feature = "cuda")]
+        match self.expert_copies() {
+            Ok(rooms) => {
+                let of = |layer: &ExpertLayer| {
+                    let (_, weights) = layer.weights.up_proj.scoped_cache_key();
+                    let is_its = |room: &str| room.split_once(ROOM).is_some_and(|(of, _)| of == weights);
+                    let room = rooms.iter().find(|(room, ..)| is_its(room));
+                    room.map_or(0, |(_, copied, _, bytes)| u64::from(*copied) * bytes)
+                };
+                return layers.iter().map(of).collect();
+            }
+            Err(err) => tracing::warn!("what the expert slots copied can't be read: {err}"),
+        }
+        let _ = layers;
+        Vec::new()
     }
 
     pub(crate) fn has_experts_in_ram(&self, layer: &ExpertLayer) -> bool {
@@ -9030,6 +9071,18 @@ impl ExecBackend for LiveExecBackend {
             return Err(err);
         }
         self.check_cuda_required("prepare")?;
+        #[cfg(test)]
+        if let Some((bytes, tries @ 1..)) = &mut self.inject_oom_above
+            && plan.peak_total_vram_bytes > *bytes
+        {
+            *tries -= 1;
+            return Err(ExecError::OutOfMemory {
+                location: "prepare".to_owned(),
+                requested_bytes: 1,
+                available_bytes: 0,
+                short: Shortage::of(Memory::Gpu, crate::ShortAt::Prepare),
+            });
+        }
         #[cfg(feature = "cuda")]
         self.keep_experts(graph.expert_weights());
         if plan.target != ExecTarget::CpuRef && !self.engine.is_cuda() {
@@ -10690,8 +10743,11 @@ impl LiveExecBackend {
                 if let Ok(mut guard) = state.cached_ggml_f32_act.lock() {
                     *guard = None;
                 }
-                if clear_pinned && target == usize::MAX {
+                if clear_pinned {
+                    // An idle model's needn't wait there.
                     state.experts_in_ram.clear();
+                }
+                if clear_pinned && target == usize::MAX {
                     state.pinned.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();
