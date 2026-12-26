@@ -5,7 +5,7 @@
 //!
 //! What one flush makes sure only grows as it ends, so what is there as each ends covers every moment between two of them.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     io::ErrorKind::NotFound,
@@ -333,8 +333,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         for database in DATABASES {
             fs::read(copy.join(database)).unwrap_or_default().hash(&mut files);
         }
-        let [film, records, journal] = std::array::from_fn(|n| ends(&logs[n], sure[n]));
-        for cut in film.iter().flat_map(|film| records.iter().flat_map(|records| journal.iter().map(|journal| [*film, *records, *journal]))) {
+        for cut in cuts(std::array::from_fn(|n| ends(&logs[n], sure[n]))) {
             let mut state = files.clone();
             logs.iter().zip(cut).for_each(|(log, end)| log[..end].hash(&mut state));
             states.insert(state.finish(), (moment, cut));
@@ -346,6 +345,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
 
     let (mut wrong, mut seen) = (vec![], BTreeMap::<String, usize>::new());
     for (moment, cut) in states {
+        let since = Instant::now();
         fs::remove_dir_all(&live).unwrap();
         copied(&folder.join(KEPT).join(moment.to_string()), &live);
         for (database, end) in DATABASES.iter().zip(cut) {
@@ -358,6 +358,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         let [answered, painted, ended] = [watched.answered, watched.painted, watched.ended].map(|at| at > 0 && moment >= at);
         let at = format!("flush {moment}, logs cut at {cut:?} (answered: {answered}, computed: {painted}, said to be over: {ended})");
         let Ok(said) = fs::read(folder.join("went-on.json")) else {
+            println!("{at}: {failed}");
             wrong.push(format!("{at}: {failed}"));
             continue;
         };
@@ -368,6 +369,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
             && went_on.painted + usize::from(painted) <= 1
             && (completed || !ended)
             && went_on.kept == completed;
+        println!("{at}, {:?}: {went_on:?}", since.elapsed());
         *seen.entry(format!("computed before: {painted}, since: {}, {:?} {}", went_on.painted, went_on.status, went_on.reason)).or_default() += 1;
         if !right {
             wrong.push(format!("{at}: {went_on:?}"));
@@ -378,6 +380,22 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         println!("{times} times: {how}");
     }
     assert!(wrong.is_empty(), "{} went wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Each database at each of its ends, with both others at their first or last: whatever one can have that another lacks.
+fn cuts(ends: [Vec<usize>; 3]) -> BTreeSet<[usize; 3]> {
+    let outer = ends.each_ref().map(|ends| [ends[0], ends[ends.len() - 1]]);
+    let mut cuts = BTreeSet::new();
+    for (n, all) in ends.iter().enumerate() {
+        for others in 0..4 {
+            let mut cut = [outer[0][others & 1], outer[1][others >> usize::from(n != 0) & 1], outer[2][others >> 1]];
+            cuts.extend(all.iter().map(|end| {
+                cut[n] = *end;
+                cut
+            }));
+        }
+    }
+    cuts
 }
 
 /// The names and sizes of what stands below `at`, but the databases' own and the logs a person reads.

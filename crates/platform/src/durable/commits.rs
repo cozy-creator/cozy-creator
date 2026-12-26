@@ -14,7 +14,9 @@ use std::{
 
 /// Told of each flush before anyone who waits for it: the log, and how much of it is sure now (`Durable::watch`).
 #[cfg(feature = "flush-watch")]
-static WATCH: Mutex<Option<fn(&std::path::Path, u64)>> = Mutex::new(None);
+pub type Watch = fn(&std::path::Path, u64);
+#[cfg(feature = "flush-watch")]
+static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
 pub struct Durable {
     /// Whether commits are flushed here; false means SQLite syncs each commit itself, or nothing need outlive the disk's machine.
@@ -197,7 +199,7 @@ impl Durable {
 
     /// Tells `told` of every flush in this process from now on, for the test that cuts the power at each.
     #[cfg(feature = "flush-watch")]
-    pub fn watch(told: fn(&std::path::Path, u64)) {
+    pub fn watch(told: Watch) {
         *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(told);
     }
 
