@@ -111,14 +111,16 @@ def leaks(root, *needles):
     for n in needles:
         raw = n.encode(); want.append(raw)
         for skip in range(3):
-            b = base64.b64encode(raw[skip:]); want.append(b[: len(b) // 4 * 4 - 4])
+            b = base64.b64encode(raw[skip:]); b = b[: len(b) // 4 * 4 - 4]
+            if len(b) >= 8: want.append(b) # Four letters stand in a certificate of 12,000 now and then by chance.
     hit, seen = [], 0
     for d, _, files in os.walk(root):
         for f in files:
             try: data = open(os.path.join(d, f), "rb").read()
             except Exception: continue
             seen += 1
-            if any(w in data for w in want): hit.append(os.path.join(d, f))
+            found = next((w for w in want if w in data), None)
+            if found: hit.append(os.path.join(d, f)); say("    a needle:", found, "in", os.path.join(d, f)) if len(hit) < 9 else None
     return hit, seen
 
 def differ(a, b, at=""):
