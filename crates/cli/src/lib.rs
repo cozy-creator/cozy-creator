@@ -155,7 +155,19 @@ enum Command {
 /// Parses the command line, loads the config once, runs the verb and renders its refusal. Exit
 /// codes follow the operation's outcome.
 /// `notices` is the text `cozy licenses` prints, which the embedded page holds.
+///
+/// On a thread with room, as Calcifer's: a verb's futures nest deeper than the 1 MB that Windows gives a program's first one, in a debug
+/// build at least (cl-1709). Pages are committed only as touched.
 pub fn main(notices: Option<&'static str>) -> ExitCode {
+    let thread = std::thread::Builder::new().name("cozy".into()).stack_size(32 << 20).spawn(move || run_verb(notices));
+    match thread.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(error) => output::refuse(false, &Error::new(Kind::Internal, "runtime", error.to_string())),
+    }
+}
+
+fn run_verb(notices: Option<&'static str>) -> ExitCode {
     completion::answer(|| dev::hide(Cli::command()));
     let matches = match dev::hide(Cli::command()).try_get_matches() {
         Ok(matches) => matches,
