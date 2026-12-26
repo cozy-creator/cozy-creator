@@ -120,10 +120,6 @@ fn input(row: &store::RunRow) -> Map<String, Value> {
     row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default()
 }
 
-fn asked_of(row: &store::RunRow) -> eta::Asked {
-    eta::Asked { input: input(row), files: Some(row.spec.inputs.len()) }
-}
-
 fn minutes(ms: f64) -> String {
     ::api::calcifer::clock(ms as i64)
 }
@@ -137,11 +133,11 @@ impl Calcifer {
         let base = row.target.split('@').next()?;
         let filter = store::RunFilter { status: Some(Status::Completed), target: Some(base.to_owned()), limit: 60, ..Default::default() };
         let (rows, ..) = self.row_store(row).and_then(|store| store.runs(&filter)).ok()?;
-        let asked = asked_of(row);
+        let asked = eta::Asked::of(&row.spec);
         let (like, extents): (Vec<eta::Took>, Vec<Extent>) = (rows.iter())
             .filter(|other| other.id != row.id && other.target.split('@').next() == Some(base) && other.spec.lane == row.spec.lane)
             .filter(|other| !other.warnings.iter().any(|warning| SLOWED.contains(&warning.code.as_str())))
-            .filter(|other| asked.as_much(&asked_of(other)))
+            .filter(|other| asked.as_much(&eta::Asked::of(&other.spec)))
             .filter_map(|other| {
                 let outcome = other.outcome.as_ref()?;
                 let took = eta::Took::of(other.machine.as_deref()?, &outcome.gpu, other.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), None)?;

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use api::{
     calcifer::{EtaBasis, Progress},
-    machine::{Basis, JobSize, TimedRun},
+    machine::{Basis, InputFile, JobSize, RunSpec, TimedRun},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -178,16 +178,27 @@ impl Took {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Asked {
     pub input: Map<String, Value>,
-    /// The files it reads; None: whoever asks doesn't know.
-    pub files: Option<usize>,
+    /// The files it reads: a video or a sound by its digest, as its length is the run's, any other as one more. None: whoever asks doesn't
+    /// know.
+    pub files: Option<Vec<String>>,
 }
 
 impl Asked {
-    /// Whether `ran` asked for as much, and so times this: for the same in all but its words, its seed and which files it reads (cr-627).
+    pub(crate) fn of(spec: &RunSpec) -> Self {
+        let one = |file: &InputFile| match file.media_type.split('/').next() {
+            Some("video" | "audio") => file.digest.clone(),
+            _ => String::new(),
+        };
+        let mut files: Vec<String> = spec.inputs.iter().map(one).collect();
+        files.sort();
+        Asked { input: spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default(), files: Some(files) }
+    }
+
+    /// Whether `ran` asked for as much, and so times this: for the same in all but its words, its seed and which pictures it reads (cr-627).
     /// Each function names its own sizes (`duration_s`, `to`, `resolution`, `turbo`), so a run that differs in any other field times
     /// nothing, and its machine's quote does.
     pub(crate) fn as_much(&self, ran: &Asked) -> bool {
-        self.files.zip(ran.files).is_none_or(|(want, had)| want == had) && sizes(&self.input) == sizes(&ran.input)
+        self.files.as_ref().zip(ran.files.as_ref()).is_none_or(|(want, had)| want == had) && sizes(&self.input) == sizes(&ran.input)
     }
 
     /// The same, but for its pixels and its steps where this names them, as `Prior` scales its time by those. One it doesn't name is its
@@ -756,10 +767,12 @@ mod tests {
 
     #[test]
     fn a_run_is_timed_by_those_that_asked_for_as_much() {
-        let asked = |input: Value, files| Asked { input: input.as_object().unwrap().clone(), files: Some(files) };
+        let file = |kind: &str, digest: &str| InputFile { media_type: kind.into(), digest: format!("sha256:{digest}"), ..Default::default() };
+        let asked = |input: Value, files: &[InputFile]| Asked::of(&RunSpec { payload: Some(api::machine::Json::parse(input.to_string()).unwrap()), inputs: files.to_vec(), ..Default::default() });
+        let (cat, dogs, clip, longer) = (file("image/png", "cat"), file("image/webp", "dogs"), file("video/mp4", "clip"), file("video/mp4", "longer"));
         let words = |text: &str, key: &str| serde_json::json!({ "text": text, "references": [{ "key": key, "type": "image", "role": "edit", "file": format!("sha256:{key}") }] });
-        let ran = asked(serde_json::json!({ "prompt": words("a cat", "cat"), "duration_s": 5, "megapixels": 1, "aspect_ratio": "1:1", "steps": 8, "seed": 7 }), 1);
-        let with = |change: Value, files| {
+        let ran = asked(serde_json::json!({ "prompt": words("a cat", "cat"), "duration_s": 5, "megapixels": 1, "aspect_ratio": "1:1", "steps": 8, "seed": 7 }), &[cat.clone()]);
+        let with = |change: Value, files: &[InputFile]| {
             let mut input = serde_json::json!({ "prompt": words("two dogs run", "dogs"), "duration_s": 5.0, "megapixels": 1.0, "aspect_ratio": "1:1", "steps": 8 });
             for (name, value) in change.as_object().unwrap() {
                 match value.is_null() {
@@ -770,17 +783,20 @@ mod tests {
             let asked = asked(input, files);
             (asked.as_much(&ran), asked.scales(&ran, true), asked.scales(&ran, false))
         };
-        assert_eq!(with(serde_json::json!({}), 1), (true, true, true));
+        assert_eq!(with(serde_json::json!({}), &[dogs.clone()]), (true, true, true));
         // Its pixels and steps scale its time, where it names them, and the pixels only where it's known how many the other made.
-        assert_eq!(with(serde_json::json!({ "megapixels": 4, "aspect_ratio": "16:9" }), 1), (false, true, false));
-        assert_eq!(with(serde_json::json!({ "steps": 30 }), 1), (false, true, true));
-        assert_eq!(with(serde_json::json!({ "megapixels": null }), 1), (false, false, false));
-        assert_eq!(with(serde_json::json!({ "steps": null }), 1), (false, false, false));
+        assert_eq!(with(serde_json::json!({ "megapixels": 4, "aspect_ratio": "16:9" }), &[dogs.clone()]), (false, true, false));
+        assert_eq!(with(serde_json::json!({ "steps": 30 }), &[dogs.clone()]), (false, true, true));
+        assert_eq!(with(serde_json::json!({ "megapixels": null }), &[dogs.clone()]), (false, false, false));
+        assert_eq!(with(serde_json::json!({ "steps": null }), &[dogs.clone()]), (false, false, false));
         // Whatever else is another: a longer video, a size by any other name, a switch, one more picture to read.
         for other in [serde_json::json!({ "duration_s": 15 }), serde_json::json!({ "to": "2160p" }), serde_json::json!({ "turbo": true })] {
-            assert_eq!(with(other, 1), (false, false, false));
+            assert_eq!(with(other, &[dogs.clone()]), (false, false, false));
         }
-        assert_eq!(with(serde_json::json!({}), 2), (false, false, false));
+        assert_eq!(with(serde_json::json!({}), &[dogs.clone(), cat]), (false, false, false));
+        // A video that it reads may be longer than the other's.
+        let edits = |files: &[InputFile]| asked(serde_json::json!({ "to": "1080p" }), files);
+        assert!(edits(&[clip.clone()]).as_much(&edits(&[clip.clone()])) && !edits(&[longer]).as_much(&edits(&[clip])));
     }
 
     /// A video made with three reference clips, asked for again with twice the steps: the clips stay three (cr-627).
