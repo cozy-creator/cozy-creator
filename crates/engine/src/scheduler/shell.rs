@@ -1722,6 +1722,13 @@ impl Reactor {
         }
     }
 
+    /// The GPUs whose workers run something, and what each worker holds of the computer's RAM.
+    fn running_with_ram(&self) -> Vec<(PhysicalGpuId, u64)> {
+        let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
+        let held = |w: &WorkerHandle| platform::contain::host_memory::resident(w.pid?).ok().map(|now| now.anon);
+        self.workers.iter().filter(|(gpu, _)| !idle.contains(gpu)).map(|(gpu, w)| (gpu.clone(), held(w).unwrap_or(0).max(1))).collect()
+    }
+
     /// The GPUs no job holds, the longest idle first.
     fn idle_gpus(&self) -> Vec<(Tick, PhysicalGpuId)> {
         let mut idle: Vec<_> = self.workers.keys()
@@ -2063,18 +2070,17 @@ impl Reactor {
                     let _ = reply.send(step);
                 }
                 InboxMsg::GiveBackHostRam { ram, reply } => {
-                    let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
-                    let run: Vec<_> = self.workers.iter().filter(|(gpu, _)| !idle.contains(gpu)).collect();
-                    let share = |bytes: u64| bytes.div_ceil(run.len().max(1) as u64);
-                    let share = WireCommand::GiveBackRam(GiveBackRam { bytes: share(ram.bytes), needed: share(ram.needed) });
-                    let asked = run.iter().filter(|(_, w)| w.client.as_ref().is_some_and(|c| c.send_wire(&share).is_ok())).count();
-                    let _ = reply.send(asked > 0);
+                    let run = self.running_with_ram();
+                    let all = run.iter().map(|(_, held)| held).sum::<u64>().max(1);
+                    let asked = run.iter().filter(|(gpu, held)| {
+                        let share = |bytes: u64| (u128::from(bytes) * u128::from(*held)).div_ceil(all.into()) as u64;
+                        let share = WireCommand::GiveBackRam(GiveBackRam { bytes: share(ram.bytes), needed: share(ram.needed) });
+                        self.workers[gpu].client.as_ref().is_some_and(|c| c.send_wire(&share).is_ok())
+                    });
+                    let _ = reply.send(asked.count() > 0);
                 }
                 InboxMsg::StopForHostRam { wait, reply } => {
-                    let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
-                    let held = |w: &WorkerHandle| platform::contain::host_memory::resident(w.pid?).ok().map(|now| now.anon);
-                    let run = self.workers.iter().filter(|(gpu, _)| !idle.contains(gpu));
-                    let most = run.max_by_key(|(_, w)| held(w)).map(|(gpu, w)| (gpu.clone(), w.incarnation));
+                    let most = self.running_with_ram().into_iter().max_by_key(|(_, held)| *held).map(|(gpu, _)| gpu);
                     let new = most.is_some() && !self.core.ram_is_gone;
                     if new {
                         self.apply_event(CoreEvent::HostRam { gone: true });
@@ -2084,8 +2090,8 @@ impl Reactor {
                         continue;
                     }
                     let _ = reply.send(most.is_some().then_some("running"));
-                    if let Some((gpu, incarnation)) = most {
-                        self.kill_worker_now(gpu, incarnation, RAM_TAKEN.into());
+                    if let Some(gpu) = most {
+                        self.kill_worker_now(gpu.clone(), self.workers[&gpu].incarnation, RAM_TAKEN.into());
                     }
                 }
                 InboxMsg::HoldFiles { job_id, bytes, reply } => {

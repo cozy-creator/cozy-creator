@@ -1447,7 +1447,8 @@ impl AuthorSession {
     fn give_back_idle(&mut self) {
         let ram = Arc::clone(self.backend.tensor_store().host_ram_budget());
         let owed = || ram.owed_bytes().0;
-        if owed() == 0 {
+        let asked = owed();
+        if asked == 0 {
             return;
         }
         let before = self.backend.expert_bytes_in_ram();
@@ -1469,6 +1470,10 @@ impl AuthorSession {
         }
         if let Some(weights) = &self.weights {
             ram.gave_back(weights.give_back_ram(owed()));
+        }
+        // The allocator keeps freed memory for a while, and the engine looks at what the process holds.
+        if owed() < asked {
+            platform::heap::give_back();
         }
     }
 

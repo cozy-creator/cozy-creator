@@ -19,13 +19,13 @@ const GIB: u64 = 1 << 30;
 pub const MACHINE_ROOM: u64 = GIB;
 /// The least a contained machine's processes keep free for growth between looks.
 const LEAST_HEADROOM: u64 = 512 << 20;
-/// With less than this left to other programs, a run ends if nothing else gives RAM back.
+/// With less than this left to other programs, runs stop if nothing gives RAM back.
 pub const LAST_ROOM: u64 = GIB;
 
 /// How much of `reserve` other programs have to have free, even if a run gets many times slower for it. The rest is given back
-/// only where that costs little.
+/// only where that costs little. Well above [`LAST_ROOM`], so that a run has the time to get slower before it's stopped.
 pub fn needed(reserve: u64) -> u64 {
-    reserve / 4
+    (reserve / 4).max(2 * LAST_ROOM)
 }
 
 /// What stays free for programs outside cozy to grow into: a quarter of the memory in play for
@@ -50,7 +50,7 @@ pub(crate) fn idle_reserve(ram: u64) -> u64 {
 /// When programs outside grow into the reserve the kernel would kill inside the machine at that
 /// number. So it follows what the machine holds down, with room for what its calls grow by
 /// (`grows`), and Engine has the executors give memory back meanwhile. If none of them can and
-/// others have less than [`LAST_ROOM`], Engine ends a run: the kernel could take Engine with it.
+/// others have less than [`LAST_ROOM`], Engine stops what runs: the kernel could take Engine with it.
 pub fn machine(facts: &MachineFacts, grows: u64) -> (u64, u64) {
     let in_play = facts.held + facts.outside;
     let reserve = reserve(in_play);

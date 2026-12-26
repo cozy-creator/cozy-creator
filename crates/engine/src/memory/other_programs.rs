@@ -126,16 +126,30 @@ impl Homes {
     }
 }
 
-/// The other program takes 256 MiB at a time, up to `share` of what the computer has available. The model holds two fifths of that
-/// and gives back what it's asked for. `running`: its frames wake the watcher too.
-fn others_take(share: f64, running: bool) {
-    let homes = Homes::new();
+/// How the model answers when other programs need RAM.
+#[derive(Clone, Copy, PartialEq)]
+enum Model {
+    /// It runs nothing, and leaves.
+    Idle,
+    /// It runs, and gives back what it's asked for.
+    Gives,
+    /// It runs, and has only what makes it slow, as a mixture whose layers are streamed then.
+    GetsSlow,
+    /// It runs, and gives nothing, as one that is loading.
+    Keeps,
+}
+
+/// The other program takes 256 MiB at a time, up to `share` of what the computer has available, or until the model is stopped. The
+/// model holds `holds` of that. What it does with a look is what the pool does (`Pool::host_short`).
+fn others_take(share: f64, holds: f64, how: Model) {
+    let (homes, running) = (Homes::new(), how != Model::Idle);
     let available = || host_memory::available_outside() as usize / MIB;
     let whole = available();
+    let holds = (whole as f64 * holds) as usize;
     // As Qwen4's process: little of its own. What Windows counts of CUDA's isn't known, so there it's all its own.
-    let own = if cfg!(target_os = "linux") { 1024 } else { whole * 2 / 5 };
+    let own = if cfg!(target_os = "linux") { 1024 } else { holds };
     let mut model = Holder::start(own, |pid| homes.model(pid));
-    let all = model.tell("share", whole * 2 / 5 - own).unwrap();
+    let all = model.tell("share", holds - own).unwrap();
     let mut other = Holder::start(0, |pid| homes.other(pid));
 
     let log = tempfile::tempdir().unwrap();
@@ -144,13 +158,27 @@ fn others_take(share: f64, running: bool) {
     tenants.lock().unwrap().insert(pid, Tenant { plan: "model".into(), start: 0, width: 1, exact });
     let _call = running.then(|| calls.start(RunKey::new(None, "chat"), Some(pid)));
     let host = Host::watch(HostMode::Shared, calls, tenants, &MemoryLog::at(log.path().to_owned())).expect("watch");
-    let model = Arc::new(Mutex::new(model));
-    let (asked, short) = (Arc::clone(&model), Arc::clone(&host));
+    let (model, stopped, goes_on) = (Arc::new(Mutex::new(model)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (asked, short, stops, back) = (Arc::clone(&model), Arc::clone(&host), Arc::clone(&stopped), Arc::clone(&goes_on));
     let events = react(Arc::clone(&host), move || {
+        if short.is_over() {
+            back.store(true, Ordering::Release);
+        }
         let Some(look) = short.found() else { return };
-        let missing = (look.room().unsigned_abs() as usize).div_ceil(MIB);
-        if asked.lock().unwrap().tell("less", missing).is_some() {
-            short.went();
+        let (missing, needed) = (look.room().unsigned_abs() as usize, look.needed() as usize);
+        let mut model = asked.lock().unwrap();
+        let gives = match how {
+            Model::Idle | Model::Gives => missing,
+            Model::GetsSlow => needed,
+            Model::Keeps => 0,
+        };
+        if model.tell("less", gives.div_ceil(MIB)).is_some() && !running {
+            return short.went();
+        }
+        if short.asked_in_vain() && look.has_come_to_the_last() && !stops.swap(true, Ordering::AcqRel) {
+            println!("stopped with {} MiB left", look.outside >> 20);
+            model.tell("less", all);
+            short.stopped();
         }
     })
     .unwrap();
@@ -160,16 +188,28 @@ fn others_take(share: f64, running: bool) {
     let (_, unused) = host_memory::swap();
     let swapped = || unused.saturating_sub(host_memory::swap().1) >> 20;
     let (mut took, mut least) = (0, whole);
-    while (took as f64) < whole as f64 * share {
+    while (took as f64) < whole as f64 * share && !stopped.load(Ordering::Acquire) {
         took = other.tell("more", 256).expect("the other program lives");
         if running {
             host.nudge();
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // A model that gives nothing is stopped a second after it was asked.
+        std::thread::sleep(Duration::from_millis(if how == Model::Keeps { 200 } else { 100 }));
         least = least.min(available());
         let limit = contain::budget().map(|budget| budget.max >> 20);
         println!("others took {took} MiB, {} left, limit {limit:?}, swapped {}", available(), swapped());
         assert!(!homes.killed(), "the kernel ended the model's process after others took {took} MiB");
+    }
+    assert_eq!(stopped.load(Ordering::Acquire), how == Model::Keeps, "a model is stopped only if it gives nothing");
+    if how == Model::Keeps {
+        // Nobody looks but the watcher itself.
+        let until = Instant::now() + Duration::from_secs(20);
+        while !goes_on.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("{} MiB are left, less than the reserve", available());
+        assert!(available() < 4096, "this shows nothing");
+        assert!(goes_on.load(Ordering::Acquire), "stopped runs wait for RAM that a small computer never has free");
     }
     drop(events);
     host.stop();
@@ -182,11 +222,24 @@ fn others_take(share: f64, running: bool) {
 #[test]
 #[ignore = "takes most of the computer's memory"]
 fn a_running_model_gives_back_and_outlives_other_programs() {
-    others_take(0.45, true);
+    others_take(0.45, 0.4, Model::Gives);
 }
 
 #[test]
 #[ignore = "takes most of the computer's memory"]
 fn an_idle_model_gives_back_and_outlives_other_programs() {
-    others_take(0.75, false);
+    others_take(0.75, 0.4, Model::Idle);
+}
+
+#[test]
+#[ignore = "takes most of the computer's memory"]
+fn a_model_gets_slow_before_it_is_stopped() {
+    others_take(0.75, 0.4, Model::GetsSlow);
+}
+
+/// On a computer with 16 GB of which other programs leave 3.
+#[test]
+#[ignore = "takes most of the computer's memory"]
+fn a_stopped_run_goes_on_without_the_whole_reserve() {
+    others_take(0.95, 0.14, Model::Keeps);
 }
