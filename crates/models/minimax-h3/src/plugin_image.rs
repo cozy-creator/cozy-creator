@@ -18,7 +18,7 @@ use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgb8, extend_prompt, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
+    extend_prompt, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
@@ -41,13 +41,13 @@ use crate::image_h3::{
     pack_h3_image_condition_and_target_latents_with_prune, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
+    H3EditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
     H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome,
     H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
     build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
     decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
     h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    pictures_to_look_at, push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
     unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
@@ -357,23 +357,18 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         // 1. Open staged reference pictures & apply explicit `edit_frame`.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-        let source_alone = match (norm.edit_frame, ref_decoded.first()) {
-            (Some(frame), Some((w, h, rgb))) if interior_preserve => {
-                Some(crop_edit_frame_overlap_rgb8(rgb, *w, *h, &frame).map_err(|e| invalid_op("crop_edit_frame_overlap", e))?)
-            }
-            _ => None,
-        };
-        let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
+        let (pre_resolved_edit_canvas, framed) = if norm.edit_frame.is_some() {
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
-            let (mask, overlap) = apply_h3_edit_frame(
+            let framed = apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
                 H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
                 interior_preserve,
             )?;
-            (Some((tw, th)), mask, overlap)
+            (Some((tw, th)), framed)
         } else {
-            (None, None, None)
+            (None, H3EditFrame::default())
         };
+        let H3EditFrame { mask: outpaint_mask, patches: outpaint_overlap_tok_rect, source } = framed;
         let paste_allowed = interior_preserve
             && match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
                 (Some(frame), Some((w, h)), Some((tw, th))) => {
@@ -417,9 +412,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        let source_alone = source_alone.filter(|_| can_latent_blend);
-        let first = source_alone.iter().map(|(rgb, w, h)| (*w, *h, rgb));
-        for (w, h, rgb) in first.chain(ref_decoded.iter().map(|(w, h, rgb)| (*w, *h, rgb)).skip(source_alone.iter().len())) {
+        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| can_latent_blend), &ref_decoded) {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
@@ -1067,7 +1060,7 @@ mod tests {
 
         let src_rgb = vec![42u8; 100 * 160 * 3];
         let mut refs_4 = vec![(100u32, 160u32, src_rgb.clone())];
-        let (mask_4, overlap_4) = apply_h3_edit_frame(
+        let H3EditFrame { mask: mask_4, patches: overlap_4, .. } = apply_h3_edit_frame(
             Some(headlock_frame),
             &mut refs_4,
             256,
@@ -1113,7 +1106,7 @@ mod tests {
         assert!(is_pure_outpaint(Some(headlock_frame), "", 1));
 
         let mut refs_1 = vec![(100u32, 160u32, src_rgb)];
-        let (mask_1, overlap_1) = apply_h3_edit_frame(
+        let H3EditFrame { mask: mask_1, patches: overlap_1, .. } = apply_h3_edit_frame(
             Some(pure_outpaint_frame),
             &mut refs_1,
             256,

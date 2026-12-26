@@ -78,6 +78,16 @@ pub(crate) async fn open_staged_references(
     Ok(images)
 }
 
+/// What [`apply_h3_edit_frame`] made of a picture that is extended.
+#[derive(Default)]
+pub(crate) struct H3EditFrame {
+    pub(crate) mask: Option<Vec<u8>>,
+    /// The canvas' patches that the source fills.
+    pub(crate) patches: Option<(u32, u32, u32, u32)>,
+    /// The part of the source that stays, without any filling.
+    pub(crate) source: Option<(u32, u32, Vec<u8>)>,
+}
+
 pub(crate) fn apply_h3_edit_frame(
     edit_frame: Option<EditFrame>,
     ref_decoded: &mut [(u32, u32, Vec<u8>)],
@@ -86,33 +96,43 @@ pub(crate) fn apply_h3_edit_frame(
     vae_grid: u32,
     fill: OutpaintFill,
     allow_outpaint_padding: bool,
-) -> strassen::Result<(Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
+) -> strassen::Result<H3EditFrame> {
+    let mut framed = H3EditFrame::default();
     let Some(frame) = edit_frame else {
-        return Ok((None, None));
+        return Ok(framed);
     };
-    let (mut mask, mut overlap_tok_rect) = (None, None);
     if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
         && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
     {
-        if frame.has_outpaint() && !allow_outpaint_padding {
-            // Multi-ref or prompt-driven interior edit (`cr-584`): crop cleanly to the source
-            // overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent lock.
-            let (ov_rgb, ov_w, ov_h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &frame)
-                .map_err(strassen::Error::Config)?;
-            (*w0, *h0, *rgb0) = (ov_w, ov_h, ov_rgb);
-            return Ok((None, None));
+        if frame.has_outpaint() {
+            let (rgb, w, h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &frame).map_err(strassen::Error::Config)?;
+            if !allow_outpaint_padding {
+                // Multi-ref or prompt-driven interior edit (`cr-584`): crop cleanly to the source
+                // overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent lock.
+                (*w0, *h0, *rgb0) = (w, h, rgb);
+                return Ok(framed);
+            }
+            framed.source = Some((w, h, rgb));
         }
         let p = prepare_edit_frame_with_options(
             rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
         )
         .map_err(strassen::Error::Config)?;
         if p.mask_gray.is_some() {
-            overlap_tok_rect = overlap_patches(p.overlap_rect, vae_grid);
+            framed.patches = overlap_patches(p.overlap_rect, vae_grid);
         }
-        mask = p.mask_gray;
+        framed.mask = p.mask_gray;
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
     }
-    Ok((mask, overlap_tok_rect))
+    Ok(framed)
+}
+
+/// The pictures that the text encoder looks at: of an extended one the source alone, without what fills its sides.
+pub(crate) fn pictures_to_look_at<'a>(
+    source: Option<&'a (u32, u32, Vec<u8>)>,
+    ref_decoded: &'a [(u32, u32, Vec<u8>)],
+) -> impl Iterator<Item = &'a (u32, u32, Vec<u8>)> {
+    source.into_iter().chain(ref_decoded.iter().skip(source.iter().len()))
 }
 
 pub(crate) fn validate_even_latent_grid(

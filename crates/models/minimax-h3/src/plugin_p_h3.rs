@@ -17,7 +17,7 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, extend_prompt, is_blank_edit_prompt,
     is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
@@ -44,13 +44,13 @@ use crate::p_h3_image::{
     size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
+    H3EditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
     H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome,
     H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
     build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
     decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
     h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    pictures_to_look_at, push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
     unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
@@ -466,8 +466,8 @@ async fn run_ph3_entrypoint<'r>(
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
         let interior_preserve =
             !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
-        let (outpaint_mask, _) = if norm.upscale {
-            (None, None)
+        let H3EditFrame { mask: outpaint_mask, patches, source } = if norm.upscale {
+            H3EditFrame::default()
         } else {
             apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
@@ -494,9 +494,11 @@ async fn run_ph3_entrypoint<'r>(
             ref_vae_resized.push((vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?));
         }
 
+        let patches = patches.filter(|_| ref_vae_resized.first().is_some_and(|r| (r.0, r.1) == (target_width, target_height)));
+
         // 2. Encode Qwen3-VL-4B [12, 18, 24, 30] + FinalNorm -> GPU FP32 `TextConnector` -> `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in &ref_decoded {
+        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| patches.is_some()), &ref_decoded) {
             let (vw, vh) = if w >= PH3_IMAGE_GRID && h >= PH3_IMAGE_GRID {
                 size_at_area(w, h, PH3_IMAGE_VISION_PIXELS).map_err(|e| invalid_op("size_at_area", e))?
             } else {
@@ -505,8 +507,10 @@ async fn run_ph3_entrypoint<'r>(
             let resized = cover_crop_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
         }
-        let formatted_prompt =
-            format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), norm.has_edit_target || norm.upscale);
+        let extend = (interior_preserve && is_blank_edit_prompt(&norm.prompt)).then(|| extend_prompt("<Picture 1>"));
+        let formatted_prompt = format_ph3_preformatted_prompt(
+            extend.as_ref().unwrap_or(&norm.prompt), media_items.len(), norm.has_edit_target || norm.upscale,
+        );
         let (hidden, seq_len, text_tags) = encode_qwen3_vl_prompt(
             req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
         )
@@ -569,7 +573,7 @@ async fn run_ph3_entrypoint<'r>(
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
             norm.upscale || interior_preserve,
-            None,
+            patches,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if packed_latents.spatial_stats.refs_compressed > 0 {
