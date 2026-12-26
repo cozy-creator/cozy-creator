@@ -1377,18 +1377,13 @@ pub trait RequestHost {
     fn supports_device_argmax(&self) -> bool {
         false
     }
-    fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
+    /// Whether nobody else holds the handle's tensor, or [`Self::write_behind`] let its chat write there.
+    fn is_handle_own(&self, _handle_id: u64) -> bool {
         false
     }
-    /// Lets the handle's chat write the rows of the tokens from `from` on where they are, if that changes nothing that anyone
-    /// else reads: saved chats have those before. False if it needs a copy.
-    fn write_behind(&mut self, _handle_id: u64, _from: usize) -> bool {
-        false
-    }
-    /// Whether [`Self::write_behind`] let it.
-    fn writes_behind(&self, _handle_id: u64) -> bool {
-        false
-    }
+    /// Asks to write the rows of the tokens from `from` on where they are, though saved chats have those before. Not if they
+    /// have left the card: they're copied there instead.
+    fn write_behind(&mut self, _handle_id: u64, _from: usize) {}
     /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
     fn is_only_handle(&self, _handle_id: u64) -> bool {
         false
@@ -7568,24 +7563,20 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().has_nan_safe_argmax_f32()
     }
 
-    fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {
-        let Some(dev_id) = self.handles.get(&handle_id) else {
-            return false;
-        };
-        self.session
-            .tensor_store()
-            .refcount(dev_id)
-            .is_ok_and(|rc| rc <= max_refs)
+    fn is_handle_own(&self, handle_id: u64) -> bool {
+        let writer = (self.nonce, handle_id);
+        self.handles.get(&handle_id).is_some_and(|dev| self.session.tensor_store().may_write(dev, writer, None))
     }
 
-    fn write_behind(&mut self, handle_id: u64, from: usize) -> bool {
+    fn write_behind(&mut self, handle_id: u64, from: usize) {
         let writer = (self.nonce, handle_id);
-        self.handles.get(&handle_id).is_some_and(|dev| self.session.backend_mut().write_behind(dev, writer, from))
-    }
-
-    fn writes_behind(&self, handle_id: u64) -> bool {
-        let writer = (self.nonce, handle_id);
-        self.handles.get(&handle_id).is_some_and(|dev| self.session.tensor_store().writes_behind(dev, writer))
+        let Some(dev) = self.handles.get(&handle_id) else { return };
+        let store = self.session.tensor_store();
+        // Asked for every tensor in every step, and mostly the answer is there already.
+        if store.may_write(dev, writer, Some(from)) || !store.writes_behind(dev, writer) && self.is_handle_host_spilled(handle_id) {
+            return;
+        }
+        self.session.backend_mut().write_behind(dev, writer, from);
     }
 
     fn is_only_handle(&self, handle_id: u64) -> bool {

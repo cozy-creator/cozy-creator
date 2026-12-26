@@ -6839,22 +6839,18 @@ fn record_step_with<'r>(
 
 /// Whether the session may write `value` where it is: no fork shares it, and a saved prefix at most the rows before.
 fn is_own(host: &(dyn RequestHost + '_), value: &Tensor<'_>) -> bool {
-    let handle = value.handle_id();
-    value.interest_count() == 1 && (host.is_handle_unaliased(handle, 1) || host.writes_behind(handle))
+    value.interest_count() == 1 && host.is_handle_own(value.handle_id())
 }
 
 /// Asks for the rows of the tokens from `from` on, for each value that saved prefixes have too. The session then writes on
-/// behind theirs. What has left the card is copied there instead.
+/// behind theirs.
 fn write_behind(host: &mut (dyn RequestHost + '_), state: &State<Tensor<'_>>, from: usize) {
     for (keep, value) in state.kept.values() {
-        let handle = value.handle_id();
         if let Keep::Rows { tokens, .. } = *keep
             && value.interest_count() == 1
-            && !host.is_handle_unaliased(handle, 1)
-            && (host.writes_behind(handle) || !host.is_handle_host_spilled(handle))
         {
             // A saved prefix can end within the tokens of a row.
-            host.write_behind(handle, from / tokens * tokens);
+            host.write_behind(value.handle_id(), from / tokens * tokens);
         }
     }
 }
@@ -7241,7 +7237,7 @@ fn keep_step<'r>(
             let mut start = vec![0; k.desc.shape.len()];
             start[axis] = cursor;
             let all = state.kept[&k.key].1.handle_id();
-            let holders = if host.writes_behind(all) { usize::MAX } else { 1 };
+            let holders = if host.is_handle_own(all) { usize::MAX } else { 1 };
             host.write_slice_unpublished(all, next.handle_id(), &start, holders)?;
         } else {
             whole.push((k.key, (k.keep, next)));
