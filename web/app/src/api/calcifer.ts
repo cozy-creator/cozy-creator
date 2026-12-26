@@ -3932,7 +3932,11 @@ export type ToolField = {
 /**
  * Its key in the box's fields.
  */
-field: string, type: FieldType, label: string, required?: boolean, default?: JsonValue | null,
+field: string, type: FieldType, label: string,
+/**
+ * What it's for, in its author's words.
+ */
+description?: string | null, required?: boolean, default?: JsonValue | null,
 /**
  * `| None`: unset is Auto, the tool's choice.
  */
