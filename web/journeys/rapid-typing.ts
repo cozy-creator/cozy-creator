@@ -76,7 +76,7 @@ test("rapid keyboard edits on a video card with Off (Raw) survive focus and save
   }
 })
 
-test("a range a button made on a video's timeline takes the keys, one that's clicked keeps Delete", async ({ page }, info) => {
+test("a part marked on a video's timeline takes the keys, and goes with Remove", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("typing-range", info)
   const scratch = createScratchProject("typing_range")
@@ -84,20 +84,20 @@ test("a range a button made on a video's timeline takes the keys, one that's cli
     runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "clip", "video", "testsrc2=size=832x480:rate=24"))
     await page.goto(`${scratch.url}/nodes/clip`)
     const focus = page.locator('section.focus-viewport[data-focused-asset="clip"]')
-    await focus.getByRole("button", { name: "Timeline", exact: true }).click()
-    await focus.getByRole("button", { name: "+ Edit range" }).click()
-    // Its f was full screen's (cl-1747).
+    const row = await focus.locator(".shots-row").boundingBox()
+    if (!row) throw new Error("The video has no timeline")
+    await page.mouse.move(row.x + 20, row.y + row.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(row.x + row.width - 20, row.y + row.height / 2, { steps: 8 })
+    await page.mouse.up()
+    // An f was full screen's (cl-1747).
     await page.keyboard.type("falling snow")
     await shots.snap(page, "typed")
-    const words = focus.locator('[contenteditable][data-field="video-span"]')
-    await expect(words).toHaveText("falling snow")
+    await expect(focus.locator('[contenteditable][data-field="change"]')).toHaveText("falling snow")
     expect(await page.evaluate(() => document.fullscreenElement === null)).toBe(true)
-    await focus.getByRole("button", { name: "Select source" }).click()
-    const range = focus.getByRole("button", { name: /^Cut 1,/ })
-    await range.click()
-    await page.keyboard.press("Delete")
-    await expect(range).toBeHidden()
-    health.assertClean("after typing in a new range")
+    await focus.getByRole("button", { name: "Remove", exact: true }).click()
+    await expect(focus.getByRole("button", { name: /^What's changed,/ })).toBeHidden()
+    health.assertClean("after typing on a part")
   } finally {
     await page.close()
     scratch.cleanup()
