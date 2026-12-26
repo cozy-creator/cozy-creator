@@ -79,6 +79,15 @@ fn quality_now(tool: &str, after: u64, quality: Option<&Value>) -> Option<Value>
     (after < 4 && plain(tool).starts_with("minimax-h3/") && quality? == "draft").then(|| "fast".into())
 }
 
+/// The same in the project's `defaults`. True where it was renamed.
+fn default_quality_renamed(written: &mut Written, after: u64) -> bool {
+    let defaults = written.head.iter_mut().find(|(key, _)| key == "defaults").filter(|_| after < 4);
+    match defaults.and_then(|(_, kinds)| kinds.get_mut("video")?.get_mut("quality")) {
+        Some(quality) if *quality == "draft" => { *quality = "fast".into(); true }
+        _ => false,
+    }
+}
+
 struct Word {
     step: u64,
     old: &'static str,
@@ -130,12 +139,21 @@ fn plain(tool: &str) -> &str {
 struct Boxes {
     after: Written,
     names: Vec<String>,
+    /// Its `defaults` changed too.
+    defaults: bool,
     warnings: Vec<String>,
+}
+
+impl Boxes {
+    fn changed(&self) -> bool {
+        self.defaults || !self.names.is_empty()
+    }
 }
 
 fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
     let defaults = written.head.iter().find(|(key, _)| key == "defaults").and_then(|(_, value)| value.as_object());
     let (mut after, step) = (written.clone(), written.vocab());
+    let default_quality = default_quality_renamed(&mut after, step);
     let (mut names, mut warnings) = (Vec::new(), Vec::new());
     for held in &mut after.boxes {
         let tool = box_tool(held).to_owned();
@@ -156,15 +174,14 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
             }
             needs_stamp = true;
         }
-        let kind = makes.get(plain(&tool)).map_or("video", String::as_str);
-        let inherited = defaults.and_then(|d| d.get(kind)).and_then(|fields| fields.get("quality"));
-        if let Some(quality) = quality_now(&tool, step, held.get("quality").or(inherited)) {
+        if let Some(quality) = quality_now(&tool, step, held.get("quality")) {
             held.set("quality", quality);
             needs_stamp = true;
         }
+        needs_stamp |= default_quality && held.get("quality").is_none() && makes.get(plain(&tool)).is_some_and(|kind| kind == "video");
         if needs_stamp { names.push(held.name.clone()); }
     }
-    Boxes { after, names, warnings }
+    Boxes { after, names, defaults: default_quality, warnings }
 }
 
 fn migrate_box_word(held: &mut Boxed, tool: &str, word: &Word, inherited: Option<&Map<String, Value>>, said: &mut Vec<String>) {
@@ -307,7 +324,7 @@ fn due(folder: &Folder) -> Result<bool, Error> {
     let step = folder.reading_boxes(Written::vocab)?;
     if step >= CURRENT { return Ok(false); }
     let makes = folder.reading_lock(|lock| lock.makes.clone())?;
-    if folder.reading_boxes(|written| !migrate_boxes(written, &makes).names.is_empty())? { return Ok(true); }
+    if folder.reading_boxes(|written| migrate_boxes(written, &makes).changed())? { return Ok(true); }
     let tools = folder.reading_boxes(box_tools)?;
     if folder.reading_lock(|lock| lock.assets.values().any(|held| {
         let tool = tool_of(&tools, &held.name);

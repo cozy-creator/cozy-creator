@@ -279,7 +279,7 @@ const fn plate_mode_from_edit(edit: H3EditMode) -> PlateMode {
     }
 }
 
-/// A person's `fast` isn't the runtime's: their `fast`, `standard` and `full` are its `Aggressive`, `Fast` and `Quality` (cr-650).
+/// A person's `fast` isn't the runtime's: their `fast`, `standard` and `full` are its `Aggressive`, `Fast` and `Quality`.
 const fn profile_from_quality(quality: H3Quality) -> InferenceProfile {
     match quality {
         H3Quality::Fast => InferenceProfile::Aggressive,
@@ -2165,7 +2165,7 @@ mod tests {
             MinimaxH3PreparedRequest::Standard(req).denoise_geometry(None).sol_steps
         };
         assert_eq!([has_sol(true, 8), has_sol(true, 4), has_sol(false, 10), has_sol(false, 11)], [true, false, false, true]);
-        // `draft` keeps 20 to 65 % of a clip, depending on what moves in it, also if only the profile is pinned.
+        // `fast` keeps 20 to 65 % of a clip, depending on what moves in it, also if only the profile is pinned.
         let pinned = |profile| MinimaxH3PreparedRequest::Standard(req.clone()).denoise_geometry(Some(profile)).sequence_tokens;
         let beside = (laid_out - 12 * clip_rows) as u32;
         assert_eq!(pinned(InferenceProfile::Aggressive), Some((beside + 528, beside + 1716)));
