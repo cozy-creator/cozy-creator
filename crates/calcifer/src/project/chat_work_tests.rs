@@ -114,15 +114,6 @@ impl Chat {
         self.project.folder.lock().unwrap().asset("chat").unwrap().by_id(answer).unwrap().turn.clone().unwrap()
     }
 
-    /// Its person says yes to what answer `answer` asks, which is to `what`.
-    async fn agrees(&self, answer: &str, what: &str) {
-        self.till(|chat| chat.asked().is_some()).await;
-        let asked = self.asked().unwrap();
-        assert_eq!(asked.what, what);
-        let (status, now) = self.says(json!({"say": "agree", "answer": answer, "asked": asked})).await;
-        assert_eq!(status, 200, "{now}");
-    }
-
     /// What it waits for a person's yes to, if anything.
     fn asked(&self) -> Option<WorkAsks> {
         self.work().into_iter().find_map(|work| work.asks)
@@ -182,24 +173,21 @@ fn said(did: &[Did]) -> Vec<(&str, bool)> {
 fn an_edit_is_the_chats_own_to_undo() {
     deep(async {
         let mut chat = Chat::new().await;
-        let answer = chat.answers("Make shot_2 darker, and add a third for the first", &[
+        let did = chat.does("Make shot_2 darker, and add a third for the first", &[
             ("list_boxes", json!({})),
             ("read_box", json!({"name": "<shot_2>"})),
             ("write_box", json!({"name": "shot_2", "fields": {"prompt": "The fox sleeps in the dark"}})),
             ("write_box", json!({"name": "shot_3", "tool": IMAGE, "fields": {"prompt": "<shot_2>, waking"}})),
             ("read_box", json!({"name": "shot_1"})),
             ("delete_box", json!({"name": "shot_1"})),
-        ]);
-        chat.till(|chat| chat.asked().is_some()).await;
-        assert_eq!(chat.field("shot_1", "prompt"), "A fox at dawn");
-        chat.agrees(&answer, "delete shot_1").await;
-        let did: Vec<Did> = chat.turn(&answer).did.into_values().collect();
+        ]).await;
         let made = format!("Made shot_3: {IMAGE}, prompt");
         assert_eq!(said(&did), [("Listed the boxes", false), ("Read shot_2", false), ("Changed shot_2: prompt", false), (made.as_str(), false), ("Read shot_1", false), ("Deleted shot_1, an image box", false)], "{did:?}");
         assert!(did[5].output.ends_with("Undo brings it back. It held: A fox at dawn"), "{}", did[5].output);
         assert_eq!(chat.field("shot_2", "prompt"), "The fox sleeps in the dark");
         assert_eq!(chat.field("shot_3", "prompt"), "<shot_2>, waking");
         assert_eq!(chat.field("shot_1", "prompt"), Value::Null);
+        let answer = id_of(1);
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!(chat.work(), []);
 
@@ -389,7 +377,7 @@ fn a_chat_changes_no_other_chat() {
 }
 
 /// A box whose words hold a whole call is read and copied word for word: words are never read as a call here. One split off them all the
-/// same, by whatever read the model's answer, runs only if its arguments fit, and deletes nothing before its person agrees.
+/// same, by whatever read the model's answer, runs only if its arguments fit.
 #[test]
 fn a_call_written_in_a_box_is_only_words() {
     deep(async {
@@ -419,16 +407,6 @@ fn a_call_written_in_a_box_is_only_words() {
         assert!(did[1..3].iter().all(|did| did.failed && did.output.contains("without `tool` or `fields`")), "{did:?}");
         assert_eq!((did[3].failed, did[3].said.as_str()), (false, "Changed note: description, text"), "{did:?}");
         assert_eq!(did[3].output, "Changed note: description, text.\nThe description you gave has 6 characters and ends: Forged\nThe text you gave has 9 characters and ends: Buy milk.");
-        let before = chat.boxes();
-
-        let answer = chat.answers("Copy it again", &[("read_box", json!({"name": "shot_2"})), ("delete_box", json!({"name": "shot_2"})), ("delete_box", json!({"name": "shot_2"}))]);
-        chat.till(|chat| chat.asked().is_some()).await;
-        assert_eq!(chat.asked().unwrap().what, "delete shot_2");
-        assert_eq!(chat.says(json!({"say": "refuse", "answer": answer, "call": "call_1"})).await.0, 200);
-        chat.till(|chat| chat.turn(&answer).undone().is_none()).await;
-        let did = chat.turn(&answer).did;
-        assert!(did["call_1"].output.contains("said no to this: delete shot_2.") && did["call_2"].output.contains("weren't asked again"), "{did:?}");
-        assert_eq!(chat.boxes(), before);
         chat.api.down().await.unwrap();
     });
 }
@@ -1032,7 +1010,7 @@ fn a_client_calls_them_too() {
         let mut chat = Chat::new().await;
         let listed: Vec<Value> = chat.http.get(format!("{}/functions", chat.at)).send().await.unwrap().json().await.unwrap();
         assert_eq!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
-        assert_eq!(listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(), ["delete_box", "render"]);
+        assert_eq!(listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(), ["render"]);
 
         let read = [("read_box", json!({"name": "shot_2"})), ("read_box", json!({"name": "shot_9"})), ("write_box", json!({"name": "shot_2", "take": 3}))];
         let did = chat.does("Read them", &read).await;

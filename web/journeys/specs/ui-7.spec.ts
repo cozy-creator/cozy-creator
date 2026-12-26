@@ -159,22 +159,14 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     await expect(chat(page).getByRole("button", { name: "Stop" })).toHaveCount(0, { timeout: 300_000 })
     await shots.snap(page, "went_on")
 
-    // 9. It deletes only what it's let.
+    // 9. It deletes what it's asked to, and Undo brings that back with its take.
     await fresh.click()
     await ask(page, "Delete shot_1.")
-    await expect(question(page)).toContainText("It wants to delete shot_1 with 1 take.", { timeout: 300_000 })
-    await shots.snap(page, "asks_to_delete")
-    await question(page).getByRole("button", { name: "Don't" }).click()
-    await done(page)
-    expect(takes("shot_1")).toBe(1)
-    await ask(page, "I've changed my mind: do delete shot_1.")
-    await expect(question(page)).toContainText("It wants to delete shot_1 with 1 take.", { timeout: 300_000 })
-    await question(page).getByRole("button", { name: "Yes" }).click()
-    await expect(did(page).filter({ hasText: "Deleted shot_1" })).toHaveCount(1)
+    await expect(did(page).filter({ hasText: "Deleted shot_1" })).toHaveCount(1, { timeout: 300_000 })
     await done(page)
     expect(runCozy(["get"], proj.projectDir)).not.toContain("shot_1")
     await undo.click()
-    await expect.poll(() => runCozy(["get"], proj.projectDir)).toContain("shot_1")
+    await expect.poll(() => takes("shot_1")).toBe(1)
     await shots.snap(page, "deleted_and_undone")
     health.assertClean("UI-7")
   } finally {
