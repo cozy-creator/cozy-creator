@@ -282,7 +282,7 @@ impl InferableParamSpec {
     }
 }
 
-/// The JSON schema of a rewriter's answer where `specs` are unset: each one's value with the words it was read from or null, and the prompt.
+/// The JSON schema of an answer about `specs`, which are unset: each one's value with the words it was read from, or null.
 pub fn answer_schema(specs: &[InferableParamSpec]) -> Value {
     let settings: Map<String, Value> = specs
         .iter()
@@ -292,14 +292,7 @@ pub fn answer_schema(specs: &[InferableParamSpec]) -> Value {
         })
         .collect();
     let names: Vec<&String> = settings.keys().collect();
-    json!({
-        "type": "object",
-        "properties": {
-            "params": {"type": "object", "required": names, "properties": settings},
-            "prompt": {"type": "string", "minLength": 1},
-        },
-        "required": ["params", "prompt"],
-    })
+    json!({"type": "object", "required": names, "properties": settings})
 }
 
 /// Every setting of `callable` that a rewriter may choose, as its call goes out with `payload`: what a person set in `explicit`, what
