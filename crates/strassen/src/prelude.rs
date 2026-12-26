@@ -212,7 +212,7 @@ pub use crate::author::kv_cache::{
     KvStorageDType, KvTier,
 };
 pub use crate::author::llm::{
-    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
+    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, Draft,
     DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
     GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
     KvRows, KvView, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,

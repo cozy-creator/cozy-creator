@@ -20,7 +20,7 @@ use strassen::author::child::{
     ChildCompleter, ChildDispatcher, ChildEvent, ChildWaitPermit, PendingChild, PermitReleaseGuard,
 };
 use strassen::author::facade::{
-    RequestHost, RequestTransferTotals, SessionRequestHost, with_request,
+    RequestTransferTotals, SessionRequestHost, with_request,
 };
 use strassen::author::pipeline::OperationId;
 use strassen::author::registry::OperationRegistry;
@@ -1895,22 +1895,14 @@ fn forget_llm_prefix_scope_revokes_cached_and_queued_reusable_entries_per_projec
             let _ = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
         });
         assert_eq!(
-            RequestHost::reusable_commit_queue(&host)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .len(),
+            host.reusable_commit_queue_len(),
             1,
             "suspended wait_permit must keep pending commit queued"
         );
 
-        let _ = RequestHost::forget_llm_prefix_scope(&mut host, "alpha");
+        let _ = host.forget_llm_prefix_scope("alpha");
         assert_eq!(
-            RequestHost::reusable_commit_queue(&host)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .len(),
+            host.reusable_commit_queue_len(),
             0,
             "forget_llm_prefix_scope must purge matching queued commits before flush/drop"
         );
@@ -1937,13 +1929,9 @@ fn forget_llm_prefix_scope_revokes_cached_and_queued_reusable_entries_per_projec
             let x = make_f32_tensor(req, vec![2], &[7.0, 8.0]);
             let _ = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
         });
-        let _ = RequestHost::forget_llm_prefix_scope(&mut host, "alpha");
+        let _ = host.forget_llm_prefix_scope("alpha");
         assert_eq!(
-            RequestHost::reusable_commit_queue(&host)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .len(),
+            host.reusable_commit_queue_len(),
             1,
             "forget_llm_prefix_scope(alpha) must preserve sibling project queued commits"
         );

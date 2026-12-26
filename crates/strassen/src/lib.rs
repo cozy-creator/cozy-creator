@@ -45,7 +45,7 @@ pub use author::{
     Bias, Branches, Buckets, Cache, CallForm, CallFormFn, CancelToken, Causal, Chat,
     ChatDialectSpec, ChatRenderFn, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
     ChildDispatcher, ChildGrantBytes, ChildWaitPermit, Children, CompiledForward, ComputeHost,
-    ContractBuilder, ContractWeight, DeltaNet, DetokenizeOpts, Distributed, DistributedPlan,
+    ContractBuilder, ContractWeight, DeltaNet, Distributed, DistributedPlan,
     DistributedRun, Draft, DraftFn, DraftMode, DraftPolicy, EncodedVideoOutput, ExecReceipt,
     FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
     Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
