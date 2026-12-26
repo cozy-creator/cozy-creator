@@ -9,6 +9,8 @@ pub(super) struct FakeMount {
     view: PathBuf,
     mounted: Arc<AtomicBool>,
     busy_unmount: Arc<AtomicBool>,
+    /// Whether it's mounted can't be read.
+    unread: Arc<AtomicBool>,
     forced_end: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
     /// Its unmount waits for this. The view stays, unless `gone_first`: then what served it hasn't ended, which is an error the first time.
@@ -22,6 +24,7 @@ impl MountHandle for FakeMount {
     }
 
     fn is_mounted(&self) -> project_mount::Result<bool> {
+        if self.unread.load(Ordering::Acquire) { return Err(project_mount::Error::Invalid("the mount table can't be read")); }
         Ok(self.mounted.load(Ordering::Acquire))
     }
 
@@ -132,6 +135,7 @@ pub(super) fn hold(api: &Api, root: &FsPath, view: &FsPath, keybag: Keybag, secr
         view: view.to_owned(),
         mounted: Arc::new(AtomicBool::new(true)),
         busy_unmount: Arc::new(AtomicBool::new(false)),
+        unread: Arc::default(),
         forced_end: Arc::new(AtomicBool::new(false)),
         detached: Arc::new(AtomicBool::new(false)),
         held_up: Arc::default(),
@@ -1165,6 +1169,53 @@ async fn a_project_with_a_view_nobody_took_over_is_not_locked() {
         drop(served);
     }
     remove_outsides(&other_home.machines.hubs.home().vault_views().unwrap());
+}
+
+/// The clock gives way to an operation that's going at a project's deadline, however short, and looks again as it ends: the project
+/// locks then, with nothing else going on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_past_its_limit_locks_as_what_the_clock_gave_way_to_ends() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "past-its-limit", "one");
+    clocks_off(&vault.root);
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        (session.idle, session.maximum, session.active_ms) = (1, 0, super::super::now_ms() - 60_000);
+        session.timer = timer(1, 0);
+    }
+    let going = operating_now(&vault.root).unwrap();
+    LOCKING.lock().unwrap().remove(&vault.root);
+    stir();
+    // The clock's look comes to nothing meanwhile.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status(&vault.root).state, "unlocked");
+    drop(going);
+    start_tests::until("locked", || status(&vault.root).state == "locked").await;
+}
+
+/// The clock's one thread looks at every open project. It asks for no other project's folder there, though it can't read this one: a folder
+/// that doesn't answer would keep them all from locking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clock_s_look_at_a_project_asks_for_no_other() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unread", "one");
+    clocks_off(&vault.root);
+    let _open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+    // Its folder is gone: whoever looks through the known projects lets go of it, as opening one does.
+    let store = api.calcifer.store();
+    let known = || store.known_project("elsewhere").unwrap().is_some();
+    store.project_opened("elsewhere", "elsewhere", &temp.path().join("gone"), None, None).unwrap();
+    vault.mount.unread.store(true, Ordering::Release);
+    assert!(known());
+    assert_eq!(working(&api, &vault.root).map(|work| work.why), Some("a journal it cannot read"));
+    assert!(known());
+    vault.mount.unread.store(false, Ordering::Release);
+    assert_eq!(working(&api, &vault.root).map(|work| work.why), None);
 }
 
 /// A lock past its deadline too: its session goes before its view does.

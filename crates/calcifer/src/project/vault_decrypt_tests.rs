@@ -2361,9 +2361,12 @@ async fn a_readable_copy_goes_in_past_its_project_s_limits() {
     assert!(told.load(Ordering::Acquire) && !project.aside().exists());
 
     LOCKING.lock().unwrap().remove(&project.root);
-    look(&project.api, &tokio::runtime::Handle::current(), project.root.clone());
-    let session = session.lock().unwrap();
-    assert!(session.timer.held() == Hold::Nothing && session.active_ms > long_ago + 60_000);
+    // The clock may be looking itself just then: this look does nothing until that one is done.
+    start_tests::until("its idle time begins again", || {
+        look(&project.api, &tokio::runtime::Handle::current(), project.root.clone());
+        let session = session.lock().unwrap();
+        session.timer.held() == Hold::Nothing && session.active_ms > long_ago + 60_000
+    }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

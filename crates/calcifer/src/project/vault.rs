@@ -1208,12 +1208,14 @@ fn operating(root: &FsPath) -> Operating {
     }
 }
 
-/// [`operating`] now or not at all: what goes on without the operation while one is going (the clock's look, a recovery in a view).
-fn operating_now(root: &FsPath) -> Option<Operating> {
+/// [`operating`] now or not at all: what goes on without the operation while one is going, as a recovery in a view.
+fn operating_now(root: &FsPath) -> Option<Operating> { operating_if_free(root, true) }
+
+fn operating_if_free(root: &FsPath, wakes: bool) -> Option<Operating> {
     let key = guarded(root);
     let lock = operation(&key);
     if !lock.try_lock() { return None; }
-    Operating::of(root, key, lock, false)
+    Operating::of(root, key, lock, wakes)
 }
 
 /// Who holds a project's gate or asks for it: its tokio task (inside `block_in_place` and `spawn_blocking` too), else its thread (the
@@ -3264,7 +3266,7 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
     // Its lock is going on a task of its own, which wakes the clock as it ends.
     if LOCKING.lock().expect("vault locks").contains(&root) { return None; }
     // An operation is going: its end wakes the clock (`Operating`).
-    let Some(operation) = operating_now(&root) else { say(&root, "operation", || "its clocks wait for a vault operation".into()); return None; };
+    let Some(operation) = operating_if_free(&root, false) else { say(&root, "operation", || "its clocks wait for a vault operation".into()); return None; };
     // Its folder gone: it ends now, not at its deadline (cl-1124).
     if end_if_gone(api, &root) { return None; }
     let work = working(api, &root);
@@ -3976,7 +3978,7 @@ fn at_work(api: &Arc<Api>, root: &FsPath) -> Option<Work> {
     if project.moving.try_lock().is_err() || project.cutting.try_lock().is_err() { return going("a move or cut", true); }
     // Now or not at all: the clock's one thread looks at every vault. A storage change's end wakes it.
     let Some(inspection) = inspection_now(root) else { return going("a storage change", true) };
-    let Ok(store) = api.projects.inspection_store(api, &project.id, &inspection) else { return going("a journal it cannot read", false) };
+    let Ok(store) = super::Projects::inspection_of(api, project.clone(), &inspection) else { return going("a journal it cannot read", false) };
     // The inspection authority can read already-accepted work even if an idle
     // deadline just expired. Public viewing admission is deliberately stricter.
     let (Ok(sent), Ok(here), Ok(unstarted)) = (store.unsettled(), store.unsettled_here(), store.unsettled_unstarted()) else {
