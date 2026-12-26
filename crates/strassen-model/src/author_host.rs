@@ -2693,12 +2693,6 @@ mod tests {
             .run_request_with(&mut env, 1, &img, |req, img| {
                 Box::pin(async move {
                     assert!(!req.preview_available());
-                    req.offer_preview(&(), |_ops, ()| {
-                        Err(AuthorError::InvalidOp {
-                            op: "should_not_run".into(),
-                            detail: "offer_preview ran when preview_available == false".into(),
-                        })
-                    })?;
                     let err = req.preview(img).unwrap_err();
                     Ok(matches!(err, AuthorError::Unsupported { .. }))
                 })

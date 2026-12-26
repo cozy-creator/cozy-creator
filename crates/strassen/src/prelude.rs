@@ -214,11 +214,9 @@ pub use crate::author::kv_cache::{
 };
 pub use crate::author::llm::{Media, Tokens};
 pub use crate::author::media::{
-    AlphaMode, Artifact, Audio, AudioSpec, Bounded, CallId, Canvas, EncodedVideoOutput, Enhance,
-    ErrorInfo, HostImage, HostMedia, HostPixelFormat, Image, ImageChannels, ImageCodec,
-    ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps,
-    SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader,
-    VideoSpec, VideoWriter,
+    Artifact, Audio, Bounded, EncodedVideoOutput, HostImage, HostMedia, HostPixelFormat, Image,
+    ImageChannels, ImageCodec, ImageEncode, Images, PixelRange, RationalFps, SidecarArtifactSpec,
+    Video, VideoSpec,
 };
 pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{

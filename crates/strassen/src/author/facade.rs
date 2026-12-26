@@ -43,9 +43,8 @@ use crate::author::llm::{
     execute_encode_text, render_chat_template, start_generate,
 };
 use crate::author::media::{
-    Artifact, ArtifactStore, Audio, AudioSpec, EncodedVideoOutput, HostImage, HostMedia,
-    ImageEncode, PixelSpec, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video,
-    VideoReader, VideoSpec, VideoWriter, host_tensor_to_image,
+    Artifact, ArtifactStore, EncodedVideoOutput, HostImage, HostMedia, ImageEncode,
+    SidecarArtifactSpec, Video, host_tensor_to_image,
 };
 use crate::author::multi_stream::{MultiStreamSampler, apply_stream_euler_update_op};
 use crate::author::needs::{AdapterSet, SlotConfig, TokenizeOpts};
@@ -82,9 +81,9 @@ use crate::yield_gate::StepYieldGate;
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
-/// Interior-mutable request-scoped host handle shared between [`Request<'r>`], [`VideoWriter<'r>`],
-/// and [`VideoReader<'r>`] so streaming media handles can read back / import frames without
-/// holding a Rust `&mut Request<'r>` borrow (`review-5400-delta` A13).
+/// Interior-mutable request-scoped host handle shared between [`Request<'r>`], [`KvCache<'r>`],
+/// and [`Generating<'r>`] so request-branded handles can interact with the host without holding a
+/// Rust `&mut Request<'r>` borrow.
 pub(crate) type SharedHost<'r> = Rc<RefCell<&'r mut (dyn RequestHost + 'r)>>;
 
 /// Process-global monotonic nonce stamped onto every [`Request<'r>`] and its owned handles so
@@ -103,7 +102,7 @@ pub type Steps = u32;
 pub type EntrypointDescriptor = OperationDescriptor;
 
 // Re-export key facade-owned value types for callers importing via `strassen::author::facade`.
-pub use crate::author::media::{Canvas, Image, Prompt};
+pub use crate::author::media::Image;
 
 /// Request-wide host transfer accounting across imports, readbacks, scalar/noise uploads, and
 /// graph executions (`cr-444` Spec #4). No transfer between graphs can hide from receipts.
@@ -2956,84 +2955,6 @@ impl<'r> Request<'r> {
         h.emit_preview(artifact)
     }
 
-    /// Offer a lightweight preview recording paced by the host (`API-REVISION.md` A11).
-    /// Performs zero recording, GPU compute, or readback when [`Self::preview_available`] is false.
-    pub fn offer_preview<S, F>(&mut self, src: &S, f: F) -> AuthorResult<()>
-    where
-        S: Bindings<'r>,
-        F: for<'g> FnOnce(&Ops<'g>, S::Values<'g>) -> AuthorResult<Value<'g>>,
-    {
-        self.check_cancelled()?;
-        {
-            let mut h = self.host.borrow_mut();
-            h.reclaim_dropped_handles();
-            if !h.preview_available() {
-                return Ok(());
-            }
-        }
-        let bound = self.collect_bound_inputs("Request::offer_preview", src)?;
-        let names: Vec<String> = (0..bound.len()).map(|i| format!("in_{i}")).collect();
-        let descs: Vec<(&str, TensorDesc)> = names
-            .iter()
-            .zip(&bound)
-            .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
-            .collect();
-        let dynamic_sink = Rc::new(RefCell::new(BTreeMap::<ValId, ResolvedDynamicInput>::new()));
-        let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
-        let graph = {
-            let h = self.host.borrow();
-            Ops::record_with_slot(
-                h.default_weight_slot(),
-                &descs,
-                h.weight_resolver(),
-                |ops, vals| {
-                    let mut ctx = BindContext::new(
-                        vals,
-                        Some(ops.input_recorder()),
-                        Some(Rc::clone(&dynamic_sink)),
-                    );
-                    let bound_vals = src.bind_values(&mut ctx);
-                    let out = f(ops, bound_vals)?;
-                    *auto_i64.borrow_mut() = ops.input_recorder().auto_i64_inputs();
-                    Ok(out)
-                },
-            )?
-        };
-        let resolved_dynamic = collect_ordered_dynamic_inputs(
-            "Request::offer_preview",
-            &graph,
-            descs.len(),
-            &dynamic_sink.borrow(),
-            &auto_i64.borrow(),
-        )?;
-        let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
-        self.materialize_dynamic_inputs(&resolved_dynamic, &mut handles, &mut ephemeral)?;
-        let outs_res = self.host.borrow_mut().run_graph_handles(&graph, &handles);
-        self.release_ephemeral(&ephemeral);
-        let outs = outs_res?;
-        let first = outs
-            .into_iter()
-            .next()
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::offer_preview".into(),
-                detail: "preview recording produced zero outputs".into(),
-            })?;
-        let host_tensor = {
-            let mut h = self.host.borrow_mut();
-            let rb = h.readback_handle(first.0);
-            h.release_handle(first.0);
-            rb?
-        };
-        let enc = ImageEncode::webp();
-        let host_img = host_tensor_to_image(&host_tensor, &enc)?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let preview_img = {
-            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-            store.register_host_image(host_img, &enc)?
-        };
-        self.host.borrow_mut().emit_preview(&preview_img)
-    }
-
     /// Generate a deterministic logical noise tensor using the package-declared generator,
     /// shape, dtype, key, and optional axis draw order (`API-REVISION.md` A4, `cr-444` Spec #2).
     pub fn noise(&mut self, spec: &NoiseSpec) -> AuthorResult<Tensor<'r>> {
@@ -3445,25 +3366,6 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
-    /// Import an immutable [`Image`] handle directly into a device [`Tensor<'r>`] obeying `px`
-    /// (`API-REVISION.md` A11).
-    pub fn import_image(&mut self, image: &Image, px: &PixelSpec) -> Pending<'r, Tensor<'r>> {
-        let res = (|| {
-            self.check_cancelled()?;
-            self.host.borrow_mut().reclaim_dropped_handles();
-            let host_img = {
-                let store_arc = self.host.borrow().artifact_store()?;
-                let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-                store.resolve_image(image)?
-            };
-            let host_tensor = host_img.to_host_tensor(px)?;
-            let lin = lineage_for_host_tensor("import_image", &host_tensor, None);
-            let rec = self.host.borrow_mut().import_host_tensor(host_tensor)?;
-            Ok(self.wrap_tensor(rec, Some(lin)))
-        })();
-        Pending::ready(res)
-    }
-
     /// Stage a pixel device [`Tensor<'r>`] as an immutable [`Image`] artifact handle
     /// (`API-REVISION.md` A11).
     pub fn image(&mut self, pixels: &Tensor<'r>, enc: &ImageEncode) -> Pending<'r, Image> {
@@ -3506,136 +3408,6 @@ impl<'r> Request<'r> {
         let store_arc = self.host.borrow().artifact_store()?;
         let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
         store.register_raw_image(host_image)
-    }
-
-    /// Open a [`Video`] artifact handle into a windowed [`VideoReader<'r>`]
-    /// (`API-REVISION.md` A11, `review-5400-delta` A13).
-    pub fn open_video(&mut self, video: &Video) -> Pending<'r, VideoReader<'r>> {
-        let res = (|| {
-            self.check_cancelled()?;
-            let store_arc = self.host.borrow().artifact_store()?;
-            let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let (info, spool, audio, host_budget) = store.resolve_video(video)?;
-            Ok(VideoReader::new(
-                self.request_nonce,
-                info,
-                spool,
-                audio,
-                host_budget,
-                Some(Rc::clone(&self.host)),
-            ))
-        })();
-        Pending::ready(res)
-    }
-
-    /// Create a streaming [`VideoWriter<'r>`] backed by the host artifact store and charged
-    /// against `varena::PinnedHostBudget` (`API-REVISION.md` A11, `review-5400-delta` A13).
-    pub fn video_writer(&mut self, spec: &VideoSpec) -> AuthorResult<VideoWriter<'r>> {
-        self.check_cancelled()?;
-        if spec.width == 0 || spec.height == 0 || spec.fps.num == 0 || spec.fps.den == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "Request::video_writer".into(),
-                detail: format!(
-                    "invalid VideoSpec {:?} ({}x{})",
-                    spec.fps, spec.width, spec.height
-                ),
-            });
-        }
-        let store = self.host.borrow().artifact_store()?;
-        VideoWriter::new(
-            self.request_nonce,
-            spec.clone(),
-            store,
-            Some(Rc::clone(&self.host)),
-        )
-    }
-
-    /// Append a device frame tensor to a [`VideoWriter<'r>`] (delegating cleanly to
-    /// [`VideoWriter::append`]) (`API-REVISION.md` A11, `review-5400-delta` A13).
-    pub fn video_append(
-        &mut self,
-        writer: &mut VideoWriter<'r>,
-        frame: &Tensor<'r>,
-    ) -> AuthorResult<()> {
-        self.check_cancelled()?;
-        self.check_tensor("Request::video_append", frame)?;
-        if writer.request_nonce() != self.request_nonce {
-            return Err(AuthorError::InvalidOp {
-                op: "Request::video_append".into(),
-                detail: "VideoWriter belongs to a different request".into(),
-            });
-        }
-        writer.append(frame)
-    }
-
-    /// Stage a waveform [`Tensor<'r>`] as an immutable [`Audio`] artifact handle (`API-REVISION.md` A11).
-    pub fn audio(&mut self, wave: &Tensor<'r>, spec: &AudioSpec) -> Pending<'r, Audio> {
-        let res = (|| {
-            self.check_cancelled()?;
-            self.check_tensor("Request::audio", wave)?;
-            let host_wave = {
-                let mut h = self.host.borrow_mut();
-                h.reclaim_dropped_handles();
-                h.readback_handle(wave.handle_id)?
-            };
-            let store_arc = self.host.borrow().artifact_store()?;
-            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-            store.register_audio(spec, host_wave)
-        })();
-        Pending::ready(res)
-    }
-
-    /// Stage UTF-8 text as an immutable [`Text`] artifact handle (`API-REVISION.md` A11).
-    pub fn text(&mut self, content: String) -> AuthorResult<Text> {
-        self.check_cancelled()?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.register_text(content)
-    }
-
-    /// Explicitly export a request [`Tensor<'r>`] into an immutable [`TensorArtifact`] tagged with
-    /// a package-declared [`TensorSpace`] (`API-REVISION.md` A11, design §4).
-    pub fn export(
-        &mut self,
-        tensor: &Tensor<'r>,
-        space: &'static TensorSpace,
-    ) -> Pending<'r, TensorArtifact> {
-        let res = (|| {
-            self.check_cancelled()?;
-            self.check_tensor("Request::export", tensor)?;
-            space.validate_desc("Request::export", tensor.desc())?;
-            let host_tensor = {
-                let mut h = self.host.borrow_mut();
-                h.reclaim_dropped_handles();
-                h.readback_handle(tensor.handle_id)?
-            };
-            let store_arc = self.host.borrow().artifact_store()?;
-            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-            store.register_tensor(space, host_tensor)
-        })();
-        Pending::ready(res)
-    }
-
-    /// Explicitly import a [`TensorArtifact`] back into a request [`Tensor<'r>`], validating exact
-    /// [`TensorSpace`] tag, dtype, and rank (`API-REVISION.md` A11, design §4).
-    pub fn import_artifact(
-        &mut self,
-        artifact: &TensorArtifact,
-        space: &'static TensorSpace,
-    ) -> Pending<'r, Tensor<'r>> {
-        let res = (|| {
-            self.check_cancelled()?;
-            self.host.borrow_mut().reclaim_dropped_handles();
-            let host_tensor = {
-                let store_arc = self.host.borrow().artifact_store()?;
-                let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-                store.resolve_tensor(artifact, space)?
-            };
-            let lin = lineage_for_host_tensor("import_artifact", &host_tensor, None);
-            let rec = self.host.borrow_mut().import_host_tensor(host_tensor)?;
-            Ok(self.wrap_tensor(rec, Some(lin)))
-        })();
-        Pending::ready(res)
     }
 
     /// Record synchronously and eagerly submit a single-output device computation
@@ -6396,23 +6168,6 @@ impl<'a> SessionRequestHost<'a> {
         // Wrap in `SharedChildWaitPermit` so concurrent `join(c1, c2)` shares ONE underlying
         // release/reacquire cycle instead of failing with "already suspended" (`review-5400-delta` A2).
         self.wait_permit = Some(Arc::new(SharedChildWaitPermit::new(permit)));
-        self
-    }
-
-    /// Override the `varena::PinnedHostBudget` enforced on streaming video writes/reads in this
-    /// host's [`ArtifactStore`] (`review-5400-delta` A13).
-    pub fn with_host_budget(self, budget: Arc<varena::PinnedHostBudget>) -> Self {
-        if let Ok(mut store) = self.lane.artifacts.lock() {
-            store.set_host_budget(budget);
-        }
-        self
-    }
-
-    /// Override the streaming video chunk flush threshold (bytes) on this host's [`ArtifactStore`].
-    pub fn with_video_chunk_bytes(self, chunk_bytes: usize) -> Self {
-        if let Ok(mut store) = self.lane.artifacts.lock() {
-            store.set_video_chunk_bytes(chunk_bytes);
-        }
         self
     }
 
