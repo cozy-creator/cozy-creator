@@ -944,6 +944,100 @@ mod tests {
     }
 
     #[test]
+    fn compile_project_prompt_populates_canvas_expansion_on_outpaint_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        std::fs::create_dir_all(dir.path().join(folder::FILES)).unwrap();
+        let sha = format!("sha256:{}", "a".repeat(64));
+        let rel = format!("{}/{}.png", folder::FILES, "a".repeat(64));
+        std::fs::write(dir.path().join(&rel), b"png").unwrap();
+        let mut lock = Lock::default();
+        lock.files.insert(
+            sha.clone(),
+            File { sha256: sha.clone(), path: rel, here: true, ..Default::default() },
+        );
+        lock.asset_mut("Base", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".into(), sha)]),
+            ..Default::default()
+        });
+
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+
+        let compile_proj = |edit_frame: Option<Value>| {
+            let mut shot_fields = vec![
+                ("node_kind".into(), json!("image")),
+                ("tool".into(), json!("qwen-image-2/image")),
+                ("prompt".into(), json!("Edit <edit:Base> into a sunlit courtyard")),
+            ];
+            if let Some(ef) = edit_frame {
+                shot_fields.push(("edit_frame".into(), ef));
+            }
+            let written = Written {
+                head: vec![],
+                boxes: vec![
+                    Boxed {
+                        id: "base".into(),
+                        name: "Base".into(),
+                        fields: vec![("node_kind".into(), json!("image"))],
+                        at: None,
+                    },
+                    Boxed { id: "shot".into(), name: "Shot".into(), fields: shot_fields, at: None },
+                ],
+            };
+            let doc = Doc::of(&folder, &written, &lock).unwrap();
+            let stand = doc.stand(&lock);
+            let fields = doc.inputs_of(1);
+            let call = binder::Call {
+                name: "Shot",
+                tool: "qwen-image-2/image",
+                package: qwen2.package,
+                title: qwen2.spec.title,
+                callable: qwen2_call,
+                fields: &fields,
+                reserved: &[],
+                doc: &doc,
+                own: Some(1),
+                lock: &lock,
+                stand: &stand,
+                gone: &BTreeSet::new(),
+                pickup: None,
+                inline: &[],
+                enhanced: None,
+            };
+            compile_project_prompt(&call).unwrap().unwrap()
+        };
+
+        assert_eq!(
+            compile_proj(Some(json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0})))
+                .canvas_expansion
+                .as_deref(),
+            Some("expanded outward (left +50%, right +50%; interior freely editable)")
+        );
+        assert_eq!(
+            compile_proj(Some(json!({"x": -0.25, "y": -0.15, "w": 1.5, "h": 1.3, "preserve_interior": true})))
+                .canvas_expansion
+                .as_deref(),
+            Some("expanded outward (left +25%, right +25%, top +15%, bottom +15%; interior preserved)")
+        );
+        assert_eq!(
+            compile_proj(Some(json!({"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}))).canvas_expansion,
+            None
+        );
+        assert_eq!(
+            compile_proj(Some(json!({"x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8}))).canvas_expansion,
+            None
+        );
+        assert_eq!(compile_proj(None).canvas_expansion, None);
+    }
+
+    #[test]
     fn collect_rewrite_context_resolves_descriptions_roles_and_images() {
         let dir = tempfile::tempdir().unwrap();
         let files_dir = dir.path().join(folder::FILES);

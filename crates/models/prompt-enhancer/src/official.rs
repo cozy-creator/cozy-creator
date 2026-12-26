@@ -356,6 +356,7 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: Some("16:9".into()),
+            canvas_expansion: None,
         }
     }
 

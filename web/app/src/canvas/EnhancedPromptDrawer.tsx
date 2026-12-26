@@ -2,12 +2,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
+import { isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 
 const IDLE_ENHANCE_MS = 1800
 
-interface EnhancedEntry {
+export interface EnhancedEntry {
   prompt?: string | null
   negative_prompt?: string | null
   active?: boolean
@@ -22,6 +23,85 @@ interface EnhancedEntry {
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
   return raw as Record<string, EnhancedEntry>
+}
+
+function modelRefOf(entry: unknown): string | null {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim()
+    return trimmed ? trimmed : null
+  }
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const ref = (entry as Record<string, unknown>).ref
+    if (typeof ref === "string") {
+      const trimmed = ref.trim()
+      return trimmed ? trimmed : null
+    }
+  }
+  return null
+}
+
+function primaryModelRefOf(models: unknown): string | null {
+  const direct = modelRefOf(models)
+  if (direct) return direct
+  if (!models || typeof models !== "object" || Array.isArray(models)) return null
+  const entries = Object.entries(models as Record<string, unknown>)
+    .map(([slot, entry]) => ({ slot, ref: modelRefOf(entry) }))
+    .filter((item): item is { slot: string; ref: string } => item.ref !== null)
+    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
+  for (const preferred of PRIMARY_MODEL_SLOTS) {
+    const found = entries.find((item) => slotLeaf(item.slot).toLowerCase() === preferred)
+    if (found) return found.ref
+  }
+  return entries.find((item) => !isAuxiliaryModelSlot(item.slot))?.ref ?? null
+}
+
+function stripKeyPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
+  if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
+  return trimmed
+}
+
+/** Deterministic per-model key matching Rust `crates/calcifer/src/project/format.rs::model_key`. */
+export function activeEnhancedModelKey(tool: string | null | undefined, models: unknown): string | null {
+  if (!tool) return null
+  const plain = stripKeyPrefix(stripRelease(tool))
+  if (!plain) return null
+  const rawModel = primaryModelRefOf(models)
+  if (rawModel) {
+    const slug = stripRelease(rawModel)
+    if (slug) return `${plain}@${slug}`
+  }
+  return plain
+}
+
+function lookupEnhancedForModelKey(
+  enhancedMap: Record<string, EnhancedEntry>,
+  modelKey: string | null,
+): EnhancedEntry | undefined {
+  if (!modelKey) return undefined
+  if (Object.prototype.hasOwnProperty.call(enhancedMap, modelKey)) {
+    return enhancedMap[modelKey]
+  }
+  const match = Object.entries(enhancedMap).find(([k]) => stripKeyPrefix(k) === modelKey)
+  return match?.[1]
+}
+
+/**
+ * Selects ONLY the active model's enhanced entry (never leaking an entry written for a different
+ * model such as `minimax-h3-image` after switching the card to `qwen-image-2`, `cl-1740`).
+ */
+export function selectActiveEnhancedEntry(
+  enhancedMap: Record<string, EnhancedEntry>,
+  modelKey: string | null,
+  basis: string | null | undefined,
+  enhancerMode: string,
+): EnhancedEntry | undefined {
+  if (!modelKey || !basis || enhancerMode === "off") return undefined
+  const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
+  if (!held || held.active === false) return undefined
+  if (held.basis !== basis || held.rewriter !== enhancerMode) return undefined
+  return held
 }
 
 /** Matches `api::canonical_prompt::is_valid_custom_target` (`<org>/<pkg>/<fn>[@rel]`). */
@@ -78,14 +158,17 @@ export function EnhancedPromptDrawer({
           : setting
   const off = enhancerMode === "off"
   const tool = view.asset?.tool ?? null
-  const models = JSON.stringify(store.valueOf(name, "models") ?? null)
+  const rawModels = store.valueOf(name, "models") ?? null
+  const models = JSON.stringify(rawModels)
   const basis = view.asset?.basis
   const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
-  // Only one written from what the box says now, by the rewriter it asks for, is sent.
-  const entry = off || !basis ? undefined : Object.values(enhancedMap).find((held) => held.basis === basis && held.rewriter === enhancerMode)
+  const activeModelKey = useMemo(() => activeEnhancedModelKey(tool, rawModels), [tool, models])
+  // Only the active model's rewrite written from what the box says now, by the rewriter it asks for, is sent.
+  const activeRaw = lookupEnhancedForModelKey(enhancedMap, activeModelKey)
+  const entry = selectActiveEnhancedEntry(enhancedMap, activeModelKey, basis, enhancerMode)
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
-  const outdated = !rewrite && Object.values(enhancedMap).some((held) => held.prompt)
+  const outdated = !rewrite && Boolean(activeRaw?.prompt)
 
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -94,6 +177,7 @@ export function EnhancedPromptDrawer({
   const abortRef = useRef<AbortController | null>(null)
   const lastRequestedRef = useRef<string>("")
   const prevBlurRef = useRef(blurTick)
+  const prevToolRef = useRef<string | null>(tool)
 
   useEffect(() => {
     return () => {
@@ -107,7 +191,7 @@ export function EnhancedPromptDrawer({
       const projectId = store.projectId
       const trimmed = prompt.trim()
       if (!projectId || !tool || !trimmed || enhancerMode === "off" || waits) return
-      const reqKey = `${projectId}|${name}|${models}|${enhancerMode}|${trimmed}`
+      const reqKey = `${projectId}|${name}|${tool}|${models}|${enhancerMode}|${trimmed}`
       if (!opts.force && reqKey === lastRequestedRef.current) return
       lastRequestedRef.current = reqKey
 
@@ -157,6 +241,14 @@ export function EnhancedPromptDrawer({
     }, IDLE_ENHANCE_MS)
     return () => window.clearTimeout(timer)
   }, [prompt, enhancerMode, waits, models, store.projectId, tool, triggerEnhance])
+
+  // Speculative pre-enhance immediately when switching tools on an existing prompt (`cl-1740`).
+  useEffect(() => {
+    if (tool === prevToolRef.current) return
+    prevToolRef.current = tool
+    if (enhancerMode === "off" || waits || !prompt.trim() || !store.projectId || !tool) return
+    void triggerEnhance({ speculative: true, force: false })
+  }, [tool, enhancerMode, waits, prompt, store.projectId, triggerEnhance])
 
   // Speculative pre-enhance immediately on prompt box exit (blur).
   useEffect(() => {

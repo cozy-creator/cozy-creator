@@ -203,6 +203,10 @@ pub struct CanonicalPrompt {
     /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    /// Optional description of outward `edit_frame` canvas expansion (outpaint margins and
+    /// interior preservation policy) when `edit_frame.has_outpaint()` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_expansion: Option<String>,
 }
 
 impl CanonicalPrompt {
@@ -370,6 +374,7 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            canvas_expansion: None,
         }
     }
 
@@ -466,6 +471,14 @@ mod tests {
         assert_ne!(
             k0,
             base.cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, &guide_b)
+        );
+
+        let mut with_expansion = base.clone();
+        with_expansion.canvas_expansion =
+            Some("expanded outward (left +25%, right +25%; interior freely editable)".into());
+        assert_ne!(
+            k0,
+            with_expansion.cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, &guide_a)
         );
     }
 

@@ -378,6 +378,7 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            canvas_expansion: None,
         }
     }
 
@@ -395,15 +396,16 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: None,
+            canvas_expansion: None,
         }
     }
 
     #[test]
     fn validator_strips_think_and_accepts_clean_enhanced_prompt() {
         let canonical = sample_edit_prompt();
-        let raw = "<think>Bind Picture 1 as base edit scene.</think>\n\n\
-            The photo in <Picture 1> is <Subject 1>. The woman in <Picture 2> is <Subject 2>. \
-            The man in <Picture 3> is <Subject 3>.";
+        let raw = "<think>Keep Picture 1 as base edit scene.</think>\n\n\
+            <Picture 1> shows the base scene being edited. The woman in <Picture 2> is <Subject 1>. \
+            The man in <Picture 3> is <Subject 2>.";
         let out = validate_enhanced_output(&canonical, raw).expect("valid enhanced prompt");
         assert!(!out.contains("<think>"));
         assert!(out.contains("<Picture 1>"));
@@ -466,6 +468,7 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: None,
+            canvas_expansion: None,
         };
         assert_eq!(
             validate_enhanced_output(&canonical, "Keep image 10 steady using image 2."),
@@ -495,6 +498,7 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: Some("1:1".into()),
+            canvas_expansion: None,
         };
 
         let tool_leak = "<tool_call>// Text-to-Image\n<function=think>plan</function></tool_call>\nA red fox standing in fresh snow.";

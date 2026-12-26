@@ -1424,7 +1424,20 @@ impl Binder<'_> {
 
     /// An omitted integer `seed` comes from the idempotency key, so a retried key rebuilds the
     /// same payload. An `int | None` seed is the package's to choose.
+    ///
+    /// Built-in `prompt-enhancer/*` omits `seed` by default so normal/speculative calls stay
+    /// deterministic (`seed: 0`) and hit Engine's LLM memoization cache, while explicit `seed`
+    /// overrides (e.g. Refresh `force: true`) pass through untouched (`cl-1740`).
     fn seed(&mut self) {
+        if self
+            .target
+            .trim()
+            .strip_prefix("_/")
+            .unwrap_or(self.target.trim())
+            .starts_with("prompt-enhancer/")
+        {
+            return;
+        }
         let declared = self
             .callable
             .field("seed")

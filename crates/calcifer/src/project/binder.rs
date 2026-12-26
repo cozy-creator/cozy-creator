@@ -2860,7 +2860,7 @@ mod tests {
 
         // 1. MiniMax-H3-Image (`dialect: "natural"`): realistic Qwen-4 prose rewrite survives with
         //    ZERO warnings and is NOT wrapped in H3 Video 6-section headers.
-        let h3_img_rewrite = "<Picture 1> is <Subject 1>, showing two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 2>. The woman shown in <Picture 4> is <Subject 3>. The target image shows <Subject 2> seated in a headlock held by <Subject 3> inside a dimly lit stone dungeon with zero watermarks.";
+        let h3_img_rewrite = "<Picture 1> shows two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 1>. The woman shown in <Picture 4> is <Subject 2>. The target image edits <Picture 1> so that <Subject 1> is seated in a headlock held by <Subject 2> inside a dimly lit stone dungeon with zero watermarks.";
         let h3_ok = bind_tool(
             "minimax-h3-image",
             "generate",

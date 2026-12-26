@@ -841,6 +841,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    /// Optional outward canvas-expansion metadata derived from an outpainting `edit_frame`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_expansion: Option<String>,
     /// Optional negative prompt authored by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
@@ -856,6 +859,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferable_params: Option<Vec<Value>>,
+    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 impl ModelRequest for PromptEnhancerEnhanceRequest {

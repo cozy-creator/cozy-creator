@@ -13,7 +13,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ::api::{
@@ -45,6 +48,25 @@ use crate::{
 
 /// Maximum cached enhanced prompts held in memory (FIFO eviction).
 const MAX_CACHE_ENTRIES: usize = 256;
+
+/// Monotonic counter mixed into forced Refresh enhancer seeds so rapid clicks never collide.
+static REFRESH_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a fresh non-zero 53-bit seed for forced Refresh enhancement (`cl-1740`),
+/// mixing a monotonic counter with `now_ms()` via splitmix64 so back-to-back clicks never collide
+/// and always bust Engine's `qwen4/ask` / `qwen3.5/ask` memoization cache.
+fn next_refresh_seed() -> u64 {
+    const MAX_SAFE_SEED: u64 = (1u64 << 53) - 1;
+    let seq = REFRESH_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = crate::store::now_ms().max(0) as u64;
+    let mut z = seq
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(now.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let seed = (z ^ (z >> 31)) & MAX_SAFE_SEED;
+    if seed == 0 { 1 } else { seed }
+}
 
 /// Successful enhanced prompt result with provenance metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -444,6 +466,17 @@ impl EnhancerService {
         .shared()
     }
 
+    /// Builds the enhancer package invocation for `prompt`, attaching a fresh non-zero seed on
+    /// `force: true` (Refresh) while omitting `seed` on normal/speculative calls so they stay
+    /// deterministic and cacheable (`cl-1740`).
+    pub(crate) fn prepare_rewriting(
+        &self,
+        prompt: &PromptFor<'_>,
+        force: bool,
+    ) -> Option<Rewriting> {
+        prompt.rewriting_with_seed(force.then(next_refresh_seed))
+    }
+
     /// Has `prompt` rewritten in a run at `place`, or by one that's under way for the same words, or as it was rewritten before.
     pub(crate) async fn enhance(
         &self,
@@ -453,7 +486,7 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        match prompt.rewriting() {
+        match self.prepare_rewriting(&prompt, force) {
             None => Ok(EnhanceOutcome::Off),
             Some(rewriting) => self.rewritten(api, rewriting, place, force, hard_fail).await,
         }
@@ -481,6 +514,13 @@ impl PromptFor<'_> {
     /// The configured composable enhancer package's call for this prompt (default `_/prompt-enhancer/enhance`, or any custom
     /// `<org>/<pkg>/<fn>` `.wasm` package). None: it isn't rewritten.
     pub(crate) fn rewriting(&self) -> Option<Rewriting> {
+        self.rewriting_with_seed(None)
+    }
+
+    /// Like [`Self::rewriting`], with an optional non-zero `seed` override (used on forced
+    /// Refresh so Engine's LLM memoization and sampling produce a fresh variation while keeping
+    /// the same `cache_key` so the refreshed prompt replaces the cached entry).
+    pub(crate) fn rewriting_with_seed(&self, seed: Option<u64>) -> Option<Rewriting> {
         if self.mode == EnhancerMode::Off
             || self.canonical.prompt.trim().is_empty()
             || !self.callable.allows_prompt_enhancement()
@@ -565,6 +605,7 @@ impl PromptFor<'_> {
             checkpoint_override,
             loras_override,
             &inferable_params,
+            seed,
         );
         Some(Rewriting {
             target: enhancer_target,
@@ -579,6 +620,7 @@ impl PromptFor<'_> {
 
 /// Builds the typed wire payload accepted by `_/prompt-enhancer/enhance` and any compatible
 /// drop-in `.wasm` prompt-enhancer package.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_enhancer_input(
     canonical: &CanonicalPrompt,
     mode: &str,
@@ -587,6 +629,7 @@ pub(crate) fn build_enhancer_input(
     checkpoint_override: Option<String>,
     loras_override: Vec<String>,
     inferable_params: &[InferableParamSpec],
+    seed: Option<u64>,
 ) -> Map<String, Value> {
     let mut input = Map::new();
     input.insert("prompt".into(), Value::String(canonical.prompt.clone()));
@@ -619,6 +662,14 @@ pub(crate) fn build_enhancer_input(
         .filter(|s| !s.is_empty())
     {
         input.insert("aspect_ratio".into(), Value::String(ar.to_owned()));
+    }
+    if let Some(expansion) = canonical
+        .canvas_expansion
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("canvas_expansion".into(), Value::String(expansion.to_owned()));
     }
     if let Some(neg) = canonical
         .negative_prompt
@@ -653,6 +704,9 @@ pub(crate) fn build_enhancer_input(
         if !items.is_empty() {
             input.insert("inferable_params".into(), Value::Array(items));
         }
+    }
+    if let Some(seed) = seed {
+        input.insert("seed".into(), json!(seed));
     }
     input
 }
@@ -719,6 +773,48 @@ fn is_blank_single_image_outpaint(
         && media.len() == 1
         && media[0].kind.eq_ignore_ascii_case("image")
         && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
+}
+
+/// Concise outward canvas-expansion description derived from `edit_frame` when `has_outpaint()`
+/// is true (e.g. `"expanded outward (left +25%, right +25%; interior freely editable)"`).
+/// Returns `None` when `edit_frame` is absent, identity, or a pure crop (`cl-1740`).
+fn describe_canvas_expansion(
+    edit_frame_val: Option<&Value>,
+    prompt_text: &str,
+    media: &[CanonicalMedia],
+) -> Option<String> {
+    const EXPAND_EPS: f64 = 1e-6;
+    let ef_val = edit_frame_val?;
+    let ef = strassen_media::edit_frame::EditFrame::from_value(ef_val)
+        .ok()
+        .flatten()?;
+    if !ef.has_outpaint() {
+        return None;
+    }
+    let mut sides = Vec::with_capacity(4);
+    let push_side = |sides: &mut Vec<String>, side: &str, delta: f64| {
+        if delta > EXPAND_EPS {
+            let pct = (delta * 100.0).round().max(1.0) as u64;
+            sides.push(format!("{side} +{pct}%"));
+        }
+    };
+    push_side(&mut sides, "left", -ef.x);
+    push_side(&mut sides, "right", ef.x + ef.w - 1.0);
+    push_side(&mut sides, "top", -ef.y);
+    push_side(&mut sides, "bottom", ef.y + ef.h - 1.0);
+    if sides.is_empty() {
+        return None;
+    }
+    let image_count = media
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("image"))
+        .count();
+    let interior = if strassen_media::edit_frame::is_pure_outpaint(Some(ef), prompt_text, image_count) {
+        "interior preserved"
+    } else {
+        "interior freely editable"
+    };
+    Some(format!("expanded outward ({}; {interior})", sides.join(", ")))
 }
 
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
@@ -885,16 +981,14 @@ pub(crate) fn compile_project_prompt(
         }
     }
 
-    if is_blank_single_image_outpaint(
-        bound
-            .payload
-            .get("edit_frame")
-            .or_else(|| call.fields.get("edit_frame")),
-        &prompt_text,
-        &media,
-    ) {
+    let edit_frame_val = bound
+        .payload
+        .get("edit_frame")
+        .or_else(|| call.fields.get("edit_frame"));
+    if is_blank_single_image_outpaint(edit_frame_val, &prompt_text, &media) {
         return Ok(None);
     }
+    let canvas_expansion = describe_canvas_expansion(edit_frame_val, &prompt_text, &media);
 
     let negative_prompt = bound
         .payload
@@ -919,6 +1013,7 @@ pub(crate) fn compile_project_prompt(
         edit_mode,
         negative_prompt,
         aspect_ratio,
+        canvas_expansion,
     }))
 }
 
@@ -1106,9 +1201,11 @@ pub(crate) fn compile_bound_prompt(
         }
     }
 
-    if is_blank_single_image_outpaint(payload.get("edit_frame"), &prompt_text, &media) {
+    let edit_frame_val = payload.get("edit_frame");
+    if is_blank_single_image_outpaint(edit_frame_val, &prompt_text, &media) {
         return None;
     }
+    let canvas_expansion = describe_canvas_expansion(edit_frame_val, &prompt_text, &media);
 
     let negative_prompt = payload
         .get("negative_prompt")
@@ -1135,6 +1232,7 @@ pub(crate) fn compile_bound_prompt(
         edit_mode,
         negative_prompt,
         aspect_ratio,
+        canvas_expansion,
     })
 }
 
@@ -1221,7 +1319,7 @@ fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -1258,6 +1356,7 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            canvas_expansion: None,
         }
     }
 
@@ -1866,6 +1965,7 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: None,
+            canvas_expansion: None,
         };
 
         // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
@@ -1956,5 +2056,204 @@ mod tests {
         payload.clear();
         assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
         assert_eq!(payload["aspect_ratio"], json!("16:9"));
+    }
+
+    #[tokio::test]
+    async fn force_refresh_supplies_distinct_nonzero_seeds_while_normal_calls_omit_seed() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+        let canonical = CanonicalPrompt {
+            prompt: "a red fox in fresh snow".into(),
+            media: Vec::new(),
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            canvas_expansion: None,
+        };
+        let inputs = Map::from_iter([("prompt".into(), json!("a red fox in fresh snow"))]);
+        let prompt = PromptFor {
+            package: qwen2.package,
+            entrypoint: "image",
+            model_target: "qwen-image-2/image",
+            callable: qwen2_call,
+            interface: Some(&qwen2_iface),
+            made: &Map::new(),
+            canonical: &canonical,
+            explicit_inputs: &inputs,
+            explicit_fields: None,
+            mode: EnhancerMode::Qwen4,
+        };
+        let svc = EnhancerService::default();
+
+        // 1. Normal/speculative (`force: false`) omits `seed` so calls stay deterministic & cacheable.
+        let normal = svc
+            .prepare_rewriting(&prompt, false)
+            .expect("normal rewriting");
+        assert!(
+            !normal.input.contains_key("seed"),
+            "force: false must omit seed, got: {:?}",
+            normal.input.get("seed")
+        );
+
+        // 2. Back-to-back `force: true` Refresh calls supply distinct non-zero seeds while
+        //    keeping the same `cache_key` so the refreshed prompt overwrites the cached entry.
+        let refresh_a = svc
+            .prepare_rewriting(&prompt, true)
+            .expect("first forced rewriting");
+        let refresh_b = svc
+            .prepare_rewriting(&prompt, true)
+            .expect("second forced rewriting");
+        let seed_a = refresh_a
+            .input
+            .get("seed")
+            .and_then(Value::as_u64)
+            .expect("force: true must attach u64 seed");
+        let seed_b = refresh_b
+            .input
+            .get("seed")
+            .and_then(Value::as_u64)
+            .expect("second force: true must attach u64 seed");
+        assert_ne!(seed_a, 0, "refresh seed must be non-zero");
+        assert_ne!(seed_b, 0, "refresh seed must be non-zero");
+        assert_ne!(
+            seed_a, seed_b,
+            "rapid back-to-back Refresh clicks must produce distinct seeds"
+        );
+        assert_eq!(normal.cache_key, refresh_a.cache_key);
+        assert_eq!(refresh_a.cache_key, refresh_b.cache_key);
+
+        // 3. Binding `_/prompt-enhancer/enhance` via `runs::bind::bind` must NOT synthesize a
+        //    random idempotency seed when `seed` is omitted, and must preserve explicit `seed`.
+        let tmp = tempfile::tempdir().unwrap();
+        let make_terms = |key: &str, input: Map<String, Value>| crate::runs::bind::Terms {
+            input: Some(input),
+            inputs: vec![],
+            input_text: None,
+            assets: vec![],
+            fidelities: vec![],
+            loras: vec![],
+            key: key.into(),
+            paths: Default::default(),
+            digests: None,
+            clips: crate::runs::clip::Clips {
+                dir: tmp.path().join("clips"),
+                home: platform::paths::Home::under(tmp.path()),
+            },
+            project: None,
+            artifacts: Default::default(),
+        };
+        let pe = ::api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
+        let pe_iface = pe.interface();
+        let pe_call = pe_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "enhance")
+            .unwrap();
+        let normal_terms = make_terms("vlm-normal-1", normal.input.clone());
+        let bound_normal = crate::runs::bind::bind(
+            "_/prompt-enhancer/enhance",
+            None,
+            pe.spec.summary,
+            &pe_iface,
+            pe_call,
+            &normal_terms,
+        )
+        .await
+        .expect("bind normal prompt-enhancer call");
+        assert!(
+            !bound_normal.payload.contains_key("seed"),
+            "bind::bind must not inject a random seed into prompt-enhancer/enhance when omitted"
+        );
+        let forced_terms = make_terms("vlm-forced-1", refresh_a.input.clone());
+        let bound_forced = crate::runs::bind::bind(
+            "_/prompt-enhancer/enhance",
+            None,
+            pe.spec.summary,
+            &pe_iface,
+            pe_call,
+            &forced_terms,
+        )
+        .await
+        .expect("bind forced prompt-enhancer call");
+        assert_eq!(bound_forced.payload.get("seed"), Some(&json!(seed_a)));
+    }
+
+    #[test]
+    fn compile_bound_prompt_populates_canvas_expansion_on_outpaint_only() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+
+        let make_bound = |edit_frame: Value| -> Map<String, Value> {
+            serde_json::from_value(json!({
+                "prompt": {
+                    "text": "Edit <image1> to place the subject in a dark castle hall",
+                    "references": [
+                        {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                    ]
+                },
+                "edit_frame": edit_frame,
+            }))
+            .unwrap()
+        };
+
+        let outpaint_editable = compile_bound_prompt(
+            qwen2_call,
+            &make_bound(json!({"x": -0.25, "y": -0.15, "w": 1.5, "h": 1.3})),
+        )
+        .expect("outpaint compiles");
+        assert_eq!(
+            outpaint_editable.canvas_expansion.as_deref(),
+            Some("expanded outward (left +25%, right +25%, top +15%, bottom +15%; interior freely editable)")
+        );
+        let enhancer_input = build_enhancer_input(
+            &outpaint_editable,
+            "qwen4",
+            "qwen-image-2/image",
+            None,
+            None,
+            Vec::new(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            enhancer_input.get("canvas_expansion"),
+            Some(&json!(
+                "expanded outward (left +25%, right +25%, top +15%, bottom +15%; interior freely editable)"
+            ))
+        );
+
+        let outpaint_preserved = compile_bound_prompt(
+            qwen2_call,
+            &make_bound(json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0, "preserve_interior": true})),
+        )
+        .expect("preserved outpaint compiles");
+        assert_eq!(
+            outpaint_preserved.canvas_expansion.as_deref(),
+            Some("expanded outward (left +25%, right +25%; interior preserved)")
+        );
+
+        let identity = compile_bound_prompt(
+            qwen2_call,
+            &make_bound(json!({"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0})),
+        )
+        .expect("identity compiles");
+        assert_eq!(identity.canvas_expansion, None);
+
+        let pure_crop = compile_bound_prompt(
+            qwen2_call,
+            &make_bound(json!({"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.6})),
+        )
+        .expect("pure crop compiles");
+        assert_eq!(pure_crop.canvas_expansion, None);
     }
 }
