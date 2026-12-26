@@ -65,6 +65,8 @@ mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
 #[cfg(test)]
+mod soon_tests;
+#[cfg(test)]
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
@@ -5527,17 +5529,19 @@ impl Walk {
         let _read = vault::read_gate(&self.project.root).await?;
         let _walking = self.project.walking.lock().expect("walking lock");
         let asks = self.folder().walk_now()?.walk.asks;
-        if let Some(digest) = asks.iter().find(|ask| ask.id == id).map(|ask| &ask.digest) {
-            if !asks.iter().any(|ask| ask.id != id && &ask.digest == digest) {
+        let words = asks.iter().find(|ask| ask.id == id).map(|ask| &ask.digest).filter(|digest| !asks.iter().any(|ask| ask.id != id && &ask.digest == *digest));
+        // All it made is saved: a restart that still finds it ends it again.
+        self.folder().soon(|| {
+            if let Some(digest) = words {
                 self.project.walker.lock().expect("walker lock").readings.remove(digest);
                 self.folder().drop_snapshot(digest);
             }
-        }
-        self.folder().update_walk(|walk| {
-            walk.walk.asks.retain(|ask| ask.id != id);
-            if walk.walk.asks.is_empty() {
-                walk.walk.asked.clear();
-            }
+            self.folder().update_walk(|walk| {
+                walk.walk.asks.retain(|ask| ask.id != id);
+                if walk.walk.asks.is_empty() {
+                    walk.walk.asked.clear();
+                }
+            })
         })?;
         // A chat may wait for what it made, and a message for the chat.
         chat_work::go_on(&self.host.api(), &self.project);
@@ -8078,7 +8082,8 @@ impl Walk {
         // Of a version that may be in what's unread of the walk: its files stay listed as the run's.
         let unread = version.is_none() && !walk.unread.is_empty();
         // One write, the project first: killed between, what never came is gone and a restart hears of this run again, which changes nothing.
-        folder.update_lock(|lock| {
+        // So it waits for no disk.
+        folder.soon(|| folder.update_lock(|lock| {
             lock.runs.retain(|row| unread || row.run != run.number);
             lock.walk.runs.remove(&run.number);
             lock.walk.landing.retain(|row| row.run != run.number);
@@ -8094,7 +8099,7 @@ impl Walk {
                     held.discarded.retain(|version| version.id != coming.id);
                 }
             }
-        })?;
+        }))?;
         let Some(Coming { name, number, take, .. }) = version else { return Ok(()) };
         self.project.walker.lock().expect("walker lock").arrived.insert(run.number);
         let jobs = self.project.jobs.arrived(&name, number, lost.is_none());
