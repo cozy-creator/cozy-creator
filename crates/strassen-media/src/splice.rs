@@ -1,12 +1,13 @@
 //! Puts a new part into a video, by time.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
 use crate::mux::{
-    Mp4Probe, Mp4Reader, comparable_path_key, ffmpeg_file_arg, ffmpeg_input_args,
+    Mp4Probe, Mp4Reader, TempDirGuard, comparable_path_key, ffmpeg_file_arg, ffmpeg_input_args,
     ffmpeg_passthrough_args, reject_if_symlink, run_ffmpeg_checked,
 };
 use crate::{MediaError, Result};
@@ -36,8 +37,10 @@ pub struct Spliced {
 }
 
 /// Write `source` with `part` put into it. What stays of the source keeps its size, frame times and
-/// colours, and the part is fitted to them. Everything is encoded again, at a quality that hides it:
-/// 8-bit H.264 and stereo AAC. The part's sound, if it has any, must last as long as its picture.
+/// colours, and the part is fitted to them. The part's sound, if it has any, must last as long as its picture.
+///
+/// A part put behind a whole video that was written here (`WRITTEN`) leaves that one's picture and sound as they are, bit for bit,
+/// however often that's done. Otherwise everything is encoded again, at a quality that hides it: 8-bit H.264 and stereo AAC.
 pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> Result<Spliced> {
     reject_if_symlink(output)?;
     let output_key = comparable_path_key(output)?;
@@ -65,6 +68,13 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     let resumes = end_s.filter(|end| end + overlap_s < duration);
     let total = if end_s.is_some() { duration } else { start + part_s - overlap_s };
 
+    // Whatever keeps it from working, the way below does without.
+    if end_s.is_none() && (duration - start_s).abs() <= half_frame
+        && let Ok(Some(video)) = behind(source, part, output, (start, overlap_s), &src, &new)
+    {
+        return Ok(Spliced { seams: vec![(start * video.fps()).round() as u32], video });
+    }
+
     let on_file = |time: f64| time + src.picture_from_s;
     let (from, to) = (on_file(start), resumes.map(on_file));
     let graph = [
@@ -84,7 +94,7 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     args.extend(ffmpeg_passthrough_args().map(Into::into));
     let clock = format!("{}:{}", src.time_base.0, src.time_base.1);
     args.extend(["-enc_time_base", &clock, "-c:v", "libx264"].map(Into::into));
-    args.extend(["-preset", "veryfast", "-crf", "14"].map(Into::into));
+    args.extend(["-preset", WRITTEN[0].0, "-crf", &WRITTEN[0].1.to_string()].map(Into::into));
     if src.has_audio || new.has_audio {
         args.extend(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"].map(Into::into));
     }
@@ -98,6 +108,162 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
         .map(|time| (time * video.fps()).round() as u32)
         .collect();
     Ok(Spliced { video, seams })
+}
+
+/// The `libx264` preset and CRF that `splice_video` writes with, and those a model's video comes in.
+const WRITTEN: [(&str, u8); 2] = [("veryfast", 14), ("ultrafast", 18)];
+
+/// Runs FFmpeg on `args`.
+fn ffmpeg(args: Vec<OsString>) -> Result<()> {
+    let args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin"].map(Into::into).into_iter().chain(args).collect();
+    run_ffmpeg_checked(&args.iter().map(OsString::as_os_str).collect::<Vec<&OsStr>>())
+}
+
+/// `entries` of stream `stream` of `path`, or of its first packet, as FFprobe says them.
+fn says(path: &Path, stream: &str, entries: &str) -> Result<String> {
+    let run = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream, "-show_data_hash", "md5", "-show_entries", entries, "-read_intervals", "%+#1", "-of", "csv=p=0"])
+        .arg(ffmpeg_file_arg(path)?)
+        .stdin(Stdio::null())
+        .output()?;
+    // A packet's line ends with a comma where it has side data.
+    Ok(String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or_default().trim_end_matches(',').to_owned())
+}
+
+/// `part`, which begins `overlap_s` before `start`, put behind all of `source`, whose packets are copied. None: `source` isn't written as
+/// the part is written here, so one file can't hold both.
+fn behind(source: &Path, part: &Path, output: &Path, (start, overlap_s): (f64, f64), src: &Mp4Probe, new: &Mp4Probe) -> Result<Option<Mp4Probe>> {
+    let (Some(had), Some(gets)) = (src.frame_count, new.frame_count) else { return Ok(None) };
+    let fps = src.fps();
+    let added = gets.saturating_sub((overlap_s * fps).round() as u64);
+    let plain = src.picture_from_s.abs() < 1e-6 && src.rotation_deg == 0 && src.width.is_multiple_of(2) && src.height.is_multiple_of(2);
+    if !plain || added == 0 || (new.fps() - fps).abs() > 1e-3 || (start * fps).round() as u64 != had {
+        return Ok(None);
+    }
+    let dir = TempDirGuard::create_private(output.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")), "join")?;
+    let (picture, list) = (dir.path().join("part.mp4"), dir.path().join("list.txt"));
+    let fill = src.untagged_colors();
+    let tag = |tag: &Option<String>| tag.clone().unwrap_or_else(|| fill.to_owned());
+    let (space, range) = (tag(&src.color_space), if src.color_range.as_deref() == Some("pc") { "full" } else { "limited" });
+    let matrix = if space == "bt470bg" { "smpte170m" } else { &space };
+    // Its pixels are square, said or not.
+    let square = match says(source, "v:0", "stream=sample_aspect_ratio")?.as_str() {
+        "1:1" => 1,
+        "N/A" | "0:1" | "" => 0,
+        _ => return Ok(None),
+    };
+    let fitted = format!(
+        "scale=w={}:h={}:{SCALE}:out_color_matrix={matrix}:out_range={range},setsar={square},format=yuv420p,\
+         setparams=colorspace={space}:color_primaries={}:color_trc={}:range={range},trim=start={:.9},setpts=PTS-STARTPTS",
+        src.width, src.height, tag(&src.color_primaries), tag(&src.color_transfer), (overlap_s - 0.5 / fps).max(0.0)
+    );
+    let write = |(preset, crf): (&str, u8), clock: &[&str], most: &[&str]| -> Result<()> {
+        let mut args = ffmpeg_input_args(part, false, true)?;
+        args.extend(["-an", "-vf", &fitted].iter().chain(clock).chain(most).map(Into::into));
+        args.extend(["-c:v", "libx264", "-preset", preset, "-crf", &crf.to_string(), "-pix_fmt", "yuv420p"].map(Into::into));
+        args.extend(["-video_track_timescale", &src.time_base.1.to_string()].map(Into::into));
+        args.push(ffmpeg_file_arg(&picture)?);
+        ffmpeg(args)
+    };
+    // The decoder is set up once, by the first part's headers. They name the encoder's clock too: the frame rate, or the file's own.
+    let headers = |path: &Path| says(path, "v:0", "stream=codec_name,pix_fmt,time_base,extradata_hash");
+    let (wanted, rate, tick) = (headers(source)?, format!("{}/{}", src.fps_num, src.fps_den), format!("{}:{}", src.time_base.0, src.time_base.1));
+    let [passed, through] = ffmpeg_passthrough_args();
+    let clocks = [&["-r", &rate][..], &[passed, through, "-enc_time_base", &tick]];
+    let ways = WRITTEN.iter().flat_map(|way| clocks.map(|clock| (*way, clock)));
+    let mut alike = None;
+    for (way, clock) in ways {
+        write(way, clock, &["-frames:v", "1"])?;
+        if headers(&picture)? == wanted {
+            alike = Some((way, clock));
+            break;
+        }
+    }
+    let Some((way, clock)) = alike else { return Ok(None) };
+    write(way, clock, &[])?;
+
+    let quoted = |path: &Path| -> Result<String> {
+        let path = std::path::absolute(path)?;
+        let path = path.to_str().ok_or_else(|| MediaError::Config("a video's path isn't text".into()))?;
+        Ok(format!("file 'file:{}'\n", path.replace('\'', r"'\''")))
+    };
+    // By its picture's length: its sound may be a little longer.
+    std::fs::write(&list, format!("{}duration {:.9}\n{}", quoted(source)?, had as f64 / fps, quoted(&picture)?))?;
+    let mut args: Vec<OsString> = ["-f", "concat", "-safe", "0", "-i"].map(Into::into).into();
+    args.push(ffmpeg_file_arg(&list)?);
+    let sound = heard_behind(source, part, dir.path(), (start, overlap_s), src, new)?;
+    if let Some((sound, from_s)) = &sound {
+        args.extend(["-itsoffset", &format!("{from_s:.9}"), "-i"].map(Into::into));
+        args.push(ffmpeg_file_arg(sound)?);
+    }
+    args.extend(ffmpeg_input_args(source, false, true)?);
+    args.extend(["-map", "0:v:0"].map(Into::into));
+    if sound.is_some() {
+        args.extend(["-map", "1:a:0"].map(Into::into));
+    }
+    args.extend(["-map_metadata", if sound.is_some() { "2" } else { "1" }, "-c", "copy", "-movflags", "+faststart"].map(Into::into));
+    args.push(ffmpeg_file_arg(output)?);
+    ffmpeg(args)?;
+    let video = Mp4Reader::probe(output)?;
+    Ok((video.frame_count == Some(had + added)).then_some(video))
+}
+
+/// The samples in an AAC packet. A stream begins with one that only primes the decoder.
+const BLOCK: usize = 1024;
+
+/// The sound of `behind`, and where it starts. `source`'s packets stay as they are up to a few before the join, and new ones go on from there:
+/// two neighbours make each block together, so the new ones are taken from the fourth on, as they'd be had it all been encoded at once.
+fn heard_behind(source: &Path, part: &Path, dir: &Path, (start, overlap_s): (f64, f64), src: &Mp4Probe, new: &Mp4Probe) -> Result<Option<(PathBuf, f64)>> {
+    if !src.has_audio && !new.has_audio {
+        return Ok(None);
+    }
+    let whole = start + seconds(new, part)? - overlap_s;
+    let graph = sound(src, new, start, None, whole, overlap_s).unwrap_or_default();
+    let graph = graph.trim_start_matches(';');
+    let encode = |graph: &str, out: &Path| -> Result<()> {
+        let mut args = ffmpeg_input_args(source, false, true)?;
+        args.extend(ffmpeg_input_args(part, false, true)?);
+        args.extend(["-filter_complex", graph, "-map", "[a]", "-c:a", "aac", "-b:a", "192k"].map(Into::into));
+        args.push(ffmpeg_file_arg(out)?);
+        ffmpeg(args)
+    };
+    let rate = f64::from(src.audio_sample_rate.unwrap_or_default());
+    let kept = (((start - overlap_s) * rate) as usize / BLOCK).saturating_sub(2);
+    let as_written = src.has_audio && kept > 3
+        && says(source, "a:0", "stream=codec_name,profile,channels")? == "aac,LC,2"
+        && says(source, "a:0", "packet=pts")? == format!("-{BLOCK}");
+    if as_written {
+        let (had, tail, joined) = (dir.join("had.aac"), dir.join("tail.aac"), dir.join("joined.aac"));
+        let mut args = ffmpeg_input_args(source, false, true)?;
+        args.extend(["-map", "0:a:0", "-c", "copy"].map(Into::into));
+        args.push(ffmpeg_file_arg(&had)?);
+        ffmpeg(args)?;
+        let graph = graph.strip_suffix("[a]").unwrap_or(graph);
+        encode(&format!("{graph}[all];[all]atrim=start_sample={},asetpts=PTS-STARTPTS[a]", (kept - 3) * BLOCK), &tail)?;
+        let (had, tail) = (std::fs::read(had)?, std::fs::read(tail)?);
+        if let (Some(had), Some(tail)) = (packets(&had), packets(&tail)) && had.len() > kept && tail.len() > 4 {
+            std::fs::write(&joined, [&had[..=kept], &tail[4..]].concat().concat())?;
+            return Ok(Some((joined, -(BLOCK as f64) / rate)));
+        }
+    }
+    let out = dir.join("sound.m4a");
+    encode(graph, &out)?;
+    Ok(Some((out, 0.0)))
+}
+
+/// The packets of an ADTS stream; None: it's none.
+fn packets(stream: &[u8]) -> Option<Vec<&[u8]>> {
+    let (mut packets, mut rest) = (vec![], stream);
+    while !rest.is_empty() {
+        let length = match rest {
+            [0xff, sync, _, a, b, c, ..] if sync & 0xf0 == 0xf0 => usize::from(a & 3) << 11 | usize::from(*b) << 3 | usize::from(c >> 5),
+            _ => return None,
+        };
+        let packet = rest.get(..length).filter(|_| length > 7)?;
+        packets.push(packet);
+        rest = &rest[length..];
+    }
+    Some(packets)
 }
 
 fn seconds(probe: &Mp4Probe, path: &Path) -> Result<f64> {
