@@ -151,17 +151,23 @@ fn sm89_and_sm120_plan_and_bind_covers_wan_and_flash_na3d_and_bicubic() {
 }
 
 #[test]
-fn v2_header_config_deserializes_and_refuses_legacy_v1_loudly() {
+fn v2_mount_plan_config_deserializes_and_refuses_legacy_v1_and_wrong_arch_loudly() {
     use std::collections::BTreeMap;
+    use serde_json::json;
+    use strassen_model::{PrepareMeta, WeightSlots};
     use tensorfs::format::{
         COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN, ClassRef, Component, ComponentV2, Header,
         Metadata, V2_REQUIRED_ERROR,
     };
 
-    let wan_cfg = crate::config::WanVsrConfig::default();
-    let flash_cfg = crate::config::FlashVsrConfig::default();
+    use crate::config::{
+        FLASH_COMPONENT_NAME, FlashVariant, FlashVsrConfig, WAN_COMPONENT_NAME, WanVsrConfig,
+    };
+
+    let wan_cfg = WanVsrConfig::default();
+    let flash_cfg = FlashVsrConfig::default();
     let wan_comp = Component {
-        name: crate::config::WAN_COMPONENT_NAME.into(),
+        name: WAN_COMPONENT_NAME.into(),
         class: ClassRef::default(),
         config: serde_json::to_value(&wan_cfg)
             .unwrap()
@@ -173,7 +179,7 @@ fn v2_header_config_deserializes_and_refuses_legacy_v1_loudly() {
         config_file: None,
     };
     let flash_comp = Component {
-        name: crate::config::FLASH_COMPONENT_NAME.into(),
+        name: FLASH_COMPONENT_NAME.into(),
         class: ClassRef::default(),
         config: serde_json::to_value(&flash_cfg)
             .unwrap()
@@ -185,46 +191,468 @@ fn v2_header_config_deserializes_and_refuses_legacy_v1_loudly() {
         config_file: None,
     };
 
-    let v1 = Header::new(
-        Vec::new(),
-        None,
-        vec![wan_comp.clone(), flash_comp.clone()],
-        Metadata::new(),
-    )
-    .unwrap();
-    let wan_err = crate::config::WanVsrConfig::from_v2_header(&v1)
+    // Empty component config refuses loudly via `from_config`.
+    let mut empty_wan = wan_comp.clone();
+    empty_wan.config.clear();
+    let wan_empty_err = WanVsrConfig::from_config(&empty_wan).unwrap_err().to_string();
+    assert!(wan_empty_err.contains(V2_REQUIRED_ERROR), "{wan_empty_err}");
+    let mut empty_flash = flash_comp.clone();
+    empty_flash.config.clear();
+    let flash_empty_err = FlashVsrConfig::from_config(&empty_flash)
         .unwrap_err()
         .to_string();
-    assert!(wan_err.contains(V2_REQUIRED_ERROR), "{wan_err}");
-    let flash_err = crate::config::FlashVsrConfig::from_v2_header(&v1)
-        .unwrap_err()
-        .to_string();
-    assert!(flash_err.contains(V2_REQUIRED_ERROR), "{flash_err}");
+    assert!(
+        flash_empty_err.contains(V2_REQUIRED_ERROR),
+        "{flash_empty_err}"
+    );
 
-    let v2 = Header::new_v2(
-        Vec::new(),
-        None,
-        vec![
-            ComponentV2 {
-                component: wan_comp,
-                arch: COZY_ARCH_RELAYVSR_WAN.into(),
-                groups: BTreeMap::new(),
-                tensor_groups: Vec::new(),
-            },
-            ComponentV2 {
-                component: flash_comp,
-                arch: COZY_ARCH_RELAYVSR_FLASH.into(),
-                groups: BTreeMap::new(),
-                tensor_groups: Vec::new(),
-            },
-        ],
-        Metadata::new(),
+    // Direct `from_config` parses canonical configs and normalizes `FlashVariant` from dimensions.
+    assert_eq!(WanVsrConfig::from_config(&wan_comp).unwrap(), wan_cfg);
+    assert_eq!(FlashVsrConfig::from_config(&flash_comp).unwrap(), flash_cfg);
+    let mut variant_m = FlashVsrConfig {
+        variant: FlashVariant::Custom,
+        depth: 11,
+        dim: 640,
+        heads: 10,
+        kv_heads: 2,
+        ..FlashVsrConfig::default()
+    };
+    let variant_m_comp = Component {
+        name: FLASH_COMPONENT_NAME.into(),
+        class: ClassRef::default(),
+        config: serde_json::to_value(&variant_m)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        tensors: Vec::new(),
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    variant_m.variant = FlashVariant::M;
+    assert_eq!(
+        FlashVsrConfig::from_config(&variant_m_comp).unwrap(),
+        variant_m
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
+    let view = |hdr: &Header| {
+        Arc::new(
+            tfs_store
+                .view(&hdr.to_cbor().unwrap(), &[])
+                .expect("view checkpoint"),
+        )
+    };
+    let make_v2 = |wan_arch: &str, flash_arch: &str| {
+        Header::new_v2(
+            Vec::new(),
+            None,
+            vec![
+                ComponentV2 {
+                    component: wan_comp.clone(),
+                    arch: wan_arch.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
+                },
+                ComponentV2 {
+                    component: flash_comp.clone(),
+                    arch: flash_arch.into(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap()
+    };
+
+    let v1_ckpt = view(
+        &Header::new(
+            Vec::new(),
+            None,
+            vec![wan_comp.clone(), flash_comp.clone()],
+            Metadata::new(),
+        )
+        .unwrap(),
+    );
+    let wrong_wan_ckpt = view(&make_v2("cozy.wrong/1", COZY_ARCH_RELAYVSR_FLASH));
+    let wrong_flash_ckpt = view(&make_v2(COZY_ARCH_RELAYVSR_WAN, "cozy.wrong/1"));
+    let v2_ckpt = view(&make_v2(COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_RELAYVSR_FLASH));
+
+    let pkg = package();
+    let hints = pkg
+        .prepare_invocation(
+            "upscale",
+            json!({ "video": "vid0" }),
+            &PrepareMeta::default(),
+            None,
+        )
+        .unwrap();
+
+    // Legacy cozytensors/1 checkpoint is refused loudly by the declarative mount plan.
+    let mut v1_slots = WeightSlots::new();
+    v1_slots.insert_checkpoint("model", v1_ckpt, None);
+    let v1_plan = pkg.build_mount_plan(&v1_slots, &hints).unwrap().unwrap();
+    let mut v1_host = HostAuthorSession::open_cpu(
+        Engine::cpu(SmArch::Sm120),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
     )
     .unwrap();
-    let (wan_name, parsed_wan) = crate::config::WanVsrConfig::from_v2_header(&v2).unwrap();
-    assert_eq!(wan_name, crate::config::WAN_COMPONENT_NAME);
-    assert_eq!(parsed_wan, wan_cfg);
-    let (flash_name, parsed_flash) = crate::config::FlashVsrConfig::from_v2_header(&v2).unwrap();
-    assert_eq!(flash_name, crate::config::FLASH_COMPONENT_NAME);
-    assert_eq!(parsed_flash, flash_cfg);
+    let v1_err = v1_host.mount_plan(&v1_slots, &v1_plan).unwrap_err().to_string();
+    assert!(v1_err.contains(V2_REQUIRED_ERROR), "{v1_err}");
+
+    // Wrong-arch cozytensors/2 checkpoints are refused loudly for both `wan` and `flash`.
+    for (ckpt, expected_arch) in [
+        (wrong_wan_ckpt, COZY_ARCH_RELAYVSR_WAN),
+        (wrong_flash_ckpt, COZY_ARCH_RELAYVSR_FLASH),
+    ] {
+        let mut slots = WeightSlots::new();
+        slots.insert_checkpoint("model", ckpt, None);
+        let plan = pkg.build_mount_plan(&slots, &hints).unwrap().unwrap();
+        let mut host = HostAuthorSession::open_cpu(
+            Engine::cpu(SmArch::Sm120),
+            Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+        )
+        .unwrap();
+        let err = host.mount_plan(&slots, &plan).unwrap_err().to_string();
+        assert!(
+            err.contains(expected_arch),
+            "expected arch refusal mentioning `{expected_arch}`, got: {err}"
+        );
+    }
+
+    // Valid cozytensors/2 checkpoint mounts cleanly and populates both typed slot configs.
+    let mut slots = WeightSlots::new();
+    slots.insert_checkpoint("model", v2_ckpt, None);
+    let plan = pkg.build_mount_plan(&slots, &hints).unwrap().unwrap();
+    let eng = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_cpu(
+        Arc::clone(&eng),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+    )
+    .unwrap();
+    host.mount_plan(&slots, &plan).unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+    let (mounted_wan, mounted_flash): (WanVsrConfig, FlashVsrConfig) = host
+        .run_request(&mut env, 1, |req| {
+            Box::pin(async move {
+                Ok((
+                    req.config(WAN_COMPONENT_NAME)?,
+                    req.config(FLASH_COMPONENT_NAME)?,
+                ))
+            })
+        })
+        .unwrap();
+    assert_eq!(mounted_wan, wan_cfg);
+    assert_eq!(mounted_flash, flash_cfg);
+}
+
+#[test]
+fn streaming_window_schedule_exact_across_single_tail_and_boundary_lengths() {
+    use crate::pipeline::{DEFAULT_WINDOW_SIZE, StreamWindow, plan_stream_windows};
+
+    // At window_size = 16, stride = 15 (overlap by 1 endpoint keyframe).
+    assert_eq!(DEFAULT_WINDOW_SIZE, 16);
+
+    // 1 frame: single degenerate window, 1 keyframe (no end keyframe), frame 0 emitted, no yield.
+    let w1 = plan_stream_windows(1, DEFAULT_WINDOW_SIZE);
+    assert_eq!(
+        w1,
+        vec![StreamWindow {
+            start_idx: 0,
+            end_idx: 0,
+            is_first: true,
+            is_full: false,
+        }]
+    );
+    assert!(!w1[0].needs_end_keyframe());
+    assert_eq!(w1[0].frame_steps().collect::<Vec<_>>(), vec![(0, true)]);
+
+    // 17 frames: 1 full window [0..=15] + trailing window [15..=16].
+    // Keyframes: [0, 15, 16] (3 total); frame 15 re-decoded as HistoryOnly on window 1.
+    let w17 = plan_stream_windows(17, DEFAULT_WINDOW_SIZE);
+    assert_eq!(
+        w17,
+        vec![
+            StreamWindow {
+                start_idx: 0,
+                end_idx: 15,
+                is_first: true,
+                is_full: true,
+            },
+            StreamWindow {
+                start_idx: 15,
+                end_idx: 16,
+                is_first: false,
+                is_full: false,
+            },
+        ]
+    );
+    let mut keyframes_17 = vec![0usize];
+    let mut emitted_17 = Vec::new();
+    for &w in &w17 {
+        if w.needs_end_keyframe() {
+            keyframes_17.push(w.end_idx);
+        }
+        for (f_idx, should_emit) in w.frame_steps() {
+            if should_emit {
+                emitted_17.push(f_idx);
+            }
+        }
+    }
+    assert_eq!(keyframes_17, vec![0, 15, 16]);
+    assert_eq!(emitted_17, (0..17).collect::<Vec<_>>());
+    assert_eq!(
+        w17[1].frame_steps().collect::<Vec<_>>(),
+        vec![(15, false), (16, true)]
+    );
+
+    // 31 frames: exact 2-window boundary ([0..=15], [15..=30]), NO trailing window.
+    // Keyframes: [0, 15, 30] (3 total); both windows full; frame 15 HistoryOnly on window 1.
+    let w31 = plan_stream_windows(31, DEFAULT_WINDOW_SIZE);
+    assert_eq!(
+        w31,
+        vec![
+            StreamWindow {
+                start_idx: 0,
+                end_idx: 15,
+                is_first: true,
+                is_full: true,
+            },
+            StreamWindow {
+                start_idx: 15,
+                end_idx: 30,
+                is_first: false,
+                is_full: true,
+            },
+        ]
+    );
+    let mut keyframes_31 = vec![0usize];
+    let mut emitted_31 = Vec::new();
+    for &w in &w31 {
+        if w.needs_end_keyframe() {
+            keyframes_31.push(w.end_idx);
+        }
+        for (f_idx, should_emit) in w.frame_steps() {
+            if should_emit {
+                emitted_31.push(f_idx);
+            }
+        }
+    }
+    assert_eq!(keyframes_31, vec![0, 15, 30]);
+    assert_eq!(emitted_31, (0..31).collect::<Vec<_>>());
+    assert_eq!(w31[1].frame_steps().next(), Some((15, false)));
+    assert_eq!(w31[1].frame_steps().nth(1), Some((16, true)));
+}
+
+#[test]
+fn non_square_padded_input_edge_replicate_and_letterbox_crop_bit_exact() {
+    use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+
+    use crate::flash_vsr::FlashDecodeOutputMode;
+    use crate::pipeline::{finish_frame_to_rgb8, frame_rgb8_to_padded_host_tensor};
+
+    // Non-square 11x5 input -> padded to 16x8 (pad_w = 5, pad_h = 3).
+    let (w, h) = (11usize, 5usize);
+    let (out_w, out_h) = (16usize, 8usize);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push(((x * 19 + y * 37) % 256) as u8);
+            rgb.push(((x * 23 + y * 41 + 7) % 256) as u8);
+            rgb.push(((x * 29 + y * 43 + 13) % 256) as u8);
+        }
+    }
+    let frame = RgbImage::new(w, h, rgb.clone()).unwrap();
+
+    // Verify F32 edge-replicate padding bit-for-bit.
+    let f32_ht = frame_rgb8_to_padded_host_tensor(&frame, DType::F32).unwrap();
+    assert_eq!(f32_ht.desc().shape, vec![1, 3, out_h, out_w]);
+    assert_eq!(f32_ht.desc().layout, Layout::Nchw);
+    let f32_vals = f32_ht.to_f32().unwrap();
+    for c in 0..3 {
+        for y in 0..out_h {
+            let sy = y.min(h - 1);
+            for x in 0..out_w {
+                let sx = x.min(w - 1);
+                let expected = (rgb[(sy * w + sx) * 3 + c] as f32) / 127.5 - 1.0;
+                let got = f32_vals[(c * out_h + y) * out_w + x];
+                assert_eq!(got.to_bits(), expected.to_bits(), "F32 mismatch at ({c},{y},{x})");
+            }
+        }
+    }
+
+    // Verify BF16 edge-replicate padding bit-for-bit.
+    let bf16_ht = frame_rgb8_to_padded_host_tensor(&frame, DType::Bf16).unwrap();
+    assert_eq!(bf16_ht.desc().shape, vec![1, 3, out_h, out_w]);
+    assert_eq!(bf16_ht.desc().layout, Layout::Nchw);
+    let bf16_raw = bf16_ht.bytes();
+    for c in 0..3 {
+        for y in 0..out_h {
+            let sy = y.min(h - 1);
+            for x in 0..out_w {
+                let sx = x.min(w - 1);
+                let expected_bits = f32_to_bf16_bits((rgb[(sy * w + sx) * 3 + c] as f32) / 127.5 - 1.0);
+                let idx = ((c * out_h + y) * out_w + x) * 2;
+                let got_bits = u16::from_le_bytes([bf16_raw[idx], bf16_raw[idx + 1]]);
+                assert_eq!(got_bits, expected_bits, "BF16 mismatch at ({c},{y},{x})");
+            }
+        }
+    }
+
+    // Verify `finish_frame_to_rgb8` letterbox packing across CropBicubicHwc (BF16 & F32) and
+    // CropOnlyNchw (BF16 & F32 with exact 2x2 constant-block area downscale) on non-square
+    // fitted (10x6) inside canvas (16x10) -> left = 3, top = 2.
+    let fitted = (10usize, 6usize);
+    let canvas = (16usize, 10usize);
+    let (left, top) = (3usize, 2usize);
+    let mut hwc_f32 = Vec::with_capacity(fitted.1 * fitted.0 * 3);
+    let mut hwc_bf16_bytes = Vec::with_capacity(fitted.1 * fitted.0 * 3 * 2);
+    let mut expected_f32_px = Vec::with_capacity(fitted.1 * fitted.0 * 3);
+    let mut expected_bf16_px = Vec::with_capacity(fitted.1 * fitted.0 * 3);
+    for y in 0..fitted.1 {
+        for x in 0..fitted.0 {
+            for c in 0..3 {
+                let byte = ((x * 17 + y * 31 + c * 53) % 256) as u8;
+                let v = (byte as f32) / 127.5 - 1.0;
+                hwc_f32.push(v);
+                expected_f32_px.push(((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8);
+                let bits = f32_to_bf16_bits(v);
+                hwc_bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+                let v_q = bf16_bits_to_f32(bits);
+                expected_bf16_px.push(((v_q + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+
+    // Build 20x12 NCHW where each 2x2 block repeats the exact 10x6 pixel value so area downscale
+    // matches analytically.
+    let (crop_w, crop_h) = (20usize, 12usize);
+    let mut nchw_f32 = vec![0.0f32; 3 * crop_h * crop_w];
+    let mut nchw_bf16_bytes = vec![0u8; 3 * crop_h * crop_w * 2];
+    for c in 0..3 {
+        for y in 0..crop_h {
+            let fy = y / 2;
+            for x in 0..crop_w {
+                let fx = x / 2;
+                let v = hwc_f32[(fy * fitted.0 + fx) * 3 + c];
+                let idx = (c * crop_h + y) * crop_w + x;
+                nchw_f32[idx] = v;
+                let bits = f32_to_bf16_bits(v).to_le_bytes();
+                nchw_bf16_bytes[idx * 2] = bits[0];
+                nchw_bf16_bytes[idx * 2 + 1] = bits[1];
+            }
+        }
+    }
+
+    let assert_letterboxed = |img: &RgbImage, expected_inner: &[u8], label: &str| {
+        assert_eq!((img.width, img.height), canvas, "{label} canvas size");
+        for y in 0..canvas.1 {
+            for x in 0..canvas.0 {
+                let off = (y * canvas.0 + x) * 3;
+                let got = &img.data[off..off + 3];
+                if y >= top && y < top + fitted.1 && x >= left && x < left + fitted.0 {
+                    let ioff = ((y - top) * fitted.0 + (x - left)) * 3;
+                    assert_eq!(
+                        got,
+                        &expected_inner[ioff..ioff + 3],
+                        "{label} interior mismatch at ({x},{y})"
+                    );
+                } else {
+                    assert_eq!(got, &[0, 0, 0], "{label} border non-black at ({x},{y})");
+                }
+            }
+        }
+    };
+
+    let eng = Engine::cpu(SmArch::Sm120);
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+
+    let (hwc_bf16_img, hwc_f32_img, nchw_bf16_img, nchw_f32_img) = host
+        .run_request(&mut env, 1, move |req| {
+            Box::pin(async move {
+                let t_hwc_bf16 = req
+                    .import(HostTensor::from_raw(
+                        TensorDesc::contiguous(vec![1, fitted.1, fitted.0, 3], DType::Bf16),
+                        hwc_bf16_bytes,
+                    )?)
+                    .await?;
+                let img1 = finish_frame_to_rgb8(
+                    req,
+                    &t_hwc_bf16,
+                    FlashDecodeOutputMode::CropBicubicHwc {
+                        crop_h: fitted.1,
+                        crop_w: fitted.0,
+                        fit_h: fitted.1,
+                        fit_w: fitted.0,
+                    },
+                    fitted,
+                    canvas,
+                )
+                .await?;
+
+                let t_hwc_f32 = req
+                    .import(HostTensor::from_f32(
+                        &hwc_f32,
+                        vec![1, fitted.1, fitted.0, 3],
+                    )?)
+                    .await?;
+                let img2 = finish_frame_to_rgb8(
+                    req,
+                    &t_hwc_f32,
+                    FlashDecodeOutputMode::CropBicubicHwc {
+                        crop_h: fitted.1,
+                        crop_w: fitted.0,
+                        fit_h: fitted.1,
+                        fit_w: fitted.0,
+                    },
+                    fitted,
+                    canvas,
+                )
+                .await?;
+
+                let t_nchw_bf16 = req
+                    .import(HostTensor::from_raw(
+                        TensorDesc::new(vec![1, 3, crop_h, crop_w], DType::Bf16, Layout::Nchw),
+                        nchw_bf16_bytes,
+                    )?)
+                    .await?;
+                let img3 = finish_frame_to_rgb8(
+                    req,
+                    &t_nchw_bf16,
+                    FlashDecodeOutputMode::CropOnlyNchw { crop_h, crop_w },
+                    fitted,
+                    canvas,
+                )
+                .await?;
+
+                let t_nchw_f32 = req
+                    .import(
+                        HostTensor::from_f32(&nchw_f32, vec![1, 3, crop_h, crop_w])?
+                            .with_layout(Layout::Nchw),
+                    )
+                    .await?;
+                let img4 = finish_frame_to_rgb8(
+                    req,
+                    &t_nchw_f32,
+                    FlashDecodeOutputMode::CropOnlyNchw { crop_h, crop_w },
+                    fitted,
+                    canvas,
+                )
+                .await?;
+
+                Ok((img1, img2, img3, img4))
+            })
+        })
+        .unwrap();
+
+    assert_letterboxed(&hwc_bf16_img, &expected_bf16_px, "CropBicubicHwc BF16");
+    assert_letterboxed(&hwc_f32_img, &expected_f32_px, "CropBicubicHwc F32");
+    assert_letterboxed(&nchw_bf16_img, &expected_bf16_px, "CropOnlyNchw BF16");
+    assert_letterboxed(&nchw_f32_img, &expected_f32_px, "CropOnlyNchw F32");
 }

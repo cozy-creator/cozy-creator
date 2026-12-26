@@ -2,9 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::{Error, Result};
-use tensorfs::format::{
-    COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE, Component, Header, V2_REQUIRED_ERROR,
-};
+use tensorfs::format::{Component, V2_REQUIRED_ERROR};
 
 macro_rules! ensure_cfg {
     ($cond:expr, $($arg:tt)+) => {
@@ -158,28 +156,6 @@ impl SeedVr2DitConfig {
         cfg.validate()?;
         Ok(cfg)
     }
-
-    /// Locate the `cozy.seedvr2.dit/1` component in a `cozytensors/2` header and parse its config.
-    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header
-            .component(DIT_COMPONENT_NAME)
-            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_DIT))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_DIT))
-            })
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "checkpoint has no `{COZY_ARCH_SEEDVR2_DIT}` component"
-                ))
-            })?;
-        Ok((comp.name.clone(), Self::from_config(comp)?))
-    }
 }
 
 /// Configuration for `VideoAutoencoderKLWrapper` (`s8_c16_t4_inflation_sd3.yaml`, 250 tensors).
@@ -273,28 +249,6 @@ impl SeedVr2VaeConfig {
             })?;
         cfg.validate()?;
         Ok(cfg)
-    }
-
-    /// Locate the `cozy.seedvr2.vae/1` component in a `cozytensors/2` header and parse its config.
-    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header
-            .component(VAE_COMPONENT_NAME)
-            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_VAE))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_SEEDVR2_VAE))
-            })
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "checkpoint has no `{COZY_ARCH_SEEDVR2_VAE}` component"
-                ))
-            })?;
-        Ok((comp.name.clone(), Self::from_config(comp)?))
     }
 }
 
