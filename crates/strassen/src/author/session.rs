@@ -2596,6 +2596,29 @@ mod tests {
         assert_eq!([&chats[0], &chats[1], &more[0]].map(away), [false, true, false]);
     }
 
+    /// A saved chat has these rows too, and such ones leave the card first. But a running one writes behind them.
+    #[test]
+    fn rows_that_a_chat_writes_behind_stay_longer_than_blocks() {
+        for (from, stay) in [(10, true), (9, false)] {
+            let (mut session, [graph, _], [all, _]) = eight_blocks();
+            let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+            session.backend_mut().config_mut().oom_limit_bytes = Some(all + BLOCK);
+            let chat = session.import_tensor(state.clone(), &vec![0; BLOCK as usize]).unwrap();
+            session.retain_saved(&chat, 10).unwrap();
+            assert_eq!(session.backend_mut().write_behind(&chat, (1, 1), from), stay, "10 tokens are saved");
+            if stay {
+                assert!(!session.backend_mut().write_behind(&chat, (1, 2), 10), "one does already");
+            }
+            word(&mut session, &graph, std::slice::from_ref(&chat), 0);
+            // The working memory makes room for one of these.
+            for _ in 0..2 {
+                session.alloc_zeroed_tensor_to_grow(state.clone(), 0).unwrap();
+            }
+            assert_eq!(session.tensor_store().is_in_host_ram_tier(&chat).unwrap(), !stay);
+            assert_eq!(session.stats().pinned_weights_evicted_total > 0, stay, "blocks left instead");
+        }
+    }
+
     /// The plan of a drafted step has already left the head its room, so from the second round on it seemed to cost
     /// nothing, and `auto` went on however few drafts were kept.
     #[test]
