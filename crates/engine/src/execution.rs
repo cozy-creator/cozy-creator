@@ -4847,7 +4847,7 @@ impl Engine {
         }
     }
     /// What a stopped engine's runs left below `root`: all that belongs to no run still going. No row names a call's own (`RunTable`).
-    fn drop_left(&self, root: &Path) {
+    pub(crate) fn drop_left(&self, root: &Path) {
         for entry in ["staging", "scratch"].iter().filter_map(|sub| fs::read_dir(root.join(sub)).ok()).flatten().flatten() {
             let ended = match self.get(&entry.file_name().to_string_lossy()) {
                 Ok(record) => record.state.terminal(),
@@ -6708,6 +6708,43 @@ pub(crate) mod tests {
         let engine = Engine::open(&dir.join("engine"), crate::storage::open(&dir.join("store")).unwrap()).unwrap();
         crate::private_io::admit(&engine, storage, &format!("{:064x}", 1), "actor").unwrap();
         engine
+    }
+
+    /// What a crashed run left in its project goes as that opens, also if its row went with a lock. Another Cozy's run keeps its files, and so
+    /// does one that isn't over.
+    #[test]
+    fn what_a_crashed_run_left_goes_as_its_project_opens() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let root = crate::private_io::root(&storage).unwrap();
+        let left = ["staging/77/1a2b", "scratch/77"].map(|at| root.join(at));
+        let leaves = || left.iter().for_each(|at| { fs::create_dir_all(at).unwrap(); fs::write(at.join("frame"), "a frame").unwrap(); });
+        let there = || [left[0].exists(), left[1].exists()];
+        leaves();
+        crate::private_io::records(&storage).unwrap();
+        let other = rusqlite::Connection::open(root.join("objects.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        drop(engine);
+        let engine = Engine::open(&dir.path().join("engine"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, &storage, &format!("{:064x}", 1), "actor").unwrap();
+        assert_eq!(there(), [true; 2], "another Cozy has a run here");
+        other.execute_batch("ROLLBACK").unwrap();
+        let engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(there(), [false; 2]);
+        let writes = other.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        assert!(writes.is_ok(), "others may write here again: {writes:?}");
+
+        // One that isn't over keeps its own.
+        let run = waits_in(&engine, "waits", &storage);
+        let its = engine.staging(&run).unwrap();
+        let engine = opened_again(engine, dir.path(), &storage);
+        assert!(its.exists());
+        // It ended without clearing up, and a lock took its row away.
+        engine.cancel(&run, "actor").unwrap();
+        fs::create_dir_all(&its).unwrap();
+        engine.close_private_storage(&project).unwrap();
+        let _engine = opened_again(engine, dir.path(), &storage);
+        assert!(!its.exists());
     }
 
     /// A project keeps the plans of the requests it planned last. Others go as it opens without an unfinished run.
