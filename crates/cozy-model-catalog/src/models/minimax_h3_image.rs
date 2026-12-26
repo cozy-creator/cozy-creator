@@ -40,21 +40,6 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         ..SlotSpec::EMPTY
     },
     SlotSpec {
-        name: "vae",
-        kind: SlotKind::Vae,
-        required: false,
-        default_ref: None,
-        class: Some("H3ImageDecoder"),
-        components: &["vae_decoder"],
-        component_use: &[
-            ("decode", &["vae_decoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        label: Some("VAE decoder"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
         name: "vae_encoder",
         kind: SlotKind::Checkpoint,
         required: false,
@@ -142,6 +127,10 @@ const H3_IMAGE_DIT_INCLUDE: &[&str] = &[
     "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight",
     "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight",
     "transformer.context_embedder.weight",
+    "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight",
+    "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight",
+    "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight",
+    "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight",
 ];
 
 const fn h3_image_pe_recipe(
@@ -167,7 +156,7 @@ const fn h3_image_dit_recipe(
         name, lane, export, fingerprint, calibrate: None, model_class: "H3Image",
         component_use: &[("decode", &["vae_decoder"]), ("denoise", &["transformer"])],
         plan: QuantizePlanSpec {
-            kind: "quantization", encoding: "int8.convrot", components: &["transformer"],
+            kind: "quantization", encoding: "int8.convrot", components: &["transformer", "vae_decoder"],
             include: H3_IMAGE_DIT_INCLUDE, exclude: &[], encodings,
             output_precision: Some("preserve"), hook: None,
         },
@@ -177,8 +166,8 @@ const fn h3_image_dit_recipe(
 const RECIPES: &[RecipeSpec] = &[
     h3_image_pe_recipe("expander_q8_0", "q8_0", "EXPANDER_Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
     h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.blk.*.ffn_*", "ggml.q4_k")]),
-    h3_image_dit_recipe("int8", "int8", "INT8", "sha256:c7a5150efd168a3ea1878fe9babd4e1840e53842d860b9385f296eb635929e97", &[]),
-    h3_image_dit_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:f7b433b0cb3fc9997563f13df6e7a0492a3fc125cf92055e116f13dc2a7cc645", &[("transformer.transformer_blocks.*", "nvfp4")]),
+    h3_image_dit_recipe("int8", "int8", "INT8", "sha256:73bdfd546d21e3a31b41cc19303128a8dc2d6f4a46b11b62ab5167929c06db81", &[]),
+    h3_image_dit_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:70f67e244d9be510f0473e289a7ee23274e3332482eecf3f0b014032be2ec99b", &[("transformer.transformer_blocks.*", "nvfp4")]),
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[

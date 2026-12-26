@@ -173,8 +173,7 @@ pub use tiling::{
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
-    stitch_tiles_f32, temporal_blend_weights,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{

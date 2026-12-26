@@ -405,7 +405,7 @@ impl Walk {
             return match (ended.status, ended.reason) {
                 (Status::Completed, _) => Ok(ended.result.unwrap_or_default()),
                 _ if !wanted()? => Err(stopped()),
-                (Status::Canceled, _) if matches!(how, How::Ahead) => Err(stopped()),
+                (Status::Canceled, _) if matches!(how, How::Ahead) || vault::hidden(&self.project.root) => Err(stopped()),
                 (_, Some(reason)) => Err(Error::new(Kind::Unavailable, reason.code, reason.message)),
                 (_, None) => Err(Error::new(Kind::Unavailable, compaction::FAILED, "the run that did was stopped")),
             };
@@ -540,9 +540,9 @@ impl Unsummed {
     }
 }
 
-/// Whether nothing goes on for `project` here: it's closing, or its folder was moved.
+/// Whether nothing goes on for `project` here: it's locking or closing, or its folder was moved.
 async fn stops(project: &Arc<Project>) -> bool {
-    !project.in_place() || vault::admit_work(project).await.is_err()
+    !project.in_place() || vault::hidden(&project.root) || vault::admit_work(project).await.is_err()
 }
 
 /// Goes on with every summary `project` owes ahead of time, each in a task of its own.
@@ -574,8 +574,12 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     }
 }
 
-/// What `wanted` names, by its box and answer, was stopped by a person: no summary of it is made ahead of time any more.
+/// What `wanted` names, by its box and answer, was stopped by a person: no summary of it is made ahead of time any more. A lock stops
+/// everything, but its project still owes those summaries: they're asked for again once it's open.
 pub(super) fn halted(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool) -> Result<(), Error> {
+    if vault::hidden(&project.root) {
+        return Ok(());
+    }
     let sums = project.folder.walk_now()?.walk.sums;
     let stops: Vec<String> = sums.into_iter().filter(|(answer, sum)| wanted(&sum.name, answer)).map(|(answer, _)| answer).collect();
     if stops.is_empty() {
