@@ -55,7 +55,7 @@ pub use crate::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
     PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
     STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, SupportedPolicies,
-    apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
+    apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables, flow_outpaint_tables,
     blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,

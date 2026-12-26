@@ -23,7 +23,7 @@ use strassen_media::edit_preserve::{
 };
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, outpaint_early_clamp_steps, prepare_flow_outpaint_from_host,
+    blend_flow_outpaint_velocity, flow_outpaint_tables, outpaint_early_clamp_steps, prepare_flow_outpaint_from_host,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -133,6 +133,21 @@ pub(crate) fn pictures_to_look_at<'a>(
     ref_decoded: &'a [(u32, u32, Vec<u8>)],
 ) -> impl Iterator<Item = &'a (u32, u32, Vec<u8>)> {
     source.into_iter().chain(ref_decoded.iter().skip(source.iter().len()))
+}
+
+/// The lock on an extended picture's latents: the reference's rows and how far each patch is held.
+pub(crate) fn latent_outpaint(
+    reference: Option<&(u32, u32, Vec<f32>)>,
+    (target_lat_h, target_lat_w): (u32, u32),
+    patches: Option<(u32, u32, u32, u32)>,
+) -> AuthorResult<Option<(Vec<f32>, Vec<f32>)>> {
+    let (Some((lh, lw, vals)), Some(rect)) = (reference, patches) else { return Ok(None) };
+    if (*lh, *lw) != (target_lat_h, target_lat_w) {
+        return Ok(None);
+    }
+    let z0 = patchify_video_latents(vals, crate::image_h3::H3_IMAGE_LATENT_CHANNELS, 1, *lh as usize, *lw as usize)
+        .map_err(|e| invalid_op("patchify_h3_z0", e))?;
+    Ok(Some((z0, build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, rect, 1))))
 }
 
 pub(crate) fn validate_even_latent_grid(
@@ -1127,6 +1142,19 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
         let dt_dev = req.import(HostTensor::from_f32(&[dt], vec![1])?).await?;
         let live_tail_offset = if is_capture { u_end } else { p_len };
 
+        let op_scalars = if latent_blend.is_some() {
+            let sn = times[s_idx + 1];
+            let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
+            let strength = if s_idx < clamp_steps && dt.abs() > 1e-6 { 1.0 } else { 0.0 };
+            Some((
+                req.import(HostTensor::from_f32(&[sn], vec![1, 1])?).await?,
+                req.import(HostTensor::from_f32(&[1.0 - sn], vec![1, 1])?).await?,
+                req.import(HostTensor::from_f32(&[inv_dt], vec![1, 1])?).await?,
+                req.import(HostTensor::from_f32(&[strength], vec![1, 1])?).await?,
+            ))
+        } else {
+            None
+        };
         match params.mode {
             H3ImageSampleMode::PddSingle { has_dynamic_heads } => {
                 let pdd_pair = if has_dynamic_heads {
@@ -1137,19 +1165,6 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
                             invalid_op("sample_h3_image_dit_with_kv_cache", format!("missing pdd_head.{s_idx}"))
                         })?;
                     Some((req.import(w_ht.clone()).await?, req.import(b_ht.clone()).await?))
-                } else {
-                    None
-                };
-                let op_scalars = if latent_blend.is_some() {
-                    let sn = times[s_idx + 1];
-                    let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
-                    let strength = if s_idx < clamp_steps && dt.abs() > 1e-6 { 1.0 } else { 0.0 };
-                    Some((
-                        req.import(HostTensor::from_f32(&[sn], vec![1, 1])?).await?,
-                        req.import(HostTensor::from_f32(&[1.0 - sn], vec![1, 1])?).await?,
-                        req.import(HostTensor::from_f32(&[inv_dt], vec![1, 1])?).await?,
-                        req.import(HostTensor::from_f32(&[strength], vec![1, 1])?).await?,
-                    ))
                 } else {
                     None
                 };
@@ -1204,8 +1219,8 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
                 let cur_a_in = cur_a.as_ref().expect("CoupledAudio initialized audio stream");
                 let mut outs = req
                     .compute_many(
-                        &((&cur, &norm_out_dev), (&cur_v, cur_a_in, &dt_dev)),
-                        |ops, ((hid, norm_out), (xv, xa, dt_v))| {
+                        &((&cur, &norm_out_dev), (&cur_v, cur_a_in, &dt_dev), latent_blend.as_ref(), op_scalars.as_ref()),
+                        |ops, ((hid, norm_out), (xv, xa, dt_v), lb, opsc)| {
                             let v_h = ops.slice(hid, 0, v_offset, params.target_len)?;
                             let v_pred = project_h3_modality_velocity_f32(
                                 ops,
@@ -1218,6 +1233,12 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
                                 patch_dim,
                                 None,
                             )?;
+                            let v_pred = match (lb, opsc) {
+                                (Some((z0, eps0, kw)), Some((w_z0, w_eps0, inv_dt, str_v))) => blend_flow_outpaint_velocity(
+                                    ops, v_pred, xv, z0, eps0, kw, w_z0, w_eps0, inv_dt, str_v,
+                                )?,
+                                _ => v_pred,
+                            };
                             let next_v = ops.add(xv, ops.scale_by(v_pred, dt_v)?)?;
                             let a_h = ops.slice(hid, 0, a_offset, audio_rows)?;
                             let a_pred = project_h3_modality_velocity_f32(
@@ -1420,9 +1441,6 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                 _ => return Err(invalid_op(OP, format!("inconsistent cond_rows for cond_len={}", params.cond_len))),
             };
             if let Some(ref blend) = latent_blend {
-                if !matches!(params.mode, H3ImageSampleMode::PddSingle { .. }) {
-                    return Err(invalid_op(OP, "latent_blend checkpoint only valid for PddSingle mode"));
-                }
                 expect_flow_outpaint_host(blend, params.target_len, patch_dim, OP)?;
             }
             let init_v = req.import(state).await?;
@@ -1618,15 +1636,31 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                     .with_progress_stage(Some("denoising"))
                     .with_tensor_table("adaln", blk_adalns)?
                     .with_tensor_table("norm_out", norm_adalns)?;
-                let cond = (static_packed.as_ref(), &cos_dev, &sin_dev);
+                let latent_blend = if let Some((z0, kw)) = fresh_outpaint {
+                    let z0 = req.import(HostTensor::from_f32(&z0, vec![params.target_len, patch_dim])?).await?;
+                    Some((z0, init_v.clone(), req.import(HostTensor::from_f32(&kw, vec![params.target_len, 1])?).await?))
+                } else if let Some((z0, eps0, kw)) = resumed_blend {
+                    Some((req.import(z0).await?, req.import(eps0).await?, req.import(kw).await?))
+                } else {
+                    None
+                };
+                let ms_sampler = if latent_blend.is_some() {
+                    let steps: Vec<(f32, f32)> = times.windows(2).map(|w| (w[0], w[1])).collect();
+                    flow_outpaint_tables(&steps, true)?
+                        .into_iter()
+                        .try_fold(ms_sampler, |s, (name, table)| s.with_tensor_table(name, table.into_iter().skip(start_step).collect()))?
+                } else {
+                    ms_sampler
+                };
+                let cond = (static_packed.as_ref(), &cos_dev, &sin_dev, &latent_blend);
                 let out = match req
-                    .sample_streams_resumable(vec![init_v, init_a], &ms_sampler, &cond, |ops, xs, st, (static_v, cos_v, sin_v)| {
+                    .sample_streams_resumable(vec![init_v, init_a], &ms_sampler, &cond, |ops, xs, st, (static_v, cos_v, sin_v, lb)| {
                         let step_idx = if params.attn_policy.backend.is_sparse() { start_step + st.index() } else { 0 };
                         let (v_pred, a_pred) = h3_image_step_forward(
                             ops, params.dit_cfg, &base_spec, xs[0], Some(xs[1]), st, static_v, cos_v, sin_v,
                             step_idx, None, None,
                         )?;
-                        Ok(vec![v_pred, a_pred])
+                        Ok(vec![apply_flow_outpaint_velocity(ops, v_pred, xs[0], st, lb)?, a_pred])
                     })
                     .await?
                 {
@@ -1635,7 +1669,7 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                         SampleOutcome::Paused { state_tensors, next_step, total_steps }
                     }
                 };
-                (out, None)
+                (out, latent_blend)
             }
         };
 

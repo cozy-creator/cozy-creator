@@ -924,27 +924,24 @@ pub fn outpaint_early_clamp_steps(num_steps: usize) -> usize {
         .clamp(1, num_steps - 1)
 }
 
-/// Attach per-step scalar tables (`op_w_z0`, `op_w_eps0`, `op_inv_dt`, `op_str`) to `sampler`
-/// for [`blend_flow_outpaint_velocity`] (`0 B` H2D per step).
+/// Per-step scalar tables (`op_w_z0`, `op_w_eps0`, `op_inv_dt`, `op_str`) for [`blend_flow_outpaint_velocity`] (`0 B` H2D per step), of
+/// all of a run's steps as `(now, next)`.
 ///
 /// Supports both rectified-flow Euler conventions:
 /// - `data_ward == false` (decreasing `sigma: 1 -> 0`, e.g. FLUX.3 Klein):
 ///   `z_known = (1 - sigma_next) * z0 + sigma_next * eps0`, `dt = sigma_next - sigma < 0`.
 /// - `data_ward == true` (increasing `t = 1 - sigma: 0 -> 1`, e.g. MiniMax-H3-Image):
 ///   `z_known = t_next * z0 + (1 - t_next) * eps0`, `dt = t_next - t > 0`.
-pub fn attach_flow_outpaint_tables(
-    sampler: strassen::prelude::Sampler,
-    steps: &[strassen::prelude::StepInfo],
+pub fn flow_outpaint_tables(
+    steps: &[(f32, f32)],
     data_ward: bool,
-) -> strassen::prelude::Result<strassen::prelude::Sampler> {
+) -> strassen::prelude::Result<[(&'static str, Vec<strassen::prelude::HostTensor>); 4]> {
     let clamp_steps = outpaint_early_clamp_steps(steps.len());
     let mut w_z0_ts = Vec::with_capacity(steps.len());
     let mut w_eps0_ts = Vec::with_capacity(steps.len());
     let mut inv_dt_ts = Vec::with_capacity(steps.len());
     let mut str_ts = Vec::with_capacity(steps.len());
-    for (idx, st) in steps.iter().enumerate() {
-        let s = st.sigma();
-        let sn = st.sigma_next();
+    for (idx, &(s, sn)) in steps.iter().enumerate() {
         let dt = sn - s;
         let (w_z0, w_eps0) = if data_ward { (sn, 1.0 - sn) } else { (1.0 - sn, sn) };
         let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
@@ -954,11 +951,17 @@ pub fn attach_flow_outpaint_tables(
         inv_dt_ts.push(strassen::prelude::HostTensor::from_f32(&[inv_dt], vec![1, 1])?);
         str_ts.push(strassen::prelude::HostTensor::from_f32(&[strength], vec![1, 1])?);
     }
-    sampler
-        .with_tensor_table("op_w_z0", w_z0_ts)?
-        .with_tensor_table("op_w_eps0", w_eps0_ts)?
-        .with_tensor_table("op_inv_dt", inv_dt_ts)?
-        .with_tensor_table("op_str", str_ts)
+    Ok([("op_w_z0", w_z0_ts), ("op_w_eps0", w_eps0_ts), ("op_inv_dt", inv_dt_ts), ("op_str", str_ts)])
+}
+
+/// [`flow_outpaint_tables`] of `sampler`'s `steps`, attached to it.
+pub fn attach_flow_outpaint_tables(
+    sampler: strassen::prelude::Sampler,
+    steps: &[strassen::prelude::StepInfo],
+    data_ward: bool,
+) -> strassen::prelude::Result<strassen::prelude::Sampler> {
+    let steps: Vec<(f32, f32)> = steps.iter().map(|st| (st.sigma(), st.sigma_next())).collect();
+    flow_outpaint_tables(&steps, data_ward)?.into_iter().try_fold(sampler, |s, (name, table)| s.with_tensor_table(name, table))
 }
 
 /// Velocity-space equivalent of rectified-flow latent outpaint compositing for `Request::sample`:

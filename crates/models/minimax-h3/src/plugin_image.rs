@@ -491,24 +491,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             packed_latents.ref_compressed_coords,
         );
 
-        let latent_outpaint = if can_latent_blend
-            && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
-            && let Some((lh, lw, vals)) = ref_latents_owned.first()
-            && (*lh, *lw) == (target_lat_h, target_lat_w)
-        {
-            let z0_rows = patchify_video_latents(
-                vals,
-                H3_IMAGE_LATENT_CHANNELS,
-                1,
-                *lh as usize,
-                *lw as usize,
-            )
-            .map_err(|e| invalid_op("patchify_h3_z0", e))?;
-            let keep_w = build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, (ox, oy, ow, oh), 1);
-            Some((z0_rows, keep_w))
-        } else {
-            None
-        };
+        let latent_outpaint = latent_outpaint(
+            ref_latents_owned.first(), (target_lat_h, target_lat_w), outpaint_overlap_tok_rect.filter(|_| can_latent_blend),
+        )?;
 
         (
             target_width,
