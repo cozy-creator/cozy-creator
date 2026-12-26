@@ -158,11 +158,6 @@ export function merge(base: string, ours: string, theirs: string): string {
   }).join("")
 }
 
-/** `merge`, but of two texts ours: it's Calcifer that says what comes of the two, by the heads ours was written on (crdt.rs `typed`). */
-export function mergeOne(base: string, ours: string, theirs: string): string {
-  return typeof mergedOf(base, ours, theirs) === "object" ? ours : merge(base, ours, theirs)
-}
-
 const isMap = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 
 /** What Rust's `trim_end` cuts: Unicode White_Space (JavaScript's `trimEnd` also cuts U+FEFF and keeps U+0085). */

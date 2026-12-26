@@ -1625,7 +1625,7 @@ impl Planning<'_> {
         }
         let splices: Vec<Splice> = ours.into_iter().filter(|one| !others.contains(one)).collect();
         match self.document.typed(id, at, heads, &splices, None) {
-            Ok(Some(typed)) if typed.lost.is_none() && typed.place == super::crdt::split_field_path(at) => Some(typed.words),
+            Ok(Some(typed)) if !typed.another && typed.place == super::crdt::split_field_path(at) => Some(typed.words),
             Ok(_) => {
                 self.conflict(path, json!(mine), json!(theirs), name, Some(at.split('.').next().unwrap_or(at)), rev);
                 self.force.then(|| mine.to_owned())

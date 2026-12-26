@@ -990,6 +990,19 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Ok((None, HistoryStepped { lost: passed, ..already(&now) }));
         }
         now.as_documented(&mut left, way)?;
+        // A step that only changed a text that stands against another's: that one is still told of.
+        for change in &left.changes {
+            let Change::Fields { name, fields } = change else { continue };
+            let id = now.written.find(name).map(|at| &now.written.boxes[at].id);
+            for lost in now.lost.iter().filter(|lost| Some(&lost.id) == id) {
+                let Some((before, after)) = fields.get(&lost.field) else { continue };
+                if let (Value::String(found), Value::String(is)) = way.ends(before, after)
+                    && *found == lost.stands && *is != lost.text && !super::edits::anew(found, is)
+                {
+                    project.folder.keep_beside(super::crdt::Lost { stands: is.clone(), ..lost.clone() })?;
+                }
+            }
+        }
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it.
         let mut marked = left;

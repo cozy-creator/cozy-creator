@@ -56,7 +56,10 @@ struct Beside {
 pub(super) struct Typed {
     pub place: Vec<String>,
     pub words: String,
-    pub lost: Option<Lost>,
+    /// It's another text than what's there by now.
+    pub another: bool,
+    /// The texts to keep beside it.
+    pub lost: Vec<Lost>,
 }
 
 /// One splice of a box's words, in Unicode code points: `delete` of them at `at`, then `insert`.
@@ -399,7 +402,7 @@ impl Document {
 
     /// Puts a space between words that ran together in a merge of `sides` (`joined`), and only that: a letter put in anew would lose its place
     /// to what others write beside it. After `settle_names`, which knows two names of one box that ran together. Whether there were any.
-    pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
+    fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
         let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
         let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
         let found = joined(&mut self.doc, &boxes, &sides)?;
@@ -756,7 +759,7 @@ impl Document {
             let now = self.projected_words(id, &steps);
             if to == Some(now.as_str()) { return Ok(None); }
             let words = spliced(&now, splices);
-            return Ok(Some(Typed { place: steps, words, lost: None }));
+            return Ok(Some(Typed { place: steps, words, another: false, lost: vec![] }));
         }
         let mut now = self.doc.clone();
         let mut then = now.fork_at(&heads).map_err(|_| {
@@ -766,23 +769,30 @@ impl Document {
             .ok_or_else(|| Error::new(Kind::Conflict, "words_moved", format!("The row that {path} was in is gone.")).remedy("Copy the words before you reload the box."))?;
         let current = words_of(&now, id, &place)?;
         if to == Some(current.as_str()) { return Ok(None); }
-        let was = node_at(&then, id, &steps);
-        if let Some((AmValue::Object(ObjType::Text), text)) = &was
-            && node_at(&now, id, &place).is_some_and(|(_, held)| held == *text)
-        {
-            for splice in splices {
-                splice_in(&mut then, text, splice)?;
+        let said = words_of(&then, id, &steps)?;
+        let typed = spliced(&said, splices);
+        let text = node_at(&then, id, &steps).filter(|was| matches!(was.0, AmValue::Object(ObjType::Text)) && node_at(&now, id, &place).is_some_and(|held| held.1 == was.1));
+        let (words, another) = match (merged(&said, &typed, &current), text) {
+            (Merged::One, _) => (typed, false),
+            (Merged::Other, _) => (current.clone(), false),
+            (_, Some((_, text))) => {
+                for splice in splices {
+                    splice_in(&mut then, &text, splice)?;
+                }
+                (together(now, then, &text)?, false)
             }
-            return Ok(Some(Typed { place, words: together(now, then, text)?, lost: None }));
-        }
-        let was = words_of(&then, id, &steps)?;
-        let words = spliced(&was, splices);
-        if let Merged::Two { .. } = merged(&was, &words, &current) {
-            // The newest, and what the person sees.
-            let lost = Lost { id: id.to_owned(), field: place[0].clone(), text: current, stands: words.clone() };
-            return Ok(Some(Typed { place, words, lost: Some(lost) }));
-        }
-        Ok(Some(Typed { place, words: merged_words(&was, &current, splices)?, lost: None }))
+            (Merged::Letters, None) => (merged_words(&said, &current, splices)?, false),
+            // A sync brought another text: what's typed is the newest, and what the person sees.
+            (Merged::Two { .. }, None) => (typed, true),
+        };
+        // As the box will have it, by which the others are told of. Not of the one this was typed on.
+        let mut stands = Value::from(words.as_str());
+        format::end_trimmed(&mut stands);
+        let stands = stands.as_str().unwrap_or_default().to_owned();
+        let beside = self.lost_since(id, &place[0], &current, &heads);
+        let lost = another.then_some(current).into_iter().chain(beside).filter(|text| *text != said && *text != stands);
+        let lost = lost.map(|text| Lost { id: id.to_owned(), field: place[0].clone(), text, stands: stands.clone() }).collect();
+        Ok(Some(Typed { place, words, another, lost }))
     }
 
     /// The fields of box `id` as the document stood at `heads`: what a save made there was made from. None: it stands there still, or has no such

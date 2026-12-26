@@ -48,6 +48,12 @@ fn kept(from: &str, to: &str, was: &[Range<usize>], is: &[Range<usize>]) -> Vec<
     kept
 }
 
+/// Whether `to` is another text than `from`, and no change of it: less than half of its words are left.
+pub(super) fn anew(from: &str, to: &str) -> bool {
+    let (was, is) = (words(from), words(to));
+    kept(from, to, &was, &is).len() * 2 < was.len() || was.is_empty()
+}
+
 /// What a text becomes that two sides changed apart (cl-1574).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Merged {

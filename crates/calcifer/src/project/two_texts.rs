@@ -2,7 +2,7 @@
 //! kept beside it, so that the project's warnings name it and Undo brings it.
 use serde::Deserialize;
 
-use super::super::{edits::{Merged, merged}, written::text_renamed};
+use super::super::{edits::{Merged, anew, merged}, written::text_renamed};
 use super::*;
 
 /// A text that didn't stand has an entry of its own at the root of the document, which a build that doesn't know it carries along.
@@ -38,6 +38,9 @@ fn key_of(id: &str, field: &str, text: &str) -> String {
     format!("{BESIDE}{}", &hex::encode(key.finalize())[..32])
 }
 
+/// A box, by id, and the keys to a text in its fields.
+type Place = (String, Vec<String>);
+
 /// One text as both sides have it.
 struct Both {
     /// Where it is in its box: a field, or a key in one.
@@ -69,17 +72,17 @@ impl Both {
 
 impl Document {
     /// Decides each text that `sides` changed apart, where it's two texts now and not two changes of one. It goes by what the sides say at the
-    /// place, not by how the merge put their letters together. After `settle_names`, before `part_words`. Whether it changed any.
+    /// place, not by how the merge put their letters together. The others' words are parted (`part_words`). After `settle_names`. Whether it
+    /// changed any.
     pub(in crate::project) fn settle_texts(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
         let mut sides = sides.to_vec();
         sides.sort_unstable();
-        let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.map(|(value, id)| (value.to_owned(), id)).filter(|_| sides.len() > 1) else {
-            return Ok(false);
-        };
-        let names = self.names();
+        let Some(boxes) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1).map(|(_, boxes)| boxes) else { return Ok(false) };
+        let (names, kept) = (self.names(), self.entries());
         // By box and place: the map it's in, and what it has to say.
-        let mut stands: BTreeMap<(String, Vec<String>), (ObjId, String)> = BTreeMap::new();
-        let (mut beside, mut gone) = (BTreeMap::new(), BTreeSet::new());
+        let mut stands: BTreeMap<Place, (ObjId, String)> = BTreeMap::new();
+        // The texts that don't stand there, and those that one of them has become since.
+        let (mut beside, mut gone): (BTreeMap<Place, (ObjId, BTreeSet<String>)>, BTreeSet<String>) = (BTreeMap::new(), BTreeSet::new());
         // More than two go in pairs: each with what's decided of those before it.
         for nth in 1..sides.len() {
             let (before, side) = (&sides[..nth], &sides[nth..=nth]);
@@ -107,12 +110,19 @@ impl Document {
                 }
                 let one_stands = one_stands(&texts);
                 for text in texts {
-                    let (becomes, written) = (text.becomes(), text.written());
+                    let (becomes, written, place) = (text.becomes(), text.written(), (id.clone(), text.steps.clone()));
+                    // One that lost before is told of beside what stands by now, if one side changed that and didn't know of the other.
+                    for lost in kept.iter().filter(|lost| lost.id == id && lost.field == text.steps[0] && lost.text != text.was) {
+                        let knows = |heads: &[ChangeHash]| self.doc.get_at(ROOT, lost.key(), heads).is_ok_and(|held| held.is_some());
+                        if text.one == lost.stands && knows(before) && !knows(side) || text.other == lost.stands && knows(side) && !knows(before) {
+                            beside.entry(place.clone()).or_insert_with(|| (text.parent.clone(), BTreeSet::new())).1.insert(lost.text.clone());
+                        }
+                    }
                     // Changed on one side only: the merge has it as it is there.
                     if !text.apart && (text.one == text.was || text.other == text.was) {
                         continue;
                     }
-                    let Both { steps, parent, was, one, other, apart, .. } = text;
+                    let Both { parent, was, one, other, apart, .. } = text;
                     let words = match becomes {
                         Merged::One => one,
                         Merged::Other => other,
@@ -122,51 +132,67 @@ impl Document {
                             let (words, text) = if one_stands { (one, other) } else { (other, one) };
                             if written {
                                 // One that lost before and went on, not knowing of it: this is what it says by now.
-                                gone.insert(key_of(&id, &steps[0], &was));
-                                let lost = Lost { id: id.clone(), field: steps[0].clone(), text, stands: words.clone() };
-                                beside.insert(lost.key(), lost.row());
+                                gone.insert(key_of(&id, &place.1[0], &was));
+                                beside.entry(place.clone()).or_insert_with(|| (parent.clone(), BTreeSet::new())).1.insert(text);
                             }
                             words
                         }
                     };
-                    stands.insert((id.clone(), steps), (parent, words));
+                    stands.insert(place, (parent, words));
                 }
             }
         }
         let mut puts = vec![];
         for ((_, steps), (parent, words)) in stands {
-            let key = steps.into_iter().next_back().expect("a place");
-            let now = match self.doc.get(&parent, key.as_str()).map_err(invalid)? {
-                Some((value, child)) => said_now(&self.doc, &child, value)?,
-                None => None,
-            };
-            if now.unwrap_or_default() != words {
-                puts.push((parent, key, words));
+            if self.words_in(&parent, &steps)? != words {
+                puts.push((parent, steps.into_iter().next_back().expect("a place"), words));
             }
         }
-        gone.retain(|key| !beside.contains_key(key) && self.projection.contains_key(key));
-        beside.retain(|key, row| root_value(&self.projection, key) != Some(row));
-        if puts.is_empty() && gone.is_empty() && beside.is_empty() {
-            return Ok(false);
+        if !puts.is_empty() {
+            let leaves = format!("{:?}", puts.iter().map(|(parent, key, words)| (parent.to_string(), key, words)).collect::<Vec<_>>());
+            self.alike(&leaves, |held| {
+                // A text of its own, not the mixed one made right: letters put back in it would be new ones, and what another goes on typing on the
+                // old ones would land beside them.
+                for (parent, key, words) in &puts {
+                    let text = held.doc.put_object(parent, key.as_str(), ObjType::Text).map_err(invalid)?;
+                    held.doc.splice_text(&text, 0, 0, words).map_err(invalid)?;
+                }
+                held.doc.commit();
+                held.read_again()
+            })?;
         }
-        let leaves = format!("{:?}{gone:?}{beside:?}", puts.iter().map(|(parent, key, words)| (parent.to_string(), key, words)).collect::<Vec<_>>());
-        self.alike(&leaves, |held| {
-            // A text of its own, not the mixed one made right: letters put back in it would be new ones, and what another goes on typing on the old
-            // ones would land beside them.
-            for (parent, key, words) in &puts {
-                let text = held.doc.put_object(parent, key.as_str(), ObjType::Text).map_err(invalid)?;
-                held.doc.splice_text(&text, 0, 0, words).map_err(invalid)?;
+        let parted = self.part_words(&sides)?;
+        // By what the texts say in the end.
+        let mut rows = BTreeMap::new();
+        for ((id, steps), (parent, texts)) in beside {
+            let stands = self.words_in(&parent, &steps)?;
+            for text in texts.into_iter().filter(|text| *text != stands) {
+                let lost = Lost { id: id.clone(), field: steps[0].clone(), text, stands: stands.clone() };
+                rows.insert(lost.key(), lost.row());
             }
-            for key in &gone {
-                held.doc.delete(ROOT, key.as_str()).map_err(invalid)?;
-            }
-            for (key, row) in &beside {
-                put_changed(&mut held.doc, &ROOT, Prop::Map(key.clone()), None, row, false)?;
-            }
-            held.doc.commit();
-            held.read_again()
-        })?;
-        Ok(true)
+        }
+        gone.retain(|key| !rows.contains_key(key) && self.projection.contains_key(key));
+        rows.retain(|key, row| root_value(&self.projection, key) != Some(row));
+        if !gone.is_empty() || !rows.is_empty() {
+            self.alike(&format!("{gone:?}{rows:?}"), |held| {
+                for key in &gone {
+                    held.doc.delete(ROOT, key.as_str()).map_err(invalid)?;
+                }
+                for (key, row) in &rows {
+                    put_changed(&mut held.doc, &ROOT, Prop::Map(key.clone()), None, row, false)?;
+                }
+                held.doc.commit();
+                held.read_again()
+            })?;
+        }
+        Ok(parted || !puts.is_empty() || !gone.is_empty() || !rows.is_empty())
+    }
+
+    /// The words at the end of `steps`, in the map `parent`.
+    fn words_in(&self, parent: &ObjId, steps: &[String]) -> Result<String, Error> {
+        let held = self.doc.get(parent, steps.last().expect("a place").as_str()).map_err(invalid)?;
+        let words = held.map(|(value, child)| materialize(&self.doc, &child, value, "", None)).transpose()?;
+        Ok(words.and_then(|words| words.as_str().map(str::to_owned)).unwrap_or_default())
     }
 
     /// Keeps `lost` beside what's written in its place.
@@ -176,10 +202,20 @@ impl Document {
         self.update_projection(next)
     }
 
+    fn entries(&self) -> Vec<Lost> {
+        let rows = self.projection.keys().filter(|key| key.starts_with(BESIDE)).filter_map(|key| root_value(&self.projection, key)?.as_str());
+        rows.filter_map(|row| serde_json::from_str(row).ok()).collect()
+    }
+
+    /// The texts beside field `field` of box `id` that whoever wrote on it at `heads` can't have known of.
+    pub(in crate::project) fn lost_since(&self, id: &str, field: &str, stands: &str, heads: &[ChangeHash]) -> Vec<String> {
+        let there = self.entries().into_iter().filter(|lost| lost.id == id && lost.field == field && lost.stands == stands);
+        there.filter(|lost| !self.doc.get_at(ROOT, lost.key(), heads).is_ok_and(|held| held.is_some())).map(|lost| lost.text).collect()
+    }
+
     /// The texts that didn't stand, where what stands in their place still does.
     pub(in crate::project) fn lost(&self) -> Vec<Lost> {
-        let entries = self.projection.iter().filter(|(key, _)| key.starts_with(BESIDE)).filter_map(|(key, _)| root_value(&self.projection, key)?.as_str());
-        entries.filter_map(|said| serde_json::from_str::<Lost>(said).ok()).filter(|lost| {
+        self.entries().into_iter().filter(|lost| {
             let held = root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(&lost.id)).filter(|held| present(held));
             held.and_then(|held| held.get("fields")?.get(&lost.field)).is_some_and(|value| says(value, &lost.stands))
         }).collect()
@@ -347,18 +383,15 @@ fn says(value: &Value, words: &str) -> bool {
     }
 }
 
-/// `wanted`, what a step back would put for `found`, with the text that `lost` has where `found` says what it stood against.
+/// `wanted`, what a step back would put for `found`, with the text that `lost` has where `found` says what it stood against. Not where the step only
+/// changed that text.
 pub(in crate::project) fn with_lost(found: &Value, wanted: &Value, lost: &Lost) -> Value {
     match (found, wanted) {
-        (Value::String(stands), Value::String(was)) if stands != was && *stands == lost.stands => lost.text.clone().into(),
+        (Value::String(stands), Value::String(was)) if *stands == lost.stands && anew(stands, was) => lost.text.clone().into(),
         (Value::Array(items), Value::Array(were)) if items.len() == were.len() => items.iter().zip(were).map(|(found, wanted)| with_lost(found, wanted, lost)).collect(),
         (Value::Object(fields), Value::Object(were)) => {
             were.iter().map(|(key, wanted)| (key.clone(), fields.get(key).map_or_else(|| wanted.clone(), |found| with_lost(found, wanted, lost)))).collect::<Map<_, _>>().into()
         }
         _ => wanted.clone(),
     }
-}
-
-fn said_now(doc: &AutoCommit, id: &ObjId, value: AmValue<'_>) -> Result<Option<String>, Error> {
-    Ok(materialize(doc, id, value, "", None)?.as_str().map(str::to_owned))
 }

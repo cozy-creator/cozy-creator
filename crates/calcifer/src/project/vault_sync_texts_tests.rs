@@ -146,7 +146,7 @@ async fn undo_of_the_text_that_stands_brings_the_other() {
 /// A person types on what they see while a sync brings the other text. What's typed stands, and the other is told of: never the two mixed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_typed_as_a_sync_brings_the_other_text_stands() {
-    for (on_a, on_b) in [(LIGHTHOUSE, STORM), (STORM, LIGHTHOUSE)] {
+    for (on_a, on_b, more) in [(LIGHTHOUSE, STORM, ", seen from a boat"), (STORM, LIGHTHOUSE, ", seen from a boat"), (LIGHTHOUSE, STORM, ", seen "), (STORM, LIGHTHOUSE, ", seen ")] {
         let f = Fixture::new().await;
         edit(&f.a, |_, written| {
             written.stamp_vocab();
@@ -160,14 +160,114 @@ async fn what_is_typed_as_a_sync_brings_the_other_text_stands() {
         for of in [&b, &a] {
             f.sync_open(&of.1, &of.0).await.unwrap();
         }
-        let lost = if field(&a, "one", "description") == json!(on_a) { vec![] } else { vec![on_b.to_owned()] };
-        let to = format!("{on_a}, seen from a boat");
+        let to = format!("{on_a}{more}");
         let (status, said) = ask("PATCH", &a, "assets/one", json!({"fields": {}, "typed": {"heads": heads, "fields": {"description": edits(on_a, &to)}, "to": {"description": to}}})).await;
         assert_eq!(status, 200, "{said}");
         for of in [&a, &b] {
             f.sync_open(&of.1, &of.0).await.unwrap();
-            assert_eq!((field(of, "one", "description"), told(of)), (json!(to), lost.clone()));
+            assert_eq!((field(of, "one", "description"), told(of)), (json!(to.trim_end()), vec![on_b.to_owned()]), "{more:?}");
         }
+    }
+}
+
+/// Whoever goes on writing without knowing that a sync decided meanwhile: the other text is still told of, by what stands then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_text_is_told_of_while_one_goes_on() {
+    for (on_a, on_b) in [(LIGHTHOUSE, STORM), (STORM, LIGHTHOUSE)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.boxes[0].set("description", json!(FOX));
+        });
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let [a, b, c] = [calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await];
+        save(&a, "one", json!({"description": on_a})).await;
+        save(&b, "one", json!({"description": on_b})).await;
+        // B decides, and A goes on before it hears of that.
+        for of in [&a, &b] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let more = format!("{on_a}, wide shot");
+        save(&a, "one", json!({"description": more})).await;
+        for of in [&a, &b] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let is = field(&a, "one", "description");
+        let other = if is == json!(more) { on_b.to_owned() } else { more.clone() };
+        assert!([json!(more), json!(on_b)].contains(&is), "{is}");
+        for of in [&a, &b] {
+            assert_eq!((field(of, "one", "description"), told(of)), (is.clone(), vec![other.clone()]));
+        }
+        // The third has another text yet, and knows of neither.
+        let boat = "an empty boat drifts across a lake of glass";
+        save(&c, "one", json!({"description": boat})).await;
+        for of in [&c, &a, &b, &c] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let mut texts = vec![boat.to_owned(), more, on_b.to_owned()];
+        let is = field(&a, "one", "description");
+        texts.retain(|text| is != json!(text));
+        assert_eq!(texts.len(), 2, "{is}");
+        texts.sort();
+        for of in [&a, &b, &c] {
+            let mut told = told(of);
+            told.sort();
+            assert_eq!((field(of, "one", "description"), told), (is.clone(), texts.clone()));
+        }
+    }
+}
+
+/// Before the sync, one wrote a text anew and then changed a word of it. The step back over the word takes only that, and the next brings the
+/// other's text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_a_small_change_keeps_the_other_text_told_of() {
+    for (on_a, on_b) in [(LIGHTHOUSE, STORM), (STORM, LIGHTHOUSE)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.boxes[0].set("description", json!(FOX));
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let more = format!("{on_a}, wide shot");
+        for words in [on_a, &more] {
+            save(&a, "one", json!({"description": words})).await;
+        }
+        save(&b, "one", json!({"description": on_b})).await;
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        if field(&a, "one", "description") != json!(more) {
+            continue;
+        }
+        let steps = [("undo", on_a, vec![on_b.to_owned()]), ("undo", on_b, vec![]), ("redo", on_a, vec![on_b.to_owned()]), ("redo", &more[..], vec![on_b.to_owned()])];
+        for (way, right, lost) in steps {
+            let (status, said) = ask("POST", &a, &format!("history/{way}"), json!({})).await;
+            assert_eq!(status, 200, "{way}: {said}");
+            assert_eq!((field(&a, "one", "description"), told(&a)), (json!(right), lost), "{way}");
+        }
+        return;
+    }
+    panic!("A's text never stood");
+}
+
+/// Words typed in a field that was taken out meanwhile stay whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_typed_in_a_field_taken_out_meanwhile_stay_whole() {
+    for out in [Value::Null, json!("")] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.boxes[0].set("description", json!("a fox"));
+        });
+        let a = calcifer(&f, "ca", &f.a).await;
+        let heads = a.0.folder.reading_document(|_, heads| heads).unwrap();
+        save(&a, "one", json!({"description": out})).await;
+        let body = json!({"fields": {}, "typed": {"heads": heads, "fields": {"description": edits("a fox", "a fox on a pier")}, "to": {"description": "a fox on a pier"}}});
+        let (status, said) = ask("PATCH", &a, "assets/one", body).await;
+        assert_eq!((status, field(&a, "one", "description")), (200, json!("a fox on a pier")), "{said}");
     }
 }
 

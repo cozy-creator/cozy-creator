@@ -162,6 +162,20 @@ it("keeps what's typed whole as a sync brings another text, and sends it on the 
   assert.equal(store.valueOf("shot", "prompt"), `${typed.replace("dusk", "dawn")}, soft light`)
 })
 
+it("sends all that's typed in a field that was taken out meanwhile", async () => {
+  for (const out of [undefined, ""]) {
+    const { store, queue, sent, news } = page("shot", "image", { prompt: "a fox" })
+    store.setDraft("shot", "prompt", "a fox on")
+    news("h2", out === undefined ? {} : { prompt: out })
+    assert.equal(store.valueOf("shot", "prompt"), "a fox on")
+    void store.save("shot")
+    queue.shift().send(undefined, { action: "one" })
+    await tick()
+    const { fields, typed } = sent[0].body
+    assert.deepEqual([fields.prompt ?? typed.to.prompt, typed?.heads ?? ["h2"], typed?.fields.prompt ?? []], ["a fox on", ["h2"], out === undefined ? [] : edits("", "a fox on")])
+  }
+})
+
 it("leaves the newest standing as the page goes with a save on its way", async () => {
   const { store, queue, sent } = page("hero", "image", { character: hero("<n1>"), aspect_ratio: "1:1" })
   void store.setFields("hero", { character: hero("<n1>", "<hat>"), aspect_ratio: "16:9" })
