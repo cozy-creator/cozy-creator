@@ -570,6 +570,11 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether it's a shot that ended before all of it was made (`goes`).
+    pub fn short(&self) -> bool {
+        self.warnings.iter().any(|warning| warning.code == goes::SHORT)
+    }
+
     /// What a reader outside an encrypted project may know of one of its runs (cl-1242, the release coordinator's ruling): that it
     /// is there, its id and number, its kind, its machine, its state and times, and how many steps it has gone. Nothing its project
     /// wrote or chose: not its project's name, nor its key (`KEY-N` is made from that name), its tool, its stage, its outputs or their

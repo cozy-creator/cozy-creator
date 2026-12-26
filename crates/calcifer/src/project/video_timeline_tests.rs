@@ -186,6 +186,70 @@ fn a_box_is_rendered_as_the_one_shot_on_its_timeline() {
         let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
         let goes = api.calcifer.prompt(&run).unwrap().goes.unwrap();
         assert_eq!((goes.count(), goes.divide, &goes.asked()["duration_s"]), (3, false, &json!(30.0)));
+        // Divided at other frames than its model's, it's divided again.
+        let timeline = asking.doc.assets[walk].video_timeline.as_ref().unwrap();
+        assert!(super::video_timeline::divided(timeline, goes.ends()).is_some() && super::video_timeline::divided(timeline, &[240, 480, 720]).is_none());
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot that ended early is there to be seen. It isn't approved, its render failed, and a box that reads it isn't made from it.
+#[test]
+fn what_builds_on_a_shot_waits_for_all_of_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let machines = api.calcifer.maintenance_store();
+        machines.put_machine(&MachineRow { state: api::calcifer::MachineState::Ready, ..machines.machine("rental").unwrap().unwrap() }).unwrap();
+        for (name, prompt, seconds) in [("Walk", "A cat walks for half a minute.", 30), ("After", "<Walk> goes on in the rain.", 5)] {
+            let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": prompt, "duration_s": seconds}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        let asked = json!({"names": ["Walk", "After"], "on": ["rental"], "approve": true});
+        super::render(&api, &project.id, serde_json::from_value(asked).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
+        assert!(target.contains("minimax-h3/generate"), "{target}: {payload}");
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let run = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0);
+        let id = run.id.as_str();
+
+        // Its first segment is here when its rental is lost.
+        let bytes = b"the first segment";
+        let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)));
+        store.mark_sent(id, "rental").unwrap();
+        store.accept(id, "rental", &serde_json::from_value(json!({"id": run.id, "number": 1, "state": "running"})).unwrap()).unwrap();
+        let output = json!({"output": "video", "rev": 1, "length": bytes.len(), "digest": digest, "media_type": "video/mp4"});
+        store.settle(id, &serde_json::from_value(json!({"status": "succeeded", "result": {"video": {"num_frames": 243}}, "outputs": [output], "execution_ms": 100})).unwrap(), 1).unwrap();
+        let dest = root.path().join("1-video.mp4");
+        std::fs::write(&dest, bytes).unwrap();
+        let landed = Landed { run_id: &run.id, run: run.number, target: &run.target, output: "video", index: 0, digest: &digest, measured: None };
+        let (kept, _) = super::landed(&project.root, &landed, &dest).unwrap();
+        let film = store.output(id, api::calcifer::goes::FILM, 0).unwrap().unwrap();
+        store.exported(id, api::calcifer::goes::FILM, 0, film.rev, &kept, Default::default()).unwrap();
+        for (run, event) in store.requeue_machine("rental", "rental shut down", &|_| None).unwrap() {
+            api.calcifer.publish(&run, vec![event]);
+            api.calcifer.wake(&run);
+        }
+
+        let ended = async {
+            loop {
+                if let Some(ended) = project.jobs.board().ended { return ended }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(60), ended).await.unwrap();
+        let why = ended.error.unwrap().message.clone();
+        assert!(why.contains("10 s of the 30 s asked for (1 of 3 segments)") && why.contains("rental shut down"), "{why}");
+        let lock = project.folder.lock().unwrap();
+        let walk = lock.asset("Walk").unwrap();
+        assert_eq!((walk.versions.len(), walk.versions[0].files["video"].as_str(), walk.versions[0].stopped()), (1, digest.as_str(), true));
+        assert!(walk.latest_succeeded().is_none());
+        assert_eq!(walk.failed.as_ref().unwrap().error.code, api::calcifer::goes::SHORT);
+        let doc = super::Doc::load(&project.folder).unwrap();
+        assert!(doc.assets[doc.find("Walk").unwrap()].pin.is_none());
+        assert!(lock.asset("After").is_none_or(|after| after.versions.is_empty()));
+        let runs = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+        assert_eq!(runs.len(), 1, "{:?}", runs.iter().map(|run| &run.target).collect::<Vec<_>>());
         api.down().await.unwrap();
     });
 }

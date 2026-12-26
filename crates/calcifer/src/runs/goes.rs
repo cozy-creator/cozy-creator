@@ -11,6 +11,17 @@ pub(crate) fn grid(on: &GoesOn) -> Option<Grid> {
     Grid::new(on.fps, FrameGrid::new(on.every, on.offset, on.least, on.most), on.carries)
 }
 
+/// The most seconds the length of one go of `callable` takes, by its own field.
+fn takes(callable: &Callable, length: &str) -> Option<f64> {
+    callable.request.fields.iter().find(|field| field.name == length)?.constraints.le
+}
+
+/// `seconds` of a call of `callable` as one go takes them. A go of the most frames may last a little longer than its field says.
+pub(crate) fn within(callable: &Callable, seconds: f64) -> f64 {
+    let Some((on, most)) = callable.goes_on.as_ref().and_then(|on| Some((on, takes(callable, &on.length)?))) else { return seconds };
+    if (seconds * f64::from(on.fps)).round() as u32 <= on.most { seconds.min(most) } else { seconds }
+}
+
 /// The field of a call of `callable` with `payload` that is the length of what's made in several goes, and the most seconds it takes.
 pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) -> Option<(&'a str, f64)> {
     let on = callable.goes_on.as_ref()?;
@@ -39,13 +50,15 @@ pub(crate) fn count(callable: &Callable, payload: &Map<String, Value>) -> u32 {
 /// them, else each gets it whole.
 pub(crate) fn of(callable: &Callable, payload: &Map<String, Value>, files: &[v1::InputFile], divide: bool) -> Option<Goes> {
     let field = crate::project::binder::primary_prompt_field(callable).map(str::to_owned);
-    Some(Goes::new(callable.goes_on.clone()?, field, payload, files, ends(callable, payload)?, divide))
+    let on = callable.goes_on.clone()?;
+    let takes = takes(callable, &on.length);
+    Some(Goes::new(on, field, payload, files, ends(callable, payload)?, takes, divide))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::calcifer::goes::{Divided, LATENTS, REVISIONS, Same, Segment};
+    use api::calcifer::goes::{Divided, FILM, LATENTS, REVISIONS, Same, Segment};
     use serde_json::json;
 
     fn asked(payload: Value, divide: bool) -> Option<Goes> {
@@ -120,29 +133,68 @@ mod tests {
             goes.revised(&mut done);
             let kept: Vec<_> = done.outputs.iter().map(|output| (output.output.as_str(), output.index, output.rev)).collect();
             let (rev, index) = ((n as u64 + 1) * REVISIONS + 1, n as u32 + 1);
-            assert_eq!(kept, if more { vec![("video", 0, rev), (LATENTS, index, rev)] } else { vec![("video", 0, rev), ("latents", 0, rev), (LATENTS, 5, rev)] });
+            assert_eq!(kept, if more { vec![(FILM, 0, rev), (LATENTS, index, rev)] } else { vec![(FILM, 0, rev), ("latents", 0, rev), (LATENTS, 5, rev)] });
             start = end;
         }
         let result = goes.result().unwrap();
         assert_eq!(result["seams"], json!([294, 583, 872, 1161]));
         assert_eq!((&result["shot"]["segments"][4]["start"], &result["shot"]["segments"][4]["prompt"]), (&json!(1161), &json!("Step 5")));
         assert_eq!(result["shot"]["same"]["look"], "Anime");
+        // What isn't here doesn't count.
+        goes.keep(2, |number| number == 1);
+        assert_eq!((goes.made.len(), goes.made[0].latents.is_some(), goes.made[1].latents.is_some()), (2, true, false));
+        assert!(!goes.whole() && api::calcifer::goes::Shot::of(&goes.result().unwrap()).unwrap().short());
+    }
+
+    /// Whatever length is asked, each go of it is a call its function takes.
+    #[test]
+    fn every_go_of_any_length_is_within_its_functions_own_limits() {
+        let interfaces = api::builtins::all().iter().map(|builtin| (builtin.package, builtin.interface()));
+        for (package, callable) in interfaces.flat_map(|(package, interface)| interface.callables.into_iter().map(move |callable| (package, callable))) {
+            let Some(on) = &callable.goes_on else { continue };
+            let bounds = &callable.request.fields.iter().find(|field| field.name == on.length).unwrap().constraints;
+            let (least, most) = (bounds.ge.unwrap(), bounds.le.unwrap());
+            let takes = |seconds: f64| (least..=most).contains(&seconds);
+            for hundredths in (least * 100.0) as u32..=10_000 {
+                let seconds = f64::from(hundredths) / 100.0;
+                let payload = Map::from_iter([(on.length.clone(), json!(seconds))]);
+                let Some(mut goes) = of(&callable, &payload, &[], false) else {
+                    assert!(takes(within(&callable, seconds)), "{package}: {seconds} s in one go is {}", within(&callable, seconds));
+                    continue;
+                };
+                for (n, end) in goes.ends().to_vec().into_iter().enumerate() {
+                    let sent = goes.go(true).0[&on.length].as_f64().unwrap();
+                    assert!(takes(sent), "{package}: go {n} of {seconds} s is {sent}");
+                    goes.done(&outcome("film", end), n as u32 + 1).unwrap();
+                }
+            }
+        }
     }
 
     #[test]
     fn a_go_is_told_only_of_those_who_are_in_it() {
         let segment = |happens: &str, ends: &str| Segment { happens: happens.into(), ends: ends.into() };
         let people = ["the young woman: red hair", "the baker: a stout man", "the small white dog: brown ears", "<Tom>", "der Uhrmacher: siebzig", "パン屋: 太った男"];
+        let shown = |key: &str, kind: &str| json!({"key": key, "type": kind, "file": key});
+        let prompt = json!({"text": "a walk", "references": [shown("Tom", "image"), shown("Harbour", "image"), shown("Sea", "audio"), shown("Hat", "image")]});
         let same = Same { people: people.map(str::to_owned).into(), ..Default::default() };
         let segments = vec![
             segment("The young woman walks past the harbour.", "The woman stands at the stall."),
-            segment("The baker hands her a loaf.", "The baker waves."),
+            segment("The baker hands her a loaf.", "The baker waves to <Tom>."),
             segment("She strokes a dog.", "She smiles at the Uhrmachers Frau and at パン屋の娘."),
         ];
-        let mut goes = asked(json!({"duration_s": 40.0, "prompt": "a walk"}), true).unwrap();
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let generate = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let files: Vec<_> = ["Tom", "Harbour", "Sea", "Hat"].iter().enumerate().map(|(n, key)| v1::InputFile { field: format!("prompt.references[{n}].file"), digest: (*key).into(), ..Default::default() }).collect();
+        let mut goes = of(generate, json!({"duration_s": 40.0, "prompt": prompt}).as_object().unwrap(), &files, true).unwrap();
         assert!(goes.divided(Divided { same, segments, ..Default::default() }));
-        for (n, there) in [(0, vec![0, 3]), (1, vec![0, 1, 3]), (2, vec![0, 2, 3, 4, 5])] {
-            let words = goes.go(true).2;
+        // Tom is named as the second ends, so the third begins with that. A hat nobody speaks of is shown throughout, as is what is heard.
+        for (n, there, pictures) in [(0, vec![0], ["Harbour", "Sea", "Hat"]), (1, vec![0, 1, 3], ["Tom", "Sea", "Hat"]), (2, vec![0, 2, 3, 4, 5], ["Tom", "Sea", "Hat"])] {
+            let (payload, files, words) = goes.go(true);
+            let sent: Vec<&str> = payload["prompt"]["references"].as_array().unwrap().iter().map(|reference| reference["key"].as_str().unwrap()).collect();
+            assert_eq!(sent, pictures, "go {n}: {words}");
+            let files: Vec<_> = files.iter().filter(|file| file.field.starts_with("prompt.")).map(|file| (file.field.clone(), file.digest.as_str())).collect();
+            assert_eq!(files, sent.iter().enumerate().map(|(at, key)| (format!("prompt.references[{at}].file"), *key)).collect::<Vec<_>>());
             let told: Vec<usize> = (0..people.len()).filter(|who| words.contains(people[*who])).collect();
             assert_eq!(told, there, "go {n}: {words}");
             goes.done(&outcome("film", 300 * (n + 1)), n + 1).unwrap();

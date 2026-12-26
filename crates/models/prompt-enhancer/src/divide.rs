@@ -136,7 +136,14 @@ pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String
     }
     for segment in said.get_mut("segments").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
         if let (Some(Value::String(moves)), Some(Value::String(happens))) = (segment.remove(MOVES), segment.get_mut("happens")) {
-            *happens = format!("{} {}", happens.trim_end(), moves.trim());
+            let said = happens.trim_end();
+            // A tag may stand behind the sentence's end.
+            let mut last = said;
+            while let Some((before, _)) = last.strip_suffix('>').and_then(|last| last.rsplit_once('<')) {
+                last = before.trim_end();
+            }
+            let stop = if last.is_empty() || last.ends_with(['.', '!', '?', '"', '”', '…', '。']) { "" } else { "." };
+            *happens = format!("{said}{stop} {}", moves.trim());
         }
     }
     let Reply { same, segments } = serde_json::from_value(said).map_err(|_| "the language model's reply isn't the form it was asked for".to_owned())?;

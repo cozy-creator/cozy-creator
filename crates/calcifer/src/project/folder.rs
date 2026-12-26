@@ -356,9 +356,10 @@ impl Version {
         self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
-    /// Whether someone stopped it partway: its words end where they had got to.
+    /// Whether it ended partway: an answer someone stopped, whose words end where they had got to, or a shot that's shorter than it was
+    /// asked for.
     pub(crate) fn stopped(&self) -> bool {
-        self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
+        self.shot.as_ref().is_some_and(api::calcifer::goes::Shot::short) || self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
     }
 
     /// Whether it answers what was said before it, too.
@@ -517,7 +518,8 @@ impl Asset {
         self.versions.iter().filter(|version| !version.is_failed())
     }
 
-    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from.
+    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from,
+    /// and a shot that ended early one only a person chooses.
     pub(crate) fn latest_succeeded(&self) -> Option<&Version> {
         self.succeeded_versions().rev().find(|version| !version.stopped())
     }

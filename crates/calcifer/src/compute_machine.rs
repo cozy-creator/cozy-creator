@@ -922,6 +922,8 @@ pub(crate) mod tests {
         pub(crate) sends: std::sync::Mutex<std::collections::VecDeque<(u64, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)>>,
         /// The bytes of what a run of it made, by the run's id here and the output's name; any other's are the same few.
         pub(crate) made: std::sync::Mutex<std::collections::BTreeMap<(String, String), bytes::Bytes>>,
+        /// Those of them whose line is slow: only their first byte comes until they're taken off this.
+        pub(crate) slow: tokio::sync::watch::Sender<std::collections::BTreeSet<(String, String)>>,
     }
 
     impl Told {
@@ -1213,20 +1215,32 @@ pub(crate) mod tests {
                 let sent = Output { rev: rev.max(1), length, range: (0, length), media_type: "application/octet-stream".into(), body: Box::pin(body) };
                 return Box::pin(async move { Ok(sent) });
             }
-            let made = self.told.made.lock().unwrap().get(&(target.run.as_str().to_owned(), target.output.clone())).cloned();
+            let asked = (target.run.as_str().to_owned(), target.output.clone());
+            let made = self.told.made.lock().unwrap().get(&asked).cloned();
+            let slow = self.told.slow.subscribe();
+            let slowly = slow.borrow().contains(&asked);
             assert!(made.is_none() || rev == 1, "a run's first revision here is asked for as {rev}");
             let payload = made.unwrap_or_else(|| bytes::Bytes::from_static(b"output-bytes"));
             let length = payload.len() as u64;
             let end = if range.1 > range.0 { range.1.min(length) } else { length };
             let start = range.0.min(end);
             let slice = payload.slice(start as usize..end as usize);
+            let first = if slowly { slice.slice(..slice.len().min(1)) } else { slice.clone() };
+            let rest = slice.slice(first.len()..);
+            let later = futures_util::stream::iter(slowly.then_some(rest)).then(move |rest| {
+                let (mut slow, asked) = (slow.clone(), asked.clone());
+                async move {
+                    let _ = slow.wait_for(|slow| !slow.contains(&asked)).await;
+                    rest
+                }
+            });
             Box::pin(async move {
                 Ok(Output {
                     rev: rev.max(1),
                     length,
                     range: (start, end),
                     media_type: "application/octet-stream".into(),
-                    body: Box::pin(futures_util::stream::iter(vec![Ok(slice)])),
+                    body: Box::pin(futures_util::stream::iter([first]).chain(later).map(Ok)),
                 })
             })
         }

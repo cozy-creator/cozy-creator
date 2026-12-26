@@ -4346,7 +4346,7 @@ async fn retry(
     if row.state != crate::store::State::Settled {
         return Err(Refusal(Error::new(Kind::Conflict, "run_going", format!("{name} hasn't ended: nothing to retry")).next(format!("cozy run watch {name}"))));
     }
-    if row.status == Some(RunStatus::Completed) {
+    if row.status == Some(RunStatus::Completed) && !api.calcifer.record(&row).is_ok_and(|run| run.short()) {
         return Err(Refusal(Error::new(Kind::Conflict, "run_completed", format!("{name} completed: nothing to retry"))));
     }
     let lock = project.folder.lock().map_err(Refusal)?;
@@ -5447,6 +5447,8 @@ struct Followed {
     run: Option<u64>,
     /// When it ended, what is on its way here from it.
     landed: Result<Result<Option<(RunId, Option<Coming>)>, Error>, Error>,
+    /// Why its take is shorter than it was asked for: it's there to be seen, and failed for whatever waited for all of it.
+    short: Option<Error>,
 }
 
 impl Walk {
@@ -7075,7 +7077,7 @@ impl Walk {
                 }
             }
             Done::Landed { job, mut landed } => {
-                let failed = landed.landed.as_ref().is_ok_and(Result::is_err);
+                let failed = landed.landed.as_ref().is_ok_and(Result::is_err) || landed.short.is_some();
                 let live = {
                     let mut walker = self.project.walker.lock().expect("walker lock");
                     walker.sent.remove(&job);
@@ -7124,7 +7126,12 @@ impl Walk {
     fn landed(&self, landed: Followed, followed: &mut HashSet<String>, first: &mut Option<Error>) -> Result<Option<(RunId, Option<Coming>)>, Error> {
         followed.remove(&landed.key);
         match landed.landed? {
-            Ok(behind) => Ok(behind),
+            Ok(behind) => {
+                if let (Some(name), Some(short)) = (&landed.name, landed.short) {
+                    self.failed_of(name, "", landed.inputs, landed.run, short, first);
+                }
+                Ok(behind)
+            }
             Err(error) => {
                 match &landed.name {
                     Some(name) => self.failed_of(name, "", landed.inputs, landed.run, error, first),
@@ -8149,7 +8156,7 @@ impl Walk {
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
         if let Some(mut goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
-            if let Some(divided) = asset.video_timeline.as_ref().and_then(video_timeline::divided) { goes.divided(divided); }
+            if let Some(divided) = asset.video_timeline.as_ref().and_then(|timeline| video_timeline::divided(timeline, goes.ends())) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);
             self.say(Told::Said { message: format!("{name}: made in {} segments, one after the other.", goes.count()), name: Some(name.clone()) });
@@ -8320,6 +8327,7 @@ impl Walk {
             Some((name, inputs, run)) => (Some(name), Some(inputs), Some(run)),
             None => (None, None, None),
         };
+        let mut short = None;
         let landed = async {
             let Some(run) = self.host.sent(&key)? else { return Ok(None) };
             let interval = self.folder().walk_now()?.pending.get(&key)
@@ -8327,6 +8335,10 @@ impl Walk {
             // A generated interval is intermediate footage. Only the locally assembled
             // movie may become a take or be used by a downstream request.
             let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
+            // Stopped by a person, it's as long as they wanted.
+            if let Some(why) = ended.warnings.iter().find(|warning| warning.code == api::calcifer::goes::SHORT).filter(|_| !ended.cancel_requested) {
+                short = Some((why.message.clone(), ended.name.clone()));
+            }
             // Listed now, on any machine: until its bytes are here (`arrived_owed`) its take is pending, its file absent and unsized, never
             // done (Paul, 11-12). What reads it goes now, on its machine, and the walk isn't over until the bytes are here.
             Ok(Some((run.id, self.land_owed(&key, &ended).await?)))
@@ -8344,7 +8356,8 @@ impl Walk {
         }
         crate::events::project_settled(&self.folder().dir);
         chat_line::go_on(&self.host.api(), &self.project);
-        Followed { key, name, inputs, run: run_number.filter(|run| *run > 0), landed }
+        let short = short.map(|(why, run)| Error::new(Kind::Unavailable, api::calcifer::goes::SHORT, format!("{}: {why}", name.as_deref().unwrap_or_default())).next(format!("cozy run retry {run}")));
+        Followed { key, name, inputs, run: run_number.filter(|run| *run > 0), landed, short }
     }
 
     /// Run `run` has nothing more on its way here. What landed after its version was listed is that version's, no loose file of the
@@ -8666,7 +8679,9 @@ impl Walk {
         };
         let kind = pending.kind.clone();
         let noun = if take { "take" } else { "version" };
-        // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads.
+        // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads. Nor is a shot that
+        // ended before all of it was made.
+        let stopped = stopped || version.stopped();
         let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
         let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)? else {
             self.deleted(pending.job_of(key), &name);

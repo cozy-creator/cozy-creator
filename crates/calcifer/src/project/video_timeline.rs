@@ -147,11 +147,14 @@ pub(super) fn shoot(api: &crate::api::Api, held: &mut super::written::Boxed) -> 
     Ok(())
 }
 
-/// What happens in each segment of the shot on `timeline`, as it was divided there.
-pub(super) fn divided(timeline: &Value) -> Option<api::calcifer::goes::Divided> {
+/// What happens in each segment of the shot on `timeline`, as it was divided there. None: not into segments that end at `ends`.
+pub(super) fn divided(timeline: &Value, ends: &[u32]) -> Option<api::calcifer::goes::Divided> {
     use api::calcifer::goes::{Divided, Same, Segment};
     let (_, span) = shot(timeline).ok()??;
     let (same, segments) = (span.same.unwrap_or_default(), span.segments?);
+    if !segments.iter().map(|segment| segment.end - span.start).eq(ends.iter().copied()) {
+        return None;
+    }
     let strassen_media::timeline::Same { look, people, place, light, camera, sound, music } = same;
     let segments = segments.into_iter().map(|part| Segment { happens: part.prompt, ends: part.ends }).collect();
     Some(Divided { same: Same { look, people, place, light, camera, sound, music }, segments, warnings: vec![] })

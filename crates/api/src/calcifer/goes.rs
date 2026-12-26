@@ -4,10 +4,14 @@ use crate::{interface::GoesOn, machine as v1};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+/// The output a finished go's film comes home as. It takes the place of the run's video once it's here, so what the run has is always here.
+pub const FILM: &str = "segment_video";
 /// The output each finished go's latents come home as, one an item: a later go goes on from them on any machine.
 pub const LATENTS: &str = "segment_latents";
 /// A run's revision of what a go made is `attempt * REVISIONS +` its machine's own, so a later go's is always newer.
 pub const REVISIONS: u64 = 1 << 20;
+/// The `Warning` of a run that ended before its last go, with the film so far as its result.
+pub const SHORT: &str = "shot_short";
 /// What divides a description into segments.
 pub const DIVIDER: &str = "_/prompt-enhancer/divide";
 /// Every go after the first is told that it's none of its own.
@@ -49,12 +53,19 @@ pub struct Divided {
 pub struct Shot {
     pub same: Same,
     pub segments: Vec<Part>,
+    /// How many segments it was asked with.
+    pub asked: usize,
 }
 
 impl Shot {
     /// As the `result` of the run that made it says it; None: it was made in one.
     pub fn of(result: &Value) -> Option<Self> {
         Self::deserialize(result.get("shot")?).ok()
+    }
+
+    /// Whether it ended before its last segment: what builds on a shot doesn't build on this one.
+    pub fn short(&self) -> bool {
+        self.segments.len() < self.asked
     }
 }
 
@@ -109,6 +120,8 @@ pub struct Goes {
     files: Vec<v1::InputFile>,
     /// The frame each go ends at.
     ends: Vec<u32>,
+    /// The most seconds its length takes. A go of the most frames may last a little longer, and is asked for with this.
+    takes: Option<f64>,
     /// Its description is still to be divided.
     pub divide: bool,
     /// None: each go gets the words as they are.
@@ -119,11 +132,11 @@ pub struct Goes {
 }
 
 impl Goes {
-    /// The goes of a call with `payload`, whose words are in `field` and which reads `files`, one up to each of `ends`. `divide`: its
-    /// description is divided over them, else each gets it whole.
-    pub fn new(on: GoesOn, field: Option<String>, payload: &Map<String, Value>, files: &[v1::InputFile], ends: Vec<u32>, divide: bool) -> Self {
+    /// The goes of a call with `payload`, whose words are in `field` and which reads `files`, one up to each of `ends`, each of at most
+    /// `takes` seconds. `divide`: its description is divided over them, else each gets it whole.
+    pub fn new(on: GoesOn, field: Option<String>, payload: &Map<String, Value>, files: &[v1::InputFile], ends: Vec<u32>, takes: Option<f64>, divide: bool) -> Self {
         let divide = divide && field.is_some();
-        Self { on, field, asked: payload.clone(), files: files.to_vec(), ends, divide, divided: None, made: vec![], ready: 0 }
+        Self { on, field, asked: payload.clone(), files: files.to_vec(), ends, takes, divide, divided: None, made: vec![], ready: 0 }
     }
 
     /// The request as it was asked, its whole length in it.
@@ -144,6 +157,24 @@ impl Goes {
     /// How many goes it has.
     pub fn count(&self) -> usize {
         self.ends.len()
+    }
+
+    /// The frame each of them ends at.
+    pub fn ends(&self) -> &[u32] {
+        &self.ends
+    }
+
+    /// Whether all of them are made.
+    pub fn whole(&self) -> bool {
+        self.made.len() == self.ends.len()
+    }
+
+    /// Only what is here counts: the goes up to the film of attempt `film`, and those latents that `has` knows, by their go's number.
+    pub fn keep(&mut self, film: u32, has: impl Fn(u32) -> bool) {
+        self.made.retain(|made| made.attempt <= film);
+        for (number, made) in (1..).zip(&mut self.made) {
+            made.latents = made.latents.take().filter(|_| has(number));
+        }
     }
 
     /// Whether its description is divided over them, now or already.
@@ -199,6 +230,23 @@ impl Goes {
         fits
     }
 
+    /// `prompt.references[2].file` as what's before its number, its number, and what's after it; None: it's of no reference.
+    fn reference<'a>(&self, field: &'a str) -> Option<(&'a str, usize, &'a str)> {
+        let list = field.strip_prefix(self.field.as_deref()?)?.strip_prefix(".references")?.strip_prefix(['.', '['])?;
+        let digits = list.len() - list.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let before = field.len() - list.len();
+        Some((&field[..before], list[..digits].parse().ok()?, &list[digits..]))
+    }
+
+    /// Whether the go in hand, told `words`, is shown `reference`: one it names, or that no go names, and every sound.
+    fn shows(&self, reference: &Value, words: &str) -> bool {
+        let (Some(divided), Some(key)) = (&self.divided, reference.get("key").and_then(Value::as_str)) else { return true };
+        let same = &divided.same;
+        let mut told = same.people.iter().chain([&same.look, &same.place, &same.light, &same.camera]).chain(divided.segments.iter().flat_map(|segment| [&segment.happens, &segment.ends]));
+        let anywhere = told.any(|text| speaks_of(&[text.as_str()], key));
+        reference.get("type").and_then(Value::as_str) == Some("audio") || !anywhere || speaks_of(&[words], key)
+    }
+
     /// The words of the go in hand: what's the same in the whole shot, how the one before ended, and what happens in this one. Whoever
     /// isn't in it isn't described, or its model shows them all the same; whoever is only still there from the one before, it shows twice.
     fn told(&self) -> Option<String> {
@@ -233,10 +281,19 @@ impl Goes {
             // What it adds is whole steps of the model's.
             Some(made) => end.saturating_sub(made.frames).max(1).div_ceil(self.on.every) * self.on.every,
         };
-        payload.insert(self.on.length.clone(), json!(self.seconds(frames)));
+        payload.insert(self.on.length.clone(), json!(self.takes.map_or(self.seconds(frames), |most| self.seconds(frames).min(most))));
         let words = self.told().unwrap_or_else(|| self.words().to_owned());
+        // A picture of somebody who isn't in this go would bring them into it.
+        let mut shown = vec![];
         match self.field.as_ref().and_then(|field| payload.get_mut(field)) {
-            Some(Value::Object(prompt)) => drop(prompt.insert("text".into(), json!(words))),
+            Some(Value::Object(prompt)) => {
+                prompt.insert("text".into(), json!(words));
+                if let Some(Value::Array(references)) = prompt.get_mut("references") {
+                    shown = references.iter().map(|reference| self.shows(reference, &words)).collect();
+                    let mut shown = shown.iter();
+                    references.retain(|_| shown.next() == Some(&true));
+                }
+            }
             Some(prompt) => *prompt = json!(words),
             None => {}
         }
@@ -247,8 +304,13 @@ impl Goes {
         if self.goes_on() {
             payload.remove("last_frame");
         }
-        let mut files: Vec<v1::InputFile> = self.files.iter()
-            .filter(|file| payload.contains_key(file.field.split(['.', '[']).next().unwrap_or_default())).cloned().collect();
+        let of = |file: &v1::InputFile| {
+            if !payload.contains_key(file.field.split(['.', '[']).next().unwrap_or_default()) { return None }
+            let Some((list, at, rest)) = self.reference(&file.field) else { return Some(file.clone()) };
+            let place = shown.iter().take(at).filter(|shown| **shown).count();
+            (shown.get(at) != Some(&false)).then(|| v1::InputFile { field: format!("{list}{place}{rest}"), ..file.clone() })
+        };
+        let mut files: Vec<v1::InputFile> = self.files.iter().filter_map(of).collect();
         if let Some(made) = last {
             let at = |role: &str, file: &Left, media_type: &str| v1::InputFile {
                 field: format!("{}.take.{role}", self.on.pickup), digest: file.digest.clone(), length: file.length, media_type: media_type.into(), order: 0,
@@ -282,15 +344,18 @@ impl Goes {
         attempt.max(1) - self.made.last().map_or(0, |made| made.attempt)
     }
 
-    /// `outcome` of a go as the run's own: each go's film is a revision of the run's video, and what a go left to go on from is kept
-    /// beside it (`LATENTS`). Called once the go is `done`.
+    /// `outcome` of a go as the run's own: its film comes home as `FILM`, and what it left to go on from is kept beside it (`LATENTS`).
+    /// Called once the go is `done`.
     pub fn revised(&self, outcome: &mut v1::Outcome) {
         let Some(made) = self.made.last() else { return };
         let (number, left) = (self.made.len(), &made.latents);
-        let ends = number == self.ends.len();
+        let ends = self.whole();
         let mut kept = vec![];
         for output in &mut outcome.outputs {
             (output.rev, output.appended_from) = (u64::from(made.attempt) * REVISIONS + output.rev, None);
+            if output.output == "video" && output.index == 0 {
+                output.output = FILM.into();
+            }
             if output.output == "latents" && left.as_ref().is_some_and(|left| left.digest == output.digest) {
                 kept.push(v1::Product { output: LATENTS.into(), index: number as u32, ..output.clone() });
             }
@@ -321,7 +386,7 @@ impl Goes {
                 latents: made.latents.as_ref().map(|latents| latents.digest.clone()), execution_ms: made.execution_ms,
             }
         });
-        Shot { segments: segments.collect(), same: self.divided.as_ref().map(|divided| divided.same.clone()).unwrap_or_default() }
+        Shot { asked: self.ends.len(), segments: segments.collect(), same: self.divided.as_ref().map(|divided| divided.same.clone()).unwrap_or_default() }
     }
 
     /// What's said of a run that ends before its last go.
@@ -332,16 +397,13 @@ impl Goes {
     }
 }
 
-/// Whether `texts` name the one that `entry` of `Same::people` describes ("the baker: a stout man …"). Somebody shown in a picture always
-/// counts as named: the model has the picture. A word too many is better than somebody who changes their looks.
+/// Whether `texts` name the one that `entry` of `Same::people` describes ("the baker: a stout man …", "<Amy>"). A word too many is better
+/// than somebody who changes their looks.
 fn speaks_of(texts: &[&str], entry: &str) -> bool {
     const ARTICLES: [&str; 26] = [
         "the", "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem", "einen", "une", "les", "los", "las", "una", "uno", "unos", "unas", "gli", "uma",
         "het", "een", "and", "und",
     ];
-    if entry.starts_with('<') {
-        return true;
-    }
     let name = entry.split([':', '(', ',', ';', '—', '–']).next().unwrap_or(entry).to_lowercase();
     let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>();
     let telling: Vec<String> = words(&name).into_iter().filter(|word| word.len() > 2 && !ARTICLES.contains(&word.as_str())).collect();

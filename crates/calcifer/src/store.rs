@@ -13,7 +13,7 @@ use std::{
 use crate::{Speaker, Words, project::vault, runs};
 use platform::durable::Durable;
 use api::{
-    calcifer::{Agreed, Call, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, PeerTier, Reason, Retry, Run, Status, Warning},
+    calcifer::{Agreed, Call, goes::{FILM, LATENTS, REVISIONS, SHORT}, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, PeerTier, Reason, Retry, Run, Status, Warning},
     config::Origin,
     ids::{Digest, RunId},
     machine as v1,
@@ -1542,24 +1542,42 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// The film of queued run `id`'s last go was lost before it got here (`why`): that go is made again, as `prompt` says now, unless it
-    /// had its last attempt.
-    fn lost_go(&self, id: &str, prompt: &runs::Prompt, why: &str) -> Result<Vec<Event>> {
+    /// What queued run `id`'s last go made is here, or can't come any more: the run ends if that was all of it or it's to stop, and a go
+    /// whose film didn't come is made again, unless it had its last attempt. No events: its next go can be written.
+    fn went_home(&self, id: &str) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
-            let job = prompt.job().map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
-            tx.execute("UPDATE runs SET job = ?2 WHERE id = ?1", params![id, job])?;
-            tx.execute("DELETE FROM outputs WHERE run = ?1 AND name = 'video'", [id])?;
-            if tries(&row, Some(prompt)) >= ATTEMPTS {
-                return end(tx, id, Status::Failed, Some(Reason { code: api::calcifer::MACHINE_LOST.into(), message: why.into(), ..Default::default() }));
+            let Some(mut prompt) = goes_in(tx, id)? else { return Ok(vec![]) };
+            let Some(goes) = prompt.goes.as_mut() else { return Ok(vec![]) };
+            let made = goes.made.len();
+            here(tx, id, goes)?;
+            if goes.whole() {
+                return end(tx, id, Status::Completed, None);
             }
-            again(tx, &row, false, &format!("was lost: {why}: sent again"), why)
+            if row.cancel_requested {
+                return end(tx, id, Status::Canceled, None);
+            }
+            if goes.made.len() == made {
+                return Ok(vec![]);
+            }
+            let why = tx.query_row("SELECT rev, export_error FROM outputs WHERE run = ?1 AND name = ?2", [id, FILM], |r| {
+                let rev: u64 = r.get(0)?;
+                sql_optional_text(r, 1, &output_context(id, FILM, 0, rev, "export_error"))
+            }).optional()?.flatten();
+            let why = format!("the video of {} didn't get here{}", goes.said(), why.map(|why| format!(" ({why})")).unwrap_or_default());
+            tx.execute("DELETE FROM outputs WHERE run = ?1 AND name = ?2", [id, FILM])?;
+            if tries(&row, Some(&prompt)) >= ATTEMPTS {
+                return end(tx, id, Status::Failed, Some(Reason { code: api::calcifer::MACHINE_LOST.into(), message: why, ..Default::default() }));
+            }
+            let job = prompt.job().map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
+            tx.execute("UPDATE runs SET job = ?2, outcome = NULL WHERE id = ?1", params![id, job])?;
+            again(tx, &row, false, &format!("was lost: {why}: sent again"), &why)
         })
     }
 
     /// Ends an accepted run with its machine's outcome; one its machine's GPU failed under goes
     /// back to the outbox instead, to be sent again (`machine_failure`).
-    /// A go of a run of several (`Goes`) that isn't its last sends the run back into the line, for its next one.
+    /// A finished go of a run of several (`Goes`) sends the run back into the line: what it made comes home first (`went_home`).
     fn settle(&self, id: &str, outcome: &v1::Outcome, cursor: u64) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted) else {
@@ -1583,7 +1601,7 @@ pub(crate) trait RunJournal {
             let mut outcome = std::borrow::Cow::Borrowed(outcome);
             let mut events = vec![];
             if let Some(goes) = prompt.as_mut().and_then(|prompt| prompt.goes.as_mut()) {
-                let (said, last, outcome) = (goes.said(), !goes.goes_on(), outcome.to_mut());
+                let (said, outcome) = (goes.said(), outcome.to_mut());
                 match outcome.status == "succeeded" && goes.done(outcome, row.attempt).is_some() {
                     true => goes.revised(outcome),
                     // What a go left that failed is no part of the run's film.
@@ -1595,22 +1613,22 @@ pub(crate) trait RunJournal {
                         outcome.outputs.clear();
                     }
                 }
-                let made = goes.made.last().is_some_and(|made| made.attempt == row.attempt);
+                let (made, whole) = (goes.made.last().is_some_and(|made| made.attempt == row.attempt), goes.whole());
                 if made {
                     let job = prompt.as_ref().and_then(runs::Prompt::job).map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
-                    tx.execute("UPDATE runs SET job = ?2 WHERE id = ?1", params![id, job])?;
-                }
-                if made && !last {
+                    let last = whole.then(|| seal_run(tx, id, &run_context(id, "outcome"), &serde_json::to_vec(&*outcome).expect("serializes"))).transpose()?;
+                    tx.execute("UPDATE runs SET job = ?2, outcome = ?3 WHERE id = ?1", params![id, job, last])?;
                     for product in &outcome.outputs {
                         events.extend(put_output(tx, &row, product)?);
                     }
-                    if row.cancel_requested {
+                    if locking(tx, id)? {
                         events.extend(end(tx, id, Status::Canceled, None)?);
                         return Ok(events);
                     }
                     tx.execute(
-                        "UPDATE runs SET state = 'queued', cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL WHERE id = ?1",
-                        [id],
+                        "UPDATE runs SET state = 'queued', cursor = 0, machine_number = NULL, machine_state = NULL,
+                             accepted_at = CASE WHEN ?2 THEN accepted_at END, started_at = CASE WHEN ?2 THEN started_at END WHERE id = ?1",
+                        params![id, whole],
                     )?;
                     events.extend([note_in(tx, id, "info", &format!("{said} is made"))?, lifecycle(tx, id)?]);
                     return Ok(events);
@@ -2037,6 +2055,11 @@ pub(crate) trait RunJournal {
     /// revision, the run's next event says it landed. Its flush is the one the project's listing of the file waits for, too.
     fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
+            let name = match name {
+                FILM if !film_landed(tx, run, rev)? => return Ok(vec![]),
+                FILM => "video",
+                name => name,
+            };
             tx.execute(
                 "UPDATE outputs SET exported_rev = ?4, path = ?5, width = ?6, height = ?7, measured_ms = ?8 WHERE run = ?1 AND name = ?2 AND idx = ?3",
                 params![run, name, index, rev as i64, seal_run_text(tx, run, &output_context(run, name, index, rev, "path"), &stored_output_path(tx,path)?)?, measured.width, measured.height, measured.duration_ms as i64],
@@ -3226,6 +3249,10 @@ fn cancel_saying(tx: &Transaction, id: &str, why: &str) -> Result<Vec<Event>> {
         _ if row.cancel_requested => Ok(vec![]),
         State::Queued => {
             tx.execute("UPDATE runs SET cancel_requested = 1 WHERE id = ?1", [id])?;
+            // Its last go is made and on its way here: it ends with that (`went_home`), unless its project locks.
+            if why != LOCKED && tx.query_row("SELECT EXISTS(SELECT 1 FROM outputs WHERE run = ?1 AND name = ?2 AND failed_rev IS NOT rev)", [id, FILM], |r| r.get(0))? {
+                return Ok(vec![lifecycle(tx, id)?]);
+            }
             let reason = Reason { code: "canceled".into(), message: why.into(), ..Default::default() };
             end(tx, id, Status::Canceled, Some(reason))
         }
@@ -3676,7 +3703,7 @@ pub(crate) fn end_copied(tx: &Transaction<'_>, id: &str) -> Result<()> {
 const LOCKED: &str = "canceled: the project was locked";
 
 /// What run `id`'s record keeps of its prompt, if it's one of several goes (`runs::Prompt::goes`).
-fn goes_in(tx: &Transaction, id: &str) -> Result<Option<runs::Prompt>> {
+fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
     let job: Option<Vec<u8>> = tx.query_row("SELECT job FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
     let Some(job) = job else { return Ok(None) };
     let prompt: Option<runs::Prompt> = serde_json::from_slice(&open_bytes(&run_context(id, "job"), &job)?).ok();
@@ -3688,16 +3715,56 @@ fn tries(row: &RunRow, prompt: Option<&runs::Prompt>) -> u32 {
     prompt.and_then(|prompt| prompt.goes.as_ref()).map_or(row.attempt.max(1), |goes| goes.tries(row.attempt))
 }
 
-/// Run `id`, ending for `why` before its last go, keeps the film so far, if there's any, as its result.
+/// Whether run `id` ends because its project locks.
+fn locking(tx: &Transaction, id: &str) -> Result<bool> {
+    Ok(tx.query_row("SELECT cancel_requested = 2 FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
+/// The film of run `run`'s last go is here, at `rev`: it's the run's video from now on. False: another is on its way in its place.
+fn film_landed(tx: &Transaction, run: &str, rev: u64) -> Result<bool> {
+    let label = tx.query_row("SELECT label FROM outputs WHERE run = ?1 AND name = ?2 AND rev = ?3", params![run, FILM, rev as i64], |r| {
+        sql_text(r, 0, &output_context(run, FILM, 0, rev, "label"))
+    }).optional()?;
+    let Some(label) = label else { return Ok(false) };
+    let label = seal_run_text(tx, run, &output_context(run, "video", 0, rev, "label"), &label)?;
+    let before: Option<i64> = tx.query_row("SELECT created_seq FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run], |r| r.get(0)).optional()?;
+    tx.execute("DELETE FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run])?;
+    tx.execute(
+        "UPDATE outputs SET name = 'video', label = ?3, created_seq = coalesce(?4, created_seq) WHERE run = ?1 AND name = ?2",
+        params![run, FILM, label, before],
+    )?;
+    Ok(true)
+}
+
+/// `goes` of run `id` as far as what they made is here.
+fn here(tx: &Transaction, id: &str, goes: &mut api::calcifer::goes::Goes) -> Result<()> {
+    let mut statement = tx.prepare("SELECT name, idx, rev FROM outputs WHERE run = ?1 AND name IN ('video', ?2) AND exported_rev = rev")?;
+    let landed = statement.query_map([id, LATENTS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let film = landed.iter().find(|(name, ..)| name == "video").map_or(0, |(.., rev)| (rev / REVISIONS) as u32);
+    goes.keep(film, |number| landed.iter().any(|(name, index, _)| name == LATENTS && *index == number));
+    Ok(())
+}
+
+/// Run `id` of several goes ends, for `why`, with those that are here. False: none is.
 fn keep_goes(tx: &Transaction, id: &str, why: Option<&Reason>) -> Result<bool> {
-    let (Some(goes), Some(row)) = (goes_in(tx, id)?.and_then(|prompt| prompt.goes), run_in(tx, id)?) else { return Ok(false) };
-    let film = tx.query_row("SELECT failed_rev IS NOT rev FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [id], |r| r.get::<_, bool>(0)).optional()?;
-    let Some(result) = goes.result().filter(|_| film == Some(true)) else { return Ok(false) };
-    // What was measured is the go that broke off: the next run isn't estimated by it.
+    let (Some(mut goes), Some(row)) = (goes_in(tx, id)?.and_then(|prompt| prompt.goes), run_in(tx, id)?) else { return Ok(false) };
+    here(tx, id, &mut goes)?;
+    // Nothing of an ended run is on its way any more: what isn't here is no part of it.
+    tx.execute(
+        "DELETE FROM outputs WHERE run = ?1 AND (name IN (?2, ?3) AND exported_rev IS NOT rev OR name = ?3 AND idx > ?4)",
+        params![id, FILM, LATENTS, goes.made.len() as i64],
+    )?;
+    let Some(result) = goes.result() else { return Ok(false) };
+    let had = row.outcome.unwrap_or_default();
+    let mut warnings = row.warnings;
+    // What was measured is the go that broke off, if one did: the next run isn't estimated by it.
+    let measurements = had.measurements.clone().filter(|_| goes.whole());
+    if !goes.whole() {
+        let said = why.filter(|why| why.code != "canceled").map(|why| format!(" It ended there: {}", why.message)).unwrap_or_default();
+        warnings.push(Warning { code: SHORT.into(), message: format!("{}{said}", goes.short()) });
+    }
     let execution_ms = goes.made.last().map_or(0, |made| made.execution_ms);
-    let outcome = v1::Outcome { status: "succeeded".into(), reason: None, result: v1::Json::parse(result.to_string()).ok(), execution_ms, measurements: None, ..row.outcome.unwrap_or_default() };
-    let said = why.filter(|why| why.code != "canceled").map(|why| format!(" It ended there: {}", why.message)).unwrap_or_default();
-    let warnings: Vec<_> = row.warnings.into_iter().chain([api::calcifer::Warning { code: "shot_short".into(), message: format!("{}{said}", goes.short()) }]).collect();
+    let outcome = v1::Outcome { status: "succeeded".into(), reason: None, result: v1::Json::parse(result.to_string()).ok(), execution_ms, measurements, ..had };
     tx.execute(
         "UPDATE runs SET outcome = ?2, warnings = ?3 WHERE id = ?1",
         params![
@@ -3710,15 +3777,15 @@ fn keep_goes(tx: &Transaction, id: &str, why: Option<&Reason>) -> Result<bool> {
 }
 
 /// Settles the run: its outputs can no longer change, and its terminal event is the last.
-/// A run of several goes that ends before its last keeps the film so far as its result, and says how long that is.
+/// A run of several goes has the film that is here as its result, and says how long that is if it isn't all of it.
 fn end(tx: &Transaction, id: &str, mut status: Status, mut reason: Option<Reason>) -> Result<Vec<Event>> {
-    if status == Status::Canceled && tx.query_row("SELECT cancel_requested = 2 FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false) {
+    if status == Status::Canceled && locking(tx, id)? {
         reason = Some(Reason { code: "canceled".into(), message: LOCKED.into(), ..Default::default() });
     }
     if tx.query_row("SELECT kind <> 'update' FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(true) {
         LAST_ENDED_MS.fetch_max(now_ms(), Ordering::Relaxed);
     }
-    if status != Status::Completed && keep_goes(tx, id, reason.as_ref())? {
+    if keep_goes(tx, id, reason.as_ref())? {
         (status, reason) = (Status::Completed, None);
     }
     let ended = match status {
@@ -3923,7 +3990,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             (true, false) => ItemStatus::Incomplete,
         };
         // Of no use to a person, like what stays, though it comes here for the run's next go.
-        let stays = name == api::calcifer::goes::LATENTS || stays.iter().any(|entry| entry == "*" || entry == &name);
+        let stays = name == LATENTS || name == FILM || stays.iter().any(|entry| entry == "*" || entry == &name);
         let label = sql_text(r, 6, &output_context(row.id.as_str(), &name, index, rev, "label"))?;
         let export_error = sql_optional_text(r, 9, &output_context(row.id.as_str(), &name, index, rev, "export_error"))?;
         let sha256: Option<api::ids::Digest> = (status == ItemStatus::Completed && checkpoint.is_none())
@@ -3970,10 +4037,11 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     // Past its first attempt, why the one before stopped: a store or project.db not yet given the table has none (cl-1173).
     // An empty one: the goes of a run of several, each an attempt of its own (`next_go`).
     let why = (row.attempt > 1).then(|| conn.query_row("SELECT why FROM run_retries WHERE run = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional().ok().flatten());
-    let retry = why.filter(|why| why.as_deref() != Some("")).map(|why| Retry {
-        attempt: row.attempt,
+    let tried = || tries(row, goes_in(conn, row.id.as_str()).ok().flatten().as_ref());
+    let retry = why.filter(|why| why.as_deref() != Some("")).map(|why| (tried(), why)).map(|(attempt, why)| Retry {
+        attempt,
         replayed_reasoning: None,
-        attempts: ATTEMPTS.max(row.attempt),
+        attempts: ATTEMPTS.max(attempt),
         why: why.and_then(|why| open_text(&run_context(row.id.as_str(), "retry"), &why).ok()).unwrap_or_default(),
     });
     Ok(Run {

@@ -2149,6 +2149,9 @@ fn validate_with_dropped(
                 Some((_, most)) => {
                     let constraints = Constraints { le: Some(most), lt: None, ..field.constraints.clone() };
                     problems.extend(check_field(&Field { constraints, ..field.clone() }, value, &field.name));
+                    if let Some(seconds) = value.as_f64().filter(|seconds| super::goes::within(callable, *seconds) < *seconds) {
+                        *value = super::goes::within(callable, seconds).into();
+                    }
                 }
                 None => problems.extend(check_field(field, value, &field.name)),
             },

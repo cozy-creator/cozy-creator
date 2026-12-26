@@ -2875,8 +2875,38 @@ impl Calcifer {
         Ok(true)
     }
 
-    /// Writes the next go of `run`, one of several (`runs::Prompt::goes`), for `machine`, where it goes: it goes on from the film so far, once
-    /// that's here, so a machine lost meanwhile loses the go in hand at most. False: there's nothing to be written.
+    /// What the last go of `run`, one of several, made comes home before anything else is done with the run, wherever it goes next: a machine
+    /// lost at any time loses the go in hand at most. True: `run` may have changed since.
+    async fn go_home(self: &Arc<Self>, run: &RunRow, wake: &Notify) -> store::Result<bool> {
+        let id = &run.id;
+        let Some(goes) = self.prompt(run)?.goes else { return Ok(false) };
+        let Some(made) = goes.made.last().filter(|made| made.attempt == run.attempt) else { return Ok(false) };
+        let film = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), "video", 0))?;
+        let home = film.is_some_and(|film| film.rev / ::api::calcifer::goes::REVISIONS == u64::from(made.attempt));
+        loop {
+            let mut tail = self.subscribe();
+            if self.with_run_store(id.as_str(), |store| store.outputs_to_export(id.as_str()))?.is_empty() { break; }
+            self.waiting(id, match goes.whole() {
+                true => "its video is on its way here".into(),
+                false => format!("{} starts once the film so far is here", goes.said()),
+            });
+            self.export(id);
+            tokio::select! {
+                () = Self::moved(&mut tail, id) => {}
+                () = wake.notified() => return Ok(true),
+            }
+        }
+        if home && !goes.whole() && !run.cancel_requested {
+            return Ok(false);
+        }
+        let events = self.with_run_store(id.as_str(), |store| store.went_home(id.as_str()))?;
+        let changed = !events.is_empty();
+        self.publish(id, events);
+        Ok(changed)
+    }
+
+    /// Writes the next go of `run`, one of several (`runs::Prompt::goes`), for `machine`, where it goes: it goes on from the film so far.
+    /// False: there's nothing to be written.
     async fn write_go(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
         use ::api::calcifer::goes::{Divided, LATENTS, Left};
         let id = &run.id;
@@ -2886,16 +2916,6 @@ impl Calcifer {
         let staged = |left: &Left| left.digest.parse::<Digest>().ok().map(|digest| (digest, root.join(hex::encode(digest.bytes())))).filter(|(_, path)| path.exists());
         let (mut given, mut latents) = (vec![], false);
         if let Some(made) = goes.made.last().cloned() {
-            self.waiting(id, format!("{} starts once the film so far is here", goes.said()));
-            loop {
-                let mut tail = self.subscribe();
-                if self.with_run_store(id.as_str(), |store| store.outputs_to_export(id.as_str()))?.is_empty() { break; }
-                self.export(id);
-                tokio::select! {
-                    () = Self::moved(&mut tail, id) => {}
-                    () = wake.notified() => return Ok(true),
-                }
-            }
             let mut here = |name: &str, index: u32, left: &Left| -> store::Result<bool> {
                 let landed = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), name, index))?;
                 let path = landed.filter(|item| item.digest == left.digest && item.exported_rev == Some(item.rev)).and_then(|item| item.path);
@@ -2909,12 +2929,12 @@ impl Calcifer {
                 })
             };
             if !here("video", 0, &made.film)? {
-                goes.made.pop();
-                let why = format!("the video of {} didn't get here", goes.said());
-                let events = self.with_run_store(id.as_str(), |store| store.lost_go(id.as_str(), &prompt, &why))?;
+                let reason = Reason { code: "file_missing".into(), message: "The film so far isn't in its project any more.".into(), ..Default::default() };
+                let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
                 self.publish(id, events);
                 return Ok(true);
             }
+            // Without them it goes on from the film.
             latents = match &made.latents {
                 Some(left) => here(LATENTS, goes.made.len() as u32, left)?,
                 None => false,
@@ -2997,14 +3017,16 @@ impl Calcifer {
         (spec.payload, spec.inputs) = (Some(runs::bind::json_object(&payload)), files);
         if attempt > 1 { spec.predicted = Default::default(); }
         let events = tokio::task::block_in_place(|| {
+            // The project's turn first, then the lock every submission stages under: one that waits for its project keeps no other waiting.
+            let store = self.run_store(id.as_str())?;
             let _staging = lock(&self.staging);
             let mut inputs = stage(&root, &spec, &given, &held).map_err(|e| StoreError::Corrupt(e.to_string()))?;
             inputs.extend(run.inputs.iter().filter(|had| !stale.contains(had)).copied());
             inputs.sort();
             inputs.dedup_by_key(|(digest, _)| *digest);
-            let events = self.with_run_store(id.as_str(), |store| store.next_go(id.as_str(), &spec, &inputs, attempt, &prompt, &said))?;
+            let events = store.next_go(id.as_str(), &spec, &inputs, attempt, &prompt, &said)?;
             for (digest, _) in &stale {
-                if let Ok(false) = self.with_run_store(id.as_str(), |store| store.input_in_use(digest)) {
+                if let Ok(false) = store.input_in_use(digest) {
                     let _ = std::fs::remove_file(root.join(hex::encode(digest.bytes())));
                 }
             }
@@ -3042,6 +3064,18 @@ impl Calcifer {
             if run.state == State::Settled {
                 self.release_inputs(&run);
                 return;
+            }
+            if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Call {
+                match self.go_home(&run, wake).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(StoreError::Locked(code)) if code != "project_busy" => return,
+                    Err(e) => {
+                        warn!(run = %id, "{e}");
+                        pause.wait(wake, None).await;
+                        continue;
+                    }
+                }
             }
             let Some(name) = run.machine.clone() else {
                 // A rental ordered for it says what it rents (`Rentals::rent_for`) until it is named.

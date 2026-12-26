@@ -27,7 +27,7 @@ use axum::{
 };
 use futures_util::StreamExt as _;
 use ::api::{
-    calcifer::{Event, MachineState},
+    calcifer::{Event, MachineState, goes::{FILM, LATENTS}},
     error::Kind,
     ids::{Digest, RunId},
     machine as v1,
@@ -452,7 +452,8 @@ impl Calcifer {
             for (item, exported) in items.iter().zip(exported) {
                 let (name, index, rev) = (&item.name, item.index, item.rev);
                 let exported = match exported {
-                    Err(Failure::Refused(message)) if run.state == RunState::Settled => {
+                    // Queued with something to come: a go of several that has ended there.
+                    Err(Failure::Refused(message)) if matches!(run.state, RunState::Settled | RunState::Queued) => {
                         let machine = run.machine.as_deref().unwrap_or("the machine");
                         Err(Failure::Lost { code: "output_refused", why: format!("{machine} refused to send it ({message})") })
                     }
@@ -471,7 +472,7 @@ impl Calcifer {
                     Err(Failure::Lost { code, why: reason }) => {
                         export_warning(&run, format_args!("output {name} revision {rev} not exported: {reason}"));
                         if let Ok(out_dir) = crate::project::vault::resolve_path(&run.out_dir) {
-                            let dest = out_dir.join(file_name(run.number, name, index, &item.media_type));
+                            let dest = out_dir.join(file_name(run.number, called(name), index, &item.media_type));
                             remove(&suffixed(&dest, ".part"));
                             remove(&suffixed(&dest, HELD));
                             remove(&suffixed(&dest, LINKED));
@@ -737,7 +738,7 @@ impl Calcifer {
         let began = Instant::now();
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = item.length, phase = "output_export", state = "begin"); }
-        let name = file_name(run.number, &item.name, item.index, &item.media_type);
+        let name = file_name(run.number, called(&item.name), item.index, &item.media_type);
         // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
         let gate = self.row_owner(run).map_err(|_| Failure::Again("the project isn't open right now".into()))?;
         let resolved = |path: &Path| crate::project::vault::resolve_path(path).map_err(|error| Failure::Again(error.into_message()));
@@ -747,8 +748,8 @@ impl Calcifer {
         let target = machine_client::OutputAt {
             run: run.sent_id(),
             // What a go of a run of several left to go on from is its latents there.
-            output: if item.name == ::api::calcifer::goes::LATENTS { "latents".into() } else { item.name.clone() },
-            index: if item.name == ::api::calcifer::goes::LATENTS { 0 } else { item.index },
+            output: if item.name == LATENTS { "latents".into() } else { called(&item.name).to_owned() },
+            index: if item.name == LATENTS { 0 } else { item.index },
             member: String::new(),
         };
         let moved = coming.bytes.clone();
@@ -807,7 +808,12 @@ impl Calcifer {
             let measured = self.measured(item, &staged).await;
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
-            tokio::task::block_in_place(|| there().and_then(|()| self.land(run, item, &staged, &dest, measured.as_ref())))?;
+            tokio::task::block_in_place(|| {
+                there()?;
+                // The file it takes the place of is all there is of a run that ended without this one.
+                if superseded()? { return Err(Failure::Superseded); }
+                self.land(run, item, &staged, &dest, measured.as_ref())
+            })?;
             // What a copy cut off earlier left, when this one was linked.
             remove(&suffixed(&dest, ".part"));
             remove(&suffixed(&dest, HELD));
@@ -966,7 +972,7 @@ impl Calcifer {
             let mut unlisted = None;
             let kept = match crate::project::of_landing(&run.out_dir).filter(|_| item.media_type != tree::MEDIA) {
                 Some(project) => {
-                    let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: name, index, digest: &item.digest, measured };
+                    let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: called(name), index, digest: &item.digest, measured };
                     match crate::project::landed(project, &made, dest) {
                         Ok((kept, said)) => {
                             unlisted = said;
@@ -1066,7 +1072,7 @@ pub(crate) struct OutputPath {
 pub(crate) fn saved_marks(row: &RunRow, record: ::api::calcifer::Run) -> Vec<v1::SavedOutputMark> {
     let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
     let here = |path: PathBuf| crate::project::vault::resolve_path(&path).is_ok_and(|path| path.exists());
-    let saved = record.output.into_iter().filter(|output| output.name != ::api::calcifer::goes::LATENTS).filter_map(|output| {
+    let saved = record.output.into_iter().filter(|output| output.name != LATENTS).filter_map(|output| {
         let digest = output.sha256?.to_string();
         (ephemeral || here(output.path?)).then(|| v1::SavedOutputMark { digest, run_id: row.sent_id().as_str().to_owned(), output: output.name })
     });
@@ -1207,6 +1213,11 @@ async fn folder(dir: &Path, member: Option<&str>, number: &str, name: &str, head
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     crate::files::send(file, len, &media_type, &etag, headers, pieces).map_err(|e| api::refuse(Kind::Internal, "output_unreadable", e.to_string()))
+}
+
+/// What output `name` is called on its machine and as a file here: a go's film is the run's video.
+fn called(name: &str) -> &str {
+    if name == FILM { "video" } else { name }
 }
 
 /// The item's name in its run's output directory (`api::calcifer::output_file_name`).

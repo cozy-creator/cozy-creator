@@ -130,12 +130,13 @@ pub(crate) fn mint_key() -> String {
 /// Exit code when following detaches on SIGINT/SIGTERM while the run or its outputs continue.
 pub(crate) const UNFOLLOWED: u8 = api::error::exit_code::UNFOLLOWED as u8;
 
-/// 0 for a run that completed and saved its outputs, 1 for one that failed or was canceled,
+/// 0 for a run that completed and saved its outputs, 1 for one that failed, was canceled or made less than it was asked for,
 /// 3 (`UNFOLLOWED`) when detached while still running or saving outputs (matching `machine rent`).
 /// A run that makes no progress is followed on, its warning shown (cl-977): only its end, or
 /// Ctrl-C/SIGTERM, ends the following.
 pub(crate) fn exit_code(run: &Run) -> ExitCode {
     match run.status {
+        Status::Completed if !owed(run) && run.short() => ExitCode::FAILURE,
         Status::Completed if !owed(run) => ExitCode::SUCCESS,
         Status::Completed => ExitCode::from(UNFOLLOWED),
         Status::Failed | Status::Canceled => ExitCode::FAILURE,
