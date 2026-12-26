@@ -64,19 +64,21 @@ with sync_playwright() as pw:
     start(); r = record(); say("what Calcifer made of the answers", r); check("each chat asks to render", soon(lambda: sorted(record()["works"]) == sorted(chats), 5000), r); g.shot(f"{tag}-0-canvas"); dbl(chats[0]); print("a chat", json.dumps(next((a for a in g.js("async () => (await fetch(`/v1/projects/${location.pathname.split('/')[2]}`)).json()")["assets"] if a["name"] == chats[0]), None))[:1500])
     if not soon(lambda: "wants to" in text(), 8000): g.shot(f"{tag}-0-asks-nothing"); raise SystemExit(f"the chat asks nothing: {text()[-300:]}")
     esc()
+    def pick():
+        if os.environ.get("RENT"): g.p.locator(".chat-asks select[aria-label='New rental']").select_option(index=1); g.wait(1500)
     # 1: with a rental, or on this computer. 2: the same with words in the message field.
     for chat, words in ((chats[0], ""), (chats[1], "and a hat")):
         rent = bool(os.environ.get("RENT")); label = f"{'with a rental' if rent else 'here'}{', with words in the message field' if words else ''}"; dbl(chat); say("the chat", text()[-400:]); n = len(g.reqs)
         if words: g.p.keyboard.type(words); g.wait(700)
-        if rent: g.p.locator(".chat-asks select[aria-label='New rental']").select_option(index=1); g.wait(1500)
+        pick()
         g.shot(f"{tag}-{chat}-asks"); down(); g.wait(2000); ok = press(re.compile("^Render( on a new.*)?$")); g.wait(2500); g.shot(f"{tag}-{chat}-pressed"); check(f"{label}: Render is pressed while Calcifer is away, and the page says it waits", ok and "Waiting" in text(), text()[-300:], writes(n))
         check(f"{label}: Stop is there", press("Stop")); g.wait(1500); g.shot(f"{tag}-{chat}-stopped"); check(f"{label}: it waits no more", "Waiting" not in text(), text()[-300:]); back(n, label); g.shot(f"{tag}-{chat}-back"); r = record()
         check(f"{label}: the yes never reaches it", not went(n, "/work"), writes(n)); check(f"{label}: nothing is rendered or rented", not r["asks"] and not r["pending"] and not r["runs"], r); check(f"{label}: the chat says that it was stopped", "You stopped it" in text(), text()[-300:], r["ended"].get(chat)); say("machines", h.cozy("machine", "ls", "--json").stdout.strip()[-300:]); esc()
-    # 3: a render asked on its card.
-    dbl(card_); n = len(g.reqs); down(); g.wait(2000); g.p.locator("button[aria-label=Render]").first.click(); g.wait(2000); g.shot(f"{tag}-card-pressed"); say("tried", writes(n)); ok = press(re.compile("^(Cancel|Stop)"), 4000); g.wait(1500); g.shot(f"{tag}-card-canceled"); check("a card: Cancel is there", ok, text()[:400]); back(n, "a card"); r = record(); check("a card: its render never reaches it", not went(n, "/runs"), writes(n)); check("a card: nothing is rendered", not r["asks"] and not r["pending"] and not r["runs"], r); g.shot(f"{tag}-card-back"); esc()
+    # 3: a render asked on its card. With no machine up it asks for one instead.
+    if not os.environ.get("RENT"): dbl(card_); n = len(g.reqs); down(); g.wait(2000); g.p.locator("button[aria-label=Render]").first.click(); g.wait(2000); g.shot(f"{tag}-card-pressed"); say("tried", writes(n)); ok = press(re.compile("^(Cancel|Stop)"), 4000); g.wait(1500); g.shot(f"{tag}-card-canceled"); check("a card: Cancel is there", ok, text()[:400]); back(n, "a card"); r = record(); check("a card: its render never reaches it", not went(n, "/runs"), writes(n)); check("a card: nothing is rendered", not r["asks"] and not r["pending"] and not r["runs"], r); g.shot(f"{tag}-card-back"); esc()
     # 4, 5: the tab reloaded while Calcifer is away: the chat still asks, whether or not Stop was pressed.
     for chat, stop in ((chats[2], False), (chats[3], True)):
-        label = "reloaded after Stop" if stop else "reloaded"; dbl(chat); n = len(g.reqs); down(); g.wait(2000); press(re.compile("^Render")); g.wait(2000)
+        label = "reloaded after Stop" if stop else "reloaded"; dbl(chat); pick(); n = len(g.reqs); down(); g.wait(2000); press(re.compile("^Render")); g.wait(2000)
         if stop: press("Stop"); g.wait(1200)
         try: g.p.goto(g.url, timeout=8000)
         except Exception as e: say("reloaded:", str(e)[:90].replace("\n", " "))
