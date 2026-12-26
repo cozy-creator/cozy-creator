@@ -35,7 +35,7 @@ use futures_util::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::{
     api::Api,
@@ -196,6 +196,8 @@ pub(crate) struct Place {
     /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
     pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
+    /// Dropped once a run for it is in line, this one's or an earlier one's, or can't be yet as its machine is made ready: who waits for that hears it.
+    pub in_line: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -364,7 +366,11 @@ impl EnhancerService {
         let (rewrite, joined) = {
             let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
             match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
-                Some(going) => (going, true),
+                Some(going) => {
+                    // With its place: that one's run is in line, or as good as.
+                    drop(run_enhancer);
+                    (going, true)
+                }
                 None => {
                     let rewrite = self.rewrite(
                         cache_key.clone(),
