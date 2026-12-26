@@ -218,7 +218,7 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
             // Every pinned machine is gone: fall back to own pool (never an unnamed peer, cl-1066).
             return Ok(Candidates {
                 machines: usable_own_pool,
-                warnings: vec![],
+                warnings: vec!["No machine this project chose is there any more, so this goes to another of yours.".into()],
                 encrypted,
             });
         }

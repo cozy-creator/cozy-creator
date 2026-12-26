@@ -3231,6 +3231,8 @@ async fn machines(
         Ok(())
     }).map_err(Refusal)?;
     crate::events::project_settled(&project.folder.dir);
+    // What waits in the queue for a machine may have one now.
+    api.machines.placing.notify_one();
     Ok(Json(ProjectMachines { machines: kept }))
 }
 
