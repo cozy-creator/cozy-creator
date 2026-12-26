@@ -1,9 +1,10 @@
 {
   "version": 1,
-  "phases": ["placing", "renting", "queued", "uploading", "installing", "downloading", "preparing", "importing", "starting", "loading", "compiling", "working", "saving", "result"],
+  "phases": ["placing", "renting", "queued", "uploading", "installing", "downloading", "preparing", "importing", "starting", "loading", "compiling", "working", "paused", "saving", "result"],
   "stages": [
     { "match": "denoise", "says": "Denoising", "phase": "working", "counts": "step" },
     { "match": "denoising", "says": "Denoising", "phase": "working", "counts": "step" },
+    { "match": "paused", "says": "Paused", "phase": "paused", "counts": "step" },
     { "match": "generating image", "says": "Rendering the image", "phase": "working", "counts": "step" },
     { "match": "generate", "says": "Rendering the image", "phase": "working", "counts": "step" },
     { "match": "refine", "says": "Refining", "phase": "working", "counts": "step" },

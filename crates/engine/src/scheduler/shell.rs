@@ -238,8 +238,15 @@ pub(crate) enum GangExecOutcome {
     Paused {
         next_step: u32,
         total_steps: u32,
-        resume_rx: mpsc::Receiver<Result<GangGrant, String>>,
+        resume_rx: mpsc::Receiver<Resume>,
     },
+}
+
+/// What a paused job hears.
+pub(crate) enum Resume {
+    /// Others have its GPUs. Not said to one that goes on at once, as one that changes its number of GPUs does.
+    Waits,
+    Goes(Result<GangGrant, String>),
 }
 
 /// Active dispatch grant delivered by [`NodeScheduler`] when `Core` emits `DispatchGangRank`
@@ -340,8 +347,9 @@ impl GangGrant {
             GangRunResult::Paused { gpu, state, next_step, total_steps } => {
                 before_release(false, true);
                 let (resume_tx, resume_rx) = mpsc::channel();
+                let waits = resume_tx.clone();
                 let resume_action = JobAction::OnDispatch(Box::new(move |r| {
-                    let _ = resume_tx.send(r);
+                    let _ = resume_tx.send(Resume::Goes(r));
                 }));
                 if self.inbox.send(InboxMsg::JobPaused {
                     job_id: self.job_id,
@@ -350,6 +358,7 @@ impl GangGrant {
                     next_step,
                     total_steps,
                     resume_action,
+                    waits: Some(waits),
                 }).is_err() {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -851,6 +860,7 @@ enum InboxMsg {
         next_step: u32,
         total_steps: u32,
         resume_action: JobAction,
+        waits: Option<mpsc::Sender<Resume>>,
     },
     WorkerSpawned {
         gpu: PhysicalGpuId,
@@ -1853,6 +1863,7 @@ impl Reactor {
                     next_step,
                     total_steps,
                     resume_action,
+                    waits,
                 } => {
                     let (min_width, meta) = self
                         .active_jobs
@@ -1891,6 +1902,9 @@ impl Reactor {
                         total_steps,
                     });
                     self.fail_unservable_queued_jobs();
+                    if let Some(waits) = waits.filter(|_| self.core.paused_without_gpus(job_id)) {
+                        let _ = waits.send(Resume::Waits);
+                    }
                 }
                 InboxMsg::WorkerSpawned {
                     gpu,
@@ -3325,6 +3339,7 @@ fn execute_gang_job_for_invoke(
                 next_step,
                 total_steps,
                 resume_action,
+                waits: None,
             }) {
                 if let InboxMsg::JobPaused {
                     resume_action: JobAction::GangInvoke { reply, .. },
@@ -5320,7 +5335,7 @@ mod tests {
         assert_eq!(states(), 1);
         let (tx, goes_on) = mpsc::channel();
         let resume_action = JobAction::GangInvoke { payload: make_gang_payload("bg-paused-late", "minimax-h3"), reply: tx };
-        sched.inbox.send(InboxMsg::JobPaused { job_id: JobId(1), gpu: gpu_id(0), state, next_step: 2, total_steps: 20, resume_action }).unwrap();
+        sched.inbox.send(InboxMsg::JobPaused { job_id: JobId(1), gpu: gpu_id(0), state, next_step: 2, total_steps: 20, resume_action, waits: None }).unwrap();
         let told = goes_on.recv_timeout(Duration::from_secs(5)).expect("its caller waits for nothing").expect_err("nothing goes on");
         assert!(told.to_string().contains("its GPU worker ended as it paused"), "{told}");
         assert!(wait_until(Duration::from_secs(2), || states() == 0), "its state is freed");

@@ -439,6 +439,8 @@ pub(crate) struct Clock {
     fetching_ms: Option<f64>,
     /// It waits for GPUs another run or its machine's own work holds, and its machine can't say for how long (cl-1247).
     gpus_untimed: bool,
+    /// Others have its GPUs until its next report, for as long as they take (cl-1707).
+    paused: bool,
     /// What was last shown, and when.
     shown: Option<(f64, f64)>,
     /// How far this computer's clock is ahead of its machine's, as the least lag of a report seen.
@@ -501,9 +503,9 @@ impl Clock {
         self.gpus_untimed = false;
     }
 
-    /// Whether its time left isn't known only because it waits for GPUs its machine can't time.
+    /// Whether its time left isn't known only because it waits for GPUs its machine can't time, or is paused.
     pub(crate) fn gpus_unknown(&self) -> bool {
-        self.gpus_untimed
+        self.gpus_untimed || self.paused
     }
 
     /// Its results take `ms` to come here once it ends.
@@ -529,6 +531,11 @@ impl Clock {
         // that passes inside a stage (a model paged in each step, a kernel compiling) is that stage still: it never starts it again.
         let (stage, passing) = steady(&progress.stage);
         let own = stage.rsplit(" / ").next().unwrap_or(stage);
+        // It's where it was, and goes on from there (cl-1707).
+        self.paused = own == "paused";
+        if self.paused {
+            return;
+        }
         if self.started.is_none() && self.prior.as_ref().is_some_and(|prior| prior.stages.iter().any(|stage| stage.name == own)) {
             self.started = Some(at);
         }
@@ -703,9 +710,9 @@ impl Clock {
     }
 
     /// What to show at `now`, in seconds: the estimate, eased from what was shown when it moved a lot; nothing while it waits for
-    /// GPUs its machine can't time (cl-1247: "17s of 17s" through such a wait). A quote of its machine (`left_there`) is unchanged.
+    /// GPUs its machine can't time (cl-1247: "17s of 17s" through such a wait) or is paused. A quote of its machine (`left_there`) is unchanged.
     pub(crate) fn shown(&mut self, now: f64) -> Option<(i64, f64, EtaBasis)> {
-        if self.gpus_untimed {
+        if self.gpus_unknown() {
             self.shown = None;
             return None;
         }
@@ -748,6 +755,22 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_run_keeps_the_pace_of_its_steps() {
+        let mut clock = Clock::new(None);
+        clock.started(0.0);
+        let mut step = |stage: &str, completed, step_ms, at| {
+            clock.observe(&Progress { stage: stage.into(), completed, total: 8, step_ms, ..Default::default() }, at, at);
+            clock.shown(at).map(|(seconds, ..)| seconds)
+        };
+        for completed in 1..=4 {
+            step("denoising", completed, 1_000.0, completed as f64 * 1_000.0);
+        }
+        assert_eq!(step("paused", 4, 0.0, 4_000.0), None, "nobody knows how long the others take");
+        // The step after it is slow: its model came back to the GPU.
+        assert_eq!(step("denoising", 5, 9_000.0, 30_000.0), Some(3));
+    }
 
     #[test]
     fn only_steps_say_how_long_a_run_nothing_is_known_of_still_takes() {
