@@ -11,7 +11,7 @@ use std::{
 };
 
 // Status observation cursor allocation, not a duration or liveness policy.
-const REVISION_WINDOW: u64 = 1 << 32;
+pub(crate) const REVISION_WINDOW: u64 = 1 << 32;
 /// The last of a history's entries (`Execution::history`) until it has its revision.
 const ENTERING: u64 = u64::MAX;
 /// How far past its last kept revision a run goes on once its journal is opened again: a power loss may have cost it routine
@@ -549,9 +549,9 @@ pub(crate) struct ProgressSnapshot {
     pub place: Option<u32>,
     /// The downloads and installs it waits on, shown in `detail` over its own detail, kept here.
     pub waits: Option<(Waits, String)>,
-    /// What it was observed on (`Execution::base`), and how many observations there were on that, with this one: its revision is that
-    /// many past its record's, whatever the run's history has taken since (cl-1707: a log line hid that a run had paused). The count
-    /// begins anew only on a new base, past every revision there was: each change makes one, and so does an engine's start (`reopened`).
+    /// What it was observed on (`Execution::base`), and how many observations there were, with this one: its revision is that many past
+    /// its record's, whatever the run's history has taken since (cl-1707: a log line hid that a run had paused). The count never begins
+    /// anew, so no two observations have one number (cr-648).
     pub on: u64,
     pub count: u64,
     /// When it last moved (Unix ms).
@@ -650,11 +650,31 @@ fn said(models: &[String]) -> String {
 }
 
 impl ProgressSnapshot {
-    /// `on` and `count` of the observation of `record`, as its journal has it, that comes after `held`. A new base's first number is for
-    /// what was said before it and still counts (`overlay`).
+    /// `on` and `count` of the observation of `record`, as its journal has it, that comes after `held`.
     pub(crate) fn next(record: &Execution, held: Option<&Self>) -> (u64, u64) {
-        let on = record.base();
-        (on, held.filter(|held| held.on == on).map_or(2, |held| held.count.saturating_add(1)))
+        (record.base(), held.map_or(1, |held| held.count.saturating_add(1)))
+    }
+
+    /// What's shown of a run in line once it's bound, as `record` says: what it still waits on, over its own detail.
+    pub(crate) fn bound(self, record: &Execution) -> Option<Self> {
+        let (on, count) = Self::next(record, Some(&self));
+        let (arriving, own) = self.waits.filter(|_| record.state == State::Queued)?;
+        Some(Self {
+            completed_units: record.completed_units,
+            detail: arriving.over(&own),
+            waiting: record.waiting.clone(),
+            place: record.place,
+            waits: Some((arriving, own)),
+            on,
+            count,
+            at_ms: timestamp().max(0) as u64,
+        })
+    }
+
+    /// It says nothing any more, but the run's next observation is counted after these.
+    pub(crate) fn silence(&mut self) {
+        (self.detail, self.waiting, self.place, self.waits) = (String::new(), None, None, None);
+        self.count = self.count.saturating_add(1);
     }
 
     pub(crate) fn overlay(&self, record: &mut Execution) -> bool {
@@ -672,7 +692,7 @@ impl ProgressSnapshot {
                 record.progress = Some(self.detail.clone()).filter(|detail| !detail.is_empty()).or(record.progress.take());
                 record.progress_at_ms = self.at_ms;
             }
-            record.observed_at(1);
+            record.observed_at(self.count);
             return new;
         }
         record.completed_units = self.completed_units;

@@ -695,7 +695,7 @@ impl RunTable {
             .max(live.record.revision_ceiling)
             .saturating_add(1);
         live.record.revision_ceiling = if live.record.observed() {
-            live.record.revision.saturating_add(4096)
+            live.record.revision.saturating_add(crate::journal::REVISION_WINDOW)
         } else {
             live.record.revision
         };

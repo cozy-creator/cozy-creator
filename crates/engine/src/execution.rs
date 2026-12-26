@@ -2414,24 +2414,8 @@ impl Engine {
             }
             Ok(record.clone())
         })? {
-            let held = progress.remove(&key);
-            if let Some(ProgressSnapshot { waits: Some((arriving, own)), .. }) = held {
-                if bound.state == State::Queued {
-                    let (on, count) = ProgressSnapshot::next(&bound, None);
-                    progress.insert(
-                        key.clone(),
-                        ProgressSnapshot {
-                            completed_units: bound.completed_units,
-                            detail: arriving.over(&own),
-                            waiting: bound.waiting.clone(),
-                            place: bound.place,
-                            waits: Some((arriving, own)),
-                            on,
-                            count,
-                            at_ms: crate::machine::lifecycle::now_ms() as u64,
-                        },
-                    );
-                }
+            if let Some(held) = progress.remove(&key).and_then(|held| held.bound(&bound)) {
+                progress.insert(key.clone(), held);
             }
             owned.remove(&key);
             drop((progress, owned));
@@ -2451,20 +2435,8 @@ impl Engine {
                 Err(err) => (Err(err), JournalFlush::Done),
             };
             let held = progress.remove(&key);
-            if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
-                if bound.state == State::Queued {
-                    let (on, count) = ProgressSnapshot::next(bound, None);
-                    progress.insert(key.clone(), ProgressSnapshot {
-                        completed_units: bound.completed_units,
-                        detail: arriving.over(&own),
-                        waiting: bound.waiting.clone(),
-                        place: bound.place,
-                        waits: Some((arriving, own)),
-                        on,
-                        count,
-                        at_ms: crate::machine::lifecycle::now_ms() as u64,
-                    });
-                }
+            if let Some(held) = record.as_ref().ok().and_then(|bound| held?.bound(bound)) {
+                progress.insert(key.clone(), held);
             }
             owned.remove(&key);
             Ok((record, flush))
@@ -2598,10 +2570,8 @@ impl Engine {
     /// Run `id` can't be taken up now, and stays for its project's next opening, or the next start.
     pub(crate) fn leave(&self, id: &str) {
         let key = self.run_key(id);
-        // It says nothing any more, but its next observation is counted after these.
         if let Some(held) = self.progress.lock().get_mut(&key) {
-            (held.detail, held.waiting, held.place, held.waits) = (String::new(), None, None, None);
-            held.count = held.count.saturating_add(1);
+            held.silence();
         }
         self.owned.lock().remove(&key);
         self.notify_activity();
@@ -3229,16 +3199,17 @@ impl Engine {
                             tracing::warn!(execution = %thread_id, "execution failed; diagnostic details stay out of machine logs");
                         }
                     }
-                    if engine
-                        .get(&thread_id)
-                        .is_ok_and(|record| !matches!(record.state, State::Starting | State::Running))
-                    {
+                    let now = engine.get(&thread_id);
+                    if now.as_ref().is_ok_and(|record| !matches!(record.state, State::Starting | State::Running)) {
                         engine.active.lock().unwrap().remove(&thread_key);
                     }
                     // A run its preparation left queued may already be told what it waits for.
                     let mut progress = engine.progress.lock();
-                    if progress.get(&thread_key).is_none_or(|held| held.waiting.is_none()) {
-                        progress.remove(&thread_key);
+                    if let Some(held) = progress.get_mut(&thread_key).filter(|held| held.waiting.is_none()) {
+                        match now.is_ok_and(|record| record.state == State::Queued) {
+                            true => held.silence(),
+                            false => drop(progress.remove(&thread_key)),
+                        }
                     }
                     drop(progress);
                     engine.previews.lock().unwrap().remove(&thread_key);
@@ -3506,6 +3477,27 @@ impl Engine {
         self.set_waiting(id, Some(reason), Some(place), false)
     }
 
+    /// Room for the number of one more observation of run `id`, whose `record` shows `held`: the record it's observed on, with what the
+    /// run's waiters are told of it. A run at its ceiling gets a new one, and is observed on that.
+    fn room(&self, id: &str, key: &RunKey, record: Execution, on: u64, held: Option<&ProgressSnapshot>, at_once: bool) -> io::Result<(Execution, u64, crate::run_table::PendingWaiters)> {
+        if record.revision < record.revision_ceiling {
+            return Ok((record, on, crate::run_table::PendingWaiters::empty()));
+        }
+        if self.run_table.contains(key) {
+            let past = self.run_table.mutate(key, |live| {
+                live.record.revision_ceiling = live.record.revision_ceiling.max(record.revision);
+                Ok(())
+            });
+            let waiters = past.ok().flatten().map_or_else(crate::run_table::PendingWaiters::empty, |((), waiters)| waiters);
+            let on = self.run_table.get(key).map_or(on, |live| live.base());
+            return Ok((record, on, waiters));
+        }
+        let reserve = |j: &mut Journal| j.reserve_observations(id, held);
+        let record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
+        let on = record.base();
+        Ok((record, on, crate::run_table::PendingWaiters::empty()))
+    }
+
     fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>, at_once: bool) -> io::Result<()> {
         let key = self.run_key(id);
         let mut progress = self.progress.lock();
@@ -3513,25 +3505,11 @@ impl Engine {
             return Ok(());
         }
         let Some(mut record) = self.going(id)?.filter(|record| record.state == State::Queued) else { return Ok(()) };
-        let (mut on, mut count) = ProgressSnapshot::next(&record, progress.get(&key));
+        let (on, count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
-        let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-        if record.revision >= record.revision_ceiling {
-            if self.run_table.contains(&key) {
-                if let Ok(Some(((), waiters))) = self.run_table.mutate(&key, |live| {
-                    live.record.revision_ceiling = live.record.revision.max(record.revision).saturating_add(4096);
-                    Ok(())
-                }) {
-                    pending_waiters = waiters;
-                }
-            } else {
-                let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
-                record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
-                (on, count) = ProgressSnapshot::next(&record, None);
-            }
-        }
+        let (record, on, pending_waiters) = self.room(id, &key, record, on, progress.get(&key), at_once)?;
         let waits = progress.get(&key).and_then(|held| held.waits.clone());
         progress.insert(
             key,
@@ -3593,7 +3571,7 @@ impl Engine {
         let mut progress = self.progress.lock();
         let Some(mut record) = self.going(id)? else { return Ok(()) };
         let waits = progress.get(&key).and_then(|snapshot| snapshot.waits.clone());
-        let (mut on, mut count) = ProgressSnapshot::next(&record, progress.get(&key));
+        let (on, count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
@@ -3605,20 +3583,7 @@ impl Engine {
         {
             return Ok(());
         }
-        let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-        if record.revision >= record.revision_ceiling {
-            if self.run_table.contains(&key) {
-                if let Ok(Some(((), waiters))) = self.run_table.mutate(&key, |live| {
-                    live.record.revision_ceiling = live.record.revision.max(record.revision).saturating_add(4096);
-                    Ok(())
-                }) {
-                    pending_waiters = waiters;
-                }
-            } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
-                (on, count) = ProgressSnapshot::next(&record, None);
-            }
-        }
+        let (record, on, pending_waiters) = self.room(id, &key, record, on, progress.get(&key), false)?;
         // Weights still arriving show over it; it shows once they are here.
         let (detail, waits) = match waits {
             Some((arriving, _)) => (arriving.over(&detail), Some((arriving, detail))),
@@ -3872,7 +3837,7 @@ impl Engine {
             return Ok(());
         };
         let held = progress.get(&key);
-        let (mut on, mut count) = ProgressSnapshot::next(&record, held);
+        let (on, count) = ProgressSnapshot::next(&record, held);
         if let Some(snapshot) = held {
             snapshot.overlay(&mut record);
         }
@@ -3880,20 +3845,7 @@ impl Engine {
             Some((_, own)) => own.clone(),
             None => record.progress.clone().unwrap_or_default(),
         };
-        let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-        if record.revision >= record.revision_ceiling {
-            if self.run_table.contains(&key) {
-                if let Ok(Some(((), waiters))) = self.run_table.mutate(&key, |live| {
-                    live.record.revision_ceiling = live.record.revision.max(record.revision).saturating_add(4096);
-                    Ok(())
-                }) {
-                    pending_waiters = waiters;
-                }
-            } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
-                (on, count) = ProgressSnapshot::next(&record, None);
-            }
-        }
+        let (record, on, pending_waiters) = self.room(id, &key, record, on, progress.get(&key), false)?;
         let (detail, waits) = match waits {
             Some(arriving) => (arriving.over(&own), Some((arriving, own))),
             None => (own, None),
@@ -6972,6 +6924,79 @@ pub(crate) mod tests {
         works();
         engine.observe_progress(id, 1, said.1.clone()).unwrap();
         assert_eq!(shown().0, 1);
+    }
+
+    /// cr-648: a call waits in line and says why from the first, and each thing it says has a number past the last, however many there are.
+    #[test]
+    fn a_call_says_from_the_first_why_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        let call = |id: &str| engine.accept_child("actor", id, "sha256:call", Invocation::default(), &root, None).unwrap().0.id;
+        let downloads = |models: &[&str]| crate::journal::Waits { on: vec!["item".into()], models: models.iter().map(|model| (*model).into()).collect(), ..Default::default() };
+        let (first, second) = (call("call-1"), call("call-2"));
+        let mut last = engine.get(&first).unwrap().revision;
+        let mut hears = |place: Option<u32>| {
+            let now = engine.get(&first).unwrap();
+            assert_eq!((now.waiting.as_deref(), now.place), (Some("waiting for a GPU"), place));
+            assert!(now.revision > last, "{} after {last}", now.revision);
+            last = now.revision;
+        };
+        for place in std::iter::once(None).chain((1..5000).map(Some)) {
+            engine.set_waiting(&first, Some("waiting for a GPU".into()), place, false).unwrap();
+            hears(place);
+        }
+        let before = engine.get(&second).unwrap().revision;
+        engine.observe_waits(&second, Some(downloads(&["h3"]))).unwrap();
+        let now = engine.get(&second).unwrap();
+        assert!(now.progress.as_deref().is_some_and(|said| said.contains("waiting for h3 to download")) && now.revision > before, "{:?}", now.progress);
+    }
+
+    /// cr-648: what a run says as its record changes, and what it says once its attempt's thread has ended, has a number past all before.
+    #[test]
+    fn no_two_things_a_run_says_have_one_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("engine"), store).unwrap());
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (record, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        let (id, key) = (record.id.clone(), engine.run_key(&record.id));
+        engine.bind_prepared(&id, Invocation { package: "maker".into(), ..Default::default() }, "bound", CallMemo::default(), None).unwrap();
+        let revision = || engine.get(&id).unwrap().revision;
+        let downloads = || Some(crate::journal::Waits { on: vec!["item".into()], models: vec!["h3".into()], ..Default::default() });
+
+        // Its attempt's thread leaves it in line, where it waits for a download, and ends after that was read.
+        let (read, reads) = std::sync::mpsc::channel();
+        let said = downloads();
+        assert!(engine.dispatch_managed(&id, 1, |_, _| Ok(()), move |engine, id, _| {
+            engine.back_in_line(&id);
+            engine.observe_waits(&id, said).unwrap();
+            read.send(engine.get(&id).unwrap().revision).unwrap();
+            Ok(())
+        }).unwrap());
+        let heard: u64 = reads.recv().unwrap();
+        while engine.owned.lock().contains(&key) || engine.progress.lock().get(&key).is_some_and(|held| held.waits.is_some()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        engine.observe_waits(&id, downloads()).unwrap();
+        assert!(revision() > heard, "{} after {heard}", revision());
+
+        assert!(engine.claim_for_test(&id).unwrap());
+        engine.mark_owned_for_test(&id, true);
+        engine.with_journal(|j| j.register_process(&id, Birth::of(std::process::id()).unwrap())).unwrap();
+        assert!(engine.authorize_managed(&id, None).unwrap());
+        let step = |position: u64| json!({"stage": "denoising", "position": position, "total": 8}).to_string();
+        engine.observe_progress(&id, 3, step(3)).unwrap();
+        // The next one was made on the record as it was before this change, and is shown after it.
+        let mut late = engine.progress.lock().get(&key).unwrap().clone();
+        engine.set_width(&id, 2).unwrap();
+        let heard = revision();
+        (late.completed_units, late.detail, late.count) = (4, step(4), late.count + 1);
+        engine.progress.lock().insert(key.clone(), late);
+        assert_eq!(engine.get(&id).unwrap().progress, Some(step(4)));
+        assert!(revision() > heard, "{} after {heard}", revision());
     }
 
     pub(crate) fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
