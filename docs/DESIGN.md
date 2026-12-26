@@ -747,7 +747,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`UI-2`** | Playwright CPU | Human Board Authoring (ToolPanel drag, prompt, `<mention>`, collision settle, F2 rename, wheel zoom + pan, reload parity). |
 | **`UI-3`** | Playwright `@gpu` | Live Run + Takes UX & `cl-1390` Draft Invariant (real rendered pixel variance on canvas). |
 | **`UI-4`** | Playwright `@gpu` | `<video>` playback + `cozy/edit` timeline editor cut. |
-| **`UI-5`** | Playwright CPU | Machines Drawer telemetry stability, Library pages, Vault lock/unlock texture cleanup, NoteList; another writer's change stays when a read is answered late. |
+| **`UI-5`** | Playwright CPU | Machines Drawer telemetry stability, Library pages, Vault lock/unlock texture cleanup, NoteList; another writer's change stays when a read is answered late; a clip changed while its file is still coming stays as it's left. |
 | **`UI-6`** | Playwright `@gpu` | A chat box on a real model: streamed, stopped, asked again, a question edited, a new conversation, a reload (`cl-1462`), functions called and what they returned (`cl-1480`). Not yet run by `journeys.yaml`. |
 | **`UI-7`** | Playwright `@gpu` | A chat box that works on its project (`cl-1486`): turned on in Settings, it changes a box, asks before it renders, looks at the take, and is undone, refused, stopped, let go on and reloaded halfway, with two conversations waiting for a yes at once. Not yet run by `journeys.yaml`. |
 

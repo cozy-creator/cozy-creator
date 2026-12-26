@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, type Locator, test } from "@playwright/test"
 import { execFile } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
@@ -284,6 +284,120 @@ test("UI-5: Another writer's photo stays when a read of its box is answered late
     await shots.snap(page, "save_merged")
 
     health.assertClean("UI-5 late read")
+  } finally {
+    proj.cleanup()
+  }
+})
+
+test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out or moved while its file is still coming or just there", async ({ page }, testInfo) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-5", testInfo)
+  const proj = createScratchProject("ui5_clips")
+  /** What waits for the test to hand it on: the `file`s on their way to Calcifer, or its answer to a save of the Edit that names this clip. */
+  type Late = { hold: string | null; waiting: Array<() => void> }
+  const saved = (name: string) => JSON.parse(runCozy(["get", ...(name ? [name] : []), "--json"], proj.projectDir)).nodes
+  const clips = () => (saved("cut").cut["cozy/edit"].timeline.tracks[0].clips as Array<{ clip: string }>).map(({ clip }) => clip.replace(/[<>]/g, ""))
+  const write = (names: string[], rev = "") =>
+    runCozy(["apply", "-f", "-"], proj.projectDir, `cut:\n  kind: edit\n${rev && `  rev: "${rev}"\n`}  cozy/edit:\n    fps: 30\n    timeline:\n      tracks:\n        - clips: ${JSON.stringify(names.map((name) => ({ clip: `<${name}>` })))}\n`)
+  let width = 32
+  const picture = (name: string) => {
+    fs.mkdirSync(testInfo.outputDir, { recursive: true })
+    const file = path.join(testInfo.outputDir, `${name}.png`)
+    fs.writeFileSync(file, makeTestPng((width += 8)))
+    return file
+  }
+  try {
+    runCozy(["apply", "-f", "-"], proj.projectDir, ["one", "two", "theirs"].map((name) => `${name}:\n  kind: image\n  takes:\n    - file: ${picture(name)}\n`).join(""))
+    write(["one", "two"])
+    await page.addInitScript(() => {
+      const own = window.fetch, late: Late = { hold: null, waiting: [] }
+      Object.assign(window, { lateSends: late })
+      const wait = () => new Promise<void>((go) => late.waiting.push(go))
+      window.fetch = async (...asked) => {
+        const [to, { method, body } = {}] = asked
+        if (late.hold === "file" && method === "PUT" && String(to).includes("/project-files/")) await wait()
+        const names = late.hold && method === "PATCH" && String(to).endsWith("/assets/cut") && String(body).includes(`<${late.hold}>`)
+        const answer = await own(...asked)
+        if (names) await wait()
+        return answer
+      }
+    })
+    const hold = (what: string | null) => page.evaluate((what) => {
+      const { lateSends: late } = window as unknown as { lateSends: Late }
+      late.hold = what
+      for (const go of late.waiting.splice(0)) go()
+    }, what)
+    const waiting = () => expect.poll(() => page.evaluate(() => (window as unknown as { lateSends: Late }).lateSends.waiting.length)).toBe(1)
+
+    const clip = (name: string) => page.locator(`.tl-clip[data-name="${name}"]`)
+    const shown = () => page.locator(".tl-clip").evaluateAll((all) => all.map((one) => `${(one as HTMLElement).dataset.name} ${(one as HTMLElement).dataset.frames}`))
+    const open = async () => {
+      await page.goto(`${proj.url}/nodes/cut`)
+      await expect(clip("one")).toBeVisible({ timeout: 20_000 })
+    }
+    const drag = async (what: Locator, to: () => Promise<number>) => {
+      await what.hover() // Where it has come to rest.
+      const { y, height } = (await what.boundingBox())!
+      await page.mouse.down()
+      await page.mouse.move(await to(), y + height / 2, { steps: 12 })
+      await page.mouse.up()
+    }
+    const files = await page.context().newCDPSession(page)
+    /** A picture from the computer, let go behind the last clip. */
+    const drop = async (name: string) => {
+      const { x, y, width, height } = (await page.locator(".tl-clip").last().boundingBox())!
+      for (const type of ["dragEnter", "dragOver", "drop"] as const)
+        await files.send("Input.dispatchDragEvent", { type, x: x + width + 30, y: y + height / 2, data: { items: [], files: [picture(name)], dragOperationsMask: 1 } })
+      await expect(clip(name)).toBeVisible()
+    }
+    /** Each change of the clip `name`, just dropped behind `was`, and the clips there are then. */
+    const changes: Record<string, (name: string, was: string[]) => Promise<string[]>> = {
+      trimmed: async (name, was) => {
+        await drag(clip(name).locator(".tl-handle.out"), async () => { const { x, width } = (await clip(name).boundingBox())!; return x + width / 2 })
+        const frames = Number(await clip(name).getAttribute("data-frames"))
+        expect(frames).toBeLessThan(90)
+        return [...was, `${name} ${frames}`]
+      },
+      removed: async (name, was) => {
+        await clip(name).click()
+        await page.getByRole("button", { name: "Delete clip" }).click()
+        return was
+      },
+      moved: async (name, was) => {
+        await drag(clip(name), async () => (await clip("one").boundingBox())!.x + 4)
+        return was.flatMap((one) => (one === "one 90" ? [`${name} 90`, one] : [one]))
+      },
+    }
+
+    let want = ["one 90", "two 90"]
+    await open()
+    for (const when of ["coming", "there"]) {
+      for (const [does, change] of Object.entries(changes)) {
+        const name = `${does}_${when}`
+        await hold("file")
+        await drop(name)
+        await waiting()
+        if (when === "there") {
+          await hold(name)
+          await waiting()
+        }
+        want = await change(name, want)
+        await expect.poll(shown, { message: `${name}, changed` }).toEqual(want)
+        if (name === "trimmed_coming") {
+          // Another writer adds a clip meanwhile.
+          write([...clips(), "theirs"], saved("cut").cut.rev)
+          want.push("theirs 90")
+        }
+        await hold(null)
+        await expect.poll(() => (saved("") as Array<{ name: string; approved: number | null }>).find((box) => box.name === name)?.approved, { message: `${name}: its file is in the project` }).toBe(1)
+        await expect.poll(clips, { message: `${name}, in the project` }).toEqual(want.map((one) => one.split(" ")[0]))
+        await expect.poll(shown, { message: `${name}, saved` }).toEqual(want)
+      }
+      await shots.snap(page, `clips_${when}`)
+      await open()
+      await expect.poll(shown, { message: `opened again after "${when}"` }).toEqual(want)
+    }
+    health.assertClean("UI-5 clips")
   } finally {
     proj.cleanup()
   }
