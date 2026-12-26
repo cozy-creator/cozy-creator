@@ -107,7 +107,12 @@ def talk(pw, p):
         check(f"{tag}: meanwhile the next question can be sent", g.sends(), told)
         t = time.time(); g.ask(ASK); n += 1; text, note = g.answer(); took = time.time() - t; check(f"{tag}: it's answered from all of the conversation", all(fact in text for fact in FACTS) and not plainly(note), (text, note, took)); say("a question while it's summed up", round(took, 2), "s", g.says()); g.shot("asked-meanwhile")
         g.till("the summary is done", lambda: not g.says(), 60); check(f"{tag}: nothing in the chat goes on from it yet", g.lines.count() == 0, g.lines.count())
-        g.ask(page_of_log(n)); n += 1; g.answer(); check(f"{tag}: the next question does", g.lines.count() == 1, g.lines.count())
+        # The first that doesn't fit with all of it: what every chat is told comes on top, so that may be the one after the next.
+        for _ in range(2):
+            g.ask(page_of_log(n)); n += 1; g.answer()
+            if g.lines.count(): break
+        rooms = [((p.cozy("run", "show", str(r["number"]), "--json", "--full").json() or {}).get("result") or {}).get("context") for r in runs(p)][:6]; say("room, the newest first:", rooms)
+        check(f"{tag}: the next question that doesn't fit does", g.lines.count() == 1, (g.lines.count(), rooms))
         n += tight(g); g.till("the second summary is done", lambda: not g.says(), 60); g.page.wait_for_timeout(300)
         while g.lines.count() < 2 and n < 30: g.ask(page_of_log(n)); n += 1; g.answer()
         g.ask(ASK); text, note = g.answer(); n += 1; g.page.wait_for_timeout(400); g.shot("still-knows")
