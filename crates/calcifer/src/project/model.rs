@@ -145,12 +145,13 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
 
 fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>) -> Result<Model, Error> {
     let folder = &project.folder;
-    let lock = folder.lock()?;
-    let (doc, etags, ids, heads, seq) = folder.reading_document(|written, heads, seq| {
-        let etags: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.etag())).collect();
-        let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
-        Doc::of(folder, written, &lock).map(|doc| (doc, etags, ids, heads, seq))
-    })??;
+    // All of one revision: a take that lands meanwhile is in none of it.
+    let super::folder::NodeSnapshot { written, heads, seq, lock, walk, .. } = folder.node_snapshot()?;
+    let lock = Lock { pending: walk.pending.clone(), walk: walk.walk.clone(), ..Lock::clone(&lock) };
+    let etags: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.etag())).collect();
+    let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
+    let doc = Doc::of(folder, &written, &lock)?;
+    let heads = (*heads).clone();
     let stand = doc.stand(&lock);
     let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);
     warnings.extend(doc.warnings.iter().cloned());

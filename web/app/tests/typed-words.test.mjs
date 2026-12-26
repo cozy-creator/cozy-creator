@@ -73,7 +73,6 @@ const page = (calcifer) => {
   const own = { news, unread: false }
   let held, asking, going, wrote = 0
   const client = {
-    wrote: () => wrote,
     patchAsset: (_project, _name, body) => new Promise((yes, no) => { held = { body, yes, no } }),
     readAssets: () => new Promise((yes, no) => {
       const { heads, asset } = calcifer.said()
@@ -112,7 +111,7 @@ const page = (calcifer) => {
     await new Promise((done) => setImmediate(done))
     asking?.()
     asking = going = undefined
-    await said.then((said) => action.done(said), (error) => action.refused(error))
+    await said.then((said) => action.done(said, wrote), (error) => action.refused(error, wrote))
   }
   const settle = async () => { while (going || queue.length) { go(); take(); await answer() } }
   const type = (field, value) => { store.setDraft("hero", field, value); void store.save("hero") }

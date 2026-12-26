@@ -31,28 +31,47 @@ const morePhotos = (now, { fields }) => ({ photos: [...new Set([...now.photos, .
 const open = async ({ first = { photos: [] }, tool, saved = morePhotos } = {}) => {
   const boxes = Object.fromEntries(NAMES.map((name) => [name, { fields: first, at: 1 }]))
   let seq = 1, told = 0
-  const events = [], reads = [], saves = [], queue = [], listeners = new Set()
-  const row = (name) => ({ name, kind: "image", ...(tool && { tool: tool.id }), etag: `${name} ${boxes[name].at}`, versions: 0, prefixes: [], takes: [], making: [], fields: structuredClone(boxes[name].fields) })
+  const events = [], reads = [], saves = [], sent = [], queue = [], listeners = new Set()
+  const row = (name) => ({ name, kind: "image", ...(boxes[name].unseen && { unseen: boxes[name].unseen }), ...(tool && { tool: tool.id }), etag: `${name} ${boxes[name].at}`, versions: 0, prefixes: [], takes: [], making: [], fields: structuredClone(boxes[name].fields) })
   const covered = () => ({ generation: "one", sequence: told })
   const change = (name, fields) => {
     seq++
-    boxes[name] = { fields: { ...boxes[name].fields, ...fields }, at: seq }
+    boxes[name] = { ...boxes[name], fields: { ...boxes[name].fields, ...fields }, at: seq }
     events.push({ type: "project.changed", id: "p", rev: `${seq}`, assets: [name], rows: [row(name)], gone: [], seq, heads: [`${seq}`], cursor: { generation: "one", sequence: ++told } })
   }
   // Something is said of a box though no one wrote it: a render's progress.
   const stir = (name) => events.push({ type: "project.changed", id: "p", rev: `s${told}`, assets: [name], rows: [row(name)], gone: [], seq, heads: [`${seq}`], cursor: { generation: "one", sequence: ++told } })
+  /** A box is called otherwise from here on. */
+  const rename = (from, to) => {
+    seq++
+    boxes[to] = { ...boxes[from], at: seq }
+    delete boxes[from]
+    events.push({ type: "project.changed", id: "p", rev: `${seq}`, assets: [to], rows: [row(to)], gone: [from], seq, heads: [`${seq}`], cursor: { generation: "one", sequence: ++told } })
+  }
   const later = (list, make) => new Promise((answer) => { const said = make(); list.push(() => answer(said)) })
-  let wrote = 0
   const client = {
-    wrote: () => wrote,
     moveCards: async () => ({ seq: 1 }),
+    seen: () => new Promise((answer) => saves.push(() => answer())),
+    deleteAsset: (_, name, write) => new Promise((answer) => {
+      seq++
+      delete boxes[name]
+      const at = seq
+      events.push({ type: "project.changed", id: "p", rev: `${seq}`, assets: [], rows: [], gone: [name], seq, heads: [`${seq}`], cursor: { generation: "one", sequence: ++told } })
+      saves.push(() => { write.heard(at); answer({ name }) })
+    }),
+    rename: (_, from, to, write) => new Promise((answer) => {
+      rename(from, to)
+      const at = seq
+      saves.push(() => { write.heard(at); answer({ from, to, versions: 0 }) })
+    }),
     project: () => later(reads, () => ({ id: "p", name: "p", assets: NAMES.map(row), queue: [], entities: [], heads: [`${seq}`], seq, covered: covered() })),
     readAssets: (_, names) => later(reads, () => ({ found: names.map(row), gone: [], heads: [`${seq}`], seq, covered: covered() })),
     projectHead: () => later(reads, () => ({ id: "p", name: "p", assets: [], queue: [], heads: [`${seq}`], seq })),
-    patchAsset: (_, name, body) => new Promise((answer) => {
+    patchAsset: (_, name, body, write) => new Promise((answer) => {
+      sent.push({ name, body: structuredClone(body) })
       change(name, saved(boxes[name].fields, body))
       const said = { name, etag: row(name).etag, was: "", heads: [`${seq}`], fields: row(name).fields }, at = seq
-      saves.push(() => { wrote = Math.max(wrote, at); answer(said) })
+      saves.push(() => { write.heard(at); answer(said) })
     }),
   }
   const stream = { subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) }, setCursor() {}, whenShown: async () => {} }
@@ -61,7 +80,7 @@ const open = async ({ first = { photos: [] }, tool, saved = morePhotos } = {}) =
   listeners.add(bridge.handle)
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
   store.attach(new Proxy({}, { get: () => () => undefined }))
-  store.ports = { ...store.ports, readAgain: (names, fresh) => bridge.readAgain("p", names, fresh), onFirstRead() {} }
+  store.ports = { ...store.ports, readAgain: (names, fresh) => bridge.readAgain("p", names, fresh), forget: (names) => bridge.forget("p", names), forgotten: (names) => bridge.forgotten("p", names), onFirstRead() {} }
   if (tool) store.addTools([tool])
   store.applyCanvas(Object.fromEntries(NAMES.map((name) => [name, { x: 0, y: 0 }])))
   const observer = new QueryObserver(queries, projectQuery(client, stream, "p"))
@@ -73,17 +92,19 @@ const open = async ({ first = { photos: [] }, tool, saved = morePhotos } = {}) =
   })
   const look = () => { for (const name of NAMES) shown[name].push([...(store.valueOf(name, "photos") ?? [])]) }
   let going
-  const send = () => {
-    if (going || !queue.length) return
+  /** The next in the queue goes, `beside` one that's still on its way too. */
+  const send = (beside) => {
+    if ((going && beside !== true) || !queue.length) return
     const action = queue.shift()
-    going = action.send(undefined, { action: "k" }).then((said) => { action.done(said); going = undefined; look() })
+    let at
+    going = action.send(undefined, "k", (revision) => { at = revision }).then((said) => { action.done(said, at); going = undefined; look() })
   }
   const add = (name, photo) => { void store.setFields(name, { photos: [...(store.valueOf(name, "photos") ?? []), photo] }); look() }
   await settled()
   reads.shift()()
   await settled()
   for (send(); going || queue.length; send()) await settled()
-  return { boxes, events, reads, saves, change, stir, send, add, shown, store, look, say: () => { const event = events.shift(); if (event) for (const listener of [...listeners]) listener(event) }, busy: () => going || queue.length }
+  return { boxes, events, reads, saves, sent, change, stir, send, add, shown, store, look, say: () => { const event = events.shift(); if (event) for (const listener of [...listeners]) listener(event) }, busy: () => going || queue.length }
 }
 
 it("never shows a box as it was before what it has shown, in any order of saves, reads and events", async () => {
@@ -181,6 +202,79 @@ it("shows what another writer made of a field just saved here, whatever comes la
     while (page.reads.length) { page.reads.shift()(); await settled() }
     assert.deepEqual(says(), both, `${kind}, ${order}, after the late read`)
   }
+})
+
+it("lets each answer settle its own change, though one of a later change came first", async () => {
+  // A rename: what its box's row brought meanwhile is shown once the rename is answered.
+  const renaming = await open()
+  renaming.store.rename(renaming.store.get("hero").id, "heroine")
+  renaming.send()
+  renaming.change("heroine", { photos: ["theirs"] })
+  renaming.add("far", "mine")
+  renaming.send(true)
+  renaming.say(), renaming.say(), renaming.say()
+  renaming.saves.pop()()
+  await settled()
+  renaming.saves.pop()()
+  await settled()
+  assert.deepEqual(renaming.store.valueOf("heroine", "photos"), ["theirs"])
+
+  // A delete, and another writer's box by that name since.
+  const deleting = await open()
+  deleting.store.remove(["hero"])
+  deleting.send()
+  deleting.boxes.hero = { fields: {}, at: 0 }
+  deleting.change("hero", { photos: ["theirs"] })
+  deleting.add("far", "mine")
+  deleting.send(true)
+  deleting.say(), deleting.say(), deleting.say()
+  deleting.saves.pop()()
+  await settled()
+  deleting.saves.pop()()
+  await settled()
+  assert.deepEqual(deleting.store.valueOf("hero", "photos"), ["theirs"])
+})
+
+it("keeps a change whose answer names no revision until a row has it", async () => {
+  const page = await open()
+  page.boxes.hero.unseen = [1, 2]
+  page.stir("hero")
+  page.say()
+  await settled()
+  const dots = () => page.store.get("hero").asset.unseen ?? []
+  page.store.markSeen("hero", 1)
+  page.send()
+  page.saves.shift()()
+  await settled()
+  assert.deepEqual(dots(), [2], "after its answer")
+  // Another take lands meanwhile, in a row from before the first was looked at.
+  page.boxes.hero.unseen = [1, 2, 3]
+  page.change("hero", { photos: ["theirs"] })
+  page.say()
+  await settled()
+  assert.deepEqual(dots(), [2, 3], "beside a take that landed since")
+  page.boxes.hero.unseen = [2, 3]
+  page.stir("hero")
+  page.say()
+  await settled()
+  assert.deepEqual([dots(), page.store.get("hero").overlay.kind], [[2, 3], "idle"])
+})
+
+it("saves a change made during a rename by what's shown, not by what came meanwhile and isn't shown yet", async () => {
+  const [was] = KINDS.character
+  const page = await open({ first: { character: was }, saved: (now, { fields }) => fields })
+  page.store.rename(page.store.get("hero").id, "heroine")
+  page.change("hero", { character: hero("<a>", "<b>", "<theirs>") })
+  page.say()
+  await settled()
+  assert.deepEqual(page.store.valueOf("heroine", "character"), was, "held back while the rename is on its way")
+  void page.store.setFields("heroine", { character: hero("<b>") })
+  for (let i = 0; i < 2; i++) {
+    page.send()
+    page.saves.shift()()
+    await settled()
+  }
+  assert.deepEqual(page.sent.at(-1), { name: "heroine", body: { fields: { character: hero("<b>") }, made_on: { character: ["1"] } } })
 })
 
 it("keeps what was saved when news of the same box comes that was told before", async () => {

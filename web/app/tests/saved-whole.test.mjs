@@ -65,7 +65,7 @@ const tick = () => new Promise((done) => setImmediate(done))
 const page = (name, kind, fields) => {
   const queue = [], sent = []
   let revision = 1
-  const client = { wrote: () => ++revision, patchAsset: (_project, _name, body) => new Promise((answer) => sent.push({ body: structuredClone(body), answer })) }
+  const client = { patchAsset: (_project, _name, body) => new Promise((answer) => sent.push({ body: structuredClone(body), answer })) }
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
   store.attach(new Proxy({}, { get: () => () => undefined }))
   store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }

@@ -44,8 +44,16 @@ export type Rent = Omit<Extract<NewMachine, { kind: "rent" }>, "kind">
 /** A project as this page holds it, with a page-local read-start order and any entities named by an older project file. */
 /** `headsOf`: the project document's heads each asset read alone was read at; the rest were read at `heads`. `seqOf`: the project's revision that
  *  what's said here of a name is from, be it a box or that there's none by it, where that's newer than the last read of the whole project
- *  (`seq`). `headSeq`: the same of all that's said besides the boxes. */
-export type Project = ProjectState & { entities?: Entity[]; headsOf?: Record<string, string[]>; seqOf?: Record<string, number>; headSeq?: number }
+ *  (`seq`). `headSeq`: the same of all that's said besides the boxes. `told`, `toldOf`, `headTold`: the stream's event that each of these has. */
+export type Project = ProjectState & {
+  entities?: Entity[]
+  headsOf?: Record<string, string[]>
+  seqOf?: Record<string, number>
+  headSeq?: number
+  told?: number
+  toldOf?: Record<string, number>
+  headTold?: number
+}
 
 /** A callable function declared by `cozy.package/1` (`functions`) or legacy `cozy.package.interface/1` (`entrypoints`). */
 export interface TargetFunction {

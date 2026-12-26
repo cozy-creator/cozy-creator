@@ -38,7 +38,6 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
       calcifer.takes = [...calcifer.takes.filter((take) => take.id !== id), ...(body ? [{ ...body, id }] : [])]
       return answer()
     },
-    wrote: () => 1,
     patchAsset: async (_, __, body) => {
       if (calcifer.refuses?.(body)) throw new Error("This box can't use it.")
       if (body.tool) calcifer.tool = body.tool

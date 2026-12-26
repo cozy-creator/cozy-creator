@@ -524,7 +524,7 @@ fn patched_typed_splices_dot_containing_enhanced_model_key() {
         })
         .unwrap();
 
-    let heads = folder.reading_document(|_, heads, _| heads).unwrap();
+    let heads = folder.reading_document(|_, heads| heads).unwrap();
     let ready = PatchReady {
         validated_tool: None,
         incoming: None,
@@ -579,7 +579,7 @@ fn typed_words_follow_their_row() {
         let folder = folder::Folder::at(dir.path());
         let shots = |rows: Value| Map::from_iter([("shots".to_owned(), rows)]);
         folder.act(|| folder.edit(|written| written.added("shot", "a/b", &shots(json!([row("a fox"), row("it rains"), row("the end")]))).map(drop))).unwrap();
-        let heads = folder.reading_document(|_, heads, _| heads).unwrap();
+        let heads = folder.reading_document(|_, heads| heads).unwrap();
         folder.act(|| folder.edit(|written| written.set("shot", &shots(rows.clone())).map(drop))).unwrap();
         let ready = PatchReady { validated_tool: None, incoming: None, start: None, words: Words::default() };
         let path = "shots.1.prompt".to_owned();

@@ -188,3 +188,21 @@ it("takes nothing the stream says late of a box that was read since", async () =
   say(changed(at(5), [box("hero", ["n5"])]))
   await until(() => photos("hero")[0] === "n5")
 })
+
+it("takes nothing older at the same revision, where only the stream's events tell which is newer", async () => {
+  const { bridge, say, next, until, photos } = await page(whole(1, box("hero", ["0%"]), box("other", ["a"])))
+  const progress = (sequence, photo) => ({ ...changed(at(sequence), [box("hero", [photo])]), seq: 1 })
+  bridge.readAgain("p", ["hero", "other"])
+  const late = await next("hero,other")
+  say(progress(3, "50%"))
+  await until(() => photos("hero")[0] === "50%")
+  late.answer({ found: [box("hero", ["20%"]), box("other", ["b"])], gone: [], heads: ["h1"], seq: 1, covered: at(1) })
+  // `other` has nothing newer, so the same read is news of it.
+  await until(() => photos("other")[0] === "b")
+  assert.deepEqual(photos("hero"), ["50%"])
+  say(progress(4, "70%"))
+  await until(() => photos("hero")[0] === "70%")
+  bridge.readAgain("p", ["hero"])
+  ;(await next("hero")).answer({ found: [box("hero", ["90%"])], gone: [], heads: ["h1"], seq: 1, covered: at(4) })
+  await until(() => photos("hero")[0] === "90%")
+})

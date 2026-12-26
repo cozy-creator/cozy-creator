@@ -1747,6 +1747,8 @@ pub(super) enum Made {
 pub(super) struct NodeSnapshot {
     pub written: Arc<Written>,
     pub heads: Arc<Vec<String>>,
+    /// The project's revision all of it is from.
+    pub seq: u64,
     pub lock: Arc<Lock>,
     pub walk: Arc<WalkFile>,
     pub canvas: Arc<BTreeMap<String, CardRow>>,
@@ -2718,18 +2720,18 @@ impl Folder {
         Ok(seen(&written))
     }
 
-    /// `seen` of its boxes, the project document's heads they're at and the project's revision, one snapshot.
-    pub(crate) fn reading_document<R>(&self, seen: impl FnOnce(&Written, Vec<String>, u64) -> R) -> Result<R, Error> {
+    /// `seen` of its boxes and the project document's heads they're at, one snapshot.
+    pub(crate) fn reading_document<R>(&self, seen: impl FnOnce(&Written, Vec<String>) -> R) -> Result<R, Error> {
         if let Some(act) = acting(self.id()) {
             let written = act.written.borrow();
-            return Ok(seen(written.as_ref().unwrap_or(&*act.base.written), (*act.base.heads).clone(), act.base.seq));
+            return Ok(seen(written.as_ref().unwrap_or(&*act.base.written), (*act.base.heads).clone()));
         }
-        let (written, heads, seq) = {
+        let (written, heads) = {
             let held = self.held()?;
             let held = held.as_ref().expect("held");
-            (held.stored.written.clone(), held.stored.heads.clone(), held.stored.seq)
+            (held.stored.written.clone(), held.stored.heads.clone())
         };
-        Ok(seen(&written, (*heads).clone(), seq))
+        Ok(seen(&written, (*heads).clone()))
     }
 
     /// The same snapshot as a node read, without opening a closed project's writer.
@@ -2749,7 +2751,7 @@ impl Folder {
 
     fn snapshot_of(stored: &Stored) -> NodeSnapshot {
         let mut snapshot = NodeSnapshot {
-            written: stored.written.clone(), heads: stored.heads.clone(),
+            written: stored.written.clone(), heads: stored.heads.clone(), seq: stored.seq,
             lock: stored.lock.clone(), walk: stored.walk.clone(),
             canvas: stored.canvas.clone(),
         };

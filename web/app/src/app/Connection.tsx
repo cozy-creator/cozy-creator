@@ -259,7 +259,7 @@ export class Bridge {
       // What the stream brought meanwhile goes in first, not with the next frame: it may be newer than this.
       this.clearInlineFlush()
       this.flushInline()
-      const all: Said[] = [...(read ? [{ seq: read.seq, rows: read.found, heads: read.heads, generation: read.covered?.generation }] : []), ...(said ? [{ seq: said.seq, head: said }] : [])]
+      const all: Said[] = [...(read ? [{ seq: read.seq, told: read.covered?.sequence, rows: read.found, heads: read.heads, generation: read.covered?.generation }] : []), ...(said ? [{ seq: said.seq, head: said }] : [])]
       if (all.length) this.queries.setQueryData<Project>(key, (state) => state && all.reduce(withAssets, state))
       if (cursor) this.stream.setCursor(id, cursor)
     } catch {
@@ -367,7 +367,6 @@ export class Bridge {
         this.pendingInline.clear()
         this.clearInlineFlush()
         this.revs.clear()
-        this.client.heardAnew()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
         this.refreshGlobals(false)
@@ -496,7 +495,7 @@ export class Bridge {
         }
         if (state && event.seq != null && (rows?.length || gone.length || top || cursor)) {
           const batch = this.pendingInline.get(event.id) ?? []
-          this.pendingInline.set(event.id, [...batch, { seq: event.seq, rows: rows ?? [], gone, head: top ?? undefined, heads, cursor }])
+          this.pendingInline.set(event.id, [...batch, { seq: event.seq, told: event.cursor?.sequence, rows: rows ?? [], gone, head: top ?? undefined, heads, cursor }])
           this.scheduleInlineFlush()
         }
         if (event.canvas) {

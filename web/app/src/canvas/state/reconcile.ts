@@ -22,6 +22,8 @@ export interface ProjectSnapshot {
   readonly entityLinked: ReadonlyMap<string, Standing | "failed">
   /** The project's revision that what's here of a name is from: a box, or that there's none by it. */
   readonly seqAt: (name: string) => MutationSeq
+  /** The heads a box's row was read at. */
+  readonly headsOf: (name: string) => string[]
 }
 
 export interface ReconcileResult {
@@ -192,7 +194,6 @@ export function reconcileSnapshot(
       type: "server_snapshot",
       present: Boolean(incoming),
       asset: incoming,
-      prevAssetEtag: record.serverAsset?.etag ?? null,
       rowSeq: lookupName ? snapshot.seqAt(lookupName) : 0,
       ...(record.overlay.kind === "renaming" && {
         oldNamePresent: record.overlay.fromServerName !== lookupName && snapshot.presentNames.has(record.overlay.fromServerName),
@@ -229,6 +230,7 @@ export function reconcileSnapshot(
       const nextRecord: NodeRecord = {
         ...record,
         serverAsset: updatedServerAsset,
+        serverHeads: updatedServerAsset === record.serverAsset ? record.serverHeads : snapshot.headsOf(updatedServerAsset!.name),
         asset: nextAsset,
         overlay: result.overlay,
       }

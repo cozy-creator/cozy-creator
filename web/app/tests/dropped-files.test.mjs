@@ -76,7 +76,6 @@ describe("While a dropped file is on its way to Calcifer", () => {
     const etags = new Map()
     const held = new Map(list.map(({ name, fields }) => [name, fields]))
     client = {
-      wrote: () => ++revision,
       held: async () => {
         const upload = Promise.withResolvers()
         uploads.push(upload)
@@ -119,7 +118,10 @@ describe("While a dropped file is on its way to Calcifer", () => {
       },
     }
     outbox = new Outbox()
-    store = new CanvasStore(new Proxy(client, { get: (of, key) => of[key] ?? (async () => ({})), has: () => true }), outbox.scoped(() => store?.projectId ?? id, id), id, [], {
+    store = new CanvasStore(new Proxy(client, {
+      get: (of, key) => async (...asked) => { try { return await (of[key] ?? (() => ({})))(...asked) } finally { asked.find((one) => one?.heard)?.heard(++revision) } },
+      has: () => true,
+    }), outbox.scoped(() => store?.projectId ?? id, id), id, [], {
       machines: () => machines, askMachine() {}, readAgain() {}, forget() {}, forgotten() {},
     })
     store.addTools([tool, chat])

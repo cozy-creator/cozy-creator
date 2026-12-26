@@ -5,6 +5,7 @@ import {
   EMPTY_WRITE,
   NOT_YET,
   hasKeys,
+  hasPatch,
   isWriteStateEmpty,
   type GoneSnapshot,
   type MutationSeq,
@@ -76,12 +77,13 @@ export type OverlayEvent =
       readonly serverName?: string
       readonly etag?: string
       readonly patchId?: number
+      /** The answer named no revision (`OverlayPatch.unnamed`). */
+      readonly unnamed?: boolean
     }
   | {
       readonly type: "server_snapshot"
       readonly present: boolean
       readonly asset?: Asset
-      readonly prevAssetEtag?: string | null
       /** The project's revision this row is from, or that there's none by the name it was looked for. */
       readonly rowSeq: MutationSeq
       readonly oldNamePresent?: boolean
@@ -251,7 +253,7 @@ function applyWriteMutation(
         const patches =
           event.patchId === undefined
             ? current.patches
-            : current.patches.map((p) => (p.id === event.patchId ? { ...p, seq: event.ackSeq } : p))
+            : current.patches.map((p) => (p.id === event.patchId ? { ...p, seq: event.ackSeq, unnamed: event.unnamed } : p))
         const ownEtags = event.etag ? addToSet(current.ownEtags, event.etag) : current.ownEtags
         const lastOwnEtag = event.etag ?? current.lastOwnEtag
         return { ...current, patches, ownEtags, lastOwnEtag }
@@ -299,7 +301,7 @@ function reconcileWriteSnapshot(
   const asset = event.asset
   // A row from before a change of this page's says nothing of it: that lies over it still.
   const has = (seq: MutationSeq) => event.rowSeq >= seq
-  const patches = w.patches.filter((p) => p.seq === NOT_YET || !(has(p.seq) || (p.adds !== undefined && asset.prefixes?.some((held) => held.number === p.adds))))
+  const patches = w.patches.filter((p) => !hasPatch(p, asset, event.rowSeq))
   const mine =
     forceMine ||
     w.inFlightCount > 0 ||

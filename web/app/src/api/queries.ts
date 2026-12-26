@@ -36,9 +36,18 @@ export function isCursorAtOrPast(
 /** The project's revision that what `state` says of `name` is from: a box, or that there's none by it. */
 export const seqAt = (state: Project | null | undefined, name: string): number => state?.seqOf?.[name] ?? state?.seq ?? 0
 
+type At = readonly [seq: number, told: number]
+const atOf = (state: Project, name: string): At =>
+  state.seqOf?.[name] === undefined ? [state.seq, state.told ?? 0] : [state.seqOf[name], state.toldOf?.[name] ?? 0]
+const headAt = (state: Project): At => (state.headSeq === undefined ? [state.seq, state.told ?? 0] : [state.headSeq, state.headTold ?? 0])
+/** What moves without a commit, as a render's progress, is told at the same revision: there the stream's events have the order. */
+const newer = ([seq, told]: At, [thanSeq, thanTold]: At) => seq > thanSeq || (seq === thanSeq && told > thanTold)
+
 /** What Calcifer said of a project at revision `seq`, all of it or some. */
 export interface Said {
   seq: number
+  /** The stream's event it's of, or that it has if it was read. None known: it's taken for the newest at its revision. */
+  told?: number
   rows?: Asset[]
   gone?: Iterable<string>
   /** All that's said of the project besides its boxes: what it no longer says isn't in it. */
@@ -56,15 +65,18 @@ export function withAssets(state: Project, said: Said): Project {
   const { seq, head, cursor } = said
   // Another Calcifer counts from where its project is, which may have been put back from a copy meanwhile.
   const by = cursor?.generation ?? said.generation
-  if (by && state.covered && by !== state.covered.generation) state = { ...state, seq: 0, seqOf: undefined, headSeq: undefined, covered: undefined }
-  const news = (name: string) => seq >= seqAt(state, name)
+  if (by && state.covered && by !== state.covered.generation) state = { ...state, seq: 0, told: 0, seqOf: undefined, toldOf: undefined, headSeq: undefined, headTold: undefined, covered: undefined }
+  const isNews = (was: At) => !newer(was, [seq, said.told ?? Number.POSITIVE_INFINITY])
+  const toldBy = (was: At) => said.told ?? (was[0] === seq ? was[1] : 0)
+  const news = (name: string) => isNews(atOf(state, name))
   const fresh = new Map((said.rows ?? []).flatMap((row) => (news(row.name) ? [[row.name, row] as const] : [])))
   const left = new Set([...(said.gone ?? [])].filter((name) => !fresh.has(name) && news(name)))
   const names = [...fresh.keys(), ...left]
   const assets = state.assets.flatMap((row) => (left.has(row.name) ? [] : [fresh.get(row.name) ?? row]))
   const held = new Set(state.assets.map(({ name }) => name))
   assets.push(...[...fresh.values()].filter(({ name }) => !held.has(name)))
-  const top = head && seq >= (state.headSeq ?? state.seq) ? head : undefined
+  const top = head && isNews(headAt(state)) ? head : undefined
+  const each = <T>(value: (name: string) => T) => Object.fromEntries(names.map((name) => [name, value(name)]))
   const covered = cursor && !isCursorAtOrPast(state.covered, cursor) ? cursor : (state.covered ?? cursor ?? undefined)
   const { entities } = { ...state, ...top } as Project
   return {
@@ -76,8 +88,9 @@ export function withAssets(state: Project, said: Said): Project {
     heads: state.heads,
     headsOf: said.heads?.length ? { ...state.headsOf, ...Object.fromEntries([...fresh.keys()].map((name) => [name, said.heads!])) } : state.headsOf,
     seq: state.seq,
-    seqOf: names.length ? { ...state.seqOf, ...Object.fromEntries(names.map((name) => [name, seq])) } : state.seqOf,
-    headSeq: top ? seq : state.headSeq,
+    told: state.told,
+    ...(names.length ? { seqOf: { ...state.seqOf, ...each(() => seq) }, toldOf: { ...state.toldOf, ...each((name) => toldBy(atOf(state, name))) } } : { seqOf: state.seqOf, toldOf: state.toldOf }),
+    ...(top ? { headSeq: seq, headTold: toldBy(headAt(state)) } : { headSeq: state.headSeq, headTold: state.headTold }),
   }
 }
 
@@ -85,16 +98,18 @@ export function withAssets(state: Project, said: Said): Project {
 function newest(held: Project, read: Project): Project {
   if (!read.covered || held.covered?.generation !== read.covered.generation) return read
   if (held.seq > read.seq) return held
-  const later = Object.entries(held.seqOf ?? {}).filter(([name, seq]) => seq > seqAt(read, name))
-  const headed = (held.headSeq ?? held.seq) > (read.headSeq ?? read.seq)
+  const later = Object.keys(held.seqOf ?? {}).filter((name) => newer(atOf(held, name), atOf(read, name)))
+  const headed = newer(headAt(held), headAt(read))
   if (!later.length && !headed) return read
   const rows = new Map(held.assets.map((row) => [row.name, row]))
   let state = read
-  for (const [name, seq] of later) {
+  for (const name of later) {
     const row = rows.get(name)
-    state = withAssets(state, { seq, ...(row ? { rows: [row], heads: held.headsOf?.[name] ?? held.heads } : { gone: [name] }) })
+    const [seq, told] = atOf(held, name)
+    state = withAssets(state, { seq, told, ...(row ? { rows: [row], heads: held.headsOf?.[name] ?? held.heads } : { gone: [name] }) })
   }
-  return headed ? withAssets(state, { seq: held.headSeq ?? held.seq, head: held, cursor: held.covered }) : state
+  const [seq, top] = headAt(held)
+  return headed ? withAssets(state, { seq, told: top, head: held, cursor: held.covered }) : state
 }
 
 export const projectQuery = (client: Client, stream: EventStream, id: string) =>
@@ -110,13 +125,14 @@ export const projectQuery = (client: Client, stream: EventStream, id: string) =>
         if (event.type === "project.changed" && event.id === id) told.push(event)
       })
       try {
-        const read = await client.project(id, signal)
+        const said = await client.project(id, signal)
         signal.throwIfAborted()
+        const read: Project = { ...said, told: said.covered?.sequence }
         let owed = false
         return told.reduce<Project>((state, { seq, rows, gone, state: head, heads, cursor }) => {
           if (!cursor || cursor.generation !== read.covered?.generation || isCursorAtOrPast(read.covered, cursor)) return state
           owed ||= !rows
-          return rows ? withAssets(state, { seq: seq ?? 0, rows, gone, head: head ?? undefined, heads, cursor: owed ? null : cursor }) : state
+          return rows ? withAssets(state, { seq: seq ?? 0, told: cursor.sequence, rows, gone, head: head ?? undefined, heads, cursor: owed ? null : cursor }) : state
         }, read)
       } finally {
         done()

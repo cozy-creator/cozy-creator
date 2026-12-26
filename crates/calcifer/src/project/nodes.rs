@@ -406,7 +406,7 @@ pub(super) async fn nodes_of(api: &Arc<Api>, project: &Arc<super::Project>, name
 
 async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[String], which: Shown, full: bool) -> Result<Nodes, Error> {
     let folder = &project.folder;
-    let folder::NodeSnapshot { written, heads, lock, walk, canvas } = {
+    let folder::NodeSnapshot { written, heads, lock, walk, canvas, .. } = {
         let _access = super::vault::admit_root(project.folder_root()).await?;
         project.require_view()?;
         folder.node_snapshot()?

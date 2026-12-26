@@ -1,4 +1,5 @@
 import type { ChatUi } from "../chat"
+import { same } from "../words"
 import type { Agreed, Asset, Card, JsonValue, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
@@ -52,6 +53,8 @@ export interface OverlayPatch {
   readonly seq: MutationSeq
   /** The take it adds (a crop, a dropped file): a row that holds it has the change, whenever it was read. */
   readonly adds?: number
+  /** Its answer named no revision: a row of which it changes nothing has it. */
+  readonly unnamed?: boolean
 }
 
 /** Optimistic take tile created immediately on Render click until Calcifer lists it. */
@@ -231,6 +234,8 @@ export interface NodeRecord {
   readonly localName: string
   readonly serverName: string | null
   readonly serverAsset?: Asset
+  /** The project document's heads `serverAsset` was read at. */
+  readonly serverHeads?: string[]
   readonly serverEntity?: Entity
   readonly serverCard?: Card
   /** Effective asset (`serverAsset` or `creating.initialAsset` merged with active overlay patches, named `localName`). */
@@ -291,9 +296,18 @@ export function writeStateOf(overlay: NodeOverlay): PendingWriteState | undefine
   }
 }
 
+const edited = ({ row }: OverlayPatch, asset: Asset) => (typeof row === "function" ? row(asset) : row)
+
 export function applyOverlayPatches(base: Asset, patches: ReadonlyArray<OverlayPatch>): Asset {
   if (!patches.length) return base
-  return patches.reduce<Asset>((acc, p) => ({ ...acc, ...(typeof p.row === "function" ? p.row(acc) : p.row) }), base)
+  return patches.reduce<Asset>((acc, p) => ({ ...acc, ...edited(p, acc) }), base)
+}
+
+/** Whether `asset`, a row of revision `at`, has the change `patch` makes. */
+export function hasPatch(patch: OverlayPatch, asset: Asset, at: MutationSeq): boolean {
+  if (patch.seq === NOT_YET) return false
+  if (patch.adds !== undefined && asset.prefixes?.some((held) => held.number === patch.adds)) return true
+  return patch.unnamed ? Object.entries(edited(patch, asset)).every(([field, value]) => same(asset[field as keyof Asset], value)) : at >= patch.seq
 }
 
 export function deriveEffectiveAsset(
