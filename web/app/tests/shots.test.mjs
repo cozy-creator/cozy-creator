@@ -82,7 +82,7 @@ describe("a video as shots (cl-1746)", () => {
   })
 
   it("keeps a division with its shot, and drops it with the words or the length it was made of", () => {
-    const parts = [{ start: 240, end: 480, prompt: "one" }, { start: 480, end: 720, prompt: "two" }]
+    const parts = [{ start: 240, end: 480, prompt: "one", ends: "It stands." }, { start: 480, end: 720, prompt: "two" }]
     let plan = withShot(oneShot("first", 10), "b", 5 * 24)
     plan = dividedAs(retold(plan, "b", "second"), "b", { end: 720, segments: parts }, 240)
     assert.deepEqual(spans(plan)[1], ["b", 10, 30])
@@ -90,6 +90,7 @@ describe("a video as shots (cl-1746)", () => {
     assert.deepEqual(plan.generate[1].segments.map((part) => [part.start, part.end]), [[120, 360], [360, 600]])
     plan = partSaid(plan, "b", 1, "two, by hand")
     assert.deepEqual(plan.generate[1].segments.map((part) => part.prompt), ["one", "two, by hand"])
+    assert.equal(plan.generate[1].segments[0].ends, "It stands.")
     assert.equal(retold(plan, "b", "second, other").generate[1].segments, undefined)
     assert.equal(resized(plan, "b", 100).generate[1].segments, undefined)
     // An answer that comes after its shot has moved moves with it, and one without parts still says how long.

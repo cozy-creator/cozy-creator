@@ -159,6 +159,10 @@
   color: var(--select);
   pointer-events: none;
 }
+[data-film] .shot.ghost {
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  color: var(--ink);
+}
 .shot-next {
   position: absolute;
   top: 0;
