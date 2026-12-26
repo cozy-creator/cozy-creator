@@ -30,18 +30,32 @@ const REL_L2_NORM_EPS: f64 = 1e-6;
 /// Maximum evenly-spaced smooth border samples evaluated for dominant background mode detection.
 const MAX_BORDER_MODE_SAMPLES: usize = 64;
 
-/// Configuration for [`compress_spatial_ref_tokens`].
+/// Configuration for [`compress_spatial_ref_tokens`] and
+/// [`compress_spatial_ref_tokens_with_rgb_guide`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpatialRefPruneConfig {
     /// Relative L2 threshold classifying low-gradient border-matching patches as redundant
-    /// uniform/blank margins (e.g. white or solid studio background on character sheets).
+    /// uniform/blank margins (e.g. white or solid studio background on character sheets) when
+    /// scoring post-VAE latents directly (used when `rgb_guide` is `None`).
     /// Set to `0.0` to disable uniform-margin dropping.
     pub uniform_drop_threshold: f32,
-    /// Relative L2 threshold for 2×2 spatial centroid pooling of smooth non-uniform regions.
+    /// Relative L2 threshold for 2×2 spatial centroid pooling of smooth non-uniform regions when
+    /// scoring post-VAE latents directly (used when `rgb_guide` is `None`).
     /// Patches with local 4-neighbor gradient energy strictly exceeding `pool_2x2_threshold`
     /// are treated as high-frequency detail and kept 100% at full 1×1 resolution.
     /// Set to `0.0` to disable 2×2 pooling.
     pub pool_2x2_threshold: f32,
+    /// Normalized Euclidean sRGB threshold in `[0.0, 1.0]` classifying low-detail border-matching
+    /// patches as redundant uniform/blank margins when a [`SpatialRgbGuide`] is supplied.
+    /// Set to `0.0` to disable uniform-margin dropping.
+    #[serde(default = "default_rgb_uniform_drop_threshold")]
+    pub rgb_uniform_drop_threshold: f32,
+    /// Normalized Euclidean sRGB threshold in `[0.0, 1.0]` for 2×2 spatial centroid pooling of
+    /// smooth non-uniform regions when a [`SpatialRgbGuide`] is supplied. Patches with RGB detail
+    /// energy strictly exceeding `rgb_pool_2x2_threshold` are kept 100% at full 1×1 resolution.
+    /// Set to `0.0` to disable 2×2 pooling.
+    #[serde(default = "default_rgb_pool_2x2_threshold")]
+    pub rgb_pool_2x2_threshold: f32,
     /// Minimum fraction of input tokens in `[0.0, 1.0]` that MUST be emitted.
     pub min_keep_ratio: f32,
     /// Upper bound on emitted token fraction in `[0.0, 1.0]` (defaults to `1.0` = no cap).
@@ -59,11 +73,21 @@ const fn default_one() -> f32 {
     1.0
 }
 
+const fn default_rgb_uniform_drop_threshold() -> f32 {
+    0.035
+}
+
+const fn default_rgb_pool_2x2_threshold() -> f32 {
+    0.050
+}
+
 impl Default for SpatialRefPruneConfig {
     fn default() -> Self {
         Self {
             uniform_drop_threshold: 0.08,
             pool_2x2_threshold: 0.16,
+            rgb_uniform_drop_threshold: 0.035,
+            rgb_pool_2x2_threshold: 0.050,
             min_keep_ratio: 0.25,
             max_keep_ratio: 1.0,
             border_anchor_stride: 8,
@@ -77,6 +101,8 @@ impl SpatialRefPruneConfig {
         Self {
             uniform_drop_threshold: 0.05,
             pool_2x2_threshold: 0.10,
+            rgb_uniform_drop_threshold: 0.025,
+            rgb_pool_2x2_threshold: 0.035,
             min_keep_ratio: 0.35,
             max_keep_ratio: 1.0,
             border_anchor_stride: 6,
@@ -88,6 +114,8 @@ impl SpatialRefPruneConfig {
         Self {
             uniform_drop_threshold: 0.10,
             pool_2x2_threshold: 0.20,
+            rgb_uniform_drop_threshold: 0.050,
+            rgb_pool_2x2_threshold: 0.070,
             min_keep_ratio: 0.20,
             max_keep_ratio: 0.65,
             border_anchor_stride: 8,
@@ -108,6 +136,258 @@ impl SpatialRefPruneConfig {
             InferenceProfile::Fast => Some(Self::default()),
             InferenceProfile::Aggressive => Some(Self::aggressive()),
         }
+    }
+}
+
+/// Compact per-patch RGB (and optional alpha) pixel statistics guiding
+/// [`compress_spatial_ref_tokens_with_rgb_guide`] cleanly across VAEs whose post-VAE latents
+/// exhibit high unit-variance neighbor noise even on flat studio margins (`cr-612`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpatialRgbGuide {
+    /// Patch grid height (matches `height` passed to [`compress_spatial_ref_tokens_with_rgb_guide`]).
+    pub height: usize,
+    /// Patch grid width (matches `width` passed to [`compress_spatial_ref_tokens_with_rgb_guide`]).
+    pub width: usize,
+    /// Per-patch mean normalized sRGB `[r, g, b]` in `[0.0, 1.0]`, length `height * width`.
+    pub mean_rgb: Vec<[f32; 3]>,
+    /// Optional per-patch mean normalized alpha in `[0.0, 1.0]`, length `height * width`.
+    /// Populated when straight 4-channel RGBA input contains non-opaque pixels (`a < 255`) so
+    /// opacity silhouettes (e.g. an opaque white subject on a transparent canvas) are scored
+    /// alongside sRGB; `None` for 3-channel RGB, white-composited RGBA, or fully opaque RGBA.
+    #[serde(default)]
+    pub mean_alpha: Option<Vec<f32>>,
+    /// Per-patch intra-patch detail energy in `[0.0, 1.0]`: `rms_dev.max(0.5 * max_dev)` where
+    /// per-pixel deviation is normalized Euclidean sRGB distance `sqrt((dr^2 + dg^2 + db^2) / 3.0)`
+    /// (maxed with `|a - mean_a|` for non-opaque straight RGBA).
+    /// Catches thin eyelashes, eye specular highlights, nose studs, text strokes, hair strands,
+    /// and silhouette edges even inside a single 16×16 / 32×32 patch!
+    pub intra_detail: Vec<f32>,
+}
+
+#[inline]
+fn composite_over_white_u8(c: u8, a: u8) -> u8 {
+    match a {
+        255 => c,
+        0 => 255,
+        _ => ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a)) + 127) / 255) as u8,
+    }
+}
+
+impl SpatialRgbGuide {
+    /// Compute per-patch normalized sRGB mean and intra-patch detail energy from packed RGB8
+    /// (`channels == 3`) or straight RGBA8 (`channels == 4`) pixel bytes over an arbitrary
+    /// `grid_h × grid_w` token grid.
+    pub fn from_pixels(
+        pixels: &[u8],
+        img_w: usize,
+        img_h: usize,
+        channels: usize,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Self> {
+        Self::from_pixels_impl(pixels, img_w, img_h, channels, grid_h, grid_w, false)
+    }
+
+    /// Convenience constructor for packed RGB8 (`3` bytes per pixel).
+    pub fn from_rgb8(
+        rgb: &[u8],
+        img_w: usize,
+        img_h: usize,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Self> {
+        Self::from_pixels_impl(rgb, img_w, img_h, 3, grid_h, grid_w, false)
+    }
+
+    /// Convenience constructor for packed straight RGBA8 (`4` bytes per pixel).
+    /// Tracks alpha transitions alongside sRGB whenever any pixel has `alpha < 255`.
+    pub fn from_rgba8(
+        rgba: &[u8],
+        img_w: usize,
+        img_h: usize,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Self> {
+        Self::from_pixels_impl(rgba, img_w, img_h, 4, grid_h, grid_w, false)
+    }
+
+    /// Construct from packed straight RGBA8 composited over pure white (`#FFFFFF`), matching
+    /// 3-channel VAE input preprocessing (`rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(..., 4, 3)`).
+    pub fn from_rgba8_over_white(
+        rgba: &[u8],
+        img_w: usize,
+        img_h: usize,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Self> {
+        Self::from_pixels_impl(rgba, img_w, img_h, 4, grid_h, grid_w, true)
+    }
+
+    /// Construct from packed straight RGBA8 matching exact VAE input channel semantics:
+    /// - `vae_in_channels == 3`: composites over white (matching 3-channel RGB VAEs).
+    /// - `vae_in_channels == 4`: scores straight RGBA including alpha transitions (matching
+    ///   4-channel RGBA VAEs such as Qwen-Image-2).
+    pub fn from_rgba8_for_vae(
+        rgba: &[u8],
+        img_w: usize,
+        img_h: usize,
+        vae_in_channels: usize,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Self> {
+        match vae_in_channels {
+            3 => Self::from_rgba8_over_white(rgba, img_w, img_h, grid_h, grid_w),
+            4 => Self::from_rgba8(rgba, img_w, img_h, grid_h, grid_w),
+            _ => Err(Error::Config(format!(
+                "SpatialRgbGuide::from_rgba8_for_vae expects vae_in_channels in {{3, 4}}, got {vae_in_channels}"
+            ))),
+        }
+    }
+
+    fn from_pixels_impl(
+        pixels: &[u8],
+        img_w: usize,
+        img_h: usize,
+        channels: usize,
+        grid_h: usize,
+        grid_w: usize,
+        composite_over_white: bool,
+    ) -> Result<Self> {
+        if !matches!(channels, 3 | 4) {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide::from_pixels expects channels in {{3, 4}}, got {channels}"
+            )));
+        }
+        if img_w == 0 || img_h == 0 || grid_h == 0 || grid_w == 0 {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide::from_pixels requires positive image ({img_w}x{img_h}) and grid ({grid_h}x{grid_w}) dims"
+            )));
+        }
+        let expected = img_w
+            .checked_mul(img_h)
+            .and_then(|n| n.checked_mul(channels))
+            .ok_or_else(|| Error::Config("SpatialRgbGuide pixel buffer size overflow".into()))?;
+        if pixels.len() != expected {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide::from_pixels expects {expected} bytes ({img_w}x{img_h}x{channels}), got {}",
+                pixels.len()
+            )));
+        }
+        let total = grid_h
+            .checked_mul(grid_w)
+            .ok_or_else(|| Error::Config("SpatialRgbGuide grid_h * grid_w overflows usize".into()))?;
+
+        const INV_255: f64 = 1.0_f64 / 255.0_f64;
+        const INV_3: f64 = 1.0_f64 / 3.0_f64;
+
+        let track_alpha = channels == 4 && !composite_over_white;
+        let composite_rgba = channels == 4 && composite_over_white;
+        let mut mean_rgb = Vec::with_capacity(total);
+        let mut mean_alpha_vec = if track_alpha {
+            Vec::with_capacity(total)
+        } else {
+            Vec::new()
+        };
+        let mut intra_detail = Vec::with_capacity(total);
+        let mut any_non_opaque = false;
+
+        for gy in 0..grid_h {
+            let y0 = gy * img_h / grid_h;
+            let y1 = ((gy + 1) * img_h / grid_h).max(y0 + 1).min(img_h);
+            for gx in 0..grid_w {
+                let x0 = gx * img_w / grid_w;
+                let x1 = ((gx + 1) * img_w / grid_w).max(x0 + 1).min(img_w);
+                let count = (y1 - y0) * (x1 - x0);
+
+                let (mut sum_r, mut sum_g, mut sum_b, mut sum_a) = (0u64, 0u64, 0u64, 0u64);
+                let mut patch_non_opaque = false;
+                for y in y0..y1 {
+                    let row_off = y * img_w * channels;
+                    for x in x0..x1 {
+                        let off = row_off + x * channels;
+                        let (r, g, b, a) = if composite_rgba {
+                            let a = pixels[off + 3];
+                            (
+                                composite_over_white_u8(pixels[off], a),
+                                composite_over_white_u8(pixels[off + 1], a),
+                                composite_over_white_u8(pixels[off + 2], a),
+                                255u8,
+                            )
+                        } else if track_alpha {
+                            let a = pixels[off + 3];
+                            if a != 255 {
+                                patch_non_opaque = true;
+                            }
+                            (pixels[off], pixels[off + 1], pixels[off + 2], a)
+                        } else {
+                            (pixels[off], pixels[off + 1], pixels[off + 2], 255u8)
+                        };
+                        sum_r += u64::from(r);
+                        sum_g += u64::from(g);
+                        sum_b += u64::from(b);
+                        sum_a += u64::from(a);
+                    }
+                }
+                any_non_opaque |= patch_non_opaque;
+
+                let inv_count_255 = INV_255 / (count as f64);
+                let mr = (sum_r as f64) * inv_count_255;
+                let mg = (sum_g as f64) * inv_count_255;
+                let mb = (sum_b as f64) * inv_count_255;
+                let ma = (sum_a as f64) * inv_count_255;
+
+                let mut sum_dev_sq = 0.0_f64;
+                let mut max_dev = 0.0_f64;
+                for y in y0..y1 {
+                    let row_off = y * img_w * channels;
+                    for x in x0..x1 {
+                        let off = row_off + x * channels;
+                        let (r, g, b, a) = if composite_rgba {
+                            let a = pixels[off + 3];
+                            (
+                                composite_over_white_u8(pixels[off], a),
+                                composite_over_white_u8(pixels[off + 1], a),
+                                composite_over_white_u8(pixels[off + 2], a),
+                                255u8,
+                            )
+                        } else if track_alpha {
+                            (pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3])
+                        } else {
+                            (pixels[off], pixels[off + 1], pixels[off + 2], 255u8)
+                        };
+                        let dr = f64::from(r) * INV_255 - mr;
+                        let dg = f64::from(g) * INV_255 - mg;
+                        let db = f64::from(b) * INV_255 - mb;
+                        let rgb_dev = ((dr * dr + dg * dg + db * db) * INV_3).sqrt();
+                        let dev = if patch_non_opaque {
+                            rgb_dev.max((f64::from(a) * INV_255 - ma).abs())
+                        } else {
+                            rgb_dev
+                        };
+                        sum_dev_sq += dev * dev;
+                        if dev > max_dev {
+                            max_dev = dev;
+                        }
+                    }
+                }
+
+                let rms_dev = (sum_dev_sq / (count as f64)).sqrt();
+                let intra = rms_dev.max(0.5 * max_dev);
+                mean_rgb.push([mr as f32, mg as f32, mb as f32]);
+                if track_alpha {
+                    mean_alpha_vec.push(ma as f32);
+                }
+                intra_detail.push(intra as f32);
+            }
+        }
+
+        Ok(Self {
+            height: grid_h,
+            width: grid_w,
+            mean_rgb,
+            mean_alpha: (track_alpha && any_non_opaque).then_some(mean_alpha_vec),
+            intra_detail,
+        })
     }
 }
 
@@ -333,9 +613,52 @@ fn ratio_to_count(total_tokens: usize, ratio: f32) -> usize {
     }
 }
 
-/// Detect the dominant smooth border background prototype (e.g. solid white/grey studio canvas on
-/// a character sheet) deterministically without letting a foreground object touching part of the
-/// border pull the background mean.
+/// Normalized Euclidean sRGB distance in `[0.0, 1.0]`: `sqrt((dr^2 + dg^2 + db^2) / 3.0)`.
+/// Works identically across pure white (`#FFFFFF`), pure black (`#000000`), and neutral grey
+/// backdrops without near-zero norm blowup. Non-finite elements return `f64::INFINITY`.
+#[inline]
+fn rgb_color_dist(a: [f32; 3], b: [f32; 3]) -> f64 {
+    if !a[0].is_finite()
+        || !a[1].is_finite()
+        || !a[2].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+        || !b[2].is_finite()
+    {
+        return f64::INFINITY;
+    }
+    let dr = f64::from(a[0]) - f64::from(b[0]);
+    let dg = f64::from(a[1]) - f64::from(b[1]);
+    let db = f64::from(a[2]) - f64::from(b[2]);
+    ((dr * dr + dg * dg + db * db) / 3.0).sqrt()
+}
+
+/// Pairwise distance between two patches in a [`SpatialRgbGuide`] (max of sRGB Euclidean
+/// distance and alpha difference when straight RGBA alpha is present).
+#[inline]
+fn guide_patch_dist(guide: &SpatialRgbGuide, idx_a: usize, idx_b: usize) -> f64 {
+    let d = rgb_color_dist(guide.mean_rgb[idx_a], guide.mean_rgb[idx_b]);
+    if let Some(ref alpha) = guide.mean_alpha {
+        let aa = alpha[idx_a];
+        let ab = alpha[idx_b];
+        if !aa.is_finite() || !ab.is_finite() {
+            return f64::INFINITY;
+        }
+        d.max((f64::from(aa) - f64::from(ab)).abs())
+    } else {
+        d
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BorderBgPrototype {
+    Latent(Vec<f32>),
+    Rgb { rgb: [f32; 3], alpha: Option<f32> },
+}
+
+/// Detect the dominant smooth border background prototype (e.g. solid white/black/grey studio
+/// canvas on a character sheet) deterministically without letting a foreground object touching
+/// part of the border pull the background mean.
 ///
 /// Requires `>= 35%` of the perimeter to be smooth and match the winning cluster across `>= 2`
 /// distinct edges (requiring `>= 2` matching cells per edge so a 1-row sky/shadow strip whose
@@ -343,6 +666,7 @@ fn ratio_to_count(total_tokens: usize, ratio: f32) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn detect_border_background_prototype(
     latents_f32: &[f32],
+    rgb_guide: Option<&SpatialRgbGuide>,
     height: usize,
     width: usize,
     patch_dim: usize,
@@ -350,7 +674,7 @@ fn detect_border_background_prototype(
     non_finite: &[bool],
     roi_mask: Option<&[bool]>,
     uniform_thresh: f64,
-) -> Option<Vec<f32>> {
+) -> Option<BorderBgPrototype> {
     if uniform_thresh <= 0.0 || height < 2 || width < 2 {
         return None;
     }
@@ -374,6 +698,16 @@ fn detect_border_background_prototype(
         return None;
     }
 
+    let pair_dist = |a_idx: usize, b_idx: usize| -> f64 {
+        match rgb_guide {
+            Some(guide) => guide_patch_dist(guide, a_idx, b_idx),
+            None => symmetric_rel_l2(
+                patch_slice(latents_f32, a_idx, patch_dim),
+                patch_slice(latents_f32, b_idx, patch_dim),
+            ),
+        }
+    };
+
     let sample_count = smooth_border.len().min(MAX_BORDER_MODE_SAMPLES);
     let mut best: Option<(usize, f64, usize)> = None; // (cluster_count, dist_sum, candidate_idx)
     for k in 0..sample_count {
@@ -382,12 +716,11 @@ fn detect_border_background_prototype(
         } else {
             smooth_border[(k * smooth_border.len()) / sample_count]
         };
-        let c_vec = patch_slice(latents_f32, c_idx, patch_dim);
         let mut count = 0usize;
         let mut dist_sum = 0.0_f64;
         let mut edge_counts = [0usize; 4]; // [top, bottom, left, right]
         for &b_idx in &smooth_border {
-            let d = symmetric_rel_l2(c_vec, patch_slice(latents_f32, b_idx, patch_dim));
+            let d = pair_dist(c_idx, b_idx);
             if d <= uniform_thresh {
                 count += 1;
                 dist_sum += d;
@@ -426,23 +759,58 @@ fn detect_border_background_prototype(
     }
 
     let (_, _, best_c_idx) = best?;
-    let c_vec = patch_slice(latents_f32, best_c_idx, patch_dim);
-    let mut accum = vec![0.0_f64; patch_dim];
-    let mut members = 0usize;
-    for &b_idx in &smooth_border {
-        let b_vec = patch_slice(latents_f32, b_idx, patch_dim);
-        if symmetric_rel_l2(c_vec, b_vec) <= uniform_thresh {
-            for (acc, &v) in accum.iter_mut().zip(b_vec.iter()) {
-                *acc += f64::from(v);
+    match rgb_guide {
+        Some(guide) => {
+            let mut sum_rgb = [0.0_f64; 3];
+            let mut sum_a = 0.0_f64;
+            let mut members = 0usize;
+            for &b_idx in &smooth_border {
+                if guide_patch_dist(guide, best_c_idx, b_idx) <= uniform_thresh {
+                    let c = guide.mean_rgb[b_idx];
+                    sum_rgb[0] += f64::from(c[0]);
+                    sum_rgb[1] += f64::from(c[1]);
+                    sum_rgb[2] += f64::from(c[2]);
+                    if let Some(ref alpha) = guide.mean_alpha {
+                        sum_a += f64::from(alpha[b_idx]);
+                    }
+                    members += 1;
+                }
             }
-            members += 1;
+            if members < min_cluster {
+                return None;
+            }
+            let inv = 1.0_f64 / (members as f64);
+            Some(BorderBgPrototype::Rgb {
+                rgb: [
+                    (sum_rgb[0] * inv) as f32,
+                    (sum_rgb[1] * inv) as f32,
+                    (sum_rgb[2] * inv) as f32,
+                ],
+                alpha: guide.mean_alpha.as_ref().map(|_| (sum_a * inv) as f32),
+            })
+        }
+        None => {
+            let c_vec = patch_slice(latents_f32, best_c_idx, patch_dim);
+            let mut accum = vec![0.0_f64; patch_dim];
+            let mut members = 0usize;
+            for &b_idx in &smooth_border {
+                let b_vec = patch_slice(latents_f32, b_idx, patch_dim);
+                if symmetric_rel_l2(c_vec, b_vec) <= uniform_thresh {
+                    for (acc, &v) in accum.iter_mut().zip(b_vec.iter()) {
+                        *acc += f64::from(v);
+                    }
+                    members += 1;
+                }
+            }
+            if members < min_cluster {
+                return None;
+            }
+            let inv = 1.0_f64 / (members as f64);
+            Some(BorderBgPrototype::Latent(
+                accum.into_iter().map(|s| (s * inv) as f32).collect(),
+            ))
         }
     }
-    if members < min_cluster {
-        return None;
-    }
-    let inv = 1.0_f64 / (members as f64);
-    Some(accum.into_iter().map(|s| (s * inv) as f32).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,16 +878,48 @@ impl EmittedToken {
 /// Compress a single reference image's spatial latent grid `[height, width, patch_dim]` via
 /// training-free Spatial-PCRG + 2×2 centroid pooling while preserving exact 2D RoPE coordinates.
 ///
-/// # Layout
-/// - `latents_f32`: contiguous `[height, width, patch_dim]` row-major `f32` patch vectors.
-/// - `roi_mask`: optional `[height * width]` row-major mask marking foreground / face / region-of-
-///   interest patches that MUST be kept 100% at full 1×1 resolution with exact integer `(y, x)`.
+/// Delegates to [`compress_spatial_ref_tokens_with_rgb_guide`] with `rgb_guide = None` (latent-
+/// space relative L2 scoring).
 pub fn compress_spatial_ref_tokens(
     latents_f32: &[f32],
     height: usize,
     width: usize,
     patch_dim: usize,
     roi_mask: Option<&[bool]>,
+    cfg: &SpatialRefPruneConfig,
+) -> Result<SpatialRefCompressResult> {
+    compress_spatial_ref_tokens_with_rgb_guide(
+        latents_f32,
+        height,
+        width,
+        patch_dim,
+        roi_mask,
+        None,
+        cfg,
+    )
+}
+
+/// Compress a single reference image's spatial latent grid `[height, width, patch_dim]` via
+/// training-free Spatial-PCRG + 2×2 centroid pooling while preserving exact 2D RoPE coordinates.
+///
+/// When `rgb_guide` is `Some(guide)`, patch detail energy, dominant border background detection,
+/// and 2×2 homogeneity checks run in clean normalized sRGB space (using
+/// `cfg.rgb_uniform_drop_threshold` / `cfg.rgb_pool_2x2_threshold`), separating flat studio
+/// margins from fine foreground detail cleanly across all VAEs while emitting the exact post-VAE
+/// 1×1 latent vectors and F64-averaged 2×2 pooled latent vectors.
+///
+/// # Layout
+/// - `latents_f32`: contiguous `[height, width, patch_dim]` row-major `f32` patch vectors.
+/// - `roi_mask`: optional `[height * width]` row-major mask marking foreground / face / region-of-
+///   interest patches that MUST be kept 100% at full 1×1 resolution with exact integer `(y, x)`.
+/// - `rgb_guide`: optional [`SpatialRgbGuide`] aligned to `[height, width]`.
+pub fn compress_spatial_ref_tokens_with_rgb_guide(
+    latents_f32: &[f32],
+    height: usize,
+    width: usize,
+    patch_dim: usize,
+    roi_mask: Option<&[bool]>,
+    rgb_guide: Option<&SpatialRgbGuide>,
     cfg: &SpatialRefPruneConfig,
 ) -> Result<SpatialRefCompressResult> {
     if !cfg.uniform_drop_threshold.is_finite() || cfg.uniform_drop_threshold < 0.0 {
@@ -532,6 +932,18 @@ pub fn compress_spatial_ref_tokens(
         return Err(Error::Config(format!(
             "SpatialRefPruneConfig.pool_2x2_threshold must be finite and >= 0.0, got {}",
             cfg.pool_2x2_threshold
+        )));
+    }
+    if !cfg.rgb_uniform_drop_threshold.is_finite() || cfg.rgb_uniform_drop_threshold < 0.0 {
+        return Err(Error::Config(format!(
+            "SpatialRefPruneConfig.rgb_uniform_drop_threshold must be finite and >= 0.0, got {}",
+            cfg.rgb_uniform_drop_threshold
+        )));
+    }
+    if !cfg.rgb_pool_2x2_threshold.is_finite() || cfg.rgb_pool_2x2_threshold < 0.0 {
+        return Err(Error::Config(format!(
+            "SpatialRefPruneConfig.rgb_pool_2x2_threshold must be finite and >= 0.0, got {}",
+            cfg.rgb_pool_2x2_threshold
         )));
     }
     if !cfg.min_keep_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.min_keep_ratio) {
@@ -578,6 +990,34 @@ pub fn compress_spatial_ref_tokens(
             mask.len()
         )));
     }
+    if let Some(guide) = rgb_guide {
+        if guide.height != height || guide.width != width {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide dims ({}x{}) != latent grid ({height}x{width})",
+                guide.height, guide.width
+            )));
+        }
+        if guide.mean_rgb.len() != total_tokens {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide.mean_rgb len {} != total_tokens ({total_tokens})",
+                guide.mean_rgb.len()
+            )));
+        }
+        if guide.intra_detail.len() != total_tokens {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide.intra_detail len {} != total_tokens ({total_tokens})",
+                guide.intra_detail.len()
+            )));
+        }
+        if let Some(ref alpha) = guide.mean_alpha
+            && alpha.len() != total_tokens
+        {
+            return Err(Error::Config(format!(
+                "SpatialRgbGuide.mean_alpha len {} != total_tokens ({total_tokens})",
+                alpha.len()
+            )));
+        }
+    }
 
     if total_tokens == 0 {
         return Ok(SpatialRefCompressResult {
@@ -596,61 +1036,108 @@ pub fn compress_spatial_ref_tokens(
         });
     }
 
-    // 1. Detect non-finite patches and compute local 4-neighbor relative L2 gradient energy.
+    // 1. Detect non-finite patches (both latent vectors and optional RGB guide entries) and
+    //    compute per-patch local gradient / detail energy.
     let mut non_finite = vec![false; total_tokens];
     for (idx, flag) in non_finite.iter_mut().enumerate() {
-        if patch_slice(latents_f32, idx, patch_dim)
+        let latent_bad = patch_slice(latents_f32, idx, patch_dim)
             .iter()
-            .any(|v| !v.is_finite())
-        {
+            .any(|v| !v.is_finite());
+        let guide_bad = rgb_guide.is_some_and(|g| {
+            let c = g.mean_rgb[idx];
+            !c[0].is_finite()
+                || !c[1].is_finite()
+                || !c[2].is_finite()
+                || !g.intra_detail[idx].is_finite()
+                || g.mean_alpha.as_ref().is_some_and(|a| !a[idx].is_finite())
+        });
+        if latent_bad || guide_bad {
             *flag = true;
         }
     }
 
     let mut energy = vec![0.0_f64; total_tokens];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            if non_finite[idx] {
-                energy[idx] = f64::INFINITY;
-                continue;
+    match rgb_guide {
+        Some(guide) => {
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = y * width + x;
+                    if non_finite[idx] {
+                        energy[idx] = f64::INFINITY;
+                        continue;
+                    }
+                    let mut max_d = f64::from(guide.intra_detail[idx]).max(0.0);
+                    if y > 0 {
+                        max_d = max_d.max(guide_patch_dist(guide, idx, idx - width));
+                    }
+                    if y + 1 < height {
+                        max_d = max_d.max(guide_patch_dist(guide, idx, idx + width));
+                    }
+                    if x > 0 {
+                        max_d = max_d.max(guide_patch_dist(guide, idx, idx - 1));
+                    }
+                    if x + 1 < width {
+                        max_d = max_d.max(guide_patch_dist(guide, idx, idx + 1));
+                    }
+                    energy[idx] = max_d;
+                }
             }
-            let cur = patch_slice(latents_f32, idx, patch_dim);
-            let mut max_d = 0.0_f64;
-            if y > 0 {
-                max_d = max_d.max(symmetric_rel_l2(
-                    cur,
-                    patch_slice(latents_f32, idx - width, patch_dim),
-                ));
+        }
+        None => {
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = y * width + x;
+                    if non_finite[idx] {
+                        energy[idx] = f64::INFINITY;
+                        continue;
+                    }
+                    let cur = patch_slice(latents_f32, idx, patch_dim);
+                    let mut max_d = 0.0_f64;
+                    if y > 0 {
+                        max_d = max_d.max(symmetric_rel_l2(
+                            cur,
+                            patch_slice(latents_f32, idx - width, patch_dim),
+                        ));
+                    }
+                    if y + 1 < height {
+                        max_d = max_d.max(symmetric_rel_l2(
+                            cur,
+                            patch_slice(latents_f32, idx + width, patch_dim),
+                        ));
+                    }
+                    if x > 0 {
+                        max_d = max_d.max(symmetric_rel_l2(
+                            cur,
+                            patch_slice(latents_f32, idx - 1, patch_dim),
+                        ));
+                    }
+                    if x + 1 < width {
+                        max_d = max_d.max(symmetric_rel_l2(
+                            cur,
+                            patch_slice(latents_f32, idx + 1, patch_dim),
+                        ));
+                    }
+                    energy[idx] = max_d;
+                }
             }
-            if y + 1 < height {
-                max_d = max_d.max(symmetric_rel_l2(
-                    cur,
-                    patch_slice(latents_f32, idx + width, patch_dim),
-                ));
-            }
-            if x > 0 {
-                max_d = max_d.max(symmetric_rel_l2(
-                    cur,
-                    patch_slice(latents_f32, idx - 1, patch_dim),
-                ));
-            }
-            if x + 1 < width {
-                max_d = max_d.max(symmetric_rel_l2(
-                    cur,
-                    patch_slice(latents_f32, idx + 1, patch_dim),
-                ));
-            }
-            energy[idx] = max_d;
         }
     }
 
-    let uniform_thresh = f64::from(cfg.uniform_drop_threshold);
-    let pool_thresh = f64::from(cfg.pool_2x2_threshold);
+    let (uniform_thresh, pool_thresh) = match rgb_guide {
+        Some(_) => (
+            f64::from(cfg.rgb_uniform_drop_threshold),
+            f64::from(cfg.rgb_pool_2x2_threshold),
+        ),
+        None => (
+            f64::from(cfg.uniform_drop_threshold),
+            f64::from(cfg.pool_2x2_threshold),
+        ),
+    };
 
     // 2. Detect dominant border background prototype for blank/uniform margin dropping.
     let bg_proto = detect_border_background_prototype(
         latents_f32,
+        rgb_guide,
         height,
         width,
         patch_dim,
@@ -681,11 +1168,31 @@ pub fn compress_spatial_ref_tokens(
                 classes[idx] = CellClass::DetailFull;
                 continue;
             }
-            if let Some(bg) = bg_proto.as_deref()
+            if let Some(ref bg) = bg_proto
                 && e <= uniform_thresh
-                && symmetric_rel_l2(patch_slice(latents_f32, idx, patch_dim), bg) <= uniform_thresh
             {
-                matches_bg[idx] = true;
+                let bg_d = match (bg, rgb_guide) {
+                    (BorderBgPrototype::Rgb { rgb, alpha }, Some(guide)) => {
+                        let d = rgb_color_dist(guide.mean_rgb[idx], *rgb);
+                        if let (Some(a_proto), Some(a_vec)) = (*alpha, guide.mean_alpha.as_deref()) {
+                            let av = a_vec[idx];
+                            if !av.is_finite() {
+                                f64::INFINITY
+                            } else {
+                                d.max((f64::from(av) - f64::from(a_proto)).abs())
+                            }
+                        } else {
+                            d
+                        }
+                    }
+                    (BorderBgPrototype::Latent(bg_vec), None) => {
+                        symmetric_rel_l2(patch_slice(latents_f32, idx, patch_dim), bg_vec)
+                    }
+                    _ => f64::INFINITY,
+                };
+                if bg_d <= uniform_thresh {
+                    matches_bg[idx] = true;
+                }
             }
         }
     }
@@ -755,16 +1262,17 @@ pub fn compress_spatial_ref_tokens(
                 if !cells.iter().all(|&c| classes[c] == CellClass::SmoothCandidate) {
                     continue;
                 }
-                let p = [
-                    patch_slice(latents_f32, c00, patch_dim),
-                    patch_slice(latents_f32, c01, patch_dim),
-                    patch_slice(latents_f32, c10, patch_dim),
-                    patch_slice(latents_f32, c11, patch_dim),
-                ];
                 let mut max_pair = 0.0_f64;
                 'pairs: for i in 0..4 {
                     for j in (i + 1)..4 {
-                        max_pair = max_pair.max(symmetric_rel_l2(p[i], p[j]));
+                        let d = match rgb_guide {
+                            Some(guide) => guide_patch_dist(guide, cells[i], cells[j]),
+                            None => symmetric_rel_l2(
+                                patch_slice(latents_f32, cells[i], patch_dim),
+                                patch_slice(latents_f32, cells[j], patch_dim),
+                            ),
+                        };
+                        max_pair = max_pair.max(d);
                         if max_pair > pool_thresh {
                             break 'pairs;
                         }
@@ -843,16 +1351,25 @@ pub fn compress_spatial_ref_tokens(
                 if !cells.iter().all(|&c| full_pos[c].is_some()) {
                     continue;
                 }
-                let p = [
-                    patch_slice(latents_f32, cells[0], patch_dim),
-                    patch_slice(latents_f32, cells[1], patch_dim),
-                    patch_slice(latents_f32, cells[2], patch_dim),
-                    patch_slice(latents_f32, cells[3], patch_dim),
-                ];
                 let mut max_pair = 0.0_f64;
                 for i in 0..4 {
                     for j in (i + 1)..4 {
-                        max_pair = max_pair.max(symmetric_rel_l2(p[i], p[j]));
+                        let d = match rgb_guide {
+                            Some(guide) => guide_patch_dist(guide, cells[i], cells[j]),
+                            None => symmetric_rel_l2(
+                                patch_slice(latents_f32, cells[i], patch_dim),
+                                patch_slice(latents_f32, cells[j], patch_dim),
+                            ),
+                        };
+                        max_pair = max_pair.max(d);
+                    }
+                }
+                if let Some(guide) = rgb_guide {
+                    // Prevent fine-textured blocks whose 4 patch means happen to match (e.g.
+                    // hair/text/plaid) from being pooled ahead of smooth gradients under
+                    // `max_keep_ratio < 1.0`.
+                    for &c in &cells {
+                        max_pair = max_pair.max(f64::from(guide.intra_detail[c]).max(0.0));
                     }
                 }
                 if !max_pair.is_finite() {
@@ -1156,6 +1673,7 @@ mod tests {
             min_keep_ratio: 0.25,
             max_keep_ratio: 1.0,
             border_anchor_stride: 8,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
         assert_conservation(&res);
@@ -1217,6 +1735,7 @@ mod tests {
             min_keep_ratio: 0.0,
             max_keep_ratio: 0.05, // tighter than ROI + anchors! Protected tokens must STILL survive.
             border_anchor_stride: 6,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, Some(&roi), &cfg).unwrap();
         assert_conservation(&res);
@@ -1254,6 +1773,7 @@ mod tests {
             min_keep_ratio: 0.0,
             max_keep_ratio: 1.0,
             border_anchor_stride: 8,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
         assert_conservation(&res);
@@ -1304,6 +1824,7 @@ mod tests {
             min_keep_ratio: 0.0,
             max_keep_ratio: 0.10,
             border_anchor_stride: 0,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
         assert_conservation(&res);
@@ -1347,6 +1868,7 @@ mod tests {
             min_keep_ratio: 0.25, // 4 of 16 tokens; stride=0 -> promotes first 4 in row-major order!
             max_keep_ratio: 1.0,
             border_anchor_stride: 0,
+            ..SpatialRefPruneConfig::default()
         };
         let r1 = compress_spatial_ref_tokens(&flat, 4, 4, 2, None, &cfg_tie).unwrap();
         let r2 = compress_spatial_ref_tokens(&flat, 4, 4, 2, None, &cfg_tie).unwrap();
@@ -1372,6 +1894,7 @@ mod tests {
             min_keep_ratio: 0.70, // ceil(35 * 0.70) = 25
             max_keep_ratio: 0.75, // ceil(35 * 0.75) = 27
             border_anchor_stride: 0,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
         assert_conservation(&res);
@@ -1446,6 +1969,7 @@ mod tests {
             min_keep_ratio: 0.10,
             max_keep_ratio: 1.0,
             border_anchor_stride: 8,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
         assert_conservation(&res);
@@ -1502,6 +2026,7 @@ mod tests {
                 min_keep_ratio: 0.0,
                 max_keep_ratio: 1.0,
                 border_anchor_stride: 4,
+                ..SpatialRefPruneConfig::default()
             };
             let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
             assert_conservation(&res);
@@ -1531,6 +2056,7 @@ mod tests {
             min_keep_ratio: 0.0,
             max_keep_ratio: 0.40,
             border_anchor_stride: 0,
+            ..SpatialRefPruneConfig::default()
         };
         let res = compress_spatial_ref_tokens(&latents, h, w, dim, None, &cfg).unwrap();
         assert_conservation(&res);
@@ -1568,5 +2094,463 @@ mod tests {
         assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![(f32::NAN, 0.0)])], 1).is_err());
         assert!(validate_compressed_ref_coords(&[(4, 4)], &[Some(vec![])], 1).is_err());
         assert!(validate_compressed_ref_coords(&[(4, 4)], &comp, 0).is_err());
+    }
+
+    fn make_noisy_vae_latents(h: usize, w: usize, dim: usize) -> Vec<f32> {
+        // Simulate real unit-variance VAE latents (`H3VaeEncoder` / `Klein VAE` / `Qwen2 VAE`)
+        // whose adjacent patches have `rel_l2 ≈ 0.50–0.85` even over flat pure-white margins!
+        make_grid(h, w, dim, |y, x, d| {
+            let mut z = ((y as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((x as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                ^ ((d as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            ((z & 0xffff) as f32 / 32768.0) - 1.0
+        })
+    }
+
+    #[test]
+    fn rgb_guided_noisy_vae_character_sheet_drops_margins_protects_shirt_and_face_detail() {
+        // 24×24 patch grid × 16px = 384×384 synthetic character sheet:
+        // - Outer pure-white studio canvas (`#FCFCFC` ±1 ripple): 432 patches (75% area).
+        // - Character outline / face / hair / plaid ring (`(6..18, 6..18) \ (9..15, 9..15)`): 108 patches.
+        // - Disconnected interior pure-white shirt (`9..15 × 9..15`): 36 patches (IDENTICAL white
+        //   to the outer margin — MUST survive via 4-connected BFS!).
+        let (gh, gw, patch_px, dim) = (24usize, 24usize, 16usize, 8usize);
+        let (img_h, img_w) = (gh * patch_px, gw * patch_px);
+        let mut rgb = vec![252u8; img_w * img_h * 3];
+        let in_char = |gy: usize, gx: usize| (6..18).contains(&gy) && (6..18).contains(&gx);
+        let in_shirt = |gy: usize, gx: usize| (9..15).contains(&gy) && (9..15).contains(&gx);
+
+        for py in 0..img_h {
+            let gy = py / patch_px;
+            for px in 0..img_w {
+                let gx = px / patch_px;
+                let off = (py * img_w + px) * 3;
+                if in_char(gy, gx) && !in_shirt(gy, gx) {
+                    // High-contrast face/hair/plaid detail in every ring patch.
+                    let stripe = ((px + py) % 4) < 2;
+                    rgb[off] = if stripe { 220 } else { 35 };
+                    rgb[off + 1] = if stripe { 150 } else { 45 };
+                    rgb[off + 2] = if stripe { 110 } else { 90 };
+                } else {
+                    // Pure white studio canvas / white interior shirt with tiny ±1 JPEG ripple.
+                    let ripple = ((px + py) % 3) as u8;
+                    rgb[off] = 251 + ripple;
+                    rgb[off + 1] = 251 + ripple;
+                    rgb[off + 2] = 251 + ripple;
+                }
+            }
+        }
+
+        let latents = make_noisy_vae_latents(gh, gw, dim);
+        let cfg = SpatialRefPruneConfig::conservative();
+
+        // Latent-only drops 0 tokens because noisy VAE latents exceed latent thresholds everywhere.
+        let latent_only = compress_spatial_ref_tokens(&latents, gh, gw, dim, None, &cfg).unwrap();
+        assert_eq!(latent_only.dropped_uniform_tokens, 0);
+        assert_eq!(latent_only.kept_tokens, gh * gw);
+
+        // RGB-guided cleanly drops > 70% of outer pure-white margins while preserving 100% of
+        // face/outline detail at exact 1×1 integer RoPE and NEVER dropping the interior white shirt!
+        let guide = SpatialRgbGuide::from_rgb8(&rgb, img_w, img_h, gh, gw).unwrap();
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide),
+            &cfg,
+        )
+        .unwrap();
+        assert_conservation(&res);
+
+        let outer_margin_patches = gh * gw - 12 * 12; // 432
+        assert!(
+            res.dropped_uniform_tokens > (outer_margin_patches * 70) / 100,
+            "expected >70% of outer white margin ({outer_margin_patches}) dropped, got {}",
+            res.dropped_uniform_tokens
+        );
+
+        let mut kept_full: HashSet<(usize, usize)> = HashSet::new();
+        let mut covered = vec![false; gh * gw];
+        for (i, (&(cy, cx), &wt)) in res.coords_yx.iter().zip(&res.weights).enumerate() {
+            if wt == 1 {
+                let (yi, xi) = (cy as usize, cx as usize);
+                assert_eq!(cy, yi as f32);
+                assert_eq!(cx, xi as f32);
+                let orig = &latents[(yi * gw + xi) * dim..(yi * gw + xi + 1) * dim];
+                let got = &res.latents_f32[i * dim..(i + 1) * dim];
+                assert_eq!(got, orig, "1×1 kept token ({yi},{xi}) must preserve exact post-VAE latent");
+                kept_full.insert((yi, xi));
+                covered[yi * gw + xi] = true;
+            } else if wt == 4 {
+                let y0 = (cy - 0.5) as usize;
+                let x0 = (cx - 0.5) as usize;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        covered[(y0 + dy) * gw + (x0 + dx)] = true;
+                    }
+                }
+            }
+        }
+        // 100% of character ring / face / hair patches MUST stay 1×1.
+        for gy in 6..18 {
+            for gx in 6..18 {
+                if !in_shirt(gy, gx) {
+                    assert!(
+                        kept_full.contains(&(gy, gx)),
+                        "foreground detail patch ({gy},{gx}) was lost!"
+                    );
+                } else {
+                    assert!(
+                        covered[gy * gw + gx],
+                        "interior white shirt patch ({gy},{gx}) was wrongly dropped!"
+                    );
+                }
+            }
+        }
+        // Perimeter corners MUST remain anchored at 1×1.
+        for corner in [(0, 0), (0, gw - 1), (gh - 1, 0), (gh - 1, gw - 1)] {
+            assert!(kept_full.contains(&corner), "corner anchor {corner:?} missing");
+        }
+    }
+
+    #[test]
+    fn rgb_guided_dark_studio_backdrop_drops_near_black_margin_cleanly() {
+        // 16×16 patch grid × 16px = 256×256: near-black `#080808` studio backdrop (±1 noise)
+        // enclosing a bright central subject (`4..12 × 4..12`). Normalized Euclidean sRGB distance
+        // has ZERO near-zero norm blowup!
+        let (gh, gw, patch_px, dim) = (16usize, 16usize, 16usize, 4usize);
+        let (img_h, img_w) = (gh * patch_px, gw * patch_px);
+        let mut rgb = vec![8u8; img_w * img_h * 3];
+        for py in 0..img_h {
+            let gy = py / patch_px;
+            for px in 0..img_w {
+                let gx = px / patch_px;
+                let off = (py * img_w + px) * 3;
+                if (4..12).contains(&gy) && (4..12).contains(&gx) {
+                    rgb[off] = 210u8.wrapping_sub(((px * 7 + py * 3) % 90) as u8);
+                    rgb[off + 1] = 175u8.wrapping_sub(((px * 5 + py * 11) % 80) as u8);
+                    rgb[off + 2] = 140u8.wrapping_add(((px * 3 + py * 7) % 90) as u8);
+                } else {
+                    let n = ((px + py) % 3) as u8; // 7, 8, 9 -> near-black
+                    rgb[off] = 7 + n;
+                    rgb[off + 1] = 7 + n;
+                    rgb[off + 2] = 7 + n;
+                }
+            }
+        }
+
+        let latents = make_noisy_vae_latents(gh, gw, dim);
+        let guide = SpatialRgbGuide::from_rgb8(&rgb, img_w, img_h, gh, gw).unwrap();
+        let cfg = SpatialRefPruneConfig::conservative();
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide),
+            &cfg,
+        )
+        .unwrap();
+        assert_conservation(&res);
+
+        let dark_margin_patches = gh * gw - 8 * 8; // 192
+        assert!(
+            res.dropped_uniform_tokens >= (dark_margin_patches * 70) / 100,
+            "expected >=70% of dark studio margin ({dark_margin_patches}) dropped, got {}",
+            res.dropped_uniform_tokens
+        );
+        let kept_full: HashSet<(usize, usize)> = res
+            .coords_yx
+            .iter()
+            .zip(&res.weights)
+            .filter_map(|(&(cy, cx), &wt)| (wt == 1).then_some((cy as usize, cx as usize)))
+            .collect();
+        for gy in 4..12 {
+            for gx in 4..12 {
+                assert!(kept_full.contains(&(gy, gx)), "bright subject patch ({gy},{gx}) lost!");
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_guided_busy_textured_photo_drops_zero_and_keeps_over_90_percent_1x1_in_quality() {
+        // 16×16 patch grid × 16px = 256×256 busy real-world textured outdoor photo with rich
+        // local pixel variation across the entire frame.
+        let (gh, gw, patch_px, dim) = (16usize, 16usize, 16usize, 4usize);
+        let (img_h, img_w) = (gh * patch_px, gw * patch_px);
+        let mut rgb = vec![0u8; img_w * img_h * 3];
+        for py in 0..img_h {
+            for px in 0..img_w {
+                let off = (py * img_w + px) * 3;
+                // Multi-frequency outdoor texture (foliage/bricks/fabric) with strong intra-patch contrast.
+                let fine = if ((px / 2) + (py / 2)).is_multiple_of(2) { 42i32 } else { -42i32 };
+                rgb[off] = ((60 + (px * 150 / img_w) as i32 + fine).clamp(0, 255)) as u8;
+                rgb[off + 1] = ((80 + (py * 130 / img_h) as i32 - fine).clamp(0, 255)) as u8;
+                rgb[off + 2] = ((100 + (((px ^ py) * 3) % 90) as i32 + fine / 2).clamp(0, 255)) as u8;
+            }
+        }
+
+        let latents = make_noisy_vae_latents(gh, gw, dim);
+        let guide = SpatialRgbGuide::from_rgb8(&rgb, img_w, img_h, gh, gw).unwrap();
+        let cfg = SpatialRefPruneConfig::conservative(); // Quality
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide),
+            &cfg,
+        )
+        .unwrap();
+        assert_conservation(&res);
+        assert_eq!(res.dropped_uniform_tokens, 0, "Quality must drop 0 tokens on busy photo");
+        assert!(
+            res.full_res_tokens > (gh * gw * 90) / 100,
+            "Quality must keep >90% of busy photo at 1×1, got {}/{}",
+            res.full_res_tokens,
+            gh * gw
+        );
+    }
+
+    #[test]
+    fn rgb_guided_sub_patch_detail_and_rgba_alpha_silhouettes_are_protected_at_1x1() {
+        // 1. Sub-patch detail test: pure white 12×12 patch grid (192×192 px), EXCEPT:
+        //    - patch (5, 5) has a tiny 2×2 black pupil (only 4/256 = 1.56% of patch, so its mean
+        //      RGB is 0.984 — within 0.016 < 0.025 of white — ONLY `intra_detail` catches it!).
+        //    - patch (6, 7) has a 1-px-thin dark eyelash/text stroke (1×10 px).
+        let (gh, gw, patch_px, dim) = (12usize, 12usize, 16usize, 4usize);
+        let (img_h, img_w) = (gh * patch_px, gw * patch_px);
+        let mut rgb = vec![255u8; img_w * img_h * 3];
+        for dy in 7..9 {
+            for dx in 7..9 {
+                let off = ((5 * patch_px + dy) * img_w + (5 * patch_px + dx)) * 3;
+                rgb[off..off + 3].copy_from_slice(&[8, 8, 8]);
+            }
+        }
+        for dx in 3..13 {
+            let off = ((6 * patch_px + 8) * img_w + (7 * patch_px + dx)) * 3;
+            rgb[off..off + 3].copy_from_slice(&[24, 24, 24]);
+        }
+
+        let latents = make_noisy_vae_latents(gh, gw, dim);
+        let guide = SpatialRgbGuide::from_rgb8(&rgb, img_w, img_h, gh, gw).unwrap();
+        assert!(guide.intra_detail[5 * gw + 5] > 0.40);
+        assert!(guide.intra_detail[6 * gw + 7] > 0.40);
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide),
+            &SpatialRefPruneConfig::conservative(),
+        )
+        .unwrap();
+        assert_conservation(&res);
+        assert!(res.dropped_uniform_tokens > 80);
+        let kept_full: HashSet<(usize, usize)> = res
+            .coords_yx
+            .iter()
+            .zip(&res.weights)
+            .filter_map(|(&(cy, cx), &wt)| (wt == 1).then_some((cy as usize, cx as usize)))
+            .collect();
+        assert!(kept_full.contains(&(5, 5)), "tiny 2×2 pupil inside white patch must stay 1×1!");
+        assert!(kept_full.contains(&(6, 7)), "1px thin stroke inside white patch must stay 1×1!");
+
+        // 2. Straight 4-ch RGBA VAE (`vae_in_channels == 4`): opaque white subject touching the
+        //    bottom border (`gy in 6..12, gx in 4..8`, RGB=255, A=255) on a transparent white
+        //    canvas (`RGB=255, A=0`) MUST NOT be dropped despite identical RGB!
+        let mut rgba = vec![0u8; img_w * img_h * 4];
+        for py in 0..img_h {
+            let gy = py / patch_px;
+            for px in 0..img_w {
+                let gx = px / patch_px;
+                let off = (py * img_w + px) * 4;
+                let opaque_subject = gy >= 6 && (4..8).contains(&gx);
+                rgba[off] = 255;
+                rgba[off + 1] = 255;
+                rgba[off + 2] = 255;
+                rgba[off + 3] = if opaque_subject { 255 } else { 0 };
+            }
+        }
+        let guide_4ch = SpatialRgbGuide::from_rgba8_for_vae(&rgba, img_w, img_h, 4, gh, gw).unwrap();
+        assert!(guide_4ch.mean_alpha.is_some());
+        let res_4ch = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide_4ch),
+            &SpatialRefPruneConfig::conservative(),
+        )
+        .unwrap();
+        assert_conservation(&res_4ch);
+        assert!(res_4ch.dropped_uniform_tokens > 60);
+        let mut covered = vec![false; gh * gw];
+        for (&(cy, cx), &wt) in res_4ch.coords_yx.iter().zip(&res_4ch.weights) {
+            if wt == 1 {
+                covered[(cy as usize) * gw + (cx as usize)] = true;
+            } else {
+                let (y0, x0) = ((cy - 0.5) as usize, (cx - 0.5) as usize);
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        covered[(y0 + dy) * gw + (x0 + dx)] = true;
+                    }
+                }
+            }
+        }
+        for gy in 6..12 {
+            for gx in 4..8 {
+                assert!(
+                    covered[gy * gw + gx],
+                    "opaque white RGBA subject patch ({gy},{gx}) touching border must not be dropped!"
+                );
+            }
+        }
+
+        // 3. 3-ch RGB VAE (`vae_in_channels == 3`): transparent pixels with arbitrary hidden RGB
+        //    behind `a == 0` composite cleanly over white and drop as uniform white margin!
+        let mut rgba_hidden = vec![0u8; img_w * img_h * 4];
+        for py in 0..img_h {
+            let gy = py / patch_px;
+            for px in 0..img_w {
+                let gx = px / patch_px;
+                let off = (py * img_w + px) * 4;
+                if (4..8).contains(&gy) && (4..8).contains(&gx) {
+                    rgba_hidden[off..off + 4].copy_from_slice(&[20, 80, 200, 255]);
+                } else {
+                    // Hidden noisy RGB behind alpha == 0!
+                    rgba_hidden[off] = ((px * 37) % 256) as u8;
+                    rgba_hidden[off + 1] = ((py * 53) % 256) as u8;
+                    rgba_hidden[off + 2] = (((px ^ py) * 19) % 256) as u8;
+                    rgba_hidden[off + 3] = 0;
+                }
+            }
+        }
+        let guide_3ch =
+            SpatialRgbGuide::from_rgba8_for_vae(&rgba_hidden, img_w, img_h, 3, gh, gw).unwrap();
+        assert!(guide_3ch.mean_alpha.is_none());
+        let res_3ch = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide_3ch),
+            &SpatialRefPruneConfig::conservative(),
+        )
+        .unwrap();
+        assert_conservation(&res_3ch);
+        assert!(
+            res_3ch.dropped_uniform_tokens > 80,
+            "3-ch white-composited transparent margin must drop despite hidden RGB, got {}",
+            res_3ch.dropped_uniform_tokens
+        );
+    }
+
+    #[test]
+    fn rgb_guided_non_finite_safety_serde_compat_and_validation() {
+        let (gh, gw, dim) = (6usize, 6usize, 4usize);
+        let mut latents = make_noisy_vae_latents(gh, gw, dim);
+        let rgb = vec![255u8; (gh * 8) * (gw * 8) * 3];
+        let mut guide = SpatialRgbGuide::from_rgb8(&rgb, gw * 8, gh * 8, gh, gw).unwrap();
+
+        // Poison latent at (1, 1) with NaN and RGB guide at (2, 3) with +Inf.
+        latents[(gw + 1) * dim] = f32::NAN;
+        guide.intra_detail[2 * gw + 3] = f32::INFINITY;
+
+        let cfg = SpatialRefPruneConfig {
+            min_keep_ratio: 0.0,
+            max_keep_ratio: 0.10,
+            border_anchor_stride: 0,
+            ..SpatialRefPruneConfig::default()
+        };
+        let res = compress_spatial_ref_tokens_with_rgb_guide(
+            &latents,
+            gh,
+            gw,
+            dim,
+            None,
+            Some(&guide),
+            &cfg,
+        )
+        .unwrap();
+        assert_conservation(&res);
+
+        let nan_pos = res
+            .coords_yx
+            .iter()
+            .position(|&c| c == (1.0, 1.0))
+            .expect("NaN latent patch (1,1) must be protected 1×1");
+        assert_eq!(res.weights[nan_pos], 1);
+        assert!(res.latents_f32[nan_pos * dim].is_nan());
+
+        let inf_pos = res
+            .coords_yx
+            .iter()
+            .position(|&c| c == (2.0, 3.0))
+            .expect("+Inf guide patch (2,3) must be protected 1×1");
+        assert_eq!(res.weights[inf_pos], 1);
+
+        // Clean emitted tokens must never be poisoned by non-finite neighbors.
+        for i in 0..res.kept_tokens {
+            if i == nan_pos {
+                continue;
+            }
+            for d in 0..dim {
+                assert!(res.latents_f32[i * dim + d].is_finite());
+            }
+        }
+
+        // Legacy serde JSON (without `rgb_*` fields) deserializes cleanly with defaults!
+        let legacy_json = r#"{
+            "uniform_drop_threshold": 0.08,
+            "pool_2x2_threshold": 0.16,
+            "min_keep_ratio": 0.25,
+            "border_anchor_stride": 8
+        }"#;
+        let parsed: SpatialRefPruneConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed, SpatialRefPruneConfig::default());
+
+        // Validation rejects mismatched guide dims, invalid pixel channels, and negative RGB thresholds.
+        assert!(SpatialRgbGuide::from_pixels(&rgb, gw * 8, gh * 8, 2, gh, gw).is_err());
+        assert!(SpatialRgbGuide::from_rgb8(&rgb[..10], gw * 8, gh * 8, gh, gw).is_err());
+        assert!(SpatialRgbGuide::from_rgba8_for_vae(&[0u8; 16], 2, 2, 5, 1, 1).is_err());
+        let bad_guide = SpatialRgbGuide::from_rgb8(&rgb, gw * 8, gh * 8, gh - 1, gw).unwrap();
+        assert!(
+            compress_spatial_ref_tokens_with_rgb_guide(
+                &latents,
+                gh,
+                gw,
+                dim,
+                None,
+                Some(&bad_guide),
+                &SpatialRefPruneConfig::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            compress_spatial_ref_tokens_with_rgb_guide(
+                &latents,
+                gh,
+                gw,
+                dim,
+                None,
+                Some(&guide),
+                &SpatialRefPruneConfig {
+                    rgb_uniform_drop_threshold: -0.01,
+                    ..SpatialRefPruneConfig::default()
+                },
+            )
+            .is_err()
+        );
     }
 }

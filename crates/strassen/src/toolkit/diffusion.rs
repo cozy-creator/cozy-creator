@@ -15,7 +15,8 @@ pub use pcrg::{
 };
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    compress_spatial_ref_tokens, validate_compressed_ref_coords,
+    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
+    validate_compressed_ref_coords,
 };
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,
