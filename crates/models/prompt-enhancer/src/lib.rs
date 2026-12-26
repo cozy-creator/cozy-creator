@@ -43,7 +43,7 @@ pub use official::{
     format_official_prompts, resolve_guide, resolve_official_plan, split_target_model,
     unwrap_native_output, unwrap_native_output_structured,
 };
-pub use validate::{ValidationError, validate_enhanced_output};
+pub use validate::{ValidationError, holds_notes, validate_enhanced_output};
 
 /// Typed output returned by `_/prompt-enhancer/enhance`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +423,17 @@ fn read_settings(answer: &ChildAskResponse, specs: &[InferableParamSpec], writte
     Ok(read.into_iter().filter_map(sane).collect())
 }
 
+/// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it.
+fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse) -> Result<String> {
+    let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
+    check_finish_reason(answer.finish_reason.as_deref())?;
+    let prompt = validate_enhanced_output(canonical, answer.raw_text()).map_err(|why| unusable(why.to_string()))?;
+    if holds_notes(&prompt) {
+        return Err(unusable("enhancer returned its notes on the way to a prompt".into()));
+    }
+    Ok(prompt)
+}
+
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
 pub mod ops {
     use super::*;
@@ -638,27 +649,32 @@ pub mod ops {
             payload.insert("top_k".into(), json!(40));
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
-            let env = ChildAskEnvelope {
-                envelope: true,
-                payload: Value::Object(payload),
-                models: build_models_override(&checkpoint, &input.loras),
-                saved: saved_files,
-            };
-            let resp = req.spawn(QWEN4_ASK_OP, env).await?;
-            check_finish_reason(resp.finish_reason.as_deref())?;
-            let prompt = validate_enhanced_output(&canonical, resp.raw_text()).map_err(|why| {
-                AuthorError::InvalidOp {
-                    op: "enhance_invalid".into(),
-                    detail: why.to_string(),
+            // The same question has the same answer, so a rewrite that can't be used is asked for once more, with another seed.
+            let mut unusable = None;
+            for seed in [None, Some(1)] {
+                if let Some(seed) = seed {
+                    payload.insert("seed".into(), json!(seed));
                 }
-            })?;
-            Ok(EnhanceOutput {
-                prompt,
-                rewriter: "qwen4".to_owned(),
-                checkpoint,
-                rewriter_label: Some("Qwen-4".to_owned()),
-                params,
-            })
+                let env = ChildAskEnvelope {
+                    envelope: true,
+                    payload: Value::Object(payload.clone()),
+                    models: build_models_override(&checkpoint, &input.loras),
+                    saved: saved_files.clone(),
+                };
+                match usable(&canonical, &req.spawn(QWEN4_ASK_OP, env).await?) {
+                    Ok(prompt) => {
+                        return Ok(EnhanceOutput {
+                            prompt,
+                            rewriter: "qwen4".to_owned(),
+                            checkpoint,
+                            rewriter_label: Some("Qwen-4".to_owned()),
+                            params,
+                        });
+                    }
+                    Err(why) => unusable = Some(why),
+                }
+            }
+            Err(unusable.expect("asked twice"))
         }
     }
 }
@@ -741,7 +757,8 @@ mod tests {
             // An answer held to a schema is the one about the settings.
             let response = self.response.lock().unwrap();
             let settings = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"].get("schema").is_some());
-            let body = if settings { response["settings"].to_string() } else { response.to_string() };
+            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["seed"] == 1);
+            let body = if settings { &response["settings"] } else { response.get("again").filter(|_| again).unwrap_or(&response) }.to_string();
             Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
         }
     }
@@ -1052,6 +1069,26 @@ mod tests {
         for unread in [said("{\"duration_s\": {\"said\": \"15"), said("fifteen seconds"), json!({"texts": [read], "finish_reason": "length"})] {
             assert!(ask(inferable.clone(), unread.clone()).0.is_err(), "{unread}");
         }
+    }
+
+    #[test]
+    fn a_rewrite_that_cant_be_used_is_asked_for_once_more_with_another_seed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let notes = "1.  **Analyze the Request:**\n    *   **User Prompt:** \"a red moth\"\n\nA red moth on black velvet.";
+        let ask = |again: &str| {
+            let request = json!({"prompt": "a red moth", "target_model": "flux.3-klein/image"});
+            let (answer, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [notes], "finish_reason": "stop", "again": {"texts": [again], "finish_reason": "stop"}}));
+            (answer.map(|answer| serde_json::from_value::<EnhanceOutput>(answer).unwrap().prompt), calls)
+        };
+        let (prompt, calls) = ask("A red moth rests on black velvet.");
+        assert_eq!(prompt.unwrap(), "A red moth rests on black velvet.");
+        let mut first = calls[0].payload.clone();
+        assert_ne!(first["payload"]["seed"], 1);
+        first["payload"]["seed"] = json!(1);
+        assert_eq!((calls.len(), &first), (2, &calls[1].payload));
+        let (prompt, calls) = ask(notes);
+        assert!(prompt.is_err());
+        assert_eq!(calls.len(), 2);
     }
 
     #[test]
