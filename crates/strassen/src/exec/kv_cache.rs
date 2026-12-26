@@ -3275,7 +3275,25 @@ impl TieredKvStore {
     /// - Tier 1 (`PinnedHost`) / Tier 2 (`Disk`): consumes any matching prefetched staging slot
     ///   (fencing `compute_stream` behind `copy_stream` on CUDA with zero host stall and zero
     ///   redundant D2D copy) or stages on demand on a prefetch miss.
+    ///
+    /// Where the card has no room, the CPU decodes them into RAM, except with `ForceVram`: that its values are exactly the
+    /// card's isn't shown (the test allows 1%). The same request could then give a third result, beside those with and
+    /// without the cache. As a lack of memory it leads the model to the one without.
     pub fn read_layer(
+        &mut self,
+        ctx: &mut KvExecContext<'_>,
+        layer: usize,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), ExecError> {
+        match self.read_on_card(ctx, layer) {
+            Err(ExecError::OutOfMemory { .. }) if self.config.policy != KvResidencyPolicy::ForceVram => {
+                self.read_into_host_ram(ctx, layer)
+            }
+            read => read,
+        }
+    }
+
+    /// [`Self::read_layer`] that fails where the card has no room.
+    pub(crate) fn read_on_card(
         &mut self,
         ctx: &mut KvExecContext<'_>,
         layer: usize,
@@ -3305,11 +3323,7 @@ impl TieredKvStore {
                 }
                 #[cfg(feature = "cuda")]
                 VramBacking::EncodedCuda { packed, layout } => {
-                    // With `ForceVram` it isn't read from RAM instead. Where the card has no room, the CPU would decode it, and that its values are
-                    // exactly the card's isn't shown (the test allows 1%). The same request could then give a third result, beside those with and
-                    // without the cache. As a lack of memory it leads the model to the one without.
-                    let has_to_be_there = self.config.policy == KvResidencyPolicy::ForceVram;
-                    if has_to_be_there && !ctx.store.is_cuda_device(packed) {
+                    if self.config.policy == KvResidencyPolicy::ForceVram && !ctx.store.is_cuda_device(packed) {
                         let left = format!("kv_read_layer: layer {layer} has left the card");
                         return Err(no_room(Memory::Gpu, left, layout.total_bytes as u64, 0));
                     }
@@ -3318,10 +3332,7 @@ impl TieredKvStore {
                         self.staging.release_all_buffers();
                         read = Self::expand_on_card(ctx, entry, packed, *layout);
                     }
-                    return match read {
-                        Err(ExecError::OutOfMemory { .. }) if !has_to_be_there => self.read_into_host_ram(ctx, layer),
-                        read => read,
-                    };
+                    return read;
                 }
                 VramBacking::EncodedCpu { packed, layout } => {
                     let packed_bytes = ctx.readback_bytes(packed)?;
@@ -3361,21 +3372,16 @@ impl TieredKvStore {
             Ok(pair) => Ok(pair),
             Err(ExecError::OutOfMemory { .. }) => {
                 // Reclaim all other rotating staging buffers and retry single-slot on-demand
-                // staging once; if VRAM is still too tight (e.g. 6 GiB cap), decode on CPU into
-                // `HostRamTier` handles so the graph executor streams them on demand with 0 VRAM.
+                // staging once.
                 self.staging.release_all_buffers();
                 let victim = self.staging.pick_victim_slot();
-                match self
+                let read = self
                     .stage_layer_into_slot(ctx, layer, victim, false)
-                    .and_then(|()| self.consume_staged_slot(ctx, victim))
-                {
-                    Ok(pair) => Ok(pair),
-                    Err(ExecError::OutOfMemory { .. }) => {
-                        self.staging.release_all_buffers();
-                        self.read_into_host_ram(ctx, layer)
-                    }
-                    Err(err) => Err(err),
+                    .and_then(|()| self.consume_staged_slot(ctx, victim));
+                if matches!(read, Err(ExecError::OutOfMemory { .. })) {
+                    self.staging.release_all_buffers();
                 }
+                read
             }
             Err(err) => Err(err),
         }

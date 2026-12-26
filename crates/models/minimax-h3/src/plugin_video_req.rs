@@ -2050,16 +2050,21 @@ impl MinimaxH3PreparedRequest {
             }
             Self::Upscale(r) => {
                 let (comp_h, comp_w, _kept_h) = r.resolution.canonical_16_9();
-                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES), r.step_rows())
+                let (rows, latents) = r.needs().unzip();
+                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES).with_beside_steps_bytes(latents.unwrap_or(0)), rows)
             }
             Self::Orbit(r) => (
                 DenoiseGeometry::video(r.width, r.height, ORBIT_GENERATED_FRAMES),
                 r.step_rows(profile).ok(),
             ),
         };
-        // An upscale computes its windows one by one, an orbit always has the same length, and 5 s is the shortest video.
-        let length_counts = matches!(self, Self::Standard(r)
-            if r.num_frames > H3_MIN_FRAMES || r.references.iter().any(|reference| matches!(reference.kind, RefKind::Video)));
+        // 5 s is the shortest video, and an orbit always has the same length. An upscale computes its windows one by one, some
+        // 47 KB for each of their rows, but enlarges the latents of all frames before that.
+        let length_counts = match self {
+            Self::Standard(r) => r.num_frames > H3_MIN_FRAMES || r.references.iter().any(|reference| matches!(reference.kind, RefKind::Video)),
+            Self::Upscale(_) => rows.is_some_and(|(_, most)| geometry.beside_steps_bytes > most as u64 * (47 << 10)),
+            Self::Orbit(_) => false,
+        };
         let geometry = geometry.with_length_counts(length_counts);
         // An upscale by windows computes each step by itself, and then none is late.
         let sol_steps = match self {
@@ -2234,10 +2239,19 @@ mod tests {
             panic!("expected an upscale");
         };
         (upscale.video, upscale.resolution) = (MediaSource::Staged(clip), UpscaleResolution::R768p);
-        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale.clone()).denoise_geometry(None);
         let window = 17 * clip_rows as u32;
         assert_eq!(geometry.sequence_tokens, Some((window, window)));
         assert!(!geometry.length_counts, "a shorter video has the same windows");
+        // To more than 768p its latents are upscaled before that, all 17 at once.
+        assert_eq!(geometry.beside_steps_bytes, 0);
+        upscale.resolution = UpscaleResolution::R1440p;
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale.clone()).denoise_geometry(None);
+        assert!(geometry.beside_steps_bytes > 0 && !geometry.length_counts, "{geometry:?}");
+        // Those of 15 s need more than any window, and a shorter video has fewer.
+        upscale.video = MediaSource::Staged(dir.path().join("take-362.mp4"));
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
+        assert!(geometry.beside_steps_bytes > 5 << 30 && geometry.length_counts, "{geometry:?}");
         // 5 s is the shortest video, so only its clip can be shorter.
         let shorter = |req: &MinimaxH3Request| MinimaxH3PreparedRequest::Standard(Box::new(req.clone())).denoise_geometry(None).length_counts;
         assert!(!shorter(&plain) && shorter(&with_clip));

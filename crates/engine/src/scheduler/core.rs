@@ -297,6 +297,10 @@ impl Core {
     pub fn is_job_paused(&self, job_id: JobId) -> bool {
         self.paused.contains_key(&job_id)
     }
+    /// It's paused and has no GPU to go on with. A gang that changes its size has the new one's already.
+    pub(super) fn paused_without_gpus(&self, job_id: JobId) -> bool {
+        self.paused.contains_key(&job_id) && self.waiting_comm_key(job_id).is_none()
+    }
     pub fn is_job_yielding(&self, job_id: JobId) -> bool {
         self.running.get(&job_id).is_some_and(|run| {
             run.gang_gpus.iter().any(|g| {
@@ -3126,7 +3130,7 @@ mod tests {
                 total_steps: 20,
             },
         );
-        assert!(c.is_job_paused(JobId(1)));
+        assert!(c.is_job_paused(JobId(1)) && c.paused_without_gpus(JobId(1)));
         assert_eq!(dispatched(&pcmds), vec![JobId(2)]);
 
         // Job 2 finishes -> Job 1 resumes seamlessly from its state with a strictly newer `attempt_id`!
@@ -3203,6 +3207,7 @@ mod tests {
         // Interactive mints comm [2, 3] first; Normal [0, 1] queues behind serialized comm init!
         let m_high: Vec<_> = pcmds.iter().filter(|x| matches!(x, Command::MintNcclUniqueId { .. })).cloned().collect();
         assert_eq!(m_high.len(), 1);
+        assert!(c.is_job_paused(JobId(1)) && !c.paused_without_gpus(JobId(1)), "it goes on with fewer GPUs, and isn't said to be paused");
         let (_, _, after_high_comm) = finish_comm(&mut c, 26, &m_high);
         assert!(after_high_comm.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(2), gang_gpus, .. } if *gang_gpus == vec![gpu(2), gpu(3)])));
         let m_reg2: Vec<_> = after_high_comm.iter().filter(|x| matches!(x, Command::MintNcclUniqueId { .. })).cloned().collect();

@@ -13,6 +13,7 @@ use crate::exec::graph::{
 };
 use crate::exec::kernels::ggml_kernel;
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
+use crate::exec::schedule_opt::act_quant_layout;
 use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
 
 const BF16: &[DType] = &[DType::Bf16];
@@ -173,12 +174,21 @@ pub(crate) fn bind_cuda_plan_with_ulysses(
             kernel_id,
             &ins,
             &outs,
-            workspace_slice.is_some(),
+            workspace_slice.is_some() || in_quant_act_scratch(node, kernel_id, &ins, plan.quant_act_scratch_bytes),
             prepared_rank,
         )
         .map_err(|detail| refuse(node.name.clone(), detail))?;
     }
     Ok(())
+}
+
+/// Whether a plan's `QuantActScratch` of `bytes` holds the quantized input of `node`.
+fn in_quant_act_scratch(node: &OpNode, kernel_id: &str, inputs: &[&TensorDesc], bytes: u64) -> bool {
+    let (OpKind::Linear { in_features, .. }, "gemm_int8_mma" | "gemm_fp8_tma") = (&node.op, kernel_id) else {
+        return false;
+    };
+    let rows = inputs.first().and_then(|x| x.numel().ok()).map_or(0, |numel| numel / (*in_features).max(1));
+    act_quant_layout(rows, *in_features).is_some_and(|(_, need)| need <= bytes)
 }
 
 /// Strict compound-op parameter broadcast classification (`A16`, `review-5400-ulysses-kernels.md` S5):
@@ -445,10 +455,11 @@ fn check_quant_weight(
             format!("{kernel_id} requires n a multiple of 8, got {n}")
         })?;
     }
-    let expected = enc.device_bytes(&[n, k]);
+    let in_all = w.rows_in_all(n);
+    let expected = enc.device_bytes(&[in_all, k]);
     ensure(expected == Some(w.bytes), || {
         format!(
-            "weight '{}' declares {} B; {enc} [{n}, {k}] with its scales needs {expected:?} B",
+            "weight '{}' declares {} B; {enc} [{in_all}, {k}] with its scales needs {expected:?} B",
             w.key, w.bytes
         )
     })?;
@@ -757,9 +768,9 @@ fn check_operands(
                     *in_features,
                     has_workspace,
                 )?,
-                None => check_weight(weight, x.dtype, in_features * out_features)?,
+                None => check_weight(weight, x.dtype, in_features * weight.rows_in_all(*out_features))?,
             }
-            check_weights(&[bias.as_ref()], x.dtype, *out_features)
+            check_weights(&[bias.as_ref()], x.dtype, weight.rows_in_all(*out_features))
         }
         OpKind::SwiGluLinear {
             in_features,

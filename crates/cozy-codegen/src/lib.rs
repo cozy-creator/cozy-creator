@@ -254,7 +254,8 @@ mod tests {
             "Python output must not put floats inside typing.Literal"
         );
         assert!(!py.contains("seedvr/upscale"));
-        assert!(!py.contains("stays"));
+        // The key requests had once (`stays`), not the word in a summary.
+        assert!(!py.contains("\"stays\"") && !py.contains("stays:"));
 
         let rs = &first[2].content;
         assert!(rs.starts_with(

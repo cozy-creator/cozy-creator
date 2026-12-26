@@ -101,11 +101,13 @@ pub use crate::llm_worker::{
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
-    ResolvedBaseCanvas, active_primary_edit_frame, apply_primary_edit_frame_rgb,
-    author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
-    prepare_conditioned_edit_frame_rgb_with_fill, prepare_conditioned_edit_frame_rgba,
-    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgb_as_rgba8,
-    preserve_outpaint_rgba8,
+    ResolvedBaseCanvas, active_primary_edit_frame, apply_in_place_edit_snapback_rgb8,
+    apply_in_place_edit_snapback_rgba8, apply_primary_edit_frame_rgb, author_edit_frame,
+    load_full_res_edit_snapback_source, patch_token_count,
+    prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
+    prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
+    preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
+    should_apply_in_place_edit_snapback,
 };
 pub use crate::media::{
     MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,

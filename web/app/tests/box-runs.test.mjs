@@ -60,3 +60,23 @@ it("says nothing of a machine before the run is read, canceling it too", async (
   const said = (canceling) => { const { machine, state } = faceOf({ view: store.get("hero"), canceling, boxOf: () => undefined }); return [machine, state] }
   assert.deepEqual([said(false), said(true)], [["", ""], ["", "Canceling…"]])
 })
+
+it("says a pause as soon as its dot does, and holds back only what flashes by (cl-1707)", async () => {
+  const { viewState } = await vite.ssrLoadModule("/src/canvas/StateDot.tsx")
+  const { store, read } = page(() => new Promise(() => {}))
+  await read(5)
+  const said = (at, stage, completed = 0, total = 0) => {
+    const run = { number: 5, project_id: "p", status: "in_progress", machine: "local", progress: { stage, completed, total, bytes_done: 0, bytes_total: 0, at_ms: at } }
+    const hero = store.get("hero"), view = { ...hero, asset: { ...hero.asset, standing: "making" }, run }
+    const { state, count } = faceOf({ view, run, canceling: false, boxOf: () => undefined, slot: "pause" }, at)
+    return [viewState(view), [state, count].filter(Boolean).join(" ")]
+  }
+  // As one ran on an RTX 4090, in ms.
+  said(0, "denoising", 3, 8)
+  assert.deepEqual(said(8000, "denoising", 4, 8), ["running", "Denoising, step 4 of 8"])
+  assert.deepEqual(said(8150, "paused", 4, 8), ["paused", "Paused, step 4 of 8"])
+  assert.deepEqual(said(12360, "denoising", 4, 8), ["running", "Denoising, step 4 of 8"])
+  const loading = "loading minimax-h3 + 2 models (61.3GB) on GPU 0"
+  assert.equal(said(13000, loading)[1], "Denoising, step 4 of 8")
+  assert.match(said(13450, loading)[1], /^Loading/)
+})

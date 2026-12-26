@@ -79,7 +79,8 @@ struct State {
     /// The checksum of this process's last save, and of the one that it was written behind.
     own: [u32; 2],
     before: [u32; 2],
-    /// Where the last save of another process ends.
+    /// Where this process's last save began, and where the last one of another process ends.
+    began: u64,
     others: u64,
     head: [u8; PAGE_HEADER as usize],
     /// A flush failed: what is behind `sure` may be lost, though the next one succeeds. And also what is behind the last save, up to
@@ -149,9 +150,12 @@ impl State {
         }
     }
 
-    /// Whether the last save that counts is this process's, or the one behind which its last write began.
+    /// Whether the last save that counts is this process's, or the one behind which its last write began. So is an `index` that is older
+    /// than that write: it was looked at as that one began.
     fn wrote(&self, index: &Index) -> bool {
-        index.pages == 0 || [self.own, self.before].contains(&index.sum)
+        index.end() <= self.began
+            || index.pages == 0
+            || [self.own, self.before].contains(&index.sum)
     }
 
     fn reach(&mut self, end: u64) {
@@ -270,7 +274,7 @@ impl Log {
             if !state.wrote(&index) {
                 state.others = at;
             }
-            state.before = index.sum;
+            (state.before, state.began) = (index.sum, at);
             if state.doubt || state.behind || state.refused.is_some() {
                 drop(state);
                 return self.again(&index, true);

@@ -110,7 +110,7 @@ impl Timeline {
 }
 
 mod windows;
-pub use windows::{Kind, Plan, Window};
+pub use windows::{Goes, Kind, Plan, Window};
 
 #[cfg(feature = "ffmpeg")]
 mod media;

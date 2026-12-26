@@ -78,6 +78,7 @@ ModelTarget: TypeAlias = Literal[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/divide",
     "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
@@ -124,6 +125,7 @@ ORBIT_ORBIT: Final[Literal["orbit/orbit"]] = "orbit/orbit"
 P_H3_IMAGE_GENERATE: Final[Literal["p-h3-image/generate"]] = "p-h3-image/generate"
 P_H3_IMAGE_QUANTIZE: Final[Literal["p-h3-image/quantize"]] = "p-h3-image/quantize"
 P_H3_IMAGE_UPSCALE: Final[Literal["p-h3-image/upscale"]] = "p-h3-image/upscale"
+PROMPT_ENHANCER_DIVIDE: Final[Literal["prompt-enhancer/divide"]] = "prompt-enhancer/divide"
 PROMPT_ENHANCER_ENHANCE: Final[Literal["prompt-enhancer/enhance"]] = "prompt-enhancer/enhance"
 QWEN_IMAGE_2_GENERATE: Final[Literal["qwen-image-2/generate"]] = "qwen-image-2/generate"
 QWEN_IMAGE_2_GENERATE_TURBO: Final[Literal["qwen-image-2/generate_turbo"]] = "qwen-image-2/generate_turbo"
@@ -170,6 +172,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     P_H3_IMAGE_GENERATE,
     P_H3_IMAGE_QUANTIZE,
     P_H3_IMAGE_UPSCALE,
+    PROMPT_ENHANCER_DIVIDE,
     PROMPT_ENHANCER_ENHANCE,
     QWEN_IMAGE_2_GENERATE,
     QWEN_IMAGE_2_GENERATE_TURBO,
@@ -446,6 +449,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("ph3-image",),
+    },
+    PROMPT_ENHANCER_DIVIDE: {
+        "target": PROMPT_ENHANCER_DIVIDE,
+        "package": "prompt-enhancer",
+        "function": "divide",
+        "title": "Prompt Enhancer",
+        "summary": "Divide the description of one continuous shot into the segments a video model makes one after another: what stays the same in all of them, and for each what happens and how it ends. The caller says how many there are and how long, by what its model makes in one go.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": (),
     },
     PROMPT_ENHANCER_ENHANCE: {
         "target": PROMPT_ENHANCER_ENHANCE,
@@ -1051,6 +1065,20 @@ class PH3ImageUpscaleRequest(TypedDict, total=False):
     megapixels: float
     denoise: float
     seed: int | None
+
+
+class PromptEnhancerDivideSegmentsItem(TypedDict, total=False):
+    start_s: float
+    end_s: float
+
+
+class PromptEnhancerDivideRequest(TypedDict, total=False):
+    """Request payload for `prompt-enhancer/divide`: Divide the description of one continuous shot into the segments a video model makes one after another: what stays the same in all of them, and for each what happens and how it ends. The caller says how many there are and how long, by what its model makes in one go."""
+
+    prompt: str
+    segments: Sequence[PromptEnhancerDivideSegmentsItem]
+    pictures: Sequence[str]
+    checkpoint: str | None
 
 
 class PromptEnhancerEnhanceMediaItem(TypedDict, total=False):
@@ -2353,6 +2381,39 @@ class PromptEnhancerModels:
     def __init__(self, client: CozyClient) -> None:
         self._client = client
 
+    def divide(
+        self,
+        request: PromptEnhancerDivideRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `prompt-enhancer/divide`."""
+        return self._client.run(
+            PROMPT_ENHANCER_DIVIDE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
     def enhance(
         self,
         request: PromptEnhancerEnhanceRequest,
@@ -3189,10 +3250,13 @@ __all__: list[str] = [
     "PH3ImageModels",
     "PH3ImageQuantizeRequest",
     "PH3ImageUpscaleRequest",
+    "PROMPT_ENHANCER_DIVIDE",
     "PROMPT_ENHANCER_ENHANCE",
     "P_H3_IMAGE_GENERATE",
     "P_H3_IMAGE_QUANTIZE",
     "P_H3_IMAGE_UPSCALE",
+    "PromptEnhancerDivideRequest",
+    "PromptEnhancerDivideSegmentsItem",
     "PromptEnhancerEnhanceMediaItem",
     "PromptEnhancerEnhanceRequest",
     "PromptEnhancerModels",

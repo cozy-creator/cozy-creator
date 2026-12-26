@@ -372,6 +372,7 @@ pub(crate) fn waits_of(waits: &BTreeMap<String, crate::activity::Waiting>, left:
         models: waits.keys().cloned().collect(),
         left,
         installs: vec![],
+        paused: false,
     })
 }
 

@@ -81,20 +81,22 @@ pub use aspect::{
 pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, PreparedEditFrame,
-    aspect_ratio_mismatches, build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8,
-    crop_edit_frame_overlap_rgba8, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed,
-    overlap_patches, patch_places, prepare_edit_frame, prepare_edit_frame_rgba8,
+    UnpaddedOverlapPlacement, aspect_ratio_mismatches, build_latent_keep_weights_f32,
+    crop_edit_frame_overlap_rgb8, crop_edit_frame_overlap_rgba8, crop_unpadded_overlap_rgb8,
+    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, overlap_patches, patch_places,
+    plan_unpadded_overlap_placement, prepare_edit_frame, prepare_edit_frame_rgba8,
     prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
-    prepare_edit_frame_with_options, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
-    settle_pure_outpaint,
+    prepare_edit_frame_with_options, prepare_unpadded_overlap_rgba8, resize_unpadded_overlap_rgb8,
+    resolve_effective_edit_frame, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 pub use edit_preserve::{
-    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
-    KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
-    KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
-    Kept, SourceImage, blend_outpaint_mask_rgb8, is_transparent, keep_unchanged,
-    keep_unchanged_with_config, paste_original_rgba8, preserve_unchanged_rgb8,
-    preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
+    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_FEATHER_FRACTION,
+    KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE,
+    KEEP_MEASURE_SIDE, KEEP_MIN_STILL, KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E,
+    KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
+    is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
+    preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
+    snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,
@@ -173,7 +175,8 @@ pub use tiling::{
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
+    stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{

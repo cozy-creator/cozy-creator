@@ -1049,6 +1049,24 @@ impl InputFieldSpec {
     };
 }
 
+/// How a function goes on from its own take, so that several goes make a take of any length (`cl-1580`). Without it, a take
+/// is as long as one go makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoesOnSpec {
+    /// The field that says how long, in seconds. Its bounds are what one go makes.
+    pub length: &'static str,
+    /// The field that takes the take a go goes on from.
+    pub pickup: &'static str,
+    pub fps: u32,
+    /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
+    pub every: u32,
+    pub offset: u32,
+    pub least: u32,
+    pub most: u32,
+    /// The frames carried in from the go before.
+    pub carries: u32,
+}
+
 /// Static descriptor for one callable entrypoint exposed by a model plugin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EntrypointSpec {
@@ -1096,6 +1114,8 @@ pub struct EntrypointSpec {
     pub ephemeral: bool,
     /// Optional explicit declaration of whether this entrypoint supports instruction-based `<edit:...>` editing.
     pub supports_edit: Option<bool>,
+    /// How it makes a take longer than one go.
+    pub goes_on: Option<GoesOnSpec>,
 }
 
 impl EntrypointSpec {
@@ -1224,6 +1244,12 @@ impl EntrypointSpec {
         self
     }
 
+    /// Declare that it goes on from its own take.
+    pub const fn with_goes_on(mut self, goes_on: GoesOnSpec) -> Self {
+        self.goes_on = Some(goes_on);
+        self
+    }
+
     /// Attach composed child calls.
     pub const fn with_calls(mut self, calls: &'static [CallSpec]) -> Self {
         self.calls = calls;
@@ -1309,6 +1335,7 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
         no_enhance: false,
         ephemeral: false,
         supports_edit: None,
+        goes_on: None,
     }
 }
 
@@ -1559,6 +1586,13 @@ impl ModelSpec {
         }
         if let Some(supports_edit) = ep.supports_edit {
             func.insert("supports_edit".into(), Value::Bool(supports_edit));
+        }
+
+        if let Some(goes) = ep.goes_on {
+            func.insert("goes_on".into(), json!({
+                "length": goes.length, "pickup": goes.pickup, "fps": goes.fps, "every": goes.every,
+                "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries,
+            }));
         }
 
         let slots = ep.slots.unwrap_or(self.slots);

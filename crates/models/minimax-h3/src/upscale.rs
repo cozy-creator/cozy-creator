@@ -222,6 +222,12 @@ pub fn forward_latent_resizer_3d<'g>(
     ops.conv3d("conv_out", h, cfg.in_channels, [3, 3, 3], [1, 1, 1], [1, 1, 1])
 }
 
+/// What [`forward_latent_resizer_3d`] needs at once to make latents of this size, beside its weights: at its largest moment
+/// 5 values of all frames, and room for 2 more that cuDNN's convolution along the frames asks for (cr-619).
+pub(crate) fn latent_resizer_bytes(cfg: &LatentResizer3DConfig, frames: usize, (h, w): (usize, usize)) -> u64 {
+    (7 * 2 * cfg.channels * frames * h * w) as u64
+}
+
 /// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
 /// `int8.convrot` conv checkpoints such as `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) into the
 /// channels-first `[C_out, C_in, kT, kH, kW]` layout expected by `ops.conv3d`.
@@ -841,6 +847,69 @@ impl Upscale2kPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 5 s to 1440p and on to 2160p. On an RTX 4090 the session asked for 3,644 and 8,288 MiB (cr-619).
+    #[test]
+    fn the_upscaler_needs_what_admission_counts() {
+        use strassen::author::MemoryWeightResolver;
+        use strassen::exec::WeightEncoding;
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        let cfg = LatentResizer3DConfig::canonical();
+        let (c, embed) = (cfg.channels, cfg.embed_dim);
+        let mut r = MemoryWeightResolver::new();
+        let mut weight = |key: String, shape: Vec<usize>, encoding| {
+            r.insert_shaped("model", format!("{key}.bias"), vec![shape[0]], encoding).unwrap();
+            r.insert_shaped("model", format!("{key}.weight"), shape, encoding).unwrap();
+        };
+        weight("embed.0".into(), vec![embed, 1], WeightEncoding::Bf16);
+        weight("embed.2".into(), vec![embed, embed], WeightEncoding::Bf16);
+        weight("conv_in".into(), vec![c, cfg.in_channels, 3, 3, 3], WeightEncoding::Bf16);
+        weight("norm_out".into(), vec![c], WeightEncoding::Bf16);
+        weight("conv_out".into(), vec![cfg.in_channels, c, 3, 3, 3], WeightEncoding::Bf16);
+        for (half, count) in [("in_blocks", cfg.in_blocks), ("out_blocks", cfg.out_blocks)] {
+            let mut at = 0;
+            for block in 0..count {
+                for (name, shape) in [
+                    ("in_layers.0", vec![c]),
+                    ("in_layers.2", vec![c, c, 3, 3, 3]),
+                    ("emb_layers.1", vec![2 * c, embed]),
+                    ("out_norm", vec![c]),
+                    ("out_layers.2", vec![c, c, 3, 3, 3]),
+                ] {
+                    weight(format!("{half}.{at}.{name}"), shape, WeightEncoding::Bf16);
+                }
+                at += 1;
+                if block % cfg.temporal_every == 0 {
+                    weight(format!("{half}.{at}.norm"), vec![c], WeightEncoding::Bf16);
+                    weight(format!("{half}.{at}.dwconv"), vec![c, 1, cfg.temporal_kernel], WeightEncoding::F32);
+                    weight(format!("{half}.{at}.pwconv"), vec![c, c, 1, 1, 1], WeightEncoding::Bf16);
+                    at += 1;
+                }
+            }
+        }
+        let passes = upscale_passes(UpscaleResolution::R2160p, (768, 1344)).unwrap();
+        assert_eq!(passes, [(90, 160), (136, 240)]);
+        let mut from = (48, 84);
+        for to in passes {
+            let inputs = [
+                ("x", TensorDesc::contiguous(vec![1, cfg.in_channels, 37, from.0, from.1], DType::Bf16)),
+                ("scale", TensorDesc::contiguous(vec![1, 1], DType::Bf16)),
+            ];
+            let graph = Ops::record_multi(&inputs, &r, |ops, xs| Ok(vec![forward_latent_resizer_3d(ops, &cfg, xs[0], xs[1], to)?])).unwrap();
+            let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+            // cuDNN asked for 1,054 and 2,372 MiB there: as much as the convolution along the frames makes in F32.
+            let room_of_its_own = |node: &strassen::exec::graph::OpNode, _: &_| {
+                let made = graph.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
+                Ok(if matches!(node.op, strassen::exec::graph::OpKind::Conv1d { .. }) { made } else { 1 << 20 })
+            };
+            let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm89, &budget, room_of_its_own).unwrap();
+            let (planned, counted) = (ladder.primary().unwrap().arena.total_arena_bytes, latent_resizer_bytes(&cfg, 37, to));
+            eprintln!("to {to:?}: {} MiB planned, {} counted", planned >> 20, counted >> 20);
+            assert!(planned.abs_diff(counted) < 64 << 20, "{planned} for {counted}");
+            from = to;
+        }
+    }
 
     #[test]
     fn permute_5d_conv3d_cl_to_cf_matches_channels_first_indexing() {

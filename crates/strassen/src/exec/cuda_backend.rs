@@ -732,6 +732,13 @@ pub struct LiveBackendStats {
     pub host_ram_restored_bytes_total: u64,
 }
 
+impl LiveBackendStats {
+    /// Bytes of weights copied to the device so far, to stay or for one run.
+    pub(crate) fn weights_copied(&self) -> u64 {
+        self.pinned_bytes_uploaded_total.saturating_add(self.streamed_bytes_h2d_total)
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl LiveBackendStats {
     /// Counts what a load queued, and says which way it went.
@@ -1897,7 +1904,8 @@ impl LiveExecBackend {
     }
 
     /// Whether the weights that steps from `step` on have read stay where they are when another, which reads `needed`,
-    /// takes `bytes` beside them. `prepare` lets those go first that were unread longest.
+    /// takes `bytes` beside them. `prepare` lets the others go first if `step` is a draft head's target's
+    /// ([`Self::set_target_step`]).
     pub(crate) fn weights_stay_beside(&self, bytes: u64, step: u64, needed: &BTreeSet<WeightKey>) -> bool {
         let lacking = self.beyond_limit(bytes);
         if !self.retain_pinned_within_budget || lacking == 0 {
@@ -1908,6 +1916,15 @@ impl LiveExecBackend {
             return lacking <= state.pinned.unread_since(step, needed);
         }
         lacking <= self.cpu_pinned.unread_since(step, needed)
+    }
+
+    /// Says which step was the last of the model that a draft head writes for, if there is one: what it read leaves last.
+    pub(crate) fn set_target_step(&mut self, step: Option<u64>) {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &mut self.cuda_state {
+            state.pinned.set_target_step(step);
+        }
+        self.cpu_pinned.set_target_step(step);
     }
 
     /// The last step prepared.
@@ -2118,7 +2135,7 @@ impl LiveExecBackend {
 
     /// Live state in host memory would cross the bus at every step. So as long as the GPU has no `len` bytes for what
     /// `make` does, others leave first: idle tensors, then the working memory and the graphs that the next step makes
-    /// again, then weights, unread longest first, and last what other running requests keep. `in_use` stays.
+    /// again, then weights, those needed last first, and last what other running requests keep. `in_use` stays.
     fn making_room<T>(
         &mut self,
         len: u64,
@@ -2160,7 +2177,7 @@ impl LiveExecBackend {
         }
     }
 
-    /// Weights leave, unread longest first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
+    /// Weights leave, those needed last first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
     fn idle_weights_leave(&mut self, bytes: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_ref() {
@@ -7595,24 +7612,6 @@ impl LiveExecBackend {
             &input_slices[0].1,
             &node.name,
         )?;
-        let shift_ptr = if has_shift {
-            resolve_cuda_input_ptr(
-                state,
-                arena,
-                input_slices[1].0,
-                &input_slices[1].1,
-                &node.name,
-            )?
-        } else {
-            0
-        };
-        let scale_ptr = resolve_cuda_input_ptr(
-            state,
-            arena,
-            input_slices[scale_idx].0,
-            &input_slices[scale_idx].1,
-            &node.name,
-        )?;
         let (scales_at, need) = act_quant_layout(rows, dim).ok_or_else(|| ExecError::Backend {
             context: node.name.clone(),
             detail: "fused_modulate_int8_quant size overflow".to_owned(),
@@ -7715,10 +7714,14 @@ impl LiveExecBackend {
                 row_off += sc_seg.rows;
             }
         } else {
+            let whole = |at: usize| {
+                let (val, slice) = &input_slices[at];
+                resolve_cuda_input_ptr(state, arena, *val, slice, &node.name)
+            };
             let prologue = CozyInt8Prologue {
-                scale: scale_ptr as *const std::ffi::c_void,
+                scale: whole(scale_idx)? as *const std::ffi::c_void,
                 shift: if has_shift {
-                    shift_ptr as *const std::ffi::c_void
+                    whole(1)? as *const std::ffi::c_void
                 } else {
                     std::ptr::null()
                 },
@@ -9056,6 +9059,10 @@ fn resolve_cpu_weight_slice<'a>(
     weight: &WeightRef,
     weight_slot: Option<SlotRef>,
 ) -> Result<&'a [u8], ExecError> {
+    let first = weight.first_byte().ok_or_else(|| ExecError::Backend {
+        context: format!("weight '{}'", weight.key),
+        detail: format!("{} can't be read in part here", weight.encoding),
+    })? as usize;
     let key = weight.scoped_cache_key();
     if let Some(slot_ref) = weight_slot {
         let slot = staged
@@ -9074,14 +9081,14 @@ fn resolve_cpu_weight_slice<'a>(
             });
         }
         if let Some(&(off, len)) = slot.offsets.get(&key) {
-            return Ok(&slot.storage[off..off + len]);
+            return Ok(&slot.storage[off + first..off + len]);
         }
         // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
         // `pinned`; explicitly staged weights are never double-registered as pinned (`#5342`).
     }
     pinned
         .get(&key)
-        .map(Vec::as_slice)
+        .and_then(|bytes| bytes.get(first..))
         .ok_or_else(|| ExecError::MissingWeight {
             slot: weight.slot.clone(),
             key: weight.key.clone(),
@@ -9095,6 +9102,8 @@ fn resolve_cuda_weight_ptr(
     weight_slot: Option<SlotRef>,
 ) -> Result<CuDevicePtr, ExecError> {
     let key = weight.scoped_cache_key();
+    // `dispatch_cuda_quant_linear` finds the rows of a weight with scales, and those.
+    let rows_at = weight.first_byte().unwrap_or(0);
     if let Some(slot_ref) = weight_slot {
         let slot = state
             .staged
@@ -9116,6 +9125,7 @@ fn resolve_cuda_weight_ptr(
             return slot
                 .buf
                 .ptr_at(off)
+                .map(|ptr| ptr + rows_at)
                 .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
         }
         // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
@@ -9124,7 +9134,7 @@ fn resolve_cuda_weight_ptr(
     state
         .pinned
         .get(&key)
-        .map(PinnedWeightBuf::ptr)
+        .map(|weight| weight.ptr() + rows_at)
         .ok_or_else(|| ExecError::MissingWeight {
             slot: weight.slot.clone(),
             key: weight.key.clone(),
@@ -12539,7 +12549,7 @@ impl LiveExecBackend {
             }
         }
 
-        // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, unread longest first;
+        // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, those needed last first;
         //    without cross-plan retention all of them do (#5331).
         let victims = match retains {
             true => state.pinned.idle_victims(lacking, |key| required_pinned.contains_key(key)),
@@ -20572,37 +20582,41 @@ impl LiveExecBackend {
                     (iq_dst, ik_dst)
                 };
 
-                let (d_kv_pos_ptr, active_n_pools) = if *has_scatter_pos {
-                    (in_ptr(7)?, max_pools)
-                } else {
-                    let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
-                        let val_id = input_slices[idx].0;
-                        if let Ok(guard) = state.cached_i64_scalars.lock()
-                            && let Some(&cached) = guard.get(&val_id)
-                        {
-                            return usize::try_from(cached).map_err(|_| ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: format!("qsa_index_blocks negative scalar {cached}"),
-                            });
-                        }
-                        let mut raw = [0u8; 8];
-                        arena
-                            .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 8, e))?;
-                        let v = i64::from_le_bytes(raw);
-                        if let Ok(mut guard) = state.cached_i64_scalars.lock() {
-                            guard.insert(val_id, v);
-                        }
-                        usize::try_from(v).map_err(|_| ExecError::Backend {
+                let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
+                    let val_id = input_slices[idx].0;
+                    if let Ok(guard) = state.cached_i64_scalars.lock()
+                        && let Some(&cached) = guard.get(&val_id)
+                    {
+                        return usize::try_from(cached).map_err(|_| ExecError::Backend {
                             context: node.name.clone(),
-                            detail: format!("qsa_index_blocks negative scalar {v}"),
-                        })
-                    };
-                    let (prefix_len, valid_q_len) = if *has_cache {
-                        (read_i64_scalar(3)?.min(kv_cap), read_i64_scalar(4)?.min(seq_q))
-                    } else {
-                        (0usize, read_i64_scalar(3)?.min(seq_q))
-                    };
+                            detail: format!("qsa_index_blocks negative scalar {cached}"),
+                        });
+                    }
+                    let mut raw = [0u8; 8];
+                    arena
+                        .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                    let v = i64::from_le_bytes(raw);
+                    if let Ok(mut guard) = state.cached_i64_scalars.lock() {
+                        guard.insert(val_id, v);
+                    }
+                    usize::try_from(v).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("qsa_index_blocks negative scalar {v}"),
+                    })
+                };
+                // A step short enough to be captured is replayed while its text grows, so it scores the whole room.
+                let (prefix_len, valid_q_len) = if *has_scatter_pos && seq_q <= 8 {
+                    (kv_cap, 0)
+                } else if *has_cache {
+                    (read_i64_scalar(3)?.min(kv_cap), read_i64_scalar(4)?.min(seq_q))
+                } else {
+                    (0, read_i64_scalar(3)?.min(seq_q))
+                };
+                let active_n_pools = ((prefix_len + valid_q_len) / (*kpool)).clamp(1, max_pools);
+                let d_kv_pos_ptr = if *has_scatter_pos {
+                    in_ptr(7)?
+                } else {
                     let (dpos_off, dpos_ptr) = bump_off(seq_q * 4);
                     let mut pos_bytes = Vec::with_capacity(seq_q * 4);
                     for t in 0..seq_q {
@@ -20616,8 +20630,7 @@ impl LiveExecBackend {
                     arena
                         .upload_at_sync(ws.offset as usize + dpos_off, &pos_bytes, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    let np = ((prefix_len + valid_q_len) / (*kpool)).max(1).min(max_pools);
-                    (dpos_ptr, np)
+                    dpos_ptr
                 };
 
                 let (kc_ptr, pk_ptr) = if *has_cache {
@@ -23295,14 +23308,20 @@ fn dispatch_cuda_quant_linear(
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
     let fail = |detail: String| Error::Config(format!("{kernel_id} '{}': {detail}", weight.key));
+    let in_all = weight.rows_in_all(n);
     let layout = weight
         .encoding
-        .quant_layout(&[n, k])
-        .ok_or_else(|| fail(format!("{} has no [{n}, {k}] layout", weight.encoding)))?;
+        .quant_layout(&[in_all, k])
+        .ok_or_else(|| fail(format!("{} has no [{in_all}, {k}] layout", weight.encoding)))?;
+    let first = weight.rows.map_or(0, |rows| rows.start);
+    if first > 0 && !matches!(weight.encoding, WeightEncoding::Int8 | WeightEncoding::Fp8) {
+        return Err(fail(format!("{} can't be read from row {first}", weight.encoding)));
+    }
     let part = |role: &str| {
+        let row = if role == "weight" { k } else { 4 };
         layout
             .offset(role)
-            .map(|off| w_base + off)
+            .map(|off| w_base + off + (first * row) as u64)
             .ok_or_else(|| fail(format!("{} has no '{role}' part", weight.encoding)))
     };
     if dtype != DType::Bf16 {
@@ -32429,6 +32448,96 @@ mod cr444_runtime_safety_tests {
         }
     }
 
+    /// On the card, a piece of a prompt, which scores only what has been read, picks the same pools as steps of 8 tokens,
+    /// which score the whole room.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_piece_of_a_prompt_picks_the_same_pools_as_short_steps() {
+        const HEADS: usize = 4;
+        const DIM: usize = 128;
+        const KPOOL: usize = 4;
+        const TOP: usize = 512;
+        const PIECE: usize = 520;
+        const ROOM: usize = 32_768;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_piece_of_a_prompt_picks_the_same_pools_as_short_steps: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut seed = 1_u32;
+        let mut noise = |n: usize| -> Vec<f32> {
+            std::iter::repeat_with(|| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .take(n)
+            .collect()
+        };
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.insert_f32("model", "k_norm.weight", [DIM], &[1.0; DIM]).unwrap();
+        let record = |rows: usize| {
+            let f32_rows = |shape: Vec<usize>| TensorDesc::contiguous(shape, DType::F32);
+            let inputs = [
+                ("iq", f32_rows(vec![1, rows, HEADS, DIM])),
+                ("ik", f32_rows(vec![rows, DIM])),
+                ("pos", TensorDesc::contiguous(vec![rows], DType::I32)),
+                ("prefix", TensorDesc::contiguous(vec![], DType::I64)),
+                ("valid", TensorDesc::contiguous(vec![], DType::I64)),
+                ("key_cache", f32_rows(vec![ROOM, DIM])),
+                ("pool_keys", f32_rows(vec![ROOM / KPOOL, DIM])),
+            ];
+            Net::record(&inputs, store.as_ref(), |net, x| {
+                let (norm, mrope) = ("k_norm.weight", [0; 4]);
+                let (blocks, _) = net.qsa_index_blocks(
+                    "qsa", x[0], x[1], x[2], Some(x[3]), x[4], Some(x[5]), Some(x[6]), Some(x[2]), norm, HEADS, DIM, KPOOL, TOP,
+                    0, false, 10_000.0, mrope, 1e-6, false, true,
+                )?;
+                Ok(blocks)
+            })
+            .unwrap()
+        };
+        let graphs = [PIECE, 8].map(|rows| (rows, record(rows)));
+        let (iq, pools) = (noise(PIECE * HEADS * DIM), noise(ROOM / KPOOL * DIM));
+        for read in [PIECE, 2_048, 2_052, 3_700, 30_001, ROOM] {
+            let start = read - PIECE;
+            // The piece's own tokens have empty keys, so the pools that a step completes are the same in both.
+            let mut pools = pools.clone();
+            pools[start / KPOOL * DIM..].fill(0.0);
+            let pools = f32s(&pools);
+            let [whole, short] = graphs.each_ref().map(|(rows, graph)| {
+                let mut gpu = LiveExecBackend::new(Arc::clone(&engine));
+                gpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                let ladder = compile_plan_for(graph, &gpu, &budget).unwrap();
+                let mut step = |iq: &[f32], at: usize| {
+                    let inputs = [
+                        f32s(iq),
+                        vec![0; rows * DIM * 4],
+                        (at..at + rows).flat_map(|p| (p as i32).to_le_bytes()).collect(),
+                        (at as i64).to_le_bytes().to_vec(),
+                        (*rows as i64).to_le_bytes().to_vec(),
+                        vec![0; ROOM * DIM * 4],
+                        pools.clone(),
+                    ];
+                    let inputs = graph.inputs.iter().copied().zip(inputs).collect();
+                    let got = execute_plan(graph, ladder.primary().unwrap(), &mut gpu, &inputs).unwrap();
+                    got.outputs[&graph.outputs[0]].clone()
+                };
+                iq.chunks(rows * HEADS * DIM).zip((start..read).step_by(*rows)).flat_map(|(iq, at)| step(iq, at)).collect::<Vec<u8>>()
+            });
+            let row = (TOP + 2) * 4;
+            let wrong = whole.chunks(row).zip(short.chunks(row)).position(|(a, b)| a != b);
+            assert_eq!((whole.len(), wrong), (PIECE * row, None), "{read} tokens read: the first token with other pools");
+        }
+    }
+
     /// On the card, a norm with a weight for each stream is off by one rounding at most, at any length, and in BF16 less
     /// than the three operations it stands for.
     #[cfg(feature = "cuda")]
@@ -32498,6 +32607,97 @@ mod cr444_runtime_safety_tests {
                 let (one, three) = (furthest(true), furthest(false));
                 eprintln!("{tokens} tokens of {STREAMS} x {dim}, {dtype}: off by at most {one:.2e}, as three operations {three:.2e}");
                 assert!(one <= most && (dtype == DType::F32 || one <= three));
+            }
+        }
+    }
+
+    /// Dense and Sol attention in 8 bits, and FlashAttention and cuDNN in 16, give a group of heads as they give it in the
+    /// whole, bit for bit, also from a captured graph (cr-619).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_group_of_heads_is_computed_as_in_the_whole() {
+        use crate::exec::graph::{AttentionParams, OperandQuantMask};
+        const HEADS: usize = 8;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_group_of_heads_is_computed_as_in_the_whole: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 8 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let random = |seed: u64| {
+            let z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        // Rows of one block of 64 share one of 24 directions, so that Sol has something to choose between.
+        let tensor = |seed: u64, rows: usize| -> Vec<u8> {
+            const ROW: usize = 1024;
+            (0..rows * ROW)
+                .flat_map(|at| {
+                    let (row, column) = ((at / ROW) as u64, (at % ROW) as u64);
+                    let direction = (row / 64).wrapping_mul(7) % 24;
+                    let shared = random((direction << 32) | column);
+                    f32_to_bf16_bits(shared + 0.5 * random((seed << 56) | at as u64)).to_le_bytes()
+                })
+                .collect()
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        let exact = PrecisionReq::exact_dense();
+        for (seq_q, seq_k) in [(8_192usize, 8_192usize), (9_000, 9_400), (41_000, 41_000)] {
+            let values = [tensor(1, seq_q), tensor(2, seq_k), tensor(3, seq_k)];
+            for (kernel, mask) in [
+                ("attention_int8_mma", AttentionMask::Dense),
+                ("block_sparse_attention_int8_mma", AttentionMask::sol_block_sparse(700, 1.0)),
+                ("flash_attention_bf16", AttentionMask::Dense),
+                ("cudnn_sdpa_bf16", AttentionMask::Dense),
+            ] {
+                let precision = if kernel.contains("int8") { exact.with_operand_quant(OperandQuantMask::INT8) } else { exact };
+                let (heads, head_dim) = if kernel.starts_with("cudnn") { (HEADS * 2, 64) } else { (HEADS, 128) };
+                let run = |groups: usize, capture: bool| {
+                    let rows = |n| TensorDesc::new(vec![1, n, heads, head_dim], DType::Bf16, Layout::Bshd);
+                    let of = heads / groups;
+                    let g = Net::record(&[("q", rows(seq_q)), ("k", rows(seq_k)), ("v", rows(seq_k))], store.as_ref(), |net, xs| {
+                        let (plain, net) = (net.with_precision(exact), net.with_precision(precision));
+                        let params = AttentionParams { heads: of, kv_heads: of, head_dim, mask, scale: None };
+                        if groups == 1 {
+                            return net.attention(xs[0], xs[1], xs[2], params);
+                        }
+                        let part = |x, group: usize| plain.slice(x, 2, group * of, of);
+                        let made: Result<Vec<_>, _> = (0..groups)
+                            .map(|group| net.attention(part(xs[0], group)?, part(xs[1], group)?, part(xs[2], group)?, params.clone()))
+                            .collect();
+                        plain.concat(&made?, 2)
+                    })
+                    .unwrap();
+                    let config = LiveBackendConfig { enable_cuda_graphs: capture, ..LiveBackendConfig::default() };
+                    let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
+                    backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                    let ladder = compile_plan_for(&g, &backend, &budget).unwrap();
+                    let plan = ladder.primary().unwrap();
+                    let by = plan.arena.kernel_choices.iter().filter(|choice| choice.kernel_id == kernel).count();
+                    assert_eq!(by, groups, "{kernel} in {:?}", plan.arena.kernel_choices);
+                    let inputs: BTreeMap<_, _> = g.inputs.iter().copied().zip(values.iter().cloned()).collect();
+                    let mut out = Vec::new();
+                    for _ in 0..if capture { 3 } else { 1 } {
+                        out = backend.execute_plan_with_graph_capture(&g, plan, &inputs).unwrap().outputs[&g.outputs[0]].clone();
+                    }
+                    if capture {
+                        let stats = backend.stats();
+                        assert_eq!((stats.cuda_graph_replays, stats.cuda_graph_fallbacks), (2, 0), "{kernel}, {groups} groups");
+                    }
+                    out
+                };
+                let whole = run(1, false);
+                for (groups, capture) in [(2, false), (4, false), (8, false), (8, true)] {
+                    assert!(run(groups, capture) == whole, "{kernel}: {groups} groups, {seq_q} queries over {seq_k} keys, captured {capture}");
+                }
             }
         }
     }

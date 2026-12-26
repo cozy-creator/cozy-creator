@@ -75,6 +75,7 @@ export type ModelTarget =
   | "p-h3-image/generate"
   | "p-h3-image/quantize"
   | "p-h3-image/upscale"
+  | "prompt-enhancer/divide"
   | "prompt-enhancer/enhance"
   | "qwen-image-2/generate"
   | "qwen-image-2/generate_turbo"
@@ -138,6 +139,7 @@ export const MODEL_TARGETS = {
     upscale: "p-h3-image/upscale",
   },
   prompt_enhancer: {
+    divide: "prompt-enhancer/divide",
     enhance: "prompt-enhancer/enhance",
   },
   qwen_image_2: {
@@ -428,6 +430,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["ph3-image"],
+  },
+  "prompt-enhancer/divide": {
+    target: "prompt-enhancer/divide",
+    package: "prompt-enhancer",
+    function: "divide",
+    title: "Prompt Enhancer",
+    summary: "Divide the description of one continuous shot into the segments a video model makes one after another: what stays the same in all of them, and for each what happens and how it ends. The caller says how many there are and how long, by what its model makes in one go.",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: [],
   },
   "prompt-enhancer/enhance": {
     target: "prompt-enhancer/enhance",
@@ -911,6 +924,18 @@ export interface PH3ImageUpscaleRequest {
   seed?: number | null;
 }
 
+/** Request payload for `prompt-enhancer/divide`: Divide the description of one continuous shot into the segments a video model makes one after another: what stays the same in all of them, and for each what happens and how it ends. The caller says how many there are and how long, by what its model makes in one go. */
+export interface PromptEnhancerDivideRequest {
+  /** The shot in the person's own words. Names in angle brackets are kept. */
+  prompt: string;
+  /** The segments in order, without gaps (`{ start_s, end_s }`). */
+  segments: Array<{ start_s: number; end_s: number }>;
+  /** The names in the prompt that the video model is shown in a picture: they're only named, never described. */
+  pictures?: string[];
+  /** Optional checkpoint of the language model. */
+  checkpoint?: string | null;
+}
+
 /** Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation. */
 export interface PromptEnhancerEnhanceRequest {
   /** Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`). */
@@ -1281,6 +1306,7 @@ export interface ModelRequestMap {
   "p-h3-image/generate": PH3ImageGenerateRequest;
   "p-h3-image/quantize": PH3ImageQuantizeRequest;
   "p-h3-image/upscale": PH3ImageUpscaleRequest;
+  "prompt-enhancer/divide": PromptEnhancerDivideRequest;
   "prompt-enhancer/enhance": PromptEnhancerEnhanceRequest;
   "qwen-image-2/generate": QwenImage2GenerateRequest;
   "qwen-image-2/generate_turbo": QwenImage2GenerateTurboRequest;
@@ -1381,6 +1407,7 @@ export interface CozyModels {
     readonly upscale: <TJson = JsonValue>(input: PH3ImageUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly prompt_enhancer: {
+    readonly divide: <TJson = JsonValue>(input: PromptEnhancerDivideRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly enhance: <TJson = JsonValue>(input: PromptEnhancerEnhanceRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly qwen_image_2: {
@@ -1458,6 +1485,7 @@ export function createModels(client: CozyClient): CozyModels {
       upscale: <TJson = JsonValue>(input: PH3ImageUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("p-h3-image/upscale", { ...options, input: toRawInput(input) }),
     },
     prompt_enhancer: {
+      divide: <TJson = JsonValue>(input: PromptEnhancerDivideRequest, options?: ModelCallOptions) => client.run<TJson>("prompt-enhancer/divide", { ...options, input: toRawInput(input) }),
       enhance: <TJson = JsonValue>(input: PromptEnhancerEnhanceRequest, options?: ModelCallOptions) => client.run<TJson>("prompt-enhancer/enhance", { ...options, input: toRawInput(input) }),
     },
     qwen_image_2: {

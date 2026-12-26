@@ -36,6 +36,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/divide",
     "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
@@ -197,6 +198,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "p-h3-image/upscale",
         package: "p-h3-image",
         function: "upscale",
+        internal: false,
+    },
+    TargetSpec {
+        target: "prompt-enhancer/divide",
+        package: "prompt-enhancer",
+        function: "divide",
         internal: false,
     },
     TargetSpec {
@@ -401,6 +408,7 @@ pub mod p_h3_image {
 /// Canonical endpoint targets for `_/prompt-enhancer`.
 pub mod prompt_enhancer {
     pub const PACKAGE: &str = "prompt-enhancer";
+    pub const DIVIDE: &str = "prompt-enhancer/divide";
     pub const ENHANCE: &str = "prompt-enhancer/enhance";
 }
 

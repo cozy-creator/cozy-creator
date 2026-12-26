@@ -14,6 +14,7 @@ use cozytensors::GgmlQuant;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::expert_slots::{ExpertLayer, ExpertSlots, SlotLayers};
+use crate::exec::kernels::ExecTarget;
 use crate::exec::ulysses::UlyssesRankConfig;
 pub use crate::DType;
 pub use crate::shape::Layout;
@@ -500,6 +501,13 @@ impl fmt::Display for WeightEncoding {
     }
 }
 
+/// The rows of a weight that one projection reads, the first and of how many: it then makes only these of its outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WeightRows {
+    pub start: usize,
+    pub of: usize,
+}
+
 /// Declarative reference to a named weight tensor and its exact device byte footprint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WeightRef {
@@ -512,6 +520,9 @@ pub struct WeightRef {
     /// adapters for this weight use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_subset: Option<Vec<String>>,
+    /// Where this use reads a part of the rows. The weight is loaded whole all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<WeightRows>,
 }
 
 impl WeightRef {
@@ -527,7 +538,20 @@ impl WeightRef {
             bytes,
             encoding,
             adapter_subset: None,
+            rows: None,
         }
+    }
+
+    /// How many rows the weight has where this use reads `read` of them.
+    pub fn rows_in_all(&self, read: usize) -> usize {
+        self.rows.map_or(read, |rows| rows.of)
+    }
+
+    /// Where the rows of this use begin, in bytes. `None` for a weight with its scales behind all of its rows, where one
+    /// place isn't enough.
+    pub(crate) fn first_byte(&self) -> Option<u64> {
+        let Some(rows) = self.rows else { return Some(0) };
+        self.encoding.quant_layout(&[1, 1]).is_none().then(|| self.bytes / rows.of.max(1) as u64 * rows.start as u64)
     }
 
     /// Attach a canonicalized per-use adapter subset (`ops.slot_with`) to this weight reference.
@@ -2655,6 +2679,11 @@ impl CanonicalHasher {
                 self.write_str(name);
             }
         }
+        if let Some(rows) = w.rows {
+            self.write_u8(2);
+            self.write_usize(rows.start);
+            self.write_usize(rows.of);
+        }
     }
 
     fn write_opt_weight(&mut self, w: Option<&WeightRef>) {
@@ -3559,6 +3588,10 @@ pub struct OpGraph {
     /// A plan gives them no room.
     #[serde(default)]
     pub in_place: BTreeSet<ValId>,
+    /// Values that repeat single rows for a norm or a gate, which on a card reads those rows where they lie: nothing writes
+    /// these, and a plan gives them no room there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub by_segment: BTreeSet<ValId>,
     /// Those a run may bind with fewer rows than they have here, and the axis of the rows: the plan
     /// stays, the kernels work on the rows there are.
     #[serde(default)]
@@ -3593,6 +3626,11 @@ impl OpGraph {
         cloned.ulysses_rank = rank_cfg;
         cloned.fingerprint = cloned.compute_fingerprint();
         Ok(cloned)
+    }
+
+    /// Whether a plan for `target` gives `val` no room.
+    pub fn has_no_room(&self, val: ValId, target: ExecTarget) -> bool {
+        self.in_place.contains(&val) || (target != ExecTarget::CpuRef && self.by_segment.contains(&val))
     }
 
     /// This graph with `inputs` read and written in place.
@@ -3811,6 +3849,12 @@ impl OpGraph {
         h.write_usize(self.in_place.len());
         for &inp in &self.in_place {
             h.write_u32(inp.0);
+        }
+        if !self.by_segment.is_empty() {
+            h.write_str("by_segment");
+            for &val in &self.by_segment {
+                h.write_u32(val.0);
+            }
         }
         h.write_usize(self.growing.len());
         for (&inp, &axis) in &self.growing {
@@ -4191,7 +4235,8 @@ impl GraphBuilder {
         // Register weight references into either the open block or the pinned non-block set.
         // Explicit `WeightH2D` nodes stage weights dynamically into a slot rather than pinning them.
         if !matches!(op, OpKind::WeightH2D { .. }) {
-            let weights: Vec<WeightRef> = op.weight_refs().into_iter().cloned().collect();
+            let weights: Vec<WeightRef> =
+                op.weight_refs().into_iter().map(|weight| WeightRef { rows: None, ..weight.clone() }).collect();
             if let Some(open) = self.open_blocks.last_mut() {
                 for w in weights {
                     open.weights.entry(w.scoped_cache_key()).or_insert(w);
@@ -4542,6 +4587,7 @@ impl GraphBuilder {
             values: self.values,
             inputs: self.inputs,
             in_place: BTreeSet::new(),
+            by_segment: BTreeSet::new(),
             growing: BTreeMap::new(),
             outputs: self.outputs,
             states: self.states,

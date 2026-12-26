@@ -35,7 +35,7 @@ pub use crate::spec::{
     BACKENDS_CUDA_METAL, BACKENDS_METAL, BACKENDS_METAL_CPU, BACKENDS_NONE, CallSpec, CanvasPolicy,
     ChoiceOptionSpec, ConcurrencyMode, DEFAULT_COZY_REQ, DefaultValue, EntrypointCapabilities,
     EntrypointCapabilityOverrides, EntrypointSpec, EstimateSpec, FieldConstraint, FieldType,
-    FieldWire, InputFieldSpec, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec,
+    FieldWire, GoesOnSpec, InputFieldSpec, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec,
     NativeSystemPrompt, NativeUserFormat, PACKAGE_FORMAT, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind,
     SlotSpec, ToolDeclSpec, ToolRole, WeightsOutputSpec, entrypoint_spec,

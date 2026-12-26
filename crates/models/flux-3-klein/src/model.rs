@@ -846,6 +846,44 @@ mod tests {
         assert_eq!(streamed, [3; 4]);
     }
 
+    /// 4 MP from five references, with the attention in groups of heads as where a step doesn't fit whole (cr-619): every plan
+    /// there is passes the checks it gets before it runs, though its blocks share shift, scale and gate. And each norm is
+    /// merged with the projections in 8 bits that read it, as in the whole, or the picture would be another one.
+    #[test]
+    fn a_step_in_groups_of_heads_is_planned_as_the_whole() {
+        use strassen::exec::planner::{PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
+        let cfg = Flux3KleinConfig { num_mode_blocks: 2, num_single_blocks: 3, ..Flux3KleinConfig::distilled() };
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        // The merged norms of every plan within `usable`, and the least any of them needs.
+        let plans = |graph: &OpGraph, tight, usable| {
+            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0 };
+            let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
+            let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(1 << 20)).unwrap();
+            let merged = |plan: &strassen::exec::planner::CompiledPlan| {
+                strassen::exec::check::verify_schedule(graph, plan).unwrap();
+                bind_cuda_plan(graph, plan).unwrap();
+                plan.segment_opts.iter().map(|segment| segment.plan.fused_mod_quant.len()).sum::<usize>()
+            };
+            (ladder.plans().unwrap().into_iter().map(merged).collect::<Vec<_>>(), ladder.least_bytes().unwrap())
+        };
+        let whole = record_graph(&cfg, &r, [16_384, 2_048, 5 * 4_096]).unwrap();
+        let in_the_whole = plans(&whole, false, 64 << 30).0[0];
+        assert_eq!(in_the_whole, 3 * 2 + 3, "one norm for each block: picture, text and references, and those of all three");
+        for groups in [2, 8] {
+            let cut = strassen::exec::heads::in_groups(&whole, groups).unwrap();
+            let (all, least) = plans(&cut, true, 64 << 30);
+            // Once for each group, and once more for the MLP that reads it too. The text's two blocks are too short to cut.
+            for merged in all.into_iter().chain(plans(&cut, true, least).0) {
+                assert_eq!(merged, in_the_whole + (2 * 2 + 3) * groups);
+            }
+        }
+    }
+
     #[test]
     fn flux3_compressed_ref_rope_preserves_exact_1x1_centroid_half_and_target_invariance() {
         let cfg = Flux3KleinConfig::distilled();

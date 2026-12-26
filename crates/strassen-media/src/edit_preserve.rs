@@ -14,10 +14,14 @@
 //!   CIE Lab difference (`STILL = 6.0`, `CHANGED = 10.0`, `MIN_STILL = 0.08`,
 //!   `GLOBAL_FRACTION = 0.85`), per-channel linear gain (`[0.8, 1.25]`) + offset fit on still
 //!   pixels with global relight guard (`GLOBAL_SHIFT = 8.0`).
-//! - **Dilate, Feather & Bicubic Warp Blend:** grows the change mask by `round(0.015 * 512) = 8`
-//!   measurement pixels, feathers with Gaussian `sigma = grow / 2`, bilinearly upsamples to the
-//!   canvas, and blends source pixels with bicubic-warped (`a = -0.75`) decoded output while
-//!   preserving any alpha channel verbatim.
+//! - **Exact 2D L2 EDT Smoothstep Feather & CIE-Lab Ring Shade-Match (`cr-667`):** replaces square
+//!   box dilation + Gaussian blur with an exact `O(W·H)` Felzenszwalb-Huttenlocher 2D L2 Euclidean
+//!   distance transform + cubic smoothstep feather (`t * t * (3 - 2*t)`) on the measurement grid
+//!   (auto-scaling cleanly from 1 MP → 4 MP → 16 MP at `~3%` of longest side: ~30 px at 1K,
+//!   ~60 px at 2K, ~120 px at 4K), optional CIE-Lab (D65) boundary-ring shade-matching
+//!   (eliminating localized exposure/contrast steps at the edit boundary), and an optional
+//!   lightweight 2-band frequency blend that keeps original high-frequency skin/fabric/hair detail
+//!   razor-sharp across the outer feather ring while blending low-frequency tone/shadow smoothly.
 
 use std::f64::consts::PI;
 
@@ -46,10 +50,18 @@ pub const KEEP_MIN_STILL: f64 = 0.08;
 pub const KEEP_GLOBAL_SHIFT: f64 = 8.0;
 /// Fraction of pixels with opacity `< 0.5` above which an image counts as transparent (`keep.py::TRANSPARENT`).
 pub const KEEP_TRANSPARENT_THRESHOLD: f64 = 0.001;
-/// Change-mask dilation as a fraction of `measure_side` (`keep.py::GROW`).
+/// Change-mask half-feather scale as a fraction of longest measurement side (`keep.py::GROW`).
+/// Total L2 EDT reach (`core_pad + smoothstep_feather`) is `2 * grow_fraction` = `~3%` of longest
+/// side (~30 px at 1024 px, ~61 px at 2048 px, ~123 px at 4096 px).
 pub const KEEP_GROW_FRACTION: f64 = 0.015;
+/// Canonical total L2 EDT smoothstep reach as a fraction of longest measurement side (`2 * GROW`).
+pub const KEEP_FEATHER_FRACTION: f64 = 2.0 * KEEP_GROW_FRACTION;
 /// Blur sigma applied before CIE76 Lab ΔE measurement (`keep.py`, `sigma = 2.0`).
 pub const KEEP_BLUR_SIGMA: f32 = 2.0;
+/// Low-pass Gaussian sigma (in measurement-grid pixels) used by 2-band frequency blending.
+const KEEP_TWO_BAND_LOWPASS_SIGMA: f32 = 1.5;
+/// High-frequency transition width as a fraction of the smoothstep feather radius (`~16 px` at 2K).
+const KEEP_HIGH_BAND_FEATHER_RATIO: f32 = 0.35;
 
 /// Source picture passed to [`keep_unchanged`] (interleaved HWC `u8`, 3=RGB8 or 4=RGBA8).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +133,9 @@ pub struct Kept {
     pub skipped: Option<String>,
 }
 
-/// Tunable configuration for [`keep_unchanged_with_config`] (`Default` matches `keep.py` 100%).
+/// Tunable configuration for [`keep_unchanged_with_config`] (`Default` preserves `keep.py`
+/// single-band exact-foreground semantics; [`KeepUnchangedConfig::snapback`] enables Ideogram 4.6
+/// CIE-Lab boundary-ring shade-matching + 2-band frequency blending for localized in-place edits).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KeepUnchangedConfig {
     pub ratio_tolerance: f64,
@@ -136,6 +150,11 @@ pub struct KeepUnchangedConfig {
     pub transparent_threshold: f64,
     pub grow_fraction: f64,
     pub blur_sigma: f32,
+    /// Enable CIE-Lab (D65) boundary-ring shade-matching on the transition ring around `core`.
+    pub shade_match: bool,
+    /// Enable lightweight 2-band frequency blending (wide low-frequency smoothstep + tight
+    /// high-frequency cutover so outer feather bands never soften fine skin/fabric texture).
+    pub two_band_blend: bool,
 }
 
 impl Default for KeepUnchangedConfig {
@@ -153,6 +172,22 @@ impl Default for KeepUnchangedConfig {
             transparent_threshold: KEEP_TRANSPARENT_THRESHOLD,
             grow_fraction: KEEP_GROW_FRACTION,
             blur_sigma: KEEP_BLUR_SIGMA,
+            shade_match: false,
+            two_band_blend: false,
+        }
+    }
+}
+
+impl KeepUnchangedConfig {
+    /// Canonical drift-less localized edit snapback configuration (`cr-667`):
+    /// 512 px FFT edge alignment + global/relight/framing/upscale/alpha auto-bypass + exact 2D L2
+    /// EDT smoothstep feather (`~3%` of longest side) + CIE-Lab (D65) boundary-ring shade-matching
+    /// + 2-band high-frequency-preserving feather blend.
+    pub fn snapback() -> Self {
+        Self {
+            shade_match: true,
+            two_band_blend: true,
+            ..Self::default()
         }
     }
 }
@@ -196,10 +231,18 @@ enum KeepPlan {
         scale: f64,
         shift: (f64, f64),
     },
+    KeepAllSource {
+        source: Vec<f32>,
+        scale: f64,
+        shift: (f64, f64),
+    },
     Blend {
         source: Vec<f32>,
-        warped_full: Vec<f32>,
+        warped_full: Option<Vec<f32>>,
         mask_full: Vec<f32>,
+        mask_high_full: Option<Vec<f32>>,
+        low_diff_small: Option<(Vec<f32>, usize, usize)>,
+        lab_shift: Option<[f32; 3]>,
         scale: f64,
         shift: (f64, f64),
         aligned_identity: bool,
@@ -425,14 +468,37 @@ fn compute_keep_plan(
         sh,
         sw,
     );
-    let mut changed_small = vec![0.0_f32; shw];
+    // Also guard against zero-mean contrast/relight boosts (where mean RGB didn't move, e.g.
+    // opposite pink/cyan rim light or heavy S-curve contrast relight, yet per-pixel corrected
+    // Lab shifted significantly across the frame).
+    let mut sum_corr_shift = 0.0_f64;
+    for i in 0..shw {
+        let dl = f64::from(lab_corr[i] - lab_moved[i]);
+        let da = f64::from(lab_corr[shw + i] - lab_moved[shw + i]);
+        let db = f64::from(lab_corr[2 * shw + i] - lab_moved[2 * shw + i]);
+        sum_corr_shift += (dl * dl + da * da + db * db).sqrt();
+    }
+    let pixel_drift = sum_corr_shift / shw as f64;
+    let effective_drift = drift.max(pixel_drift);
+    if effective_drift > cfg.global_shift {
+        return Ok(KeepPlan::Bypass {
+            reason: format!("the colour moved by {effective_drift:.0} ΔE, a relight"),
+            scale,
+            shift,
+        });
+    }
+
+    let mut core = vec![false; shw];
+    let mut de_corr = vec![0.0_f32; shw];
     let mut changed_count = 0usize;
     for i in 0..shw {
         let dl = lab_corr[i] - lab_source[i];
         let da = lab_corr[shw + i] - lab_source[shw + i];
         let db = lab_corr[2 * shw + i] - lab_source[2 * shw + i];
-        if (dl * dl + da * da + db * db).sqrt() > cfg.changed_delta_e {
-            changed_small[i] = 1.0;
+        let de = (dl * dl + da * da + db * db).sqrt();
+        de_corr[i] = de;
+        if de > cfg.changed_delta_e {
+            core[i] = true;
             changed_count += 1;
         }
     }
@@ -444,29 +510,194 @@ fn compute_keep_plan(
         });
     }
 
-    // 7. Dilate (`GROW * measure_side`), Gaussian feather (`grow / 2`), bilinear upsample, bicubic warp blend.
-    let grow = ((cfg.grow_fraction * cfg.measure_side as f64).round() as usize).max(1);
-    let dilated = crate::mask::dilate_mask_separable_f32(&changed_small, sw, sh, grow)?;
-    let feathered = gaussian_blur_chw(&dilated, 1, sh, sw, grow as f32 * 0.5)?;
-    let mask_full =
-        crate::resize::bilinear_interpolate_planes_f32(&feathered, 1, sh, sw, height, width, false)?;
+    // Fast path: nothing exceeded `changed_delta_e` -> preserve 100% of original pixels!
+    if changed_count == 0 {
+        return Ok(KeepPlan::KeepAllSource {
+            source,
+            scale,
+            shift,
+        });
+    }
 
-    let warped_full = warp_chw(
-        output,
-        3,
+    // 7. Exact 2D Felzenszwalb-Huttenlocher L2 EDT + cubic smoothstep feather on measurement grid.
+    //    Total reach = `2 * grow_fraction * long_meas` (~3% of longest side: ~30 px @ 1K,
+    //    ~61 px @ 2K, ~123 px @ 4K): inner 25% is isotropic L2 `core_pad` (alpha = 1.0, protecting
+    //    tight object edges & cast shadows), outer 75% is C¹ cubic smoothstep `t*t*(3 - 2*t)`
+    //    with compact support (exact 0.0 outside `total_reach` -> bit-exact source copy!).
+    let dist_sq = euclidean_distance_transform_sq(&core, sw, sh);
+    let long_meas = sh.max(sw) as f64;
+    let total_reach = (2.0 * cfg.grow_fraction.max(0.0) * long_meas) as f32;
+    let core_pad = total_reach * 0.25;
+    let feather = (total_reach - core_pad).max(0.0);
+
+    let mut alpha_low_small = vec![0.0_f32; shw];
+    if total_reach > 0.0 && feather > 0.0 {
+        let inv_feather = 1.0 / feather;
+        for i in 0..shw {
+            if core[i] {
+                alpha_low_small[i] = 1.0;
+            } else {
+                let d = dist_sq[i].sqrt();
+                if d <= core_pad {
+                    alpha_low_small[i] = 1.0;
+                } else if d < total_reach {
+                    let t = (1.0 - (d - core_pad) * inv_feather).clamp(0.0, 1.0);
+                    alpha_low_small[i] = t * t * (3.0 - 2.0 * t);
+                }
+            }
+        }
+    } else {
+        for i in 0..shw {
+            alpha_low_small[i] = if core[i] { 1.0 } else { 0.0 };
+        }
+    }
+
+    // 8. Optional CIE-Lab (D65) boundary-ring shade-matching (`cr-667`, Ideogram 4.6):
+    //    Measure local `(ΔL*, Δa*, Δb*)` on the genuinely still pixels of the outer transition
+    //    ring (`core_pad < d <= total_reach && de_corr < still_delta_e`, falling back to full
+    //    `!core && d <= total_reach` ring) so cast shadows never bias the estimate while localized
+    //    DiT exposure/contrast/white-balance steps right at the edit boundary are eliminated.
+    let lab_shift = if cfg.shade_match && total_reach > 0.0 {
+        let outer_r = total_reach.max(1.0);
+        let outer_r_sq = outer_r * outer_r;
+        let inner_r_sq = core_pad * core_pad;
+        let min_ring_px = 16usize;
+
+        let accumulate_ring = |strict_still: bool| -> (usize, f64, f64, f64) {
+            let mut count = 0usize;
+            let (mut sum_dl, mut sum_da, mut sum_db) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for i in 0..shw {
+                if core[i] || dist_sq[i] > outer_r_sq {
+                    continue;
+                }
+                if strict_still && (dist_sq[i] <= inner_r_sq || de_corr[i] >= cfg.still_delta_e) {
+                    continue;
+                }
+                let olab = rgb_pixel_to_lab([moved[i], moved[shw + i], moved[2 * shw + i]]);
+                let rlab = rgb_pixel_to_lab([
+                    small_source[i],
+                    small_source[shw + i],
+                    small_source[2 * shw + i],
+                ]);
+                sum_dl += f64::from(rlab[0] - olab[0]);
+                sum_da += f64::from(rlab[1] - olab[1]);
+                sum_db += f64::from(rlab[2] - olab[2]);
+                count += 1;
+            }
+            (count, sum_dl, sum_da, sum_db)
+        };
+
+        let (mut ring_count, mut sum_dl, mut sum_da, mut sum_db) = accumulate_ring(true);
+        if ring_count < min_ring_px {
+            (ring_count, sum_dl, sum_da, sum_db) = accumulate_ring(false);
+        }
+        if ring_count >= min_ring_px {
+            let inv = 1.0 / ring_count as f64;
+            let mut dl = (sum_dl * inv) as f32;
+            let mut da = (sum_da * inv) as f32;
+            let mut db = (sum_db * inv) as f32;
+            // Safety clamp: global relights already bypass above `global_shift`, so bound any
+            // local residual ring correction cleanly to prevent adversarial color distortion.
+            let max_norm = (cfg.global_shift as f32 * 1.5).max(12.0);
+            let norm = (dl * dl + da * da + db * db).sqrt();
+            if norm > max_norm {
+                let s = max_norm / norm;
+                dl *= s;
+                da *= s;
+                db *= s;
+            }
+            if dl.abs() >= 0.05 || da.abs() >= 0.05 || db.abs() >= 0.05 {
+                Some([dl, da, db])
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 9. Optional 2-band frequency blend inputs (compact 512 px low-pass residual + tight
+    //    high-frequency smoothstep mask so outer feather pixels preserve 100% of original
+    //    skin/hair/fabric high-frequency sharpness without any softening halo).
+    let (mask_high_full, low_diff_small) = if cfg.two_band_blend && feather > 0.0 {
+        let high_feather = (feather * KEEP_HIGH_BAND_FEATHER_RATIO).max(0.5);
+        let high_reach = core_pad + high_feather;
+        let inv_high_feather = 1.0 / high_feather;
+        let mut alpha_high_small = vec![0.0_f32; shw];
+        for i in 0..shw {
+            if core[i] {
+                alpha_high_small[i] = 1.0;
+            } else {
+                let d = dist_sq[i].sqrt();
+                if d <= core_pad {
+                    alpha_high_small[i] = 1.0;
+                } else if d < high_reach {
+                    let t = (1.0 - (d - core_pad) * inv_high_feather).clamp(0.0, 1.0);
+                    alpha_high_small[i] = t * t * (3.0 - 2.0 * t);
+                }
+            }
+        }
+        let mask_high = crate::resize::bilinear_interpolate_planes_f32(
+            &alpha_high_small,
+            1,
+            sh,
+            sw,
+            height,
+            width,
+            false,
+        )?;
+        let mut diff_small = vec![0.0_f32; 3 * shw];
+        for i in 0..shw {
+            let mut mrgb = [moved[i], moved[shw + i], moved[2 * shw + i]];
+            if let Some([dl, da, db]) = lab_shift {
+                let lab = rgb_pixel_to_lab(mrgb);
+                mrgb = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+            }
+            diff_small[i] = mrgb[0] - small_source[i];
+            diff_small[shw + i] = mrgb[1] - small_source[shw + i];
+            diff_small[2 * shw + i] = mrgb[2] - small_source[2 * shw + i];
+        }
+        let low_diff = gaussian_blur_chw(&diff_small, 3, sh, sw, KEEP_TWO_BAND_LOWPASS_SIGMA)?;
+        (Some(mask_high), Some((low_diff, sh, sw)))
+    } else {
+        (None, None)
+    };
+
+    let mask_full = crate::resize::bilinear_interpolate_planes_f32(
+        &alpha_low_small,
+        1,
+        sh,
+        sw,
         height,
         width,
-        sx,
-        sy,
-        tx,
-        ty,
-        WarpMode::Bicubic,
-    );
+        false,
+    )?;
+
+    let warped_full = if aligned_identity {
+        None
+    } else {
+        Some(warp_chw(
+            output,
+            3,
+            height,
+            width,
+            sx,
+            sy,
+            tx,
+            ty,
+            WarpMode::Bicubic,
+        ))
+    };
     let mean_changed: f64 = mask_full.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64;
     Ok(KeepPlan::Blend {
         source,
         warped_full,
         mask_full,
+        mask_high_full,
+        low_diff_small,
+        lab_shift,
         scale,
         shift,
         aligned_identity,
@@ -544,23 +775,74 @@ pub fn keep_unchanged_with_config(
                 skipped: Some(reason),
             },
         )),
-        KeepPlan::Blend {
+        KeepPlan::KeepAllSource {
             source,
-            warped_full,
-            mask_full,
             scale,
             shift,
-            aligned_identity: _,
-            fraction,
         } => {
             let mut out_decoded = vec![0.0_f32; channels * hw];
             for c in 0..3 {
                 let base = c * hw;
                 for i in 0..hw {
-                    let m = mask_full[i].clamp(0.0, 1.0);
-                    let wv = warped_full[base + i].clamp(0.0, 1.0);
-                    let blended = source[base + i] * (1.0 - m) + wv * m;
-                    out_decoded[base + i] = blended * 2.0 - 1.0;
+                    out_decoded[base + i] = source[base + i] * 2.0 - 1.0;
+                }
+            }
+            if channels > 3 {
+                out_decoded[3 * hw..4 * hw].copy_from_slice(&decoded_chw[3 * hw..4 * hw]);
+            }
+            Ok((
+                out_decoded,
+                Kept {
+                    fraction: 1.0,
+                    scale,
+                    shift,
+                    skipped: None,
+                },
+            ))
+        }
+        KeepPlan::Blend {
+            source,
+            warped_full,
+            mask_full,
+            mask_high_full,
+            low_diff_small,
+            lab_shift,
+            scale,
+            shift,
+            aligned_identity: _,
+            fraction,
+        } => {
+            let warped = warped_full.as_deref().unwrap_or(&output);
+            let mut out_decoded = vec![0.0_f32; channels * hw];
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    let i = row + x;
+                    let m_low = mask_full[i].clamp(0.0, 1.0);
+                    let blended = if m_low <= 0.0 {
+                        [source[i], source[hw + i], source[2 * hw + i]]
+                    } else {
+                        let m_high = mask_high_full
+                            .as_deref()
+                            .map_or(m_low, |mh| mh[i].clamp(0.0, m_low));
+                        blend_pixel_rgb01(
+                            &source,
+                            warped,
+                            hw,
+                            i,
+                            y,
+                            x,
+                            height,
+                            width,
+                            m_low,
+                            m_high,
+                            lab_shift,
+                            low_diff_small.as_ref(),
+                        )
+                    };
+                    out_decoded[i] = blended[0] * 2.0 - 1.0;
+                    out_decoded[hw + i] = blended[1] * 2.0 - 1.0;
+                    out_decoded[2 * hw + i] = blended[2] * 2.0 - 1.0;
                 }
             }
             if channels > 3 {
@@ -633,45 +915,103 @@ pub fn preserve_unchanged_rgb8(
                 skipped: Some(reason),
             },
         )),
+        KeepPlan::KeepAllSource {
+            source,
+            scale,
+            shift,
+        } => {
+            let same_dims = picture.width == width && picture.height == height;
+            let mut out = vec![0u8; expected];
+            if same_dims && picture.channels == 3 {
+                out.copy_from_slice(&picture.pixels);
+            } else {
+                out.par_chunks_exact_mut(width * 3)
+                    .enumerate()
+                    .for_each(|(y, dst_row)| {
+                        let row = y * width;
+                        for x in 0..width {
+                            let i = row + x;
+                            let dst = &mut dst_row[x * 3..x * 3 + 3];
+                            if same_dims {
+                                copy_source_pixel_rgb8(picture, i, dst);
+                            } else {
+                                dst[0] = (source[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                dst[1] = (source[hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                dst[2] = (source[2 * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        }
+                    });
+            }
+            Ok((
+                out,
+                Kept {
+                    fraction: 1.0,
+                    scale,
+                    shift,
+                    skipped: None,
+                },
+            ))
+        }
         KeepPlan::Blend {
             source,
             warped_full,
             mask_full,
+            mask_high_full,
+            low_diff_small,
+            lab_shift,
             scale,
             shift,
             aligned_identity,
             fraction,
         } => {
             let same_dims = picture.width == width && picture.height == height;
+            let warped = warped_full.as_deref().unwrap_or(&output_chw);
             let mut out = vec![0u8; expected];
-            for i in 0..hw {
-                let m = mask_full[i].clamp(0.0, 1.0);
-                let dst = &mut out[i * 3..i * 3 + 3];
-                if m == 0.0 && same_dims {
-                    if picture.channels == 3 {
-                        dst.copy_from_slice(&picture.pixels[i * 3..i * 3 + 3]);
-                    } else {
-                        let px = &picture.pixels[i * 4..i * 4 + 4];
-                        let a = u16::from(px[3]);
-                        if a == 255 {
-                            dst.copy_from_slice(&px[..3]);
-                        } else {
-                            let inv = 255 - a;
-                            dst[0] = ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
-                            dst[1] = ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
-                            dst[2] = ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+            out.par_chunks_exact_mut(width * 3)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let row = y * width;
+                    for x in 0..width {
+                        let i = row + x;
+                        let m_low = mask_full[i].clamp(0.0, 1.0);
+                        let dst = &mut dst_row[x * 3..x * 3 + 3];
+                        if m_low <= 0.0 {
+                            if same_dims {
+                                copy_source_pixel_rgb8(picture, i, dst);
+                            } else {
+                                dst[0] = (source[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                dst[1] = (source[hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                dst[2] = (source[2 * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                            continue;
                         }
+                        let m_high = match mask_high_full.as_deref() {
+                            Some(mh) => mh[i].clamp(0.0, m_low),
+                            None => m_low,
+                        };
+                        if m_high >= 1.0 && aligned_identity && lab_shift.is_none() {
+                            dst.copy_from_slice(&output_rgb[i * 3..i * 3 + 3]);
+                            continue;
+                        }
+                        let blended = blend_pixel_rgb01(
+                            &source,
+                            warped,
+                            hw,
+                            i,
+                            y,
+                            x,
+                            height,
+                            width,
+                            m_low,
+                            m_high,
+                            lab_shift,
+                            low_diff_small.as_ref(),
+                        );
+                        dst[0] = (blended[0] * 255.0).round() as u8;
+                        dst[1] = (blended[1] * 255.0).round() as u8;
+                        dst[2] = (blended[2] * 255.0).round() as u8;
                     }
-                } else if m >= 1.0 && aligned_identity {
-                    dst.copy_from_slice(&output_rgb[i * 3..i * 3 + 3]);
-                } else {
-                    for c in 0..3 {
-                        let wv = warped_full[c * hw + i].clamp(0.0, 1.0);
-                        let blended = (source[c * hw + i] * (1.0 - m) + wv * m).clamp(0.0, 1.0);
-                        dst[c] = (blended * 255.0).round() as u8;
-                    }
-                }
-            }
+                });
             Ok((
                 out,
                 Kept {
@@ -919,6 +1259,110 @@ pub fn paste_original_rgba8(painted: &mut [u8], canvas: &SourceImage, mask: &[u8
     Ok(())
 }
 
+/// Automatic drift-less localized edit snapback on RGB8 outputs (`cr-667`): combines 512 px FFT
+/// edge alignment, global-edit/relight/framing/upscale/alpha auto-bypass, exact 2D L2 EDT
+/// smoothstep feathering, CIE-Lab (D65) boundary-ring shade-matching, and 2-band frequency
+/// blending with bit-exact copy of untouched pixels (`mask == 0.0`).
+pub fn snapback_localized_edit_rgb8(
+    picture: &SourceImage,
+    output_rgb: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<(Vec<u8>, Kept)> {
+    preserve_unchanged_rgb8(
+        picture,
+        output_rgb,
+        width,
+        height,
+        &KeepUnchangedConfig::snapback(),
+    )
+}
+
+/// Automatic drift-less localized edit snapback on RGBA8 outputs (`cr-667`), preserving exact
+/// 8-bit alpha values verbatim and bypassing cleanly when either input or output has transparency.
+pub fn snapback_localized_edit_rgba8(
+    picture: &SourceImage,
+    output_rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+) -> Result<(Vec<u8>, Kept)> {
+    preserve_unchanged_rgba8_masked(
+        picture,
+        None,
+        output_rgba,
+        width,
+        height,
+        &KeepUnchangedConfig::snapback(),
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_pixel_rgb01(
+    source: &[f32],
+    warped: &[f32],
+    hw: usize,
+    i: usize,
+    y: usize,
+    x: usize,
+    height: usize,
+    width: usize,
+    m_low: f32,
+    m_high: f32,
+    lab_shift: Option<[f32; 3]>,
+    low_diff_small: Option<&(Vec<f32>, usize, usize)>,
+) -> [f32; 3] {
+    let mut wv = [
+        warped[i].clamp(0.0, 1.0),
+        warped[hw + i].clamp(0.0, 1.0),
+        warped[2 * hw + i].clamp(0.0, 1.0),
+    ];
+    if let Some([dl, da, db]) = lab_shift {
+        let lab = rgb_pixel_to_lab(wv);
+        wv = lab_pixel_to_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+    }
+    if m_high >= 1.0 {
+        return wv;
+    }
+    if let Some((ld_buf, sh, sw)) = low_diff_small {
+        let w_low = (m_low - m_high).max(0.0);
+        let ld = if w_low > 0.0 {
+            sample_bilinear_chw(ld_buf, *sh, *sw, y, x, height, width)
+        } else {
+            [0.0; 3]
+        };
+        [
+            (source[i] * (1.0 - m_high) + wv[0] * m_high + w_low * ld[0]).clamp(0.0, 1.0),
+            (source[hw + i] * (1.0 - m_high) + wv[1] * m_high + w_low * ld[1]).clamp(0.0, 1.0),
+            (source[2 * hw + i] * (1.0 - m_high) + wv[2] * m_high + w_low * ld[2]).clamp(0.0, 1.0),
+        ]
+    } else {
+        [
+            (source[i] * (1.0 - m_low) + wv[0] * m_low).clamp(0.0, 1.0),
+            (source[hw + i] * (1.0 - m_low) + wv[1] * m_low).clamp(0.0, 1.0),
+            (source[2 * hw + i] * (1.0 - m_low) + wv[2] * m_low).clamp(0.0, 1.0),
+        ]
+    }
+}
+
+#[inline]
+fn copy_source_pixel_rgb8(picture: &SourceImage, i: usize, dst: &mut [u8]) {
+    if picture.channels == 3 {
+        dst.copy_from_slice(&picture.pixels[i * 3..i * 3 + 3]);
+    } else {
+        let px = &picture.pixels[i * 4..i * 4 + 4];
+        let a = u16::from(px[3]);
+        if a == 255 {
+            dst.copy_from_slice(&px[..3]);
+        } else {
+            let inv = 255 - a;
+            dst[0] = ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
+            dst[1] = ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
+            dst[2] = ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+        }
+    }
+}
+
 // ============================================================================
 // Image Resampling, Warping, Blur, Lab & Edge Correlation Helpers
 // ============================================================================
@@ -1127,33 +1571,219 @@ fn gaussian_blur_chw(
     Ok(out)
 }
 
-/// sRGB `[0, 1]` pixel to CIE Lab (D65), exact match to `keep.py::_lab`.
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).max(0.0).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// sRGB `[0, 1]` pixel to CIE Lab (D65), matching IEC 61966-2-1 & `keep.py::_lab`.
 #[inline]
 fn rgb_pixel_to_lab(rgb: [f32; 3]) -> [f32; 3] {
-    let to_lin = |c: f32| -> f32 {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).max(0.0).powf(2.4)
-        }
-    };
-    let r = to_lin(rgb[0]);
-    let g = to_lin(rgb[1]);
-    let b = to_lin(rgb[2]);
+    const DELTA: f32 = 6.0 / 29.0;
+    const DELTA3: f32 = DELTA * DELTA * DELTA;
+    const INV_3DELTA2: f32 = 1.0 / (3.0 * DELTA * DELTA);
+    let r = srgb_to_linear(rgb[0]);
+    let g = srgb_to_linear(rgb[1]);
+    let b = srgb_to_linear(rgb[2]);
     let x = (0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b) / 0.95047;
     let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
     let z = (0.019_333_9 * r + 0.119_192 * g + 0.950_304_1 * b) / 1.08883;
     let f = |t: f32| -> f32 {
-        if t > 0.008856 {
+        if t > DELTA3 {
             t.max(1e-12).cbrt()
         } else {
-            7.787 * t + 16.0 / 116.0
+            INV_3DELTA2 * t + 4.0 / 29.0
         }
     };
     let fx = f(x);
     let fy = f(y);
     let fz = f(z);
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// Exact inverse of [`rgb_pixel_to_lab`] returning clamped sRGB `[0, 1]`.
+#[inline]
+fn lab_pixel_to_rgb(lab: [f32; 3]) -> [f32; 3] {
+    const DELTA: f32 = 6.0 / 29.0;
+    const THREE_DELTA2: f32 = 3.0 * DELTA * DELTA;
+    let f_inv = |t: f32| -> f32 {
+        if t > DELTA {
+            t * t * t
+        } else {
+            THREE_DELTA2 * (t - 4.0 / 29.0)
+        }
+    };
+    let fy = (lab[0] + 16.0) / 116.0;
+    let fx = fy + lab[1] / 500.0;
+    let fz = fy - lab[2] / 200.0;
+
+    let x = f_inv(fx) * 0.95047;
+    let y = f_inv(fy);
+    let z = f_inv(fz) * 1.08883;
+
+    #[allow(clippy::excessive_precision)]
+    let rl = 3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z;
+    #[allow(clippy::excessive_precision)]
+    let gl = -0.969_266_0 * x + 1.876_010_8 * y + 0.041_556_0 * z;
+    #[allow(clippy::excessive_precision)]
+    let bl = 0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z;
+
+    [
+        linear_to_srgb(rl.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+        linear_to_srgb(gl.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+        linear_to_srgb(bl.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+    ]
+}
+
+/// 1D exact squared Euclidean distance transform (Felzenszwalb & Huttenlocher 2012, `O(n)`).
+/// Uses `f32::INFINITY` sentinel so there is zero large-constant cancellation error.
+fn edt_1d_sq(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+
+    for q in 1..n {
+        let fq = f[q];
+        if !fq.is_finite() {
+            continue;
+        }
+        let qf = q as f32;
+        loop {
+            let vk = v[k];
+            let fvk = f[vk];
+            let s = if !fvk.is_finite() {
+                f32::NEG_INFINITY
+            } else {
+                let vkf = vk as f32;
+                ((fq + qf * qf) - (fvk + vkf * vkf)) / (2.0 * (qf - vkf))
+            };
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[0] = f32::NEG_INFINITY;
+                    z[1] = f32::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+
+    let mut idx = 0usize;
+    for (q, slot) in out.iter_mut().enumerate() {
+        let qf = q as f32;
+        while z[idx + 1] < qf {
+            idx += 1;
+        }
+        let vk = v[idx];
+        let fvk = f[vk];
+        if !fvk.is_finite() {
+            *slot = f32::INFINITY;
+        } else {
+            let d = qf - (vk as f32);
+            *slot = d * d + fvk;
+        }
+    }
+}
+
+/// Exact 2D squared Euclidean distance transform (`O(W·H)`): `0.0` on `core == true`, squared L2
+/// distance in pixels to the nearest `core == true` pixel outside (`f32::INFINITY` if empty).
+fn euclidean_distance_transform_sq(core: &[bool], w: usize, h: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0_f32; w * h];
+    let max_dim = w.max(h).max(1);
+    let mut f_buf = vec![0.0_f32; max_dim];
+    let mut out_buf = vec![0.0_f32; max_dim];
+    let mut v_buf = vec![0usize; max_dim];
+    let mut z_buf = vec![0.0_f32; max_dim + 1];
+
+    // Pass 1: along columns (Y).
+    for x in 0..w {
+        for y in 0..h {
+            f_buf[y] = if core[y * w + x] { 0.0 } else { f32::INFINITY };
+        }
+        edt_1d_sq(
+            &f_buf[..h],
+            &mut out_buf[..h],
+            &mut v_buf[..h],
+            &mut z_buf[..=h],
+        );
+        for y in 0..h {
+            tmp[y * w + x] = out_buf[y];
+        }
+    }
+
+    // Pass 2: along rows (X).
+    let mut dist_sq = vec![0.0_f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        f_buf[..w].copy_from_slice(&tmp[row..row + w]);
+        edt_1d_sq(
+            &f_buf[..w],
+            &mut dist_sq[row..row + w],
+            &mut v_buf[..w],
+            &mut z_buf[..=w],
+        );
+    }
+    dist_sq
+}
+
+/// On-the-fly half-pixel bilinear sample of a compact `[3, sh, sw]` plane at full-canvas `(y, x)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_bilinear_chw(
+    planes: &[f32],
+    sh: usize,
+    sw: usize,
+    oy: usize,
+    ox: usize,
+    out_h: usize,
+    out_w: usize,
+) -> [f32; 3] {
+    let shw = sh * sw;
+    let fy = (((oy as f64 + 0.5) * (sh as f64 / out_h as f64)) - 0.5).clamp(0.0, (sh - 1) as f64);
+    let fx = (((ox as f64 + 0.5) * (sw as f64 / out_w as f64)) - 0.5).clamp(0.0, (sw - 1) as f64);
+    let y0 = fy.floor() as usize;
+    let x0 = fx.floor() as usize;
+    let y1 = (y0 + 1).min(sh - 1);
+    let x1 = (x0 + 1).min(sw - 1);
+    let wy = (fy - y0 as f64) as f32;
+    let wx = (fx - x0 as f64) as f32;
+    let i00 = y0 * sw + x0;
+    let i01 = y0 * sw + x1;
+    let i10 = y1 * sw + x0;
+    let i11 = y1 * sw + x1;
+    let mut out = [0.0_f32; 3];
+    for c in 0..3 {
+        let base = c * shw;
+        let top = planes[base + i00] + (planes[base + i01] - planes[base + i00]) * wx;
+        let bot = planes[base + i10] + (planes[base + i11] - planes[base + i10]) * wx;
+        out[c] = top + (bot - top) * wy;
+    }
+    out
 }
 
 fn rgb_to_lab_chw(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
@@ -2488,5 +3118,466 @@ mod tests {
             kept_info.skipped.as_deref(),
             Some("the edit made the picture transparent")
         );
+    }
+
+    #[test]
+    fn exact_l2_edt_and_srgb_lab_roundtrip_match_reference() {
+        // 1. Exact O(W*H) Felzenszwalb-Huttenlocher 2D L2 EDT vs brute-force O(W^2*H^2).
+        let (w, h) = (29usize, 23usize);
+        let mut core = vec![false; w * h];
+        // Isolated pixels + empty columns + corner + small disk.
+        core[0] = true;
+        core[11 * w + 14] = true;
+        core[11 * w + 15] = true;
+        core[12 * w + 14] = true;
+        core[20 * w + 25] = true;
+        let edt = euclidean_distance_transform_sq(&core, w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut best = f32::INFINITY;
+                for cy in 0..h {
+                    for cx in 0..w {
+                        if core[cy * w + cx] {
+                            let dx = x as f32 - cx as f32;
+                            let dy = y as f32 - cy as f32;
+                            best = best.min(dx * dx + dy * dy);
+                        }
+                    }
+                }
+                assert!(
+                    (edt[y * w + x] - best).abs() < 1e-5,
+                    "EDT mismatch at ({x},{y}): got {} expected {best}",
+                    edt[y * w + x]
+                );
+            }
+        }
+        // Empty core returns INFINITY everywhere cleanly (zero NaN/cancellation).
+        let empty = vec![false; 16 * 12];
+        assert!(euclidean_distance_transform_sq(&empty, 16, 12)
+            .iter()
+            .all(|v| v.is_infinite() && v.is_sign_positive()));
+
+        // 2. sRGB <-> CIE-Lab D65 roundtrip parity across full [0, 1]^3 cube.
+        for &r in &[0.0_f32, 0.01, 0.04, 0.25, 0.5, 0.85, 1.0] {
+            for &g in &[0.0_f32, 0.02, 0.3, 0.7, 1.0] {
+                for &b in &[0.0_f32, 0.05, 0.4, 0.9, 1.0] {
+                    let lab = rgb_pixel_to_lab([r, g, b]);
+                    let rec = lab_pixel_to_rgb(lab);
+                    assert!(
+                        (r - rec[0]).abs() < 1e-4
+                            && (g - rec[1]).abs() < 1e-4
+                            && (b - rec[2]).abs() < 1e-4,
+                        "sRGB<->Lab roundtrip error for [{r},{g},{b}] -> {lab:?} -> {rec:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapback_cie_lab_ring_shade_match_and_two_band_eliminate_seam_and_halo() {
+        // High-frequency textured portrait/fabric background + localized edit + DiT exposure shift
+        // (+12 u8 ≈ +5 L* brightening across the whole DiT output) + mild DiT softening.
+        let (w, h) = (256usize, 256usize);
+        let mut src_pixels = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                // Fine 2-px skin/fabric micro-texture on warm mid-tone surface.
+                let pore = if ((x / 2) + (y / 2)) % 2 == 0 { 14 } else { -14 };
+                let grad_x = (x as i32 - 128) / 8;
+                let grad_y = (y as i32 - 128) / 8;
+                let r = (145 + pore + grad_x).clamp(20, 220) as u8;
+                let g = (120 + pore + grad_y).clamp(20, 220) as u8;
+                let b = (105 + pore).clamp(20, 220) as u8;
+                src_pixels.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let pic = SourceImage::rgb8(w, h, src_pixels.clone()).unwrap();
+
+        // Simulate DiT output:
+        // - Global +12 u8 exposure shift (within global_shift=8 ΔE guard, typical of minimax-h3-image)
+        // - Mild VAE softening on background (micro-texture amplitude halved)
+        // - Localized circular dark-blue object edited in center (radius 24 around (128, 128)),
+        //   also brightened by the same +12 u8 DiT exposure offset.
+        let mut dit_out = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - 128.0;
+                let dy = y as f32 - 128.0;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= 24.0 {
+                    // Edited deep-blue patch shifted by +12 exposure from target (30, 55, 155).
+                    dit_out.extend_from_slice(&[42, 67, 167]);
+                } else {
+                    let pore_soft = if ((x / 2) + (y / 2)) % 2 == 0 { 6 } else { -6 };
+                    let grad_x = (x as i32 - 128) / 8;
+                    let grad_y = (y as i32 - 128) / 8;
+                    let r = (145 + 12 + pore_soft + grad_x).clamp(0, 255) as u8;
+                    let g = (120 + 12 + pore_soft + grad_y).clamp(0, 255) as u8;
+                    let b = (105 + 12 + pore_soft).clamp(0, 255) as u8;
+                    dit_out.extend_from_slice(&[r, g, b]);
+                }
+            }
+        }
+
+        let cfg_snap = KeepUnchangedConfig {
+            measure_side: 256,
+            ..KeepUnchangedConfig::snapback()
+        };
+        let cfg_no_sm = KeepUnchangedConfig {
+            measure_side: 256,
+            shade_match: false,
+            two_band_blend: false,
+            ..KeepUnchangedConfig::default()
+        };
+
+        let (snapped, kept_sm) = preserve_unchanged_rgb8(&pic, &dit_out, w, h, &cfg_snap).unwrap();
+        let (plain, kept_plain) = preserve_unchanged_rgb8(&pic, &dit_out, w, h, &cfg_no_sm).unwrap();
+        assert!(kept_sm.skipped.is_none(), "unexpected skip: {:?}", kept_sm.skipped);
+        assert!(kept_plain.skipped.is_none());
+
+        // 1. Far untouched pixels are 100% bit-exact in `snapped`.
+        for &(tx, ty) in &[(8, 8), (240, 12), (10, 240), (244, 244)] {
+            let off = (ty * w + tx) * 3;
+            assert_eq!(&snapped[off..off + 3], &src_pixels[off..off + 3]);
+        }
+
+        // 2. CIE-Lab ring shade-matching eliminates the +12 u8 exposure step on the boundary ring
+        //    (distance 26..34 from center, just outside edited circle): mean absolute luma error
+        //    vs original background drops dramatically compared to non-shade-matched blend!
+        let ring_luma_err = |buf: &[u8]| -> f64 {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let d = ((x as f32 - 128.0).hypot(y as f32 - 128.0)) as f64;
+                    if (27.0..=32.0).contains(&d) {
+                        let off = (y * w + x) * 3;
+                        let dr = (f64::from(buf[off]) - f64::from(src_pixels[off])).abs();
+                        let dg = (f64::from(buf[off + 1]) - f64::from(src_pixels[off + 1])).abs();
+                        let db = (f64::from(buf[off + 2]) - f64::from(src_pixels[off + 2])).abs();
+                        sum += (dr + dg + db) / 3.0;
+                        cnt += 1;
+                    }
+                }
+            }
+            sum / cnt.max(1) as f64
+        };
+        let err_sm = ring_luma_err(&snapped);
+        let err_plain = ring_luma_err(&plain);
+        assert!(
+            err_sm < err_plain * 0.5 && err_sm < 4.0,
+            "CIE-Lab ring shade-match failed to remove exposure step: err_sm={err_sm:.2} vs err_plain={err_plain:.2}"
+        );
+
+        // 3. 2-band frequency blend preserves original high-frequency micro-texture in the outer
+        //    feather ring (no 60 px softening halo!) compared to single-band alpha blend.
+        let cfg_single_band = KeepUnchangedConfig {
+            two_band_blend: false,
+            ..cfg_snap
+        };
+        let (single_band, _) =
+            preserve_unchanged_rgb8(&pic, &dit_out, w, h, &cfg_single_band).unwrap();
+        let hf_energy = |buf: &[u8]| -> f64 {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for y in 2..(h - 2) {
+                for x in 2..(w - 2) {
+                    let d = ((x as f32 - 128.0).hypot(y as f32 - 128.0)) as f64;
+                    if (29.0..=32.0).contains(&d) {
+                        let c = f64::from(buf[(y * w + x) * 3]);
+                        let r = f64::from(buf[(y * w + x + 2) * 3]);
+                        sum += (c - r).abs();
+                        cnt += 1;
+                    }
+                }
+            }
+            sum / cnt.max(1) as f64
+        };
+        let hf_orig = hf_energy(&src_pixels);
+        let hf_two = hf_energy(&snapped);
+        let hf_one = hf_energy(&single_band);
+        assert!(
+            hf_two > hf_one && hf_two > hf_orig * 0.90,
+            "2-band blend should preserve HF sharpness in outer feather ring: orig={hf_orig:.2} two_band={hf_two:.2} single_band={hf_one:.2}"
+        );
+    }
+
+    #[test]
+    fn five_turn_chained_edits_keep_untouched_pixels_bit_exact_and_all_edits_intact() {
+        let (w, h) = (192usize, 192usize);
+        let turn0 = synthetic_textured_picture(w, h);
+        let cfg = KeepUnchangedConfig {
+            measure_side: 192,
+            ..KeepUnchangedConfig::snapback()
+        };
+
+        // 5 distinct localized edit regions (simulating eyeglasses, jacket, lapel pin, hat, mug).
+        let edits: &[((usize, usize, usize, usize), [u8; 3])] = &[
+            ((24, 24, 48, 44), [240, 190, 20]),   // Turn 1: gold glasses
+            ((120, 24, 152, 52), [130, 15, 45]),  // Turn 2: burgundy accent
+            ((24, 128, 48, 152), [235, 240, 248]), // Turn 3: silver lapel pin
+            ((128, 124, 160, 156), [20, 110, 45]), // Turn 4: dark green fedora
+            ((82, 82, 110, 110), [210, 95, 35]),  // Turn 5: ceramic mug
+        ];
+
+        let mut current = turn0.clone();
+        for (turn_idx, &((x0, y0, x1, y1), color)) in edits.iter().enumerate() {
+            // Simulate realistic per-turn DiT VAE drift (+3/-2/+1 channel bias across whole frame)
+            // plus the newly generated localized edit patch.
+            let mut dit_rgb = current.pixels.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 3;
+                    if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                        dit_rgb[off] = color[0];
+                        dit_rgb[off + 1] = color[1];
+                        dit_rgb[off + 2] = color[2];
+                    } else {
+                        dit_rgb[off] = dit_rgb[off].saturating_add(3);
+                        dit_rgb[off + 1] = dit_rgb[off + 1].saturating_sub(2);
+                        dit_rgb[off + 2] = dit_rgb[off + 2].saturating_add(1);
+                    }
+                }
+            }
+            let (snapped, kept) = preserve_unchanged_rgb8(&current, &dit_rgb, w, h, &cfg).unwrap();
+            assert!(
+                kept.skipped.is_none(),
+                "turn {} unexpectedly skipped: {:?}",
+                turn_idx + 1,
+                kept.skipped
+            );
+            current = SourceImage::rgb8(w, h, snapped).unwrap();
+        }
+
+        // After 5 chained edits, untouched background regions MUST be 100% BIT-EXACT to Turn 0!
+        for &(tx, ty) in &[(4, 4), (96, 8), (184, 8), (8, 96), (184, 96), (6, 184), (96, 184), (184, 184)] {
+            let off = (ty * w + tx) * 3;
+            assert_eq!(
+                &current.pixels[off..off + 3],
+                &turn0.pixels[off..off + 3],
+                "untouched pixel ({tx},{ty}) drifted after 5 chained edits"
+            );
+        }
+
+        // All 5 localized edits MUST still be present (earlier turns never erased by later turns!).
+        for (idx, &((x0, y0, x1, y1), expected_color)) in edits.iter().enumerate() {
+            let cx = (x0 + x1) / 2;
+            let cy = (y0 + y1) / 2;
+            let off = (cy * w + cx) * 3;
+            let got = &current.pixels[off..off + 3];
+            // Allow small shade-match adjustment (~15 u8) while verifying dominant edit color stayed!
+            for c in 0..3 {
+                let diff = (i32::from(got[c]) - i32::from(expected_color[c])).abs();
+                assert!(
+                    diff < 20,
+                    "turn {} edit at ({cx},{cy}) channel {c} lost: got {got:?} expected {expected_color:?}",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapback_global_bg_swap_and_neon_relight_bypass_while_bg_only_swap_keeps_new_bg() {
+        let (w, h) = (128usize, 128usize);
+        let pic = synthetic_textured_picture(w, h);
+        let cfg = KeepUnchangedConfig {
+            measure_side: 128,
+            ..KeepUnchangedConfig::snapback()
+        };
+
+        // 1. Global background swap + subject change (dark medieval dungeon everywhere, ~95% changed):
+        //    MUST auto-bypass cleanly and return raw output bit-exact!
+        let mut dungeon = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                let torch = if (50..78).contains(&x) && (40..68).contains(&y) { 180 } else { 0 };
+                dungeon[off] = (18 + torch).min(255) as u8;
+                dungeon[off + 1] = (14 + torch / 2).min(255) as u8;
+                dungeon[off + 2] = 22;
+            }
+        }
+        let (out_dungeon, kept_dungeon) =
+            preserve_unchanged_rgb8(&pic, &dungeon, w, h, &cfg).unwrap();
+        assert!(
+            kept_dungeon.skipped.is_some(),
+            "global dungeon swap must auto-bypass, got {kept_dungeon:?}"
+        );
+        assert_eq!(out_dungeon, dungeon);
+
+        // 2. Global opposite-hue neon cyberpunk pink/cyan rim lighting at night:
+        //    MUST auto-bypass cleanly and NEVER freeze original daylight background!
+        let mut cyberpunk = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                if x < w / 2 {
+                    cyberpunk[off] = (pic.pixels[off] / 2).saturating_add(120);
+                    cyberpunk[off + 1] = pic.pixels[off + 1] / 5;
+                    cyberpunk[off + 2] = (pic.pixels[off + 2] / 2).saturating_add(90);
+                } else {
+                    cyberpunk[off] = pic.pixels[off] / 5;
+                    cyberpunk[off + 1] = (pic.pixels[off + 1] / 2).saturating_add(110);
+                    cyberpunk[off + 2] = (pic.pixels[off + 2] / 2).saturating_add(125);
+                }
+            }
+        }
+        let (out_cyber, kept_cyber) =
+            preserve_unchanged_rgb8(&pic, &cyberpunk, w, h, &cfg).unwrap();
+        assert!(
+            kept_cyber.skipped.is_some(),
+            "neon cyberpunk relight must auto-bypass, got {kept_cyber:?}"
+        );
+        assert_eq!(out_cyber, cyberpunk);
+
+        // 3. Background-only replacement (~65% dark dungeon background, untouched 35% central
+        //    subject): fresh dark dungeon background stays 100% dark dungeon (NOT frozen back to
+        //    original!) while untouched central subject is preserved bit-exact!
+        let mut bg_only = pic.pixels.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let in_subject = (28..100).contains(&x) && (28..100).contains(&y); // 72*72 / 128^2 = 31.6%
+                if !in_subject {
+                    let off = (y * w + x) * 3;
+                    bg_only[off] = 16;
+                    bg_only[off + 1] = 12;
+                    bg_only[off + 2] = 20;
+                }
+            }
+        }
+        let (out_bg_only, kept_bg_only) =
+            preserve_unchanged_rgb8(&pic, &bg_only, w, h, &cfg).unwrap();
+        assert!(kept_bg_only.skipped.is_none());
+        // Corner of new dark dungeon background stays dark dungeon (NOT frozen old studio)!
+        assert_eq!(&out_bg_only[(4 * w + 4) * 3..(4 * w + 4) * 3 + 3], &[16, 12, 20]);
+        // Center of untouched subject stays bit-exact to original!
+        let mid_off = (64 * w + 64) * 3;
+        assert_eq!(&out_bg_only[mid_off..mid_off + 3], &pic.pixels[mid_off..mid_off + 3]);
+    }
+
+    #[test]
+    fn snapback_preserves_full_res_nyquist_detail_without_measurement_downscale_loss() {
+        // Simulates 16 MP (full-res >> 512 px measurement grid): 1-pixel Nyquist pattern on a
+        // 1024x1024 image with `measure_side = 256` (4x scale factor, identical ratio to 2048->512
+        // and same downscale-free path as 4096->512 at 16 MP).
+        let (w, h) = (1024usize, 1024usize);
+        let mut src = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                // Sharp 1-pixel alternating micro-detail + macro rings.
+                let fine = if (x ^ y) & 1 == 0 { 22u8 } else { 0u8 };
+                let r = ((x / 8) % 200) as u8 + fine;
+                let g = ((y / 8) % 200) as u8 + fine;
+                let b = (((x + y) / 16) % 180) as u8 + fine;
+                src.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let pic = SourceImage::rgb8(w, h, src.clone()).unwrap();
+
+        // Simulate DiT that blurred away 1-pixel Nyquist detail globally AND painted a 128x128 edit.
+        let mut dit = src.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                if (448..576).contains(&x) && (448..576).contains(&y) {
+                    dit[off] = 245;
+                    dit[off + 1] = 40;
+                    dit[off + 2] = 30;
+                } else {
+                    // Destroy 1-px Nyquist detail (simulating 2048->4096 VAE softening).
+                    dit[off] = ((x / 8) % 200) as u8 + 11;
+                    dit[off + 1] = ((y / 8) % 200) as u8 + 11;
+                    dit[off + 2] = (((x + y) / 16) % 180) as u8 + 11;
+                }
+            }
+        }
+        let cfg = KeepUnchangedConfig {
+            measure_side: 256,
+            ..KeepUnchangedConfig::snapback()
+        };
+        let (snapped, kept) = preserve_unchanged_rgb8(&pic, &dit, w, h, &cfg).unwrap();
+        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
+        assert!(kept.fraction > 0.85, "expected >85% preserved, got {}", kept.fraction);
+        // Every single 1-pixel Nyquist sample outside the edit MUST match the raw full-res source
+        // BIT-EXACT (proving zero 512/2048 downscale loss!).
+        for &(tx, ty) in &[(11, 12), (12, 12), (100, 101), (900, 901), (1010, 1011)] {
+            let off = (ty * w + tx) * 3;
+            assert_eq!(
+                &snapped[off..off + 3],
+                &src[off..off + 3],
+                "full-res Nyquist pixel ({tx},{ty}) lost sharpness"
+            );
+        }
+        // Center of edited patch stays bright red!
+        let fg = (512 * w + 512) * 3;
+        assert!(snapped[fg] > 220 && snapped[fg + 1] < 60 && snapped[fg + 2] < 60);
+    }
+
+    #[test]
+    fn snapback_recovers_2px_shift_before_diffing_with_zero_edge_ghosting() {
+        let (w, h) = (128usize, 128usize);
+        let pic = synthetic_textured_picture(w, h);
+        let src_01 = composite_over_white_chw(&pic);
+        // Simulate DiT output with a +2 px horizontal & -2 px vertical global drift PLUS a localized
+        // green edit patch in [48..80, 48..80] (in shifted coordinates).
+        let shifted_01 = warp_chw(
+            &src_01,
+            3,
+            h,
+            w,
+            1.0,
+            1.0,
+            -4.0 / w as f64, // +2 px shift
+            4.0 / h as f64,  // -2 px shift
+            WarpMode::Bicubic,
+        );
+        let mut dit_rgb = vec![0u8; w * h * 3];
+        let hw = w * h;
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let off = i * 3;
+                if (48..80).contains(&x) && (48..80).contains(&y) {
+                    dit_rgb[off] = 20;
+                    dit_rgb[off + 1] = 210;
+                    dit_rgb[off + 2] = 60;
+                } else {
+                    dit_rgb[off] = (shifted_01[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dit_rgb[off + 1] = (shifted_01[hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dit_rgb[off + 2] =
+                        (shifted_01[2 * hw + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
+        let cfg = KeepUnchangedConfig {
+            measure_side: 128,
+            ..KeepUnchangedConfig::snapback()
+        };
+        let (snapped, kept) = preserve_unchanged_rgb8(&pic, &dit_rgb, w, h, &cfg).unwrap();
+        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
+        assert!(
+            kept.shift.0.abs() > 1.0 && kept.shift.1.abs() > 1.0,
+            "FFT alignment failed to recover ~2 px shift: {:?}",
+            kept.shift
+        );
+        assert!(
+            kept.fraction > 0.70,
+            "aligned localized edit should preserve >70% background, got {}",
+            kept.fraction
+        );
+        // Untouched high-contrast background corners must be restored BIT-EXACT (zero ghosting!).
+        for &(tx, ty) in &[(6, 6), (120, 8), (8, 120), (118, 118)] {
+            let off = (ty * w + tx) * 3;
+            assert_eq!(
+                &snapped[off..off + 3],
+                &pic.pixels[off..off + 3],
+                "shifted background pixel ({tx},{ty}) ghosted instead of snapping back"
+            );
+        }
+        // Center of edited patch stays bright green!
+        let fg = (64 * w + 64) * 3;
+        assert!(snapped[fg + 1] > 180 && snapped[fg] < 60);
     }
 }

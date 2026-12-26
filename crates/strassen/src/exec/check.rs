@@ -305,6 +305,20 @@ fn check_input_in_backing(
     }
 }
 
+/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only a `by_segment` value may lie outside.
+fn check_output_in_backing(
+    graph: &OpGraph,
+    val: ValId,
+    slice: &ArenaSlice,
+    arena_backing_bytes: u64,
+    context: &str,
+) -> Result<(u64, u64), CheckError> {
+    match graph.by_segment.contains(&val) {
+        true => check_input_in_backing(slice, arena_backing_bytes, context),
+        false => check_slice_in_backing(slice, arena_backing_bytes, context),
+    }
+}
+
 /// The labels are written out only for an error: every output is compared with every live value.
 fn check_no_overlap(
     hazard: AliasHazard,
@@ -569,7 +583,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
-        if slice.is_outside() != (graph.in_place.contains(&val_id) && graph.inputs.contains(&val_id)) {
+        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.by_segment.contains(&val_id) || graph.inputs.contains(&val_id))) {
             return Err(CheckError::InvalidVmmReservation {
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
@@ -1436,7 +1450,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             ),
                         });
                     }
-                    let _ = check_slice_in_backing(
+                    let _ = check_output_in_backing(
+                        graph,
+                        expected_val,
                         &slice,
                         arena_backing_bytes,
                         &format!("{ctx} output {expected_val}"),
@@ -1670,8 +1686,8 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
 
                 // C. Verify outputs fit in backing and do not overlap any live value (WAR) or each other (WAW).
                 for (i, &(out_val, out_slice)) in output_slices.iter().enumerate() {
-                    let (_, end) = check_slice_in_backing(&out_slice, arena_backing_bytes, &ctx)?;
-                    if end > peak_verified_arena_bytes {
+                    let (_, end) = check_output_in_backing(graph, out_val, &out_slice, arena_backing_bytes, &ctx)?;
+                    if !out_slice.is_outside() && end > peak_verified_arena_bytes {
                         peak_verified_arena_bytes = end;
                     }
                     let is_readonly_reshape_alias = matches!(node.op, OpKind::Reshape { .. })
@@ -1966,6 +1982,21 @@ fn verify_segment_opts(
             for &v in &node.inputs {
                 consumers.entry(v).or_default().push(idx);
             }
+        }
+    }
+
+    for (idx, op) in plan.schedule.iter().enumerate() {
+        let ScheduleOp::ComputeNode { input_slices, output_slices, .. } = op else { continue };
+        let opt = plan.segment_opts.iter().find(|seg| (seg.start_op..seg.end_op).contains(&idx)).map(|seg| &seg.plan);
+        let skipped = opt.is_some_and(|opt| opt.skip_ops.contains(&idx));
+        let by_segment = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val));
+        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped);
+        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && !graph.in_place.contains(val) && !skipped && !by_segment(val));
+        if let Some((val, _)) = written.or(read) {
+            return Err(CheckError::InvalidScheduleOpt {
+                context: format!("by_segment[{val}]"),
+                detail: format!("op {idx} needs it whole, and the plan has no room for it"),
+            });
         }
     }
 
