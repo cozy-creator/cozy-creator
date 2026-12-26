@@ -29,6 +29,7 @@ mod calls;
 pub use calls::GpuGrantCounters;
 mod clients;
 mod journal;
+mod plans;
 mod private_journal;
 mod project_objects;
 mod launch_identity;
