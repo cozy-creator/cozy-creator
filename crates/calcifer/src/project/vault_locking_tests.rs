@@ -724,7 +724,8 @@ async fn a_failed_unlock_leaves_the_project_locked() {
     }
 }
 
-/// The disk refuses each save of a project: it's unlocked all the same, to be read, and says so. It locks too.
+/// The disk refuses each save of a project: it's unlocked all the same, to be read, and says so. It locks too. So does one whose decryption
+/// was interrupted, and it also names that one's folder if it can't go.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_is_unlocked_while_the_disk_refuses_its_saves() {
@@ -733,32 +734,39 @@ async fn a_project_is_unlocked_while_the_disk_refuses_its_saves() {
         return eprintln!("skipped: root writes to every folder");
     }
     let _serial = VAULT_TEST_SERIAL.lock().await;
-    let temp = tempfile::tempdir().unwrap();
-    let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
-    let vault = open_test_vault(&api, temp.path(), "film", "one");
-    clocks_off(&vault.root);
-    let view = vault.mount.view.clone();
-    let of = [db::DB, "project.db-wal", "project.db-shm"].map(|name| view.join(name));
-    // Open until its files are read: the last connection to close takes its log with it.
-    let open = db::open(&of[0]).unwrap();
-    db::set_meta(&open, &of[0], "beside", Some("1")).unwrap();
-    let left = of.each_ref().map(|path| fs::read(path).unwrap());
-    drop(open);
-    let_go(&api, &vault);
-    // As a Calcifer that was killed left them. No new file can be made beside them, as on a full disk.
-    for (path, bytes) in of.iter().zip(left) { fs::write(path, bytes).unwrap(); }
-    let mode = |mode| fs::set_permissions(&view, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o555);
-    let ask = |action: &str, id: &str| {
-        let (events, _) = tokio::sync::watch::channel(::api::calcifer::project::VaultEvent::Accepted { action: action.into() });
-        tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked(action, Some("one")), &mut Progress::with_operation(events, id.into(), "binding".into())))
-    };
-    mark_closing(&mut held(&vault.root).unwrap().lock().unwrap());
-    let opened = ask("unlock", "first").unwrap();
-    assert!(opened.vault.state == "unlocked" && opened.unfinished.is_some_and(|why| why.contains("can't save anything now")));
-    assert_eq!(api.projects.open(&api, &vault.root).unwrap().folder.refusal().unwrap().code, super::super::folder::DISK_FAILED);
-    assert_eq!(ask("lock", "second").unwrap().vault.state, "locked");
-    mode(0o755);
+    for (decrypted, stays) in [(false, false), (true, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+        let vault = open_test_vault(&api, temp.path(), "film", "one");
+        clocks_off(&vault.root);
+        let view = vault.mount.view.clone();
+        let of = [db::DB, "project.db-wal", "project.db-shm"].map(|name| view.join(name));
+        // Open until its files are read: the last connection to close takes its log with it.
+        let open = db::open(&of[0]).unwrap();
+        db::set_meta(&open, &of[0], "beside", Some("1")).unwrap();
+        let left = of.each_ref().map(|path| fs::read(path).unwrap());
+        drop(open);
+        let_go(&api, &vault);
+        // As a Calcifer that was killed left them. No new file can be made beside them, as on a full disk.
+        for (path, bytes) in of.iter().zip(left) { fs::write(path, bytes).unwrap(); }
+        let mode = |mode| fs::set_permissions(&view, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let ask = |action: &str, id: &str| {
+            let (events, _) = tokio::sync::watch::channel(::api::calcifer::project::VaultEvent::Accepted { action: action.into() });
+            tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked(action, Some("one")), &mut Progress::with_operation(events, id.into(), "binding".into())))
+        };
+        let staged = decrypted.then(|| decryption_left(&vault).staged);
+        if stays { decrypt_tests::undeletable(staged.as_ref().unwrap(), false); }
+        mark_closing(&mut held(&vault.root).unwrap().lock().unwrap());
+        let opened = ask("unlock", "first").unwrap();
+        let said = opened.unfinished.unwrap();
+        assert!(opened.vault.state == "unlocked" && said.contains("can't save anything now"), "{said}");
+        assert_eq!(staged.as_ref().map(|staged| (staged.exists(), said.contains(staged.to_str().unwrap()))), decrypted.then_some((stays, stays)), "{said}");
+        assert_eq!(api.projects.open(&api, &vault.root).unwrap().folder.refusal().unwrap().code, super::super::folder::DISK_FAILED);
+        let locked = ask("lock", "second").map_or_else(|why| why.code.to_string(), |changed| changed.vault.state);
+        assert_eq!(locked, if stays { "project_storage_pending" } else { "locked" });
+        mode(0o755);
+    }
 }
 
 /// A run that still writes into the project holds up its closing after an unlock that failed. Nothing reads it from then on, and it locks as
@@ -880,18 +888,14 @@ async fn an_undone_change_s_work_folder_keeps_no_project_shut() {
         let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
         let vault = open_test_vault(&api, temp.path(), "film", "one");
         clocks_off(&vault.root);
-        fs::remove_file(change_left(&vault.root, None).join("film.txt")).unwrap();
-        let mut record = conversion(&vault.root).unwrap().unwrap();
-        (record.remove_source, record.verified, record.ready) = (true, false, false);
-        if decrypts {
-            let generation = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap().info().generation;
-            record.plain = Some(PlainConversion { project_id: vault.id.clone(), generation, ready: false, source_id: record.root_id.unwrap(), staged_id: record.staged_id.unwrap(), cleanup_started: false });
-            fs::write(record.staged.join("clip.mp4"), "a clip").unwrap();
-        } else {
+        let mut record = decryption_left(&vault);
+        if !decrypts {
+            record.plain = None;
+            fs::remove_file(record.staged.join("clip.mp4")).unwrap();
             record.source_key = Some(std::mem::replace(&mut record.key_id, "another".into()));
             fs::create_dir(record.staged.join(BACKING)).unwrap();
+            save_conversion(&record).unwrap();
         }
-        save_conversion(&record).unwrap();
         decrypt_tests::undeletable(&record.staged, closed);
         let (staged, beside) = (record.staged.to_str().unwrap(), fs::read_dir(vault.root.parent().unwrap()).unwrap().count());
         for _ in 0..2 {
@@ -1064,6 +1068,18 @@ pub(in crate::project) fn change_left(root: &FsPath, source_key: Option<String>)
         remove_source: false, source_id: id(&saved), root_id: id(root), staged_id: id(&staged), ready: true, internal: true, source_key, backing_id: id(&root.join(BACKING)),
         verified: true, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None, forms: false }).unwrap();
     saved
+}
+
+/// What a decryption leaves that was interrupted as it copied.
+fn decryption_left(vault: &TestVault) -> Conversion {
+    fs::remove_file(change_left(&vault.root, None).join("film.txt")).unwrap();
+    let mut record = conversion(&vault.root).unwrap().unwrap();
+    (record.remove_source, record.verified, record.ready) = (true, false, false);
+    let generation = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap().info().generation;
+    record.plain = Some(PlainConversion { project_id: vault.id.clone(), generation, ready: false, source_id: record.root_id.unwrap(), staged_id: record.staged_id.unwrap(), cleanup_started: false });
+    fs::write(record.staged.join("clip.mp4"), "a clip").unwrap();
+    save_conversion(&record).unwrap();
+    record
 }
 
 /// A project isn't locked while it's open, nor closed with an unencrypted copy in its folder, whatever became of its last storage change.

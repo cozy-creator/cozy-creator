@@ -287,7 +287,7 @@ impl Progress {
             let changed = tx.execute("UPDATE project_vault_operations SET state=?3 WHERE id=?1 AND binding=?2", rusqlite::params![id,binding,state])?;
             if changed != 1 { return Err(crate::store::StoreError::Protected("vault_operation_receipt_missing".into())); }
             Ok(())
-        }).map_err(|_| Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't save the record of this project's operation."))
+        }).map_err(|_| store.refusal().unwrap_or_else(|| Error::new(Kind::Unavailable, "vault_operation_receipt", "Cozy couldn't save the record of this project's operation.")))
     }
     pub(super) fn begin_inventory(&mut self) { self.files_total = 0; self.bytes_total = 0; self.planned.clear(); self.read.clear(); }
     pub(super) fn plan_file(&mut self, path: PathBuf, bytes: u64) { self.files_total += 1; self.planned.push(path); self.bytes_total = self.bytes_total.saturating_add(bytes); }
