@@ -7383,7 +7383,7 @@ impl Walk {
                             let outcome = tokio::select! {
                                 biased;
                                 made_before = &mut rewrite => made_before,
-                                // What's ready goes after it, or its model would be loaded between two renders; and no one waits for it to be made.
+                                // What's ready goes in line after it, so that its model needn't be loaded between two renders, and doesn't wait until it's made.
                                 _ = is_in_line => {
                                     member.awaits_rewrite();
                                     _rewriting = Some(OnTheWay::new(&self.project.rewriting, &key));
