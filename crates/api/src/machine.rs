@@ -1775,6 +1775,27 @@ pub enum InterconnectClass {
     PcieSlow,
 }
 
+/// Where a machine's memory can go beside RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Swap {
+    /// Nowhere: its container may not swap, or its host has no swap.
+    Off,
+    /// Compressed, in RAM.
+    Zram,
+    /// To a disk.
+    Disk,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Swap {
+    /// What it keeps in memory stays there, as an encrypted project's files must.
+    pub fn stays_in_ram(self) -> bool {
+        matches!(self, Self::Off | Self::Zram)
+    }
+}
+
 impl InterconnectClass {
     /// Coarse fallback derived from the legacy `StatusFrame::nvlink` boolean when `interconnect`
     /// is absent on an older node status frame.
@@ -1784,7 +1805,7 @@ impl InterconnectClass {
 }
 
 /// The machine's picture. Without a machine-scope cap, `GET /v1/status` answers identity,
-/// version and the readiness `receipt` only. With one it answers all of it,
+/// version, `swap` and the readiness `receipt` only. With one it answers all of it,
 /// and as SSE (`Accept: text/event-stream`) sends the whole frame again whenever it changes. An
 /// open stream is not activity.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1865,6 +1886,9 @@ pub struct StatusFrame {
     /// lie in the project itself, on a person's own computer, or it doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_memory_bytes: Option<u64>,
+    /// None: it doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<Swap>,
     /// The caller's lists' items (`PUT /v1/upcoming`, `/v1/prepare`), each as its run stands: ready once it succeeded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<RunState>,

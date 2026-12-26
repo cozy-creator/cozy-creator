@@ -72,6 +72,25 @@ pub fn swap() -> (u64, u64) {
     sys::swap()
 }
 
+/// Where this process's memory can go beside RAM, by what its cgroups and the host allow now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swap {
+    /// Nowhere: its cgroups allow no swap (v2), or the host has none.
+    Off,
+    /// Compressed, in RAM.
+    Zram,
+    /// To a disk.
+    Disk,
+    Unknown,
+}
+
+pub fn swaps_to() -> Swap {
+    #[cfg(target_os = "linux")]
+    return sys::swaps_to();
+    #[cfg(not(target_os = "linux"))]
+    Swap::Unknown
+}
+
 /// The host stalling on memory now: PSI's `some avg10` above this (a tenth of the last 10 s with a
 /// task waiting on memory). Paul's laptop, swap full all day on 11-06, sampled at most 3.7.
 pub const STALLED: f32 = 10.0;

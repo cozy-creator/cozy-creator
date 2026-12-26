@@ -1914,6 +1914,9 @@ impl Runs {
             let models = self.warm_models(actor, id, &spec, &*observe, stoppable)?;
             return warm_result(json!({}), models);
         }
+        if self.service.engine.files_may_leave() {
+            return Err(refused("machine_swaps", api::output_capacity::SWAPS));
+        }
         if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
             return Err(refused("machine_memory_small", api::output_capacity::NO_ROOM));
         }

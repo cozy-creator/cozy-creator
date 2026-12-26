@@ -14,6 +14,8 @@ pub fn for_callable(interface: &Value, name: &str, room: u64) -> io::Result<u64>
     Ok(declared.max(DEFAULT_BYTES).max(room))
 }
 
+/// Why a machine refuses a run whose files it can't be sure to keep in memory (`machine_swaps`).
+pub const SWAPS: &str = "This machine may write its memory to its disk, so it takes no encrypted project's runs. Run it on another machine.";
 /// Why a run ends that no memory is left for beside such files (`machine_memory_small`).
 pub const NO_ROOM: &str = "This machine has too little memory left for this run: an encrypted project's files are only ever kept in memory here. Run it on one with more memory.";
 

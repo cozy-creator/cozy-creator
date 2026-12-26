@@ -430,7 +430,7 @@ impl Engine {
         } else {
             api::config::EncryptObjects::Off
         };
-        Self::open_with_options(root, store, zero_trace, encrypt_objects, register_global)
+        Self::open_with_options(root, store, zero_trace, encrypt_objects, register_global, crate::sealed_vault::no_swap)
     }
 
     pub(crate) fn open_with_options(
@@ -439,12 +439,14 @@ impl Engine {
         zero_trace: bool,
         encrypt_objects: api::config::EncryptObjects,
         register_global: bool,
+        swap: fn() -> api::machine::Swap,
     ) -> io::Result<Arc<Self>> {
         let sealed_vault = if zero_trace || encrypt_objects == api::config::EncryptObjects::Ephemeral
         {
             Some(crate::sealed_vault::SealedVaultManager::open(
                 root,
                 register_global,
+                swap,
             )?)
         } else {
             None
@@ -463,6 +465,7 @@ impl Engine {
             true,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
     }
 
@@ -1154,6 +1157,14 @@ impl Engine {
     /// Whether the current scope's working files are kept in memory only.
     pub(crate) fn files_in_memory(&self) -> bool {
         self.backend.sealed_vault.is_some() && crate::sealed_vault::in_project()
+    }
+    /// Where this machine's memory can go now (`sealed_vault::swap`).
+    pub(crate) fn swap(&self) -> api::machine::Swap {
+        self.backend.sealed_vault.as_ref().map_or_else(crate::sealed_vault::swap, |vault| (vault.swap)())
+    }
+    /// The current scope's files are kept in memory here, and that can go to a disk now.
+    pub(crate) fn files_may_leave(&self) -> bool {
+        self.files_in_memory() && !self.swap().stays_in_ram()
     }
 
     /// About what the files of run `id` of the current scope take in memory. 0: it has none, or they aren't kept there.
@@ -7411,6 +7422,7 @@ pub(crate) mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
 
@@ -7574,6 +7586,7 @@ pub(crate) mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
 
@@ -7628,6 +7641,7 @@ pub(crate) mod tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let scope = "project:ephemeral-custody";

@@ -216,6 +216,12 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     }
 }
 
+/// What a person is told of a machine that takes no work of an encrypted project.
+fn takes_no_encrypted(m: &api::calcifer::Machine) -> Option<&str> {
+    let said = m.status.as_ref()?.takes_no_encrypted.trim_end_matches('.');
+    (!said.is_empty()).then_some(said)
+}
+
 /// `cozy machine use` (cl-873): the current project's machines, which its runs and renders go to unless a run names its own.
 async fn use_machines(ctx: &Context, machines: Vec<String>) -> Result<ExitCode, Error> {
     let project = crate::project::identity(ctx).await?;

@@ -3006,7 +3006,7 @@ pub(crate) mod tests {
 
     impl Elsewhere {
         pub(crate) async fn new() -> Self {
-            use ::api::machine::{NodePhase, StatusFrame, capability::{MlDsa65VerifyingKey, verify}};
+            use ::api::machine::{NodePhase, StatusFrame, Swap, capability::{MlDsa65VerifyingKey, verify}};
             use axum::{Json, Router, http::{HeaderMap, Method, StatusCode, Uri}, response::{IntoResponse as _, Sse, sse::Event}, routing::{delete, get}};
             use futures_util::StreamExt as _;
 
@@ -3032,6 +3032,12 @@ pub(crate) mod tests {
                     if silent.load(Ordering::Acquire) {
                         return std::future::pending().await;
                     }
+                    let mut frame = StatusFrame::default();
+                    frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                    if token.is_empty() && path == "/v1/status" {
+                        frame.swap = Some(Swap::Off);
+                        return Json(frame).into_response();
+                    }
                     if let Err(why) = signed {
                         return refuse(StatusCode::UNAUTHORIZED, "credential", "capability_invalid", why.to_string());
                     }
@@ -3050,9 +3056,7 @@ pub(crate) mod tests {
                     if path.starts_with("/v1/runs") {
                         return refuse(StatusCode::NOT_FOUND, "not_found", "run_not_found", "no such run".into());
                     }
-                    let mut frame = StatusFrame::default();
-                    frame.node.phase = NodePhase::Ready;
-                    frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                    (frame.node.phase, frame.swap) = (NodePhase::Ready, Some(Swap::Disk));
                     if headers.get("accept").is_some_and(|accept| accept == "text/event-stream") {
                         let first = Event::default().event("status").json_data(frame).unwrap();
                         let open = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(first)]).chain(futures_util::stream::pending());
@@ -3192,6 +3196,25 @@ pub(crate) mod tests {
         let ordered = MachineRow { key: own, ..row };
         assert_eq!(crate::machines::row_signer(&ordered).err().unwrap().code, "key_unreadable");
 
+        machines.close();
+        calcifer.close();
+    }
+
+    /// What anybody may read off a rental never counts as its status here: where an encrypted project's work goes stands on its answer to a
+    /// signed call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rentals_status_is_its_answer_to_a_signed_call() {
+        let rental = Elsewhere::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (calcifer, machines, home) = rental.computer(dir.path());
+        let key = rental.sign_in(&home);
+        machines.list_hub(rental.hub.as_str()).await;
+        assert!(calcifer.link("ryuk").unwrap().unwrap().status().await.is_err(), "it doesn't know this key yet");
+        assert!(machines.frame("ryuk").is_none());
+
+        rental.admit(&key);
+        rental.soon("Calcifer doesn't follow it", || machines.live_frame("ryuk").is_some()).await;
+        assert_eq!(machines.live_frame("ryuk").unwrap().swap, Some(::api::machine::Swap::Disk));
         machines.close();
         calcifer.close();
     }

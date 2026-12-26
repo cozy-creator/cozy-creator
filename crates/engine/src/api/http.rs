@@ -2133,6 +2133,7 @@ mod tests {
             false,
             encrypt_objects,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
@@ -4336,6 +4337,7 @@ mod tests {
             false,
             api::config::EncryptObjects::Off,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));

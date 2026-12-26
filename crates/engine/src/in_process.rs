@@ -369,6 +369,7 @@ impl InProcessHost {
                 false,
                 encrypt_objects,
                 false,
+                crate::sealed_vault::swap,
             )?;
             service.configure_store_writer(store_writer.clone());
             let mut service_guard = ServiceGuard(Some(service.clone()));
@@ -2307,6 +2308,7 @@ impl SealedVaultWorkerServer {
             false,
             ::api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));

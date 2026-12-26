@@ -1753,6 +1753,10 @@ kept_alive_ms?: number | null,
  */
 locked_projects?: number,
 /**
+ * Why no work of an encrypted project goes there, and what to do; empty: it may.
+ */
+takes_no_encrypted?: string,
+/**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
 protocol_version?: number, worker_id: string,
