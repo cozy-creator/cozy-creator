@@ -732,6 +732,13 @@ pub struct LiveBackendStats {
     pub host_ram_restored_bytes_total: u64,
 }
 
+impl LiveBackendStats {
+    /// Bytes of weights copied to the device so far, to stay or for one run.
+    pub(crate) fn weights_copied(&self) -> u64 {
+        self.pinned_bytes_uploaded_total.saturating_add(self.streamed_bytes_h2d_total)
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl LiveBackendStats {
     /// Counts what a load queued, and says which way it went.
@@ -1897,7 +1904,8 @@ impl LiveExecBackend {
     }
 
     /// Whether the weights that steps from `step` on have read stay where they are when another, which reads `needed`,
-    /// takes `bytes` beside them. `prepare` lets those go first that were unread longest.
+    /// takes `bytes` beside them. `prepare` lets the others go first if `step` is a draft head's target's
+    /// ([`Self::set_target_step`]).
     pub(crate) fn weights_stay_beside(&self, bytes: u64, step: u64, needed: &BTreeSet<WeightKey>) -> bool {
         let lacking = self.beyond_limit(bytes);
         if !self.retain_pinned_within_budget || lacking == 0 {
@@ -1908,6 +1916,15 @@ impl LiveExecBackend {
             return lacking <= state.pinned.unread_since(step, needed);
         }
         lacking <= self.cpu_pinned.unread_since(step, needed)
+    }
+
+    /// Says which step was the last of the model that a draft head writes for, if there is one: what it read leaves last.
+    pub(crate) fn set_target_step(&mut self, step: Option<u64>) {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &mut self.cuda_state {
+            state.pinned.set_target_step(step);
+        }
+        self.cpu_pinned.set_target_step(step);
     }
 
     /// The last step prepared.
@@ -2118,7 +2135,7 @@ impl LiveExecBackend {
 
     /// Live state in host memory would cross the bus at every step. So as long as the GPU has no `len` bytes for what
     /// `make` does, others leave first: idle tensors, then the working memory and the graphs that the next step makes
-    /// again, then weights, unread longest first, and last what other running requests keep. `in_use` stays.
+    /// again, then weights, those needed last first, and last what other running requests keep. `in_use` stays.
     fn making_room<T>(
         &mut self,
         len: u64,
@@ -2160,7 +2177,7 @@ impl LiveExecBackend {
         }
     }
 
-    /// Weights leave, unread longest first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
+    /// Weights leave, those needed last first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
     fn idle_weights_leave(&mut self, bytes: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_ref() {
@@ -12532,7 +12549,7 @@ impl LiveExecBackend {
             }
         }
 
-        // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, unread longest first;
+        // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, those needed last first;
         //    without cross-plan retention all of them do (#5331).
         let victims = match retains {
             true => state.pinned.idle_victims(lacking, |key| required_pinned.contains_key(key)),
