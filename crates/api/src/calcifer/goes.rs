@@ -200,12 +200,12 @@ impl Goes {
     }
 
     /// The words of the go in hand: what's the same in the whole shot, how the one before ended, and what happens in this one. Whoever
-    /// isn't in it goes unsaid, or its model shows them all the same.
+    /// isn't in it isn't described, or its model shows them all the same; whoever is only still there from the one before, it shows twice.
     fn told(&self) -> Option<String> {
         let divided = self.divided.as_ref()?;
         let (same, segment) = (&divided.same, divided.segments.get(self.made.len())?);
         let before = self.made.len().checked_sub(1).and_then(|last| divided.segments.get(last));
-        let told: Vec<&str> = before.map(|before| before.ends.as_str()).into_iter().chain([segment.happens.as_str(), segment.ends.as_str()]).collect();
+        let told = [segment.happens.as_str(), segment.ends.as_str()];
         // The first is whom it's about, also where a segment only says "she".
         let people: Vec<&String> = same.people.iter().enumerate().filter(|(n, who)| *n == 0 || speaks_of(&told, who)).map(|(_, who)| who).collect();
         let of = |name: &str| match name {
