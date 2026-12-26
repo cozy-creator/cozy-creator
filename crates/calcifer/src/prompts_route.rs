@@ -263,6 +263,7 @@ pub(crate) async fn route(
         asked.max_vram_gb,
         input,
         asked.refresh_catalog,
+        ::api::machine::Priority::Interactive,
         Some(api.stop_signal()),
     )
     .await
@@ -298,7 +299,7 @@ mod tests {
 
         let observed = response(crate::vlm::ChatExecution {
             executed_machine: Some("gpu-a".into()),
-            effective_priority: Some(::api::machine::RequestPriority::Interactive),
+            effective_priority: Some(::api::machine::Priority::Interactive),
         });
         assert_eq!(observed["executed_machine"], "gpu-a");
         assert_eq!(observed["effective_priority"], "interactive");

@@ -46,7 +46,7 @@ pub mod update;
 pub mod yaml;
 
 pub use cozy_plugin_spec::{
-    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, PriorityClass,
+    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities,
 };
 
 /// The commit this build is from (`build.rs`).

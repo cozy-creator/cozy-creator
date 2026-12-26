@@ -3693,7 +3693,8 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
     })();
     outcome.map_err(|why| {
         let next = if root.join(KEYBAG_FILE).is_file() { "Keep its backing, keybag and passphrase. Setup is unfinished; inspect the retained storage before retrying in a new empty directory." }
-            else { "No project state was written. The unfinished backing is preserved; inspect it before retrying in a new empty directory." };
+            else if root.join(BACKING).exists() { "No project state was written. The unfinished backing is preserved; inspect it before retrying in a new empty directory." }
+            else { "Nothing of it was kept, so you can try again in the same folder." };
         error("vault_creation", format!("Encrypted project setup at {} could not finish: {}. {next}", root.display(), why.message))
     })?;
     Ok(recovery)

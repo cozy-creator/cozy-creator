@@ -694,11 +694,6 @@ mod tests {
                 "{}/quantize MUST declare concurrency == Exclusive",
                 spec.id
             );
-            assert!(
-                !caps.is_interactive(),
-                "{}/quantize must NOT declare Interactive priority",
-                spec.id
-            );
 
             let doc = spec.to_package_manifest_json();
             let q_fn = doc["functions"]

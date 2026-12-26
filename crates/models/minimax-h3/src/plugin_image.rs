@@ -36,19 +36,19 @@ use crate::image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_LATENT_CHANNELS, H3_IMAGE_MAX_PICTURES,
     H3_IMAGE_NOISE_AUG, H3_IMAGE_STEPS, H3_IMAGE_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_VAE_SHORT_EDGES,
     H3_IMAGE_VISION_SHORT_EDGES, MinimaxH3ImageConfig, bound_short_edge,
-    build_h3_image_packed_layout, draw_h3_image_rng, encode_h3_image_reference_rgb8,
-    h3_image_sigmas_f32, h3_image_timesteps, pack_h3_image_condition_and_target_latents,
-    reference_latent_grid,
+    build_h3_image_packed_layout_with_compressed_refs, draw_h3_image_rng,
+    encode_h3_image_reference_rgb8, h3_image_sigmas_f32, h3_image_timesteps,
+    pack_h3_image_condition_and_target_latents_with_prune, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageResumeMeta,
-    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
-    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source,
-    build_h3_image_prepare_hints, decode_and_finish_h3_image, decode_h3_image_resume_checkpoint,
-    encode_qwen3_vl_prompt, finish_h3_image_paused, h3_image_package_with_vae_slots, invalid_op,
-    mount_h3_image_dit_trunk, open_staged_references, push_text_tag_segments, resolve_adaln_source,
-    resolve_image_attn_and_seed, sample_h3_image_dit, unpatchify_h3_target_rows,
-    validate_even_latent_grid,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
+    H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome,
+    H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
+    build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
+    decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
+    h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
+    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
@@ -281,6 +281,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
     let interior_preserve =
         is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
+    let profile = req.inference_profile();
+    let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
+    let kv_policy = H3ImageKvPolicy::for_profile(profile, H3_IMAGE_STEPS);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
     // H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
@@ -292,6 +295,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         text_tokens,
         token_tags,
         ref_even_grids,
+        ref_compressed_coords,
         ref_row_count,
         refined_text,
         outpaint_mask,
@@ -336,6 +340,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             ckpt.meta.text_len,
             ckpt.meta.token_tags,
             ckpt.meta.ref_grids,
+            ckpt.meta.ref_compressed_coords,
             ckpt.meta.cond_len,
             refined_text,
             ckpt.outpaint_mask,
@@ -460,10 +465,34 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-        let (cond_rows_f32, target_rows_f32, ref_row_count) = pack_h3_image_condition_and_target_latents(
-            &ref_slices, &ref_noise_slices, &draws.target_noise, target_lat_h, target_lat_w, H3_IMAGE_NOISE_AUG,
+        let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
+            &ref_slices,
+            &ref_noise_slices,
+            &draws.target_noise,
+            target_lat_h,
+            target_lat_w,
+            H3_IMAGE_NOISE_AUG,
+            prune_cfg.as_ref(),
+            interior_preserve,
         )
-        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents", e))?;
+        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
+        if packed_latents.spatial_stats.refs_compressed > 0 {
+            tracing::info!(
+                refs_compressed = packed_latents.spatial_stats.refs_compressed,
+                tokens_before = packed_latents.spatial_stats.tokens_before,
+                tokens_after = packed_latents.spatial_stats.tokens_after,
+                full_res = packed_latents.spatial_stats.full_res_tokens,
+                pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
+                dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
+                "minimax-h3-image spatial reference token compression complete"
+            );
+        }
+        let (cond_rows_f32, target_rows_f32, ref_row_count, ref_compressed_coords) = (
+            packed_latents.cond_rows,
+            packed_latents.target_rows,
+            packed_latents.cond_row_count,
+            packed_latents.ref_compressed_coords,
+        );
 
         let latent_outpaint = if can_latent_blend
             && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
@@ -492,6 +521,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             text_tokens,
             token_tags,
             ref_even_grids,
+            ref_compressed_coords,
             ref_row_count,
             refined_text,
             outpaint_mask,
@@ -514,8 +544,16 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         .collect();
     let adaln_source = resolve_adaln_source(req, &cfg.dit, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
 
-    let packed_layout = build_h3_image_packed_layout(&token_tags, &ref_even_grids, target_lat_h, target_lat_w)
-        .map_err(|e| invalid_op("build_h3_image_packed_layout", e))?;
+    let ref_specs: Vec<(u32, u32, Option<(u32, u32)>)> =
+        ref_even_grids.iter().map(|&(h, w)| (h, w, None)).collect();
+    let packed_layout = build_h3_image_packed_layout_with_compressed_refs(
+        &token_tags,
+        &ref_specs,
+        ref_compressed_coords.as_deref(),
+        target_lat_h,
+        target_lat_w,
+    )
+    .map_err(|e| invalid_op("build_h3_image_packed_layout_with_compressed_refs", e))?;
     if packed_layout.reference_rows != ref_row_count {
         return Err(AuthorError::InvalidShape {
             op: "minimax_h3_image::resume_checkpoint".into(),
@@ -563,6 +601,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             outlier_key_blocks: &meta.outlier_key_blocks,
             block_norm_weights: meta.block_norm_weights.as_deref(),
             mode: H3ImageSampleMode::PddSingle { has_dynamic_heads },
+            kv_policy,
         },
     )
     .await?;
@@ -582,6 +621,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 cond_len: ref_row_count,
                 token_tags,
                 ref_grids: ref_even_grids,
+                ref_compressed_coords,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),

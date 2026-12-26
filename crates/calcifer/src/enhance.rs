@@ -23,6 +23,7 @@ use ::api::{
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
+    machine::Priority,
     param_inference::{
         InferableParamSpec, collect_explicit_fields, collect_inferable_params,
         sanitize_param_value,
@@ -192,7 +193,8 @@ pub(crate) struct Place {
     /// Nobody named the machine in `on` for it: were that one lost, the rewrite is placed again.
     pub placed: bool,
     pub hub: String,
-    pub speculative: bool,
+    /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
+    pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
 }
 
