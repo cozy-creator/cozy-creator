@@ -2825,6 +2825,83 @@ mod tests {
         assert_eq!(lone.cond_row_count, 144, "a lone reference stays whole");
         assert!(lone.ref_compressed_coords.is_none());
 
+        // 2a-ii. Targeted `WhiteMarginPruneConfig` (`cr-677`): active even in `Quality`
+        // (`prune_cfg = None`) and on a lone non-edit character sheet, preserves 100% of an edit
+        // `<Picture 1>` base (`protect_first_ref = true`), and leaves a sage-green wall untouched!
+        let wm_cfg = WhiteMarginPruneConfig::default();
+        let mut sage_rgb = vec![0u8; img_w * img_h * 3];
+        for px in sage_rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&[184, 200, 180]);
+        }
+        let sage_guide =
+            SpatialRgbGuide::from_rgb8(&sage_rgb, img_w, img_h, (rh / 2) as usize, (rw / 2) as usize)
+                .unwrap();
+
+        let wm_single_sheet = crate::image_h3::pack_h3_image_condition_and_target_latents_with_pruning(
+            &[(rh, rw, &noisy_ref_lat)],
+            &[(rh, rw, ref_noise.as_slice())],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            None,
+            Some(&wm_cfg),
+            Some(std::slice::from_ref(&rgb_guide)),
+            false,
+        )
+        .unwrap();
+        // 4×4 foreground + 1-token halo = 6×6 = 36 kept / 144 total -> 108 dropped (75%)!
+        assert_eq!(wm_single_sheet.cond_row_count, 36);
+        assert_eq!(wm_single_sheet.white_margin_pruned.len(), 1);
+        assert_eq!(wm_single_sheet.white_margin_pruned[0].ref_idx, 0);
+        assert_eq!(wm_single_sheet.white_margin_pruned[0].kept_tokens, 36);
+        assert_eq!(wm_single_sheet.white_margin_pruned[0].dropped_tokens, 108);
+        let wm_layout = build_h3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(rh, rw, None)],
+            wm_single_sheet.ref_compressed_coords.as_deref(),
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(wm_layout.reference_rows, 36);
+        let wm_ph3_layout = build_ph3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(rh, rw, None)],
+            wm_single_sheet.ref_compressed_coords.as_deref(),
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(wm_ph3_layout.condition_rows, 36);
+
+        // Edit `<Picture 1>` (`protect_first_ref = true`) MUST NEVER be pruned even if white-bordered,
+        // while non-edit `<Picture 2>` (character sheet) IS pruned and `<Picture 3>` (sage wall) stays whole!
+        let wm_edit_plus_refs = crate::image_h3::pack_h3_image_condition_and_target_latents_with_pruning(
+            &[
+                (rh, rw, &noisy_ref_lat),
+                (rh, rw, &noisy_ref_lat),
+                (rh, rw, &noisy_ref_lat),
+            ],
+            &[
+                (rh, rw, ref_noise.as_slice()),
+                (rh, rw, ref_noise.as_slice()),
+                (rh, rw, ref_noise.as_slice()),
+            ],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            None,
+            Some(&wm_cfg),
+            Some(&[rgb_guide.clone(), rgb_guide.clone(), sage_guide]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(wm_edit_plus_refs.cond_row_count, 144 + 36 + 144);
+        assert_eq!(wm_edit_plus_refs.white_margin_pruned.len(), 1);
+        assert_eq!(wm_edit_plus_refs.white_margin_pruned[0].ref_idx, 1);
+
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,
         //     and `min_cond_tokens == H3_DEFAULT_KV_MIN_COND_TOKENS` (1024). No profile has the cache on.
