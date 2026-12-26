@@ -105,6 +105,8 @@ pub(crate) struct Machines {
     pub(crate) by_hand: Mutex<HashMap<String, Arc<crate::update::ByHand>>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
+    /// Whether state.db may hold an owed clean-up (`owed`): true at start, so the first answer looks; false once a look finds none.
+    pub(crate) maybe_owed: std::sync::atomic::AtomicBool,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
@@ -295,6 +297,7 @@ impl Machines {
             rc_ready: Notify::new(),
             by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
+            maybe_owed: true.into(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
@@ -1828,7 +1831,11 @@ impl Machines {
             if seen.stopped {
                 machine.state = MachineState::Stopped;
             }
-            machine.status = seen.frame.as_ref().map(|frame| self.visible(&row.name, frame));
+            machine.status = seen.frame.as_ref().map(|frame| {
+                let left_out = crate::placement::may_leave_ram(row, frame);
+                let takes_no_encrypted = left_out.map_or_else(String::new, |(why, what)| format!("it {why}, so an encrypted project's work doesn't go there. {what}"));
+                MachineStatus { takes_no_encrypted, ..self.visible(&row.name, frame) }
+            });
             held = seen.frame.as_ref().map(|f| f.runs.clone()).unwrap_or_default();
             activity = seen.frame.as_ref().map(|f| f.activity.clone()).unwrap_or_default();
             queue = seen.frame.as_ref().and_then(|f| f.queue.clone()).unwrap_or_default();
@@ -3730,6 +3737,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         others: vec![],
         kept_alive_ms: (frame.kept_alive_unix_ms > 0).then_some(frame.kept_alive_unix_ms),
         locked_projects: frame.vault_scopes.iter().filter(|scope| scope.locked && scope.scope.starts_with("project:")).count() as u32,
+        takes_no_encrypted: String::new(),
     }
 }
 

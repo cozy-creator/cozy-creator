@@ -1067,7 +1067,7 @@ pub struct Qwen3AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
-    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1175,7 +1175,7 @@ pub struct Qwen3WriteRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
-    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1269,7 +1269,7 @@ pub struct Qwen35AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
-    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1401,7 +1401,7 @@ pub struct Qwen35WriteRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
-    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1495,7 +1495,7 @@ pub struct Qwen4AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
-    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1627,7 +1627,7 @@ pub struct Qwen4WriteRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
-    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

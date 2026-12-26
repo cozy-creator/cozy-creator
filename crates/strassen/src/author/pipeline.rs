@@ -447,7 +447,7 @@ pub(crate) fn encode_f32_into(values: &[f32], dtype: DType, out: &mut [u8]) -> A
     debug_assert_eq!(out.len(), values.len() * dtype.byte_size());
     match dtype {
         DType::F32 => out.chunks_exact_mut(4).zip(values).for_each(|(o, v)| o.copy_from_slice(&v.to_le_bytes())),
-        DType::Bf16 => out.chunks_exact_mut(2).zip(values).for_each(|(o, v)| o.copy_from_slice(&f32_to_bf16_bits(*v).to_le_bytes())),
+        DType::Bf16 => out.as_chunks_mut().0.iter_mut().zip(values).for_each(|(o, v)| *o = f32_to_bf16_bits(*v).to_le_bytes()),
         DType::Fp16 => out.chunks_exact_mut(2).zip(values).for_each(|(o, v)| o.copy_from_slice(&f32_to_f16_bits(*v).to_le_bytes())),
         other => {
             return Err(AuthorError::InvalidOp {

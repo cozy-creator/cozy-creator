@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
-import type { Called, ErrorBody, Question, Returned, RunEvent, ToolField } from "../api/calcifer"
+import type { Called, ErrorBody, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
 import { follow } from "../panels/follow"
 import { CopyButton } from "../ui/Copyable"
@@ -23,7 +23,8 @@ import "./ChatCard.css"
 const CUT: Record<string, string> = {
   stopped: "You stopped this answer here.",
   length: "This answer reached its length limit. You can raise the limit in Settings, or ask it to go on.",
-  capacity: "This conversation is as long as the model can read. Start a new one to keep talking.",
+  capacity: "This answer stops here because the conversation is as long as the model can read. Ask it to go on, and it sums up the older messages first.",
+  memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
 }
 
 /** What turn `id`'s run thinks before it answers, as it comes. Heard to the run's end: its answer comes on another stream, which can be ahead. */
@@ -149,17 +150,47 @@ function Asked({ name, asked }: { name: string; asked: Question }) {
   )
 }
 
-function Thoughts({ text, live }: { text: string; live: boolean }) {
+/** A line that opens to `text`: what was thought, open while it's `live`, or what older messages were summed up to. */
+function Aside({ line, text, live, summary, children }: { line: string; text: string; live?: boolean; summary?: boolean; children?: ReactNode }) {
   const [open, setOpen] = useState<boolean>()
-  const shown = open ?? live
+  const shown = open ?? Boolean(live)
   return (
-    <div className="chat-thoughts" data-live={live || undefined}>
+    <div className="chat-thoughts" data-live={live || undefined} data-summary={summary || undefined}>
       <button type="button" aria-expanded={shown} onClick={() => setOpen(!shown)}>
         <Icon name="forward" />
-        {live ? "Thinking…" : "Thoughts"}
+        {line}
       </button>
-      {shown && <div className="chat-thought"><Markdown text={text.trim()} /></div>}
+      {shown && <div className="chat-thought"><Markdown text={text.trim()} />{children}</div>}
     </div>
+  )
+}
+
+/** Where the model stops reading older messages, what it reads instead, and the files in them it doesn't see any more. */
+function Summary({ text, unseen = [] }: SummaryNow) {
+  const files = unseen.length === 1 ? `one ${unseen[0]!.kind}` : unseen.every((file) => file.kind === unseen[0]!.kind) ? `${unseen.length} ${unseen[0]?.kind}s` : `${unseen.length} files`
+  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}`
+  return (
+    <Aside line={line} text={text} summary>
+      {unseen.length > 0 && (
+        <ul className="chat-unseen" aria-label="What the model no longer sees">
+          {unseen.map((file) => <li key={file.sha256}><Thumb sha256={file.sha256} cardWidth={72} exact />{file.name}</li>)}
+        </ul>
+      )}
+    </Aside>
+  )
+}
+
+const wordsIn = new Intl.Segmenter(undefined, { granularity: "word" })
+
+/** Older messages being summed up, with how much of that is written. */
+function SummingUp({ view, sum, children }: { view: NodeRecord; sum: SumNow; children?: ReactNode }) {
+  const written = useWords(view, sum.run ?? undefined)
+  const count = useMemo(() => [...wordsIn.segment(written ?? "")].filter((part) => part.isWordLike).length, [written])
+  return (
+    <p className="chat-note" data-summing>
+      Summing up the older messages to fit the model…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
+      {children}
+    </p>
   )
 }
 
@@ -198,7 +229,13 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const stopping = Boolean(live && suppressedTakesOf(view).has(live.id))
   // Between two of its answers, Calcifer does what the last one calls for, or waits for a word on what it asks (cl-1486).
   const work = view.asset?.work?.find((one) => said.some((turn) => turn.id === one.answer))
+  // Older messages summed up ahead of the next question, which needn't wait for that unless it wouldn't fit.
+  const sum = view.asset?.sums?.find((one) => one.answer && one.answer !== live?.summing?.answer && said.some((turn) => turn.id === one.answer))
   const [ending, setEnding] = useState<string>()
+  const endWork = (answer: string) => {
+    setEnding(answer)
+    void store.stopWork(answer).finally(() => setEnding(undefined))
+  }
 
   const now = useWords(view, live?.run)
   // Stopped, its run says nothing more; what it said stays until its version lands with it.
@@ -232,7 +269,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     if (look.current !== undefined) held?.querySelector(`[data-turn="${look.current}"]`)?.scrollIntoView({ block: "nearest" })
     else if (held && atEnd.current) held.scrollTop = held.scrollHeight
     look.current = undefined
-  }, [said, words, thinking, status, work])
+  }, [said, words, thinking, status, work, sum])
 
   const compose = (text: string) => store.setDraft(name, field.field, text)
   const send = () => {
@@ -329,10 +366,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
+              {turn.summary && <Summary {...turn.summary} />}
               {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
-                {thought && <Thoughts text={thought} live={turn === live && !answer} />}
+                {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
                 {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
@@ -342,11 +380,18 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
                 {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
+                {sum?.answer === turn.id && (
+                  <SummingUp view={view} sum={sum}>
+                    <button type="button" className="tb canvas-control" title="Stop summing up" disabled={ending === turn.id} onClick={() => endWork(turn.id)}><Icon name="stop" />Stop</button>
+                  </SummingUp>
+                )}
+                {turn === last && turn.unsummed && <p className="chat-note">Cozy couldn't sum up the older messages: {turn.unsummed}. It tries again when the conversation is longer.</p>}
+                {turn === last && turn.slow && !sum && <p className="chat-note">This conversation is long for this GPU, so answers can be slow.</p>}
                 {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
               </div>
               {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
@@ -402,9 +447,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           {busy
             ? <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === (work?.answer ?? saying)} onClick={() => {
                 if (live) return store.stopAsking(name, live)
-                const at = work?.answer ?? saying!
-                setEnding(at)
-                void store.stopWork(at).finally(() => setEnding(undefined))
+                endWork(work?.answer ?? saying!)
               }}><Icon name="stop" />Stop</button>
             : <button type="button" className="run chat-send" aria-label="Send" title="Send (Enter)" disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
         </div>

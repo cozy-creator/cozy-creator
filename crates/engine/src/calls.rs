@@ -4274,6 +4274,7 @@ mod cl1495_fast_package_calls_tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .unwrap();
         let vault = vengine.sealed_vault().expect("sealed vault").clone();

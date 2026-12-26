@@ -302,6 +302,7 @@ fn run_machine(
         zero_trace,
         encrypt_objects,
         true,
+        crate::sealed_vault::swap,
     )?;
     service.configure_store_writer(store_writer.clone());
     let sealed_boot = service.engine.sealed_vault().is_some();

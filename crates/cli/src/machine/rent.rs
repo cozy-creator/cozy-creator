@@ -141,6 +141,9 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     record = record
         .note(format!("billing continues until `cozy machine end {name}` confirms its release"))
         .note("it ends itself after 15 minutes idle (no queued or running work)");
+    if let Some(note) = super::takes_no_encrypted(&machine) {
+        record = record.note(note);
+    }
     if gpus > 1 && gpus % 2 == 1 {
         record = record.note(
             "an odd GPU count leaves one GPU out of parallel runs, which shard at even counts",

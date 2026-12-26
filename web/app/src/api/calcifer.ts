@@ -239,6 +239,10 @@ starred?: boolean,
  */
 work?: Array<WorkNow>,
 /**
+ * The summaries of its older messages being made ahead of the next question.
+ */
+sums?: Array<SumNow>,
+/**
  * Its memo key's inputs now; None while something it reads has no state.
  */
 inputs?: string | null,
@@ -1766,6 +1770,10 @@ kept_alive_ms?: number | null,
  * Encrypted projects locked there: what they hold isn't counted anywhere here.
  */
 locked_projects?: number,
+/**
+ * Why no work of an encrypted project goes there, and what to do; empty: it may.
+ */
+takes_no_encrypted?: string,
 /**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
@@ -3730,6 +3738,29 @@ notes?: Array<Note>,
 preparing?: boolean, };
 
 /**
+ * A summary of a chat's older messages under way (cl-1543).
+ */
+export type SumNow = {
+/**
+ * The answer it's made after, by its id, ahead of the next question. Empty: the question that says it asked for it. A cancel of that
+ * take stops it.
+ */
+answer?: string,
+/**
+ * The run that writes it, whose words come as any run's do.
+ */
+run?: number | null, };
+
+/**
+ * What a chat's model reads in place of older messages, in its own words.
+ */
+export type SummaryNow = { text: string,
+/**
+ * The files in those messages it doesn't see any more.
+ */
+unseen?: Array<Unseen>, };
+
+/**
  * A take of an asset that hasn't landed, by its id, from the render that asked it to its version (`VersionPrefix::id`): queued
  * until its turn, then sent, with its run once that has a number (cl-945). One that fails is gone: its failure is its asset's, said
  * once as it happens (cl-1070).
@@ -3754,7 +3785,15 @@ character_look?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
-why?: string | null, };
+why?: string | null,
+/**
+ * A chat's: it waits for a summary of older messages, as the conversation no longer fits its model.
+ */
+summing?: SumNow | null,
+/**
+ * A chat's: the summary it goes on from in place of older messages.
+ */
+summary?: SummaryNow | null, };
 
 /**
  * `GET /v1/targets?target=`: what a run of `target` calls, resolved as `POST /v1/runs` resolves it.
@@ -3876,7 +3915,7 @@ native_rewriter?: ToolRewriter | null,
  */
 role?: ToolRole,
 /**
- * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+ * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `text_tool`).
  */
 category?: string,
 /**
@@ -4164,6 +4203,12 @@ warnings?: Array<string>,
  */
 etag?: string | null, };
 
+export type Unseen = {
+/**
+ * What it was called where it was mentioned.
+ */
+name?: string, kind: string, sha256: string, };
+
 /**
  * A mention a box's tool can't use where it's written, and why (cl-944): never sent, never refused.
  */
@@ -4356,6 +4401,18 @@ asked?: Question | null,
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
 after?: string | null,
+/**
+ * A chat's: the summary its question goes on from in place of older messages. Those stay, and so does going on from them.
+ */
+summary?: SummaryNow | null,
+/**
+ * A chat's: why its older messages couldn't be summed up after its answer.
+ */
+unsummed?: string | null,
+/**
+ * A chat's: the GPU that answered had no room for all of it, and it isn't summed up, so the next answers can be slow.
+ */
+slow?: boolean,
 /**
  * A chat's: the functions its answer calls.
  */

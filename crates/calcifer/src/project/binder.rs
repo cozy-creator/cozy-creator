@@ -471,6 +471,18 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         }
     }
     let mut payload = std::mem::take(&mut binder.bound.payload);
+    // A box renders with the default in place of a choice its tool doesn't have, and says so. A run asked for it now.
+    if call.own.is_none() {
+        for field in &declared.fields {
+            if let (Type::Literal(members), Some(value)) = (field.ty.plain(), payload.get(&field.name))
+                && !value.is_null()
+                && !members.contains(value)
+                && nearest(members, value).is_none()
+            {
+                return Err(crate::runs::bind::refuse_choice(call.name, &field.name, members, value));
+            }
+        }
+    }
     binder.rows(declared, &mut payload, call.name);
     binder.bound.payload = payload;
     for field in declared.fields.iter().filter(|field| field.wire == Wire::Required && !binder.bound.payload.contains_key(&field.name)) {
@@ -5607,6 +5619,31 @@ mod tests {
         assert_eq!(bound.payload["lora_mode"], json!("bake"));
         assert_eq!(bound.payload["attention_backend"], json!("cudnn"));
         assert_eq!(bound.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
+    }
+
+    /// xs-222: a run that asks for a choice its tool doesn't have is refused with the ones it has. Its nearest size is still taken.
+    #[test]
+    fn a_run_is_refused_a_choice_its_tool_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Lock::default();
+        let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: vec![] }, &lock).unwrap();
+        let h3 = api::builtins::find("minimax-h3").unwrap().interface();
+        let generate = h3.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let sized: Callable = serde_json::from_value(json!({
+            "name": "generate", "request": {"fields": [{"name": "size", "type": {"literal": ["1080p", "1440p"]}, "wire": "optional"}]},
+        })).unwrap();
+        let asked = |callable: &Callable, fields: Value| bind(&Call {
+            name: "_/minimax-h3/generate", tool: "_/minimax-h3/generate", package: "_/minimax-h3", title: "MiniMax H3", callable,
+            fields: fields.as_object().unwrap(), reserved: &[], doc: &doc, own: None, lock: &lock, stand: &[], gone: &BTreeSet::new(),
+            pickup: None, inline: &[], enhanced: None,
+        });
+        let refused = asked(generate, json!({"prompt": "a red fox", "quality": "draft"})).unwrap_err();
+        assert_eq!(refused.code, "request_payload_invalid");
+        assert!(refused.message.ends_with("quality: \"draft\" is not one of fast, standard, full"), "{}", refused.message);
+        for quality in ["fast", "standard", "full"] {
+            assert_eq!(asked(generate, json!({"prompt": "a red fox", "quality": quality})).unwrap().payload["quality"], json!(quality));
+        }
+        assert_eq!(asked(&sized, json!({"size": "1100p"})).unwrap().payload["size"], json!("1080p"));
     }
 
     #[test]

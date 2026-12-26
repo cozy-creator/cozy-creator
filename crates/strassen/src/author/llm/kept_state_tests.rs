@@ -4,7 +4,8 @@
 //! leave a copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be
 //! what reading the same tokens once would leave.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,6 +19,7 @@ use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
 use crate::exec::cuda_backend::attention::ASKED;
+use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::compile_plan_ladder_prepared;
 use crate::{Engine, SmArch};
@@ -249,6 +251,7 @@ macro_rules! model {
                     out(o, block(o, x, p, kv, $last, $own_rows)?, p, "draft_head")
                 },
                 mode: DraftMode::ShiftedOwnKv,
+                round_cost: |_| Some(1.86),
             }),
             chat_dialect: None,
         }
@@ -264,10 +267,15 @@ static NO_ROWS: Lm = model!(copied, false);
 const HEAVY: usize = 8 << 20;
 const HEAVY_BYTES: u64 = 4 * HEAVY as u64;
 
+/// Each block of [`STACKED`], and its draft head, reads a weight of so many values.
+const LAYER: usize = 2 << 20;
+const LAYER_BYTES: u64 = 4 * LAYER as u64;
+const LAYERS: usize = 8;
+
 /// `x`, for which all of a large weight of zeros must be there.
-fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g>> {
+fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str, values: usize) -> AuthorResult<Value<'g>> {
     let shape = o.shape(x)?;
-    let zeros = o.weight_tensor(weight, &[HEAVY], DType::F32)?;
+    let zeros = o.weight_tensor(weight, &[values], DType::F32)?;
     let zeros = o.slice(zeros, 0, 0, shape.iter().product())?;
     o.add(o.cast(x, DType::F32)?, o.reshape(zeros, shape)?)
 }
@@ -275,18 +283,56 @@ fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g
 /// A model and a draft head that each read a large weight of their own.
 static BOTH_HEAVY: Lm = Lm {
     forward: |o, t, p, kv| {
-        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy")?;
+        let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy", HEAVY)?;
         out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
     },
     media: None,
     draft: Some(Draft {
         run: |o, t, target, p, kv| {
-            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head")?;
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head", HEAVY)?;
             let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
             out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
         },
         mode: DraftMode::ShiftedOwnKv,
+        round_cost: |_| Some(1.86),
     }),
+    chat_dialect: None,
+};
+
+/// A model of several blocks that can be copied in one by one, and a draft head of the size of one.
+static STACKED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
+    },
+    media: None,
+    draft: Some(Draft {
+        run: |o, t, target, p, kv| {
+            let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_layer", LAYER)?;
+            let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
+            out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
+        },
+        mode: DraftMode::ShiftedOwnKv,
+        round_cost: |_| Some(1.86),
+    }),
+    chat_dialect: None,
+};
+
+/// Its tokens go through a mixture whose experts can leave a card.
+static MIXED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = o.cast(t.embed(o, "token_embd", 1.0)?, DType::F32)?;
+        let n = o.shape(x)?.iter().product::<usize>() / D;
+        let x = o.reshape(x, [1, n, D])?;
+        let mixed = o.moe("", o.concat(&[x; DIM / D], 2)?, &moe())?;
+        let x = o.add(x, o.scale(o.slice(mixed, 2, 0, D)?, 0.01)?)?;
+        out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
+    },
+    media: None,
+    draft: None,
     chat_dialect: None,
 };
 
@@ -398,7 +444,11 @@ fn engines() -> Vec<Arc<Engine>> {
 }
 
 fn session_with(engine: Arc<Engine>, store: &Arc<CheckpointWeightStore>) -> AuthorSession {
-    let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
+    session_within(engine, store, BUDGET)
+}
+
+fn session_within(engine: Arc<Engine>, store: &Arc<CheckpointWeightStore>, budget: HardwareBudget) -> AuthorSession {
+    let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), budget);
     let mut session = AuthorSession::new(engine, spec);
     session.rebind_weights(Arc::clone(store));
     // Both as the app does.
@@ -419,7 +469,6 @@ fn host_of<'s>(
         .unwrap()
         .with_tokenizer("m", Tokenizer::from_whitespace_vocab(names))
         .with_artifact_store(Arc::default())
-        .with_speculative_vram_headroom_bytes(Some(4 << 30))
 }
 
 /// Runs `check` with each model on every engine.
@@ -885,6 +934,194 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
     }
 }
 
+/// An answer of twelve words by [`STACKED`] under a limit, whether any were drafted, and how many warnings came with it.
+fn stacked() -> (Arc<CheckpointWeightStore>, impl Fn(&mut AuthorSession, Option<u64>, DraftPolicy) -> (Vec<u32>, bool, usize)) {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(["heavy_layer".to_owned()]) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let ask = {
+        let store = Arc::clone(&store);
+        move |session: &mut AuthorSession, limit, policy| {
+            session.backend_mut().config_mut().oom_limit_bytes = limit;
+            let mut host = host_of(session, &store, &names);
+            let answer = with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                say(&STACKED, req, &mut s, [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12], 12, policy).unwrap()
+            });
+            (answer.tokens, answer.usage.drafted > 0, host.take_warnings().len())
+        }
+    };
+    (store, ask)
+}
+
+/// Fails if an answer changes where its largest plan finds no room, or if each word tries that plan again.
+#[test]
+fn only_the_first_word_tries_a_plan_that_finds_no_room() {
+    let (store, ask) = stacked();
+    for engine in engines() {
+        // On a card a step tries again after something idle has left it.
+        let most = if engine.is_cuda() { 4 } else { 2 };
+        let mut session = session_with(engine, &store);
+        let (said, ..) = ask(&mut session, None, DraftPolicy::Off);
+        let every_layer = session.peak_plan_vram_bytes() - LAYER_BYTES;
+        session.backend_mut().inject_oom_above = Some((every_layer, 99, crate::Memory::Gpu));
+        assert_eq!(ask(&mut session, Some(1 << 30), DraftPolicy::Off).0, said);
+        // Once for the prompt, which is a step of its own.
+        let tried = 99 - session.backend_mut().inject_oom_above.unwrap().1;
+        assert!((2..=most).contains(&tried), "{tried} tries");
+    }
+}
+
+/// Once blocks took all the room, the draft head never got any, and answers went on undrafted. But where all blocks stay
+/// without it none leaves for it, also if the answer was to be drafted: copying one for each step costs far more.
+#[test]
+fn a_draft_head_keeps_its_room_where_that_pays() {
+    let (store, ask) = stacked();
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let (said, drafted, _) = ask(&mut session, None, DraftPolicy::Auto);
+        assert!(drafted);
+        // With room for what a chat keeps, but not for the head.
+        const LIMIT: u64 = 1 << 30;
+        session.backend_mut().config_mut().oom_limit_bytes = Some(LIMIT);
+        // What a card holds that isn't counted one by one, such as whole pages, is more than a few of these blocks.
+        let beside = LIMIT - session.backend().room_for_model().unwrap();
+        let all_blocks = session.peak_plan_vram_bytes() + LAYER_BYTES / 4 + beside;
+        for (policy, warnings) in [(DraftPolicy::Auto, 0), (DraftPolicy::Force(2), 1), (DraftPolicy::Force(2), 1)] {
+            let before = session.stats().streamed_bytes_h2d_total;
+            assert_eq!(ask(&mut session, Some(all_blocks), policy), (said.clone(), false, warnings), "{policy:?}");
+            assert_eq!(session.stats().streamed_bytes_h2d_total, before, "every block stays");
+        }
+        // Nor for blocks that only seem to lack room, which only the CPU can pretend.
+        if !engine.is_cuda() {
+            session.backend_mut().uncounted = LAYER_BYTES / 2;
+            assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
+            session.backend_mut().uncounted = 0;
+        }
+        // Most blocks are copied in anyway.
+        for _ in 0..2 {
+            let few_blocks = all_blocks - 4 * LAYER_BYTES;
+            assert_eq!(ask(&mut session, Some(few_blocks), DraftPolicy::Auto), (said.clone(), true, 0));
+        }
+        assert_eq!(ask(&mut session, None, DraftPolicy::Auto), (said.clone(), true, 0));
+
+        // The rest needs a card for each of several sessions.
+        if engine.is_cuda() {
+            continue;
+        }
+        // What the head's weights round up to is counted until they are on the card.
+        let least = |loaded: bool| {
+            let mut limits = (0..40).map(|n| all_blocks + n * LAYER_BYTES / 8);
+            limits.find(|&limit| {
+                let mut session = session_with(Arc::clone(&engine), &store);
+                assert!(!loaded || ask(&mut session, None, DraftPolicy::Auto).1);
+                ask(&mut session, Some(limit), DraftPolicy::Auto).1
+            })
+        };
+        let [loaded, not] = [true, false].map(|loaded| least(loaded).unwrap());
+        assert!(all_blocks < loaded && loaded < not, "{all_blocks} {loaded} {not}");
+
+        // Where not even the largest plan keeps them all, blocks are copied without the head too.
+        let few_blocks = all_blocks - 4 * LAYER_BYTES;
+        let budget = HardwareBudget { usable_vram_bytes: few_blocks, ..BUDGET };
+        let mut session = session_within(Arc::clone(&engine), &store, budget);
+        session.backend_mut().uncounted = 1;
+        for _ in 0..2 {
+            let limit = Some(few_blocks + LAYER_BYTES / 8);
+            assert_eq!(ask(&mut session, limit, DraftPolicy::Auto), (said.clone(), true, 0));
+        }
+    }
+}
+
+/// A step finds no memory, or the state doesn't when it grows. Fails if that ends the answer, or if the layers are streamed
+/// from there to its end.
+#[test]
+fn experts_come_back_within_an_answer() {
+    let (store, names) = weights();
+    insert_mixture(&store, "m");
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    session.card_to_fit = Some(2 << 30);
+    let prompt = with_request(&mut host_of(&mut session, &store, &names), |req| nearly_full(&MIXED, req));
+    let mut ask = |refused, fault| {
+        session.backend_mut().inject_oom_above = Some((0, refused, crate::Memory::Gpu));
+        let mut host = host_of(&mut session, &store, &names);
+        *host.speculative_repair_fault_injector().lock().unwrap() = fault;
+        let said = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&MIXED, req, &mut s, &prompt, 13, DraftPolicy::Off).unwrap()
+        });
+        drop(host);
+        assert!(session.expert_fit.resident, "{refused} {fault:?}");
+        (said.tokens, session.expert_fit.steps)
+    };
+    let (want, _) = ask(0, None);
+    for (refused, fault) in [(2, None), (0, Some("kv_growth_oom"))] {
+        let (said, since) = ask(refused, fault);
+        assert_eq!(said, want, "{fault:?}");
+        assert!(since < 13, "{fault:?}: {since} steps since they came back");
+    }
+}
+
+/// A prompt is read a token at a time here, as its last piece can be as short. Fails if experts come back from slots before an answer's
+/// first word, or not after it.
+#[test]
+fn experts_come_back_from_slots_only_after_the_first_word() {
+    let (store, names) = weights();
+    insert_mixture(&store, "m");
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    session.card_to_fit = Some(2 << 30);
+    let ask = |session: &mut AuthorSession, prompt: &[u32], max_tokens| {
+        with_request(&mut host_of(session, &store, &names), |req| {
+            let mut s = in_pieces(req, 1);
+            say(&MIXED, req, &mut s, prompt, max_tokens, DraftPolicy::Off).unwrap();
+        });
+        session.expert_fit.slots
+    };
+    assert_eq!(ask(&mut session, &[2, 9, 4], 2), None);
+    assert!(session.expert_fit.resident && !session.expert_fit.layers.is_empty());
+    // For no layer, so that it costs nothing to go back.
+    let slots = Some(crate::exec::expert_slots::SlotLayers { layers: 0, slots: 8 });
+    session.expert_fit.slots = slots;
+    assert_eq!(ask(&mut session, &words(60), 0), slots, "60 steps, and it's due after 16");
+    assert_eq!(ask(&mut session, &[2, 9, 4], 4), None);
+}
+
+/// An answer goes on from a saved prompt in a copy, and saves that where its own turn starts, before the rest is read in
+/// another. Fails if a saved one is counted beside the copy: it can leave the card, so no expert has to.
+#[test]
+fn a_saved_prompt_takes_no_room_from_the_experts() {
+    let (store, names) = weights();
+    insert_mixture(&store, "m");
+    let ask = |session: &mut AuthorSession, prompt: &[u32], turn| {
+        let mut prompt = Tokens::from_ids(prompt);
+        prompt.turn_boundaries = vec![turn];
+        with_request(&mut host_of(session, &store, &names), |req| {
+            let mut s = req.session("m").reusable();
+            let said = say(&MIXED, req, &mut s, Prompt(prompt), 4, DraftPolicy::Off).unwrap();
+            let state = s.state.target.values().map(|t| t.desc().byte_len().unwrap());
+            (said.usage.cached, state.sum::<u64>())
+        })
+    };
+    let (first, second) = ([2, 9, 4], [2, 9, 4, 11, 6, 13, 8]);
+    for turn in [2, 5] {
+        let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+        session.card_to_fit = Some(2 << 30);
+        // Once with room for anything, so that all kinds of steps are counted.
+        ask(&mut session, &first, 2);
+        ask(&mut session, &second, turn);
+        session.clear_llm_prefix_cache();
+        let (_, state) = ask(&mut session, &first, 2);
+
+        session.card_to_fit = Some(session.expert_fit.needed() + state * 3 / 2);
+        let before = session.expert_fit.steps;
+        assert_eq!(ask(&mut session, &second, turn).0, 2);
+        let fit = &session.expert_fit;
+        assert!(fit.resident && fit.steps > before, "turn at {turn}: they left {} steps ago", fit.steps);
+    }
+}
+
 #[test]
 fn a_step_that_fails_halfway_leaves_no_half() {
     let (schema, calls) = forms();
@@ -1044,6 +1281,8 @@ fn about_a_picture(host: &SessionRequestHost<'_>, shade: u8) -> Tokens {
 
 #[test]
 fn an_answer_about_a_picture_is_drafted() {
+    // Fewer rounds than `Auto` needs to stop, as this head guesses nothing right.
+    const WORDS: u32 = 5;
     everywhere(|host, model| {
         let about = [3, 5].map(|shade| about_a_picture(host, shade));
         let [one, other] = with_request(host, |req| {
@@ -1054,11 +1293,11 @@ fn an_answer_about_a_picture_is_drafted() {
                     req,
                     &mut plain,
                     Prompt(prompt.clone()),
-                    13,
+                    WORDS,
                     DraftPolicy::Off,
                 );
                 let mut s = req.session("m");
-                let got = say(model, req, &mut s, Prompt(prompt), 13, DraftPolicy::Auto).unwrap();
+                let got = say(model, req, &mut s, Prompt(prompt), WORDS, DraftPolicy::Auto).unwrap();
                 assert_eq!(got.tokens, want.unwrap().tokens);
                 assert!(got.usage.drafted > 0);
                 assert_as_if_read_once(model, req, &s, "about a picture");
@@ -1390,7 +1629,11 @@ fn a_chat_that_grows_keeps_its_plan() {
 
 /// So long that a short answer needs more room, which `model` doesn't end before.
 fn nearly_full<'r>(model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
-    let mut prompts = (3..29).map(|k| (0..250).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
+    nearly_full_of(256, model, req)
+}
+
+fn nearly_full_of<'r>(room: u32, model: &'static Lm, req: &mut Request<'r>) -> Vec<u32> {
+    let mut prompts = (3..29).map(|k| (0..room - 6).map(|i| 2 + (i * k) % 29).collect::<Vec<u32>>());
     let goes_on = |ids: &Vec<u32>| {
         let mut s = req.session("m");
         say(model, req, &mut s, ids, 13, DraftPolicy::Off).unwrap().stop == StopReason::MaxTokens
@@ -1434,6 +1677,42 @@ fn an_answer_goes_on_while_its_state_grows() {
     });
 }
 
+/// An answer needs more room than the saved rows it goes on from have. On a GPU they grow where they are, and the saved prompt has the
+/// longer buffer then: fails if they're copied, or if the prompt can't be read any more. Asked again, the question starts before what was
+/// saved last, so it copies them.
+#[test]
+fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
+    everywhere(|host, model| {
+        // On a card only what takes more than 1 MiB has pages of its own, and can grow. This is past where a longer plan begins.
+        let room = if host.is_cuda_host() { 32_768 } else { 256 };
+        let ids = with_request(host, |req| nearly_full_of(room, model, req));
+        let start = ids.len() - 50;
+        for draft in [DraftPolicy::Off, DraftPolicy::Force(3)] {
+            host.session_mut().clear_llm_prefix_cache();
+            save(host, model, &ids[..start]);
+            let before = saved_bytes(host.session_mut());
+            let want = with_request(host, |req| ask(model, req, &ids, 13, DraftPolicy::Off, false).tokens);
+            let answer = |host: &mut SessionRequestHost<'_>| {
+                let got = with_request(host, |req| ask(model, req, &ids, 13, draft, true));
+                assert_eq!((got.tokens, got.usage.cached as usize >= start), (want.clone(), true), "{draft:?}");
+            };
+            answer(host);
+            let after = saved_bytes(host.session_mut());
+            assert!(before.iter().all(|(key, bytes)| after.get(key).is_none_or(|now| now == bytes)), "{draft:?}");
+            if host.is_cuda_host() {
+                let rows = saved(host.session()).into_iter().flat_map(|(_, values)| values);
+                let rows = rows.filter(|(.., keep, _)| matches!(keep, Keep::Rows { tokens: 1, .. }));
+                let mut buffers: BTreeMap<(bool, StateKey), BTreeSet<u64>> = BTreeMap::new();
+                for (head, key, _, t) in rows {
+                    buffers.entry((head, key)).or_default().insert(t.id());
+                }
+                assert!(buffers.len() >= 2 && buffers.values().all(|ids| ids.len() == 1), "{draft:?}: {buffers:?}");
+            }
+            answer(host);
+        }
+    });
+}
+
 #[test]
 fn chats_that_take_turns_share_a_graph() {
     const TOKENS: usize = 24;
@@ -1468,6 +1747,336 @@ fn chats_that_take_turns_share_a_graph() {
             }
         }
     });
+}
+
+/// A text of a state's size, another for each `seed`. A card holds its limit against the tensors alone, and against what a step plans by
+/// itself, which takes whole pages: so a state is larger there.
+fn text(host: &SessionRequestHost<'_>, seed: u32, tokens: u32) -> Vec<u32> {
+    (0..if host.is_cuda_host() { 1_000 * tokens } else { tokens }).map(|i| (i * 5 + seed) % 29 + 2).collect()
+}
+
+/// What `run` says of the first limit under which an eighth of `states` leaves the card, so rows of a state too, from room for all of them
+/// down to half. It returns how many bytes left last.
+fn first_to_leave<T>(host: &mut SessionRequestHost<'_>, states: u64, mut run: impl FnMut(&mut SessionRequestHost<'_>, Option<u64>) -> (T, u64)) -> (T, u64) {
+    let steps = if host.is_cuda_host() { 0 } else { host.session().peak_plan_vram_bytes() };
+    let mut lower = (4..=8).rev().map(|n| run(host, Some(steps + states * n / 8)));
+    lower.find(|(_, left)| *left >= states / 8).expect("nothing had to leave")
+}
+
+/// Three saved chats, of which one is being answered and another is asked, on a card without room for all. Fails if that pushes the state of
+/// either off the card: its rows would cross the bus at every step from then on. The idle one was read last, so it's the last to go if
+/// nothing else decided.
+#[test]
+fn a_saved_chat_leaves_the_card_before_one_being_written() {
+    everywhere(|host, model| {
+        let [written, asked, idle] = [1, 2, 3].map(|seed| text(host, seed, 8));
+        let states = Cell::new(0);
+        let mut run = |host: &mut SessionRequestHost<'_>, limit: Option<u64>| {
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
+            host.session_mut().clear_llm_prefix_cache();
+            [&written, &asked, &idle].map(|ids| save(host, model, ids));
+            states.set(saved_size(host.session()));
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
+            host.session_mut().clear_peak_plan_vram_bytes();
+            let before = host.session().stats().host_ram_evicted_bytes_total;
+            let said = with_request(host, |req| {
+                let (mut s, prompt) = (req.session("m").reusable(), Tokens::from_ids(&[&written[..], &[9]].concat()));
+                let opts = GenerateOptions { max_tokens: 6, draft: DraftPolicy::Off, ..GenerateOptions::default() };
+                let mut writes = req.generate(&mut s, &prompt, model, &opts);
+                (0..3).for_each(|_| _ = writes.step_one());
+                let others = [(&idle, 7), (&asked, 11)].map(|(ids, next)| {
+                    let answer = ask(model, req, &[&ids[..], &[next]].concat(), 4, DraftPolicy::Off, true);
+                    assert_eq!(answer.usage.cached as usize, ids.len());
+                    answer.tokens
+                });
+                (block_on(writes).unwrap().tokens, others)
+            });
+            let stats = host.session().stats();
+            ((said, stats.host_to_device_input_bytes_last_run), stats.host_ram_evicted_bytes_total - before)
+        };
+        let (want, left) = run(host, None);
+        assert_eq!(left, 0);
+        let (got, left) = first_to_leave(host, states.get(), &mut run);
+        assert_eq!(got, want, "{left} B of {} B left", states.get());
+    });
+}
+
+/// What the saved prompts keep: how many tokens each has, and of every value whether it's the draft head's, its key, how it's kept and
+/// its tensor.
+fn saved(session: &AuthorSession) -> Vec<(usize, Vec<(bool, StateKey, Keep, DeviceTensorId)>)> {
+    let entries = session.llm_prefix_cache.entries.iter();
+    let values = |state: &ModelState<DeviceTensorId>| {
+        let states = [(false, Some(&state.target)), (true, state.head.as_ref().map(|head| &head.state))];
+        let all = states.into_iter().filter_map(|(head, state)| Some((head, state?)));
+        all.flat_map(|(head, state)| state.kept.iter().map(move |(key, (keep, t))| (head, *key, *keep, t.clone()))).collect()
+    };
+    entries.map(|entry| (entry.consumed, values(&entry.state))).collect()
+}
+
+/// The same as bytes, of rows only those of its tokens.
+fn saved_bytes(session: &mut AuthorSession) -> BTreeMap<(usize, bool, StateKey), Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for (consumed, values) in saved(session) {
+        for (head, key, keep, t) in values {
+            let mut bytes = session.readback_tensor(&t).unwrap();
+            if let Keep::Rows { axis, tokens } = keep {
+                assert!(t.desc().shape[..axis].iter().all(|&n| n == 1), "{key:?}: {:?}", t.desc().shape);
+                bytes.truncate(bytes.len() / t.desc().shape[axis] * consumed.div_ceil(tokens));
+            }
+            all.insert((consumed, head, key), bytes);
+        }
+    }
+    all
+}
+
+/// How much that takes.
+fn saved_size(session: &AuthorSession) -> u64 {
+    saved(session).iter().flat_map(|(_, values)| values).map(|(.., t)| t.byte_len()).sum()
+}
+
+/// `ids` answered in a chat of its own, or in one that goes on from a saved prompt and is `saved`.
+fn ask<'r>(model: &'static Lm, req: &mut Request<'r>, ids: &[u32], max_tokens: u32, draft: DraftPolicy, saved: bool) -> Generated {
+    let mut s = req.session("m");
+    if saved {
+        s = s.reusable();
+    }
+    say(model, req, &mut s, ids, max_tokens, draft).unwrap()
+}
+
+/// Saves `ids`, with what the draft head keeps of them.
+fn save(host: &mut SessionRequestHost<'_>, model: &'static Lm, ids: &[u32]) {
+    with_request(host, |req| ask(model, req, ids, 0, DraftPolicy::Force(2), true));
+}
+
+/// A question in a saved chat writes on behind the rows that are saved, also once it's saved itself, before its answer. So does the
+/// next. Fails if one of them copies its rows into another buffer.
+#[test]
+fn a_question_writes_on_behind_the_saved_rows() {
+    everywhere(|host, model| {
+        // With turns only where the last one starts is saved, else the answer's end.
+        for (draft, turns) in [(DraftPolicy::Off, true), (DraftPolicy::Auto, true), (DraftPolicy::Off, false), (DraftPolicy::Auto, false)] {
+            host.session_mut().clear_llm_prefix_cache();
+            let (mut ids, mut buffers) = (vec![2, 9, 4, 11, 6, 13, 8], None);
+            for turn in 0..4 {
+                let mut prompt = Tokens::from_ids(&ids);
+                if turns {
+                    prompt.turn_boundaries = vec![ids.len() - 2];
+                }
+                let what = format!("{draft:?}, turns: {turns}, turn {turn}");
+                let said = with_request(host, |req| {
+                    let want = ask(model, req, &ids, 5, DraftPolicy::Off, false).tokens;
+                    let mut s = req.session("m").reusable();
+                    let got = say(model, req, &mut s, Prompt(prompt), 5, draft).unwrap();
+                    assert_eq!((&got.tokens, got.usage.cached > 0), (&want, turn > 0), "{what}");
+                    assert_as_if_read_once(model, req, &s, &what);
+                    want
+                });
+                let mut now: BTreeMap<(bool, StateKey), BTreeSet<u64>> = BTreeMap::new();
+                for (head, key, keep, t) in saved(host.session()).into_iter().flat_map(|(_, values)| values) {
+                    // Without a GPU a step returns these whole.
+                    if matches!(keep, Keep::Rows { tokens: 1, .. }) && (host.is_cuda_host() || key.1 != "qsa_keys") {
+                        now.entry((head, key)).or_default().insert(t.id());
+                    }
+                }
+                assert!(now.len() >= 2 && now.values().all(|ids| ids.len() == 1), "{what}: {now:?}");
+                assert_eq!(*buffers.get_or_insert_with(|| now.clone()), now, "{what}");
+                ids.extend(said);
+                ids.extend([20 + turn as u32, 9]);
+            }
+        }
+    });
+}
+
+/// Two chats that go on from one saved prompt, a word each in turn, as a question and a summary made beside it do, or one question asked
+/// twice. Each says what it says alone, and so does a third after them. Fails if two write behind the same rows, or if the second writes
+/// where the first one's are.
+#[test]
+fn only_one_chat_writes_behind_the_same_saved_rows() {
+    let start = [2, 9, 4, 11, 6, 13, 8];
+    everywhere(|host, model| {
+        for (first, second) in [([15, 16], [21, 22]), ([15, 16], [15, 16])] {
+            for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
+                host.session_mut().clear_llm_prefix_cache();
+                save(host, model, &start);
+                let before = saved_bytes(host.session_mut());
+                with_request(host, |req| {
+                    let texts = [first, second].map(|more| [&start[..], &more].concat());
+                    let want = texts.clone().map(|ids| ask(model, req, &ids, 9, DraftPolicy::Off, false).tokens);
+                    let prompts = texts.clone().map(|ids| Tokens::from_ids(&ids));
+                    let opts = GenerateOptions { max_tokens: 9, draft, ..GenerateOptions::default() };
+                    let mut chats = [req.session("m").reusable(), req.session("m").reusable()];
+                    let [a, b] = &mut chats;
+                    let mut answers = [req.generate(a, &prompts[0], model, &opts), req.generate(b, &prompts[1], model, &opts)];
+                    while answers.iter_mut().fold(false, |any, answer| answer.step_one() || any) {}
+                    for (answer, want) in answers.into_iter().zip(&want) {
+                        let got = block_on(answer).unwrap();
+                        assert_eq!((&got.tokens, got.usage.cached), (want, start.len() as u32), "{draft:?}");
+                    }
+                    let mut third = req.session("m").reusable();
+                    let opts = GenerateOptions { draft: DraftPolicy::Off, ..opts };
+                    let other = [&start[..], &[24, 25]].concat();
+                    let got = answer(model, req, &mut third, &Tokens::from_ids(&other), &opts).unwrap();
+                    let alone = ask(model, req, &other, 9, DraftPolicy::Off, false);
+                    assert_eq!((got.tokens, got.usage.cached), (alone.tokens, start.len() as u32));
+                    for s in chats.iter().chain([&third]) {
+                        assert_as_if_read_once(model, req, s, "beside another");
+                    }
+                });
+                let after = saved_bytes(host.session_mut());
+                assert!(before.iter().all(|(key, bytes)| after.get(key).is_none_or(|now| now == bytes)), "{draft:?}");
+            }
+        }
+    });
+}
+
+/// What's saved stays bit for bit what it was, whatever becomes of an answer that writes behind it: stopped after any word, failed halfway
+/// through a step, or with its drafts taken back, and also when another begins at an older one. The same question gets the same words after
+/// that. The prompt ends within a pool's group, whose row an answer goes on writing.
+#[test]
+fn saved_rows_stay_what_they_were() {
+    let start = [2, 9, 4, 11, 6, 13, 8, 15, 10, 5];
+    everywhere(|host, model| {
+        let ids = [&start[..], &[17, 18, 19]].concat();
+        let prompt = Tokens::from_ids(&ids);
+        let opts = |draft| GenerateOptions { max_tokens: 16, draft, ..GenerateOptions::default() };
+        let want = with_request(host, |req| ask(model, req, &ids, 16, DraftPolicy::Off, false).tokens);
+        assert_eq!(want.len(), 16);
+        host.session_mut().clear_llm_prefix_cache();
+        save(host, model, &start);
+        let before = saved_bytes(host.session_mut());
+        assert!(before.keys().all(|&(consumed, ..)| consumed == start.len()) && before.len() > 6);
+
+        let fault = host.speculative_repair_fault_injector();
+        for draft in [DraftPolicy::Off, DraftPolicy::Force(3)] {
+            for steps in 1..4 {
+                for stage in [None, Some("step_halfway")] {
+                    with_request(host, |req| {
+                        let (mut s, opts) = (req.session("m").reusable(), opts(draft));
+                        let mut answer = req.generate(&mut s, &prompt, model, &opts);
+                        (0..steps).for_each(|_| _ = answer.step_one());
+                        *fault.lock().unwrap() = stage;
+                        if stage.is_some() {
+                            while answer.step_one() {}
+                            assert!(block_on(answer).is_err());
+                        }
+                        *fault.lock().unwrap() = None;
+                    });
+                    assert!(saved_bytes(host.session_mut()) == before, "{draft:?}, {stage:?} after {steps} steps");
+                }
+            }
+        }
+        let wrong = |i: usize| (want.get(i).unwrap_or(&2) + 1) % 29 + 2;
+        let rounds = (1..want.len()).step_by(2).map(|i| vec![want[i], wrong(i + 1), wrong(i + 2)]).collect();
+        let got = with_request(host, |req| {
+            let mut s = req.session("m").reusable().with_diagnostic_draft_rounds(rounds);
+            let got = answer(model, req, &mut s, &prompt, &opts(DraftPolicy::Force(3))).unwrap();
+            assert_as_if_read_once(model, req, &s, "drafts taken back");
+            got
+        });
+        assert!(got.usage.cached as usize == start.len() && got.usage.accepted < got.usage.drafted);
+        let after = saved_bytes(host.session_mut());
+        assert!(before.iter().all(|(key, bytes)| after.get(key) == Some(bytes)), "after drafts that were taken back");
+        // Another question from the older of the two, whose rows lie before the newer one's.
+        let newest = after.keys().map(|&(consumed, ..)| consumed).max().unwrap();
+        assert!(newest > ids.len());
+        with_request(host, |req| ask(model, req, &[&start[..], &[24, 25, 26, 27]].concat(), 5, DraftPolicy::Off, true));
+        let now = saved_bytes(host.session_mut());
+        assert!(now.keys().any(|&(consumed, ..)| consumed == newest));
+        assert!(after.iter().all(|(key, bytes)| now.get(key).is_none_or(|now| now == bytes)), "after a question from an older one");
+        for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
+            let again = with_request(host, |req| ask(model, req, &ids, 16, draft, true));
+            assert_eq!((again.tokens, again.usage.cached > 0), (want.clone(), true), "{draft:?}");
+        }
+    });
+}
+
+/// The system turn is saved by itself, for other conversations to begin with. Fails if the first one writes on behind it: its buffer grows
+/// with that chat, and each new one would get as much room, or keep the whole buffer on the card after the chat is gone.
+#[test]
+fn no_chat_writes_behind_the_system_turn() {
+    everywhere(|host, model| {
+        host.session_mut().clear_llm_prefix_cache();
+        let system: Vec<u32> = (0..64).map(|i| i * 7 % 29 + 2).collect();
+        let mut buffers: Vec<BTreeSet<u64>> = Vec::new();
+        for chat in 0..2 {
+            let mut prompt = Tokens::from_ids(&[&system[..], &[15 + chat, 16, 17, 18]].concat());
+            (prompt.system_prefix_len, prompt.turn_boundaries) = (system.len(), vec![system.len(), system.len() + 2]);
+            let cached = with_request(host, |req| {
+                let mut s = req.session("m").reusable();
+                say(model, req, &mut s, Prompt(prompt), 5, DraftPolicy::Off).unwrap().usage.cached
+            });
+            assert_eq!(cached as usize, if chat == 0 { 0 } else { system.len() });
+        }
+        for (_, values) in saved(host.session()) {
+            buffers.push(values.iter().map(|(.., t)| t.id()).collect());
+        }
+        assert_eq!(buffers.len(), 3, "the system turn, and a turn of each chat");
+        assert!((1..3).all(|n| buffers[..n].iter().all(|others| others.is_disjoint(&buffers[n]))));
+    });
+}
+
+/// Two saved chats on a card without room for both. A question in the one that was read longest ago writes on behind its rows, so they're a
+/// running chat's, though a saved prompt has them too: the other's leave the card. Fails if its own do, as they'd cross the bus at every
+/// step from then on.
+#[test]
+fn rows_written_behind_stay_on_the_card() {
+    everywhere(|host, model| {
+        let (start, other) = (text(host, 1, 8), text(host, 2, 12));
+        let states = Cell::new(0);
+        let mut run = |host: &mut SessionRequestHost<'_>, limit: Option<u64>| {
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = None;
+            host.session_mut().clear_llm_prefix_cache();
+            [&start, &other].map(|ids| save(host, model, ids));
+            states.set(saved_size(host.session()));
+            host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
+            host.session_mut().clear_peak_plan_vram_bytes();
+            let before = host.session().stats().host_ram_evicted_bytes_total;
+            let said = with_request(host, |req| ask(model, req, &[&start[..], &[15, 16]].concat(), 6, DraftPolicy::Off, true));
+            assert_eq!(said.usage.cached as usize, start.len());
+            let stats = host.session().stats();
+            ((said.tokens, stats.host_to_device_input_bytes_last_run), stats.host_ram_evicted_bytes_total - before)
+        };
+        let (want, left) = run(host, None);
+        assert_eq!(left, 0);
+        let (got, left) = first_to_leave(host, states.get(), &mut run);
+        assert_eq!(got, want, "{left} B of {} B left", states.get());
+    });
+}
+
+/// Two chats fill a card, and the one whose turn it is grows. Fails if its own rows leave the card first, read longest ago,
+/// and not the other's.
+#[test]
+fn a_chat_that_grows_stays_on_the_card() {
+    let (store, names) = weights();
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let host = &mut host_of(&mut session, &store, &names);
+    let dropped = host.drop_queue();
+    let wrap = |rec: HandleRecord, digest: Option<[u8; 32]>| Request::wrap_tensor_raw(0, 0, &dropped, rec, digest);
+    let step = Step { ids: &[2], positions: &[0], out_rows: &[0], logits: true, ..Step::default() };
+    // Of two sizes, to tell whose left.
+    let mut chats = [256, 512].map(|room| {
+        let mut s = Session::new("m", 0, 0);
+        run_step(host, &mut s, &AVERAGE, &Step { room, ..step }, &wrap).unwrap();
+        s
+    });
+    let next = Step { positions: &[1], cursor: 1, ..step };
+    let recorded = record_step(host, &mut chats[0], &AVERAGE, &next, 512, false, false).unwrap();
+    fit_experts(host, &mut chats[0], &AVERAGE, &next, &recorded, 512, false, &wrap).unwrap();
+    // On a CPU the state is new after each step, so only a part of it would count as a running chat's.
+    host.session_mut().backend_mut().running.clear();
+    let mut more = |bytes: u64, limit: Option<u64>| {
+        host.session_mut().backend_mut().config_mut().oom_limit_bytes = limit;
+        let (zeros, ..) = host.create_zeros(TensorDesc::contiguous([bytes as usize / 4], DType::F32)).unwrap();
+        let left = host.session().stats().host_ram_tier_bytes;
+        host.release_handle(zeros);
+        let card = host.session().backend();
+        let working = card.resident_pinned_bytes() + card.allocated_arena_bytes() as u64;
+        (left, card.tensor_store().resident_tensor_bytes() + working)
+    };
+    let other = chats[1].state.target.values().map(|t| t.desc().byte_len().unwrap()).sum::<u64>();
+    // The first time, what the steps dropped goes.
+    let (_, full) = more(4, None);
+    assert_eq!(more(other, Some(full)).0, other);
 }
 
 #[test]

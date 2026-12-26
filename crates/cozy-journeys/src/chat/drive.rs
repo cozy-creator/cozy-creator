@@ -1,5 +1,6 @@
 //! Drives chats the way a person's programs do: `cozy run` and Calcifer's Responses API, noting when each word arrives.
 use std::{
+    collections::BTreeSet,
     io::{BufRead, BufReader, Read as _},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command},
@@ -34,6 +35,7 @@ pub(super) struct Reply {
     pub(super) completion_tokens: u64,
     pub(super) drafted_tokens: u64,
     pub(super) first_word_ms: Option<u64>,
+    pub(super) first_thought_ms: Option<u64>,
     pub(super) longest_pause_ms: Option<u64>,
     pub(super) total_ms: u64,
     pub(super) tokens_per_s: Option<f64>,
@@ -47,7 +49,7 @@ pub(super) struct Reply {
 
 impl Reply {
     /// Reads a run's record: its answer, why it ended, its token counts.
-    fn settle(&mut self, run: &Value) {
+    pub(super) fn settle(&mut self, run: &Value) {
         let result = &run["result"];
         let text = ["/texts/0", "/text"]
             .iter()
@@ -400,6 +402,7 @@ impl Following {
             }
             "reasoning_text.delta" => {
                 self.attempt(event["attempt"].as_u64());
+                self.reply.first_thought_ms.get_or_insert(ms(self.started.elapsed()));
                 self.reply.thinking.push_str(delta);
             }
             "run.completed" | "run.failed" | "run.canceled" | "run.record" => {
@@ -509,6 +512,34 @@ impl Responses {
         })
     }
 
+    fn route(&self, project: &ScratchProject, path: &str) -> String {
+        let at = project.path.to_string_lossy();
+        let id = percent_encoding::utf8_percent_encode(&at, percent_encoding::NON_ALPHANUMERIC);
+        format!("http://{}/v1/projects/{id}{path}", self.at.address)
+    }
+
+    /// What Calcifer answers `project`'s page at `path`: `body` sent, or read when there is none.
+    pub(super) async fn page(
+        &self,
+        project: &ScratchProject,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, JourneyError> {
+        let at = self.route(project, path);
+        let request = match body {
+            Some(body) => self.http.post(at).json(&body),
+            None => self.http.get(at),
+        };
+        let failed = |e| http("Calcifer", &e);
+        let answer = request.bearer_auth(&self.at.token).send().await.map_err(failed)?;
+        let status = answer.status();
+        let said: Value = answer.json().await.map_err(failed)?;
+        match status.is_success() {
+            true => Ok(said),
+            false => Err(JourneyError::Assertion(format!("Calcifer answered {status}: {said}"))),
+        }
+    }
+
     /// One streamed answer to `messages`, greedy, in `project`.
     pub(super) async fn stream(
         &self,
@@ -539,17 +570,9 @@ impl Responses {
             "model": model, "input": input, "stream": true, "temperature": 0, "max_output_tokens": how.max_tokens,
             "reasoning": {"effort": if how.thinking { "medium" } else { "none" }}
         });
-        let id = percent_encoding::utf8_percent_encode(
-            &project.path.to_string_lossy(),
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
         let request = self
             .http
-            .post(format!(
-                "http://{}/v1/projects/{id}/openai/responses",
-                self.at.address
-            ))
+            .post(self.route(project, "/openai/responses"))
             .json(&body);
         let answer = request
             .send()
@@ -572,6 +595,146 @@ impl Responses {
             reply: Reply::default(),
         })
     }
+}
+
+/// A chat box on a canvas, asked as its page asks it. It keeps its own conversation.
+pub(super) struct ChatBox<'a> {
+    calcifer: &'a Responses,
+    target: &'a Target,
+    project: &'a ScratchProject,
+    name: &'a str,
+}
+
+/// What came of one question to a [`ChatBox`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct Said {
+    /// Its answer's number, to go on from.
+    pub(super) number: u64,
+    pub(super) reply: Reply,
+    /// The conversation's tokens, its answer included, the longest that fits its GPU, and the longest it's to get before it's summed up.
+    pub(super) tokens: u64,
+    pub(super) fits: u64,
+    pub(super) target: u64,
+    /// The summary of the messages before that it's the first to go on from, and how many files that says its model no longer sees.
+    pub(super) summary: Option<(String, usize)>,
+    /// It waited for that.
+    pub(super) waited: bool,
+}
+
+/// The runs that sum a chat up, by number.
+pub(super) type Sums = BTreeSet<u64>;
+
+impl<'a> ChatBox<'a> {
+    /// A new one called `name`, with the target's model.
+    pub(super) async fn new(
+        calcifer: &'a Responses,
+        target: &'a Target,
+        project: &'a ScratchProject,
+        name: &'a str,
+        system: &str,
+        thinking: bool,
+    ) -> Result<Self, JourneyError> {
+        let package = target.function.rsplit_once('/').map_or("", |(package, _)| package);
+        let mut fields = json!({"system": system, "thinking": thinking});
+        if let Some(model) = &target.model {
+            fields["models"] = json!({"model": model});
+        }
+        let made = json!({"name": name, "exact": true, "kind": "text", "tool": format!("{package}/write"), "fields": fields});
+        calcifer.page(project, "/assets", Some(made)).await?;
+        Ok(Self { calcifer, target, project, name })
+    }
+
+    async fn row(&self) -> Result<Value, JourneyError> {
+        let state = self.calcifer.page(self.project, "?assets=true", None).await?;
+        let rows = state["assets"].as_array().into_iter().flatten();
+        rows.into_iter()
+            .find(|row| row["name"] == self.name)
+            .cloned()
+            .ok_or_else(|| JourneyError::Assertion(format!("the project has no box {:?}", self.name)))
+    }
+
+    /// Whether a summary is being made after one of its answers.
+    pub(super) async fn summing(&self) -> Result<bool, JourneyError> {
+        Ok(self.row().await?["sums"].as_array().is_some_and(|sums| !sums.is_empty()))
+    }
+
+    /// Waits for the summary being made after its last answer: its runs, and how long that took from now.
+    pub(super) async fn summed(&self) -> Result<(Sums, u64), JourneyError> {
+        let (started, mut runs) = (Instant::now(), Sums::new());
+        loop {
+            let row = self.row().await?;
+            runs.extend(sums(&row));
+            if row["sums"].as_array().is_none_or(Vec::is_empty) {
+                return Ok((runs, ms(started.elapsed())));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// `question` after its answer `after`, or as a conversation's first, and what came of it. Its times count from when it was sent. The
+    /// runs that sum it up meanwhile go into `runs`.
+    pub(super) async fn ask(&self, question: &str, after: Option<u64>, runs: &mut Sums) -> Result<Said, JourneyError> {
+        let newest = |row: &Value| {
+            let versions = row["prefixes"].as_array().into_iter().flatten();
+            versions.max_by_key(|version| version["number"].as_u64()).cloned().unwrap_or_default()
+        };
+        let had = newest(&self.row().await?)["number"].as_u64();
+        let mut asked = json!({"names": [self.name], "on": [self.target.machine], "question": question});
+        if let Some(after) = after {
+            asked["pickup"] = json!({"take": format!("<{}.{after}>", self.name), "out_frame": 0});
+        }
+        let started = Instant::now();
+        self.calcifer.page(self.project, "/runs", Some(asked)).await?;
+        let (mut waited, mut heard): (bool, Option<(u64, Reply)>) = (false, None);
+        let answer = loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let row = self.row().await?;
+            runs.extend(sums(&row));
+            let take = &row["takes"][0];
+            waited |= !take["summing"].is_null();
+            // Refused as too long, it's asked again in another run.
+            if let Some(run) = take["run"].as_u64().filter(|run| heard.as_ref().is_none_or(|(had, _)| had != run)) {
+                let sent = ms(started.elapsed());
+                let mut following = self.target.watch(self.project, &run.to_string())?;
+                while following.read()? {}
+                let mut reply = following.end()?;
+                for at in [&mut reply.first_word_ms, &mut reply.first_thought_ms].into_iter().flatten() {
+                    *at += sent;
+                }
+                heard = Some((run, reply));
+                continue;
+            }
+            let answer = newest(&row);
+            if answer["number"].as_u64() > had && row["takes"].as_array().is_none_or(Vec::is_empty) {
+                break answer;
+            }
+        };
+        let mut said = Said {
+            number: answer["number"].as_u64().unwrap_or_default(),
+            summary: answer["summary"]["text"].as_str().map(|text| (text.to_owned(), answer["summary"]["unseen"].as_array().map_or(0, Vec::len))),
+            waited,
+            reply: heard.map(|(_, reply)| reply).unwrap_or_default(),
+            ..Said::default()
+        };
+        if let Some(run) = answer["run"].as_u64() {
+            let run = self.target.show(self.project, &run.to_string())?;
+            said.reply.settle(&run);
+            let count = |key: &str| run["result"]["context"][key].as_u64().unwrap_or(0);
+            (said.tokens, said.fits, said.target) = (count("tokens"), count("fits"), count("target"));
+        }
+        if !answer["failure"].is_null() {
+            let of = |key: &str| answer["failure"][key].as_str().unwrap_or_default().to_owned();
+            said.reply.failure = Some(format!("[{}] {}", of("code"), of("message")));
+        }
+        said.reply.total_ms = ms(started.elapsed());
+        Ok(said)
+    }
+}
+
+fn sums(row: &Value) -> Sums {
+    let under_way = row["sums"].as_array().into_iter().flatten();
+    let waited_for = row["takes"].as_array().into_iter().flatten().map(|take| &take["summing"]);
+    under_way.chain(waited_for).filter_map(|sum| sum["run"].as_u64()).collect()
 }
 
 /// A drawing as a `data:` URL.

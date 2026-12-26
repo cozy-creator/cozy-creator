@@ -2053,7 +2053,6 @@ impl ExecutorSession {
             }
         }
         tracing::info!(
-            project = %project,
             stage_memo_dropped,
             prepared_dropped,
             llm_prefix_dropped,
@@ -6138,8 +6137,8 @@ impl ExecutorSession {
                 regime = execution_regime_name(primary_regime),
                 min_floor_mib = primary_decision.min_floor_bytes >> 20,
                 activation_mib = primary_activation_bytes >> 20,
-                pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
-                stream_slots = primary_decision.tail_ring_slots.max(1),
+                resident_blocks = primary_decision.resident_blocks,
+                stream_slots = primary_decision.ring_slots.max(1),
                 "live strassen::exec + varena admission granted"
             );
             Some((
@@ -13848,14 +13847,14 @@ mod tests {
 
         // A conversation longer than its model reads says so in words, by its own code.
         let long = strassen_model::ModelError::InvalidInput(
-            strassen::AuthorError::ContextLengthExceeded { prompt: 50_000, limit: 40_960 }.to_string(),
+            strassen::AuthorError::ContextLengthExceeded { prompt: 50_000, limit: 40_960, on_card: true }.to_string(),
         );
         let long = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(long));
         let long = invoke_error_to_frame(long, "req-long".into(), "qwen3", 1, 0, t0).unwrap().outcome.unwrap();
         assert_eq!(long.code, CONTEXT_LENGTH_EXCEEDED);
         assert_eq!(
             long.message,
-            "the conversation is 50000 tokens and this model reads at most 40960. Start a new one."
+            "the conversation is 50000 tokens and this model reads at most 40960 on this GPU. Start a new one."
         );
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.

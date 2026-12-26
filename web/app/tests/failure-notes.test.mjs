@@ -1,0 +1,49 @@
+import assert from "node:assert/strict"
+import { it } from "node:test"
+import { fileURLToPath } from "node:url"
+
+import { createServer } from "vite"
+
+globalThis.window = globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+
+const FAILURE = { kind: "conflict", code: "context_length_exceeded", message: "chat: this conversation is longer than its model can read." }
+const OTHER = { ...FAILURE, message: "chat: its machine went away." }
+const take = (number, failure) => ({ number, id: `take-${number}`, ...(failure && { failure }) })
+const any = () => new Proxy({}, { get: () => () => [] })
+
+it("a failure is told once, whichever of its take and its box says it first, and when it is asked again", async () => {
+  const root = fileURLToPath(new URL("..", import.meta.url))
+  const vite = await createServer({ root, configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
+  try {
+    const { CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts")
+    const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const store = new CanvasStore(any(), any(), "a-project")
+    let began = 0
+    const read = (prefixes, failure) =>
+      store.applyState({
+        id: "a-project",
+        began: ++began,
+        assets: [{ name: "chat", kind: "text", tool: "a/model", standing: "current", takes: [], making: [], prefixes, ...(failure && { failure }) }],
+      })
+    const told = () => past.get().map((note) => note.message).filter((message) => message.includes("didn't render")).length
+    store.attach(any())
+    store.applyCanvas({ chat: { x: 0, y: 0, w: 400, h: 400 } })
+    read([take(1)])
+
+    read([take(1), take(2, FAILURE)])
+    assert.equal(told(), 1)
+    read([take(1), take(2, FAILURE)], FAILURE)
+    assert.equal(told(), 1, "the box says what its take said")
+
+    read([take(1), take(2, FAILURE), take(3, FAILURE)], FAILURE)
+    assert.equal(told(), 2, "asked again, it failed again")
+    store.run("chat", { on: "local" })
+    read([take(1), take(2, FAILURE), take(3, FAILURE)], FAILURE)
+    assert.equal(told(), 2, "asked again, and read before that was taken")
+
+    read([take(1), take(2, FAILURE), take(3, FAILURE)], OTHER)
+    assert.equal(told(), 3, "another failure is another")
+  } finally {
+    await vite.close()
+  }
+})

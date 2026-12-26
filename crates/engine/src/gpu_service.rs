@@ -235,14 +235,14 @@ pub(crate) struct Plan {
     /// The preparation: the construction, entrypoint and sources.
     pub id: String,
     /// What it builds, not which entrypoint names it, so entrypoints building the same models share
-    /// them: Runtime's Load/Invoke key.
-    #[serde(default)]
+    /// them: Runtime's Load/Invoke key. A name of this start's (`name_here`), so never journaled.
+    #[serde(skip)]
     pub construction: String,
     /// Its executors' key: unified by canonical native Strassen binary + degree for built-in
     /// `cozy-runtime` packages (so every built-in model family shares ONE process & CUDA context
     /// per GPU lane), or by environment's App and degree (`environment`) for isolated executors
-    /// (sandboxed `.wasm` plugins).
-    #[serde(default)]
+    /// (sandboxed `.wasm` plugins). Never journaled either.
+    #[serde(skip)]
     pub executor: String,
     /// Canonical native Strassen binary path when this plan targets the unified `cozy-runtime`
     /// pool (`#4301`). `None` for sandboxed `.wasm` plugins.
@@ -266,10 +266,11 @@ impl Plan {
     /// A call that constructs nothing: deviceless, or one GPU (`degree`).
     pub(crate) fn weightless(generation: &str, application: &str, entrypoint: &str, degree: u32) -> Self {
         let digest = |semantic: serde_json::Value| tensorfs::sha256::hex_digest(&crate::boundary_json::exact(&semantic));
-        let construction = format!("plan-{}", digest(serde_json::json!({"generation": generation,
+        let built = format!("plan-{}", digest(serde_json::json!({"generation": generation,
             "application": application, "slots": [], "degree": degree})));
+        let construction = format!("plan-{}", name_here(&built));
         Self {
-            id: format!("plan-{}", digest(serde_json::json!({"construction": construction, "entrypoint": entrypoint}))),
+            id: format!("plan-{}", digest(serde_json::json!({"construction": built, "entrypoint": entrypoint}))),
             executor: construction.clone(),
             executor_binary: None,
             construction,
@@ -299,20 +300,13 @@ impl Plan {
                 "The saved model setup on this machine is inconsistent with its journal record. Retry the run to rebuild it.",
             ));
         }
-        // Derived again, so a preparation journaled under an earlier key shares executors too.
-        if let Some(application) = plan.slots.first().map(|slot| slot.binding.application.clone()) {
-            let construction_degree = if plan.executor_binary.is_some() { 1 } else { plan.degree };
-            plan.construction = construction(&plan.generation, &application, &plan.slots, construction_degree)?;
-            plan.executor = match plan.executor_binary.as_deref() {
-                Some(binary) => unified_strassen_environment(binary, plan.degree)?,
-                None => environment(&plan.generation, &application, plan.degree)?,
-            };
-        } else if plan.construction.is_empty() {
-            plan.construction = plan.id.clone();
-        }
-        if plan.executor.is_empty() {
-            plan.executor = plan.construction.clone();
-        }
+        let construction_degree = if plan.executor_binary.is_some() { 1 } else { plan.degree };
+        plan.construction = construction(&plan.generation, &plan.slots, construction_degree)?;
+        plan.executor = match (plan.slots.first(), plan.executor_binary.as_deref()) {
+            (None, _) => plan.construction.clone(),
+            (Some(_), Some(binary)) => unified_strassen_environment(binary, plan.degree)?,
+            (Some(slot), None) => environment(&plan.generation, &slot.binding.application, plan.degree)?,
+        };
         Ok(plan)
     }
     /// Normalize an older journaled plan (without `executor_binary`) onto the unified Strassen
@@ -328,10 +322,8 @@ impl Plan {
         if let Some(binary) = canonical_strassen_binary(native) {
             self.executor_binary = Some(binary.clone());
             self.executor = unified_strassen_environment(&binary, self.degree)?;
-            if self.construction.starts_with("gpu-") {
-                if let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) {
-                    self.construction = construction(&self.generation, &application, &self.slots, 1)?;
-                }
+            if self.construction.starts_with("gpu-") && !self.slots.is_empty() {
+                self.construction = construction(&self.generation, &self.slots, 1)?;
             }
         }
         Ok(())
@@ -347,7 +339,7 @@ impl Plan {
         let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) else { return Ok(self) };
         self.degree = degree;
         let construction_degree = if self.executor_binary.is_some() { 1 } else { degree };
-        self.construction = construction(&self.generation, &application, &self.slots, construction_degree)?;
+        self.construction = construction(&self.generation, &self.slots, construction_degree)?;
         self.executor = match self.executor_binary.as_deref() {
             Some(binary) => unified_strassen_environment(binary, degree)?,
             None => environment(&self.generation, &application, degree)?,
@@ -409,7 +401,7 @@ impl Plan {
         let own = format!("{}.models.", self.entrypoint);
         let unresolved = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).count();
         if unresolved > 0 {
-            tracing::warn!("plan {}: no checkpoint here for {unresolved} models that its request needs", self.id);
+            tracing::warn!("plan {}: no checkpoint here for {unresolved} models that its request needs", self.construction);
         }
         crate::access::Needs::of(needs::resolved(wants, |slot| self.reads(slot)))
     }
@@ -1188,18 +1180,45 @@ fn loading_models_stage(slots: &[PlanSlot], start: usize, degree: u32) -> String
 
 /// What is constructed, not which entrypoint names it, so entrypoints whose slots build the same
 /// models share one construction.
-fn construction(generation: &str, application: &str, slots: &[PlanSlot], degree: u32) -> io::Result<String> {
+fn built(generation: &str, slots: &[PlanSlot], degree: u32) -> io::Result<String> {
+    let application = slots.first().map_or("", |slot| slot.binding.application.as_str());
     let built: Vec<PlanSlot> = slots.iter().cloned()
         .map(|mut slot| { slot.binding.model_binding_path.clear(); slot }).collect();
     Ok(format!("gpu-{}", canonical_digest(serde_json::json!({"generation": generation,
         "application": application, "slots": built, "degree": degree}))?))
 }
+fn construction(generation: &str, slots: &[PlanSlot], degree: u32) -> io::Result<String> {
+    Ok(format!("gpu-{}", name_here(&built(generation, slots, degree)?)))
+}
+
+/// What `digest` is called here: by the workers, the scheduler, its journal and the logs alike. Each start has names of its own.
+fn name_here(digest: &str) -> String {
+    use aws_lc_rs::hmac;
+    static KEY: std::sync::LazyLock<hmac::Key> = std::sync::LazyLock::new(|| {
+        hmac::Key::generate(hmac::HMAC_SHA256, &aws_lc_rs::rand::SystemRandom::new()).expect("random bytes")
+    });
+    tensorfs::sha256::hex(hmac::sign(&KEY, digest.as_bytes()).as_ref())
+}
+
+/// At the first start with names of its own: what earlier ones wrote with other names goes.
+fn forget_old_names(root: &Path, logs: &Path) -> io::Result<()> {
+    let named = root.join("names-of-its-own");
+    if named.exists() { return Ok(()) }
+    let journal = |end: &str| root.join(format!("{}{end}", crate::scheduler::SCHEDULER_WAL_FILE));
+    for old in [journal(""), journal("-wal"), journal("-shm"), logs.join("memory.log"), logs.join("memory.log.1")] {
+        match fs::remove_file(old) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    fs::write(named, "")
+}
 
 /// Executors' key: the package environment's App and degree. Every construction of it on a lane
 /// loads into one process, whose Runtime decides where their weights live (xs-113).
 fn environment(generation: &str, application: &str, degree: u32) -> io::Result<String> {
-    Ok(format!("env-{}", canonical_digest(serde_json::json!({"generation": generation,
-        "application": application, "degree": degree}))?))
+    Ok(format!("env-{}", name_here(&canonical_digest(serde_json::json!({"generation": generation,
+        "application": application, "degree": degree}))?)))
 }
 
 /// Canonical Strassen binary identifier for unified per-GPU-lane `cozy-runtime` pooling (`#4301`)
@@ -1695,7 +1714,11 @@ impl Pool {
         ram: u64,
     ) -> io::Result<Arc<Self>> {
         fs::create_dir_all(root)?;
-        let notes = MemoryLog::at(store.root().join("logs"));
+        let logs = store.root().join("logs");
+        if let Err(error) = forget_old_names(root, &logs) {
+            tracing::warn!("files with an earlier start's names stay until the next start: {}", crate::private_io::kind(&error));
+        }
+        let notes = MemoryLog::at(logs);
         platform::process::raise_fd_limit();
         let envelope = config.envelope();
         let incarnation = crate::uuid::simple();
@@ -4351,8 +4374,9 @@ impl Pool {
         }
         let executor_binary = canonical_strassen_binary(native_executor);
         let construction_degree = if executor_binary.is_some() { 1 } else { degree };
-        let construction = construction(&installed.generation, application, &planned, construction_degree)?;
-        let mut identity = serde_json::json!({"construction": construction, "entrypoint": entrypoint, "slots": planned, "sources": sources});
+        let construction = construction(&installed.generation, &planned, construction_degree)?;
+        let built = built(&installed.generation, &planned, construction_degree)?;
+        let mut identity = serde_json::json!({"construction": built, "entrypoint": entrypoint, "slots": planned, "sources": sources});
         if !unbound.is_empty() {
             identity["unbound"] = serde_json::json!(unbound);
         }
@@ -4948,6 +4972,10 @@ impl Pool {
         });
         let pool = Arc::downgrade(self);
         move |engine, id| {
+            // However long it waited for its place: a host may begin to swap at any time.
+            if engine.files_may_leave() {
+                return Err(io::Error::other(api::output_capacity::SWAPS));
+            }
             let take = || {
                 let inputs = engine.get(id)?.invocation.inputs;
                 let inline = inline && inputs.is_empty() && engine.is_ephemeral_child(id);
@@ -7353,8 +7381,12 @@ fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
     Ok(gone && (record.state == State::Starting || loading()?))
 }
 
-/// Why a run ends whose folder in memory filled up, or that found no room there again after a pause, by what was `said`.
+/// Why a run ends whose folder in memory filled up, that found no room there again after a pause, or whose files wouldn't stay there, by
+/// what was `said`.
 fn filled_memory(engine: &Engine, said: &str) -> Option<Failure> {
+    if said.contains(api::output_capacity::SWAPS) {
+        return Some(Failure::machine("machine_swaps", api::output_capacity::SWAPS));
+    }
     let no_room = api::output_capacity::NO_ROOM;
     (said.contains(no_room) || engine.files_in_memory() && said.contains("No space left on device"))
         .then(|| Failure::machine("machine_memory_small", no_room))
@@ -8231,6 +8263,12 @@ mod pool_tests {
         };
         let restored = Plan::of(&prep).unwrap();
         assert_eq!(restored.executor, fibo.executor);
+        // The journal has none of this start's names. They're made again as it's read.
+        let journaled = Preparation { actor: "actor".into(), id: wasm_a.id.clone(), installation: wasm_a.installation.clone(), document: serde_json::to_vec(&wasm_a).unwrap() };
+        let read = Plan::of(&journaled).unwrap();
+        assert_eq!((&read.construction, &read.executor), (&construction(&wasm_a.generation, &wasm_a.slots, 1).unwrap(), &wasm_a.executor));
+        let document = String::from_utf8(journaled.document).unwrap();
+        assert!(!document.contains(&read.construction) && !document.contains(&read.executor));
         assert_eq!(restored.executor_binary, fibo.executor_binary);
     }
 }
@@ -9038,6 +9076,7 @@ mod option_b_pool_tests {
             false,
             api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .expect("engine");
         pool.wake_on_freed(&engine);
@@ -9560,7 +9599,7 @@ mod option_b_pool_tests {
 
         // cr-497 review #3: unified Strassen `Plan::at(width)` keeps `plan.construction` invariant across 1 <-> 2 <-> 4!
         let mut unified_plan = make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap());
-        unified_plan.construction = construction(&unified_plan.generation, &held_h3.record.application, &unified_plan.slots, 1).unwrap();
+        unified_plan.construction = construction(&unified_plan.generation, &unified_plan.slots, 1).unwrap();
         let at1 = unified_plan.clone().at(1).unwrap();
         let at2 = unified_plan.clone().at(2).unwrap();
         let at4 = at1.clone().at(4).unwrap();
@@ -10103,7 +10142,12 @@ mod option_b_pool_tests {
 
         // 4. Foreground Strassen run switching constructions evicts unrelated idle preload first.
         wait_idle();
-        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-bg-preload", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-bg-preload"), &[]).expect("prewarm bg");
+        let mut preload = make_plan(&held_strassen, "", &blob_a.sha256, 4096);
+        let lora = Applied { model: "org/lora".into(), strength: 0.8, components: vec!["transformer".into()], layers: 1 };
+        preload.slots[0].adapted = Some(Adapted { model: "org/base".into(), adapters: vec![lora] });
+        preload.construction = construction(&preload.generation, &preload.slots, 1).unwrap();
+        let (preloaded, digest) = (preload.construction.clone(), built(&preload.generation, &preload.slots, 1).unwrap());
+        pool.prewarm_on_gpu(&engine, &held_strassen, preload, acquire_grant(Priority::Batch, &preloaded), &[]).expect("prewarm bg");
         assert_eq!(lease_counts(&writer), (1, 4096));
         wait_idle();
         released.lock().unwrap().clear();
@@ -10118,7 +10162,13 @@ mod option_b_pool_tests {
         let fg_spec = pool.build_job_spec(&engine, &rec_fg, &held_strassen, &fg_plan);
         pool.submit_gpu_run(&engine, &rec_fg, catalog.resolve("44444444444444444444444444444444").unwrap(), fg_plan, fg_spec, None).unwrap();
         wait_pred(Box::new(|| engine.get(&rec_fg.id).unwrap().state == State::Completed));
-        assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-bg-preload")));
+        assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == &preloaded)));
+        // cl-1735: the scheduler's journal and memory.log call it by the same name.
+        let holds = |text: &str| crate::execution::tests::scan_dir_for_canaries(dir.path(), &[text.as_bytes()]).0;
+        for file in [crate::scheduler::SCHEDULER_WAL_FILE, "memory.log"] {
+            assert!(holds(&preloaded).iter().any(|at| at.to_string_lossy().contains(file)), "{file}");
+        }
+        assert_eq!(holds(digest.trim_start_matches("gpu-")), Vec::<PathBuf>::new());
         wait_pred(Box::new(|| lease_counts(&writer) == (1, 8192)));
         wait_idle();
 
@@ -10340,18 +10390,21 @@ mod option_b_pool_tests {
         const RAM: u64 = 24 << 30;
         fn new() -> Self { Self::with(std::process::Command::new("sleep").arg("600")) }
         /// `worker` stands in for the worker's process, which takes no part in what it answers.
-        fn with(worker: &mut std::process::Command) -> Self { Self::open(worker, None) }
+        fn with(worker: &mut std::process::Command) -> Self { Self::open(worker, None, crate::sealed_vault::no_swap) }
         /// A rental with an encrypted project open, and functions whose files take a share of its RAM budget (percent).
         /// A run of one without a GPU starts until it's stopped.
         #[cfg(target_os = "linux")]
-        fn rental(takes: &[(&str, u64)]) -> Self {
+        fn rental(takes: &[(&str, u64)]) -> Self { Self::rental_by(takes, crate::sealed_vault::no_swap) }
+        /// Such a rental whose memory can go where `swap` says.
+        #[cfg(target_os = "linux")]
+        fn rental_by(takes: &[(&str, u64)], swap: fn() -> api::machine::Swap) -> Self {
             let functions = takes.iter().map(|&(name, percent)| {
                 let bytes = Self::ram(percent) / 2;
                 let files = bytes.div_ceil(api::output_capacity::DEFAULT_BYTES);
                 let file = |n| serde_json::json!({"name": format!("file{n}"), "type": {"asset": "file"}, "asset_bound": {"max_bytes": bytes / files}});
                 serde_json::json!({"name": name, "models": [], "result": {"fields": (0..files).map(file).collect::<Vec<_>>()}})
             });
-            let machine = Self::open(std::process::Command::new("sleep").arg("600"), Some(functions.collect()));
+            let machine = Self::open(std::process::Command::new("sleep").arg("600"), Some(functions.collect()), swap);
             machine.service.pool().unwrap().scheduler().files_room(u64::MAX);
             machine
         }
@@ -10379,7 +10432,7 @@ mod option_b_pool_tests {
             };
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         }
-        fn open(worker: &mut std::process::Command, rental: Option<Vec<serde_json::Value>>) -> Self {
+        fn open(worker: &mut std::process::Command, rental: Option<Vec<serde_json::Value>>, swap: fn() -> api::machine::Swap) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::open(&dir.path().join("store")).unwrap();
             let gpu = PhysicalGpuId::new("GPU-one");
@@ -10397,7 +10450,8 @@ mod option_b_pool_tests {
             let functions = rental.unwrap_or_else(|| vec![serde_json::json!({"name": "generate", "models": []})]);
             let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": functions});
             crate::published::publish_native_generation(&dir.path().join("gens"), Self::GENERATION, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
-            let service = crate::service::Service::open_with_zero_trace(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, false).unwrap();
+            let encrypt = if zero_trace { api::config::EncryptObjects::Ephemeral } else { api::config::EncryptObjects::Off };
+            let service = crate::service::Service::open_with_options(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, encrypt, false, swap).unwrap();
             if zero_trace {
                 service.engine.sealed_vault().unwrap().unlock_scope(Self::PROJECT, [0x77; 32], "u").unwrap();
                 (cfg.zero_trace, cfg.ephemeral_root, cfg.memory_root) = (true, Some(service.engine.run_data_root().to_path_buf()), service.engine.memory_root().map(Path::to_path_buf));
@@ -10554,6 +10608,39 @@ mod option_b_pool_tests {
         // What every executor shares: its folder with its logs is in memory, its place for temporary files isn't.
         let memory = machine.service.engine.memory_root().unwrap();
         assert!(pool.spawner_ctx.endpoint().unwrap().0.starts_with(memory) && !pool.spawner_ctx.ephemeral_tmp().unwrap().unwrap().starts_with(memory));
+    }
+
+    /// cl-1585: a host may begin to swap at any time. From then on no run of an encrypted project starts there, on a GPU or without, though it
+    /// was in line before, and each says why; the one that runs goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn once_memory_can_go_to_a_disk_no_encrypted_projects_run_starts() {
+        use std::sync::atomic::AtomicBool;
+        static SWAPS: AtomicBool = AtomicBool::new(false);
+        let machine = OneGpu::rental_by(&[("most", 60), ("none", 0)], || if SWAPS.load(Ordering::Acquire) { api::machine::Swap::Disk } else { api::machine::Swap::Off });
+        let engine = &machine.service.engine;
+        machine.in_project(|| {
+            let answers = machine.answers.lock().unwrap();
+            let first = machine.takes("first", "most", 1, None);
+            machine.comes_to(&first, State::Running);
+            let waits = machine.takes("waits", "most", 0, None);
+            machine.waits(&waits, "waiting for memory for its files");
+            let behind = machine.takes("behind", "none", 1, None);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while engine.get(&behind).unwrap().waiting.is_none() {
+                assert!(Instant::now() < until, "it isn't in the GPU's line");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            SWAPS.store(true, Ordering::Release);
+            drop(answers);
+            machine.comes_to(&first, State::Completed);
+            for run in [waits, behind, machine.takes("later", "none", 1, None)] {
+                machine.comes_to(&run, State::Failed);
+                let failure = engine.get(&run).unwrap().failure.unwrap();
+                assert!(failure.contains("machine_swaps") && failure.contains(api::output_capacity::SWAPS), "{failure}");
+            }
+        });
+        assert_eq!(engine.swap(), api::machine::Swap::Disk);
     }
 
     /// cl-1585: what an idle GPU's worker keeps loaded in the computer's RAM gives way to a run's files.
@@ -10758,6 +10845,36 @@ mod option_b_pool_tests {
         let ended = |run: &str| engine.get(run).map(|run| (run.state, run.failure)).unwrap();
         assert_eq!(ended(&behind), (State::Queued, None));
         assert_ne!(ended(&computes).0, State::Queued, "it had begun to compute");
+    }
+
+    /// The scheduler's journal and the logs call what a run loads by its name here.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_loaded_goes_by_this_starts_names() {
+        let machine = OneGpu::new();
+        let run = machine.asks("run", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Completed);
+        let plan = Plan::weightless(OneGpu::GENERATION, "demo:app", "generate", 1);
+        let digest = tensorfs::sha256::hex_digest(&crate::boundary_json::exact(&serde_json::json!({"generation": OneGpu::GENERATION, "application": "demo:app", "slots": [], "degree": 1})));
+        let root = &machine.service.pool().unwrap().root;
+        let holds = |text: &str| crate::execution::tests::scan_dir_for_canaries(root, &[text.as_bytes()]).0;
+        assert!(holds(&plan.construction).iter().any(|file| file.to_string_lossy().contains(crate::scheduler::SCHEDULER_WAL_FILE)));
+        assert_eq!(holds(&digest), Vec::<PathBuf>::new());
+        assert_ne!(name_here(&digest), digest);
+    }
+
+    /// What was written with other names goes at the first start that has its own, and never again.
+    #[test]
+    fn files_with_other_names_go_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        let files = [dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE), logs.join("memory.log"), logs.join("memory.log.1")];
+        for left in [false, true] {
+            for file in &files { fs::write(file, "names").unwrap(); }
+            forget_old_names(dir.path(), &logs).unwrap();
+            assert!(files.iter().all(|file| file.exists() == left));
+        }
     }
 
     /// cl-1576: it puts a run whose models are still loading back in line.
@@ -11418,7 +11535,7 @@ mod option_b_pool_tests {
         drop(answer);
         machine.comes_to(&run.id, State::Completed);
         nothing("completed");
-        assert_eq!(engine.projects_at(&storage.view_root).unwrap(), [storage.project_id]);
+        assert!(engine.read_journal(|journal| journal.project_roots()).unwrap().contains_key(&storage.project_id));
     }
 
     /// cl-1564, cl-1518: a call of a run is recorded though another program holds the journal, or its project's records, as it's asked for.
@@ -11971,7 +12088,7 @@ mod option_b_pool_tests {
         cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-a21-0".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
         let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default(), short: Default::default(), fault: Default::default(), forgot: Default::default(), shows: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
-        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).expect("engine");
+        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap).expect("engine");
         let vault = engine.sealed_vault().expect("sealed vault");
         vault.unlock_scope("project:a21-alpha", [0x11; 32], "shared-user").unwrap();
         vault.unlock_scope("project:a21-beta", [0x22; 32], "shared-user").unwrap();
@@ -12087,7 +12204,7 @@ mod option_b_pool_tests {
         let spawner = Arc::new(TwoCallsSpawner { inc: Default::default(), root: dir.path().join("w"), answer: Mutex::new(Some(answers)), given: Default::default() });
         let given = spawner.given.clone();
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
-        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).unwrap();
+        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false, crate::sealed_vault::no_swap).unwrap();
         let callers = ["scratch:a", "scratch:b"];
         for (caller, key) in callers.iter().zip([[0x11; 32], [0x22; 32]]) { engine.sealed_vault().unwrap().unlock_scope(caller, key, "u").unwrap(); }
         let bin = dir.path().join("stub-runtime");

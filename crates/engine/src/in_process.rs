@@ -369,6 +369,7 @@ impl InProcessHost {
                 false,
                 encrypt_objects,
                 false,
+                crate::sealed_vault::swap,
             )?;
             service.configure_store_writer(store_writer.clone());
             let mut service_guard = ServiceGuard(Some(service.clone()));
@@ -1111,8 +1112,8 @@ impl InProcessHost {
         if let Some(release) = store_release {
             if !release.is_released() && !on_current_thread_runtime {
                 tracing::info!(store = %release.root().display(), holders = release.active_holders(), "the stop waits for the store's last holders");
-                for project in crate::private_io::wait_out(&projects, || release.is_released()) {
-                    tracing::warn!(project, "its folder doesn't answer: the stop leaves what waits for it");
+                for _ in crate::private_io::wait_out(&projects, || release.is_released()) {
+                    tracing::warn!("a project's folder doesn't answer: the stop leaves what waits for it");
                 }
             }
         }
@@ -1295,8 +1296,8 @@ impl InProcessMachine {
         Ok(())
     }
 
-    /// Retires runs and executors belonging to a vault view that was locked/removed.
-    pub async fn project_gone_at(&self, view: &Path) -> Result<(), InProcessError> {
+    /// See `Runs::view_gone`.
+    pub async fn project_gone_at(&self, gone: v1::ViewGone) -> Result<(), InProcessError> {
         let live = self.live()?;
         if !live.identity.lifecycle.is_local() {
             return Err(Error::forbidden(
@@ -1305,25 +1306,7 @@ impl InProcessMachine {
             )
             .into());
         }
-        let view = view.to_owned();
-        blocking(&live.runs, move |runs| {
-            let projects = runs
-                .service
-                .engine
-                .projects_at(&view)
-                .map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
-            for project in projects {
-                // Now too, however long its runs take to stop.
-                runs.drop_caches(&project);
-                runs.service.engine.end_project(&project, &view).map_err(|error| match error.kind() {
-                    std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
-                    _ => Error::conflict("private_storage_busy", error.to_string()),
-                })?;
-            }
-            crate::private_io::forget_births(&view);
-            Ok(())
-        })
-        .await?;
+        blocking(&live.runs, move |runs| runs.view_gone(&gone)).await?;
         Ok(())
     }
 
@@ -2325,6 +2308,7 @@ impl SealedVaultWorkerServer {
             false,
             ::api::config::EncryptObjects::Ephemeral,
             false,
+            crate::sealed_vault::no_swap,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
@@ -3584,6 +3568,44 @@ mod tests {
         let mut found: Vec<_> = std::fs::read_dir(packages).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.join("module.wasm").is_file()).collect();
         assert_eq!(found.len(), 1, "{found:?}");
         found.remove(0)
+    }
+
+    /// A project was locked, or its folder went, without this machine. Once it hears of that, nothing here names the project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_this_machine_hears_of_later_leaves_nothing() {
+        for hears in ["of its lock", "as it starts"] {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = || local_options(dir.path(), 19);
+            let mut host = InProcessMachine::boot_local(opts()).await.unwrap();
+            let (mut project, token, _) = project(dir.path());
+            project.ordinary = false;
+            at(&mut project, &token, &dir.path().join("project"));
+            let machine = host.machine().with_private(project.clone(), token);
+            send_own(&machine, &project, "run").await;
+            trapped(&machine, "run").await;
+            machine.purge_artifacts("run").await.unwrap();
+            drop(machine);
+            let named = |host: &Arc<InProcessHost>| host.live().unwrap().runs.service.engine.read_journal(|journal| journal.project_roots()).unwrap().remove(&project.project_id);
+            assert_eq!(named(&host), Some(Default::default()), "{hears}: it's named");
+
+            if hears == "as it starts" {
+                stop(host);
+                std::fs::remove_dir_all(&project.view_root).unwrap();
+                host = InProcessMachine::boot_local(opts()).await.unwrap();
+                host.machine().forget_gone(Arc::new(|_| true));
+            } else {
+                std::fs::remove_dir_all(&project.view_root).unwrap();
+                host.machine().project_gone_at(v1::ViewGone { project: project.project_id.clone(), view: project.view_root.clone() }).await.unwrap();
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while named(&host).is_some() {
+                assert!(hears == "as it starts" && std::time::Instant::now() < until, "{hears}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop(host);
+            let (holds, _) = crate::execution::tests::scan_dir_for_canaries(dir.path(), &[project.project_id.as_bytes()]);
+            assert!(holds.is_empty(), "{hears}: {holds:?}");
+        }
     }
 
     /// cl-1585: an encrypted project's own package is in the project only, also where two projects have the same one. It's found after the

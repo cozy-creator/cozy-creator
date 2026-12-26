@@ -147,6 +147,20 @@ impl Runs {
         self.drop_caches(project_id);
     }
 
+    /// What a lock that couldn't reach this machine owes it (cl-1064): the project's runs in the view that's gone are stopped and its
+    /// records retired now (`Engine::end_project`), since none of them can settle there. Calcifer sends it before any new work.
+    pub(crate) fn view_gone(&self, gone: &api::machine::ViewGone) -> Result<(), api::error::Error> {
+        // Now too, however long its runs take to stop.
+        self.drop_caches(&gone.project);
+        self.service.engine.end_project(&gone.project, &gone.view).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => api::error::Error::conflict("project_present", error.to_string()),
+            _ => api::error::Error::conflict("private_storage_busy", error.to_string()),
+        })?;
+        // Done: the births kept for the view go with it.
+        crate::private_io::forget_births(&gone.view);
+        Ok(())
+    }
+
     /// Project `project_id`'s idle CPU workers end, and the GPU workers and memos keep nothing of it.
     pub(crate) fn drop_caches(&self, project_id: &str) {
         if let Some(pool) = self.service.pool() {
@@ -1899,6 +1913,9 @@ impl Runs {
         if let Source::Models = spec.source {
             let models = self.warm_models(actor, id, &spec, &*observe, stoppable)?;
             return warm_result(json!({}), models);
+        }
+        if self.service.engine.files_may_leave() {
+            return Err(refused("machine_swaps", api::output_capacity::SWAPS));
         }
         if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
             return Err(refused("machine_memory_small", api::output_capacity::NO_ROOM));

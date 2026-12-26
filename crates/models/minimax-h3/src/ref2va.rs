@@ -9,10 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::InferenceProfile;
-use strassen::prelude::{
-    KvResidencyPolicy, KvStorageDType, PcrgPruneConfig, PcrgRgbVideoGuide,
-    prune_static_video_tokens_2d_with_rgb_guide,
-};
+use strassen::prelude::{PcrgPruneConfig, PcrgRgbVideoGuide, prune_static_video_tokens_2d_with_rgb_guide};
 use strassen_media::fit::{
     cap_reference_video_size, clamp_aspect_dims, sample_uniform_video_frames,
 };
@@ -33,103 +30,28 @@ pub const H3_REFERENCE_IMAGE_SHORT_EDGE: u32 = 2048;
 pub const H3_MAX_CANVAS_RATIO: u32 = 4;
 pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
-/// Minimum unprotected conditioning video tokens before engaging 3-tier [`strassen::KvCache`].
-pub const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
-/// With less memory than this for the card, a clip has no cache: a block's K and V alone would crowd out its step.
-pub const H3_DEFAULT_KV_MIN_VRAM_BYTES: u64 = (8 << 30) + (512 << 20);
-
-/// Modular conditioning-video optimization configuration for MiniMax-H3 (`cr-577` / `cr-578`).
-///
-/// Applies orthogonally to BOTH Alissonerdx (`VideoFor::Guide`) and Akatz (`VideoFor::Reference` /
-/// `<Video 1>`) conditioning video latents (and carried continuation video rows).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct H3CondOptConfig {
-    /// Post-VAE PCRG static-patch pruning config (`None` disables pruning cleanly).
-    pub pcrg: Option<PcrgPruneConfig>,
-    /// Keep K and V of the unprotected conditioning video tokens, where there's room for them beside the model.
-    pub kv_cache_enabled: bool,
-    /// Storage precision inside `strassen::KvCache` (default: `KvStorageDType::Fp8E4m3`).
-    pub kv_storage_dtype: KvStorageDType,
-    /// Where the cache lies. `Auto`: on the card if there's room for all of it now, otherwise in RAM. That doesn't change the video.
-    pub kv_policy: KvResidencyPolicy,
-    /// Optional global step index at which to run a full bidirectional refresh pass and overwrite
-    /// cached K/V (e.g. `Some(4)` at the dense→sparse transition); `None` captures once on
-    /// `start_step` and reuses through the final step.
-    pub kv_refresh_step: Option<usize>,
-    /// Minimum unprotected conditioning video token count before engaging `KvCache`.
-    pub kv_min_cond_tokens: usize,
-    /// The least memory that Cozy may use on the card for a cache (default: [`H3_DEFAULT_KV_MIN_VRAM_BYTES`]).
-    pub kv_min_vram_bytes: u64,
-}
-
-impl Default for H3CondOptConfig {
-    fn default() -> Self {
-        Self {
-            pcrg: None,
-            kv_cache_enabled: true,
-            kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::Auto,
-            kv_refresh_step: Some(4),
-            kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
-            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
-        }
-    }
-}
-
-impl H3CondOptConfig {
-    /// Disable both PCRG pruning and `KvCache` cleanly (exact unpruned, uncached baseline).
-    pub fn disabled() -> Self {
-        Self {
-            pcrg: None,
-            kv_cache_enabled: false,
-            kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::Auto,
-            kv_refresh_step: None,
-            kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
-            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
-        }
-    }
-
-    /// Derive the default conditioning optimization policy for an [`InferenceProfile`] (`cr-623`):
-    /// - `Exact`: disabled (exact unpruned/uncached baseline control)
-    /// - `Quality` (`full`) and `Fast` (`standard`): the whole clip, + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`.
-    ///   A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so leaving tiles out changes people.
-    /// - `Aggressive` (`draft`, explicit max-speed opt-in): RGB-guided `8×8` tile PCRG
-    ///   (`anchor_every_frames = 8`, `rgb_delta_threshold = 0.060`,
-    ///   `rgb_spatial_detail_sensitivity = 1.2`, `rgb_spatial_flat_floor = 0.05`,
-    ///   `rgb_detail_weight_cap = 2.0`, `tile_score_quantile = 0.75`, `min_keep_ratio = 0.20`,
-    ///   `max_keep_ratio = 0.65`, `preserve_first_frame = true`, `preserve_last_frame = false`,
-    ///   `tile_size = 8`) + FP8 `KvCache` with 0 refreshes
-    pub fn for_profile(profile: InferenceProfile, sol_dense_steps: usize) -> Self {
-        let refresh = (sol_dense_steps > 0).then_some(sol_dense_steps);
-        match profile {
-            InferenceProfile::Exact => Self::disabled(),
-            InferenceProfile::Aggressive => Self {
-                pcrg: Some(PcrgPruneConfig {
-                    anchor_every_frames: 8,
-                    l2_rel_threshold: 0.08,
-                    min_keep_ratio: 0.20,
-                    max_keep_ratio: 0.65,
-                    preserve_first_frame: true,
-                    preserve_last_frame: false,
-                    spatial_detail_sensitivity: 1.5,
-                    spatial_flat_floor: 0.10,
-                    auto_noise_floor_multiplier: 1.90,
-                    max_auto_threshold: 0.65,
-                    tile_size: 8,
-                    rgb_delta_threshold: 0.060,
-                    rgb_spatial_detail_sensitivity: 1.2,
-                    rgb_spatial_flat_floor: 0.05,
-                    rgb_detail_weight_cap: 2.0,
-                    tile_score_quantile: 0.75,
-                    require_rgb_guide: false,
-                }),
-                kv_refresh_step: None,
-                ..Self::default()
-            },
-            _ => Self { kv_refresh_step: refresh, ..Self::default() },
-        }
-    }
+/// What an [`InferenceProfile`] leaves out of a clip (`cr-623`): only `Aggressive` leaves out still 8×8 tiles, of clips to guide a video
+/// and to refer to alike. A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people.
+pub fn clip_pruning(profile: InferenceProfile) -> Option<PcrgPruneConfig> {
+    (profile == InferenceProfile::Aggressive).then(|| PcrgPruneConfig {
+        anchor_every_frames: 8,
+        l2_rel_threshold: 0.08,
+        min_keep_ratio: 0.20,
+        max_keep_ratio: 0.65,
+        preserve_first_frame: true,
+        preserve_last_frame: false,
+        spatial_detail_sensitivity: 1.5,
+        spatial_flat_floor: 0.10,
+        auto_noise_floor_multiplier: 1.90,
+        max_auto_threshold: 0.65,
+        tile_size: 8,
+        rgb_delta_threshold: 0.060,
+        rgb_spatial_detail_sensitivity: 1.2,
+        rgb_spatial_flat_floor: 0.05,
+        rgb_detail_weight_cap: 2.0,
+        tile_score_quantile: 0.75,
+        require_rgb_guide: false,
+    })
 }
 
 /// Summary of PCRG static-patch pruning applied to conditioning video latents in [`Ref2VaPackedPlan`].
@@ -287,7 +209,7 @@ pub fn frame_position_grid(
 
 /// Compute continuous FP64 `(h, w)` RoPE coordinates for a sub-rectangle `(patch_row_off,
 /// patch_col_off, ref_lat_h, ref_lat_w)` embedded inside a target canvas `(target_lat_h,
-/// target_lat_w)` (used by [`strassen_media::edit_frame::OutpaintStrategy::UnpaddedShiftedRope`]).
+/// target_lat_w)`.
 pub fn subrect_frame_position_grid(
     ref_latent_h: u32,
     ref_latent_w: u32,
@@ -2551,31 +2473,12 @@ mod tests {
     }
 
     #[test]
-    fn only_draft_leaves_out_tiles_of_a_clip() {
-        let exact = H3CondOptConfig::for_profile(InferenceProfile::Exact, 4);
-        assert_eq!(exact, H3CondOptConfig::disabled());
-        assert!(exact.pcrg.is_none());
-        assert!(!exact.kv_cache_enabled);
-        assert_eq!(exact.kv_refresh_step, None);
+    fn only_aggressive_leaves_out_tiles_of_a_clip() {
+        for whole in [InferenceProfile::Exact, InferenceProfile::Quality, InferenceProfile::Fast] {
+            assert!(clip_pruning(whole).is_none(), "{whole:?}");
+        }
 
-        let quality = H3CondOptConfig::for_profile(InferenceProfile::Quality, 4);
-        assert!(quality.pcrg.is_none(), "`full` leaves out nothing of a clip");
-        assert!(quality.kv_cache_enabled);
-        assert_eq!(quality.kv_refresh_step, Some(4));
-
-        let fast = H3CondOptConfig::for_profile(InferenceProfile::Fast, 4);
-        assert!(fast.pcrg.is_none(), "`standard` leaves out nothing of a clip");
-        assert!(fast.kv_cache_enabled);
-        assert_eq!(fast.kv_policy, KvResidencyPolicy::Auto);
-        assert_eq!(fast.kv_min_vram_bytes, H3_DEFAULT_KV_MIN_VRAM_BYTES);
-        assert_eq!(fast.kv_refresh_step, Some(4));
-        assert_eq!(
-            H3CondOptConfig::for_profile(InferenceProfile::Fast, 0).kv_refresh_step,
-            None
-        );
-
-        let aggressive = H3CondOptConfig::for_profile(InferenceProfile::Aggressive, 2);
-        let a_pcrg = aggressive.pcrg.as_ref().expect("Aggressive must enable RGB-guided PCRG");
+        let a_pcrg = clip_pruning(InferenceProfile::Aggressive).unwrap();
         assert_eq!(a_pcrg.anchor_every_frames, 8);
         assert!((a_pcrg.rgb_delta_threshold - 0.060).abs() < 1e-6);
         assert!((a_pcrg.rgb_spatial_detail_sensitivity - 1.2).abs() < 1e-6);
@@ -2587,8 +2490,6 @@ mod tests {
         assert_eq!(a_pcrg.tile_size, 8);
         assert!(!a_pcrg.require_rgb_guide);
         assert!(a_pcrg.preserve_first_frame && !a_pcrg.preserve_last_frame);
-        assert!(aggressive.kv_cache_enabled);
-        assert_eq!(aggressive.kv_refresh_step, None);
     }
 
     #[test]

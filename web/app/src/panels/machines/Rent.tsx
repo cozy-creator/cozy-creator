@@ -10,7 +10,7 @@ import type { RentalSku } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
-import { usd } from "../format"
+import { usdAnHour } from "../format"
 import { dismiss, isHubUnavailable, order, place, quote, type RefusalKind } from "./order"
 import { counted, GpuCount } from "./quote"
 import { stableName } from "./words"
@@ -60,7 +60,7 @@ function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onP
       </small>
       <span className="sp" />
       <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
-      <span className="price">{usd(width.price_usd_micros_per_hour)}/h</span>
+      <span className="price">{usdAnHour(width.price_usd_micros_per_hour)}/h</span>
       <button type="button" className="tb" disabled={disabled} onClick={() => onPick(sku, gpus)}>
         Rent
       </button>
@@ -91,7 +91,7 @@ function Order() {
   }
 
   if (now.state === "idle") return null
-  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${held.gpus ?? 1}× ${held.sku.toUpperCase()} at ${usd(price)}/h`
+  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${held.gpus ?? 1}× ${held.sku.toUpperCase()} at ${usdAnHour(price)}/h`
   return (
     <div className="order" aria-live="polite" ref={here}>
       {now.state === "quoting" && <p className="muted">Getting the price for {now.order.gpus ?? 1}× {now.order.sku}…</p>}

@@ -963,7 +963,7 @@ pub(crate) fn unlocked(root: &FsPath) -> bool { held(root).is_some() }
 pub(crate) fn locked_now(root: &FsPath) -> bool { encrypted(root) && held(root).is_none() }
 
 /// The canonical id is available without opening the project's content database.
-pub(super) fn project_id(root: &FsPath) -> Option<String> {
+pub(crate) fn project_id(root: &FsPath) -> Option<String> {
     if let Some(session) = held(root) {
         return Some(session.lock().expect("vault session").keybag.project_id().to_owned());
     }
@@ -2941,7 +2941,11 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     }
     let left_running = held(root).is_some_and(|session| session.lock().expect("vault session").let_go.contains_key("local"));
     let sealed = match unanswered || gone || left_running {
-        true => crate::private_io::let_go(root),
+        true => match (crate::private_io::let_go(root), held(root)) {
+            // Nothing in a view that's gone says where it was.
+            (crate::private_io::Sealed::Closed, Some(session)) if gone => crate::private_io::Sealed::Owed(session.lock().expect("vault session").mount.view().to_owned()),
+            (sealed, _) => sealed,
+        },
         false => tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root))?,
     };
     // Only an encrypted project's view ends without its machine: a plain project's folder stays, and its machine is asked again.
@@ -2980,7 +2984,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
             crate::private_io::Sealed::Owed(view) => {
                 // Its processes on local end first (cl-1064): a hung machine's executors hold its decrypted bytes in memory.
                 let (ended, said) = api.machines.end_executors(session.keybag.info().project_id.as_str(), session.keybag.info().generation, view);
-                api.machines.owe(view, root, ended).map_err(|e| error("vault_index", e.to_string()))?;
+                api.machines.owe(session.keybag.project_id(), view, root, ended).map_err(|e| error("vault_index", e.to_string()))?;
                 // Its sealed mount point stays, marked before the view ends, until the machine's clean-up is paid (`retire_owed_view`).
                 fs::write(session.runtime.join(OWED_MARK), b"").map_err(io)?;
                 if let Err(why) = session.mount.end() {
@@ -3017,7 +3021,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         nudge();
         forget_views(root);
         lock_remote_project_scopes(api, remote_lock_targets);
-        if left_running {
+        if left_running || gone && !unanswered {
             let machines = api.machines.clone();
             tokio::runtime::Handle::current().spawn(async move { machines.pay_owed().await });
         }
@@ -3197,7 +3201,7 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     if let (crate::private_io::Sealed::Owed(view), Some(session)) = (&sealed, &session) {
         let session = session.lock().expect("vault session");
         let (ended, _) = api.machines.end_executors(session.keybag.info().project_id.as_str(), session.keybag.info().generation, view);
-        if let Err(e) = api.machines.owe(view, root, ended) { tracing::warn!("a project: a forced close's clean-up isn't owed to its machine: {e}"); }
+        if let Err(e) = api.machines.owe(session.keybag.project_id(), view, root, ended) { tracing::warn!("a project: a forced close's clean-up isn't owed to its machine: {e}"); }
         let _ = fs::write(session.runtime.join(OWED_MARK), b"");
     }
     if let Some(ender) = ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root) { ender.end(); }

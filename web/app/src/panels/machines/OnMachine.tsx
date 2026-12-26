@@ -8,7 +8,7 @@ import { useTo } from "../../app/Shell"
 import { ApiError } from "../../api/client"
 import type { Agreed, RunQuote } from "../../api/calcifer"
 import { Failure, useAsk, useCanRent } from "../common"
-import { usd } from "../format"
+import { usdAnHour } from "../format"
 import { isHubUnavailable, lost } from "./order"
 import { cardAt, counted, fewest, GpuCount, NewOptions, offered, QuoteNotes } from "./quote"
 import { called, gpusWords } from "./words"
@@ -116,7 +116,7 @@ export function OnMachine<Body extends object, Answer>({
               .filter((machine) => machine.kind !== "local")
               .map((machine) => (
                 <option key={machine.name} value={machine.name}>
-                  {[called(machine), gpusWords(machine), machine.rental && `${usd(machine.rental.usd_micros_per_hour)}/h`, machine.state === "booting" && "starting up"].filter(Boolean).join(" · ")}
+                  {[called(machine), gpusWords(machine), machine.rental && `${usdAnHour(machine.rental.usd_micros_per_hour)}/h`, machine.state === "booting" && "starting up"].filter(Boolean).join(" · ")}
                 </option>
               ))}
             {machines.length > 1 && <option value="any">Any of these</option>}

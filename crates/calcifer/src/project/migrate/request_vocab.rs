@@ -2,6 +2,7 @@
 //! Kandinsky-6/generate declared `guidance_scale`; the others were ignored. Step 2 makes re-noising
 //! an existing picture or latent `denoise`, as `strength` is a LoRA's weight (Paul, 2026-12-21).
 //! Step 3 splits H3's `audio`, which some builds of 2026-12-25 had, into its two switches (cr-611).
+//! Step 4 calls H3's quickest `quality` `fast`, which was `draft` (xs-222).
 //! The stamp counts the steps a document is written after. It travels with the document and
 //! frozen asks, unlike local SQLite metadata or the undo history (evicted after 200 edits).
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +18,7 @@ use crate::project::{
 
 const TAG: &str = "migration:request_vocab_v1";
 const VOCAB: &str = "request_vocab";
-const CURRENT: u64 = 3;
+const CURRENT: u64 = 4;
 
 impl Written {
     /// How many renaming steps its fields are written after: 0 before xs-282.
@@ -73,6 +74,20 @@ fn audio_switches(tool: &str, after: u64, audio: Option<&Value>) -> Option<[(&'s
     Some([("hear_source_audio", hears.into()), ("generate_audio", makes.into())])
 }
 
+/// What H3's `quality` is called now, where it was renamed.
+fn quality_now(tool: &str, after: u64, quality: Option<&Value>) -> Option<Value> {
+    (after < 4 && plain(tool).starts_with("minimax-h3/") && quality? == "draft").then(|| "fast".into())
+}
+
+/// The same in the project's `defaults`. True where it was renamed.
+fn default_quality_renamed(written: &mut Written, after: u64) -> bool {
+    let defaults = written.head.iter_mut().find(|(key, _)| key == "defaults").filter(|_| after < 4);
+    match defaults.and_then(|(_, kinds)| kinds.get_mut("video")?.get_mut("quality")) {
+        Some(quality) if *quality == "draft" => { *quality = "fast".into(); true }
+        _ => false,
+    }
+}
+
 struct Word {
     step: u64,
     old: &'static str,
@@ -124,12 +139,21 @@ fn plain(tool: &str) -> &str {
 struct Boxes {
     after: Written,
     names: Vec<String>,
+    /// Its `defaults` changed too.
+    defaults: bool,
     warnings: Vec<String>,
+}
+
+impl Boxes {
+    fn changed(&self) -> bool {
+        self.defaults || !self.names.is_empty()
+    }
 }
 
 fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
     let defaults = written.head.iter().find(|(key, _)| key == "defaults").and_then(|(_, value)| value.as_object());
     let (mut after, step) = (written.clone(), written.vocab());
+    let default_quality = default_quality_renamed(&mut after, step);
     let (mut names, mut warnings) = (Vec::new(), Vec::new());
     for held in &mut after.boxes {
         let tool = box_tool(held).to_owned();
@@ -150,9 +174,14 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
             }
             needs_stamp = true;
         }
+        if let Some(quality) = quality_now(&tool, step, held.get("quality")) {
+            held.set("quality", quality);
+            needs_stamp = true;
+        }
+        needs_stamp |= default_quality && held.get("quality").is_none() && makes.get(plain(&tool)).is_some_and(|kind| kind == "video");
         if needs_stamp { names.push(held.name.clone()); }
     }
-    Boxes { after, names, warnings }
+    Boxes { after, names, defaults: default_quality, warnings }
 }
 
 fn migrate_box_word(held: &mut Boxed, tool: &str, word: &Word, inherited: Option<&Map<String, Value>>, said: &mut Vec<String>) {
@@ -215,13 +244,16 @@ fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str, 
             fields.extend(switches.map(|(switch, on)| (switch.to_owned(), on)));
         }
     }
+    if let Some(quality) = quality_now(tool, step, fields.get("quality")) {
+        fields.insert("quality".to_owned(), quality);
+    }
 }
 
 fn take_due(version: &Version, box_tool: &str, step: u64) -> bool {
     let tool = version.tool.as_deref().unwrap_or(box_tool);
     version.fields.as_ref().is_some_and(|fields| words(tool, step).iter().any(|word| {
         fields.contains_key(word.old) || word.ran && fields.contains_key(word.new)
-    }) || audio_switches(tool, step, fields.get("audio")).is_some())
+    }) || audio_switches(tool, step, fields.get("audio")).is_some() || quality_now(tool, step, fields.get("quality")).is_some())
 }
 
 fn box_tools(written: &Written) -> HashMap<String, String> {
@@ -266,7 +298,7 @@ fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Err
         let snapshot = folder.asked(ask)?;
         if snapshot.current_vocab() { continue; }
         let mut boxes = migrate_boxes(&snapshot, &lock.makes);
-        if boxes.names.is_empty() { continue; }
+        if !boxes.changed() { continue; }
         boxes.after.stamp_vocab();
         restamps(keys, folder, &snapshot, &boxes, lock)?;
         let (digest, json) = boxes.after.snapshot();
@@ -292,7 +324,7 @@ fn due(folder: &Folder) -> Result<bool, Error> {
     let step = folder.reading_boxes(Written::vocab)?;
     if step >= CURRENT { return Ok(false); }
     let makes = folder.reading_lock(|lock| lock.makes.clone())?;
-    if folder.reading_boxes(|written| !migrate_boxes(written, &makes).names.is_empty())? { return Ok(true); }
+    if folder.reading_boxes(|written| migrate_boxes(written, &makes).changed())? { return Ok(true); }
     let tools = folder.reading_boxes(box_tools)?;
     if folder.reading_lock(|lock| lock.assets.values().any(|held| {
         let tool = tool_of(&tools, &held.name);
@@ -306,7 +338,7 @@ fn due(folder: &Folder) -> Result<bool, Error> {
     }
     for ask in walk.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
         let snapshot = folder.asked(ask)?;
-        if !snapshot.current_vocab() && !migrate_boxes(&snapshot, &makes).names.is_empty() { return Ok(true); }
+        if !snapshot.current_vocab() && migrate_boxes(&snapshot, &makes).changed() { return Ok(true); }
     }
     Ok(false)
 }

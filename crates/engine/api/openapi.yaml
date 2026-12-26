@@ -88,9 +88,9 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/project-gone:
     post:
-      summary: What a lock that couldn't reach this machine owes it (cl-1064). Every project it ran in the vault view named has its runs there cancelled and its records retired, as a lock's close would have.
-      description: This computer's controller only (the machine capability), on the local machine. Body {"view":"<path>"}, the view's path, new at each unlock.
-      responses: {'204': {description: Nothing it ran there is left, or its last runs take it with them}, '403': {description: Not this computer's controller}, '409': {description: A folder it ran in still holds it}}
+      summary: What a lock that couldn't reach this machine owes it (cl-1064). The project's runs in the vault view named are cancelled and its records retired, as a lock's close would have.
+      description: This computer's controller only (the machine capability), on the local machine. Body {"project":"<id>","view":"<path>"}, the project and the view's path, new at each unlock.
+      responses: {'204': {description: Nothing of the project is left here}, '403': {description: Not this computer's controller}, '409': {description: "A folder it ran in still holds it, or its runs are still stopping"}}
   /v1/project-gone/{project_id}:
     post:
       summary: A project whose folder is gone (cl-1031). Every record of it here goes, as a lock's does; its active runs are canceled, and it goes as the last settles.
@@ -695,7 +695,7 @@ paths:
   /v1/status:
     get:
       summary: >-
-        The machine's picture. Without a machine-scope cap: identity, version and the
+        The machine's picture. Without a machine-scope cap: identity, version, `swap` and the
         readiness receipt only (what a Hub reads). With one: all of it, and with `Accept: text/event-stream`
         an SSE stream of `status` events, each the whole frame, sent again when it changes.
       operationId: status
@@ -1847,7 +1847,7 @@ components:
       type: object
       description: >-
         The machine's picture. Without a machine-scope cap, `GET /v1/status` answers identity, version,
-        the workload key and the readiness `receipt` only. With one it answers all of it, and as SSE
+        the workload key, `swap` and the readiness `receipt` only. With one it answers all of it, and as SSE
         (`Accept: text/event-stream`) sends the whole frame again whenever it changes. An open stream is not
         activity.
       properties:
@@ -1956,6 +1956,7 @@ components:
         serving_gpus: {type: integer, format: int32, minimum: 0, description: The most GPUs side by side in service.}
         nvlink: {type: boolean, description: Its GPUs talk over NVLink.}
         files_memory_bytes: {type: integer, description: "The most room one run of an encrypted project may take for its files, on a machine that keeps them only in memory."}
+        swap: {type: string, enum: ["off", zram, disk, unknown], description: "Where its memory can go beside RAM: nowhere, compressed in RAM, or to a disk. An encrypted project's runs go only where it's off or zram."}
         ahead:
           type: array
           items: {$ref: '#/components/schemas/RunState'}

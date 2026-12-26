@@ -8,11 +8,11 @@ globalThis.window = globalThis.document = { visibilityState: "visible", addEvent
 for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
 for (const kind of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, kind, { value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true })
 
-let vite, CanvasStore, mergeValue, editLook, removeRaw, update
+let vite, CanvasStore, edits, mergeValue, editLook, removeRaw, update
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
-  ;({ mergeValue } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ edits, mergeValue } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ editLook, removeRaw, update } = await vite.ssrLoadModule("/src/canvas/character/edit.ts"))
 })
 after(() => vite.close())
@@ -141,6 +141,39 @@ it("sends what's typed in a Look as typed words", async () => {
   await tick()
   assert.deepEqual([sent[0].body.fields, sent[0].body.made_on], [{}, undefined])
   assert.deepEqual(sent[0].body.typed.to, { "character.looks.0.prompt": "in the rain" })
+})
+
+it("keeps what's typed whole as a sync brings another text, and sends it on the heads it was typed on", async () => {
+  const [lighthouse, storm] = ["A lighthouse on a cliff at dusk, heavy rain", "The storm is still far out and the sky is clear"]
+  const { store, queue, sent, news } = page("shot", "image", { prompt: lighthouse })
+  const typed = `${lighthouse}, wide shot`
+  store.setDraft("shot", "prompt", typed)
+  news("h2", { prompt: storm })
+  assert.equal(store.valueOf("shot", "prompt"), typed)
+  void store.save("shot")
+  const save = queue.shift(), said = save.send(undefined, { action: "one" })
+  await tick()
+  assert.deepEqual(sent[0].body.typed, { heads: ["h1"], fields: { prompt: edits(lighthouse, typed) }, to: { prompt: typed } })
+  sent[0].answer({ name: "shot", etag: "h3", heads: ["h3"], fields: { prompt: typed } })
+  save.done(await said)
+  // A change of the same text goes into what's typed, as before.
+  store.setDraft("shot", "prompt", `${typed}, soft light`)
+  news("h4", { prompt: `${typed.replace("dusk", "dawn")}` })
+  assert.equal(store.valueOf("shot", "prompt"), `${typed.replace("dusk", "dawn")}, soft light`)
+})
+
+it("sends all that's typed in a field that was taken out meanwhile", async () => {
+  for (const out of [undefined, ""]) {
+    const { store, queue, sent, news } = page("shot", "image", { prompt: "a fox" })
+    store.setDraft("shot", "prompt", "a fox on")
+    news("h2", out === undefined ? {} : { prompt: out })
+    assert.equal(store.valueOf("shot", "prompt"), "a fox on")
+    void store.save("shot")
+    queue.shift().send(undefined, { action: "one" })
+    await tick()
+    const { fields, typed } = sent[0].body
+    assert.deepEqual([fields.prompt ?? typed.to.prompt, typed?.heads ?? ["h2"], typed?.fields.prompt ?? []], ["a fox on", ["h2"], out === undefined ? [] : edits("", "a fox on")])
+  }
 })
 
 it("leaves the newest standing as the page goes with a save on its way", async () => {

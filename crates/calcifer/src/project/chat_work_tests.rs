@@ -566,10 +566,10 @@ fn a_render_is_a_persons_to_agree_to() {
 
         let did = chat.does("", &render(&["shot_2"])).await;
         assert!(did[0].failed && did[0].output.contains("weren't asked again"), "{did:?}");
-        chat.answers("All right, render shot_2", &render(&["shot_2"]));
+        chat.answers("All right, render shot_2 twice", &[("render", json!({"names": ["shot_2"], "takes": 2}))]);
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
         let (status, now) = chat.says(json!({"say": "agree", "answer": id_of(3), "asked": asks(&chat)})).await;
-        assert_eq!(status, 200, "{now}");
+        assert_eq!((status, renders(&chat)), (200, 2), "{now}");
         assert_eq!(chat.says(json!({"say": "refuse", "answer": id_of(3), "call": "call_0"})).await.0, 409);
         // It waits for the rental: someone stops it on its own box, and the chat goes on by that.
         let _ = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await;
@@ -637,9 +637,7 @@ fn its_model_reads_what_each_call_did() {
         }).unwrap();
         chat_work::go_on(&chat.api, &chat.project);
         chat.till(|chat| chat.went_on(&id)).await;
-        let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": ""}))]);
-        chat::turn(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", "prompt", &mut payload, Some(&id), &[]).unwrap();
-        let said = payload["messages"].as_array().unwrap();
+        let said = chat::view(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", &id, &[], None).unwrap().messages;
         let roles: Vec<_> = said.iter().map(|said| said["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant", "tool", "tool", "tool"]);
         let (looked, rendered, listed) = (&said[6], &said[7], &said[8]);

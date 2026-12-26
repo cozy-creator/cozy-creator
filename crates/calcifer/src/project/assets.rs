@@ -285,9 +285,11 @@ pub(super) async fn copy(
                         ids.insert(old, id);
                     }
                 }
-                for after in versions.iter_mut().filter_map(|version| version.turn.as_mut()?.after.as_mut()) {
-                    if let Some(id) = ids.get(after) {
-                        after.clone_from(id);
+                for turn in versions.iter_mut().filter_map(|version| version.turn.as_mut()) {
+                    for named in turn.after.iter_mut().chain(turn.summed.iter_mut().chain(&mut turn.ahead).filter_map(|summed| summed.from.as_mut())) {
+                        if let Some(id) = ids.get(named) {
+                            named.clone_from(id);
+                        }
                     }
                 }
                 take_ids.insert(key.clone(), ids);
@@ -675,7 +677,8 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
-                let Some((place, words)) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
+                let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
+                lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
                 let (field, rest) = place.split_first().expect("a field");
                 let words = Value::String(words);
                 if rest.is_empty() {

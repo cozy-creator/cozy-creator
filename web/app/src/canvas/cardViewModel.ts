@@ -109,6 +109,8 @@ export interface CardViewModelInput {
   readonly drawn: boolean
   readonly cropping: boolean
   readonly editTargetImg: EditTargetImage | null
+  /** The picture that a tool without words asks for, while it's written (`pictureInFrame`). */
+  readonly pictureInFrame?: { readonly width: number; readonly height: number } | null
   readonly draftCount: number
   readonly hasRefs: boolean
 }
@@ -256,7 +258,9 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
       ? editTargetImg.width / editTargetImg.height
       : here && isEditingWords && editTargetImg && savedFrameActive && savedEditFrame
         ? framePixelAspect(savedEditFrame, editTargetImg.width, editTargetImg.height)
-        : aspectOf(view)
+        : view.ui.hereWords && input.pictureInFrame
+          ? input.pictureInFrame.width / input.pictureInFrame.height
+          : aspectOf(view)
 
   const framePixels = failedTake
     ? undefined

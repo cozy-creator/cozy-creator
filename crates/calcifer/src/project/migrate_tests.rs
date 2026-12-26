@@ -992,7 +992,7 @@ async fn renoise_strength_becomes_denoise_running_as_it_did() {
         assert!(said.iter().any(|w| w.contains(name) && w.contains(words)), "{name}: {words}: {said:?}");
     }
     let migrated = folder.written().unwrap();
-    assert_eq!(migrated.vocab(), 3);
+    assert!(migrated.current_vocab());
     let field = |name: &str, key: &str| migrated.get(name).unwrap().get(key).cloned();
     assert_eq!(
         (field("remake", "denoise"), field("both", "denoise"), field("inherits", "denoise")),
@@ -1077,5 +1077,92 @@ async fn h3s_audio_becomes_its_two_switches() {
     let bound = bind_box(&doc, &lock, "silent", "minimax-h3", "generate").unwrap();
     assert_eq!((&bound.payload["hear_source_audio"], &bound.payload["generate_audio"]), (&json!(false), &json!(false)));
     assert!(migrate::on_open(&folder).unwrap().is_empty() && folder.written().unwrap() == migrated);
+    api.calcifer.close();
+}
+
+/// xs-222: H3's `quality: draft` is `fast` since. A project that has it opens, and its boxes, defaults, takes and queued renders ask for the
+/// same under the new name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3s_draft_quality_becomes_fast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    let dir = tmp.path().join("vocab_quality");
+    std::fs::create_dir(&dir).unwrap();
+    let held = |name: &str, tool: &str, quality: Option<Value>| {
+        vocab_box(name, [("tool", json!(tool)), ("prompt", json!("A barn"))].into_iter().chain(quality.map(|quality| ("quality", quality))).collect())
+    };
+    let generate = "minimax-h3/generate";
+    let mut saved = Written {
+        head: vec![("defaults".into(), json!({"video": {"quality": "draft"}})), ("request_vocab".into(), json!(3))],
+        boxes: vec![
+            held("quick", "_/minimax-h3/generate@0.17.0", Some(json!("draft"))),
+            held("inherits", generate, None),
+            held("cleared", generate, Some(Value::Null)),
+            held("full", generate, Some(json!("full"))),
+            held("custom", "acme/custom/run", Some(json!("draft"))),
+        ],
+    };
+    saved.in_stored_order();
+    legacy_database(&dir, saved.clone());
+    let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    let key_of = |name: &str| {
+        let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
+        doc.stand(&lock)[doc.find(name).unwrap()].inputs.clone().unwrap()
+    };
+    folder.update_lock(|lock| drop(lock.makes.insert(generate.into(), "video".into()))).unwrap();
+    let old_key = key_of("inherits");
+    let (digest, snapshot) = saved.snapshot();
+    folder.act(|| {
+        folder.keep_snapshot(&digest, &snapshot)?;
+        folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "ask-1".into(), digest: digest.clone(), ..Default::default() }))
+    }).unwrap();
+    folder.update_lock(|lock| {
+        lock.asset_mut("inherits", "video").list(Version {
+            id: "barn-1".into(), number: 1, inputs: old_key.clone(), files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
+            fields: Some(serde_json::Map::from_iter([("quality".into(), json!("draft"))])), ..Default::default()
+        });
+    }).unwrap();
+
+    migrate::on_open(&folder).unwrap();
+    let (migrated, lock) = (folder.written().unwrap(), folder.lock().unwrap());
+    let queued = folder.asked(&folder.walk_now().unwrap().walk.asks[0]).unwrap();
+    for written in [&migrated, &queued] {
+        let qualities = ["quick", "inherits", "cleared", "full", "custom"].map(|name| written.get(name).unwrap().get("quality").cloned());
+        assert_eq!(qualities, [Some(json!("fast")), None, Some(Value::Null), Some(json!("full")), Some(json!("draft"))]);
+        assert_eq!(written.head[0], ("defaults".into(), json!({"video": {"quality": "fast"}})));
+    }
+    // The take is still its box's newest: neither is asked for again.
+    let take = &lock.asset("inherits").unwrap().versions[0];
+    assert_eq!((&take.fields.as_ref().unwrap()["quality"], &take.inputs), (&json!("fast"), &key_of("inherits")));
+    assert_ne!(take.inputs, old_key);
+    assert!(migrate::on_open(&folder).unwrap().is_empty() && folder.written().unwrap() == migrated);
+    folder.edit(|written| written.added("later", generate, &serde_json::Map::from_iter([("prompt".into(), json!("A mill"))])).map(drop)).unwrap();
+    let doc = Doc::load(&folder).unwrap();
+    for name in ["quick", "inherits", "later"] {
+        let bound = bind_box(&doc, &lock, name, "minimax-h3", "generate").unwrap();
+        assert_eq!((&bound.payload["quality"], bound.warnings.len()), (&json!("fast"), 0), "{name}: {:?}", bound.warnings);
+    }
+
+    // The default alone is renamed too: where there is no box yet, and in the render that waits of a box whose tool is only known once it's sent.
+    for boxes in [vec![], vec![held("waits", generate, None)]] {
+        let dir = tmp.path().join(format!("vocab_default_{}", boxes.len()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut saved = Written { boxes, ..saved.clone() };
+        saved.in_stored_order();
+        let (digest, snapshot) = saved.snapshot();
+        let asked = !saved.boxes.is_empty();
+        let now = Written { head: if asked { vec![("request_vocab".into(), json!(3))] } else { saved.head.clone() }, ..saved.clone() };
+        legacy_database(&dir, now);
+        let folder = Folder::open(&dir, &api.machines.home).unwrap();
+        if asked {
+            folder.act(|| {
+                folder.keep_snapshot(&digest, &snapshot)?;
+                folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "ask-1".into(), digest: digest.clone(), ..Default::default() }))
+            }).unwrap();
+        }
+        migrate::on_open(&folder).unwrap();
+        let renamed = if asked { folder.asked(&folder.walk_now().unwrap().walk.asks[0]).unwrap() } else { folder.written().unwrap() };
+        assert_eq!(renamed.head[0], ("defaults".into(), json!({"video": {"quality": "fast"}})), "{} boxes", renamed.boxes.len());
+    }
     api.calcifer.close();
 }

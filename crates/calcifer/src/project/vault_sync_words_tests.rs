@@ -28,11 +28,10 @@ async fn two_saves_of_a_text_merge() {
         ("replaced", "a red fox on a long pier".into(), "a blue fox on a short pier".into(), "a red fox sits on a long pier".into(), vec!["a blue fox sits on a short pier".into()]),
         // One takes out a word and the space beside it, and the other puts words right there: they stay words of their own.
         ("end_cut", "a fox on a pier".into(), "a fox on a long pier".into(), "a fox on a".into(), vec!["a fox on a long ".into()]),
-        ("end_cut_replaced", "a fox on a pier".into(), "a fox by a pier".into(), "a fox".into(), vec!["a fox by".into()]),
+        ("end_cut_replaced", "a fox on a pier".into(), "a fox by a pier".into(), "a fox on".into(), vec!["a fox by".into()]),
         ("start_cut", "a fox on a pier".into(), "a red fox on a pier".into(), "fox on a pier".into(), vec!["red fox on a pier".into()]),
         ("same_word", "a fox on a pier".into(), "a cat on a pier".into(), "a on a pier".into(), vec!["a cat on a pier".into()]),
         ("comma_cut", "a fox, red".into(), "a cat, red".into(), "a red".into(), vec!["a cat red".into()]),
-        ("both_anew", "a fox".into(), "red boat".into(), "blue car".into(), vec!["red boat blue car".into(), "blue car red boat".into()]),
         ("long", long.clone(), around(&long), long.replace("word1500 ", ""), vec![around(&long.replace("word1500 ", ""))]),
         ("no_spaces", row("one", "fox"), row("two", "fox"), row("one", "cat"), vec![row("two", "cat")]),
     ];
@@ -126,7 +125,11 @@ async fn each_word_is_there_once_and_in_its_place() {
         let mut dice = Dice(seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
         let f = Fixture::new().await;
         let mut saves = Saves::default();
-        let first = saves.next(&mut dice, "");
+        // Long enough that no side ever leaves less than half of it: here it's always one text (cl-1574).
+        let mut first = String::new();
+        while letters(&first).len() < 60 {
+            first = saves.next(&mut dice, &first);
+        }
         edit(&f.a, |_, written| {
             written.stamp_vocab();
             written.boxes[0].set("description", json!(first));
@@ -171,6 +174,7 @@ async fn each_word_is_there_once_and_in_its_place() {
             let places: Vec<_> = saved.iter().filter_map(|word| is.iter().position(|is| is == word)).collect();
             !places.is_sorted()
         });
+        assert!(computers.iter().all(|of| names::opened(&of.1).conflicts.is_empty()), "run {seed}: decided");
         let joined = texts[0].split_whitespace().any(|word| letters(word).len() > 1);
         if there != wanted || moved || joined || texts.iter().any(|text| *text != texts[0]) {
             wrong.push(format!("run {seed}: moved {moved}, joined {joined}, wanted {wanted:?}\n{texts:#?}\n{}", trail.join("\n")));

@@ -72,7 +72,7 @@ pub struct WriteInput {
     #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
     /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
-    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub tools: Option<Value>,
     #[cozy(hidden)]
@@ -110,6 +110,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_tool("Caption", "caption")
+        // A chat describes a picture when it's asked to. A box that is one already goes on.
+        .with_hidden_in_palette(true)
         .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
     entrypoint_spec::<WriteInput>(OutputKind::Text)

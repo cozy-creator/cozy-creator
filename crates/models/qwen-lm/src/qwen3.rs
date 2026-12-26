@@ -126,7 +126,7 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
     let c = o.config::<Qwen3Config>()?;
     c.validate()?;
 
-    let (batch, seq_len, x0) = embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3::forward")?;
+    let (batch, seq_len, x0) = embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, false, "qwen3::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
 
     let causal_seq = p.seq(MediaAttention::Causal);

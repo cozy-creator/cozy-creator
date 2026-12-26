@@ -450,17 +450,24 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     assert_eq!(status(&vault.root).state, "locked");
 }
 
-/// A run of `vault`'s project on a machine called `name`, which takes it and says nothing more of it.
-async fn runs_silently(api: &Arc<Api>, vault: &TestVault, name: &str, key: PathBuf) -> crate::RunId {
+/// A machine called `name`, which takes a run and says nothing more of it; and what it's told.
+async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
     use api::calcifer::{MachineKind, MachineState};
     if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
     let address = format!("in-process://{name}");
-    let link = crate::link::Link::from_machine(Arc::new(crate::compute_machine::tests::FakeMachine::serving(&address)));
+    let machine = crate::compute_machine::tests::FakeMachine::serving(&address);
+    let told = machine.told.clone();
     api.calcifer.put_machine_with_link(&crate::store::MachineRow {
         name: name.into(), kind: if name == "local" { MachineKind::Local } else { MachineKind::Rental }, trust: crate::store::Trust::Own,
         hub: String::new(), rental_id: None, endpoint: Some(crate::store::Endpoint { worker_id: name.into(), address, addresses: vec![], pin: [0; 32] }),
         key, state: MachineState::Ready, served: true, reason: None, tier: None,
-    }, link).unwrap();
+    }, crate::link::Link::from_machine(Arc::new(machine))).unwrap();
+    told
+}
+
+/// A run of `vault`'s project on `silent_machine`.
+async fn runs_silently(api: &Arc<Api>, vault: &TestVault, name: &str, key: PathBuf) -> (crate::RunId, Arc<crate::compute_machine::tests::Told>) {
+    let told = silent_machine(api, name, key).await;
     let run = super::super::copied_tests::asked_of(api, &vault.root, Some(name));
     drop(api.projects.store(api, &vault.id).await.unwrap());
     let until = Instant::now() + Duration::from_secs(20);
@@ -468,7 +475,7 @@ async fn runs_silently(api: &Arc<Api>, vault: &TestVault, name: &str, key: PathB
         assert!(Instant::now() < until && run_row(api, vault, &run).reason.is_none(), "{name}: {:?}", run_row(api, vault, &run).reason);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    run
+    (run, told)
 }
 
 fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::store::RunRow {
@@ -492,7 +499,7 @@ async fn a_lock_waits_for_no_machine() {
         let api = super::super::copied_tests::computer(temp.path());
         let vault = open_test_vault(&api, temp.path(), &format!("busy-on-{name}"), "one");
         clocks_off(&vault.root);
-        let run = runs_silently(&api, &vault, name, temp.path().join("pod.key")).await;
+        let (run, _) = runs_silently(&api, &vault, name, temp.path().join("pod.key")).await;
 
         let began = Instant::now();
         let changed = operated(&api, &vault, "lock", None).unwrap();
@@ -504,6 +511,43 @@ async fn a_lock_waits_for_no_machine() {
         hold(&api, &vault.root, &vault.mount.view, keybag, secret);
         let ended = run_row(&api, &vault, &run);
         assert_eq!((ended.state, ended.reason.map(|reason| reason.message).as_deref()), (crate::store::State::Settled, Some("canceled: the project was locked")), "{name}");
+        super::super::copied_tests::off(&api).await;
+    }
+}
+
+/// A lock that this computer's machine can't hear of yet is told to it later, by the project's id: when it answers again, though the
+/// lock was noted by a Cozy that kept no id; and at once if only the view is gone.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_hears_later_which_project_was_locked() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for case in ["away", "noted before", "view gone"] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = super::super::copied_tests::computer(temp.path());
+        let vault = open_test_vault(&api, temp.path(), "later", "one");
+        clocks_off(&vault.root);
+        let key = temp.path().join("pod.key");
+        let told = if case == "view gone" { silent_machine(&api, "local", key).await } else { runs_silently(&api, &vault, "local", key).await.1 };
+        let gone = held(&vault.root).map(|session| api::machine::ViewGone { project: vault.id.clone(), view: session.lock().unwrap().mount.view().to_owned() }).unwrap();
+
+        // As the machine makes it with a project's first run: else a lock has nothing to tell.
+        if case != "view gone" { fs::create_dir_all(gone.view.join(".vault-machine")).unwrap(); }
+        told.away.send_replace(case != "view gone");
+        vault.mount.mounted.store(case != "view gone", Ordering::Release);
+        assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked", "{case}");
+        if case != "view gone" {
+            assert_eq!((api.machines.owed_projects(), told.gone.lock().unwrap().len()), (vec![vault.id.clone()], 0), "{case}");
+            if case == "noted before" {
+                let index = rusqlite::Connection::open(temp.path().join("cozy-home/.cozy/calcifer/state.db")).unwrap();
+                assert_eq!(index.execute("UPDATE machine_owed SET project=''", []).unwrap(), 1);
+                assert_eq!(api.machines.owed_projects(), [vault.id.clone()], "its folder says which it is");
+            }
+            told.away.send_replace(false);
+            assert!(api.machines.answers_now("local").await && api.machines.pay_owed().await, "{case}");
+        }
+        start_tests::until("the machine to hear of it", || !told.gone.lock().unwrap().is_empty()).await;
+        assert_eq!(*told.gone.lock().unwrap(), [gone], "{case}");
+        start_tests::until("the end of the debt", || api.calcifer.store().owed_to("local").unwrap().is_empty()).await;
         super::super::copied_tests::off(&api).await;
     }
 }

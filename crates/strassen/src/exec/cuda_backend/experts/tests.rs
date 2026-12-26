@@ -40,7 +40,7 @@ fn backend(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, capture: bo
 }
 
 fn run(be: &mut LiveExecBackend, g: &OpGraph, x: &[f32]) -> Result<Vec<f32>, ExecError> {
-    let plan = compile_plan_for(g, be, &budget()).unwrap().plans.remove(0);
+    let plan = compile_plan_for(g, be, &budget()).unwrap().primary().unwrap().clone();
     let x = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = be.execute_plan_with_graph_capture(g, &plan, &BTreeMap::from([(g.inputs[0], x)]))?;
     let bytes = &out.outputs[&g.outputs[0]];
@@ -80,7 +80,8 @@ fn slots_give_the_same(engine: &Arc<Engine>, slots: usize) {
         }
     }
     assert!(some.stats().cuda_graph_replays > 20, "the slots change inside a captured graph");
-    let (_, copied, picked, _) = some.expert_copies().unwrap().remove(0);
+    let (_, copied, picked, bytes) = some.expert_copies().unwrap().remove(0);
+    assert_eq!(some.expert_bytes_copied(&graph(&store, 1).expert_layers()), [u64::from(copied) * bytes]);
     let picks = 12 * TOP_K * (40 + 1 + 3 + 8 + 200 + 1);
     assert_eq!(picked as usize, picks);
     let least = if slots == SLOTS { 100 } else { slots as u32 };
@@ -98,7 +99,7 @@ fn a_router_of_either_type_picks_for_few_tokens_what_it_picks_for_many() {
         let mut be = backend(&engine, &store, true);
         let mut run = |tokens: usize, x: &[u16]| -> Vec<f32> {
             let g = graph_of(&store, tokens, WIDE, DType::Bf16);
-            let plan = compile_plan_for(&g, &be, &budget()).unwrap().plans.remove(0);
+            let plan = compile_plan_for(&g, &be, &budget()).unwrap().primary().unwrap().clone();
             let x = x[..tokens * WIDE].iter().flat_map(|v| v.to_le_bytes()).collect();
             let out = be.execute_plan_with_graph_capture(&g, &plan, &BTreeMap::from([(g.inputs[0], x)])).unwrap();
             let bytes = &out.outputs[&g.outputs[0]];
@@ -280,7 +281,10 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
     let whole = graph(&store, 4);
     let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
     let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
-    run(&mut some, &whole, &input(4, &mut seed)).unwrap();
+    // Each takes a buffer to load with, which counts as well.
+    for be in [&mut all, &mut some] {
+        run(be, &whole, &input(4, &mut seed)).unwrap();
+    }
     assert!(!some.keeps_experts_in_ram());
     let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
     let experts = room.stride as usize * EXPERTS;
@@ -300,6 +304,19 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
         assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
     }
     assert!(some.keeps_experts_in_ram());
+    // They wait there while their layers are streamed, and need not once all are on the card.
+    for (streamed, left) in [(true, experts), (false, 0)] {
+        some.experts_streamed = streamed;
+        some.keep_experts(whole.expert_weights());
+        assert_eq!((counted(), some.expert_copies().unwrap().len()), (before + left, 0));
+    }
+    // Nor once the model is idle and another needs some of its room.
+    run(&mut some, &slots, &input(4, &mut seed)).unwrap();
+    some.experts_streamed = true;
+    run(&mut some, &whole, &input(4, &mut seed)).unwrap();
+    assert!(some.keeps_experts_in_ram());
+    some.reclaim_idle_storage(1);
+    assert!(!some.keeps_experts_in_ram());
 }
 
 /// Fails if the lack is only noticed when a step loads its weights as if it had what it asked for.

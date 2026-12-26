@@ -194,8 +194,25 @@ pub(crate) fn in_project() -> bool {
     current_scope().is_some_and(|scope| is_project(&scope))
 }
 
-/// An empty folder in memory for the engine at `engine_root`, open to its user only. None: this machine has no memory to keep files in.
-fn memory_root(engine_root: &Path) -> io::Result<Option<PathBuf>> {
+/// Where this machine's memory can go beside RAM now.
+pub(crate) fn swap() -> api::machine::Swap {
+    use platform::contain::host_memory::Swap;
+    match platform::contain::host_memory::swaps_to() {
+        Swap::Off => api::machine::Swap::Off,
+        Swap::Zram => api::machine::Swap::Zram,
+        Swap::Disk => api::machine::Swap::Disk,
+        Swap::Unknown => api::machine::Swap::Unknown,
+    }
+}
+
+/// The same for an engine that only a test starts, whatever its computer does.
+pub(crate) fn no_swap() -> api::machine::Swap {
+    api::machine::Swap::Off
+}
+
+/// An empty folder in memory for the engine at `engine_root`, open to its user only. None: this machine has no memory to keep files in, or
+/// not one they `stay` in.
+fn memory_root(engine_root: &Path, stay: bool) -> io::Result<Option<PathBuf>> {
     let shm = Path::new("/dev/shm");
     if !matches!(platform::durable::filesystem(shm).kind, "tmpfs" | "ramfs") {
         return Ok(None);
@@ -204,6 +221,9 @@ fn memory_root(engine_root: &Path) -> io::Result<Option<PathBuf>> {
     let name = sha256::hex_digest(engine.as_os_str().as_encoded_bytes());
     let root = shm.join(format!("cozy-runs-{}", &name[..32]));
     remove_memory(&root)?; // what an engine that was killed left
+    if !stay {
+        return Ok(None);
+    }
     fs::create_dir(&root)?;
     platform::durable::make_private_dir(&root)?;
     for sub in ["runs", "executors"] {
@@ -1440,6 +1460,8 @@ pub(crate) struct SealedVaultManager {
     scratch_root: PathBuf,
     /// Where an encrypted project's working files are: none of them is ever on the disk. None: this machine can't keep any.
     memory_root: Option<PathBuf>,
+    /// Where this machine's memory can go now ([`swap`]).
+    pub(crate) swap: fn() -> api::machine::Swap,
     store: Arc<crate::storage::Store>,
     scopes: RwLock<HashMap<String, Arc<ScopeEntry>>>,
     /// Maps stored public `request_id` -> `(run_actor_id, scope_id)` for currently unlocked
@@ -1460,7 +1482,7 @@ impl SealedVaultManager {
     /// Boots with **zero keys in RAM**: every existing scope on disk (with a valid v2
     /// `keybag.json`) is loaded in **locked** state until an authorized client proves `K_scope`
     /// via `POST /v1/vault-scopes/{scope}/unlock`.
-    pub(crate) fn open(engine_root: &Path, register_global: bool) -> io::Result<Arc<Self>> {
+    pub(crate) fn open(engine_root: &Path, register_global: bool, swap: fn() -> api::machine::Swap) -> io::Result<Arc<Self>> {
         fs::create_dir_all(engine_root)?;
         platform::durable::set_mode(engine_root, 0o700)?;
         Journal::remove_stale_disk_files(engine_root);
@@ -1474,7 +1496,7 @@ impl SealedVaultManager {
             create_private_dir(&scratch_root.join(sub))?;
         }
         let store = crate::storage::open(&scratch_root.join("objects"))?;
-        let memory_root = memory_root(engine_root).unwrap_or_else(|error| {
+        let memory_root = memory_root(engine_root, swap().stays_in_ram()).unwrap_or_else(|error| {
             tracing::warn!("this machine can't keep an encrypted project's files in memory, and refuses its runs: {error}");
             None
         });
@@ -1532,6 +1554,7 @@ impl SealedVaultManager {
             vault_root,
             scratch_root,
             memory_root,
+            swap,
             store,
             scopes: RwLock::new(loaded_scopes),
             run_scopes: RwLock::new(HashMap::new()),
@@ -2316,7 +2339,7 @@ mod tests {
 
         let result_rel;
         {
-            let mgr = SealedVaultManager::open(&root, false).unwrap();
+            let mgr = SealedVaultManager::open(&root, false, no_swap).unwrap();
             // Fresh boot MUST start with zero scopes unlocked in RAM!
             assert!(mgr.unlocked_scopes().is_empty());
             assert!(mgr.is_scope_locked(&scope_id));
@@ -2376,7 +2399,7 @@ mod tests {
         assert!(scan_dir_filenames(&root, "-shm").is_empty());
 
         // Simulated engine restart: boots LOCKED with zero keys in RAM!
-        let mgr2 = SealedVaultManager::open(&root, false).unwrap();
+        let mgr2 = SealedVaultManager::open(&root, false, no_swap).unwrap();
         assert!(mgr2.unlocked_scopes().is_empty());
         assert!(mgr2.is_scope_locked(&scope_id));
         assert!(mgr2.unlocked_scope(&scope_id).is_err());
@@ -2425,7 +2448,7 @@ mod tests {
     fn project_secret_scope_enforces_strict_cryptographic_firewall() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("engine");
-        let mgr = SealedVaultManager::open(&root, false).unwrap();
+        let mgr = SealedVaultManager::open(&root, false, no_swap).unwrap();
 
         let worker_spki = [0x44u8; 32];
         let secret_1 = [0x11u8; 32];
@@ -2498,7 +2521,7 @@ mod tests {
     #[test]
     fn seal_result_stream_syncs_results_dir_after_rename_only_when_durable() {
         let dir = tempfile::tempdir().unwrap();
-        let mgr = SealedVaultManager::open(&dir.path().join("engine"), false).unwrap();
+        let mgr = SealedVaultManager::open(&dir.path().join("engine"), false, no_swap).unwrap();
         let (scope_id, key) = worker_project_root_from_raw(&[0x2Au8; 32], "proj-sync", 1).unwrap().derive_scope(&[0x5Bu8; 32]).unwrap();
         mgr.unlock_scope(&scope_id, *key.as_bytes(), "actor-a").unwrap();
         let scope = mgr.unlocked_scope(&scope_id).unwrap();

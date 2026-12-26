@@ -38,5 +38,23 @@
     {"from":"{\"a\":\"fox\",\"b\":\"pier\"}","one":"{\"b\":\"pier\"}","other":"{\"a\":\"fox\",\"c\":\"red\",\"b\":\"boat\"}","merged":"{\"c\":\"red\",\"b\":\"boat\"}"},
     {"from":"we walk along a pier","one":"we walk along a long pier","other":"we walk along a","merged":"we walk along a long "},
     {"from":"<hero>, <pier>","one":"<hero>, red <pier>","other":"<hero>","merged":"<hero> red "}
+  ],
+  "two": [
+    {"from":"a red fox in the snow at dawn, soft light","one":"A lighthouse on a cliff at dusk, heavy rain, long exposure","other":"The storm is still far out and the sky is clear above it","made":"both anew"},
+    {"from":"a red fox in the snow at dawn, soft light","one":"A lighthouse on a cliff at dusk, heavy rain, long exposure","other":"a red fox in the deep snow at dawn, soft light","made":"one anew"},
+    {"from":"a red fox in the snow at dawn, soft light","one":"A lighthouse on a cliff at dusk, heavy rain, long exposure","other":"a red fox in the snow at dawn, soft light, in rain","made":"one anew"},
+    {"from":"a red fox in the snow at dawn, soft light","one":"A lighthouse on a cliff at dusk, heavy rain, long exposure","other":"a red fox in the snow at dawn, soft light","made":"one"},
+    {"from":"a red fox in the snow at dawn, soft light","one":"A lighthouse on a cliff at dusk","other":"A lighthouse on a cliff at dusk","made":"same"},
+    {"from":"a red fox in the snow at dawn, soft light","one":"a red fox in the snow at dusk, soft light","other":"a red fox in the snow at noon, soft light","made":"letters"},
+    {"from":"a red fox in the snow at dawn, soft light","one":"a boat with a sail on open water at dawn, soft light","other":"a red fox in the snow at dawn, soft light, wide shot","made":"letters"},
+    {"from":"","one":"a red fox","other":"a boat","made":"both anew"},
+    {"from":"","one":"a red fox","other":"","made":"one"},
+    {"from":"a fox","one":"","other":"a fox on a pier","made":"other"},
+    {"from":"a fox","one":"","other":"a fox","made":"one"},
+    {"from":"a fox","one":"red boat","other":"blue car","made":"both anew"},
+    {"from":"a fox on a pier","one":"a fox","other":"a fox by a pier","made":"one anew"},
+    {"from":"fox on a pier","one":"cat in a boat","other":"fox on a pier at night","made":"one anew"},
+    {"from":"a fox on a pier","one":"a fox on a long pier","other":"a fox on a","made":"letters"},
+    {"from":"一只狐狸在雪地里","one":"悬崖上的灯塔","other":"一只红狐狸在雪地里","made":"one anew"}
   ]
 }

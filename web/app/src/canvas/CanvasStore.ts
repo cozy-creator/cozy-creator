@@ -145,7 +145,7 @@ import {
   wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
-import { edits, endTrimmed, mergeValue, proseIn, same, wordsChanged } from "./words"
+import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -1807,10 +1807,21 @@ export class CanvasStore {
   editTargetImage(
     name: string,
   ): { targetName: string; version?: number; sha256: string; width: number; height: number } | null {
+    return this.get(name)?.asset?.tool ? this.pictureOf(name, this.editTargetOf(name)) : null
+  }
+
+  /** The picture that fills the frame of a tool that asks for nothing else, Upscale or Remove background: the frame takes its shape. */
+  pictureInFrame(name: string) {
+    const fields = this.toolFieldsOf(name)
+    if (mainText(fields) || fields.some((field) => field.type === "shape")) return null
+    const slot = fields.find((field) => field.type === "slot" && !field.hidden)
+    const said = slot && this.valueOf(name, slot.field)
+    return typeof said === "string" ? this.pictureOf(name, mentionsIn(said)[0] ?? null) : null
+  }
+
+  private pictureOf(name: string, mention: string | null) {
     const rec = this.get(name)
-    if (!rec?.asset?.tool) return null
-    const mention = this.editTargetOf(name)
-    if (!mention) return null
+    if (!rec || !mention) return null
     const read = this.mentionOf(mention, rec.localName)
     const of = read ? this.get(read.name) : undefined
     if (!of?.asset || of.asset.kind !== "image") return null
@@ -2428,7 +2439,7 @@ export class CanvasStore {
           this.failed(id, cur.localName, asset.failure, matchingVersion)
         }
       } else {
-        this.clearAssetLevelFailures(id)
+        this.clearAssetLevelFailures(id, asset)
       }
     }
 
@@ -3514,7 +3525,7 @@ export class CanvasStore {
     if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
       this.watchTake(key, take, false, true)
     }
-    this.clearAssetLevelFailures(id)
+    this.clearAssetLevelFailures(id, asset)
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook }),
@@ -3593,11 +3604,14 @@ export class CanvasStore {
     }
   }
 
-  private clearAssetLevelFailures(id: NodeId) {
+  /** But for what its newest take says: the box can say that one later, and until a render asked again is taken. */
+  private clearAssetLevelFailures(id: NodeId, asset: Asset) {
     const seen = this.notifiedFailedTakes.get(id)
     if (!seen) return
+    const last = asset.prefixes?.at(-1)?.failure
+    const kept = last && assetFailureKey(last)
     for (const key of [...seen]) {
-      if (key.startsWith("asset:")) seen.delete(key)
+      if (key.startsWith("asset:") && key !== kept) seen.delete(key)
     }
   }
 
@@ -3657,7 +3671,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
-    this.clearAssetLevelFailures(id)
+    this.clearAssetLevelFailures(id, rec.asset)
     this.updateRecord(id, (cur) => ({ ...cur, render: startRenderOverlay(cur.render, {}) }))
     const settle = (ackSeq?: MutationSeq) =>
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
@@ -5042,7 +5056,14 @@ export class CanvasStore {
       if (same(said, base.value) || !heads.length) continue
       if (curDrafts && field in curDrafts) {
         nextDrafts ??= { ...curDrafts }
-        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said)
+        let two = false
+        nextDrafts[field] = mergeValue(this.proseOf(id), field, base.value, nextDrafts[field], said, (was, ours, theirs) => {
+          const made = mergedOf(was, ours, theirs)
+          two ||= typeof made === "object"
+          return made === "letters" ? merge(was, ours, theirs) : made === "other" ? theirs : ours
+        })
+        // Of two texts, what's typed stays, and goes on the heads it was written on: only so can Calcifer tell that another one came (crdt.rs `typed`).
+        if (two) continue
       }
       Object.assign(base, { value: said, heads })
     }

@@ -1799,6 +1799,9 @@ pub struct MachineStatus {
     /// Encrypted projects locked there: what they hold isn't counted anywhere here.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub locked_projects: u32,
+    /// Why no work of an encrypted project goes there, and what to do; empty: it may.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub takes_no_encrypted: String,
 }
 
 /// A predicted request on a machine (cl-1123): its item's id there (`cozy:upcoming:<key>`, `cozy:prepare:<key>`), its run's state

@@ -855,7 +855,7 @@ pub struct ToolDeclSpec {
     pub named: &'static str,
     pub reserved: &'static [&'static str],
     /// Optional explicit Canvas palette category (`"image"`, `"upscale_image"`, `"video"`,
-    /// `"upscale_video"`, `"audio"`, `"chat"`, `"llm"`, `"timeline"`).
+    /// `"upscale_video"`, `"audio"`, `"chat"`, `"text_tool"`, `"timeline"`).
     pub category: Option<&'static str>,
     /// When `true`, omit this tool from the Canvas palette and node switcher (e.g. workflow utilities).
     pub hidden_in_palette: bool,

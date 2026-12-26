@@ -32,36 +32,6 @@ fn pieces(seen: &BTreeMap<String, Value>) -> BTreeSet<String> {
     found
 }
 
-/// Both replace the same words, and then both edits are undone. Each brings back what it took out itself, so the words are there twice:
-/// better than to lose any, and Redo still gets back to what was merged.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn words_that_both_replaced_come_back_from_each() {
-    let f = Fixture::new().await;
-    edit(&f.a, |_, written| {
-        written.stamp_vocab();
-        written.boxes[0].set("description", json!("x"));
-    });
-    f.replicas().await;
-    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
-    for (of, words) in [(&a, "A"), (&b, "B")] {
-        assert_eq!(ask("PATCH", of, "assets/one", json!({"fields": {"description": words}})).await.0, 200);
-    }
-    for of in [&a, &b, &a] {
-        f.sync_open(&of.1, &of.0).await.unwrap();
-    }
-    let words = || names::opened(&a.1).written.boxes[0].get("description").cloned().unwrap();
-    let merged = words();
-    assert!([json!("A B"), json!("B A")].contains(&merged), "{merged}");
-    let mut steps = vec![];
-    for way in ["undo", "undo", "redo", "redo"] {
-        assert_eq!(ask("POST", &a, &format!("history/{way}"), json!({})).await.0, 200);
-        steps.push(words());
-    }
-    let [one, none, again, all] = &steps[..] else { unreachable!() };
-    assert!(["A x", "x A", "B x", "x B"].iter().any(|words| one == words), "{one}");
-    assert_eq!((none, again, all), (&json!("x x"), one, &merged));
-}
-
 /// B writes before and after the words that A changes. A's Undo gives A's old words back in their place, between B's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_puts_words_back_between_another_computers() {

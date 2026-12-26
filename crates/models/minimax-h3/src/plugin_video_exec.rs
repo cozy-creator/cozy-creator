@@ -87,7 +87,7 @@ use crate::prompt_format as h3_prompt;
 use crate::ref2va::{
     AnchorLatentInput, DeterministicNormalRng, GaussianRng, GuideLatentInput, H3_MAX_CANVAS_RATIO,
     H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, H3_REFERENCE_IMAGE_SHORT_EDGE,
-    H3CondOptConfig, Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent,
+    Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent, clip_pruning,
     clip_canvas_size, pack_ref2va_noised_latents, within_ratio,
 };
 pub use crate::ref2va::trim_stereo_audio_latent_ticks;
@@ -1419,7 +1419,7 @@ impl MinimaxH3Request {
             _ => None,
         };
         let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
-        let pruning = H3CondOptConfig::for_profile(profile, 0).pcrg;
+        let pruning = clip_pruning(profile);
         let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
         let mut may_stay = 0;
 
@@ -3245,7 +3245,7 @@ fn assemble_h3_denoise_plan<'r>(
     prompt: H3EncodedPrompt<'r>,
     conds: H3EncodedConditions,
     retake_exec: Option<&RetakeExecutionPlan>,
-    cond_opt: &H3CondOptConfig,
+    pcrg: Option<&PcrgPruneConfig>,
 ) -> AuthorResult<H3PreparedDenoiseState<'r>> {
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
@@ -3342,7 +3342,7 @@ fn assemble_h3_denoise_plan<'r>(
         );
     }
 
-    if let Some(ref pcrg_cfg) = cond_opt.pcrg {
+    if let Some(pcrg_cfg) = pcrg {
         let guide_clean = conds.owned_guide.as_ref().map(|g| VisualConditionLatent {
             shape: g.shape,
             data: g.video.as_slice(),
@@ -3384,7 +3384,6 @@ fn assemble_h3_denoise_plan<'r>(
                 delta_p75 = format_args!("{:.4}", pcrg_summary.delta_p75),
                 tile_size = pcrg_cfg.tile_size,
                 tile_score_quantile = format_args!("{:.2}", pcrg_cfg.tile_score_quantile),
-                kv_refresh_step = ?cond_opt.kv_refresh_step,
                 protected_prefix = plan.protected_prefix(),
                 total_tokens = plan.total_tokens(),
                 "MiniMax-H3 PCRG pruned static conditioning video tokens"
@@ -3778,13 +3777,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
         },
         override_backend: attention_backend,
     })?;
-    let sparse_sched = if turbo {
-        h3_turbo_sparse_schedule(attn_policy.profile)
-    } else {
-        h3_regular_sparse_schedule(attn_policy.profile)
-    };
-    let cond_opt =
-        H3CondOptConfig::for_profile(attn_policy.profile, sparse_sched.dense_first_steps);
+    let pcrg = clip_pruning(attn_policy.profile);
     let cfg = &meta.model_cfg;
 
     let run_res = req
@@ -3813,7 +3806,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             &meta,
                             &h3_req,
                             fresh,
-                            cond_opt.pcrg.is_some(),
+                            pcrg.is_some(),
                         )
                         .await?;
                         // On low-VRAM GPUs (<= 8.5 GiB), eagerly release Video VAE encoder pins and
@@ -3834,7 +3827,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             prompt,
                             conds,
                             retake_exec.as_ref(),
-                            &cond_opt,
+                            pcrg.as_ref(),
                         )?
                     }
                 };
@@ -3908,7 +3901,6 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     &attn_policy,
                     &meta.outlier_key_blocks,
                     meta.block_norm_weights.as_deref(),
-                    &cond_opt,
                     is_leader,
                     start_step,
                     true,
@@ -4512,11 +4504,10 @@ async fn run_upscale_denoise_pass<'r>(
     packed_plan.audio_latents = audio_latents;
     packed_plan.build_timestep_plan(schedule).map_err(|e| invalid_op("build_timestep_plan", e))?;
     let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), packed_plan, schedule).await?;
-    let cond_opt = H3CondOptConfig::disabled();
     let out = denoise_h3_ref2va_on_request(
         req, &meta.model_cfg, packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
         &adaln_src, attn_policy, &meta.outlier_key_blocks, meta.block_norm_weights.as_deref(),
-        &cond_opt, report_steps,
+        report_steps,
     ).await?;
     Ok(out.map(|o| o.target_video_f32))
 }

@@ -8,12 +8,12 @@ use std::{
 use api::{
     calcifer::{
         self, Component, Ended, EvictMachineRequest, Keepalive, Machine, MachineEvicted,
-        MachineKind, MachineList, MachineState, MachineStatus, MachineUpdate, Updating,
+        MachineKind, MachineList, MachineState, MachineStatus, MachineUpdate, Updating, usd_an_hour,
     },
     error::{Error, Kind},
 };
 
-use super::{Following, clock, machine, now_ms, route, usd};
+use super::{Following, clock, machine, now_ms, route};
 use crate::{Context, calcifer_client::Client, output};
 
 /// Ends a rental immediately, returning once its Hub affirms the pod gone, or removes an added
@@ -68,7 +68,7 @@ pub(crate) async fn end(ctx: &Context, name: &str, force: bool) -> Result<ExitCo
     println!("{said}");
     if let Ok(list) = calcifer.get::<MachineList>("/v1/machines").await {
         let live = &list.rentals;
-        println!("Rentals running: {} · {}/hour now", live.count, usd(live.usd_micros_per_hour));
+        println!("Rentals running: {} · {}/hour now", live.count, usd_an_hour(live.usd_micros_per_hour));
     }
     output::next(ctx, &["cozy machine ls"]);
     Ok(ExitCode::SUCCESS)
@@ -141,7 +141,7 @@ fn still_billing(m: &Machine) -> Error {
 fn billing(m: &Machine) -> String {
     let id = m.rental_id.as_deref().unwrap_or(m.handle());
     match &m.rental {
-        Some(rental) => format!("rental {id} at {}/hour", usd(rental.usd_micros_per_hour)),
+        Some(rental) => format!("rental {id} at {}/hour", usd_an_hour(rental.usd_micros_per_hour)),
         None => format!("rental {id}"),
     }
 }

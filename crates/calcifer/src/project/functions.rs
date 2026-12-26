@@ -569,6 +569,11 @@ fn object(arguments: &Value) -> Option<Map<String, Value>> {
     }
 }
 
+/// `given` as a whole number, which 2.0 is too: a model may write it so, and what waited for a yes is read back so.
+fn whole(given: &Value) -> Option<i64> {
+    given.as_i64().or_else(|| given.as_f64().filter(|count| count.fract() == 0.0 && count.abs() < 9e15).map(|count| count as i64))
+}
+
 /// What `given` should be by `schema`, when it isn't: the words, whole numbers, lists and objects this table's schemas say, and nothing
 /// else fits.
 fn unfit(schema: &Value, given: &Value) -> Option<String> {
@@ -578,9 +583,9 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
             let among = schema["enum"].as_array().filter(|among| !among.contains(given))?;
             Some(format!("one of {}", among.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")))
         }
-        ("integer", Value::Number(count)) if count.is_i64() || count.is_u64() => {
+        ("integer", Value::Number(_)) if whole(given).is_some() => {
             let (least, most) = (schema["minimum"].as_i64().unwrap_or(0), schema["maximum"].as_i64().unwrap_or(u32::MAX.into()));
-            (!count.as_i64().is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
+            (!whole(given).is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
         }
         ("array", Value::Array(each)) => match each.is_empty() && schema["minItems"].as_u64().is_some_and(|least| least > 0) {
             true => Some("a list of one or more".into()),
@@ -629,7 +634,7 @@ impl<'a> Args<'a> {
     }
 
     fn count(&self, key: &str) -> Option<u32> {
-        self.given.get(key).and_then(Value::as_u64).and_then(|count| u32::try_from(count).ok())
+        self.given.get(key).and_then(whole).and_then(|count| u32::try_from(count).ok())
     }
 }
 

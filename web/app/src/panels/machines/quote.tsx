@@ -1,8 +1,8 @@
 import type { RentalSku, RunQuote } from "../../api/calcifer"
-import { usd } from "../format"
+import { usdAnHour } from "../format"
 
 /** A new rental's offer as its button states it, `1× CPU at $0.83/h`: pressing that button is agreeing to it. */
-export const offered = (quote: RunQuote) => `${quote.gpus ?? 1}× ${quote.sku.toUpperCase()} at ${usd(quote.quote.usd_micros_per_hour)}/h`
+export const offered = (quote: RunQuote) => `${quote.gpus ?? 1}× ${quote.sku.toUpperCase()} at ${usdAnHour(quote.quote.usd_micros_per_hour)}/h`
 
 /** Whether the Hub stated a price that can be agreed to. */
 export const agreeable = (quote: RunQuote | null | undefined) => Boolean(quote?.quote.agreed)
@@ -41,7 +41,7 @@ export function NewOptions({ skus }: { skus: RentalSku[] | undefined }) {
       {skus?.map((sku) => (
         <option key={sku.name} value={place(sku)}>
           A new {sku.widths[0] && sku.widths[0].accelerator_count > 1 ? `${sku.widths[0].accelerator_count}× ` : ""}
-          {sku.name} rental, {usd(sku.widths[0]?.price_usd_micros_per_hour ?? 0)}/h
+          {sku.name} rental, {usdAnHour(sku.widths[0]?.price_usd_micros_per_hour ?? 0)}/h
         </option>
       ))}
     </>

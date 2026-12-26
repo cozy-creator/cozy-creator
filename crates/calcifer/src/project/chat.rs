@@ -1,11 +1,13 @@
 //! A chat (cl-1462): a box whose function reads `messages`. Each of its versions is one turn: the question as its model was sent it,
 //! and its answer. A take picked up from a version goes on from it: the turns up to there are sent again as they were, so the model
 //! reads only what's new. A take picked up from nothing opens a conversation of its own. An answer that calls functions is gone on from
-//! with what each returned: Cozy's, which its box lists by name, say so on the answer (`Did`, cl-1486).
+//! with what each returned: Cozy's, which its box lists by name, say so on the answer (`Did`, cl-1486). When a conversation no longer
+//! fits its model, the model sums up its older turns and goes on from that (`compaction`, cl-1543): the summary is on the turn that goes on
+//! from it, and those after that one do too. Every turn stays, and one that goes on from an answer before it gets them all.
 use std::collections::{BTreeMap, BTreeSet};
 
 use api::{
-    calcifer::{Run, Status, project::{Called, Question, Returned}, tool::{FieldType, ToolField}},
+    calcifer::{Run, Status, project::{Called, Question, Returned, SummaryNow, Unseen}, tool::{FieldType, ToolField}},
     error::{Error, Kind},
     interface::{Struct, Type},
 };
@@ -13,13 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
+    chat_fit::Unsummed,
     folder::{self, Asset, Folder, Lock},
     format::{Doc, TEXT},
     graph,
 };
+use crate::compaction::{self, Compacted, Room, Summary};
 
 /// The field that holds what was said before.
-const MESSAGES: &str = "messages";
+pub(crate) const MESSAGES: &str = "messages";
 /// Why an answer ends before its model was done, in its words' metadata: `stopped`, `length` or `capacity`.
 pub(crate) const CUT_SHORT: &str = "cut_short";
 pub(crate) const STOPPED: &str = "stopped";
@@ -55,6 +59,31 @@ pub(crate) struct Turn {
     /// Why its work stopped at this answer.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ended: String,
+    /// How much of what its model can hold the conversation takes with its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<Room>,
+    /// The summary its question goes on from in place of older turns. Those after it go on from it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summed: Option<Summed>,
+    /// A summary of the conversation up to its answer, made ahead of time: no turn goes on from it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<Summed>,
+    /// Why there's none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsummed: Option<Unsummed>,
+}
+
+/// A summary of a conversation's older turns, and the turns its model still gets as they were.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Summed {
+    #[serde(flatten)]
+    pub summary: Summary,
+    /// The oldest of those, by its version's id. None: there's none before this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Of that one, only its answer: its question is summed up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer: bool,
 }
 
 /// What a call of one of Cozy's own functions did. It commits with what it changed.
@@ -138,12 +167,16 @@ pub(crate) struct Next {
     /// A person let it go on (`Turn::again`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
+    /// Its model refused it once as longer than it can hold, sent with this summary: it's asked again with the older turns summed up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<(Room, Option<Summed>)>,
 }
 
 impl Turn {
-    /// Every file it needs: what its question mentions, and what its answer's calls looked at.
+    /// Every file it needs: what its question mentions, what its summary names, and what its answer's calls looked at.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files().chain(self.did.values().filter_map(|did| Some(&did.file.as_ref()?.sha256)))
+        let named = self.summed.iter().chain(&self.ahead).flat_map(|summed| summed.summary.kept());
+        self.files().chain(named).chain(self.did.values().filter_map(|did| Some(&did.file.as_ref()?.sha256)))
     }
 
     /// The files its question mentions.
@@ -156,7 +189,7 @@ impl Turn {
     }
 
     /// Its words as its model was sent them.
-    fn words(&self) -> &str {
+    pub(crate) fn words(&self) -> &str {
         self.prompt.get("text").or(Some(&self.prompt)).and_then(Value::as_str).unwrap_or_default()
     }
 
@@ -179,8 +212,9 @@ impl Turn {
         !self.words().trim().is_empty() || self.files().next().is_some()
     }
 
-    /// What its answer's `run` called.
+    /// What its answer's `run` called, and how long it left the conversation.
     pub(crate) fn answered(&mut self, run: &Run) {
+        self.room = Room::left(run.result.as_ref());
         #[derive(Deserialize)]
         struct Call { id: String, name: String, arguments: String }
         let Some(item) = run.result.as_ref().and_then(|result| result.pointer("/items/0")) else { return };
@@ -225,6 +259,39 @@ pub(crate) fn asked(version: &folder::Version) -> Option<Question> {
     let turn = version.turn.as_ref()?;
     let said = version.fields.as_ref().and_then(|fields| fields.get("prompt")?.as_str());
     Some(Question { text: said.unwrap_or_else(|| turn.words()).to_owned(), cut: false, files: turn.files().cloned().collect(), returned: turn.returned.clone() })
+}
+
+/// The summary `version`'s question goes on from in place of its conversation's older messages, as a person reads it.
+pub(crate) fn summary(version: &folder::Version) -> Option<SummaryNow> {
+    let summary = &version.turn.as_ref()?.summed.as_ref()?.summary;
+    let unseen = summary.unseen.iter().map(|file| Unseen { name: file.name.clone(), kind: file.kind.clone(), sha256: file.sha256.clone() });
+    Some(SummaryNow { text: summary.text.clone(), unseen: unseen.collect() })
+}
+
+/// Those of `line`'s turns, newest first, said since a summary took the place of older ones, whose question goes on from it, and that one.
+pub(crate) fn fresh<'a, 'b>(line: &'b [(&'a folder::Version, &'a Turn)]) -> &'b [(&'a folder::Version, &'a Turn)] {
+    let summed = line.iter().position(|(_, turn)| turn.summed.is_some());
+    &line[..summed.map_or(line.len(), |at| at + 1)]
+}
+
+/// The newest summary made ahead of time in `fresh`, as the next question would keep it.
+pub(crate) fn ahead(fresh: &[(&folder::Version, &Turn)]) -> Option<Summed> {
+    let (at, mut summed) = fresh.iter().enumerate().find_map(|(at, (_, turn))| Some((at, turn.ahead.clone()?)))?;
+    if summed.from.is_none() && at > 0 {
+        summed.from = Some(fresh[at - 1].0.id.clone());
+    }
+    Some(summed)
+}
+
+/// Why `fresh` has no summary, if one was tried since it was about as long as `room`.
+pub(crate) fn unsummed<'a>(fresh: &[(&folder::Version, &'a Turn)], room: Room) -> Option<&'a Unsummed> {
+    fresh.iter().find_map(|(_, turn)| turn.unsummed.as_ref()).filter(|failed| !room.grown(failed.tokens))
+}
+
+/// Whether what comes after `version`, an answer of `held`'s, can be slow: its GPU had no room for all of the conversation, and there's no
+/// summary for the next question to go on from.
+pub(crate) fn slow(held: &Asset, version: &folder::Version) -> bool {
+    version.turn.as_ref().and_then(|turn| turn.room).is_some_and(Room::over) && ahead(fresh(&line(held, version).0)).is_none()
 }
 
 /// `asked` as a read of the project says it: no more of its text than an answer's.
@@ -306,28 +373,57 @@ fn tool_turns(turn: &Turn, returned: &[Returned]) -> Vec<Value> {
     turn.calls.iter().filter_map(|call| Some(json!({"role": "tool", "call": call.id, "text": came(call)?}))).collect()
 }
 
-/// `payload`, box `name`'s call bound, as the turn after answer `after`, by its id: its `messages` filled with what was said up to there
-/// and what that answer's calls `returned`, and the turn its version keeps. With it, a line for what of the conversation is gone.
-pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, after: Option<&str>, returned: &[Returned]) -> Result<(Turn, Option<String>), Error> {
-    let mut turn = Turn { prompt: payload.get(prompt).cloned().unwrap_or_default(), returned: returned.to_vec(), ..Default::default() };
-    let empty = || Error::new(Kind::Validation, "chat_empty", format!("{name}: write a message first."));
-    let Some(after) = after else { return if turn.asks() { Ok((turn, None)) } else { Err(empty()) } };
+/// What was said in a chat up to an answer, as its model is sent it.
+#[derive(Clone, Default)]
+pub(crate) struct View {
+    pub messages: Vec<Value>,
+    /// The turn each is of, by its version's id. Empty: a summary's, or what the last answer's calls returned.
+    of: Vec<String>,
+    /// What came before is gone: an answer was deleted.
+    pub cut: bool,
+}
+
+impl View {
+    /// How many of its messages the last answer's run read or wrote: all but what its calls returned.
+    pub(crate) fn answered(&self) -> usize {
+        self.messages.iter().rposition(|message| message["role"] == "assistant").map_or(0, |at| at + 1)
+    }
+
+    /// `compacted`, made of it, as the turn it's for keeps it.
+    pub(crate) fn summed(&self, compacted: Compacted) -> Summed {
+        let Compacted { summary, from } = compacted;
+        let answer = self.messages.get(from).is_some_and(|message| message["role"] == "assistant");
+        Summed { summary, from: self.of.get(from).filter(|id| !id.is_empty()).cloned(), answer }
+    }
+}
+
+/// The turn box `name`'s call bound, `payload`, asks after answer `after`, by its id, as its version keeps it, with what that answer's
+/// calls `returned`; and what was said up to there.
+pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, payload: &Map<String, Value>, after: Option<&str>, returned: &[Returned]) -> Result<(Turn, View), Error> {
+    let turn = Turn { prompt: payload.get(prompt).cloned().unwrap_or_default(), after: after.map(str::to_owned), returned: returned.to_vec(), ..Default::default() };
+    let view = after.map(|after| view(folder, lock, name, after, returned, None)).transpose()?.unwrap_or_default();
+    // What an answer's calls came to is something to go on from without a word.
+    if !turn.asks() && view.of.last().is_none_or(|last| !last.is_empty()) {
+        return Err(Error::new(Kind::Validation, "chat_empty", format!("{name}: write a message first.")));
+    }
+    Ok((turn, view))
+}
+
+/// What was said in chat `name` up to its answer `after`, by its id, and what that one's calls `returned`: from `summed` on, when it's
+/// given, else from the last summary made on the way there.
+pub(crate) fn view(folder: &Folder, lock: &Lock, name: &str, after: &str, returned: &[Returned], summed: Option<&Summed>) -> Result<View, Error> {
     let held = lock.asset(name);
     let (Some(held), Some(version)) = (held, held.and_then(|held| held.by_id(after)).filter(|version| version.answers())) else {
         return Err(deleted(name));
     };
-    let (mut said, cut) = said(folder, lock, name, held, version)?;
-    if said.is_empty() && !returned.is_empty() {
+    let mut view = said(folder, lock, name, held, version, summed)?;
+    if view.messages.is_empty() && !returned.is_empty() {
         return Err(deleted(name));
     }
     let came = version.turn.as_ref().map(|answered| tool_turns(answered, returned)).unwrap_or_default();
-    if came.is_empty() && !turn.asks() {
-        return Err(empty());
-    }
-    said.extend(came);
-    turn.after = Some(version.id.clone());
-    payload.insert(MESSAGES.into(), Value::Array(said));
-    Ok((turn, cut.then(|| format!("{name}: an earlier answer was deleted, so the model doesn't see what came before it."))))
+    view.of.extend(came.iter().map(|_| String::new()));
+    view.messages.extend(came);
+    Ok(view)
 }
 
 /// `turn` of box `name`, told `told` before its question unless the conversation says that already.
@@ -340,12 +436,17 @@ pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<Str
     }
 }
 
-/// Why `run`'s answer ends before its model was done: someone stopped it, or it reached its longest answer or longest conversation.
+/// Why `run`'s answer ends before its model was done: someone stopped it, it reached its longest answer or longest conversation, or the
+/// GPU had no room for more of it.
 pub(crate) fn cut_short(run: &Run) -> Option<&str> {
     if run.status == Status::Canceled {
         return Some(STOPPED);
     }
-    run.result.as_ref()?.get("finish_reason")?.as_str().filter(|why| matches!(*why, "length" | "capacity"))
+    let result = run.result.as_ref()?;
+    match result.get("finish_reason")?.as_str()? {
+        "capacity" if compaction::out_of_memory(result) => Some("memory"),
+        why => Some(why).filter(|why| matches!(*why, "length" | "capacity")),
+    }
 }
 
 /// The answers `last` goes on from, itself first, and whether what came before them is gone.
@@ -361,11 +462,26 @@ pub(crate) fn line<'a>(held: &'a Asset, last: &'a folder::Version) -> (Vec<(&'a 
     (line, cut)
 }
 
-/// What was said up to `last`'s answer, oldest first, and whether what came before it is gone.
-fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::Version) -> Result<(Vec<Value>, bool), Error> {
+/// Those of `line`'s turns, newest first, a model gets as they were, and the summary it gets in place of the others: `next`, one made for
+/// the question after them, else the last one made for any of them.
+pub(crate) fn sent<'a, 'b>(line: &'b [(&'a folder::Version, &'a Turn)], next: Option<&'a Summed>) -> (&'b [(&'a folder::Version, &'a Turn)], Option<&'a Summed>) {
+    let made = || line.iter().enumerate().find_map(|(at, (_, turn))| Some((at + 1, turn.summed.as_ref()?)));
+    let Some((past, summed)) = next.map(|next| (0, next)).or_else(made) else { return (line, None) };
+    let before = |id: &String| line[past..].iter().position(|(version, _)| version.id == *id).map(|at| past + at + 1);
+    let count = summed.from.as_ref().map_or(Some(past), before);
+    // Its oldest was deleted: what there is after that one.
+    (&line[..count.unwrap_or(line.len())], Some(summed))
+}
+
+/// What was said up to `last`'s answer, oldest first.
+fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::Version, next: Option<&Summed>) -> Result<View, Error> {
     let (line, cut) = line(held, last);
+    let (sent, summed) = sent(&line, next);
+    let cut = cut && summed.is_none();
+    // The summary's oldest turn may keep its answer alone.
+    let alone = |version: &folder::Version| summed.is_some_and(|summed| summed.answer && summed.from.as_ref() == Some(&version.id));
     let mut turns = vec![];
-    for (at, (version, turn)) in line.iter().enumerate() {
+    for (at, (version, turn)) in sent.iter().enumerate() {
         let file = version.files.get(TEXT).and_then(|sha256| lock.files.get(sha256));
         let answer = file.and_then(|file| folder::words(&folder.dir, file)).ok_or_else(|| {
             let said = format!("{name}: answer {} isn't on this computer. Open the project in the browser to download it.", version.number);
@@ -377,14 +493,24 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
             answer["calls"] = calls.collect();
             answer["thinking"] = json!(turn.thinking);
         }
-        let asked = turn.asks().then(|| json!({"role": "user", "text": turn.question()}));
-        let came = line.get(at + 1).map(|(_, before)| tool_turns(before, &turn.returned)).unwrap_or_default();
-        turns.push((turn, came.into_iter().chain(asked).chain([answer]).collect::<Vec<_>>()));
+        let asked = (turn.asks() && !alone(version)).then(|| json!({"role": "user", "text": turn.question()}));
+        let came = sent.get(at + 1).map(|(_, before)| tool_turns(before, &turn.returned)).unwrap_or_default();
+        turns.push((version, turn, came.into_iter().chain(asked).chain([answer]).collect::<Vec<_>>()));
     }
     // What was returned to an answer that's gone means nothing without its calls.
-    while cut && turns.last().is_some_and(|(turn, _)| !turn.returned.is_empty() || !turn.asks()) {
+    while cut && turns.last().is_some_and(|(_, turn, _)| !turn.returned.is_empty() || !turn.asks()) {
         turns.pop();
     }
-    turns.reverse();
-    Ok((turns.into_iter().flat_map(|(_, said)| said).collect(), cut))
+    let mut view = View { cut, ..View::default() };
+    if let Some(summed) = summed {
+        // What it was told last before the turns it still gets, which may count on that.
+        let told = sent.last().filter(|(version, _)| alone(version)).into_iter().chain(&line[sent.len()..]).find(|(_, turn)| !turn.told.is_empty());
+        view.messages.push(summed.summary.opening(told.map_or("", |(_, turn)| &turn.told)));
+        view.of.push(String::new());
+    }
+    for (version, _, said) in turns.into_iter().rev() {
+        view.of.extend(said.iter().map(|_| version.id.clone()));
+        view.messages.extend(said);
+    }
+    Ok(view)
 }
