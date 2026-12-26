@@ -269,8 +269,10 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let ratio = cfg.vae_decoder.patch_size_s as u32;
     let vae_grid = ratio * 2;
     let norm = &layout.req;
+    // Trial (cr-637): the seed's millions choose the way: 0 the source in the picture's own time, 1 as on the RC.
+    let as_on_the_rc = norm.seed / 1_000_000 == 1;
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+        req, meta.dit_lane, norm.seed % 1_000_000, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
 
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
@@ -376,7 +378,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
         for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
             // The lock and the source's places need the canvas's own patches, also where a reference would be smaller.
-            let extended = idx == 0 && interior_preserve && outpaint_overlap_tok_rect.is_some();
+            let extended = !as_on_the_rc && idx == 0 && interior_preserve && outpaint_overlap_tok_rect.is_some();
             let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID && !extended {
                 let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
                 let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
@@ -409,7 +411,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| can_latent_blend), &ref_decoded) {
+        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| can_latent_blend && !as_on_the_rc), &ref_decoded) {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
@@ -511,7 +513,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             prune_cfg.as_ref(),
             prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
-            outpaint_overlap_tok_rect.filter(|_| can_latent_blend),
+            outpaint_overlap_tok_rect.filter(|_| can_latent_blend && !as_on_the_rc),
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
