@@ -33,7 +33,7 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
   const refresh = drawer.getByRole("button", { name: "Refresh" })
   const skip = drawer.getByRole("checkbox", { name: "Send my prompt as I wrote it" })
   await drawer.locator(".enhanced-drawer-toggle").click()
-  return { asked, state, patch, drawer, prompt, words, refresh, skip, badge: drawer.locator(".enhanced-drawer-badge") }
+  return { asked, state, patch, url: () => box, drawer, prompt, words, refresh, skip, badge: drawer.locator(".enhanced-drawer-badge") }
 }
 
 const saved = (scratch: ScratchProjectHandle) => runCozy(["get", "shot"], scratch.projectDir)
@@ -104,18 +104,18 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
   }
 })
 
-test("a change of the guide video, its range or the edit mode takes the old rewrite away", async ({ page }, info) => {
+test("a change of the guide video, its range, the edit mode, the length or the sound takes the old rewrite away", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("rewrite-guide", info)
   const scratch = createScratchProject("rewrite_guide")
   try {
     const clips = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24") + filed(scratch, "Walk", "video", "testsrc2=size=832x480:rate=24")
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${clips}shot:\n  kind: video\n  ${VIDEO_EDIT_TOOL}:\n    prompt: ""\n    plate: <Turn>\n    edit: motion_transfer\n`)
-    const { asked, patch, drawer, prompt, words, refresh } = await open(page, scratch, VIDEO_EDIT_TOOL)
+    const { asked, patch, url, drawer, prompt, words, refresh } = await open(page, scratch, VIDEO_EDIT_TOOL)
     await prompt.click()
     await page.keyboard.type("A man turns on a dark street.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
-    for (const [what, fields] of [["range", { plate: "<Turn:24-96>" }], ["mode", { edit: "character_swap" }], ["clip", { plate: "<Walk:24-96>" }]] as const) {
+    for (const [what, fields] of [["range", { plate: "<Turn:24-96>" }], ["mode", { edit: "character_swap" }], ["clip", { plate: "<Walk:24-96>" }], ["length", { duration_s: 8 }]] as const) {
       const n = asked.length
       await patch(fields)
       await expect(words, what).toHaveCount(0)
@@ -124,6 +124,18 @@ test("a change of the guide video, its range or the edit mode takes the old rewr
       await refresh.click()
       await expect(words, what).toHaveText(new RegExp(`^Rewrite ${n + 1}\\.`))
     }
+
+    // The sound, by its switch, and one saved by a build that didn't say what it was written for, which stands.
+    const sound = page.getByLabel("Generate audio", { exact: true })
+    await sound.click()
+    await expect(words).toHaveCount(0)
+    await expect(drawer).toContainText(OUTDATED)
+    await shots.snap(page, "sound")
+    const { asset } = await page.evaluate(async (url) => (await fetch(url)).json(), url())
+    await patch({ enhanced: { [VIDEO_EDIT_TOOL]: { prompt: "An earlier build's words.", active: true, basis: asset.basis.split("+")[0], rewriter: "qwen4" } } })
+    await expect(words).toHaveText("An earlier build's words.")
+    await sound.click()
+    await expect(words).toHaveText("An earlier build's words.")
     health.assertClean("at the end")
   } finally {
     await page.close()
