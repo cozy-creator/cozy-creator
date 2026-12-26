@@ -255,7 +255,7 @@ fn a_steps_inputs_stay_where_they_are() {
     let (mut session, inputs) = session(64, 5 << 20, BLOCKS);
     let (want, away) = step(&mut session, &graph, &inputs).unwrap();
     assert_eq!(away, 0);
-    session.settle_request_keep_warm();
+    session.settle_request_keep_warm(false);
     session.backend_mut().tensor_store.evict_to_host_ram_cpu(&inputs[1]).unwrap();
     assert_eq!(step(&mut session, &graph, &inputs).unwrap(), (want, BLOCKS as u64));
 }

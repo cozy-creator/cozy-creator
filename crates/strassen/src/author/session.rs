@@ -1936,12 +1936,11 @@ impl AuthorSession {
         self.backend.evict_pinned_to_free_bytes(target_bytes)
     }
 
-    /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
-    /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
-    /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
-    pub fn settle_request_keep_warm(&mut self) {
+    /// Ends a healthy request. Its weights stay. What else it worked with does if the next request `starts_alike`, as with a
+    /// language model, or if there is room to spare.
+    pub fn settle_request_keep_warm(&mut self, starts_alike: bool) {
         self.forget_request();
-        self.backend.settle_request_keep_warm();
+        self.backend.settle_request_keep_warm(starts_alike);
     }
 
     fn require_store(&self, op: &str) -> AuthorResult<Arc<CheckpointWeightStore>> {
@@ -2759,7 +2758,7 @@ mod tests {
                 let receipt = ran.unwrap().1;
                 (receipt.step_downs, receipt.streamed_bytes_h2d_last_run / BLOCK)
             });
-            session.settle_request_keep_warm();
+            session.settle_request_keep_warm(true);
             words
         };
         assert_eq!(words(true), [(1, 3), (0, 3), (0, 3)]);
