@@ -192,7 +192,7 @@ pub fn estimate_invoke_activation_working_set(
         let sol = copies == AttentionCopies::Sol && g.sol_steps;
         let (whole, cut) = match (g.sequence_tokens, copies) {
             (None, _) => (48, 12),
-            (Some(_), _) if cards == 1 => (69, 22),
+            (Some(_), _) if cards == 1 => (69, strassen::models::LEAST_THIRDS_ON_ONE_GPU),
             (Some(_), AttentionCopies::None) => (69 + exchange, 38 + exchange),
             (Some(_), _) => (69 + exchange, if sol { 51 } else { 50 } + exchange),
         };
