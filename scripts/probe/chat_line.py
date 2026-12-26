@@ -29,14 +29,15 @@ def talk(pw, p):
 
         g.slow("Four."); g.write("Five."); g.write("Six."); g.click("Stop"); g.till("its end", lambda: not g.last()[1], 20); g.page.wait_for_timeout(2500)
         ok("stopped, what waits stays and says so", [(text, held) for text, _, held in g.line()] == [("Five.", True), ("Six.", False)] and "Not sent" in g.line()[0][1] and g.turns.count() == 4, g.line(), g.turns.count()); g.shot("stopped")
-        g.of(0, "Send"); g.done(6); ok("one click sends it, and the next goes by itself", g.asked()[-2:] == ["Five.", "Six."], g.asked()); g.shot("sent-after-a-stop")
+        g.write("Meanwhile."); g.till("its answer", lambda: g.turns.count() == 5 and not g.last()[1], 40); g.page.wait_for_timeout(600); ok("a new message goes ahead of what isn't sent", g.asked()[-1] == "Meanwhile." and [(text, held) for text, _, held in g.line()] == [("Five.", True), ("Six.", False)], g.line(), g.asked()); g.shot("ahead-of-them")
+        g.of(0, "Send"); g.done(7); ok("one click sends it, and the next goes by itself", g.asked()[-2:] == ["Five.", "Six."], g.asked()); g.shot("sent-after-a-stop")
 
         g.slow("Seven."); g.write("Eigth."); g.write("Nine."); g.of(0, "Change message"); g.page.wait_for_timeout(300); ok("to change it, its words are in the composer", g.box.inner_text().strip() == "Eigth.", g.box.inner_text()); g.page.keyboard.press("Control+a"); g.page.keyboard.type("Eight."); g.shot("changing"); g.page.keyboard.press("Enter"); g.page.wait_for_timeout(400)
         ok("changed, it keeps its place", [text for text, *_ in g.line()] == ["Eight.", "Nine."], g.line()); g.write("half a thought", False); g.of(1, "Take message back"); g.page.wait_for_timeout(400); ok("taken back, it's gone, and what's being typed isn't", [text for text, *_ in g.line()] == ["Eight."] and g.box.inner_text().strip() == "half a thought", g.line(), g.box.inner_text())
-        g.done(8); ok("only the other was asked", g.asked()[-2:] == [SLOW + "Seven.", "Eight."], g.asked()); g.box.click(); g.page.keyboard.press("Control+a"); g.page.keyboard.press("Delete")
+        g.done(9); ok("only the other was asked", g.asked()[-2:] == [SLOW + "Seven.", "Eight."], g.asked()); g.box.click(); g.page.keyboard.press("Control+a"); g.page.keyboard.press("Delete")
 
-        g.slow("Nine."); g.write("FAIL NOW"); g.write("Eleven."); g.till("the failure", lambda: g.turns.count() == 10 and not g.last()[1], 40); g.page.wait_for_timeout(2000)
-        ok("nothing follows a failure by itself", [(text, held) for text, _, held in g.line()] == [("Eleven.", True)] and g.turns.count() == 10, g.line(), g.turns.count()); g.shot("after-a-failure"); g.of(0, "Send"); g.till("its answer", lambda: g.items.count() == 0 and not g.last()[1] and "Eleven." in g.asked()[-1], 40); ok("sent, it goes on from the last answer", g.asked()[-1] == "Eleven.", g.asked())
+        g.slow("Nine."); g.write("FAIL NOW"); g.write("Eleven."); g.till("the failure", lambda: g.turns.count() == 11 and not g.last()[1], 40); g.page.wait_for_timeout(2000)
+        ok("nothing follows a failure by itself", [(text, held) for text, _, held in g.line()] == [("Eleven.", True)] and g.turns.count() == 11, g.line(), g.turns.count()); g.shot("after-a-failure"); g.of(0, "Send"); g.till("its answer", lambda: g.items.count() == 0 and not g.last()[1] and "Eleven." in g.asked()[-1], 40); ok("sent, it goes on from the last answer", g.asked()[-1] == "Eleven.", g.asked())
 
         # Sent as the last word comes: Send is there with it.
         took = []
