@@ -1,0 +1,21 @@
+"""cl-1733: an encrypted project, a run of it going, and the disk refuses what the project saves. Does `cozy lock` lock it? Are its files out of reach, does the run stop, and what is the run once the project is opened again on the sound disk?"""
+from pathlib import Path
+exec((Path(__file__).with_name("web_saves.py")).read_text().split('\nfor kind in os.environ')[0])
+for turn in range(int(os.environ.get("TURNS", 3))):
+    for going in (True, False):
+        tag = f"{turn}, {'a run going' if going else 'no run'}"; h, disk, p, root = project(os.environ.get("SIDE", "rc"), f"locks{turn}{int(going)}", "encrypted"); log = root / "project.db-wal"; package(h) if not (T / "pkg/interface.json").exists() else None; number = None
+        c, o = edit(h, p, "before"); check(f"{tag}: an edit is saved on the sound disk", c == 0, o)
+        if going: w = p.cozy("run", f"{T}/pkg/module.wasm/spin", "input=spin", "--detach", "--json"); number = re.search(r'"number":(\d+)', w.out); number = number and number[1]; time.sleep(2); check(f"{tag}: the run goes", number and any(str(r.get("number")) == number and r.get("status") == "in_progress" for r in p.runs()), (w, p.runs()))
+        subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False); check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
+        c, o = edit(h, p, "refused"); say(f"{tag}: an edit while the disk refuses:", c, o[:200]); check(f"{tag}: the disk refused it", len(lost()) > seen and c != 0, (c, o))
+        t = time.time(); q = p.lock(); say(f"{tag}: cozy lock: exit {q.code} in {q.ms:.0f} ms: {(q.out + q.err)[-500:].strip()}"); state = p.vault(); say(f"{tag}: the state after it:", {k: state.get(k) for k in ("state", "holding", "held_by", "next")})
+        for _ in range(150):
+            if (state := p.vault()).get("state") == "locked": break
+            time.sleep(.5)
+        check(f"{tag}: it locks", q.code == 0 and state.get("state") == "locked", (q.code, state.get("state"))); say(f"{tag}: {state.get('state')} {time.time() - t:.1f} s after it was asked; its files can be read there: {root.exists() and os.access(root / 'project.db', os.R_OK)}")
+        pid = h.pid(); ticks = lambda: int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[11]); a = ticks(); time.sleep(1); say(f"{tag}: in a second Calcifer works {ticks() - a} ticks of 100"); disk.set([]); time.sleep(3)
+        if p.vault().get("state") != "locked": say(f"{tag}: locked on the sound disk:", p.lock().code)
+        u = p.unlock(); check(f"{tag}: it opens again", u.code == 0, u); have = p.cozy("get", "--json").out; check(f"{tag}: what was saved is there", '"before"' in have, have[-300:])
+        if going: end = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]; say(f"{tag}: the run is", end); check(f"{tag}: the run is over", end and end[0][0] == "canceled", end)
+        c, o = edit(h, p, "after"); check(f"{tag}: an edit is saved", c == 0, o); h.kill(); disk.end()
+chrome.close(); pw.stop(); finish()
