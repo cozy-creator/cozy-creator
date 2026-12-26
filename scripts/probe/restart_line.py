@@ -32,12 +32,12 @@ def post(p, url, body):
     r = page.evaluate("async ([url, body]) => { const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify(body) }); return [r.status, await r.text()] }", [url, body]); return r
 new = lambda: "project-" + os.urandom(16).hex()
 random.seed(7); lost = 0
+projects = dict(plain=Project(h, "plain", True), encrypted=Project(h, "encrypted", False)); installed(projects["plain"])
+for name, p in projects.items(): chatted(p); o = p.cozy("machine", "use", "beside"); check(f"{name}: uses the machine beside", o.code == 0, o)
 with sync_playwright() as pw:
     b = pw.chromium.launch(**CHROME)
     for name, plain, rounds in (("plain", True, 12), ("encrypted", False, 6)):
-        p = Project(h, name, plain)
-        if plain: installed(p)
-        chatted(p); o = p.cozy("machine", "use", "beside"); check(f"{name}: uses the machine beside", o.code == 0, o)
+        p = projects[name]
         id_ = p.info["id"]; last = None
         for i in range(rounds):
             page = b.new_page(); page.goto(p.cozy("open", "--json").json()["url"]); page.wait_for_timeout(500)
