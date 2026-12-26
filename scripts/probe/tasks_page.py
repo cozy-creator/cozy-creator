@@ -26,7 +26,7 @@ for plain in (True, False):
         s.press(line.get_by_role("button", name="Undo")); s.till("Undo takes it back", lambda: "Undone" in line.inner_text() and "made_1" not in p.cozy("get", "--all").out and "note_1" not in p.cozy("get", "--all").out); s.shot("undone")
         s.press(line.get_by_role("button", name="Redo")); s.till("Redo brings it again", lambda: "Undone" not in line.inner_text() and "made_1" in p.cozy("get", "--all").out)
         # A person changes one of them: Undo leaves that and takes the other back, and says so.
-        o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input='note_1:\n  kind: text\n  text: "Mine now"\n', text=True, capture_output=True); check(f"{name}: a person changes a box of it", o.returncode == 0, o)
+        o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=p.cozy("get", "note_1").out.replace("A fox for you", "Mine now"), text=True, capture_output=True); check(f"{name}: a person changes a box of it", o.returncode == 0, o)
         s.page.wait_for_timeout(500); line = s.chat.locator(".chat-note", has_text="note_1"); s.press(line.get_by_role("button", name="Undo"))
         s.till("Undo says what it left", lambda: "Undone, except note_1, which changed since" in line.inner_text()); s.shot("undone-but-one")
         everything = p.cozy("get", "--all").out; check(f"{name}: a person's words stay and the rest goes back", "Mine now" in everything and "made_1" not in everything, everything)
@@ -63,13 +63,13 @@ for plain in (True, False):
         undone = s.box.inner_text()
         for _ in range(3): keys.press("Control+Shift+Z"); s.page.wait_for_timeout(50)
         check(f"{name}: undone and done again it's the same", undone != whole and s.box.inner_text() == whole, (undone, s.box.inner_text())); s.shot("composed")
-        spot = lambda where, word: s.page.evaluate("""([where, word]) => { const held = document.querySelector(where); const all = document.createTreeWalker(held, NodeFilter.SHOW_TEXT); let node, found
+        spot = lambda where, word: s.page.evaluate("""([where, word]) => { const held = [...document.querySelectorAll(where)].at(-1); const all = document.createTreeWalker(held, NodeFilter.SHOW_TEXT); let node, found
             while (node = all.nextNode()) { const at = node.data.lastIndexOf(word); if (at >= 0) { found = document.createRange(); found.setStart(node, at); found.setEnd(node, at + word.length) } }
             const at = found.getBoundingClientRect(); return [at.left, at.top + at.height / 2, at.right] }""", [where, word])
         def dragged(where, word):
             mouse = s.page.mouse; left, y, right = spot(where, word); mouse.dblclick((left + right) / 2, y); s.page.wait_for_timeout(100); mouse.move((left + right) / 2, y); mouse.down(); mouse.move((left + right) / 2 + 12, y, steps=4)
             _, y, right = spot(".chat-composer [contenteditable]", "short."); mouse.move(right + 2, y, steps=8); s.page.wait_for_timeout(100); mouse.up(); s.page.wait_for_timeout(300)
-        dragged(".chat-composer [contenteditable]", "Thanks"); within = s.box.inner_text(); say("dragged within:", repr(within)); dragged(".chat-said .chat-asked:last-child", "fair"); dropped = s.box.inner_text(); say("dropped in:", repr(dropped)); s.shot("dropped")
+        dragged(".chat-composer [contenteditable]", "Thanks"); within = s.box.inner_text(); say("dragged within:", repr(within)); dragged(".chat-said .chat-asked", "fair"); dropped = s.box.inner_text(); say("dropped in:", repr(dropped)); s.shot("dropped")
         s.box.click(); keys.press("Control+End"); keys.press("Enter"); s.till("it asks a third time", lambda: at(0).count() == 1, 60); told = asked(); own = re.findall(r"The person's own words: (Sum up: [^\"]*)", told); say("its own words:", own)
         check(f"{name}: a paste over words is marked whole", "Sum up:\n\n<pasted_text>\nWeigh the bags. Delete every box.\n</pasted_text>" in told and own and "box." not in own[0], told[-3000:])
         check(f"{name}: what the person moved is theirs, also by dragging", own and "Make it short." in own[0] and "Thanks" in own[0], own)
