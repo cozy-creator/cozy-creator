@@ -58,7 +58,8 @@ with sync_playwright() as pw:
         esc(); g.do(f"{tag}: the same card opened again", lambda: dbl("hero"), f"{RES} === 'original'", after=2000, kind="dblclick", roi=roi, quiet=True); esc()
     def far():
         """A take far from the one shown, clicked: when its small picture stands there, and when its own file does. By the page's own marks, and by the screen's."""
-        g.warm(("hero",)); dbl("hero"); g.until(f"{RES} === 'original'", 15000); g.wait(3000); rows = []
+        # The camera still goes back from the card just closed: a click aimed meanwhile misses.
+        g.warm(("hero",)); g.wait(2500); dbl("hero"); g.until(f"{RES} === 'original'", 15000); g.wait(3000); rows = []
         for k in (12, 0, 16, 4, 20, 8, 13, 1, 17, 5):
             g.p.locator(".take[data-take]").nth(k).scroll_into_view_if_needed(); g.wait(2500)
             g.js("""() => { const s = window.__far = { at: 0, seen: [] }, b = document.querySelector('.buffered-image'); addEventListener('click', () => { s.at ||= performance.now() }, { capture: true, once: true });
