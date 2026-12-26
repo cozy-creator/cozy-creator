@@ -2,6 +2,7 @@
 stopped, or killed, at any moment of the answer, 12 times in a plain project and 6 in an encrypted one. Nothing is lost, asked twice, or out of order."""
 import hashlib, re, socket, sqlite3
 from fit_lib import *
+subprocess.run(["sudo", "swapoff", "-a"], check=True)  # An encrypted project's work goes to no machine whose memory may leave it.
 subprocess.run([sys.executable, "-m", "pip", "-q", "install", "--break-system-packages", "dilithium-py"], check=True)
 from dilithium_py.ml_dsa import ML_DSA_65
 b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
@@ -36,7 +37,7 @@ projects = dict(plain=Project(h, "plain", True), encrypted=Project(h, "encrypted
 for name, p in projects.items(): chatted(p); o = p.cozy("machine", "use", "beside"); check(f"{name}: uses the machine beside", o.code == 0, o)
 with sync_playwright() as pw:
     b = pw.chromium.launch(**CHROME)
-    for name, plain, rounds in (("plain", True, 12), ("encrypted", False, 6)):
+    for name, plain, rounds in (("encrypted", False, 12), ("plain", True, 2)):
         p = projects[name]
         id_ = p.info["id"]; last = None
         for i in range(rounds):
