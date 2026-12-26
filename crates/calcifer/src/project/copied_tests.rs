@@ -360,6 +360,12 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     let left_here = own("left").await;
     for (_, driver) in crate::lock(&api.calcifer.drivers).drain() { driver.task.abort(); }
     until(|| crate::lock(&api.calcifer.driving).is_empty()).await;
+    // The project's store reads by a connection that's idle, and opens another if none is: refused while it's away. The test's own looks
+    // go by it too, so there are enough from before.
+    fn reads_at_once(store: &ProjectStore, reads: usize) {
+        store.read(|_| { if reads > 1 { reads_at_once(store, reads - 1); } Ok(()) }).unwrap();
+    }
+    reads_at_once(&store, 8);
     away(true);
     api.calcifer.attach_project(&store).unwrap();
     waits_for_it(&going).await;
