@@ -335,19 +335,26 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
       await page.goto(`${proj.url}/nodes/cut`)
       await expect(clip("one")).toBeVisible({ timeout: 20_000 })
     }
+    /** The pointer on `what`, once everything has glided to where it goes: a clip that comes in, the timeline as takes get their strip. */
+    const point = async (what: Locator) => {
+      await page.evaluate(() => Promise.allSettled(document.getAnimations().filter(({ playState, effect }) => playState === "running" && effect?.getComputedTiming().endTime !== Infinity).map(({ finished }) => finished)).then(() => {}))
+      await what.hover()
+    }
     const drag = async (what: Locator, to: () => Promise<number>) => {
-      await what.hover() // Where it has come to rest.
+      await point(what)
       const { y, height } = (await what.boundingBox())!
       await page.mouse.down()
       await page.mouse.move(await to(), y + height / 2, { steps: 12 })
       await page.mouse.up()
     }
     const files = await page.context().newCDPSession(page)
-    /** A picture from the computer, let go behind the last clip. */
+    /** A picture from the computer, let go on the last clip's second half: behind it. */
     const drop = async (name: string) => {
-      const { x, y, width, height } = (await page.locator(".tl-clip").last().boundingBox())!
+      const last = page.locator(".tl-clip").last(), file = picture(name)
+      await point(last)
+      const { x, y, width, height } = (await last.boundingBox())!
       for (const type of ["dragEnter", "dragOver", "drop"] as const)
-        await files.send("Input.dispatchDragEvent", { type, x: x + width + 30, y: y + height / 2, data: { items: [], files: [picture(name)], dragOperationsMask: 1 } })
+        await files.send("Input.dispatchDragEvent", { type, x: x + width * 0.8, y: y + height / 2, data: { items: [], files: [file], dragOperationsMask: 1 } })
       await expect(clip(name)).toBeVisible()
     }
     /** Each change of the clip `name`, just dropped behind `was`, and the clips there are then. */
