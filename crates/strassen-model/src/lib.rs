@@ -23,9 +23,9 @@ pub mod geometry;
 pub mod llm_arch;
 pub mod llm_entrypoint;
 pub mod llm_worker;
-pub mod media;
 pub mod native_llm;
 pub mod prepare;
+pub mod staged_media;
 pub mod step_checkpoint;
 pub mod text_encoder;
 pub mod tiled_vae;
@@ -37,8 +37,8 @@ pub use crate::adapters::{
     checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
     encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
     load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
-    load_peft_lora_from_checkpoint, parse_checkpoint_peft_lora, read_pdd_plan,
-    safetensors_read_i32,
+    load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora,
+    read_pdd_plan, safetensors_read_i32,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
@@ -54,14 +54,16 @@ pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
 pub use crate::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
     PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
-    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, SupportedPolicies,
+    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, StagedRefLatentRank, SupportedPolicies,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
+    blend_flow_outpaint_velocity, build_rgb8_spatial_guides, bytes_to_vae_bf16_nchw,
+    canonical_f32_bits, compress_staged_ref_latents, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
-    enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
-    is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
+    encode_image_dit_prompt, enter_text_encode_stage, estimate_reference_tokens,
+    finish_rgba8_webp_output, import_rope_pair, is_vram_oom_error, log_spatial_prune_stats,
+    outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
     prepare_flow_outpaint_from_device, prepare_flow_outpaint_from_host,
-    prepare_image_reference_rgba, prepare_staged_image_references,
+    prepare_image_reference_rgba, prepare_staged_image_references, readback_tensor_bf16_bytes,
     reference_conditioned_noise_stream, reference_conditioned_seed,
     reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
     resolve_image_attention_policy_for_lane, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
@@ -76,14 +78,15 @@ pub use crate::entrypoint_pkg::{
     EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
     PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
     SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
-    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec, slot_config_extractor,
+    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec, resolve_vae_checkpoint_component,
+    slot_config_extractor, vae_slot_mount,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
-    LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
-    MountedLlmRuntime, ParsedLlmConfig, register_global_llm_arch, register_global_llm_archs,
-    register_global_prompt_asset_loader, with_global_llm_arch_registry,
+    DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, LlmArchRegistry, LlmArchSpec,
+    LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts, MountedLlmRuntime, ParsedLlmConfig,
+    register_global_llm_arch, register_global_llm_archs, register_global_prompt_asset_loader,
+    with_global_llm_arch_registry,
 };
 pub use crate::llm_entrypoint::{
     BatchCompletionSummary, DEFAULT_CAPTION_PROMPT, DEFAULT_LLM_MODEL_SLOT, DEFAULT_MAX_TOKENS,
@@ -101,17 +104,17 @@ pub use crate::llm_worker::{
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
-    ResolvedBaseCanvas, active_primary_edit_frame, apply_primary_edit_frame_rgb,
-    author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
-    prepare_conditioned_edit_frame_rgb_with_fill, prepare_conditioned_edit_frame_rgba,
-    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgb_as_rgba8,
-    preserve_outpaint_rgba8,
+    ResolvedBaseCanvas, active_primary_edit_frame, apply_in_place_edit_snapback_rgb8,
+    apply_in_place_edit_snapback_rgba8, apply_primary_edit_frame_rgb, author_edit_frame,
+    load_full_res_edit_snapback_source, patch_token_count,
+    prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
+    prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
+    preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
+    should_apply_in_place_edit_snapback,
 };
-pub use crate::media::{
-    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
-    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
-    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
-    validate_time_range,
+pub use crate::staged_media::{
+    decode_staged_video_rgb8, emit_mp4_video, parse_sha256_bytes, resolve_work_dir,
+    staged_media_digest,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,

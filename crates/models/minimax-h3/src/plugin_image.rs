@@ -19,15 +19,17 @@ use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect, settle_pure_outpaint,
+    resize_unpadded_overlap_rgb8, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
+use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
 use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
     BoundaryWirePolicy, ModelError, ResolvedImageRef, Result as ModelResult, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or, stage_image_references,
+    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
+    should_apply_in_place_edit_snapback, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -38,17 +40,18 @@ use crate::image_h3::{
     H3_IMAGE_VISION_SHORT_EDGES, MinimaxH3ImageConfig, bound_short_edge,
     build_h3_image_packed_layout_with_compressed_refs, draw_h3_image_rng,
     encode_h3_image_reference_rgb8, h3_image_sigmas_f32, h3_image_timesteps,
-    pack_h3_image_condition_and_target_latents_with_prune, reference_latent_grid,
+    pack_h3_image_condition_and_target_latents_with_pruning, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
-    H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome,
-    H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
-    build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
-    decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt, finish_h3_image_paused,
-    h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk, open_staged_references,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
-    unpatchify_h3_target_rows, validate_even_latent_grid,
+    H3AppliedEditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy,
+    H3ImageResumeExpect, H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode,
+    H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
+    apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_prepare_hints,
+    decode_and_finish_h3_image, decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt,
+    finish_h3_image_paused, h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk,
+    open_staged_references, push_text_tag_segments, resolve_adaln_source,
+    resolve_image_attn_and_seed, sample_h3_image_dit, unpatchify_h3_target_rows,
+    validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
@@ -122,7 +125,7 @@ fn build_normalized_h3_image(
         .snap_canvas(aw, ah, megapixels)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let (prompt_text, references, edit) =
-        strassen_model::media::take_edit_references(prompt, "minimax-h3-image", H3_IMAGE_MAX_PICTURES)?;
+        strassen_model::staged_media::take_edit_references(prompt, "minimax-h3-image", H3_IMAGE_MAX_PICTURES)?;
     Ok(NormalizedMinimaxH3ImageRequest {
         prompt: prompt_text,
         width,
@@ -212,9 +215,11 @@ pub fn resolve_h3_image_vae_components(
             names.iter().find_map(|&n| ck.header().component(n).map(|_| (Arc::clone(ck), n.to_owned())))
         })
     };
-    let mut enc_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(3);
+    // `vae` is a decoder-only companion slot (`components: ["vae_decoder"]`) and must NEVER
+    // hijack `vae_encoder` when `vae_encoder` is unbound on T2I runs (otherwise cold-cache runs
+    // would try to mount unfetched `vae_encoder` chunks from the companion `vae` checkpoint).
+    let mut enc_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(2);
     enc_cks.extend(vae_encoder_checkpoint);
-    enc_cks.extend(vae_checkpoint);
     enc_cks.push(primary_checkpoint);
     let encoder = find_comp(&enc_cks, &["vae_encoder", "vae", "video_vae"]);
 
@@ -279,6 +284,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
+    let white_margin_cfg = WhiteMarginPruneConfig::for_profile(profile);
     let kv_policy = H3ImageKvPolicy::for_profile(profile, H3_IMAGE_STEPS);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
@@ -292,6 +298,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         token_tags,
         ref_even_grids,
         ref_compressed_coords,
+        primary_ref_rope_offset,
         ref_row_count,
         refined_text,
         outpaint_mask,
@@ -337,6 +344,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             ckpt.meta.token_tags,
             ckpt.meta.ref_grids,
             ckpt.meta.ref_compressed_coords,
+            ckpt.meta.primary_ref_rope_offset,
             ckpt.meta.cond_len,
             refined_text,
             ckpt.outpaint_mask,
@@ -353,17 +361,23 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         // 1. Open staged reference pictures & apply explicit `edit_frame`.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-        let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
+        let (pre_resolved_edit_canvas, applied_ef) = if norm.edit_frame.is_some() {
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
-            let (mask, overlap) = apply_h3_edit_frame(
+            let applied = apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
                 H3_IMAGE_OUTPAINT_FILL,
                 interior_preserve,
             )?;
-            (Some((tw, th)), mask, overlap)
+            (Some((tw, th)), applied)
         } else {
-            (None, None, None)
+            (None, H3AppliedEditFrame::default())
         };
+        let H3AppliedEditFrame {
+            outpaint_mask,
+            overlap_tok_rect: outpaint_overlap_tok_rect,
+            unpadded_placement,
+        } = applied_ef;
+        let primary_ref_rope_offset = unpadded_placement.map(|p| p.rope_offset_hw());
         let paste_allowed = interior_preserve
             && match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
                 (Some(frame), Some((w, h)), Some((tw, th))) => {
@@ -374,17 +388,22 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in &ref_decoded {
-            let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
+        for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
+            let (vw, vh, grid, resized) = if idx == 0 && let Some(place) = unpadded_placement {
+                let (dw, dh) = place.dst_dims();
+                let resized = resize_unpadded_overlap_rgb8(rgb, w, h, &place)
+                    .map_err(|e| invalid_op("resize_unpadded_overlap_rgb8", e))?;
+                (dw, dh, (dh / ratio, dw / ratio), resized)
+            } else if vae_grid == H3_IMAGE_GRID {
                 let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
                 let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
-                (vw, vh, grid)
+                (vw, vh, grid, resize_identity_if_needed(rgb, w, h, vw, vh)?)
             } else {
                 let (vw, vh) = ((w / vae_grid).max(1) * vae_grid, (h / vae_grid).max(1) * vae_grid);
-                (vw, vh, (vh / ratio, vw / ratio))
+                (vw, vh, (vh / ratio, vw / ratio), resize_identity_if_needed(rgb, w, h, vw, vh)?)
             };
             ref_raw_grids.push(grid);
-            ref_vae_resized.push((vw, vh, resize_identity_if_needed(rgb, w, h, vw, vh)?));
+            ref_vae_resized.push((vw, vh, resized));
         }
         req.check_cancelled()?;
 
@@ -459,47 +478,19 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
-        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
-        if prune_cfg.is_some() {
-            let ratio_px = cfg.vae_encoder.spatial_compression_ratio();
-            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_even_grids.iter()) {
-                let (used_w, used_h) = ((lw as usize) * ratio_px, (lh as usize) * ratio_px);
-                if used_w > *vw as usize || used_h > *vh as usize {
-                    return Err(invalid_op(
-                        "minimax_h3_image::rgb_guide",
-                        format!("latent pixel span ({used_w}x{used_h}) exceeds resized ref ({vw}x{vh})"),
-                    ));
-                }
-                let guide = if used_w == *vw as usize && used_h == *vh as usize {
-                    SpatialRgbGuide::from_rgb8(
-                        rgb,
-                        *vw as usize,
-                        *vh as usize,
-                        (lh / 2) as usize,
-                        (lw / 2) as usize,
-                    )
-                } else {
-                    let mut cropped = Vec::with_capacity(used_w * used_h * 3);
-                    for y in 0..used_h {
-                        let start = y * (*vw as usize) * 3;
-                        cropped.extend_from_slice(&rgb[start..start + used_w * 3]);
-                    }
-                    SpatialRgbGuide::from_rgb8(
-                        &cropped,
-                        used_w,
-                        used_h,
-                        (lh / 2) as usize,
-                        (lw / 2) as usize,
-                    )
-                }
-                .map_err(|e| invalid_op("minimax_h3_image::rgb_guide", e))?;
-                ref_rgb_guides.push(guide);
-            }
-        }
+        let need_rgb_guides = prune_cfg.is_some() || white_margin_cfg.is_some();
+        let ref_rgb_guides = build_rgb8_spatial_guides(
+            need_rgb_guides,
+            &ref_vae_resized,
+            &ref_even_grids,
+            2,
+            Some(cfg.vae_encoder.spatial_compression_ratio()),
+            "minimax_h3_image::rgb_guide",
+        )?;
 
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-        let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
+        let packed_latents = pack_h3_image_condition_and_target_latents_with_pruning(
             &ref_slices,
             &ref_noise_slices,
             &draws.target_noise,
@@ -507,25 +498,28 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             target_lat_w,
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
+            white_margin_cfg.as_ref(),
+            need_rgb_guides.then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
-        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
-            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
-                / packed_latents.spatial_stats.tokens_before as f64;
+        .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
+        for log in &packed_latents.white_margin_pruned {
             tracing::info!(
-                refs_compressed = packed_latents.spatial_stats.refs_compressed,
-                tokens_before = packed_latents.spatial_stats.tokens_before,
-                tokens_after = packed_latents.spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = packed_latents.spatial_stats.full_res_tokens,
-                pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !ref_rgb_guides.is_empty(),
-                "minimax-h3-image spatial reference token compression complete"
+                ref_idx = log.ref_idx,
+                kept = log.kept_tokens,
+                total = log.total_tokens,
+                dropped = log.dropped_tokens,
+                dropped_pct = format_args!("{:.1}", log.dropped_pct()),
+                "white-margin prune: ref #{} kept {}/{} tokens ({:.1}% dropped)",
+                log.ref_idx,
+                log.kept_tokens,
+                log.total_tokens,
+                log.dropped_pct()
             );
         }
+        log_spatial_prune_stats(
+            "minimax-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
+        );
         let (cond_rows_f32, target_rows_f32, ref_row_count, ref_compressed_coords) = (
             packed_latents.cond_rows,
             packed_latents.target_rows,
@@ -561,6 +555,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             token_tags,
             ref_even_grids,
             ref_compressed_coords,
+            primary_ref_rope_offset,
             ref_row_count,
             refined_text,
             outpaint_mask,
@@ -583,8 +578,11 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         .collect();
     let adaln_source = resolve_adaln_source(req, &cfg.dit, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
 
-    let ref_specs: Vec<(u32, u32, Option<(u32, u32)>)> =
-        ref_even_grids.iter().map(|&(h, w)| (h, w, None)).collect();
+    let ref_specs: Vec<(u32, u32, Option<(u32, u32)>)> = ref_even_grids
+        .iter()
+        .enumerate()
+        .map(|(idx, &(h, w))| (h, w, if idx == 0 { primary_ref_rope_offset } else { None }))
+        .collect();
     let packed_layout = build_h3_image_packed_layout_with_compressed_refs(
         &token_tags,
         &ref_specs,
@@ -661,6 +659,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 token_tags,
                 ref_grids: ref_even_grids,
                 ref_compressed_coords,
+                primary_ref_rope_offset,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),
@@ -673,6 +672,20 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     if req.tap_enabled() {
         req.tap_host_f32(TAP_H3_IMAGE_LATENT_FINAL, Some(H3_IMAGE_STEPS), latent_shape.to_vec(), &latent_4d);
     }
+    let in_place_snapback = should_apply_in_place_edit_snapback(
+        norm.has_edit_target,
+        false,
+        interior_preserve,
+        norm.edit_frame,
+        !layout.references.is_empty(),
+    )
+    .then(|| {
+        (
+            layout.references[0].artifact_id.as_str(),
+            norm.edit_frame,
+            "minimax-h3-image",
+        )
+    });
     decode_and_finish_h3_image(
         req,
         &latent_4d,
@@ -687,6 +700,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             decode_op_name: "h3_image_vae_decode",
             output_tap_name: TAP_H3_IMAGE_OUTPUT,
             output_format: norm.output_format,
+            in_place_snapback,
         },
     )
     .await
@@ -724,7 +738,11 @@ fn mount_h3_image_vae_and_meta(
 ) -> ModelResult<()> {
     let primary_ck = weights.require_checkpoint("transformer")?;
     let ResolvedH3ImageVae { encoder, decoder_checkpoint: dec_ck, decoder_component: dec_comp_name } =
-        resolve_h3_image_vae_components(primary_ck, weights.checkpoint("vae"), weights.checkpoint_by_leaf("vae_encoder"))?;
+        resolve_h3_image_vae_components(
+            primary_ck,
+            weights.checkpoint("vae").or_else(|| weights.checkpoint_by_leaf("vae")),
+            weights.checkpoint_by_leaf("vae_encoder"),
+        )?;
 
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
     let mut cfg = MinimaxH3ImageConfig::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -789,7 +807,7 @@ fn h3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
     weights.checkpoint("transformer").map(|primary_ck| {
         match resolve_h3_image_vae_components(
             primary_ck,
-            weights.checkpoint("vae"),
+            weights.checkpoint("vae").or_else(|| weights.checkpoint_by_leaf("vae")),
             weights.checkpoint_by_leaf("vae_encoder"),
         ) {
             Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => {
@@ -906,6 +924,11 @@ mod tests {
         );
         let companion_dec_ck =
             make_test_ckpt(&store, b"h3-image-companion-bf16-decoder", &["vae_decoder"]);
+        let companion_full_bf16_ck = make_test_ckpt(
+            &store,
+            b"h3-image-companion-bf16-full-checkpoint",
+            &["transformer", "vae_decoder", "vae_encoder"],
+        );
         let companion_vae_ck =
             make_test_ckpt(&store, b"h3-image-companion-bf16-unified-vae", &["vae"]);
         let companion_enc_ck =
@@ -953,14 +976,37 @@ mod tests {
         assert_eq!(comp_dec_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
         assert_eq!(comp_dec_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
 
-        // 2b. Explicit companion `vae` carrying unified `vae` overrides primary's bundled decoder + encoder.
+        // 2b. Full companion checkpoint passed on leaf-qualified `generate.models.vae` (e.g.,
+        //     `--model vae=minimaxai/minimax-h3-image@0.1.1:bf16` on T2I where `vae_encoder` slot
+        //     is unbound and only `vae_decoder` was fetched) overrides decoder ONLY and MUST NOT
+        //     hijack `vae_encoder` (encoder remains on `primary_ck`).
+        let with_full_bf16_vae =
+            resolve_h3_image_vae_components(&primary_ck, Some(&companion_full_bf16_ck), None).unwrap();
+        assert_eq!(with_full_bf16_vae.decoder_checkpoint.id().sha256, companion_full_bf16_ck.id().sha256);
+        assert_eq!(with_full_bf16_vae.decoder_component, "vae_decoder");
+        let (enc_ck, enc_comp) = with_full_bf16_vae.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
+
+        let mut leaf_vae_weights = WeightSlots::new();
+        leaf_vae_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        leaf_vae_weights.insert_checkpoint("generate.models.vae", Arc::clone(&companion_full_bf16_ck), None);
+        let leaf_vae_key = build_plan(&leaf_vae_weights).warm_key.unwrap();
+        assert_ne!(leaf_vae_key, primary_key);
+        assert_eq!(leaf_vae_key.vae_tag.as_deref(), Some(companion_full_bf16_ck.id().sha256.as_str()));
+        assert_eq!(leaf_vae_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
+        assert_eq!(leaf_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(leaf_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
+
+        // 2c. Explicit companion `vae` carrying unified `vae` overrides primary's bundled decoder
+        //     only (encoder stays on `primary_ck` unless explicitly bound via `vae_encoder`).
         let with_comp_vae =
             resolve_h3_image_vae_components(&primary_ck, Some(&companion_vae_ck), None).unwrap();
         assert_eq!(with_comp_vae.decoder_checkpoint.id().sha256, companion_vae_ck.id().sha256);
         assert_eq!(with_comp_vae.decoder_component, "vae");
         let (enc_ck, enc_comp) = with_comp_vae.encoder.as_ref().unwrap();
-        assert_eq!(enc_ck.id().sha256, companion_vae_ck.id().sha256);
-        assert_eq!(enc_comp, "vae");
+        assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
 
         let mut comp_vae_weights = WeightSlots::new();
         comp_vae_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
@@ -969,8 +1015,8 @@ mod tests {
         assert_ne!(comp_vae_key, primary_key);
         assert_eq!(comp_vae_key.vae_tag.as_deref(), Some(companion_vae_ck.id().sha256.as_str()));
         assert_eq!(comp_vae_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae"));
-        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_vae_ck.id().sha256.as_str()));
-        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae"));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
 
         // 3a. Explicit companion `vae_encoder` with `vae` omitted overrides encoder while decoder stays primary_ck.
         let enc_only =
@@ -1095,7 +1141,7 @@ mod tests {
 
         let src_rgb = vec![42u8; 100 * 160 * 3];
         let mut refs_4 = vec![(100u32, 160u32, src_rgb.clone())];
-        let (mask_4, overlap_4) = apply_h3_edit_frame(
+        let applied_4 = apply_h3_edit_frame(
             Some(headlock_frame),
             &mut refs_4,
             256,
@@ -1105,9 +1151,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(mask_4.is_none(), "4-ref edit must produce no outpaint_mask");
-        assert!(overlap_4.is_none(), "4-ref edit must produce no LatentEarly overlap_tok_rect");
+        assert!(applied_4.outpaint_mask.is_none(), "4-ref edit must produce no outpaint_mask");
+        assert!(applied_4.overlap_tok_rect.is_none(), "4-ref edit must produce no LatentEarly overlap_tok_rect");
         assert_eq!((refs_4[0].0, refs_4[0].1), (100, 150), "reference 0 stays cleanly cropped unpadded overlap");
+        let place_4 = applied_4.unpadded_placement.expect("Workflow (2) must compute exact unpadded overlap placement");
+        assert_eq!(place_4.src_crop_rect, (0, 0, 100, 150));
+        assert_eq!(place_4.dst_rect, (32, 0, 160, 256));
+        assert_eq!(place_4.tok_rect, (1, 0, 5, 8));
+        assert_eq!(place_4.rope_offset_hw(), (0, 1));
 
         // Workflow (2) single-ref edit with non-empty prompt and default `preserve_interior: false`
         // also disables interior locking.
@@ -1141,7 +1192,7 @@ mod tests {
         assert!(is_pure_outpaint(Some(headlock_frame), "", 1));
 
         let mut refs_1 = vec![(100u32, 160u32, src_rgb)];
-        let (mask_1, overlap_1) = apply_h3_edit_frame(
+        let applied_1 = apply_h3_edit_frame(
             Some(pure_outpaint_frame),
             &mut refs_1,
             256,
@@ -1151,8 +1202,113 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(mask_1.is_some(), "pure single-image outpaint must keep outpaint_mask");
-        assert!(overlap_1.is_some(), "pure single-image outpaint must keep LatentEarly overlap_tok_rect");
+        assert!(applied_1.outpaint_mask.is_some(), "pure single-image outpaint must keep outpaint_mask");
+        assert!(applied_1.overlap_tok_rect.is_some(), "pure single-image outpaint must keep LatentEarly overlap_tok_rect");
+        assert!(applied_1.unpadded_placement.is_none());
         assert_eq!((refs_1[0].0, refs_1[0].1), (256, 256));
+    }
+
+    #[test]
+    fn h3_image_workflow2_unpadded_placement_aligns_rope_and_pure_crop_inherits_aspect() {
+        let ratio = 16u32;
+        let vae_grid = 32u32;
+        let text_tags = vec![H3_IMAGE_TEXT_TAG; 4];
+
+        // 1. Workflow (2) Edit + Canvas Expansion across all 5 outpaint geometries:
+        //    ZERO padding, ZERO outpaint_mask, ZERO LatentEarly overlap_tok_rect, AND ref 0
+        //    spatial `(h, w)` RoPE coordinates match its exact target sub-rectangle bit-for-bit!
+        let cases = [
+            ("symmetric", EditFrame::rect(-0.25, 0.0, 1.50, 1.0), 128u32, 128u32, 192u32, 128u32),
+            ("right_only", EditFrame::rect(0.0, 0.0, 1.50, 1.0), 128, 128, 192, 128),
+            ("left_only", EditFrame::rect(-0.50, 0.0, 1.50, 1.0), 128, 128, 192, 128),
+            ("zoom_4side", EditFrame::rect(-0.25, -0.25, 1.50, 1.50), 128, 128, 192, 192),
+            ("crop_plus_outpaint", EditFrame::rect(0.20, 0.0, 1.20, 1.0), 100, 100, 192, 160),
+        ];
+        for (name, ef, sw, sh, tw, th) in cases {
+            let mut refs = vec![
+                (sw, sh, vec![90u8; (sw * sh * 3) as usize]),
+                (64, 64, vec![200u8; 64 * 64 * 3]),
+            ];
+            let applied = apply_h3_edit_frame(
+                Some(ef),
+                &mut refs,
+                tw,
+                th,
+                vae_grid,
+                OutpaintFill::EdgeSmear,
+                false,
+            )
+            .unwrap();
+            assert!(applied.outpaint_mask.is_none(), "{name}: Workflow (2) must have no mask");
+            assert!(applied.overlap_tok_rect.is_none(), "{name}: Workflow (2) must have no latent lock");
+            let place = applied.unpadded_placement.expect("unpadded placement");
+            let resized = resize_unpadded_overlap_rgb8(&refs[0].2, refs[0].0, refs[0].1, &place).unwrap();
+            let (dw, dh) = place.dst_dims();
+            assert_eq!(resized.len(), (dw * dh * 3) as usize, "{name}");
+            let (ref0_lh, ref0_lw) = (dh / ratio, dw / ratio);
+            let (tgt_lh, tgt_lw) = (th / ratio, tw / ratio);
+            let (ro, co) = place.rope_offset_hw();
+            let ref_specs = vec![(ref0_lh, ref0_lw, Some((ro, co))), (4, 4, None)];
+            let layout = build_h3_image_packed_layout_with_compressed_refs(
+                &text_tags, &ref_specs, None, tgt_lh, tgt_lw,
+            )
+            .unwrap();
+            let (tok_h, tok_w) = ((ref0_lh / 2) as usize, (ref0_lw / 2) as usize);
+            let tgt_cols = (tgt_lw / 2) as usize;
+            for r in 0..tok_h {
+                for c in 0..tok_w {
+                    let ref_pos = layout.position_ids[text_tags.len() + r * tok_w + c];
+                    let tgt_pos = layout.position_ids
+                        [layout.output_indices.start + (ro as usize + r) * tgt_cols + (co as usize + c)];
+                    assert_eq!(
+                        (ref_pos[1].to_bits(), ref_pos[2].to_bits()),
+                        (tgt_pos[1].to_bits(), tgt_pos[2].to_bits()),
+                        "{name}: ref0 patch ({r},{c}) RoPE must match target ({},{}) bit-for-bit",
+                        ro as usize + r,
+                        co as usize + c
+                    );
+                }
+            }
+        }
+
+        // 2. Pure crop (`{x: 0.20, y: 0.05, w: 0.55, h: 0.65}`): inherits cropped aspect ratio when
+        //    `aspect_ratio` is unset, honors explicit `aspect_ratio` with zero stretch, and never
+        //    emits an outpaint mask or unpadded placement.
+        let pure_crop = EditFrame::rect(0.20, 0.05, 0.55, 0.65);
+        let req_auto = NormalizedMinimaxH3ImageRequest {
+            prompt: "portrait crop".into(),
+            width: 2048,
+            height: 2048,
+            explicit_dimensions: false,
+            megapixels: 4.0,
+            aspect_ratio: None,
+            references: vec![],
+            has_edit_target: true,
+            edit_frame: Some(pure_crop),
+            seed: 42,
+            num_images: 1,
+            output_format: ImageFormat::Webp,
+        };
+        let (cw, ch) = resolve_minimax_h3_image_target_canvas(&req_auto, Some((1000, 1600)), vae_grid).unwrap();
+        let expected_ar = pure_crop.output_aspect_ratio(1000, 1600);
+        assert!(
+            ((f64::from(cw) / f64::from(ch)) / expected_ar - 1.0).abs() < 0.03,
+            "pure crop must inherit cropped aspect {expected_ar:.4}, got {cw}x{ch}"
+        );
+        let mut req_explicit = req_auto;
+        req_explicit.aspect_ratio = Some("1:1".into());
+        assert_eq!(
+            resolve_minimax_h3_image_target_canvas(&req_explicit, Some((1000, 1600)), vae_grid).unwrap(),
+            (2048, 2048)
+        );
+        let mut crop_refs = vec![(100u32, 160u32, vec![55u8; 100 * 160 * 3])];
+        let applied_crop = apply_h3_edit_frame(
+            Some(pure_crop), &mut crop_refs, 128, 128, vae_grid, OutpaintFill::EdgeSmear, false,
+        )
+        .unwrap();
+        assert!(applied_crop.outpaint_mask.is_none());
+        assert!(applied_crop.overlap_tok_rect.is_none());
+        assert!(applied_crop.unpadded_placement.is_none());
+        assert_eq!((crop_refs[0].0, crop_refs[0].1), (128, 128));
     }
 }

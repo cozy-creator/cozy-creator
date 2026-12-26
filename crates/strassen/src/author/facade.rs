@@ -38,7 +38,7 @@ use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
 use crate::author::kv_cache::{KvCache, KvCacheNeeds, KvResidencyPolicy};
 use crate::author::llm::{
-    CachedPrefixEntry, Chat, DetokenizeOpts, Drafted, FastGraphInput, GenerateOptions, Generating,
+    CachedPrefixEntry, Chat, Drafted, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
     execute_encode_text, render_chat_template, start_generate,
 };
@@ -75,7 +75,7 @@ use crate::exec::kv_cache::{
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, SliceUndoRegion, StateSlotId,
 };
-use crate::exec::ulysses::UlyssesRankConfig;
+use crate::exec::ulysses::{UlyssesRankConfig, UlyssesRowShardPlan, scatter_rank_shards_f32};
 use crate::Memory;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
 use crate::yield_gate::StepYieldGate;
@@ -92,8 +92,8 @@ pub(crate) type SharedHost<'r> = Rc<RefCell<&'r mut (dyn RequestHost + 'r)>>;
 /// (`review-5400-author.md` S12).
 static NEXT_REQUEST_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// Resolved handle triple `(handle_id, backing_id, desc)` issued by a [`RequestHost`].
-pub type HandleRecord = (u64, u64, TensorDesc);
+/// Resolved handle triple `(handle_id, backing_id, desc)` issued by a `RequestHost`.
+pub(crate) type HandleRecord = (u64, u64, TensorDesc);
 
 /// Canonical deterministic seed type (`cr-434` §1).
 pub type Seed = u64;
@@ -1210,7 +1210,7 @@ pub enum SampleOutcome<'r, T> {
     },
 }
 
-/// Per-request / per-lane state swapped atomically in O(1) via [`RequestHost::swap_lane`]
+/// Per-request / per-lane state swapped atomically in O(1) via [`RequestPool::swap_lane`]
 /// when a cooperative worker interleaves concurrent requests on one [`SessionRequestHost`].
 pub struct LaneState {
     pub request_id: Option<u64>,
@@ -1328,40 +1328,21 @@ pub struct RoomBeside {
     pub in_ram: u64,
 }
 
-pub trait RequestHost {
+pub(crate) trait RequestHost {
     fn request_id(&self) -> u64;
     fn is_cancelled(&self) -> bool;
     fn cancel_token(&self) -> CancelToken;
     fn next_child_id(&mut self) -> u64;
-    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher> {
-        None
-    }
-    fn child_wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
-        None
-    }
-    fn wait_permit_error(&self) -> Option<AuthorError> {
-        self.child_wait_permit()
-            .as_deref()
-            .and_then(ChildWaitPermit::reacquire_error)
-    }
-    fn ensure_device_ready(&self) -> AuthorResult<()> {
-        if let Some(permit) = self.child_wait_permit() {
-            permit.ensure_device_ready()?;
-        }
-        Ok(())
-    }
-    fn default_weight_slot(&self) -> &str {
-        WeightSlot::DEFAULT
-    }
-    fn ulysses_rank(&self) -> UlyssesRankConfig {
-        UlyssesRankConfig::single()
-    }
+    fn child_dispatcher(&self) -> Option<&dyn ChildDispatcher>;
+    fn child_wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>>;
+    fn wait_permit_error(&self) -> Option<AuthorError>;
+    fn ensure_device_ready(&self) -> AuthorResult<()>;
+    fn default_weight_slot(&self) -> &str;
+    fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn weight_resolver(&self) -> &dyn WeightResolver;
     /// The room there is beside `graph` with all its weights on the card. If the card could have `wanted` bytes as well, models that nobody
     /// uses at the moment leave for them, once. Nothing runs. A host that knows no card has room for everything.
-    fn room_beside(&mut self, _graph: &OpGraph, _wanted: u64) -> AuthorResult<RoomBeside> {
-        Ok(RoomBeside { on_card: u64::MAX, now: u64::MAX, in_ram: u64::MAX })
-    }
+    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -1370,217 +1351,131 @@ pub trait RequestHost {
     /// Wait for previously enqueued device compute work (such as an async CUDA Graph replay)
     /// to complete before releasing per-step ephemerals, committing state, or emitting
     /// `on_progress`. No-op on CPU hosts.
-    fn sync_compute(&mut self) -> AuthorResult<()> {
-        Ok(())
-    }
-    fn is_cuda_host(&self) -> bool {
-        false
-    }
-    fn supports_device_argmax(&self) -> bool {
-        false
-    }
+    fn sync_compute(&mut self) -> AuthorResult<()>;
+    fn is_cuda_host(&self) -> bool;
+    fn supports_device_argmax(&self) -> bool;
     /// Whether nobody else holds the handle's tensor, or [`Self::write_behind`] let its chat write there.
-    fn is_handle_own(&self, _handle_id: u64) -> bool {
-        false
-    }
+    fn is_handle_own(&self, handle_id: u64) -> bool;
     /// Asks to write the rows of the tokens from `from` on where they are, though saved chats have those before. Not if they
     /// have left the card: they're copied there instead.
-    fn write_behind(&mut self, _handle_id: u64, _from: usize) {}
+    fn write_behind(&mut self, handle_id: u64, from: usize);
     /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
-    fn is_only_handle(&self, _handle_id: u64) -> bool {
-        false
-    }
-    fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
-        false
-    }
+    fn is_only_handle(&self, handle_id: u64) -> bool;
+    fn is_handle_cuda_resident(&self, handle_id: u64) -> bool;
     /// What a round of drafts costs in undrafted steps, with a draft head's room beside the last step's weights and state,
     /// if it's `on_card` while nothing is copied. `None` if that can't pay.
-    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
-        Some(on_card)
-    }
+    fn drafting_cost(&self, on_card: f64) -> Option<f64>;
     /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
-    fn may_have_room_now(&self) -> bool {
-        true
-    }
+    fn may_have_room_now(&self) -> bool;
     /// Whether the state of all running chats stayed on the device beside the last step of a language model.
-    fn running_chats_fit(&self) -> bool {
-        true
-    }
+    fn running_chats_fit(&self) -> bool;
     /// What one model and its conversation could have of the card at most, whatever holds it now.
     /// `None`: this host has none.
-    fn model_ceiling_bytes(&self) -> Option<u64> {
-        None
-    }
+    fn model_ceiling_bytes(&self) -> Option<u64>;
     /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
     /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
     /// time as it can run with.
-    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
-        Ok((0, 0))
-    }
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)>;
     /// How many tokens a conversation can have here, by the model that reads it: worked out once.
-    #[allow(private_interfaces)]
-    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
-        None
-    }
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>>;
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
-    fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
-        false
-    }
+    fn is_handle_host_spilled(&self, handle_id: u64) -> bool;
     /// Brings values back that had to leave the device, if there's room for all of these beside a language model's step.
     /// Each gets addresses for so many bytes.
-    fn bring_back(&mut self, _state: &[(u64, u64)]) -> AuthorResult<()> {
-        Ok(())
-    }
+    fn bring_back(&mut self, state: &[(u64, u64)]) -> AuthorResult<()>;
     /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them.
-    fn leave_last(&mut self, _state: &[u64]) {}
+    fn leave_last(&mut self, state: &[u64]);
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
-    #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
-        _graph: &OpGraph,
-        _inputs: &[FastGraphInput<'_>],
-        _first_to_host: bool,
-        _allow_graph_capture: bool,
-        _next: Option<usize>,
-        _drafted: Drafted<'_>,
-    ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::run_lm_graph".into(),
-            detail: "language models are not supported on this RequestHost".into(),
-        })
-    }
+        graph: &OpGraph,
+        inputs: &[FastGraphInput<'_>],
+        first_to_host: bool,
+        allow_graph_capture: bool,
+        next: Option<usize>,
+        drafted: Drafted<'_>,
+    ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)>;
     /// Explicit authority / project scope isolating cross-request reusable KV prefixes.
-    fn authority_scope(&self) -> Option<&str> {
-        None
-    }
+    fn authority_scope(&self) -> Option<&str>;
     /// Current logical output item index (`0` for single output, `0..N` for prompt batches).
-    fn active_stream_item(&self) -> usize {
-        0
-    }
-    fn set_active_stream_item(&mut self, _item: usize) {}
+    fn active_stream_item(&self) -> usize;
+    fn set_active_stream_item(&mut self, item: usize);
     /// Atomically swap all per-lane state (`request_id`, `cancel_token`, `authority_scope`,
     /// `active_stream_item`, `artifacts`, `text_delta_tx`, `output_meta`, per-lane slot-config
     /// and host-resource overrides, and `llm_stats`) in O(1) without cloning.
     fn swap_lane(&mut self, lane: &mut LaneState);
-    fn forget_llm_prefix_scope(&mut self, _project: &str) -> usize {
-        0
-    }
+    fn forget_llm_prefix_scope(&mut self, project: &str) -> usize;
     /// Snapshot `(pinned_bytes_uploaded_total, pinned_weights_evicted_total, resident_pinned_bytes,
     /// cuda_graph_captures, cuda_graph_replays)` from the underlying execution backend.
-    fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
-        (0, 0, 0, 0, 0)
-    }
+    fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64);
     /// Which mixtures of the language model in `slot` keep only some experts on the card, and how many; `None` for all.
-    fn expert_slots(&self, _slot: &str) -> Option<SlotLayers> {
-        None
-    }
+    fn expert_slots(&self, slot: &str) -> Option<SlotLayers>;
     /// What the expert slots were chosen for.
-    #[allow(private_interfaces)]
-    fn expert_fit(&self, _step: GraphFingerprint) -> ExpertFitted {
-        ExpertFitted { step: true, due: false, draft_head: true }
-    }
+    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted;
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
     /// fit beside them. True if they changed.
-    fn fit_experts(&mut self, _steps: &[(&OpGraph, bool)], _more: u64) -> AuthorResult<bool> {
-        Ok(false)
-    }
+    fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool>;
     /// Fewer expert slots, if a step failed with `err` for want of memory. False if there can't be fewer.
-    fn fewer_expert_slots(&mut self, _err: &AuthorError) -> bool {
-        false
-    }
-    #[allow(private_interfaces)]
+    fn fewer_expert_slots(&mut self, err: &AuthorError) -> bool;
     fn lookup_recorded_lm_graph(
         &self,
-        _key: &crate::author::llm::LmBucketKey,
-    ) -> Option<Arc<crate::author::llm::RecordedLmGraph>> {
-        None
-    }
-    #[allow(private_interfaces)]
+        key: &crate::author::llm::LmBucketKey,
+    ) -> Option<Arc<crate::author::llm::RecordedLmGraph>>;
     fn insert_recorded_lm_graph(
         &mut self,
-        _key: crate::author::llm::LmBucketKey,
-        _graph: Arc<crate::author::llm::RecordedLmGraph>,
-    ) {
-    }
+        key: crate::author::llm::LmBucketKey,
+        graph: Arc<crate::author::llm::RecordedLmGraph>,
+    );
     /// Zero-allocation warm CUDA Graph single-token decode fast path (`cr-445`), for steps that write
     /// every kept value in place.
     fn try_replay_warm_decode_graph(
         &mut self,
-        _fingerprint: GraphFingerprint,
-        _host_inputs: &[&[u8]],
-        _direct_handles: &[u64],
-    ) -> AuthorResult<Option<Vec<u8>>> {
-        Ok(None)
-    }
+        fingerprint: GraphFingerprint,
+        host_inputs: &[&[u8]],
+        direct_handles: &[u64],
+    ) -> AuthorResult<Option<Vec<u8>>>;
     /// Live streaming delta hook invoked immediately as each committed [`TextDelta`] is produced.
-    fn emit_text_delta(&mut self, _delta: &TextDelta) {}
+    fn emit_text_delta(&mut self, delta: &TextDelta);
     /// Returns `true` when a stateful host-supplied logit filter (e.g. `llguidance` JSON-Schema
     /// grammar) is installed, forcing lockstep full-vocab host logits rather than speculative
     /// verification or on-device greedy argmax.
-    fn has_logit_filter(&self) -> bool {
-        false
-    }
+    fn has_logit_filter(&self) -> bool;
     /// Optional host-supplied logit mask (e.g. token-level `llguidance` JSON-Schema grammar).
-    fn apply_logit_filter(&mut self, _logits: &mut [f32]) -> AuthorResult<()> {
-        Ok(())
-    }
+    fn apply_logit_filter(&mut self, logits: &mut [f32]) -> AuthorResult<()>;
     /// Advance optional host-supplied logit filter state after a token is committed.
-    fn on_token_committed(&mut self, _token_id: u32) -> AuthorResult<()> {
-        Ok(())
-    }
+    fn on_token_committed(&mut self, token_id: u32) -> AuthorResult<()>;
     /// Optional host fault-injection hook for proving atomic speculative rollback before
-    /// publication/callbacks (`cr-445` / Codex P4.3). Default: no-op.
-    fn maybe_inject_speculative_repair_fault(&mut self, _stage: &str) -> AuthorResult<()> {
-        Ok(())
-    }
+    /// publication/callbacks (`cr-445` / Codex P4.3).
+    fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()>;
     /// Optional host telemetry recording draft proposals and first-proposal logits for direct
     /// shifted-target oracle verification (`cr-445` / Codex P4.4).
     fn record_draft_proposal(
         &mut self,
-        _round: usize,
-        _proposals: &[u32],
-        _first_logits: Option<Vec<f32>>,
-    ) {
-    }
+        round: usize,
+        proposals: &[u32],
+        first_logits: Option<Vec<f32>>,
+    );
     /// Whether the host requested capturing draft proposal logits (used by oracle parity tests).
-    fn should_capture_draft_proposals(&self) -> bool {
-        false
-    }
+    fn should_capture_draft_proposals(&self) -> bool;
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord>;
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor>;
     fn release_handle(&mut self, handle_id: u64);
     fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord>;
-    fn create_zeros(&mut self, desc: TensorDesc) -> AuthorResult<HandleRecord> {
-        let byte_len =
-            usize::try_from(desc.byte_len()?).map_err(|_| AuthorError::InvalidShape {
-                op: "create_zeros".into(),
-                detail: "byte length overflows usize".into(),
-            })?;
-        let host = HostTensor::from_raw(desc, vec![0u8; byte_len])?;
-        self.import_host_tensor(host)
-    }
+    fn create_zeros(&mut self, desc: TensorDesc) -> AuthorResult<HandleRecord>;
     /// Zeros that [`Self::grow_handle`] can make `reserve` bytes long.
-    fn create_zeros_to_grow(&mut self, desc: TensorDesc, _reserve: u64) -> AuthorResult<HandleRecord> {
-        self.create_zeros(desc)
-    }
+    fn create_zeros_to_grow(&mut self, desc: TensorDesc, reserve: u64) -> AuthorResult<HandleRecord>;
     /// `handle_id`'s tensor with more rows along `axis`, zeros, and nothing copied. That handle is
     /// gone then. `None` if it has to be a new tensor.
     fn grow_handle(
         &mut self,
-        _handle_id: u64,
-        _desc: &TensorDesc,
-        _axis: usize,
-    ) -> AuthorResult<Option<HandleRecord>> {
-        Ok(None)
-    }
+        handle_id: u64,
+        desc: &TensorDesc,
+        axis: usize,
+    ) -> AuthorResult<Option<HandleRecord>>;
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord>;
-    fn create_scalar_i64(&mut self, value: i64) -> AuthorResult<HandleRecord> {
-        let desc = TensorDesc::contiguous(Vec::new(), DType::I64);
-        let host = HostTensor::from_raw(desc, value.to_le_bytes().to_vec())?;
-        self.import_host_tensor(host)
-    }
+    fn create_scalar_i64(&mut self, value: i64) -> AuthorResult<HandleRecord>;
     fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)>;
     fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64>;
     fn commit_state(
@@ -1593,417 +1488,147 @@ pub trait RequestHost {
         &mut self,
         updates: &[(u64, u64, u64)],
         optional_output: Option<u64>,
-    ) -> AuthorResult<Vec<u64>> {
-        let _ = optional_output;
-        let mut versions = Vec::with_capacity(updates.len());
-        for &(state_id, expected_version, next_handle) in updates {
-            versions.push(self.commit_state(state_id, expected_version, next_handle)?);
-        }
-        Ok(versions)
-    }
+    ) -> AuthorResult<Vec<u64>>;
     fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]);
-    fn abort_state_group(&mut self, state_ids: &[u64], tentative_handles: &[u64]) {
-        if let Some((&first, _)) = state_ids.split_first() {
-            self.abort_state(first, tentative_handles);
-        } else {
-            for &hid in tentative_handles {
-                self.release_handle(hid);
-            }
-        }
-    }
-    fn drop_state(&mut self, _state_id: u64) {}
+    fn abort_state_group(&mut self, state_ids: &[u64], tentative_handles: &[u64]);
+    fn drop_state(&mut self, state_id: u64);
     fn in_place_write_slice(
         &mut self,
-        _state_id: u64,
-        _expected_version: u64,
-        _update_handle: u64,
-        _axis_starts: &[usize],
-    ) -> AuthorResult<Option<SliceUndoRegion>> {
-        Ok(None)
-    }
-    fn restore_undo_region(&mut self, _undo: SliceUndoRegion) -> AuthorResult<()> {
-        Ok(())
-    }
+        state_id: u64,
+        expected_version: u64,
+        update_handle: u64,
+        axis_starts: &[usize],
+    ) -> AuthorResult<Option<SliceUndoRegion>>;
+    fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()>;
     fn write_slice_unpublished(
         &mut self,
-        _dst_handle: u64,
-        _src_handle: u64,
-        _axis_starts: &[usize],
-        _max_unaliased_refs: usize,
-    ) -> AuthorResult<()> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::write_slice_unpublished".into(),
-            detail: "unpublished slice write not implemented on this RequestHost".into(),
-        })
-    }
+        dst_handle: u64,
+        src_handle: u64,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> AuthorResult<()>;
     fn copy_device_bytes(
         &mut self,
-        _dst_handle: u64,
-        _dst_offset: usize,
-        _src_handle: u64,
-        _src_offset: usize,
-        _len_bytes: usize,
-    ) -> AuthorResult<()> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::copy_device_bytes".into(),
-            detail: "device byte copy not implemented on this RequestHost".into(),
-        })
-    }
-    fn reclaim_dropped_handles(&mut self) {}
-    fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
-        Arc::new(Mutex::new(Vec::new()))
-    }
-    fn state_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
-        Arc::new(Mutex::new(Vec::new()))
-    }
-    fn kv_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
-        Arc::new(Mutex::new(Vec::new()))
-    }
-    fn create_kv_cache(&mut self, _cfg: KvCacheConfig) -> AuthorResult<u64> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::create_kv_cache".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
+        dst_handle: u64,
+        dst_offset: usize,
+        src_handle: u64,
+        src_offset: usize,
+        len_bytes: usize,
+    ) -> AuthorResult<()>;
+    fn reclaim_dropped_handles(&mut self);
+    fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>>;
+    fn state_drop_queue(&self) -> Arc<Mutex<Vec<u64>>>;
+    fn kv_drop_queue(&self) -> Arc<Mutex<Vec<u64>>>;
+    fn create_kv_cache(&mut self, cfg: KvCacheConfig) -> AuthorResult<u64>;
     fn kv_cache_write_layer(
         &mut self,
-        _cache_id: u64,
-        _layer: usize,
-        _k_handle: u64,
-        _v_handle: u64,
-    ) -> AuthorResult<KvTier> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_write_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
+        cache_id: u64,
+        layer: usize,
+        k_handle: u64,
+        v_handle: u64,
+    ) -> AuthorResult<KvTier>;
     fn kv_cache_append_layer(
         &mut self,
-        _cache_id: u64,
-        _layer: usize,
-        _k_handle: u64,
-        _v_handle: u64,
-        _seq_axis: usize,
-    ) -> AuthorResult<KvTier> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_append_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
-    fn kv_cache_prefetch_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_prefetch_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
+        cache_id: u64,
+        layer: usize,
+        k_handle: u64,
+        v_handle: u64,
+        seq_axis: usize,
+    ) -> AuthorResult<KvTier>;
+    fn kv_cache_prefetch_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()>;
     fn kv_cache_read_layer(
         &mut self,
-        _cache_id: u64,
-        _layer: usize,
-    ) -> AuthorResult<(HandleRecord, HandleRecord)> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_read_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
-    fn kv_cache_clear_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_clear_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
-    fn kv_cache_clear(&mut self, _cache_id: u64) -> AuthorResult<()> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_clear".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
+        cache_id: u64,
+        layer: usize,
+    ) -> AuthorResult<(HandleRecord, HandleRecord)>;
+    fn kv_cache_clear_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()>;
+    fn kv_cache_clear(&mut self, cache_id: u64) -> AuthorResult<()>;
     fn kv_cache_layer_info(
         &self,
-        _cache_id: u64,
-        _layer: usize,
-    ) -> AuthorResult<Option<KvLayerInfo>> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_layer_info".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
-    fn kv_cache_stats(&self, _cache_id: u64) -> AuthorResult<KvCacheStats> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::kv_cache_stats".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
-        })
-    }
-    fn destroy_kv_cache(&mut self, _cache_id: u64) {}
-
-    #[doc(hidden)]
-    fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
-        (0, 0, [0u8; 32])
-    }
-
-    #[doc(hidden)]
+        cache_id: u64,
+        layer: usize,
+    ) -> AuthorResult<Option<KvLayerInfo>>;
+    fn kv_cache_stats(&self, cache_id: u64) -> AuthorResult<KvCacheStats>;
+    fn destroy_kv_cache(&mut self, cache_id: u64);
+    fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]);
     fn lookup_reusable_handles(
         &mut self,
-        _key: &ReusableResultKey,
-    ) -> AuthorResult<Option<Vec<HandleRecord>>> {
-        Ok(None)
-    }
-
-    #[doc(hidden)]
-    fn reusable_commit_queue(&self) -> Option<Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>> {
-        None
-    }
-
-    #[doc(hidden)]
-    fn flush_reusable_commits(&mut self) {}
-
+        key: &ReusableResultKey,
+    ) -> AuthorResult<Option<Vec<HandleRecord>>>;
+    fn reusable_commit_queue(&self) -> Option<Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>>;
+    fn flush_reusable_commits(&mut self);
     fn encode_text_role(
         &mut self,
         role: &str,
-        _spec: &TextEncode<'_>,
-    ) -> AuthorResult<EncodedHostOutput> {
-        Err(AuthorError::UnknownSlot {
-            slot: role.to_owned(),
-        })
-    }
-
+        spec: &TextEncode<'_>,
+    ) -> AuthorResult<EncodedHostOutput>;
     fn encode_texts_role(
         &mut self,
         role: &str,
         specs: &[TextEncode<'_>],
-    ) -> AuthorResult<Vec<EncodedHostOutput>> {
-        specs
-            .iter()
-            .map(|spec| self.encode_text_role(role, spec))
-            .collect()
-    }
-
-    fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value> {
-        Err(AuthorError::UnknownSlot {
-            slot: role.to_owned(),
-        })
-    }
-
-    fn slot_configs_map(&self) -> Option<Cow<'_, BTreeMap<String, serde_json::Value>>> {
-        None
-    }
-
-    fn has_text_encoder_role(&self, _role: &str) -> bool {
-        false
-    }
-
-    fn weights_revision(&self) -> (u64, u64) {
-        (0, 0)
-    }
-
-    #[allow(private_interfaces)]
+    ) -> AuthorResult<Vec<EncodedHostOutput>>;
+    fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value>;
+    fn slot_configs_map(&self) -> Option<Cow<'_, BTreeMap<String, serde_json::Value>>>;
+    fn has_text_encoder_role(&self, role: &str) -> bool;
+    fn weights_revision(&self) -> (u64, u64);
     fn llm_prefix_lookup(
         &mut self,
-        _query: &LlmPrefixQuery,
-    ) -> AuthorResult<Option<(usize, ModelState<HandleRecord>)>> {
-        Ok(None)
-    }
-
-    #[allow(private_interfaces)]
+        query: &LlmPrefixQuery,
+    ) -> AuthorResult<Option<(usize, ModelState<HandleRecord>)>>;
     fn llm_prefix_store(
         &mut self,
-        _prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
-    ) -> AuthorResult<()> {
-        Ok(())
-    }
-
-    #[allow(private_interfaces)]
-    fn record_llm_stat(&mut self, _event: LlmStatEvent) {}
-
-    fn should_capture_prefill_logits(&self) -> bool {
-        false
-    }
-
-    fn record_prefill_logits(&mut self, _logits: Vec<f32>) {}
-
-    fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
-        Err(AuthorError::UnknownSlot {
-            slot: role.to_owned(),
-        })
-    }
-
-    fn has_role(&self, _role: &str) -> bool {
-        false
-    }
-
-    fn role_adapter_names(&self, role: &str) -> AuthorResult<Vec<String>> {
-        Err(AuthorError::UnknownSlot {
-            slot: role.to_owned(),
-        })
-    }
-
-    fn artifact_store(&self) -> AuthorResult<Arc<Mutex<ArtifactStore>>> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::artifact_store".into(),
-            detail: "host has no ArtifactStore bound".into(),
-        })
-    }
-
-    fn on_stage(&mut self, _stage: &str) {}
-
-    fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
-
+        prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
+    ) -> AuthorResult<()>;
+    fn record_llm_stat(&mut self, event: LlmStatEvent);
+    fn should_capture_prefill_logits(&self) -> bool;
+    fn record_prefill_logits(&mut self, logits: Vec<f32>);
+    fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer>;
+    fn has_role(&self, role: &str) -> bool;
+    fn role_adapter_names(&self, role: &str) -> AuthorResult<Vec<String>>;
+    fn artifact_store(&self) -> AuthorResult<Arc<Mutex<ArtifactStore>>>;
+    fn on_stage(&mut self, stage: &str);
+    fn on_progress(&mut self, step: usize, total: usize, message: &str);
     /// A step of a loop that can pause after it: the only steps a machine's scheduler counts, so the loop says it, not its author.
-    fn on_step(&mut self, step: usize, total: usize, message: &str) {
-        self.on_progress(step, total, message);
-    }
-
+    fn on_step(&mut self, step: usize, total: usize, message: &str);
     /// See [`Request::count`].
-    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
-
-    fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
-        Ok(false)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        None
-    }
-
+    fn on_count(&mut self, done: usize, total: usize, unit: &str);
+    fn maybe_yield_step(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool>;
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>>;
     /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
-    fn resume_checkpoint(&self) -> Option<Arc<[u8]>> {
-        None
-    }
-
+    fn resume_checkpoint(&self) -> Option<Arc<[u8]>>;
     /// Lock-free check whether a clean step-boundary pause was requested (`cr-497`).
-    fn is_clean_yield_requested(&self) -> bool {
-        self.yield_gate()
-            .is_some_and(|gate| gate.is_clean_yield_requested())
-    }
-
-    fn preview_available(&self) -> bool {
-        false
-    }
-
-    fn emit_preview(&mut self, _artifact: &dyn Artifact) -> AuthorResult<()> {
-        Err(AuthorError::Unsupported {
-            op: "Request::preview".into(),
-            detail: "preview is not available on this host".into(),
-        })
-    }
-
-    fn tap_enabled(&self) -> bool {
-        false
-    }
-
-    fn emit_tap(&mut self, _name: &str, _tensor: &HostTensor) -> AuthorResult<()> {
-        Ok(())
-    }
-
-    fn dense_attention(&self) -> DenseAttention {
-        DenseAttention::default()
-    }
-
-    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
-        crate::adapter::InferenceProfile::Quality
-    }
-
-    fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
-
-    fn push_warning(&mut self, _warning: serde_json::Value) {}
-
+    fn is_clean_yield_requested(&self) -> bool;
+    fn preview_available(&self) -> bool;
+    fn emit_preview(&mut self, artifact: &dyn Artifact) -> AuthorResult<()>;
+    fn tap_enabled(&self) -> bool;
+    fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()>;
+    fn dense_attention(&self) -> DenseAttention;
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile;
+    fn set_output_meta(&mut self, key: &str, value: serde_json::Value);
+    fn push_warning(&mut self, warning: serde_json::Value);
     fn record_encoded_video_meta(
         &mut self,
-        _video_meta: BTreeMap<String, serde_json::Value>,
-        _output_meta: BTreeMap<String, serde_json::Value>,
-        _model_override: Option<String>,
-        _sidecars: Vec<SidecarArtifactSpec>,
-    ) {
-    }
-
-    fn emit_tap_f32(&mut self, name: &str, _step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
-        if let Ok(ht) = HostTensor::from_f32(values, shape) {
-            let _ = self.emit_tap(name, &ht);
-        }
-    }
-
+        video_meta: BTreeMap<String, serde_json::Value>,
+        output_meta: BTreeMap<String, serde_json::Value>,
+        model_override: Option<String>,
+        sidecars: Vec<SidecarArtifactSpec>,
+    );
+    fn emit_tap_f32(&mut self, name: &str, step: Option<usize>, shape: Vec<usize>, values: &[f32]);
     fn resolve_attention_policy(
         &self,
         query: AttentionPolicyRequest,
-    ) -> AuthorResult<crate::adapter::AttentionPolicy> {
-        let arch = crate::SmArch::Sm120;
-        let profile = crate::adapter::InferenceProfile::Quality;
-        let (base, explicit) = match query {
-            AttentionPolicyRequest::Workload {
-                workload,
-                quant_lane,
-                override_backend,
-            } => (
-                crate::adapter::AttentionPolicy::from_table_for_lane(
-                    workload, profile, arch, quant_lane,
-                ),
-                override_backend,
-            ),
-            AttentionPolicyRequest::Sparse {
-                schedule,
-                override_backend,
-            } => (
-                crate::adapter::AttentionPolicy::from_sparse_schedule(
-                    schedule(profile),
-                    profile,
-                    arch,
-                ),
-                override_backend,
-            ),
-        };
-        match explicit {
-            Some(b) => base
-                .with_validated_backend(b, arch)
-                .map_err(AuthorError::Strassen),
-            None => Ok(base),
-        }
-    }
-
-    fn memory_phase(&mut self, _phase: MemoryPhase) -> MemorySnapshot {
-        MemorySnapshot {
-            vram_budget_bytes: 0,
-            free_vram_bytes: 0,
-            ffn_row_stripes: 1,
-        }
-    }
-
-    fn work_dir(&self) -> Option<PathBuf> {
-        None
-    }
-
-    fn host_resource_any(&self, _key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
-        None
-    }
-
-    fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
-        Ok(rank0_payload.unwrap_or(&[]).to_vec())
-    }
-
+    ) -> AuthorResult<crate::adapter::AttentionPolicy>;
+    fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot;
+    fn work_dir(&self) -> Option<PathBuf>;
+    fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>>;
+    fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>>;
     fn ulysses_gather_bytes_ragged(
         &mut self,
         local_payload: &[u8],
-        _rank_byte_counts: &[usize],
-    ) -> AuthorResult<Option<Vec<u8>>> {
-        Ok(Some(local_payload.to_vec()))
-    }
-
-    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
-        Err(AuthorError::InvalidOp {
-            op: "Distributed::send_bytes".into(),
-            detail: format!(
-                "point-to-point send to rank {dst_rank} ({} bytes) requires a distributed host",
-                payload.len()
-            ),
-        })
-    }
-
-    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
-        Err(AuthorError::InvalidOp {
-            op: "Distributed::recv_bytes".into(),
-            detail: format!(
-                "point-to-point recv from rank {src_rank} ({byte_len} bytes) requires a distributed host"
-            ),
-        })
-    }
+        rank_byte_counts: &[usize],
+    ) -> AuthorResult<Option<Vec<u8>>>;
+    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()>;
+    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>>;
 }
 
 /// Host-supplied lifetime-branded request capability (`cr-434` §4, `API-REVISION.md` A4–A19).
@@ -2020,9 +1645,7 @@ pub struct Request<'r> {
     _brand: Brand<'r>,
 }
 
-/// Canonical higher-ranked host constructor binding a [`RequestHost`] to a fresh generative
-/// [`Request<'r>`] brand (`review-5400-author.md` S12 — NEVER exported in `strassen::prelude`).
-/// Cooperative single-worker request pool sharing ONE [`RequestHost`] (`AuthorSession`,
+/// Cooperative single-worker request pool sharing ONE [`SessionRequestHost`] (`AuthorSession`,
 /// pinned weight table, shared VRAM budget, and `LlmPrefixCache`) across multiple concurrently
 /// polled [`Request<'r>`] entrypoint tasks with ZERO `unsafe` and ZERO request-wide mutex.
 pub struct RequestPool<'r> {
@@ -2049,20 +1672,40 @@ impl<'r> RequestPool<'r> {
         }
     }
 
-    /// Borrow the underlying worker [`RequestHost`] mutably between task polls (for swapping
-    /// per-lane cancellation, authority scope, streaming channels, or reclaiming dropped tensors).
-    pub fn with_host_mut<T>(&self, f: impl FnOnce(&mut (dyn RequestHost + 'r)) -> T) -> T {
-        let mut h = self.host.borrow_mut();
-        f(&mut **h)
+    /// Atomically swap all per-lane state with the shared host in O(1) without cloning.
+    pub fn swap_lane(&self, lane: &mut LaneState) {
+        self.host.borrow_mut().swap_lane(lane);
+    }
+
+    /// Snapshot `(pinned_bytes_uploaded_total, pinned_weights_evicted_total,
+    /// resident_pinned_bytes, cuda_graph_captures, cuda_graph_replays)` from the host backend.
+    pub fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
+        self.host.borrow().backend_residency_counters()
+    }
+
+    /// Whether the state of all running chats stayed on the device beside the last LM step.
+    pub fn running_chats_fit(&self) -> bool {
+        self.host.borrow().running_chats_fit()
+    }
+
+    /// Evict cached reusable LLM prefixes (and matching queued commits) scoped to `project`.
+    pub fn forget_llm_prefix_scope(&self, project: &str) -> usize {
+        self.host.borrow_mut().forget_llm_prefix_scope(project)
+    }
+
+    /// Drain queued dropped tensors, states, and KV caches after flushing pending reusable commits.
+    pub fn reclaim_dropped_handles(&self) {
+        self.host.borrow_mut().reclaim_dropped_handles();
     }
 }
 
-/// Run a cooperative worker-driven multi-request loop sharing ONE [`RequestHost`] across
+/// Run a cooperative worker-driven multi-request loop sharing ONE [`SessionRequestHost`] across
 /// concurrently interleaved [`Request<'r>`] tasks (`DESIGN.md` / `LLM-REVIEW.md`).
-pub fn with_request_pool<'h, R, F>(host: &'h mut (dyn RequestHost + 'h), f: F) -> R
+pub fn with_request_pool<'h, 'a, R, F>(host: &'h mut SessionRequestHost<'a>, f: F) -> R
 where
     F: for<'r> FnOnce(&RequestPool<'r>) -> R,
 {
+    let host: &'h mut (dyn RequestHost + 'h) = host;
     let pool = RequestPool {
         host: Rc::new(RefCell::new(host)),
     };
@@ -2071,10 +1714,13 @@ where
     out
 }
 
-pub fn with_request<'h, R, F>(host: &'h mut (dyn RequestHost + 'h), f: F) -> R
+/// Canonical higher-ranked host constructor binding a [`SessionRequestHost`] to a fresh generative
+/// [`Request<'r>`] brand (`review-5400-author.md` S12 — NEVER exported in `strassen::prelude`).
+pub fn with_request<'h, 'a, R, F>(host: &'h mut SessionRequestHost<'a>, f: F) -> R
 where
     F: for<'r> FnOnce(&mut Request<'r>) -> R,
 {
+    let host: &'h mut (dyn RequestHost + 'h) = host;
     let request_id = host.request_id();
     let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
     let drop_queue = host.drop_queue();
@@ -2367,6 +2013,162 @@ impl<'r> Distributed<'_, 'r> {
         self.0.host.borrow_mut().ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
     }
 
+    /// Gather ragged per-rank `f32` row shards planned by [`UlyssesRowShardPlan`] onto rank 0.
+    ///
+    /// - Validates plan geometry, checked byte products, and local shard length on every rank and
+    ///   confirms cross-rank agreement before advancing to the payload gather collective so a
+    ///   single-rank validation failure never deadlocks peer ranks.
+    /// - Empty ranks (`plan.local_row_count == 0`) must supply an empty `local_rows` slice and
+    ///   transmit `0` bytes.
+    /// - Single-GPU (`world_size <= 1`): zero collectives (`Ok(Some(full_rows))`).
+    /// - Distributed (`world_size > 1`): `Ok(Some(full_rows))` on rank 0, `Ok(None)` on followers.
+    pub fn gather_row_shards_f32(
+        &mut self,
+        plan: &UlyssesRowShardPlan,
+        local_rows: &[f32],
+        total_rows: usize,
+        cols: usize,
+    ) -> AuthorResult<Option<Vec<f32>>> {
+        self.0.check_cancelled()?;
+        let rank_cfg = self.rank();
+        let local_validated: AuthorResult<(Vec<usize>, usize)> = (|| {
+            if plan.rank_cfg != rank_cfg {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!(
+                        "plan rank_cfg {:?} disagrees with active distributed rank {:?}",
+                        plan.rank_cfg, rank_cfg
+                    ),
+                ));
+            }
+            let (rank_byte_counts, expected_total_bytes) =
+                plan.checked_rank_byte_counts(total_rows, cols)?;
+            let expected_local_elems = plan.local_row_count.checked_mul(cols).ok_or_else(|| {
+                AuthorError::Plan(crate::exec::kernels::PlanError::ArithmeticOverflow {
+                    context: "gather_row_shards_f32 local_row_count * cols".into(),
+                })
+            })?;
+            if local_rows.len() != expected_local_elems {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!(
+                        "rank {} local shard len {} != expected {} ({} rows * {} cols)",
+                        rank_cfg.rank,
+                        local_rows.len(),
+                        expected_local_elems,
+                        plan.local_row_count,
+                        cols
+                    ),
+                ));
+            }
+            Ok((rank_byte_counts, expected_total_bytes))
+        })();
+
+        if !rank_cfg.is_distributed() {
+            let _ = local_validated?;
+            if total_rows == 0 || plan.local_runs.as_slice() == [(0, total_rows)] {
+                return Ok(Some(local_rows.to_vec()));
+            }
+            let mut out = vec![0.0_f32; total_rows * cols];
+            let mut cursor = 0usize;
+            for &(start, len) in &plan.local_runs {
+                let n = len * cols;
+                out[start * cols..(start + len) * cols]
+                    .copy_from_slice(&local_rows[cursor..cursor + n]);
+                cursor += n;
+            }
+            return Ok(Some(out));
+        }
+
+        // All ranks confirm local validity and identical shard geometry before entering the
+        // ragged payload collective.
+        let mut preflight = [0u8; 33];
+        if let Ok((ref rank_byte_counts, expected_total_bytes)) = local_validated {
+            preflight[0] = 1;
+            let mut h = Sha256::new();
+            h.update(b"strassen.ulysses.row_shard_gather/1:");
+            h.update(&(plan.global_seq as u64).to_le_bytes());
+            h.update(&(total_rows as u64).to_le_bytes());
+            h.update(&(cols as u64).to_le_bytes());
+            h.update(&(expected_total_bytes as u64).to_le_bytes());
+            h.update(&(rank_byte_counts.len() as u64).to_le_bytes());
+            for &c in rank_byte_counts {
+                h.update(&(c as u64).to_le_bytes());
+            }
+            for runs in &plan.all_rank_runs {
+                h.update(&(runs.len() as u64).to_le_bytes());
+                for &(start, len) in runs {
+                    h.update(&(start as u64).to_le_bytes());
+                    h.update(&(len as u64).to_le_bytes());
+                }
+            }
+            preflight[1..].copy_from_slice(&h.finish());
+        }
+        let gathered_preflight =
+            self.gather_bytes_ragged(&preflight, &vec![preflight.len(); rank_cfg.world_size])?;
+        let agreed_byte = if rank_cfg.rank == 0 {
+            let raw = gathered_preflight.as_deref().ok_or_else(|| {
+                dist_err("gather_row_shards_f32", "rank 0 preflight gather returned None")
+            })?;
+            let expected_len = rank_cfg.world_size * preflight.len();
+            if raw.len() != expected_len {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!("preflight gathered {} B != expected {} B", raw.len(), expected_len),
+                ));
+            }
+            let first_digest = &raw[1..preflight.len()];
+            let all_ok_and_same = raw
+                .chunks_exact(preflight.len())
+                .all(|pkt| pkt[0] == 1 && &pkt[1..] == first_digest);
+            Some([u8::from(all_ok_and_same)])
+        } else {
+            None
+        };
+        let agreed = self.broadcast_bytes(agreed_byte.as_ref().map(|b| b.as_slice()))?;
+        if agreed.len() != 1 {
+            return Err(dist_err(
+                "gather_row_shards_f32",
+                format!("preflight agreement broadcast len {} != 1", agreed.len()),
+            ));
+        }
+        let (rank_byte_counts, expected_total_bytes) = match (local_validated, agreed[0] != 0) {
+            (Ok(v), true) => v,
+            (Err(local_err), _) => return Err(local_err),
+            (Ok(_), false) => {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    "peer rank failed row-shard validation or disagreed on shard plan before gather",
+                ));
+            }
+        };
+
+        let mut local_bytes = Vec::with_capacity(rank_byte_counts[rank_cfg.rank]);
+        for &f in local_rows {
+            local_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let gathered = self.gather_bytes_ragged(&local_bytes, &rank_byte_counts)?;
+        if rank_cfg.rank == 0 {
+            let raw = gathered.as_deref().ok_or_else(|| {
+                dist_err("gather_row_shards_f32", "rank 0 gather_bytes_ragged returned None")
+            })?;
+            if raw.len() != expected_total_bytes {
+                return Err(dist_err(
+                    "gather_row_shards_f32",
+                    format!(
+                        "rank 0 gathered {} B != expected {} B",
+                        raw.len(),
+                        expected_total_bytes
+                    ),
+                ));
+            }
+            let full = scatter_rank_shards_f32(raw, &plan.all_rank_runs, total_rows, cols)?;
+            Ok(Some(full))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Logical AND of a per-rank boolean capability/readiness flag across the gang.
     /// Single-GPU (`world_size <= 1`): returns `local_ready` with zero collectives.
     pub fn all_true(&mut self, local_ready: bool) -> AuthorResult<bool> {
@@ -2391,27 +2193,6 @@ impl<'r> Distributed<'_, 'r> {
             return Err(dist_err("all_true", format!("broadcast readiness len {} != 1", bcast.len())));
         }
         Ok(bcast[0] != 0)
-    }
-
-    /// Broadcast any `Serialize + DeserializeOwned` control/metadata struct from rank 0.
-    /// Single-GPU (`world_size <= 1`): returns `rank0_value` by move with zero serialization.
-    pub fn broadcast_json<T: Serialize + DeserializeOwned>(&mut self, rank0_value: Option<T>) -> AuthorResult<T> {
-        self.0.check_cancelled()?;
-        let rank_cfg = self.rank();
-        if !rank_cfg.is_distributed() {
-            return rank0_value.ok_or_else(|| dist_err("broadcast_json", "rank 0 must supply a value"));
-        }
-        if rank_cfg.rank == 0 {
-            let value = rank0_value.ok_or_else(|| dist_err("broadcast_json", "rank 0 must supply a value"))?;
-            let encoded = serde_json::to_vec(&value)
-                .map_err(|e| dist_err("broadcast_json", format!("serialize: {e}")))?;
-            let _ = self.broadcast_bytes(Some(&encoded))?;
-            Ok(value)
-        } else {
-            let raw = self.broadcast_bytes(None)?;
-            serde_json::from_slice(&raw)
-                .map_err(|e| dist_err("broadcast_json", format!("deserialize: {e}")))
-        }
     }
 
     /// Broadcast validated [`HostTensor`]s from rank 0 to all ranks in one collective packet.
@@ -3428,18 +3209,6 @@ impl<'r> Request<'r> {
             (h.slot_tokenizer(role)?, h.slot_config_json(role).ok())
         };
         render_chat_template(role, model, &tok, cfg.as_ref(), chat)
-    }
-
-    /// Detokenize token IDs with `role`'s bound tokenizer (`f0fb08ccc` §4).
-    pub fn detokenize(
-        &self,
-        role: &str,
-        ids: &[u32],
-        opts: &DetokenizeOpts,
-    ) -> AuthorResult<String> {
-        self.check_cancelled()?;
-        let tok = self.host.borrow().slot_tokenizer(role)?;
-        Ok(tok.decode(ids, opts.skip_special_tokens))
     }
 
     /// Open a request-scoped LLM KV [`Session<'r>`] bound to `role` (`f0fb08ccc` §4).
@@ -6127,7 +5896,51 @@ type PreviewSinkFn<'a> = Box<dyn FnMut(&dyn Artifact, &ArtifactStore) -> AuthorR
 type TextDeltaFn<'a> = Box<dyn FnMut(&TextDelta) + 'a>;
 type RelieveVramFn<'a> = Box<dyn FnMut(u64, bool) + 'a>;
 type ReleaseEphemeraFn<'a> = Box<dyn FnMut() + 'a>;
-type TapF32Fn<'a> = Box<dyn FnMut(&str, Option<usize>, Vec<usize>, &[f32]) + 'a>;
+#[cfg(any(test, feature = "test-hooks"))]
+type MemoryPhaseObserverFn<'a> = Box<dyn FnMut(MemoryPhase) + 'a>;
+
+/// Pluggable rank & host-byte collective transport attached to
+/// [`SessionRequestHost::with_ulysses_transport`] (defaults to the underlying
+/// `AuthorSession`'s `ProcessGroup` when unset).
+pub trait UlyssesTransport {
+    fn ulysses_rank(&self) -> UlyssesRankConfig;
+
+    fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>>;
+
+    fn ulysses_gather_bytes_ragged(
+        &mut self,
+        local_payload: &[u8],
+        rank_byte_counts: &[usize],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        if !self.ulysses_rank().is_distributed() {
+            return Ok(Some(local_payload.to_vec()));
+        }
+        let _ = rank_byte_counts;
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::gather_bytes_ragged".into(),
+            detail: "ragged gather is not implemented on this UlyssesTransport".into(),
+        })
+    }
+
+    fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::send_bytes".into(),
+            detail: format!(
+                "point-to-point send to rank {dst_rank} ({} bytes) requires a distributed transport",
+                payload.len()
+            ),
+        })
+    }
+
+    fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        Err(AuthorError::InvalidOp {
+            op: "Distributed::recv_bytes".into(),
+            detail: format!(
+                "point-to-point recv from rank {src_rank} ({byte_len} bytes) requires a distributed transport"
+            ),
+        })
+    }
+}
 
 /// Host-side per-step logit filter & state machine (e.g. `llguidance` constrained JSON Schema
 /// decoding) attached to [`SessionRequestHost::with_logit_filter`] without coupling `strassen`
@@ -6158,7 +5971,7 @@ struct StateBinding {
     desc: TensorDesc,
 }
 
-/// Host-side [`RequestHost`] backed directly by one worker-owned [`AuthorSession`],
+/// Host-side execution seam backed directly by one worker-owned [`AuthorSession`],
 /// [`crate::exec::DeviceTensorStore`] (`#5389`), [`ArtifactStore`] (`API-REVISION.md` A11),
 /// role-bound [`TextEncoderRole`]s (`A10`), and [`ChildDispatcher`] (`#5390`).
 pub struct SessionRequestHost<'a> {
@@ -6197,8 +6010,6 @@ pub struct SessionRequestHost<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     last_prefill_logits: Option<Vec<f32>>,
     #[cfg(any(test, feature = "test-hooks"))]
-    prefill_logits_history: Vec<Vec<f32>>,
-    #[cfg(any(test, feature = "test-hooks"))]
     capture_draft_proposals: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
@@ -6234,7 +6045,6 @@ pub struct SessionRequestHost<'a> {
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
-    tap_f32_cb: Option<TapF32Fn<'a>>,
     dense_attention: DenseAttention,
     inference_profile: crate::adapter::InferenceProfile,
     attention_backend: Option<crate::adapter::AttentionBackend>,
@@ -6242,6 +6052,9 @@ pub struct SessionRequestHost<'a> {
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
+    ulysses_transport: Option<Box<dyn UlyssesTransport + 'a>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    memory_phase_observer: Option<MemoryPhaseObserverFn<'a>>,
     _pg_invoke_guard: Option<crate::engine::ProcessGroupInvokeGuard>,
 }
 
@@ -6287,8 +6100,6 @@ impl<'a> SessionRequestHost<'a> {
             #[cfg(any(test, feature = "test-hooks"))]
             last_prefill_logits: None,
             #[cfg(any(test, feature = "test-hooks"))]
-            prefill_logits_history: Vec::new(),
-            #[cfg(any(test, feature = "test-hooks"))]
             capture_draft_proposals: false,
             #[cfg(any(test, feature = "test-hooks"))]
             draft_proposals_log: Vec::new(),
@@ -6324,7 +6135,6 @@ impl<'a> SessionRequestHost<'a> {
             text_delta_cb: None,
             logit_filter: None,
             tap_sink: None,
-            tap_f32_cb: None,
             dense_attention: DenseAttention::default(),
             inference_profile: crate::adapter::InferenceProfile::Quality,
             attention_backend: None,
@@ -6332,6 +6142,9 @@ impl<'a> SessionRequestHost<'a> {
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
+            ulysses_transport: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            memory_phase_observer: None,
             _pg_invoke_guard: pg_invoke_guard,
         }
     }
@@ -6419,57 +6232,12 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
-    /// Parse a HuggingFace `tokenizer.json` (plus optional `tokenizer_config.json` carrying chat
-    /// templates and explicit special token bindings) and bind it to `role`.
-    pub fn with_hf_tokenizer_json(
-        self,
-        role: impl Into<String>,
-        tokenizer_json: &[u8],
-        tokenizer_config_json: Option<&[u8]>,
-    ) -> AuthorResult<Self> {
-        let mut tok = Tokenizer::from_hf_tokenizer_json(tokenizer_json).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: "SessionRequestHost::with_hf_tokenizer_json".into(),
-                detail: e.to_string(),
-            }
-        })?;
-        if let Some(cfg_bytes) = tokenizer_config_json {
-            tok = tok
-                .with_hf_tokenizer_config_json(cfg_bytes)
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "SessionRequestHost::with_hf_tokenizer_json".into(),
-                    detail: e.to_string(),
-                })?;
-        }
-        Ok(self.with_tokenizer(role, tok))
-    }
-
-    /// Load a HuggingFace tokenizer directory (`tokenizer.json`, plus optional
-    /// `tokenizer_config.json` / `chat_template.jinja`) and bind it to `role`.
-    pub fn with_hf_tokenizer_dir(
-        self,
-        role: impl Into<String>,
-        dir: &std::path::Path,
-    ) -> AuthorResult<Self> {
-        let tok = Tokenizer::from_hf_dir(dir).map_err(|e| AuthorError::InvalidOp {
-            op: "SessionRequestHost::with_hf_tokenizer_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok(self.with_tokenizer(role, tok))
-    }
-
     /// Opt into capturing the F32 prefill next-token logits produced by `Request::generate` for
     /// offline parity/qualification dumps (disabled by default; `test-hooks` feature only).
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_capture_prefill_logits(mut self, capture: bool) -> Self {
         self.capture_prefill_logits = capture;
         self
-    }
-
-    /// Toggle prefill next-token logits capture on an existing host (`test-hooks` feature only).
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn set_capture_prefill_logits(&mut self, capture: bool) {
-        self.capture_prefill_logits = capture;
     }
 
     /// Inspect the most recently captured prefill next-token logits (`[vocab_size]` F32).
@@ -6479,18 +6247,10 @@ impl<'a> SessionRequestHost<'a> {
         self.last_prefill_logits.as_deref()
     }
 
-    /// Inspect all captured prefill / incremental teacher-forced next-token logits in order.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[inline]
-    pub fn prefill_logits_history(&self) -> &[Vec<f32>] {
-        &self.prefill_logits_history
-    }
-
     /// Clear any previously captured prefill next-token logits.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn clear_last_prefill_logits(&mut self) {
         self.last_prefill_logits = None;
-        self.prefill_logits_history.clear();
     }
 
     pub fn with_declared_role(mut self, role: impl Into<String>) -> Self {
@@ -6545,12 +6305,6 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
-    /// Inspect structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
-    #[inline]
-    pub fn output_meta(&self) -> &BTreeMap<String, serde_json::Value> {
-        &self.lane.output_meta
-    }
-
     /// Take structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
     pub fn take_output_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
         std::mem::take(&mut self.lane.output_meta)
@@ -6599,14 +6353,6 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
-    pub fn with_tap_f32_cb<F>(mut self, f: F) -> Self
-    where
-        F: FnMut(&str, Option<usize>, Vec<usize>, &[f32]) + 'a,
-    {
-        self.tap_f32_cb = Some(Box::new(f));
-        self
-    }
-
     #[cfg(test)]
     pub(crate) fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
         self.free_gpu_override = bytes;
@@ -6621,7 +6367,6 @@ impl<'a> SessionRequestHost<'a> {
         }
         self.session.free_gpu_bytes()
     }
-
     pub fn with_relieve_vram_cb<F>(mut self, f: F) -> Self
     where
         F: FnMut(u64, bool) + 'a,
@@ -6635,6 +6380,25 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut() + 'a,
     {
         self.release_ephemera_cb = Some(Box::new(f));
+        self
+    }
+
+    /// Attach a custom [`UlyssesTransport`] for distributed rank and host-byte collectives
+    /// (overrides the underlying `AuthorSession`'s `ProcessGroup` when set).
+    pub fn with_ulysses_transport<T: UlyssesTransport + 'a>(mut self, transport: T) -> Self {
+        self.ulysses_transport = Some(Box::new(transport));
+        self
+    }
+
+    /// Observe every [`MemoryPhase`] passed to `Request::memory_phase` before execution
+    /// (`test-hooks` feature only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_memory_phase_observer<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(MemoryPhase) + 'a,
+    {
+        self.memory_phase_observer = Some(Box::new(f));
         self
     }
 
@@ -6710,13 +6474,6 @@ impl<'a> SessionRequestHost<'a> {
     /// Attach an explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
     pub fn with_authority_scope(mut self, scope: Option<String>) -> Self {
         self.lane.authority_scope = LaneState::normalize_authority_scope(scope);
-        self
-    }
-
-    /// Attach a non-blocking channel sink receiving every committed [`TextDelta`] during
-    /// `Request::generate` (`Stream::Parts`).
-    pub fn with_text_delta_tx(mut self, tx: std::sync::mpsc::Sender<TextDelta>) -> Self {
-        self.lane.text_delta_tx = Some(tx);
         self
     }
 
@@ -6850,9 +6607,16 @@ impl<'a> SessionRequestHost<'a> {
         self.cancel_reusable_snapshot_after_readback = Some(readback_index);
         self
     }
-    /// Inspect the backing [`DeviceTensorId`] for a request handle (host/conformance use only).
-    pub fn device_tensor_id(&self, handle_id: u64) -> Option<&DeviceTensorId> {
-        self.handles.get(&handle_id)
+
+    /// Inspect the number of pending staged `.reusable()` commits queued on this host
+    /// (`test-hooks` feature only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn reusable_commit_queue_len(&self) -> usize {
+        self.reusable_commit_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Inspect `(backing_id, DeviceTensorId)` pairs produced by the most recent graph execution
@@ -6938,6 +6702,11 @@ impl<'a> SessionRequestHost<'a> {
     /// Explicitly drain queued dropped [`Tensor<'r>`] and [`State<'r, S>`] handles right now.
     pub fn reclaim_dropped(&mut self) {
         <Self as RequestHost>::reclaim_dropped_handles(self);
+    }
+
+    /// Evict cached reusable LLM prefixes (and matching queued commits) scoped to `project`.
+    pub fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        <Self as RequestHost>::forget_llm_prefix_scope(self, project)
     }
 
     /// Borrow only while a separately mounted encoder runs on this worker.
@@ -7179,11 +6948,27 @@ impl RequestHost for SessionRequestHost<'_> {
         self.wait_permit.as_ref().map(Arc::clone)
     }
 
+    fn wait_permit_error(&self) -> Option<AuthorError> {
+        self.child_wait_permit()
+            .as_deref()
+            .and_then(ChildWaitPermit::reacquire_error)
+    }
+
+    fn ensure_device_ready(&self) -> AuthorResult<()> {
+        if let Some(permit) = self.child_wait_permit() {
+            permit.ensure_device_ready()?;
+        }
+        Ok(())
+    }
+
     fn default_weight_slot(&self) -> &str {
         &self.default_slot
     }
 
     fn ulysses_rank(&self) -> UlyssesRankConfig {
+        if let Some(t) = self.ulysses_transport.as_deref() {
+            return t.ulysses_rank();
+        }
         self.session.backend().ulysses_rank_config()
     }
 
@@ -7638,7 +7423,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.step_bytes(graph, head)
     }
 
-    #[allow(private_interfaces)]
     fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
         Some(self.session.lm_rooms())
     }
@@ -7659,7 +7443,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.expert_slots(slot)
     }
 
-    #[allow(private_interfaces)]
     fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted {
         self.session.expert_fitted(step)
     }
@@ -7677,7 +7460,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.fit_experts(steps, live.iter().map(|&(_, bytes)| bytes).sum(), more)
     }
 
-    #[allow(private_interfaces)]
     fn lookup_recorded_lm_graph(
         &self,
         key: &crate::author::llm::LmBucketKey,
@@ -7685,7 +7467,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.lookup_recorded_lm_graph(key)
     }
 
-    #[allow(private_interfaces)]
     fn insert_recorded_lm_graph(
         &mut self,
         key: crate::author::llm::LmBucketKey,
@@ -7711,7 +7492,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend_mut().leave_last(state.iter().filter_map(|id| self.handles.get(id)));
     }
 
-    #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
         graph: &OpGraph,
@@ -7851,41 +7631,54 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()> {
-        let armed = |fault: &mut &str| *fault == stage || fault.strip_suffix("_oom") == Some(stage);
-        if let Ok(mut guard) = self.speculative_repair_fault.lock()
-            && let Some(fault) = guard.take_if(armed)
+        #[cfg(any(test, feature = "test-hooks"))]
         {
-            if fault.ends_with("_oom") {
-                return Err(AuthorError::ResourceExhausted(format!(
-                    "injected refusal at stage '{stage}'"
-                )));
+            let armed =
+                |fault: &mut &str| *fault == stage || fault.strip_suffix("_oom") == Some(stage);
+            if let Ok(mut guard) = self.speculative_repair_fault.lock()
+                && let Some(fault) = guard.take_if(armed)
+            {
+                if fault.ends_with("_oom") {
+                    return Err(AuthorError::ResourceExhausted(format!(
+                        "injected refusal at stage '{stage}'"
+                    )));
+                }
+                return Err(AuthorError::InvalidOp {
+                    op: format!("speculative_repair({stage})"),
+                    detail: format!("injected speculative repair failure at stage '{stage}'"),
+                });
             }
-            return Err(AuthorError::InvalidOp {
-                op: format!("speculative_repair({stage})"),
-                detail: format!("injected speculative repair failure at stage '{stage}'"),
-            });
         }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = stage;
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     fn record_draft_proposal(
         &mut self,
         round: usize,
         proposals: &[u32],
         first_logits: Option<Vec<f32>>,
     ) {
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.capture_draft_proposals {
             self.draft_proposals_log
                 .push((round, proposals.to_vec(), first_logits));
         }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (round, proposals, first_logits);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     fn should_capture_draft_proposals(&self) -> bool {
-        self.capture_draft_proposals
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.capture_draft_proposals
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            false
+        }
     }
 
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
@@ -8370,7 +8163,6 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.weights_revision_pair()
     }
 
-    #[allow(private_interfaces)]
     fn llm_prefix_lookup(
         &mut self,
         query: &LlmPrefixQuery,
@@ -8395,7 +8187,6 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some((matched, state?)))
     }
 
-    #[allow(private_interfaces)]
     fn llm_prefix_store(
         &mut self,
         mut prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
@@ -8426,7 +8217,6 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
-    #[allow(private_interfaces)]
     fn record_llm_stat(&mut self, event: LlmStatEvent) {
         let stats = &mut self.lane.llm_stats;
         match event {
@@ -8469,15 +8259,24 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     fn should_capture_prefill_logits(&self) -> bool {
-        self.capture_prefill_logits
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.capture_prefill_logits
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            false
+        }
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     fn record_prefill_logits(&mut self, logits: Vec<f32>) {
-        self.prefill_logits_history.push(logits.clone());
-        self.last_prefill_logits = Some(logits);
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.last_prefill_logits = Some(logits);
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = logits;
     }
 
     fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
@@ -8597,6 +8396,11 @@ impl RequestHost for SessionRequestHost<'_> {
         self.resume_checkpoint.as_ref().map(Arc::clone)
     }
 
+    fn is_clean_yield_requested(&self) -> bool {
+        self.yield_gate()
+            .is_some_and(|gate| gate.is_clean_yield_requested())
+    }
+
     fn preview_available(&self) -> bool {
         self.preview_sink.is_some()
     }
@@ -8613,7 +8417,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn tap_enabled(&self) -> bool {
-        self.tap_sink.is_some() || self.tap_f32_cb.is_some()
+        self.tap_sink.is_some()
     }
 
     fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()> {
@@ -8623,10 +8427,8 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
-    fn emit_tap_f32(&mut self, name: &str, step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
-        if let Some(cb) = self.tap_f32_cb.as_mut() {
-            cb(name, step, shape, values);
-        } else if let Some(sink) = self.tap_sink.as_ref()
+    fn emit_tap_f32(&mut self, name: &str, _step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
+        if let Some(sink) = self.tap_sink.as_ref()
             && let Ok(ht) = HostTensor::from_f32(values, shape)
         {
             sink(name, ht.desc(), ht.bytes());
@@ -8703,6 +8505,10 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(cb) = self.memory_phase_observer.as_mut() {
+            cb(phase);
+        }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
@@ -8774,6 +8580,9 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+        if let Some(t) = self.ulysses_transport.as_deref_mut() {
+            return t.ulysses_broadcast_bytes(rank0_payload);
+        }
         let Some(pg) = self.session.backend().process_group().cloned() else {
             return Ok(rank0_payload.unwrap_or(&[]).to_vec());
         };
@@ -8790,6 +8599,9 @@ impl RequestHost for SessionRequestHost<'_> {
         local_payload: &[u8],
         rank_byte_counts: &[usize],
     ) -> AuthorResult<Option<Vec<u8>>> {
+        if let Some(t) = self.ulysses_transport.as_deref_mut() {
+            return t.ulysses_gather_bytes_ragged(local_payload, rank_byte_counts);
+        }
         let Some(pg) = self.session.backend().process_group().cloned() else {
             return Ok(Some(local_payload.to_vec()));
         };
@@ -8802,6 +8614,9 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn ulysses_send_bytes(&mut self, dst_rank: usize, payload: &[u8]) -> AuthorResult<()> {
+        if let Some(t) = self.ulysses_transport.as_deref_mut() {
+            return t.ulysses_send_bytes(dst_rank, payload);
+        }
         let Some(pg) = self.session.backend().process_group().cloned() else {
             return Err(AuthorError::InvalidOp {
                 op: "Distributed::send_bytes".into(),
@@ -8814,6 +8629,9 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn ulysses_recv_bytes(&mut self, src_rank: usize, byte_len: usize) -> AuthorResult<Vec<u8>> {
+        if let Some(t) = self.ulysses_transport.as_deref_mut() {
+            return t.ulysses_recv_bytes(src_rank, byte_len);
+        }
         let Some(pg) = self.session.backend().process_group().cloned() else {
             return Err(AuthorError::InvalidOp {
                 op: "Distributed::recv_bytes".into(),
@@ -9091,52 +8909,20 @@ mod distributed_tests {
         }
     }
 
-    struct MockGangHost<'a> {
-        inner: SessionRequestHost<'a>,
+    struct MockGangTransport {
         rank_cfg: UlyssesRankConfig,
         bus: Arc<MockGangBus>,
         bcast_seq: usize,
         gather_seq: usize,
     }
 
-    impl<'a> MockGangHost<'a> {
-        fn new(inner: SessionRequestHost<'a>, rank: usize, world_size: usize, bus: Arc<MockGangBus>) -> Self {
-            Self { inner, rank_cfg: UlyssesRankConfig { rank, world_size }, bus, bcast_seq: 0, gather_seq: 0 }
+    impl MockGangTransport {
+        fn new(rank: usize, world_size: usize, bus: Arc<MockGangBus>) -> Self {
+            Self { rank_cfg: UlyssesRankConfig { rank, world_size }, bus, bcast_seq: 0, gather_seq: 0 }
         }
     }
 
-    impl RequestHost for MockGangHost<'_> {
-        fn request_id(&self) -> u64 { self.inner.request_id() }
-        fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
-        fn cancel_token(&self) -> CancelToken { self.inner.cancel_token() }
-        fn next_child_id(&mut self) -> u64 { self.inner.next_child_id() }
-        fn weight_resolver(&self) -> &dyn WeightResolver { self.inner.weight_resolver() }
-        fn run_graph_handles(&mut self, graph: &OpGraph, input_handles: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
-            self.inner.run_graph_handles(graph, input_handles)
-        }
-        fn swap_lane(&mut self, lane: &mut LaneState) { self.inner.swap_lane(lane); }
-        fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
-            self.inner.import_host_tensor(tensor)
-        }
-        fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor> {
-            self.inner.readback_handle(handle_id)
-        }
-        fn release_handle(&mut self, handle_id: u64) { self.inner.release_handle(handle_id); }
-        fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> { self.inner.create_noise(spec) }
-        fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> { self.inner.create_scalar_f32(value) }
-        fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)> {
-            self.inner.create_state(initial_handle)
-        }
-        fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64> {
-            self.inner.state_handle(state_id, expected_version)
-        }
-        fn commit_state(&mut self, state_id: u64, expected_version: u64, next_handle: u64) -> AuthorResult<u64> {
-            self.inner.commit_state(state_id, expected_version, next_handle)
-        }
-        fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
-            self.inner.abort_state(state_id, tentative_handles);
-        }
-        fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
+    impl UlyssesTransport for MockGangTransport {
         fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
         fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
             let seq = self.bcast_seq;
@@ -9183,8 +8969,9 @@ mod distributed_tests {
                     s.spawn(move || {
                         let resolver = MemoryWeightResolver::new();
                         let (mut session, _) = make_session(100 + rank as u64);
-                        let inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
-                        let mut host = MockGangHost::new(inner, rank, world_size, bus);
+                        let mut host = SessionRequestHost::new(&mut session)
+                            .with_resolver(&resolver)
+                            .with_ulysses_transport(MockGangTransport::new(rank, world_size, bus));
                         with_request(&mut host, |req| f(rank, req))
                     })
                 })
@@ -9206,12 +8993,9 @@ mod distributed_tests {
         let resolver = MemoryWeightResolver::new();
         let (mut session, _) = make_session(1);
         let bus = MockGangBus::new(1);
-        let mut host = MockGangHost::new(
-            SessionRequestHost::new(&mut session).with_resolver(&resolver),
-            0,
-            1,
-            Arc::clone(&bus),
-        );
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(&resolver)
+            .with_ulysses_transport(MockGangTransport::new(0, 1, Arc::clone(&bus)));
         let ht = HostTensor::from_f32(&[1.5, -2.25, 3.75, 0.5], [2, 2]).unwrap();
         let expected_import_bytes = ht.byte_len() as u64;
 
@@ -9223,7 +9007,6 @@ mod distributed_tests {
             assert!(!req.distributed().all_true(false)?);
 
             let meta = SampleMeta { tag: "solo".into(), steps: 8, flags: vec![true, false] };
-            assert_eq!(req.distributed().broadcast_json(Some(meta.clone()))?, meta);
             assert_eq!(req.distributed().broadcast_tensors(Some(vec![ht.clone()]))?, vec![ht.clone()]);
             let plan = DistributedPlan::new(meta.clone()).with_tensor(ht.clone()).with_blob(vec![7, 8, 9]);
             let got = req.distributed().broadcast_plan(Some(plan))?;
@@ -9252,7 +9035,7 @@ mod distributed_tests {
         .unwrap();
 
         assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
-        let totals = host.inner.transfer_totals();
+        let totals = host.transfer_totals();
         assert_eq!(totals.total_d2h_bytes(), 0);
         assert_eq!(totals.total_h2d_bytes(), expected_import_bytes);
     }
@@ -9275,7 +9058,6 @@ mod distributed_tests {
             assert!(!req.distributed().all_true(rank != 1)?);
             assert!(!req.distributed().all_true(rank != 0)?);
 
-            assert_eq!(req.distributed().broadcast_json((rank == 0).then(|| meta.clone()))?, meta);
             let ts = req.distributed().broadcast_tensors(
                 (rank == 0).then(|| vec![t_f32.clone(), t_bf16.clone(), t_empty.clone()]),
             )?;
@@ -9409,12 +9191,9 @@ mod distributed_tests {
             let bus = MockGangBus::new(2);
             let resolver = MemoryWeightResolver::new();
             let (mut session, tok) = make_session(240 + u64::from(kind));
-            let mut host = MockGangHost::new(
-                SessionRequestHost::new(&mut session).with_resolver(&resolver),
-                0,
-                2,
-                Arc::clone(&bus),
-            );
+            let mut host = SessionRequestHost::new(&mut session)
+                .with_resolver(&resolver)
+                .with_ulysses_transport(MockGangTransport::new(0, 2, Arc::clone(&bus)));
             let res = with_request(&mut host, |req| {
                 block_on(req.distributed().leader_prepare_then_run(
                     async |_| -> AuthorResult<LeaderPrep<u32, (), ()>> {
@@ -9438,5 +9217,152 @@ mod distributed_tests {
             ));
             assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
         }
+    }
+
+    #[test]
+    fn gather_row_shards_f32_counterexample_multi_rank_empty_shards_and_error_agreement() {
+        // 1. Single-GPU: zero collectives and exact validation.
+        let global_seq = 137usize;
+        let target_indices: Vec<usize> = (19..112).collect();
+        let cols = 4usize;
+        let mut orig: Vec<f32> = (0..target_indices.len() * cols)
+            .map(|i| (i as f32) * 0.25 - 3.0)
+            .collect();
+        orig[3] = -0.0_f32;
+        {
+            let resolver = MemoryWeightResolver::new();
+            let (mut session, _) = make_session(300);
+            let bus = MockGangBus::new(1);
+            let mut host = SessionRequestHost::new(&mut session)
+                .with_resolver(&resolver)
+                .with_ulysses_transport(MockGangTransport::new(0, 1, Arc::clone(&bus)));
+            let plan = UlyssesRowShardPlan::build(global_seq, UlyssesRankConfig::single(), &target_indices);
+            with_request(&mut host, |req| -> AuthorResult<()> {
+                let got = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan, &orig, target_indices.len(), cols)?
+                    .expect("single rank returns Some");
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    orig.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert!(req
+                    .distributed()
+                    .gather_row_shards_f32(&plan, &orig[..orig.len() - 1], target_indices.len(), cols)
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((bus.broadcast_calls.load(Ordering::SeqCst), bus.gather_calls.load(Ordering::SeqCst)), (0, 0));
+        }
+
+        // 2. Distributed counterexample (137 -> 69, target 19..112 -> 50 & 43 rows) + separate
+        //    video/audio noncontiguous & empty-rank streams across world sizes 2, 4, 7, 8.
+        let audio_indices = vec![20usize, 21, 22, 23, 24, 25];
+        let video_indices = vec![2usize, 3, 18, 68, 69, 70, 12, 13, 130, 136];
+        let orig_a: Vec<f32> = (0..audio_indices.len() * 3).map(|i| -(i as f32) - 0.5).collect();
+        let orig_v: Vec<f32> = (0..video_indices.len() * 5).map(|i| (i as f32) * 1.5 + 0.125).collect();
+
+        for ws in [2usize, 4, 7, 8] {
+            let (results, _) = run_gang(ws, |rank, req| -> AuthorResult<(Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<f32>>)> {
+                let rc = req.distributed().rank();
+                let plan_ce = UlyssesRowShardPlan::build(global_seq, rc, &target_indices);
+                if ws == 2 {
+                    assert_eq!(plan_ce.rank_row_counts, vec![50, 43]);
+                }
+                let local_ce = if plan_ce.local_row_count > 0 {
+                    plan_ce.gather_local_rows_f32(&orig, cols)
+                } else {
+                    Vec::new()
+                };
+                let g_ce = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan_ce, &local_ce, target_indices.len(), cols)?;
+
+                let plan_a = UlyssesRowShardPlan::build(global_seq, rc, &audio_indices);
+                let local_a = if plan_a.local_row_count > 0 {
+                    plan_a.gather_local_rows_f32(&orig_a, 3)
+                } else {
+                    Vec::new()
+                };
+                let g_a = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan_a, &local_a, audio_indices.len(), 3)?;
+
+                let plan_v = UlyssesRowShardPlan::build(global_seq, rc, &video_indices);
+                let local_v = if plan_v.local_row_count > 0 {
+                    plan_v.gather_local_rows_f32(&orig_v, 5)
+                } else {
+                    Vec::new()
+                };
+                let g_v = req
+                    .distributed()
+                    .gather_row_shards_f32(&plan_v, &local_v, video_indices.len(), 5)?;
+
+                if rank > 0 {
+                    assert!(g_ce.is_none() && g_a.is_none() && g_v.is_none());
+                }
+                Ok((g_ce, g_a, g_v))
+            });
+            let (r0_ce, r0_a, r0_v) = results[0].as_ref().unwrap();
+            assert_eq!(
+                r0_ce.as_ref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                orig.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "ws={ws} counterexample roundtrip mismatch"
+            );
+            assert_eq!(r0_a.as_ref().unwrap(), &orig_a, "ws={ws} audio roundtrip mismatch");
+            assert_eq!(r0_v.as_ref().unwrap(), &orig_v, "ws={ws} video roundtrip mismatch");
+            for r in &results[1..] {
+                assert_eq!(r.as_ref().unwrap(), &(None, None, None));
+            }
+        }
+
+        // 3. Cross-rank error agreement: rank 1 passes wrong shard length -> ALL ranks return Err
+        //    after the 1 preflight gather + 1 broadcast, NEVER entering the payload gather!
+        let (bad_len_out, bad_len_bus) = run_gang(2, |rank, req| {
+            let plan = UlyssesRowShardPlan::build(global_seq, req.distributed().rank(), &target_indices);
+            let mut local = plan.gather_local_rows_f32(&orig, cols);
+            if rank == 1 {
+                local.pop();
+            }
+            req.distributed()
+                .gather_row_shards_f32(&plan, &local, target_indices.len(), cols)
+        });
+        assert!(bad_len_out[0].is_err() && bad_len_out[1].is_err());
+        // Only 1 preflight gather per rank (= 2 calls) + 1 broadcast per rank (= 2 calls), ZERO payload gather.
+        assert_eq!(bad_len_bus.gather_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(bad_len_bus.broadcast_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Cross-rank error agreement: empty rank accidentally passes 1-row zero placeholder -> ALL ranks fail cleanly!
+        let (empty_err_out, empty_err_bus) = run_gang(4, |rank, req| {
+            let plan = UlyssesRowShardPlan::build(global_seq, req.distributed().rank(), &audio_indices);
+            // Rank 3 has local_row_count == 0; passing gather_local_rows_f32 (placeholder len = 3) must fail!
+            let local = if plan.local_row_count > 0 || rank == 3 {
+                plan.gather_local_rows_f32(&orig_a, 3)
+            } else {
+                Vec::new()
+            };
+            req.distributed()
+                .gather_row_shards_f32(&plan, &local, audio_indices.len(), 3)
+        });
+        assert!(empty_err_out.iter().all(Result::is_err));
+        assert_eq!(empty_err_bus.gather_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(empty_err_bus.broadcast_calls.load(Ordering::SeqCst), 4);
+
+        // 5. Cross-rank plan disagreement: rank 1 uses different target indices -> ALL ranks fail cleanly!
+        let (disagree_out, disagree_bus) = run_gang(2, |rank, req| {
+            let indices: Vec<usize> = if rank == 0 {
+                (19..112).collect()
+            } else {
+                (20..113).collect()
+            };
+            let plan = UlyssesRowShardPlan::build(global_seq, req.distributed().rank(), &indices);
+            let local = plan.gather_local_rows_f32(&orig, cols);
+            req.distributed()
+                .gather_row_shards_f32(&plan, &local, indices.len(), cols)
+        });
+        assert!(disagree_out[0].is_err() && disagree_out[1].is_err());
+        assert_eq!(disagree_bus.gather_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(disagree_bus.broadcast_calls.load(Ordering::SeqCst), 2);
     }
 }

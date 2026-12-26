@@ -18,7 +18,6 @@ pub mod callbacks;
 pub mod child;
 pub mod contract;
 pub mod facade;
-pub mod gguf;
 pub mod host_net;
 pub mod host_tensor;
 mod json_schema;
@@ -54,7 +53,6 @@ pub use contract::{
     WeightContract, check_header_fit, check_lora_fit, default_quantizable,
     derive_weight_contract_from_graphs,
 };
-pub use gguf::{GgufMetadata, GgufMountOptions, GgufValue};
 pub use host_net::HostNet;
 pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
@@ -65,14 +63,14 @@ pub use kv_cache::{
     KvStorageDType, KvTier,
 };
 pub use llm::{
-    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
+    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, Draft,
     DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
     GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
     KvRows, KvView, LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo,
     MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece, MediaPositions,
     MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid, Patches, Penalties,
     Pos, PromptBuilder, Reasoning, Room, RoundCostFn, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
-    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart, configured_max_context_len,
+    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart,
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,

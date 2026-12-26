@@ -370,6 +370,8 @@ impl<'a> Now<'a> {
                     let prose = self.folder.prose(at.and_then(|at| self.written.boxes[at].get("tool")));
                     let id = at.filter(|_| way == Way::Back).map(|at| &self.written.boxes[at].id);
                     let mut stayed = vec![];
+                    // What came with another tool was moved there from another field, and goes back to it.
+                    let moved = fields.contains_key("tool");
                     fields.retain(|field, (before, after)| {
                         let now = at.and_then(|at| self.written.boxes[at].get(field)).cloned().unwrap_or_default();
                         let (found, wanted) = way.ends(before, after);
@@ -383,7 +385,8 @@ impl<'a> Now<'a> {
                         } else {
                             // Another computer wrote it anew too, and this text stood: without it, the other's does.
                             for lost in self.lost.iter().filter(|lost| Some(&lost.id) == id && lost.field == *field) {
-                                *wanted = super::crdt::with_lost(found, wanted, lost);
+                                let first = !moved && wanted.is_null() && found.as_str().is_some_and(|found| !found.is_empty() && found == lost.stands);
+                                *wanted = if first { lost.text.clone().into() } else { super::crdt::with_lost(found, wanted, lost) };
                             }
                         }
                         true
@@ -990,14 +993,14 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Ok((None, HistoryStepped { lost: passed, ..already(&now) }));
         }
         now.as_documented(&mut left, way)?;
-        // A step that only changed a text that stands against another's: that one is still told of.
+        // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
             let Change::Fields { name, fields } = change else { continue };
             let id = now.written.find(name).map(|at| &now.written.boxes[at].id);
             for lost in now.lost.iter().filter(|lost| Some(&lost.id) == id) {
                 let Some((before, after)) = fields.get(&lost.field) else { continue };
                 if let (Value::String(found), Value::String(is)) = way.ends(before, after)
-                    && *found == lost.stands && *is != lost.text && !super::edits::anew(found, is)
+                    && *found == lost.stands && *is != lost.text && (found.is_empty() || is.is_empty() || !super::edits::anew(found, is))
                 {
                     project.folder.keep_beside(super::crdt::Lost { stands: is.clone(), ..lost.clone() })?;
                 }

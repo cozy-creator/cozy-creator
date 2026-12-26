@@ -376,6 +376,15 @@ fn wrong_step(entry: &str, (was, is): (&BTreeMap<String, Value>, &BTreeMap<Strin
         .then(|| format!("came {came:?} lost {lost:?} set {set:?} moved {moved:?} place {place:?}"))
 }
 
+/// Whether all that a step did is to bring `text`, which another computer wrote and which was told of (cl-1574).
+fn brings(text: &str, was: &BTreeMap<String, Value>, is: &BTreeMap<String, Value>) -> bool {
+    was.keys().any(|id| {
+        let mut with = was.clone();
+        with.get_mut(id).unwrap()["fields"]["description"] = json!(text);
+        with == *is
+    })
+}
+
 /// One project, two or three computers, `seed`'s edits and syncs. What went wrong, if anything did.
 async fn run(seed: u64) -> Vec<String> {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -444,7 +453,7 @@ async fn run(seed: u64) -> Vec<String> {
         for way in ["undo", "redo"] {
             // What was undone before stays so.
             while way == "undo" || steps > 0 {
-                let was = seen(of);
+                let (was, others) = (seen(of), texts::told(of));
                 // As the page does it: by the id of what the history says is next.
                 let told = history(of).await;
                 let next = if way == "undo" { told.undo } else { told.redo };
@@ -469,7 +478,7 @@ async fn run(seed: u64) -> Vec<String> {
                 if way == "undo" {
                     let is = seen(of);
                     let stands = history(of).await.entries.iter().filter(|entry| entry.undone.is_none()).map(|entry| entry.id.clone()).collect();
-                    if let Some(what) = wrong_step(&entry.id, (&was, &is), &own, &stands) {
+                    if let Some(what) = wrong_step(&entry.id, (&was, &is), &own, &stands).filter(|_| !others.iter().any(|text| brings(text, &was, &is))) {
                         wrong.push(format!("{who}: undo of {:?}: {what}\n  was {was:?}\n  is {is:?}", entry.words));
                     }
                 }
@@ -492,7 +501,7 @@ async fn run(seed: u64) -> Vec<String> {
 async fn undo_and_redo_after_any_edits_and_syncs() {
     let mut wrong = BTreeMap::new();
     // Of 256, some that went wrong with the merge that was here before.
-    for seed in [2, 56, 60, 79, 87, 112, 113, 118] {
+    for seed in [2, 32, 56, 60, 79, 87, 112, 113, 118] {
         let found = run(seed).await;
         if !found.is_empty() {
             wrong.insert(seed, found);
@@ -580,6 +589,20 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             let said = save(name, json!({"fields": {field: mine}, "made_on": {field: heads}})).await;
             let right = as_read(field, right.clone());
             assert_eq!((&said["fields"][field], &read(name, field).await.0), (&right, &right), "{case}");
+        }
+        // As a page closes before the save that made it `was` is answered: it names that one, and has the heads from before it. That save was done, or never came.
+        for done in [true, false] {
+            let key = crate::project::new_key();
+            save(name, json!({"fields": {field: if done { theirs.clone() } else { was.clone() }}})).await;
+            let (_, before) = read(name, field).await;
+            if done {
+                let said = reqwest::Client::new().patch(format!("{}/assets/{name}", a.2)).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
+                assert_eq!(said.status(), 200);
+            }
+            save(name, json!({"fields": {field: theirs}})).await;
+            let first = if done { &was } else { &theirs };
+            save(name, json!({"fields": {field: mine}, "made_on": {field: before}, "after": {"key": key, "fields": {field: first}}})).await;
+            assert_eq!(read(name, field).await.0, as_read(field, right.clone()), "{case}, as the page closes, the save before it done: {done}");
         }
         // Made on what it's at, on heads nobody has, or on none, it's what was sent.
         for on in [read(name, field).await.1, nowhere.clone(), Value::Null] {

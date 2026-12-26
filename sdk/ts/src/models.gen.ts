@@ -956,6 +956,12 @@ export interface PromptEnhancerEnhanceRequest {
   negative_prompt?: string | null;
   /** Optional video-plate edit mode when editing a video plate. */
   edit_mode?: string | null;
+  /** Optional target clip duration in seconds (e.g. `5.0`, `10.0`, `15.0`) so video rewriters pace actions and dialogue cleanly. */
+  duration_s?: number | null;
+  /** Optional target audio-synthesis flag (`true` = synthesize synchronized audio, `false` = do not synthesize audio). */
+  generate_audio?: boolean | null;
+  /** Optional source-audio conditioning flag (`true` = condition on source video or `<Audio N>` audio, `false` = ignore source audio). */
+  hear_source_audio?: boolean | null;
   /** Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`). */
   checkpoint?: string | null;
   /** Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot). */

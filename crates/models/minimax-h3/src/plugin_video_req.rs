@@ -23,10 +23,7 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSched
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::{Mp4Probe, Mp4Reader};
-use strassen_model::{
-    EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
-    validate_time_range,
-};
+use strassen_model::{EntrypointPrepareHints, ModelError, Result as ModelResult};
 use tensorfs::sha256::hex_digest;
 
 use crate::continuation::{AVContext, CONTEXT_FRAMES, Carry, RETAKE_PREFIX_FRAMES};
@@ -195,6 +192,9 @@ pub struct H3ReferenceInput {
     pub has_audio: Option<bool>,
     /// A sound that only lends a character its voice (`voice_owner`): it's never the video's own.
     pub lends_voice: bool,
+    /// `true` when this reference carries `role == "edit"` (must NEVER have white-margin token
+    /// pruning applied).
+    pub is_edit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -580,6 +580,7 @@ fn parse_typed_prompt_references(
                 source,
                 has_audio,
                 lends_voice: prompt_ref.voice_owner.is_some(),
+                is_edit,
             },
             prompt_ref,
             always_include,
@@ -1188,6 +1189,7 @@ pub fn prepare_edit_request(
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
                 lends_voice: false,
+                is_edit: true,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
@@ -1212,6 +1214,34 @@ pub fn prepare_edit_request(
         ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
+}
+
+/// Parse an optional `[width, height]` integer canvas override pair, refusing non-positive or
+/// non-2-element arrays.
+fn parse_positive_canvas_pair(canvas: &[i64]) -> ModelResult<Option<(u32, u32)>> {
+    if canvas.is_empty() {
+        return Ok(None);
+    }
+    if canvas.len() != 2 || canvas[0] <= 0 || canvas[1] <= 0 {
+        return Err(ModelError::InvalidInput(format!(
+            "`canvas` must be `[width, height]` with positive integers, got {canvas:?}"
+        )));
+    }
+    let w = u32::try_from(canvas[0])
+        .map_err(|_| ModelError::InvalidInput(format!("`canvas` width {} out of range", canvas[0])))?;
+    let h = u32::try_from(canvas[1])
+        .map_err(|_| ModelError::InvalidInput(format!("`canvas` height {} out of range", canvas[1])))?;
+    Ok(Some((w, h)))
+}
+
+/// Validate a finite half-open time range `[start_s, end_s)` with `0 <= start_s < end_s`.
+fn validate_time_range(label: &str, start_s: f64, end_s: f64) -> ModelResult<()> {
+    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
+        return Err(ModelError::InvalidInput(format!(
+            "`{label}` bounds [{start_s}, {end_s}] must be finite with 0 <= start_s < end_s"
+        )));
+    }
+    Ok(())
 }
 
 /// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`RetakeInput`].
@@ -1292,7 +1322,7 @@ pub fn prepare_ref2va_segment_request(
             false
         };
         let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(kind, PromptReferenceKind::Character, is_anchor);
+            classify_media_kind(kind, PromptReferenceKind::Subject, is_anchor);
         let name = match item
             .label
             .as_deref()
@@ -1311,6 +1341,7 @@ pub fn prepare_ref2va_segment_request(
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
                 lends_voice: false,
+                is_edit: false,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
@@ -1398,7 +1429,7 @@ impl MinimaxH3Request {
             H3_DEFAULT_FULL_STEPS
         };
         let prompt_refs = vec![
-            PromptReference::new("Image 1", PromptReferenceKind::Character).with_source_index(0),
+            PromptReference::new("Image 1", PromptReferenceKind::Subject).with_source_index(0),
         ];
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
@@ -1437,6 +1468,7 @@ impl MinimaxH3Request {
                 },
                 has_audio: Some(false),
                 lends_voice: false,
+                is_edit: false,
             }],
             first_frame,
             last_frame,
@@ -2144,6 +2176,7 @@ mod tests {
             source: MediaSource::Staged(path.clone()),
             has_audio: Some(false),
             lends_voice: false,
+            is_edit: false,
         };
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
         let range = |req: &MinimaxH3Request| {
@@ -2292,8 +2325,8 @@ mod tests {
              from <Picture 1> while applying the requested edits and subject replacements."
         ));
         assert!(!p.contains("<Scene>: fully_preserved"));
-        assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
-        assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
+        assert!(p.contains("<Woman1> is the subject shown in <Picture 2>."));
+        assert!(p.contains("<Person2> is the subject shown in <Picture 3>."));
         assert!(p.contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains(&format!("<Person2>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
@@ -2429,7 +2462,7 @@ mod tests {
         assert!(
             donor_req
                 .effective_prompt
-                .contains("<Woman1> is the character shown in <Picture 1>.")
+                .contains("<Woman1> is the subject shown in <Picture 1>.")
         );
         assert!(
             donor_req
@@ -2506,7 +2539,7 @@ mod tests {
             "plate": "silent_plate",
             "edit": "character_swap",
             "prompt": {
-                "text": "subject_definitions:\n<Subject 1> is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
+                "text": "subject_definitions:\n<Subject 1> (S1) is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
                 "references": [
                     { "key": "Picture 1", "type": "image", "file": "eve_face" }
                 ]
@@ -2534,6 +2567,9 @@ mod tests {
         assert!(!req_q1_silent.effective_prompt.contains("Upbeat pop music"));
         assert!(!req_q1_silent.effective_prompt.contains("audio reuse"));
         assert!(!req_q1_silent.effective_prompt.contains("Soundtrack of the guide plate"));
+        // The spoken line stays as it was written, though the clip has no sound.
+        assert!(req_q1_silent.effective_prompt.contains("<Subject 1> (S1) is the person from <Picture 1>."));
+        assert!(req_q1_silent.effective_prompt.contains("[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n"));
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`
@@ -2770,5 +2806,17 @@ mod tests {
         }
         let draft = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": "draft" })).unwrap_err();
         assert!(draft.to_string().contains(r#"["fast", "standard", "full"]"#), "{draft}");
+    }
+
+    #[test]
+    fn canvas_pair_and_time_range_validation() {
+        assert_eq!(parse_positive_canvas_pair(&[]).unwrap(), None);
+        assert_eq!(parse_positive_canvas_pair(&[1344, 768]).unwrap(), Some((1344, 768)));
+        assert!(parse_positive_canvas_pair(&[0, 768]).is_err());
+        assert!(parse_positive_canvas_pair(&[1344]).is_err());
+
+        assert!(validate_time_range("retake", 1.0, 5.0).is_ok());
+        assert!(validate_time_range("retake", 5.0, 5.0).is_err());
+        assert!(validate_time_range("retake", -0.5, 2.0).is_err());
     }
 }

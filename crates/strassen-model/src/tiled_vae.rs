@@ -22,7 +22,8 @@ use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
 use strassen_media::tiling::{
     CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, with_bounded_media_pool,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
+    stitch_tiles_f32, with_bounded_media_pool,
 };
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
@@ -356,7 +357,7 @@ impl SpatialTileAccumulator {
 }
 
 /// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`
-/// using `EndpointRamp` (zero-copy Rayon 16-bit fast path for `BF16`/`FP16`), `FeatherAccum`,
+/// using `EndpointRamp` (zero-copy Rayon fast path for `BF16`, `FP16`, and `F32`), `FeatherAccum`,
 /// `CosineFeather`, or `HaloCrop`.
 pub fn stitch_host_tiles(
     out_h: &HostTensor,
@@ -369,6 +370,17 @@ pub fn stitch_host_tiles(
             return stitch_batched_tiles_16bit_to_ncthw_f32(
                 out_h.bytes(),
                 out_h.dtype() == DType::Fp16,
+                out_h.shape(),
+                num_rows,
+                num_cols,
+                &grid.y.overlaps,
+                &grid.x.overlaps,
+            )
+            .map_err(|e| tiled_err("stitch_host_tiles", e));
+        }
+        if out_h.dtype() == DType::F32 {
+            return stitch_batched_tiles_f32_to_ncthw_f32(
+                out_h.bytes(),
                 out_h.shape(),
                 num_rows,
                 num_cols,
@@ -428,35 +440,39 @@ where
         return decode_tile_batch(req, state, tiles_f32, tile_shape).await;
     }
 
-    let (mut raw16, mut raw16_sh, mut raw16_dt) = (Vec::<u8>::new(), None::<Vec<usize>>, None::<DType>);
-    let (mut chunks, mut all_16bit, mut start) = (Vec::<(Vec<f32>, Vec<usize>)>::new(), true, 0usize);
+    let (mut raw_bytes, mut raw_sh, mut raw_dt) = (Vec::<u8>::new(), None::<Vec<usize>>, None::<DType>);
+    let (mut chunks, mut uniform_raw, mut start) = (Vec::<(Vec<f32>, Vec<usize>)>::new(), true, 0usize);
     while start < tiles {
         req.check_cancelled()?;
         let len = (tiles - start).min(eff_batch);
         let (sub_buf, sub_sh) = slice_axis_f32(tiles_f32, tile_shape, 0, start, len).map_err(|e| tiled_err("slice_chunk", e))?;
         let host = decode_tile_batch(req, state, &sub_buf, &sub_sh).await?;
         let hdt = host.dtype();
-        if all_16bit && matches!(hdt, DType::Bf16 | DType::Fp16) && raw16_dt.is_none_or(|p| p == hdt) {
-            raw16_dt = Some(hdt);
-            raw16.extend_from_slice(host.bytes());
-            match &mut raw16_sh {
+        if uniform_raw && matches!(hdt, DType::Bf16 | DType::Fp16 | DType::F32) && raw_dt.is_none_or(|p| p == hdt) {
+            if raw_dt.is_none() {
+                let per_tile_bytes = host.bytes().len() / host.shape()[0].max(1);
+                raw_bytes.reserve(per_tile_bytes.saturating_mul(tiles));
+            }
+            raw_dt = Some(hdt);
+            raw_bytes.extend_from_slice(host.bytes());
+            match &mut raw_sh {
                 Some(sh) => sh[0] += host.shape()[0],
-                None => raw16_sh = Some(host.shape().to_vec()),
+                None => raw_sh = Some(host.shape().to_vec()),
             }
         } else {
-            if all_16bit && let (Some(sh), Some(dt)) = (raw16_sh.take(), raw16_dt.take()) {
-                let prev = HostTensor::from_raw(TensorDesc::contiguous(sh, dt), std::mem::take(&mut raw16))?;
+            if uniform_raw && let (Some(sh), Some(dt)) = (raw_sh.take(), raw_dt.take()) {
+                let prev = HostTensor::from_raw(TensorDesc::contiguous(sh, dt), std::mem::take(&mut raw_bytes))?;
                 let psh = prev.shape().to_vec();
                 chunks.push((prev.to_f32()?, psh));
             }
-            all_16bit = false;
+            uniform_raw = false;
             let sh = host.shape().to_vec();
             chunks.push((host.to_f32()?, sh));
         }
         start += len;
     }
-    if all_16bit && let (Some(sh), Some(dt)) = (raw16_sh, raw16_dt) {
-        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw16);
+    if uniform_raw && let (Some(sh), Some(dt)) = (raw_sh, raw_dt) {
+        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw_bytes);
     }
     let refs: Vec<(&[f32], &[usize])> = chunks.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
     let (cat_f32, cat_sh) = concat_axis_f32(&refs, 0).map_err(|e| tiled_err("concat_chunks", e))?;
@@ -1423,15 +1439,14 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
-    use strassen::author::facade::{HandleRecord, LaneState, RequestHost, SessionRequestHost, with_request};
-    use strassen::author::{AuthorSession, CancelToken, MemoryWeightResolver, OperationId, RequestSpec, WeightResolver};
+    use strassen::author::facade::{SessionRequestHost, UlyssesTransport, with_request};
+    use strassen::author::{AuthorSession, MemoryWeightResolver, OperationId, RequestSpec};
     use strassen::exec::ulysses::UlyssesRankConfig;
-    use strassen::exec::{ExecError, HardwareBudget, OpGraph};
+    use strassen::exec::{ExecError, HardwareBudget};
 
     use super::*;
 
@@ -1522,42 +1537,14 @@ mod tests {
         }
     }
 
-    struct TestGangHost<'a> {
-        inner: SessionRequestHost<'a>,
+    struct TestGangTransport {
         rank_cfg: UlyssesRankConfig,
         bus: Arc<TestGangBus>,
         bcast_seq: usize,
         gather_seq: usize,
-        reliefs: Arc<AtomicUsize>,
-        inspects: Arc<AtomicUsize>,
     }
 
-    impl RequestHost for TestGangHost<'_> {
-        fn request_id(&self) -> u64 { self.inner.request_id() }
-        fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
-        fn cancel_token(&self) -> CancelToken { self.inner.cancel_token() }
-        fn next_child_id(&mut self) -> u64 { self.inner.next_child_id() }
-        fn weight_resolver(&self) -> &dyn WeightResolver { self.inner.weight_resolver() }
-        fn run_graph_handles(&mut self, g: &OpGraph, ins: &[u64]) -> AuthorResult<Vec<HandleRecord>> { self.inner.run_graph_handles(g, ins) }
-        fn swap_lane(&mut self, lane: &mut LaneState) { self.inner.swap_lane(lane); }
-        fn import_host_tensor(&mut self, t: HostTensor) -> AuthorResult<HandleRecord> { self.inner.import_host_tensor(t) }
-        fn readback_handle(&mut self, id: u64) -> AuthorResult<HostTensor> { self.inner.readback_handle(id) }
-        fn release_handle(&mut self, id: u64) { self.inner.release_handle(id); }
-        fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> { self.inner.create_noise(spec) }
-        fn create_scalar_f32(&mut self, v: f32) -> AuthorResult<HandleRecord> { self.inner.create_scalar_f32(v) }
-        fn create_state(&mut self, id: u64) -> AuthorResult<(u64, u64, TensorDesc)> { self.inner.create_state(id) }
-        fn state_handle(&self, sid: u64, ver: u64) -> AuthorResult<u64> { self.inner.state_handle(sid, ver) }
-        fn commit_state(&mut self, sid: u64, ver: u64, next: u64) -> AuthorResult<u64> { self.inner.commit_state(sid, ver, next) }
-        fn abort_state(&mut self, sid: u64, hs: &[u64]) { self.inner.abort_state(sid, hs); }
-        fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
-        fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
-            match phase {
-                MemoryPhase::Inspect => { self.inspects.fetch_add(1, Ordering::SeqCst); }
-                MemoryPhase::PreDecode { aggressive: true, .. } => { self.reliefs.fetch_add(1, Ordering::SeqCst); }
-                _ => {}
-            }
-            self.inner.memory_phase(phase)
-        }
+    impl UlyssesTransport for TestGangTransport {
         fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
         fn ulysses_broadcast_bytes(&mut self, p: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
             let s = self.bcast_seq;
@@ -1590,11 +1577,17 @@ mod tests {
                         usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
                     });
                     let mut session = AuthorSession::new(strassen::Engine::cpu(strassen::SmArch::Sm89), spec);
-                    let mut host = TestGangHost {
-                        inner: SessionRequestHost::new(&mut session).with_resolver(&resolver),
-                        rank_cfg: UlyssesRankConfig { rank, world_size },
-                        bus, bcast_seq: 0, gather_seq: 0, reliefs: relief, inspects: inspect,
-                    };
+                    let mut host = SessionRequestHost::new(&mut session)
+                        .with_resolver(&resolver)
+                        .with_ulysses_transport(TestGangTransport {
+                            rank_cfg: UlyssesRankConfig { rank, world_size },
+                            bus, bcast_seq: 0, gather_seq: 0,
+                        })
+                        .with_memory_phase_observer(move |phase| match phase {
+                            MemoryPhase::Inspect => { inspect.fetch_add(1, Ordering::SeqCst); }
+                            MemoryPhase::PreDecode { aggressive: true, .. } => { relief.fetch_add(1, Ordering::SeqCst); }
+                            _ => {}
+                        });
                     with_request(&mut host, |req| f(rank, req))
                 })
             }).collect();
@@ -1948,5 +1941,34 @@ mod tests {
         assert!(matches!(cancel_res[1], Err(AuthorError::Cancelled)));
         assert_eq!((cancel_attempts.load(Ordering::SeqCst), cancel_resets.load(Ordering::SeqCst), cancel_bus.p2p_sends.load(Ordering::SeqCst)), (2, 0, 0));
         assert!(cancel_reliefs.iter().all(|c| c.load(Ordering::SeqCst) == 0));
+    }
+
+    #[test]
+    fn stitch_host_tiles_f32_endpoint_ramp_matches_stitch_tiles_f32() {
+        let grid = TileGridPlan::build(20, 24, 12, 4, 4).unwrap();
+        let (nr, nc) = (grid.num_rows(), grid.num_cols());
+        let (th, tw) = (grid.y.lengths[0], grid.x.lengths[0]);
+        assert!(grid.all_tiles_same_size());
+        let shape = vec![nr * nc, 3, th, tw];
+        let vals: Vec<f32> = (0..shape.iter().product::<usize>())
+            .map(|i| ((i as f32 * 0.173).cos()) * 1.5 + (i as f32) * 1e-6)
+            .collect();
+        let host = HostTensor::from_f32(&vals, shape.clone()).unwrap();
+        let (fast, fast_sh) = stitch_host_tiles(&host, &grid, SpatialBlendMode::EndpointRamp).unwrap();
+
+        let mut rows = Vec::with_capacity(nr);
+        for r in 0..nr {
+            let mut row = Vec::with_capacity(nc);
+            for c in 0..nc {
+                row.push(slice_axis_f32(&vals, &shape, 0, r * nc + c, 1).unwrap());
+            }
+            rows.push(row);
+        }
+        let (ref_vals, ref_sh) = stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps).unwrap();
+        assert_eq!(fast_sh, ref_sh);
+        assert_eq!(fast.len(), ref_vals.len());
+        for (i, (&a, &b)) in fast.iter().zip(&ref_vals).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "F32 stitch_host_tiles mismatch at {i}: {a} vs {b}");
+        }
     }
 }

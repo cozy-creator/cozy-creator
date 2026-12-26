@@ -22,29 +22,31 @@ use strassen_components::vae::autoencoder_kl_net::{
     mount_autoencoder_kl_slot,
 };
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt,
-    is_pure_outpaint, outpaint_paste_allowed, patch_places, settle_pure_outpaint,
+    EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
+    outpaint_paste_allowed, plan_unpadded_overlap_placement, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
-    FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
+    FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
-    import_rope_pair, outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
+    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compress_staged_ref_latents,
+    concat_optional_tensors, decoded_host_tensor_to_rgba8, encode_image_dit_prompt,
+    finish_rgba8_webp_output, import_rope_pair, log_spatial_prune_stats,
+    outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
     prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
-    validate_text_hidden_seq,
 };
-use strassen_model::media::order_edit_reference;
+use strassen_model::staged_media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
     ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
-    resolve_prepared_or, validate_ref_grids_tokens,
+    active_primary_edit_frame, apply_in_place_edit_snapback_rgba8, checked_grid_area,
+    image_dit_package, load_full_res_edit_snapback_source, plan_image_dit_geometry,
+    resolve_prepared_or, should_apply_in_place_edit_snapback, vae_slot_mount,
+    validate_ref_grids_tokens,
 };
 
 use crate::config::{
@@ -113,6 +115,7 @@ fn klein_ref_prep_policy(
         },
         allow_outpaint_padding: allow_interior_preserve,
         allow_pixel_preserve: allow_interior_preserve,
+        unpadded_outpaint_placement: !allow_interior_preserve,
         stage_vlm_media: false,
     }
 }
@@ -201,6 +204,7 @@ async fn encode_klein_prompt<'r>(
     req: &mut Request<'r>,
     prompt: &str,
     expected_dim: usize,
+    enter_stage: bool,
 ) -> Result<(Tensor<'r>, usize)> {
     let formatted = format_klein_chat_prompt(prompt);
     let tok_opts = TokenizeOpts {
@@ -218,13 +222,10 @@ async fn encode_klein_prompt<'r>(
         .with_max_tokens(FLUX3_MAX_TEXT_TOKENS as u32)
         .with_overflow(Overflow::Truncate)
         .with_pad_to(pad_to);
-    let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
-    let seq = validate_text_hidden_seq(
-        &encoded.hidden,
-        expected_dim,
-        Some(FLUX3_MAX_TEXT_TOKENS),
-        "flux3_klein::encode_prompt",
-    )?;
+    let (encoded, seq) = encode_image_dit_prompt(
+        req, TE_SLOT, &te_spec, expected_dim, Some(FLUX3_MAX_TEXT_TOKENS), enter_stage, "flux3_klein::encode_prompt",
+    )
+    .await?;
     Ok((encoded.hidden, seq))
 }
 
@@ -444,85 +445,6 @@ fn flux3_klein_kv_cache_place(
             attention,
         )
     })
-}
-
-/// `source`: the patches of the first reference that the picture to extend fills. The model gets those alone, each at its place on the
-/// canvas (cr-629): what fills the rest for the VAE it would repeat.
-async fn maybe_compress_klein_ref_latents<'r>(
-    req: &mut Request<'r>,
-    mut ref_tensors: Vec<Tensor<'r>>,
-    ref_grids: &[(u32, u32)],
-    rgb_guides: Option<&[SpatialRgbGuide]>,
-    cond_in_ch: usize,
-    protect_first_ref: bool,
-    source: Option<(u32, u32, u32, u32)>,
-    prune_cfg: Option<&SpatialRefPruneConfig>,
-) -> Result<(
-    Vec<Tensor<'r>>,
-    Option<Vec<CompressedRefCoords>>,
-    SpatialRefPruneStats,
-)> {
-    let mut stats = SpatialRefPruneStats::default();
-    if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
-        return Ok((ref_tensors, None, stats));
-    }
-    if let Some(gs) = rgb_guides
-        && gs.len() != ref_tensors.len()
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "flux3_klein::spatial_prune".into(),
-            detail: format!("rgb_guides len ({}) != ref_tensors len ({})", gs.len(), ref_tensors.len()),
-        });
-    }
-    let mut coords_per_ref: Vec<CompressedRefCoords> = vec![None; ref_tensors.len()];
-    if let Some(rect) = source {
-        let (grid_rows, grid_cols) = (ref_grids[0].0 as usize, ref_grids[0].1 as usize);
-        let (col, row, cols, rows) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
-        ref_tensors[0] = req
-            .compute(&ref_tensors[0], |ops, x| {
-                let rows_only = ops.slice(ops.reshape(x, [grid_rows, grid_cols, cond_in_ch])?, 0, row, rows)?;
-                ops.reshape(ops.slice(rows_only, 1, col, cols)?, [rows * cols, cond_in_ch])
-            })
-            .await?;
-        coords_per_ref[0] = Some(patch_places(rect));
-    }
-    let Some(cfg) = prune_cfg else {
-        return Ok((ref_tensors, source.map(|_| coords_per_ref), stats));
-    };
-    // A lone reference is mostly the picture to change, whether or not the request says so.
-    let protect_first_ref = protect_first_ref || ref_tensors.len() == 1;
-    for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
-        let orig_tokens = (rh as usize) * (rw as usize);
-        if idx == 0 && protect_first_ref {
-            stats.record_uncompressed(coords_per_ref[0].as_ref().map_or(orig_tokens, Vec::len));
-            continue;
-        }
-        let lat_f32 = req.readback(ref_t).await?.to_f32()?;
-        let res = compress_spatial_ref_tokens_with_rgb_guide(
-            &lat_f32,
-            rh as usize,
-            rw as usize,
-            cond_in_ch,
-            None,
-            rgb_guides.map(|gs| &gs[idx]),
-            cfg,
-        )
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "flux3_klein::spatial_prune".into(),
-            detail: e.to_string(),
-        })?;
-        if stats.record_result(&res) {
-            let compressed_ht = HostTensor::from_f32_as(
-                &res.latents_f32,
-                [res.kept_tokens, cond_in_ch],
-                ref_t.dtype(),
-            )?;
-            *ref_t = req.import(compressed_ht).await?;
-            coords_per_ref[idx] = Some(res.coords_yx);
-        }
-    }
-    let any = coords_per_ref.iter().any(Option::is_some);
-    Ok((ref_tensors, any.then_some(coords_per_ref), stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1231,6 +1153,8 @@ struct KleinResumeMeta {
     ref_grids: Vec<(u32, u32)>,
     #[serde(default)]
     ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_ref_rope_offset: Option<(u32, u32)>,
     has_start_latent: bool,
 }
 
@@ -1286,6 +1210,24 @@ fn decode_klein_resume_checkpoint(
             })?,
         None => raw_ref_tokens,
     };
+    if let Some((ro, co)) = ckpt.meta.primary_ref_rope_offset {
+        let Some(&(rr, rc)) = ckpt.meta.ref_grids.first() else {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: "checkpoint primary_ref_rope_offset present with empty ref_grids".into(),
+            });
+        };
+        if ro.checked_add(rr).is_none_or(|end| end > rows)
+            || co.checked_add(rc).is_none_or(|end| end > cols)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint primary_ref_rope_offset ({ro}, {co}) + grid ({rr}x{rc}) exceeds target ({rows}x{cols})"
+                ),
+            });
+        }
+    }
     let img_tokens = checked_grid_area(rows, cols, op)?;
     let (pos_seq_exp, neg_seq_exp) = (ckpt.meta.pos_seq, ckpt.meta.neg_seq);
     let latent = ckpt.take_host_tensor("latent", &[img_tokens, cfg.in_channels], TensorDtypeCheck::Exact(DType::F32))?;
@@ -1375,6 +1317,7 @@ async fn run_klein_entrypoint<'r>(
         ref_latents,
         ref_grids,
         ref_compressed_coords,
+        primary_ref_rope_offset,
         latent_blend,
         outpaint_mask,
         raw_edit_source,
@@ -1420,6 +1363,7 @@ async fn run_klein_entrypoint<'r>(
             ref_latents,
             ckpt.meta.ref_grids,
             ckpt.meta.ref_compressed_coords,
+            ckpt.meta.primary_ref_rope_offset,
             latent_blend,
             ckpt.outpaint_mask,
             ckpt.edit_source,
@@ -1427,14 +1371,13 @@ async fn run_klein_entrypoint<'r>(
         )
     } else {
         // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
-        let _ = enter_text_encode_stage(req, TE_SLOT);
         let (pos_embeds, pos_seq) =
-            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
+            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim, true).await?;
         req.tap("text.hidden", &pos_embeds)?;
 
         let neg_pair = if !cfg.flow_map && layout.guidance_scale > 1.0 {
             Some(
-                encode_klein_prompt(req, &layout.negative_prompt, cfg.joint_attention_dim).await?,
+                encode_klein_prompt(req, &layout.negative_prompt, cfg.joint_attention_dim, false).await?,
             )
         } else {
             None
@@ -1522,31 +1465,23 @@ async fn run_klein_entrypoint<'r>(
         let protect_first_ref =
             layout.has_edit_target || layout.edit_frame.is_some() || interior_preserve || layout.upscale;
         let source = prep_refs.overlap_tok_rect.filter(|_| interior_preserve && ref_grids.first() == Some(&(rows, cols)));
-        let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
+        let (ref_tensors, ref_compressed_coords, spatial_stats) = compress_staged_ref_latents(
             req,
             ref_tensors,
             &ref_grids,
             Some(&ref_rgb_guides),
             cfg.cond_in_channels,
+            StagedRefLatentRank::Rank2,
             protect_first_ref,
             source,
+            1,
             policy.spatial_prune.as_ref(),
+            "flux3_klein::spatial_prune",
         )
         .await?;
-        if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
-            let kept_ratio = spatial_stats.tokens_after as f64 / spatial_stats.tokens_before as f64;
-            tracing::info!(
-                refs_compressed = spatial_stats.refs_compressed,
-                tokens_before = spatial_stats.tokens_before,
-                tokens_after = spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = spatial_stats.full_res_tokens,
-                pooled_2x2 = spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !ref_rgb_guides.is_empty(),
-                "FLUX.3 Klein spatial reference token compression complete"
-            );
-        }
+        log_spatial_prune_stats(
+            "FLUX.3 Klein", policy.spatial_prune.is_some(), &spatial_stats, !ref_rgb_guides.is_empty(),
+        );
 
         let ref_latents = concat_optional_tensors(req, ref_tensors, 0).await?;
 
@@ -1602,6 +1537,7 @@ async fn run_klein_entrypoint<'r>(
             ref_latents,
             ref_grids,
             ref_compressed_coords,
+            prep_refs.primary_ref_rope_offset,
             latent_blend,
             prep_refs.outpaint_mask,
             prep_refs.edit_source,
@@ -1618,7 +1554,18 @@ async fn run_klein_entrypoint<'r>(
     };
 
     // 4. 4D interleaved RoPE tables + zero timestep embedding (deterministic CPU rebuild < 1 ms).
-    let ref_specs: Vec<(u32, u32, u32, u32)> = ref_grids.iter().map(|&(r, c)| (r, c, 0, 0)).collect();
+    let ref_specs: Vec<(u32, u32, u32, u32)> = ref_grids
+        .iter()
+        .enumerate()
+        .map(|(idx, &(r, c))| {
+            let (ro, co) = if idx == 0 {
+                primary_ref_rope_offset.unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            (r, c, ro, co)
+        })
+        .collect();
     let rope_pos = flux3_rope_tables_with_compressed_refs(
         rows,
         cols,
@@ -1823,6 +1770,7 @@ async fn run_klein_entrypoint<'r>(
                 neg_seq: neg_pair.as_ref().map(|(_, s)| *s),
                 ref_grids,
                 ref_compressed_coords,
+                primary_ref_rope_offset,
                 has_start_latent,
             };
             let mut w = StepCheckpointWriter::new(KLEIN_CHECKPOINT_KIND, next_step, total_steps, meta);
@@ -1847,7 +1795,10 @@ async fn run_klein_entrypoint<'r>(
     let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
+    let interior_preserve_post = !layout.upscale
+        && !layout.references.is_empty()
+        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+    let (rgba_out, out_w, out_h, remaining_crop_box) = if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
         (&outpaint_mask, &raw_edit_source, &layout.edit_frame, layout.references.first())
     {
         let paste = outpaint_paste_allowed(
@@ -1857,13 +1808,49 @@ async fn run_klein_entrypoint<'r>(
             op: "flux3_klein::paste_original".into(),
             detail: e.to_string(),
         })?;
-    }
+        (rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
+    } else if should_apply_in_place_edit_snapback(
+        layout.has_edit_target,
+        layout.upscale,
+        interior_preserve_post,
+        layout.edit_frame,
+        !layout.references.is_empty(),
+    ) {
+        let (cropped, cw, ch) = match layout.single_ref_crop_box {
+            Some((l, t, cw, ch))
+                if cw > 0 && ch > 0 && l + cw <= layout.width && t + ch <= layout.height =>
+            {
+                let (sw, lu, tu, cwu, chu) = (
+                    layout.width as usize,
+                    l as usize,
+                    t as usize,
+                    cw as usize,
+                    ch as usize,
+                );
+                let mut out = Vec::with_capacity(cwu * chu * 4);
+                for y in tu..(tu + chu) {
+                    let start = (y * sw + lu) * 4;
+                    out.extend_from_slice(&rgba_full[start..start + cwu * 4]);
+                }
+                (out, cw, ch)
+            }
+            _ => (rgba_full, layout.width, layout.height),
+        };
+        let src = load_full_res_edit_snapback_source(
+            req,
+            &layout.references[0].artifact_id,
+            layout.edit_frame,
+            "flux3_klein::edit_snapback",
+        )
+        .await?;
+        let snapped = apply_in_place_edit_snapback_rgba8(&src, cropped, cw, ch, "flux.3-klein")?;
+        (snapped, cw, ch, None)
+    } else {
+        (rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
+    };
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
-    finish_rgba8_webp_output(
-        req, rgba_full, layout.width, layout.height, layout.single_ref_crop_box,
-    )
-    .await
+    finish_rgba8_webp_output(req, rgba_out, out_w, out_h, remaining_crop_box).await
 }
 
 // ============================================================================
@@ -1962,14 +1949,16 @@ fn build_klein_layout(
         },
         &spec.common, &ref_media, dim_overrides, is_staged,
         |idx, sw, sh, ew, eh, ef| {
-            let (rw, rh) = if let Some(active_ef) = active_primary_edit_frame(idx, spec.common.upscale, has_edit_target, ef, (sw, sh), (ew, eh)) {
+            if let Some(active_ef) = active_primary_edit_frame(idx, spec.common.upscale, has_edit_target, ef, (sw, sh), (ew, eh)) {
                 if active_ef.has_outpaint() && !interior_preserve {
-                    active_ef.overlap_dimensions(sw, sh)
-                } else {
-                    (ew, eh)
+                    let place = plan_unpadded_overlap_placement(sw, sh, ew, eh, &active_ef, FLUX3_PATCH_PX)
+                        .map_err(ModelError::InvalidInput)?;
+                    return Ok(place.dst_dims());
                 }
-            } else { (sw, sh) };
-            prepared_reference_dims(rw, rh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
+                return prepared_reference_dims(ew, eh, total_cond_refs)
+                    .map_err(|e| ModelError::InvalidInput(e.to_string()));
+            }
+            prepared_reference_dims(sw, sh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
         },
     )?;
     if is_single_upscale_canvas {
@@ -2012,29 +2001,9 @@ fn finalize_klein_hints(
 }
 
 fn flux2_vae_mount() -> CustomSlotMountFn {
-    Arc::new(|_engine, store, weights, slot_configs, _resources| {
-        let ckpt = weights
-            .checkpoint(VAE_SLOT)
-            .or_else(|| weights.checkpoint_by_leaf(VAE_SLOT))
-            .or_else(|| weights.checkpoint("transformer"))
-            .or_else(|| weights.checkpoint_by_leaf("transformer"))
-            .or_else(|| weights.checkpoint(DIT_SLOT))
-            .or_else(|| weights.checkpoint_by_leaf(DIT_SLOT))
-            .ok_or_else(|| ModelError::Weights(format!("missing required VAE checkpoint slot `{VAE_SLOT}`")))?;
-        let comp_name = if ckpt.header().component(VAE_SLOT).is_some() {
-            VAE_SLOT
-        } else {
-            weights
-                .component_name(VAE_SLOT)
-                .filter(|c| ckpt.header().component(c).is_some())
-                .unwrap_or(VAE_SLOT)
-        };
-        let vae_cfg = mount_autoencoder_kl_slot(store, VAE_SLOT, Arc::clone(ckpt), comp_name)
-            .map_err(|e| ModelError::Weights(format!("mount AutoencoderKLFlux2 slot `{VAE_SLOT}`: {e}")))?;
-        let vae_cfg_json = serde_json::to_value(&vae_cfg)
-            .map_err(|e| ModelError::Weights(format!("serialize VAE config: {e}")))?;
-        slot_configs.insert(VAE_SLOT.into(), vae_cfg_json);
-        Ok(())
+    vae_slot_mount(VAE_SLOT, DIT_SLOT, |store, slot, ckpt, comp| {
+        mount_autoencoder_kl_slot(store, slot, ckpt, comp)
+            .map_err(|e| ModelError::Weights(format!("mount AutoencoderKLFlux2 slot `{slot}`: {e}")))
     })
 }
 
@@ -2543,10 +2512,21 @@ mod tests {
         let multi_layout = multi_hints.prepared_state::<KleinResolvedLayout>().unwrap();
         let expected_4mp_wide = resolve_flux3_klein_size(2048, 1024, 4.0).unwrap();
         assert_eq!((multi_layout.width, multi_layout.height), expected_4mp_wide);
-        // Under `cr-584`, multi-ref edits keep reference 0 clean & unpadded (overlap 1024x1024)
-        // and disable `edit_preserve` interior locking/pasting.
+        // Under `cr-584` + `cr-665`, Workflow (2) multi-ref edits disable `edit_preserve` interior
+        // locking/pasting AND size reference 0 to its exact `FLUX3_PATCH_PX`-aligned overlap
+        // sub-rectangle inside the expanded target canvas (`1440x1440` inside `2880x1440`).
         assert!(multi_hints.features.get("edit_preserve").is_none());
-        let expected_multi_prep = prepared_reference_dims(1024, 1024, 2).unwrap();
+        let expected_multi_prep = plan_unpadded_overlap_placement(
+            1024,
+            1024,
+            expected_4mp_wide.0,
+            expected_4mp_wide.1,
+            &EditFrame::rect(-0.5, 0.0, 2.0, 1.0),
+            FLUX3_PATCH_PX,
+        )
+        .unwrap()
+        .dst_dims();
+        assert_eq!(expected_multi_prep, (1440, 1440));
         assert_eq!(
             (multi_layout.references[0].prep_width, multi_layout.references[0].prep_height),
             expected_multi_prep
@@ -2608,6 +2588,8 @@ mod tests {
         assert!(prep_multi.overlap_tok_rect.is_none(), "multi-ref must disable LatentEarly");
         assert!(prep_multi.edit_source.is_none(), "multi-ref must disable PixelPaste");
         assert!(prep_multi.outpaint_mask.is_none(), "multi-ref must not pad/mask reference 0");
+        assert_eq!((prep_multi.width, prep_multi.height), (64, 64));
+        assert_eq!(prep_multi.primary_ref_rope_offset, Some((0, 2)));
         let mut interior_layout = test_layout.clone();
         interior_layout.effective_prompt =
             "Replace the grey studio background with a dark stone dungeon and remove watermarks".into();
@@ -2618,6 +2600,8 @@ mod tests {
         assert!(prep_interior.overlap_tok_rect.is_none(), "Workflow (2) interior edit must disable LatentEarly");
         assert!(prep_interior.edit_source.is_none(), "Workflow (2) interior edit must disable PixelPaste");
         assert!(prep_interior.outpaint_mask.is_none(), "Workflow (2) interior edit must not pad reference 0");
+        assert_eq!((prep_interior.width, prep_interior.height), (64, 64));
+        assert_eq!(prep_interior.primary_ref_rope_offset, Some((0, 2)));
         let center_px = &prep_out.rgba[(32 * 128 + 64) * 4..(32 * 128 + 64) * 4 + 4];
         assert!(center_px[1] > 200 && center_px[0] < 40 && center_px[2] < 40 && center_px[3] == 255, "center overlap should stay opaque green: {center_px:?}");
 
@@ -2701,8 +2685,18 @@ mod tests {
                         let wall = |rows: usize, cols: usize| {
                             SpatialRgbGuide::from_rgb8(&vec![255u8; rows * cols * 16 * 16 * 3], cols * 16, rows * 16, rows, cols).unwrap()
                         };
-                        let (refs, places, _) = maybe_compress_klein_ref_latents(
-                            req, refs, &[(4, 6), (2, 2)], Some(&[wall(4, 6), wall(2, 2)]), 2, true, Some((1, 1, 3, 2)), prune.as_ref(),
+                        let (refs, places, _) = compress_staged_ref_latents(
+                            req,
+                            refs,
+                            &[(4, 6), (2, 2)],
+                            Some(&[wall(4, 6), wall(2, 2)]),
+                            2,
+                            StagedRefLatentRank::Rank2,
+                            true,
+                            Some((1, 1, 3, 2)),
+                            1,
+                            prune.as_ref(),
+                            "flux3_klein::spatial_prune",
                         )
                         .await?;
                         Ok((req.readback(&refs[0]).await?.to_f32()?, places.unwrap()))
@@ -2922,6 +2916,7 @@ mod tests {
                 neg_seq: None,
                 ref_grids: vec![],
                 ref_compressed_coords: None,
+                primary_ref_rope_offset: None,
                 has_start_latent: false,
             },
         );
@@ -2966,6 +2961,7 @@ mod tests {
                 neg_seq: Some(2),
                 ref_grids: vec![(2, 1), (2, 1)],
                 ref_compressed_coords: None,
+                primary_ref_rope_offset: None,
                 has_start_latent: true,
             },
         );
@@ -3012,6 +3008,48 @@ mod tests {
         assert_eq!(dec_full.next_step, 5);
         assert_eq!(dec_full.meta.neg_seq, Some(2));
         assert_eq!(dec_full.meta.ref_grids, vec![(2, 1), (2, 1)]);
+
+        // 2b. Workflow (2) `primary_ref_rope_offset` round-trips cleanly and rejects out-of-bounds
+        //     offsets fail-closed (`cr-665`).
+        let lat_2x2 = HostTensor::from_f32(&[0.25_f32; 16], [4, 4]).unwrap();
+        let ref_1x1 = HostTensor::from_f32_as(&[0.5_f32; 8], [2, 4], DType::Bf16).unwrap();
+        let make_wf2_ckpt = |offset: Option<(u32, u32)>| {
+            let mut w = StepCheckpointWriter::new(
+                KLEIN_CHECKPOINT_KIND,
+                2,
+                20,
+                KleinResumeMeta {
+                    seed: 99,
+                    rows: 2,
+                    cols: 2,
+                    pos_seq: 3,
+                    neg_seq: Some(2),
+                    ref_grids: vec![(1, 1), (1, 1)],
+                    ref_compressed_coords: None,
+                    primary_ref_rope_offset: offset,
+                    has_start_latent: false,
+                },
+            );
+            w.push_host_tensor("latent", lat_2x2.clone()).unwrap();
+            w.push_host_tensor("pos_embeds", pos.clone()).unwrap();
+            w.push_host_tensor("neg_embeds", neg.clone()).unwrap();
+            w.push_host_tensor("ref_latents", ref_1x1.clone()).unwrap();
+            w.finish().unwrap()
+        };
+        let dec_wf2 = decode_klein_resume_checkpoint(
+            &make_wf2_ckpt(Some((1, 1))), &cfg_layout, &tiny_cfg, 2, 2, false, 2, 20,
+        )
+        .unwrap();
+        assert_eq!(dec_wf2.meta.primary_ref_rope_offset, Some((1, 1)));
+        assert!(dec_wf2.latent_blend.is_none());
+        assert!(dec_wf2.outpaint_mask.is_none());
+        assert!(
+            decode_klein_resume_checkpoint(
+                &make_wf2_ckpt(Some((1, 2))), &cfg_layout, &tiny_cfg, 2, 2, false, 2, 20,
+            )
+            .is_err(),
+            "out-of-bounds primary_ref_rope_offset must fail closed"
+        );
         assert!(dec_full.meta.has_start_latent);
         assert_eq!(dec_full.latent, latent);
         assert_eq!(dec_full.pos_embeds, pos);
@@ -3626,6 +3664,7 @@ mod tests {
                                     neg_seq: Some(neg_seq_eq),
                                     ref_grids: rg_c,
                                     ref_compressed_coords: Some(cc_c),
+                                    primary_ref_rope_offset: None,
                                     has_start_latent: false,
                                 },
                             );
@@ -3659,5 +3698,104 @@ mod tests {
             resume_diff < 5e-2,
             "FLUX.3 Klein KvCache cr-497 pause/resume with ref_compressed_coords must match uninterrupted run (max_diff={resume_diff})"
         );
+    }
+
+    #[test]
+    fn klein_workflow2_unpadded_placement_aligns_4d_rope_and_pure_crop_multi_ref() {
+        use crate::config::FLUX3_IMAGE_ROPE_SCALE;
+        use crate::model::flux3_4d_positions_with_compressed_refs;
+
+        let mut base_layout = package()
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": "Swap the person in <r0> with <r1> inside a stone dungeon",
+                    "width": 128,
+                    "height": 64
+                }),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<KleinResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        base_layout.has_edit_target = true;
+
+        // 1. Workflow (2) Edit + Canvas Expansion across all 5 outpaint geometries:
+        //    ZERO padding, ZERO outpaint_mask, ZERO LatentEarly, exact overlap sub-rect dims,
+        //    and 4D RoPE `(h, w)` coordinates of ref 0 match the exact target canvas patches!
+        let cases = [
+            ("symmetric", EditFrame::rect(-0.25, 0.0, 1.50, 1.0), 64u32, 64u32, 96u32, 64u32),
+            ("right_only", EditFrame::rect(0.0, 0.0, 1.50, 1.0), 64, 64, 96, 64),
+            ("left_only", EditFrame::rect(-0.50, 0.0, 1.50, 1.0), 64, 64, 96, 64),
+            ("zoom_4side", EditFrame::rect(-0.25, -0.25, 1.50, 1.50), 64, 64, 96, 96),
+            ("crop_plus_outpaint", EditFrame::rect(0.20, 0.0, 1.20, 1.0), 100, 100, 192, 160),
+        ];
+        for (name, ef, sw, sh, tw, th) in cases {
+            let mut l = base_layout.clone();
+            l.width = tw;
+            l.height = th;
+            l.rows = th / FLUX3_PATCH_PX;
+            l.cols = tw / FLUX3_PATCH_PX;
+            l.edit_frame = Some(ef);
+            let rgba = vec![40u8, 190, 60, 255].repeat((sw * sh) as usize);
+            let prep = prepare_klein_reference_rgba(&rgba, (sw, sh), 0, &l, Some(ef), 3, FLUX3_PATCH_PX).unwrap();
+            assert!(prep.outpaint_mask.is_none(), "{name}: no mask in Workflow (2)");
+            assert!(prep.overlap_tok_rect.is_none(), "{name}: no LatentEarly in Workflow (2)");
+            assert!(prep.edit_source.is_none(), "{name}: no PixelPaste in Workflow (2)");
+            let (ro, co) = prep.primary_ref_rope_offset.expect("shifted RoPE offset");
+            let (rr, rc) = (prep.height / FLUX3_PATCH_PX, prep.width / FLUX3_PATCH_PX);
+            assert!(ro + rr <= l.rows && co + rc <= l.cols, "{name}: ref0 sub-rect fits inside target");
+            let txt_tokens = 4usize;
+            let ref_specs = vec![(rr, rc, ro, co), (4, 4, 0, 0)];
+            let coords = flux3_4d_positions_with_compressed_refs(
+                l.rows, l.cols, txt_tokens, &ref_specs, None, FLUX3_IMAGE_ROPE_SCALE,
+            )
+            .unwrap();
+            let img_tokens = (l.rows as usize) * (l.cols as usize);
+            let ref0_start = img_tokens + txt_tokens;
+            for r in 0..(rr as usize) {
+                for c in 0..(rc as usize) {
+                    let ref_pos = &coords[ref0_start + r * (rc as usize) + c];
+                    let tgt_pos = &coords[(ro as usize + r) * (l.cols as usize) + (co as usize + c)];
+                    assert_eq!(
+                        (ref_pos[1].to_bits(), ref_pos[2].to_bits()),
+                        (tgt_pos[1].to_bits(), tgt_pos[2].to_bits()),
+                        "{name}: Klein ref0 ({r},{c}) 4D RoPE must match target ({},{})",
+                        ro as usize + r,
+                        co as usize + c
+                    );
+                    assert_eq!(ref_pos[3], -1.0);
+                }
+            }
+            // Ref 2 stays unshifted on layer -2.
+            let ref1_pos = &coords[ref0_start + (rr as usize) * (rc as usize)];
+            assert_eq!(ref1_pos.as_slice(), &[0.0, 0.0, 0.0, -2.0]);
+        }
+
+        // 2. Multi-ref pure crop (`{x: 0.20, y: 0.05, w: 0.55, h: 0.65}`): clean crop with zero
+        //    stretch, zero outpaint mask, and `primary_ref_rope_offset == None`.
+        let pure_crop = EditFrame::rect(0.20, 0.05, 0.55, 0.65);
+        let mut l_crop = base_layout;
+        l_crop.width = 96;
+        l_crop.height = 112;
+        l_crop.rows = 7;
+        l_crop.cols = 6;
+        l_crop.edit_frame = Some(pure_crop);
+        let mut img = Vec::with_capacity(100 * 100 * 4);
+        for y in 0..100u32 {
+            for x in 0..100u32 {
+                let inside = (20..75).contains(&x) && (5..70).contains(&y);
+                img.extend_from_slice(if inside { &[20, 220, 40, 255] } else { &[220, 20, 20, 255] });
+            }
+        }
+        let prep_crop = prepare_klein_reference_rgba(&img, (100, 100), 0, &l_crop, Some(pure_crop), 3, FLUX3_PATCH_PX).unwrap();
+        assert!(prep_crop.outpaint_mask.is_none());
+        assert!(prep_crop.overlap_tok_rect.is_none());
+        assert!(prep_crop.primary_ref_rope_offset.is_none());
+        let mid = (((prep_crop.height / 2) * prep_crop.width + prep_crop.width / 2) * 4) as usize;
+        assert!(prep_crop.rgba[mid + 1] > 200 && prep_crop.rgba[mid] < 40, "cropped interior must stay green");
     }
 }

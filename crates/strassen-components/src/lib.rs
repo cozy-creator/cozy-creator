@@ -1,4 +1,4 @@
-//! Shared cross-model neural, manifest, budget, media, and deterministic fixture components
+//! Shared cross-model neural, manifest, budget, and deterministic fixture components
 //! for Cozy's Rust model runtimes over [`strassen`] and [`strassen_media`].
 //!
 //! Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`:
@@ -7,7 +7,6 @@
 //!   `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising helpers.
 //! - Diffusion schedules, sinusoidal timestep embeddings, and masked ancestral Euler live in
 //!   [`strassen::diffusion`] (canonical single source of truth).
-//! - [`media`]: Canonical shared image codec & pixel conversion helpers over [`strassen_media`].
 //! - [`vae`]: Shared stateless `Ops` VAEs: Conv2d `AutoencoderKL` / `AutoencoderKLFlux2`
 //!   ([`vae::autoencoder_kl_net`]) and `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage`
 //!   ([`vae::qwen_image_net`]).
@@ -18,7 +17,6 @@
 
 pub mod budgets;
 pub mod fixture;
-pub mod media;
 pub mod vae;
 
 /// Crate-wide result alias unified with [`strassen::Result`].

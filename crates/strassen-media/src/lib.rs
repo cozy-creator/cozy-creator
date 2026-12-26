@@ -82,20 +82,22 @@ pub use aspect::{
 pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, PreparedEditFrame,
-    aspect_ratio_mismatches, build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8,
-    crop_edit_frame_overlap_rgba8, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed,
-    overlap_patches, patch_places, prepare_edit_frame, prepare_edit_frame_rgba8,
+    UnpaddedOverlapPlacement, aspect_ratio_mismatches, build_latent_keep_weights_f32,
+    crop_edit_frame_overlap_rgb8, crop_edit_frame_overlap_rgba8, crop_unpadded_overlap_rgb8,
+    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, overlap_patches, patch_places,
+    plan_unpadded_overlap_placement, prepare_edit_frame, prepare_edit_frame_rgba8,
     prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
-    prepare_edit_frame_with_options, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
-    settle_pure_outpaint,
+    prepare_edit_frame_with_options, prepare_unpadded_overlap_rgba8, resize_unpadded_overlap_rgb8,
+    resolve_effective_edit_frame, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 pub use edit_preserve::{
-    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
-    KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
-    KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
-    Kept, SourceImage, blend_outpaint_mask_rgb8, is_transparent, keep_unchanged,
-    keep_unchanged_with_config, paste_original_rgba8, preserve_unchanged_rgb8,
-    preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
+    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_FEATHER_FRACTION,
+    KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE,
+    KEEP_MEASURE_SIDE, KEEP_MIN_STILL, KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E,
+    KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
+    is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
+    preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
+    snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,
@@ -106,13 +108,15 @@ pub use fit::{
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
     PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
-    check_finite_rgb, check_pixel_limit, composite_rgba8_over_white,
+    check_finite_rgb, check_pixel_limit, composite_channel_over_white, composite_rgba8_over_white,
     composite_rgba8_over_white_in_place, decode_webp_lossless_header, decode_webp_lossless_rgba,
     encode_image_rgb, encode_image_rgba, encode_png_rgb, encode_png_rgba, encode_png_rgba_auto,
     encode_ppm_rgb, encode_webp_rgb, encode_webp_rgba, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8,
-    merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, plane_extrema_u8, probe_bytes, probe_file,
-    probe_jpeg_orientation_file, rgb8_to_nchw_f32, rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1,
-    rgb8_to_rgba8, rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8,
+    merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, planar_bf16_neg1_pos1_to_rgba8,
+    plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file, rgb8_to_nchw_f32,
+    rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
+    rgba8_to_rgb8,
     split_rgba8_to_rgb_and_alpha, try_decode_ppm_p6, write_image_rgb,
 };
 #[cfg(feature = "ffmpeg")]
@@ -147,8 +151,7 @@ pub use mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
-    mux_video_with_source_audio,
-    ffprobe_available,
+    ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
@@ -175,12 +178,14 @@ pub use tiling::{
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
+    stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
     DecodedPackedRgb8Video, DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames,
-    extract_stereo_audio_window, frames_shown, select_aac_sample_rate, trim_stereo_audio_to_frames,
+    extract_stereo_audio_window, extract_stereo_audio_window_at_frame, frames_shown,
+    select_aac_sample_rate, slice_stereo_audio_for_frame_range, trim_stereo_audio_to_frames,
 };
 #[cfg(feature = "ffmpeg")]
 pub use video::{

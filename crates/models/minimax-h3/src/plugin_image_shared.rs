@@ -15,15 +15,17 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::QuantLane;
 use strassen_media::edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
-    crop_edit_frame_overlap_rgb8, overlap_patches, prepare_edit_frame_with_options,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, UnpaddedOverlapPlacement,
+    aspect_ratio_mismatches, crop_unpadded_overlap_rgb8, overlap_patches,
+    plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
 };
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, outpaint_early_clamp_steps, prepare_flow_outpaint_from_host,
+    blend_flow_outpaint_velocity, encode_image_dit_prompt, outpaint_early_clamp_steps,
+    prepare_flow_outpaint_from_host,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -32,9 +34,10 @@ use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
     FlowOutpaintHost, ModelError, ResolvedImageRef, Result as ModelResult, StepCheckpointReader,
     StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedPrepareCtx, WeightSlots,
-    checked_grid_area, detect_component_quant_lane, estimate_reference_tokens,
-    expect_flow_outpaint_host, prefetch_checkpoint_needs, reference_conditioned_seed,
-    stage_image_references, validate_ref_grids_tokens,
+    apply_in_place_edit_snapback_rgb8, checked_grid_area, detect_component_quant_lane,
+    estimate_reference_tokens, expect_flow_outpaint_host, load_full_res_edit_snapback_source,
+    prefetch_checkpoint_needs, reference_conditioned_seed, stage_image_references,
+    validate_ref_grids_tokens,
 };
 use tensorfs::store::Checkpoint;
 
@@ -78,6 +81,18 @@ pub(crate) async fn open_staged_references(
     Ok(images)
 }
 
+/// Result of applying an explicit `edit_frame` to `<Picture 1>` in `minimax-h3-image` / `p-h3-image`.
+#[derive(Debug, Default)]
+pub(crate) struct H3AppliedEditFrame {
+    /// Workflow (1) pure-outpaint pixel mask (`None` on Workflow (2) and pure crop).
+    pub(crate) outpaint_mask: Option<Vec<u8>>,
+    /// Workflow (1) pure-outpaint `LatentEarly` overlap patch rect inside `(target_lat_h/2, target_lat_w/2)`.
+    pub(crate) overlap_tok_rect: Option<(u32, u32, u32, u32)>,
+    /// Workflow (2) edit + canvas expansion exact unpadded overlap placement inside
+    /// `(target_width, target_height)` (`None` on Workflow (1) and pure crop, `cr-665`).
+    pub(crate) unpadded_placement: Option<UnpaddedOverlapPlacement>,
+}
+
 pub(crate) fn apply_h3_edit_frame(
     edit_frame: Option<EditFrame>,
     ref_decoded: &mut [(u32, u32, Vec<u8>)],
@@ -86,33 +101,40 @@ pub(crate) fn apply_h3_edit_frame(
     vae_grid: u32,
     fill: OutpaintFill,
     allow_outpaint_padding: bool,
-) -> strassen::Result<(Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
+) -> strassen::Result<H3AppliedEditFrame> {
     let Some(frame) = edit_frame else {
-        return Ok((None, None));
+        return Ok(H3AppliedEditFrame::default());
     };
-    let (mut mask, mut overlap_tok_rect) = (None, None);
+    let mut out = H3AppliedEditFrame::default();
     if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
         && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
     {
         if frame.has_outpaint() && !allow_outpaint_padding {
-            // Multi-ref or prompt-driven interior edit (`cr-584`): crop cleanly to the source
-            // overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent lock.
-            let (ov_rgb, ov_w, ov_h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &frame)
+            // Workflow (2) Edit + Canvas Expansion (`cr-584`, `cr-665`): crop `<Picture 1>` cleanly
+            // to the source overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent
+            // lock, and record its exact `vae_grid`-aligned sub-rectangle placement inside
+            // `(target_width, target_height)` for 1:1 VAE scaling + shifted RoPE anchoring.
+            let placement = plan_unpadded_overlap_placement(
+                *w0, *h0, target_width, target_height, &frame, vae_grid,
+            )
+            .map_err(strassen::Error::Config)?;
+            let (ov_rgb, ov_w, ov_h) = crop_unpadded_overlap_rgb8(rgb0, *w0, *h0, &placement)
                 .map_err(strassen::Error::Config)?;
             (*w0, *h0, *rgb0) = (ov_w, ov_h, ov_rgb);
-            return Ok((None, None));
+            out.unpadded_placement = Some(placement);
+            return Ok(out);
         }
         let p = prepare_edit_frame_with_options(
             rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
         )
         .map_err(strassen::Error::Config)?;
         if p.mask_gray.is_some() {
-            overlap_tok_rect = overlap_patches(p.overlap_rect, vae_grid);
+            out.overlap_tok_rect = overlap_patches(p.overlap_rect, vae_grid);
         }
-        mask = p.mask_gray;
+        out.outpaint_mask = p.mask_gray;
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
     }
-    Ok((mask, overlap_tok_rect))
+    Ok(out)
 }
 
 pub(crate) fn validate_even_latent_grid(
@@ -157,14 +179,8 @@ pub(crate) async fn encode_qwen3_vl_prompt<'r>(
         .with_media(media_items)
         .with_taps(taps)
         .with_special(false, true);
-    let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
-    let hidden_last = encoded.hidden.shape().last().copied().unwrap_or(0);
-    if hidden_last != expected_hidden_dim {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!("Qwen3-VL hidden_dim {hidden_last} != expected {expected_hidden_dim}"),
-        });
-    }
+    let (encoded, _) =
+        encode_image_dit_prompt(req, TE_SLOT, &te_spec, expected_hidden_dim, None, false, op).await?;
     let tags = h3_token_tags_from_token_kinds(&encoded.meta.kinds);
     Ok((encoded.hidden, encoded.meta.token_count, tags))
 }
@@ -179,6 +195,8 @@ pub(crate) async fn resolve_adaln_source(
     if let Some(src) = static_src {
         return Ok(src.clone());
     }
+    // `PrecomputedAdalnTables::compute_on_request` runs `sinusoid -> linear_1 -> silu -> linear_2 -> silu`
+    // in F32 and casts `temb` to `DType::Bf16` strictly after the final `silu` (`cr-669`).
     let pre = PrecomputedAdalnTables::compute_on_request(req, "model", dit_cfg, req_t, req_pairs, DType::Bf16).await?;
     Ok(H3AdalnSource::Precomputed(pre))
 }
@@ -256,6 +274,8 @@ pub(crate) struct H3ImageResumeMeta {
     pub(crate) ref_grids: Vec<(u32, u32)>,
     #[serde(default)]
     pub(crate) ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) primary_ref_rope_offset: Option<(u32, u32)>,
 }
 
 pub(crate) struct H3ImageResumeState {
@@ -435,6 +455,28 @@ pub(crate) fn decode_h3_image_resume_checkpoint(
             op: op.into(),
             detail: format!("checkpoint cond_len {} != summed ref_grids rows {ref_rows}", ckpt.meta.cond_len),
         });
+    }
+    if let Some((ro, co)) = ckpt.meta.primary_ref_rope_offset {
+        let Some(&(rh, rw)) = ckpt.meta.ref_grids.first() else {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: "checkpoint primary_ref_rope_offset present with empty ref_grids".into(),
+            });
+        };
+        if ro.checked_add(rh / 2).is_none_or(|end| end > lat_h / 2)
+            || co.checked_add(rw / 2).is_none_or(|end| end > lat_w / 2)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint primary_ref_rope_offset ({ro}, {co}) + patch grid ({}x{}) exceeds target ({}x{})",
+                    rh / 2,
+                    rw / 2,
+                    lat_h / 2,
+                    lat_w / 2
+                ),
+            });
+        }
     }
     if ckpt.meta.text_len == 0
         || ckpt.meta.token_tags.len() != ckpt.meta.text_len
@@ -1742,6 +1784,9 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     pub(crate) decode_op_name: &'a str,
     pub(crate) output_tap_name: &'a str,
     pub(crate) output_format: ImageFormat,
+    /// Optional `(primary_ref_artifact_id, edit_frame, model_label)` for automatic drift-less
+    /// localized edit snapback (`cr-667`) on in-place `<edit:name>` runs (non-upscale, non-outpaint).
+    pub(crate) in_place_snapback: Option<(&'a str, Option<EditFrame>, &'a str)>,
 }
 
 pub(crate) async fn decode_and_finish_h3_image(
@@ -1782,6 +1827,15 @@ pub(crate) async fn decode_and_finish_h3_image(
         )
         .map_err(|e| invalid_op("preserve_unchanged_rgb8_masked", e))?
         .0
+    } else if let Some((ref_artifact_id, edit_frame, model_label)) = spec.in_place_snapback {
+        let src = load_full_res_edit_snapback_source(
+            req,
+            ref_artifact_id,
+            edit_frame,
+            "h3_image::edit_snapback",
+        )
+        .await?;
+        apply_in_place_edit_snapback_rgb8(&src, chunk.data, out_w, out_h, model_label)?
     } else {
         chunk.data
     };
@@ -1931,6 +1985,7 @@ mod tests {
             token_tags: vec![1, 0],
             ref_grids: vec![(2, 4)],
             ref_compressed_coords: None,
+            primary_ref_rope_offset: None,
         };
         let base_expect = |can_inherit_canvas: bool, allow_outpaint: bool| H3ImageResumeExpect {
             op: "test::resume",
@@ -2011,6 +2066,7 @@ mod tests {
             token_tags: vec![1, 1],
             ref_grids: vec![],
             ref_compressed_coords: None,
+            primary_ref_rope_offset: None,
         };
         let ph3_expect = H3ImageResumeExpect {
             expected_first_step: 2,
@@ -2050,6 +2106,65 @@ mod tests {
                 &raw_ph3[..raw_ph3.len() - 3], H3ImageCheckpointKind::PH3Image, &ph3_expect,
             )
             .is_err()
+        );
+        // Workflow (2) `primary_ref_rope_offset` round-trips cleanly and rejects out-of-bounds offsets fail-closed (`cr-665`).
+        let mut wf2_meta = base_meta.clone();
+        wf2_meta.cond_len = 1;
+        wf2_meta.ref_grids = vec![(2, 2)];
+        wf2_meta.primary_ref_rope_offset = Some((0, 1));
+        let cond_1 = HostTensor::from_f32(&[0.75_f32; 4], [1, 4]).unwrap();
+        let raw_wf2 = build_h3_image_checkpoint_writer(
+            H3ImageCheckpointKind::MinimaxH3Image,
+            H3ImagePausedState {
+                next_step: 2,
+                total_steps: 6,
+                state: state.clone(),
+                audio_state: None,
+                refined_text: text.clone(),
+                cond_rows: Some(cond_1.clone()),
+                latent_blend: None,
+            },
+            wf2_meta.clone(),
+            None,
+            None,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        let (dec_wf2, _, _) = decode_h3_image_resume_checkpoint(
+            &raw_wf2, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, false),
+        )
+        .unwrap();
+        assert_eq!(dec_wf2.meta.primary_ref_rope_offset, Some((0, 1)));
+        assert!(dec_wf2.latent_blend.is_none());
+        assert!(dec_wf2.outpaint_mask.is_none());
+
+        let mut bad_offset_meta = wf2_meta;
+        bad_offset_meta.primary_ref_rope_offset = Some((0, 2)); // 2 + (2/2) = 3 > target_lat_w/2 (2)
+        let raw_bad_off = build_h3_image_checkpoint_writer(
+            H3ImageCheckpointKind::MinimaxH3Image,
+            H3ImagePausedState {
+                next_step: 2,
+                total_steps: 6,
+                state: state.clone(),
+                audio_state: None,
+                refined_text: text.clone(),
+                cond_rows: Some(cond_1),
+                latent_blend: None,
+            },
+            bad_offset_meta,
+            None,
+            None,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        assert!(
+            decode_h3_image_resume_checkpoint(
+                &raw_bad_off, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, false),
+            )
+            .is_err(),
+            "out-of-bounds primary_ref_rope_offset must fail closed"
         );
         // Missing audio_state in CoupledAudio and unexpected audio_state in PddSingle fail closed.
         let raw_ph3_missing_a = build_h3_image_checkpoint_writer(
@@ -2357,6 +2472,7 @@ mod tests {
                                 token_tags: vec![1],
                                 ref_grids: vec![(2, 2)],
                                 ref_compressed_coords: None,
+                                primary_ref_rope_offset: None,
                             },
                             None,
                             None,
@@ -2517,6 +2633,7 @@ mod tests {
                                 token_tags: vec![1],
                                 ref_grids: vec![],
                                 ref_compressed_coords: None,
+                                primary_ref_rope_offset: None,
                             },
                             None,
                             None,
@@ -2702,6 +2819,83 @@ mod tests {
         let lone = pack(1, &noisy_ref_lat, Some(&rgb_guide), false);
         assert_eq!(lone.cond_row_count, 144, "a lone reference stays whole");
         assert!(lone.ref_compressed_coords.is_none());
+
+        // 2a-ii. Targeted `WhiteMarginPruneConfig` (`cr-677`): active even in `Quality`
+        // (`prune_cfg = None`) and on a lone non-edit character sheet, preserves 100% of an edit
+        // `<Picture 1>` base (`protect_first_ref = true`), and leaves a sage-green wall untouched!
+        let wm_cfg = WhiteMarginPruneConfig::default();
+        let mut sage_rgb = vec![0u8; img_w * img_h * 3];
+        for px in sage_rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&[184, 200, 180]);
+        }
+        let sage_guide =
+            SpatialRgbGuide::from_rgb8(&sage_rgb, img_w, img_h, (rh / 2) as usize, (rw / 2) as usize)
+                .unwrap();
+
+        let wm_single_sheet = crate::image_h3::pack_h3_image_condition_and_target_latents_with_pruning(
+            &[(rh, rw, &noisy_ref_lat)],
+            &[(rh, rw, ref_noise.as_slice())],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            None,
+            Some(&wm_cfg),
+            Some(std::slice::from_ref(&rgb_guide)),
+            false,
+        )
+        .unwrap();
+        // 4×4 foreground + 1-token halo = 6×6 = 36 kept / 144 total -> 108 dropped (75%)!
+        assert_eq!(wm_single_sheet.cond_row_count, 36);
+        assert_eq!(wm_single_sheet.white_margin_pruned.len(), 1);
+        assert_eq!(wm_single_sheet.white_margin_pruned[0].ref_idx, 0);
+        assert_eq!(wm_single_sheet.white_margin_pruned[0].kept_tokens, 36);
+        assert_eq!(wm_single_sheet.white_margin_pruned[0].dropped_tokens, 108);
+        let wm_layout = build_h3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(rh, rw, None)],
+            wm_single_sheet.ref_compressed_coords.as_deref(),
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(wm_layout.reference_rows, 36);
+        let wm_ph3_layout = build_ph3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(rh, rw, None)],
+            wm_single_sheet.ref_compressed_coords.as_deref(),
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(wm_ph3_layout.condition_rows, 36);
+
+        // Edit `<Picture 1>` (`protect_first_ref = true`) MUST NEVER be pruned even if white-bordered,
+        // while non-edit `<Picture 2>` (character sheet) IS pruned and `<Picture 3>` (sage wall) stays whole!
+        let wm_edit_plus_refs = crate::image_h3::pack_h3_image_condition_and_target_latents_with_pruning(
+            &[
+                (rh, rw, &noisy_ref_lat),
+                (rh, rw, &noisy_ref_lat),
+                (rh, rw, &noisy_ref_lat),
+            ],
+            &[
+                (rh, rw, ref_noise.as_slice()),
+                (rh, rw, ref_noise.as_slice()),
+                (rh, rw, ref_noise.as_slice()),
+            ],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            None,
+            Some(&wm_cfg),
+            Some(&[rgb_guide.clone(), rgb_guide.clone(), sage_guide]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(wm_edit_plus_refs.cond_row_count, 144 + 36 + 144);
+        assert_eq!(wm_edit_plus_refs.white_margin_pruned.len(), 1);
+        assert_eq!(wm_edit_plus_refs.white_margin_pruned[0].ref_idx, 1);
 
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,
@@ -3292,6 +3486,7 @@ mod tests {
                                 token_tags: vec![1],
                                 ref_grids: vec![(4, 4)],
                                 ref_compressed_coords: Some(coords_c),
+                                primary_ref_rope_offset: None,
                             },
                             None,
                             None,

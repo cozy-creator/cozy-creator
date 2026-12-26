@@ -263,6 +263,17 @@ fn permute_5d_conv3d_cl_to_cf(
     (dst_shape, out)
 }
 
+/// Returns `true` when an encoded 5D Conv3d tensor shape `[C_out, kT, kH, kW, C_in]` is stored
+/// channels-last and needs permutation to channels-first `[C_out, C_in, kT, kH, kW]` for
+/// `ops.conv3d`, covering both `conv_in.weight` (`expected_in_ch = cfg.in_channels`) and internal
+/// / `conv_out` weights (`expected_in_ch = cfg.channels`) (`cr-669`).
+#[inline]
+fn should_permute_5d_conv3d_cl_to_cf(shape: &[u64], expected_in_ch: usize) -> bool {
+    shape.len() == 5
+        && (shape[4] as usize) == expected_in_ch
+        && matches!((shape[1], shape[2], shape[3]), (1, 1, 1) | (3, 3, 3))
+}
+
 /// Mount `LatentResizer3D` checkpoint onto `store` under `slot`, reshaping 5D depthwise
 /// `*.dwconv.weight` `[C, 1, k, 1, 1]` -> F32 3D `[C, 1, k]` (and `*.dwconv.bias` -> F32 `[C]`)
 /// so `ops.conv1d` executes natively on GPU without shape mismatch, and decoding any encoded 5D
@@ -348,13 +359,15 @@ pub fn mount_latent_resizer_3d(
                                     )));
                                 }
                             };
-                            let (shape, bytes) = if t.shape.len() == 5
-                                && (t.shape[4] as usize) == cfg.channels
-                                && matches!(
-                                    (t.shape[1], t.shape[2], t.shape[3]),
-                                    (1, 1, 1) | (3, 3, 3)
-                                )
-                            {
+                            let expected_in_ch = if t.key == "conv_in.weight" {
+                                cfg.in_channels
+                            } else {
+                                cfg.channels
+                            };
+                            let (shape, bytes) = if should_permute_5d_conv3d_cl_to_cf(
+                                &t.shape,
+                                expected_in_ch,
+                            ) {
                                 permute_5d_conv3d_cl_to_cf(
                                     bytes,
                                     [
@@ -941,5 +954,14 @@ mod tests {
         let (pw_shape, pw_out) = permute_5d_conv3d_cl_to_cf(pw_raw.clone(), [2, 1, 1, 1, 4], 2);
         assert_eq!(pw_shape, vec![2, 4, 1, 1, 1]);
         assert_eq!(pw_out, pw_raw);
+
+        // `conv_in.weight` guard (`cr-669`): encoded channels-last `[512, 3, 3, 3, 24]` MUST match
+        // (`expected_in_ch = cfg.in_channels = 24`), while already-CF `[512, 24, 3, 3, 3]` must NOT.
+        let cfg = LatentResizer3DConfig::canonical();
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[512, 3, 3, 3, 24], cfg.in_channels));
+        assert!(!should_permute_5d_conv3d_cl_to_cf(&[512, 24, 3, 3, 3], cfg.in_channels));
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[512, 3, 3, 3, 512], cfg.channels));
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[24, 3, 3, 3, 512], cfg.channels));
+        assert!(!should_permute_5d_conv3d_cl_to_cf(&[512, 512, 3, 3, 3], cfg.channels));
     }
 }

@@ -1828,14 +1828,16 @@ impl Runs {
     /// absent bytes for the slot's, cl-1104).
     fn record_reads(&self, id: &str, installation: Option<&Installation>, selected: &[(String, Vec<String>)]) {
         let Ok(record) = self.service.engine.get(id) else { return };
-        let unwritten = record.submission.as_ref().is_some_and(|sent| self.service.engine.lists.unwritten(&sent.request_id));
-        if record.invocation.local_private.is_some() || unwritten {
+        let caller = record.submission.as_ref().map(|sent| sent.request_id.as_str()).unwrap_or_default();
+        if record.invocation.local_private.is_some() || self.service.engine.lists.unwritten(caller) {
             return;
         }
         let sent = crate::journal::function_key(&record.invocation.package, &record.invocation.entrypoint);
         let entrypoint = std::slice::from_ref(&record.invocation.entrypoint);
         let timed = installation.and_then(|installation| crate::estimate::functions(&self.service, installation, entrypoint).pop()).map(|held| held.timed_as);
         let before = self.service.engine.function_reads().unwrap_or_default();
+        // A run's are to be in the journal, though an item noted the same.
+        let written = (!crate::ahead::hidden(caller)).then(|| self.service.engine.read_journal(|journal| journal.function_reads()).unwrap_or_default());
         for function in timed.into_iter().filter(|timed| *timed != sent).chain([sent.clone()]) {
             // Each checkpoint's components with those its function's runs here read of it before (cl-1104): another box of the
             // function may read other parts of it (one slot a fine-tune's transformer, another the base's VAE).
@@ -1849,11 +1851,11 @@ impl Runs {
                 .collect();
             let reads = crate::access::reads(&self.service.engine.store, &merged);
             // What it read the run before is no write (cl-1172): a warm repeat's journal waits on no flush for it.
-            let known = |read: &crate::journal::FunctionRead| before.iter().any(|(held, was)| *held == function && was == read);
+            let known = |read: &crate::journal::FunctionRead| written.as_ref().unwrap_or(&before).iter().any(|(held, was)| *held == function && was == read);
             if reads.iter().all(known) {
                 continue;
             }
-            if let Err(error) = self.service.engine.record_reads(&function, &reads) {
+            if let Err(error) = self.service.engine.record_reads(caller, &function, &reads) {
                 crate::private_io::failed(&self.service.engine, id, "what it reads", &error);
             }
         }
@@ -4117,7 +4119,7 @@ mod model_need_tests {
         runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
     ) -> Result<(Plan, String), Refused> {
         let engine = &runs.service.engine;
-        let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+        let plans = || engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
         let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
         let run = prepare(runs, asked_of(function, input, models, caller))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
@@ -4222,7 +4224,7 @@ mod model_need_tests {
             Spec { hub: Some(source.clone()), ..asked_of("generate", json!({}), &models, (true, "")) }
         };
         let strengths = |runs: &Arc<Runs>| -> Vec<f64> {
-            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
             let plans = plans.iter().map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap());
             plans.flat_map(|plan| plan.slots).filter_map(|slot| slot.adapted).flat_map(|adapted| adapted.adapters).map(|lora| lora.strength).collect()
         };
@@ -4254,7 +4256,7 @@ mod model_need_tests {
         stoppable.stop.cancel();
         let answer = runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable);
         assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
-        assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
+        assert!(runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap().is_empty());
         assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
 
         // Nor does a video run take an ffmpeg it stopped waiting for as one that works.
@@ -4341,11 +4343,10 @@ mod model_need_tests {
         assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
-    /// The plan of an item kept only while its computer is connected, what the Hub answered for it and what its function reads are
-    /// nowhere in the journal. Any other's are kept for its call; and once an earlier build's plans are cleared, what the Hub answered
-    /// still makes them again without it.
+    /// What's planned ahead, what the Hub answered for it and what its function reads are nowhere in the journal. Quotes know what it reads,
+    /// but for an item kept only while its computer is connected, or on no list any more.
     #[test]
-    fn a_connected_items_plan_is_kept_in_memory() {
+    fn what_is_planned_ahead_stays_in_memory() {
         use api::machine as v1;
         use tensorfs::format::{Model, Tree};
         let signer = crate::api::auth::VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
@@ -4375,8 +4376,7 @@ mod model_need_tests {
                 }).unwrap();
                 tree
             });
-            let source = hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None };
-            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source.clone());
+            Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None });
             let engine = runs.service.engine.clone();
             let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
             let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
@@ -4401,11 +4401,12 @@ mod model_need_tests {
             };
             let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
             let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
-            let prepared = |runs: &Arc<Runs>| {
-                crate::ahead::put(runs, signer, crate::ahead::PREPARE, vec![item.clone()], lifecycle.admit().unwrap()).unwrap();
+            let prepared = |runs: &Arc<Runs>, item: v1::Predicted| {
+                let id = format!("{}{}", crate::ahead::PREPARE, item.key);
+                crate::ahead::put(runs, signer, crate::ahead::PREPARE, vec![item], lifecycle.admit().unwrap()).unwrap();
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 let run = loop {
-                    match runs.service.engine.get_public(Some(&actor), "cozy:prepare:guess") {
+                    match runs.service.engine.get_public(Some(&actor), &id) {
                         Ok(run) if run.state.terminal() => break run,
                         _ => std::thread::sleep(std::time::Duration::from_millis(10)),
                     }
@@ -4413,25 +4414,85 @@ mod model_need_tests {
                 };
                 assert_eq!(run.state, crate::journal::State::Completed, "{:?}", run.failure);
             };
-            prepared(&runs);
+            prepared(&runs, item.clone());
             let told = [released[0].sha256.as_str(), "author/base", "author/look", "resolve-v2", "commit-v1"];
             let written = || told.map(|text| crate::journal::holds(dir.path(), text));
             let journal = engine.root.join("executions.sqlite3");
             let open = || rusqlite::Connection::open(&journal).unwrap();
             let rows = || ["preparations", "resolutions", "held_names", "function_reads"]
                 .map(|table| open().query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
-            assert_eq!((rows(), written()), ([!connected; 4], [!connected; 5]));
-            drop((engine, runs));
-            assert_eq!(written(), [!connected; 5]);
-            if !connected {
-                open().execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
-                drop(at);
-                let mut runs = local_package(dir.path(), "_/minimax-h3");
-                Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
-                assert_eq!(rows(), [false, false, true, false]);
-                prepared(&runs);
+            assert_eq!((rows(), written()), ([false; 4], [false; 5]));
+            let nobodys = || engine.lists.unwritten("cozy:prepare:guess");
+            assert_eq!(nobodys(), connected);
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !done() {
+                    assert!(std::time::Instant::now() < until, "{what}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            if connected {
+                assert_eq!(engine.function_reads().unwrap(), []);
+                assert!(engine.lists.answers(true) > 0);
+                // An item of an ordinary project takes its place: what the Hub answered for it goes all the same.
+                prepared(&runs, v1::Predicted { key: "other".into(), connected: false, ..item });
+                until("its answers go", &|| engine.lists.answers(true) == 0);
+                assert!(engine.lists.answers(false) > 0);
+                assert_eq!(written(), [false; 5]);
+            } else {
+                // A run that reads the same has it in the journal, and one that reads more of a checkpoint says so from then on.
+                let function = crate::journal::function_key("acme/two", "make");
+                let noted = engine.function_reads().unwrap();
+                let mut read = noted.iter().find(|(of, _)| *of == function).unwrap().1.clone();
+                let invocation = crate::journal::Invocation { package: "acme/two".into(), entrypoint: "make".into(), ..Default::default() };
+                let run = crate::journal::Accepting { id: "a run", digest: "sha256:1", invocation, objects: &[], spec: b"{}" };
+                let run = engine.accept_runs(&actor, vec![run], true).unwrap().remove(0).unwrap().0.id;
+                runs.record_reads(&run, None, &[(read.checkpoint.clone(), read.components.clone())]);
+                assert_eq!((rows()[3], engine.function_reads().unwrap()), (true, noted));
+                read.components.push("more".into());
+                engine.record_reads("a run", &function, std::slice::from_ref(&read)).unwrap();
+                let reads = engine.function_reads().unwrap();
+                let its: Vec<_> = reads.iter().filter(|(of, held)| *of == function && held.checkpoint == read.checkpoint).collect();
+                assert_eq!(its, [&(function.clone(), read.clone())]);
             }
+            crate::ahead::put(&runs, signer, crate::ahead::PREPARE, vec![], lifecycle.admit().unwrap()).unwrap();
+            until("it's on no list", &nobodys);
+            drop((engine, runs));
+            // The run above wrote its own.
+            if connected { assert_eq!(written(), [false; 5]); }
         }
+    }
+
+    /// Only a project has its runs' plan, what they came to and what the Hub answered, and there's one for all that ask the same.
+    #[test]
+    fn a_projects_runs_are_planned_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let engine = &runs.service.engine;
+        let view = platform::durable::canonical(dir.path()).unwrap().join("film");
+        std::fs::create_dir(&view).unwrap();
+        let storage = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        std::fs::write(view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        crate::private_io::register(&storage, &marker.token, "actor").unwrap();
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let count = |at: &rusqlite::Connection| -> rusqlite::Result<[i64; 3]> {
+            let of = |table: &str| at.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0));
+            Ok([of("preparations")?, of("resolutions")?, of("held_names")?])
+        };
+        for number in 1..=2 {
+            let run = read::lease_tests::accept_claimed(&runs, "actor", &format!("project-{number}"), number, "", 0).id;
+            let stoppable = engine.stoppable(&run);
+            crate::private_io::within(Some(storage.clone()), || runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable)).unwrap();
+            assert_eq!(engine.planned(count).unwrap(), [0; 3]);
+            let [plans, resolutions, names] = crate::private_io::within(Some(storage.clone()), || engine.planned(count)).unwrap();
+            assert_eq!((plans, resolutions, names >= 1), (1, 1, true));
+        }
+        let request: String = crate::private_io::within(Some(storage), || engine.planned(|at| at.query_row("SELECT key FROM resolutions", [], |row| row.get(0)))).unwrap();
+        assert!(!crate::journal::holds(dir.path(), &request));
+        prepare(&runs, asked_of("generate", json!({}), &models, (true, ""))).unwrap();
+        assert!(crate::journal::holds(dir.path(), &request), "of the same request in no project");
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
@@ -4791,7 +4852,7 @@ mod model_need_tests {
             assert!(!store.holds(&weights));
             publish(Some(&now_tree));
             ask(&named).unwrap();
-            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
             let mut plans: Vec<Plan> = plans.iter().map(|plan| serde_json::from_slice(&plan.document).unwrap()).collect();
             let files = plans.iter().flat_map(|plan| &plan.slots).map(|slot| slot.binding.snapshot.to_string());
             assert_eq!(files.collect::<Vec<_>>(), [now.id()], "the answer kept from before isn't used");

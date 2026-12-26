@@ -1,7 +1,7 @@
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
-import { ApiError, type Client, type CropAssetResponse, type Write, type WriteInTurn } from "../api/client"
+import { ApiError, type Client, type CropAssetResponse, saveKey, type Write, type WriteInTurn } from "../api/client"
 import { type Action, type Doing, FILE_NOT_SAVED, type Heard, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { newerRun, seqAt } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
@@ -376,6 +376,11 @@ type BoxAction<T, W extends Write> = Doing<T> & { send: (served: string, write: 
 const TYPING_PAUSE_MS = 300
 const KEPT_THOUGHTS = 32
 const lasts = (body: AssetPatch | Draft | null) => JSON.stringify(body).length < 48_000
+/** `body` without what it says of the save before it: those fields go whole. */
+const alone = ({ after, made_on, ...body }: AssetPatch): AssetPatch => {
+  const heads = Object.fromEntries(Object.entries(made_on ?? {}).filter(([field]) => !after || !(field in after.fields)))
+  return { ...body, ...(Object.keys(heads).length ? { made_on: heads } : {}) }
+}
 const LANDED_MS = 1200
 const CLEAR_OF_FRAME = 24
 
@@ -513,7 +518,8 @@ export class CanvasStore {
   private notifiedFailedTakes = new Map<NodeId, Set<string>>()
   private unsettled = new Map<NodeId, "placed" | "grown">()
   private estimating = new Map<NodeId, number>()
-  private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown; whole?: boolean }>>()
+  /** What each field was typed or changed from. `sent`, by the save of that key: on its way. */
+  private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown; by?: string; whole?: boolean }>>()
   private lastWords = new Map<NodeId, LastWord>()
   /** What was typed in a box and is on its way: the ask as it went, and what the fields said then. */
   private going = new Map<NodeId, { name: string; body: AssetPatch; action: string; said: Record<string, unknown> }>()
@@ -2195,6 +2201,7 @@ export class CanvasStore {
       ...state.assets.filter((asset) => asset.takes?.some((take) => take.queued)).map((asset) => asset.name),
     ])
     const noRoom = new Map((state.queue ?? []).flatMap((item) => (item.no_room ? [[item.name, item.no_room] as const] : [])))
+    const rewriting = new Set((state.queue ?? []).filter((item) => item.rewriting).map((item) => item.name))
     const noMachine = new Map((state.queue ?? []).flatMap((item) => (item.no_machine ? [[item.name, item.no_machine] as const] : [])))
     const warnings = warningsOf(state).byElement
     const standing = new Map(state.assets.map((asset) => [asset.name, asset.failure ? ("failed" as const) : asset.standing]))
@@ -2208,6 +2215,7 @@ export class CanvasStore {
       queued,
       noRoom,
       noMachine,
+      rewriting,
       warnings,
       entityLinked,
       seqAt: (name) => seqAt(state, name),
@@ -2294,7 +2302,7 @@ export class CanvasStore {
     }
 
     // Spawn genuinely fresh server assets & entities.
-    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; warnings?: string[] }> = [
+    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; rewriting?: boolean; warnings?: string[] }> = [
       // One whose file has just come from here is a box of this page's, whatever Calcifer called it: the answer says which.
       ...result.freshAssets.filter((asset) => !this.arriving.has(hexOf(asset.sha256 ?? ""))).map((asset) => ({
         name: asset.name,
@@ -2302,6 +2310,7 @@ export class CanvasStore {
         queued: snapshot.queued.has(asset.name),
         noRoom: snapshot.noRoom.get(asset.name),
         noMachine: snapshot.noMachine.get(asset.name),
+        rewriting: snapshot.rewriting.has(asset.name),
         warnings: snapshot.warnings.get(asset.name),
       })),
       ...result.freshEntities.map((entity) => ({
@@ -2493,6 +2502,7 @@ export class CanvasStore {
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoMachine = snapshot.noMachine.get(asset.name)
+    const nextRewriting = snapshot.rewriting.has(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
     let nextTakeSlots = cur.ui.takeSlots
@@ -2518,6 +2528,7 @@ export class CanvasStore {
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
       cur.ui.noMachine !== nextNoMachine ||
+      Boolean(cur.ui.rewriting) !== nextRewriting ||
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
       cur.ui.hereWords !== nextHereWords ||
@@ -2540,6 +2551,7 @@ export class CanvasStore {
             queued: nextQueued,
             noRoom: nextNoRoom,
             noMachine: nextNoMachine,
+            rewriting: nextRewriting,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
             hereWords: nextHereWords,
@@ -2621,6 +2633,7 @@ export class CanvasStore {
       queued?: boolean
       noRoom?: NoRoom
       noMachine?: NoMachine
+      rewriting?: boolean
       warnings?: string[]
     }>,
   ) {
@@ -2726,6 +2739,7 @@ export class CanvasStore {
         queued?: boolean
         noRoom?: NoRoom
         noMachine?: NoMachine
+        rewriting?: boolean
         warnings?: string[]
       }
       row: Card
@@ -2775,6 +2789,7 @@ export class CanvasStore {
           queued: item.queued,
           noRoom: item.noRoom,
           noMachine: item.noMachine,
+          rewriting: item.rewriting,
           warnings: item.warnings,
           landing: this.landings.delete(item.name) || undefined,
           viewed: looked === item.asset?.version ? undefined : looked,
@@ -4879,11 +4894,12 @@ export class CanvasStore {
     const to: Record<string, string> = {}
     const madeOn: Record<string, string[]> = {}
     let heads: string[] | undefined
+    let after: AssetPatch["after"]
     const goes = (field: string, value: unknown) => (asking ? this.goes(id, field, value) : this.sayable(id, value))
     for (const [field, whole] of Object.entries(fields)) {
       const base = from?.get(field)
       const value = goes(field, base && sent && field in sent ? sent[field] : whole)
-      // With a save of it on its way, its heads are from before that one: as the page goes, the newest goes whole.
+      // With a save of it on its way, its heads are from before that one: as the page goes, the newest goes whole, and names that save.
       const first = base?.sent === undefined
       const changed =
         base && first && !base.whole && (!heads || heads.join() === base.heads.join())
@@ -4895,6 +4911,10 @@ export class CanvasStore {
         // yet, Calcifer merges, by the heads this was made on (cl-1684).
         plain[field] = value
         if (base && first) madeOn[field] = base.heads
+        else if (base?.by && !asking) {
+          madeOn[field] = base.heads
+          after = { key: base.by, fields: { ...after?.fields, [field]: base.sent as JsonValue } }
+        }
         continue
       }
       heads = base.heads
@@ -4904,7 +4924,7 @@ export class CanvasStore {
         to[path] = words.to
       }
     }
-    return { fields: plain, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}), ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
+    return { fields: plain, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}), ...(after ? { after } : {}), ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
   }
 
   /** What `mention` says in box `id`, where Calcifer doesn't have it yet: another box, or a take, still being saved. */
@@ -5084,6 +5104,13 @@ export class CanvasStore {
     this.sayOtherwise((mention, said) => (said?.id === id ? String(mentionsMoved(`<${mention}>`, renamed)).slice(1, -1) : mention), () => this.renameLocalRecord(id, to, ours))
   }
 
+  /** `fields` of box `id` are on their way as `body`: a page that closes names that save. */
+  private sentAs(id: NodeId, served: string, body: AssetPatch, fields: AssetPatch["fields"], action?: string) {
+    const from = this.typedFrom.get(id)
+    const by = action && saveKey(this.projectId!, served, body, action)
+    for (const field of Object.keys(fields ?? {})) if (from?.has(field)) from.get(field)!.by = by
+  }
+
   private typedAnswered(
     id: NodeId,
     answer: Pick<AssetPatched, "fields" | "heads">,
@@ -5195,7 +5222,8 @@ export class CanvasStore {
     // On their way and nothing typed since: the same ask under its own key, which Calcifer does once, whether or not it got there.
     const on = words ? this.going.get(id) : undefined
     const again = on && Object.keys(now).every((field) => same(now[field], on.said[field])) ? on : undefined
-    const body = again?.body ?? words
+    // As it goes when the page does, so a reload that sends it again sends the same.
+    const body = again?.body ?? (words?.after && !lasts(words) ? alone(words) : words)
     const was = this.lastWords.get(id)
     const name = again?.name ?? rec?.serverName ?? rec?.localName
     if (body && name && was?.name === name && (!again || was.action === again.action) && JSON.stringify(was.body) === JSON.stringify(body)) return
@@ -5323,6 +5351,7 @@ export class CanvasStore {
             asked = this.body(id, fields, what === undefined ? undefined : cur)
             const left = this.unsaid.get(id)
             sent = Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, left?.has(field) ? left.get(field)!.sent : value]))
+            this.sentAs(id, served, asked, sent, write.action)
             if (opts.typed && write.action && saysAny(asked)) this.going.set(id, { name: served, body: asked, action: write.action, said: { ...fields, ...sentFieldsOf(cur) } })
             this.keepWords(id)
           }
@@ -5435,7 +5464,11 @@ export class CanvasStore {
     }
     return new Promise((done, refused) => {
       this.act(id, {
-        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= body()), write),
+        send: (served, write) => {
+          asked ??= body()
+          this.sentAs(id, served, asked, asked.fields, write.action)
+          return this.client.patchAsset(this.projectId!, served, asked, write)
+        },
         edit,
         done: (answer) => {
           this.typedAnswered(id, answer, asked!.fields, true)

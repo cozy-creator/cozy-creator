@@ -65,6 +65,8 @@ mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
 #[cfg(test)]
+mod soon_tests;
+#[cfg(test)]
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
@@ -225,6 +227,13 @@ impl Canceled {
     }
 }
 
+/// What goes on for a project, until it's stopped (`stop`): then nothing more begins.
+#[derive(Default)]
+struct Tasks {
+    going: Vec<tokio::task::AbortHandle>,
+    stopped: bool,
+}
+
 pub(crate) struct Project {
     id: String,
     code: String,
@@ -247,14 +256,15 @@ pub(crate) struct Project {
     walker: Mutex<Walker>,
     /// Whether its one walker is going. Admission and the terminal board share this lock.
     walking: Mutex<bool>,
-    /// The answers whose calls are being done (`chat_work`), by id, and whether to look again once done.
+    /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
+    /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
     /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
-    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    tasks: Mutex<Tasks>,
     /// Its folder, open: where that is now tells it, moved, from a copy (`copied_from`). None of an encrypted one's.
     place: Option<std::fs::File>,
     /// Tells the walker something was asked.
@@ -263,6 +273,8 @@ pub(crate) struct Project {
     canceled: Notify,
     /// What was canceled by its id.
     canceled_ids: Mutex<Canceled>,
+    /// The takes that wait for rewrites, their own prompt's or those of others they go with, by id.
+    rewriting: Mutex<HashSet<String>>,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -632,6 +644,7 @@ impl Projects {
                     asked: Notify::new(),
                     canceled: Notify::new(),
                     canceled_ids: Mutex::default(),
+                    rewriting: Mutex::default(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -1432,7 +1445,7 @@ pub(crate) fn left(api: &Api, id: &str) {
 /// its walk and its chats' calls. Its machines go on with its runs. `project_busy`: its database is still in use where it was.
 fn stop(api: &Api, open: &Project) -> Result<(), Error> {
     left(api, &open.id);
-    for task in open.tasks.lock().expect("tasks lock").drain(..) { task.abort(); }
+    open.stops();
     api.projects.lingering.lock().expect("lingering lock").remove(&open.id);
     crate::events::release_project_readers(&open.id);
     crate::events::project_closed(&open.id);
@@ -1527,6 +1540,12 @@ pub(crate) fn resume(api: &Arc<Api>) {
     });
 }
 
+/// The same for the project just unlocked at `root`: it was locked as this Calcifer started, and nobody need ask for it first.
+pub(super) async fn resume_unlocked(api: &Arc<Api>, root: &FsPath) {
+    let known = tokio::task::block_in_place(|| api.calcifer.store().known_projects()).unwrap_or_default();
+    if let Some(entry) = known.into_iter().find(|entry| entry.path == root) { resume_one(api, &entry).await; }
+}
+
 async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
     let Some(entry) = tokio::task::block_in_place(|| owing(api, entry)) else { return };
     if let Err(error) = api.projects.store(api, &entry.id).await {
@@ -1609,11 +1628,23 @@ impl Project {
 
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
-        let task = tokio::spawn(task);
         let mut tasks = self.tasks.lock().expect("tasks lock");
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(task.abort_handle());
+        if tasks.stopped {
+            return tokio::spawn(async {});
+        }
+        let task = tokio::spawn(task);
+        tasks.going.retain(|task| !task.is_finished());
+        tasks.going.push(task.abort_handle());
         task
+    }
+
+    /// Stops what goes on for it, each task at its next wait, and all that would still begin.
+    fn stops(&self) -> Vec<tokio::task::AbortHandle> {
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        tasks.stopped = true;
+        let going = std::mem::take(&mut tasks.going);
+        going.iter().for_each(tokio::task::AbortHandle::abort);
+        going
     }
 }
 
@@ -1710,6 +1741,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
             let why = match waits.as_slice() {
+                [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "prompts are being rewritten".to_owned(),
                 [] => "next".to_owned(),
                 [a, b, c] => format!("after {a}, {b}, {c}"),
                 [a, b, c, more @ ..] => format!("after {a}, {b}, {c} and {} more", more.len()),
@@ -4239,7 +4271,8 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let held = walker.unable.get(&job.key).map(|held| &held.offer);
         let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine }
+        let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
     };
     graph.open_jobs().into_iter().map(row).collect()
 }
@@ -5152,7 +5185,7 @@ struct Ready {
     offer: Option<Offer>,
 }
 
-/// A run being sent, until it has gone or hasn't.
+/// A run being sent, or a take that waits for rewrites, until that's over.
 struct OnTheWay<'a>(&'a Mutex<HashSet<String>>, String);
 
 impl<'a> OnTheWay<'a> {
@@ -5527,17 +5560,19 @@ impl Walk {
         let _read = vault::read_gate(&self.project.root).await?;
         let _walking = self.project.walking.lock().expect("walking lock");
         let asks = self.folder().walk_now()?.walk.asks;
-        if let Some(digest) = asks.iter().find(|ask| ask.id == id).map(|ask| &ask.digest) {
-            if !asks.iter().any(|ask| ask.id != id && &ask.digest == digest) {
+        let words = asks.iter().find(|ask| ask.id == id).map(|ask| &ask.digest).filter(|digest| !asks.iter().any(|ask| ask.id != id && &ask.digest == *digest));
+        // All it made is saved: a restart that still finds it ends it again.
+        self.folder().soon(|| {
+            if let Some(digest) = words {
                 self.project.walker.lock().expect("walker lock").readings.remove(digest);
                 self.folder().drop_snapshot(digest);
             }
-        }
-        self.folder().update_walk(|walk| {
-            walk.walk.asks.retain(|ask| ask.id != id);
-            if walk.walk.asks.is_empty() {
-                walk.walk.asked.clear();
-            }
+            self.folder().update_walk(|walk| {
+                walk.walk.asks.retain(|ask| ask.id != id);
+                if walk.walk.asks.is_empty() {
+                    walk.walk.asked.clear();
+                }
+            })
         })?;
         // A chat may wait for what it made, and a message for the chat.
         chat_work::go_on(&self.host.api(), &self.project);
@@ -6695,7 +6730,7 @@ impl Walk {
                     (None, [only]) => only.clone(),
                     _ => On::Any,
                 };
-                let member = together.entry(goes.to_string()).or_insert_with(|| self.host.together(goes)).member();
+                let member = together.entry(goes.to_string()).or_insert_with(|| self.host.together(&self.project, goes)).member();
                 work.push(async move {
                     let result = self.send(&ask, &doc, &stand, &lock, next, member).await;
                     Done::Sent { id, key, ask, name, kind, inputs, result }
@@ -7283,6 +7318,8 @@ impl Walk {
             };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
+            // Until it's sent, as it waits for the others' rewrites too.
+            let mut _rewriting = None;
             let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
@@ -7352,14 +7389,28 @@ impl Walk {
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode,
                             };
+                            let (in_line, is_in_line) = tokio::sync::oneshot::channel();
                             let place = crate::enhance::Place {
                                 project: Some(self.project.id.clone()),
                                 on: target.on.clone(),
                                 hub: target.hub.clone(),
                                 cancel,
+                                in_line: Some(in_line),
                                 ..Default::default()
                             };
-                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
+                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false));
+                            let outcome = tokio::select! {
+                                biased;
+                                made_before = &mut rewrite => made_before,
+                                // What's ready goes in line after it, so that its model needn't be loaded between two renders, and doesn't wait until it's made.
+                                _ = is_in_line => {
+                                    member.awaits_rewrite();
+                                    _rewriting = Some(OnTheWay::new(&self.project.rewriting, &key));
+                                    self.sync();
+                                    crate::events::project_settled(&self.folder().dir);
+                                    rewrite.await
+                                }
+                            };
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -7890,7 +7941,7 @@ impl Walk {
         if stopped {
             return Ok(());
         }
-        // With the others, unless it left them to wait for an install.
+        // With the others, unless it left them to wait for something of its own.
         let sent = match member.on().as_ref() == Some(&submit.on) {
             true => match member.submit(key, submit.clone()).await {
                 // Its batch never reached Calcifer's record, or met a moment's outage: sent alone, under the same key, as often as that takes.
@@ -8078,7 +8129,8 @@ impl Walk {
         // Of a version that may be in what's unread of the walk: its files stay listed as the run's.
         let unread = version.is_none() && !walk.unread.is_empty();
         // One write, the project first: killed between, what never came is gone and a restart hears of this run again, which changes nothing.
-        folder.update_lock(|lock| {
+        // So it waits for no disk.
+        folder.soon(|| folder.update_lock(|lock| {
             lock.runs.retain(|row| unread || row.run != run.number);
             lock.walk.runs.remove(&run.number);
             lock.walk.landing.retain(|row| row.run != run.number);
@@ -8094,7 +8146,7 @@ impl Walk {
                     held.discarded.retain(|version| version.id != coming.id);
                 }
             }
-        })?;
+        }))?;
         let Some(Coming { name, number, take, .. }) = version else { return Ok(()) };
         self.project.walker.lock().expect("walker lock").arrived.insert(run.number);
         let jobs = self.project.jobs.arrived(&name, number, lost.is_none());

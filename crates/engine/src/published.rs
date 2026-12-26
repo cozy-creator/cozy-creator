@@ -8,6 +8,7 @@ use crate::{
     hub::{self, Catalog},
     journal::{Installation, Preparation},
     objects::Refused,
+    plans,
     service::Service,
 };
 use base64::Engine as _;
@@ -956,7 +957,7 @@ impl Publisher {
             let old = here.as_ref().is_some_and(|(_, read)| old(read));
             let dated = here.is_none() || old || held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
             match held {
-                Some((answer, read)) if !dated && !(stale(read) && service.engine.lists.unwritten(caller)) => {
+                Some((answer, read)) if !dated && !(stale(read) && crate::ahead::hidden(caller)) => {
                     if stale(read) {
                         self.refresh(service, source, &named, name, answer.hardware.clone());
                     }
@@ -1003,15 +1004,10 @@ impl Publisher {
                 return Err("it has no release now, and its reader's own answer is not every reader's".into());
             }
             let kept = serde_json::to_string(&answer).map_err(|e| e.to_string())?;
-            engine.with_journal(|j| {
-                let moved = j.named(&name)?.is_none_or(|(held, _)| held != kept);
-                j.bind_named(&name, &kept)?;
-                if moved {
-                    tracing::info!(lane = %answer.lane, "a held model name resolves anew");
-                    j.move_catalog()?;
-                }
-                Ok(())
-            }).map_err(|e| e.to_string())
+            if engine.rename(&name, &kept).map_err(|e| e.to_string())? {
+                tracing::info!(lane = %answer.lane, "a held model name resolves anew");
+            }
+            Ok(())
         };
         let spawned = std::thread::Builder::new().name("name-refresh".into()).spawn(move || {
             struct ClearRefreshing(Arc<Mutex<BTreeSet<RefreshKey>>>, Option<RefreshKey>);
@@ -1316,7 +1312,7 @@ impl Publisher {
             None,
         );
         let key = Self::resolution_key(&installation, request, &machine_row(&gpu, multi_gpu_group), catalog)?;
-        let Some(id) = service.engine.read_journal(|j| j.resolution(actor, &key))? else {
+        let Some(id) = service.engine.planned(|at| plans::resolution(at, actor, &key))? else {
             return Ok(None);
         };
         let Some(preparation) = (match service.engine.preparation(actor, &id) {
@@ -1354,7 +1350,7 @@ impl Publisher {
         };
         // Made longer ago than `FRESH`, it is made again, reading its names again behind it, by a
         // run that reaches their Hub; one that reaches none keeps it.
-        let said = service.engine.read_journal(|j| j.named(&warnings_key(&key)))?;
+        let said = service.engine.planned(|at| plans::named(at, &warnings_key(&key)))?;
         let said = match said {
             Some((said, made)) if !stale(made) || request.source.is_none() => serde_json::from_str(&said).ok(),
             None if request.source.is_none() => Some(Said::default()),
@@ -1857,7 +1853,7 @@ impl Publisher {
     }
 
     /// The run's plan and its precision warnings, its slots resolved (`grants`) and the plan journaled
-    /// for its installation, unless it's kept in memory only (`ahead::Lists::unwritten`).
+    /// for its installation. One made ahead isn't kept: its call is planned in its own project.
     fn model(
         &self,
         service: &Service,
@@ -1896,7 +1892,7 @@ impl Publisher {
                 native_executor.as_ref(),
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
-        if service.engine.lists.unwritten(job.caller.sent_as()) {
+        if crate::ahead::hidden(job.caller.sent_as()) {
             return Ok((plan, warnings, imported));
         }
         service
@@ -1916,9 +1912,9 @@ impl Publisher {
             let said = json!(Said { warnings: warnings.clone(), needs, imported: imported.clone() }).to_string();
             service
                 .engine
-                .with_journal(|j| {
-                    j.bind_resolution(actor, &key, &installation.package, &plan.id)?;
-                    j.bind_named(&warnings_key(&key), &said)
+                .plan_with(|at| {
+                    plans::bind_resolution(at, actor, &key, &installation.package, &plan.id)?;
+                    plans::bind_named(at, &warnings_key(&key), &said)
                 })
                 .map_err(io_failure)?;
         }
@@ -4873,7 +4869,7 @@ mod tests {
         let after = install(api::RELEASE, own_card(builtin));
         assert_eq!((&after.alias, &after.generation, after.release.as_str()), (&before.alias, &before.generation, api::RELEASE));
         assert_eq!(service.engine.installations("actor").unwrap().len(), 1);
-        assert_eq!(service.engine.read_journal(|j| j.preparations_of("actor", &after.alias)).unwrap().len(), 1);
+        assert_eq!(service.engine.planned(|at| plans::all(at, "actor", &after.alias)).unwrap().len(), 1);
 
         // Functions that changed are another generation.
         let mut changed = own_card(builtin);
@@ -5358,7 +5354,7 @@ mod tests {
             crate::sealed_vault::within_scope(scope.into(), || {
                 service
                     .engine
-                    .with_journal(|j| j.bind_named(&name, &old_kept))
+                    .plan_with(|at| plans::bind_named(at, &name, &old_kept))
                     .unwrap();
                 assert_eq!(service.engine.read_journal(|j| j.catalog()).unwrap(), 0);
             });
@@ -5391,7 +5387,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_a.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_a held name present");
             let updated: Answer = serde_json::from_str(&raw).unwrap();
@@ -5413,7 +5409,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_b.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_b held name present");
             let still_old: Answer = serde_json::from_str(&raw).unwrap();
@@ -5438,7 +5434,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_b.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_b held name present");
             let updated: Answer = serde_json::from_str(&raw).unwrap();
@@ -5460,7 +5456,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_b.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_b held name preserved across lock");
             let held: Answer = serde_json::from_str(&raw).unwrap();
@@ -5470,7 +5466,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_a.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_a untouched");
             let held: Answer = serde_json::from_str(&raw).unwrap();

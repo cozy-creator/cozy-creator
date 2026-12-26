@@ -194,7 +194,8 @@ fn called(project: &Project, of: &str) -> Result<Option<String>, Error> {
 pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     let Ok(walk) = project.folder.walk_now() else { return };
     for message in walk.walk.messages.into_iter().filter(|message| message.goes != Goes::Held) {
-        if let Some(working) = Working::new(project, &message.key) {
+        // Not the answer's own key, or its calls and its summary would take this for theirs, and not begin.
+        if let Some(working) = Working::new(project, &format!("in line {}", message.key)) {
             project.spawn(drive(api.clone(), project.clone(), message.key, working));
         }
     }
@@ -296,17 +297,18 @@ pub(super) fn stopped(project: &Project, lock: &Lock, takes: &[String], wanted: 
     if lock.walk.messages.is_empty() {
         return Ok(());
     }
-    let first = |message: &Message| {
+    fn first<'a>(lock: &'a Lock, message: &'a Message) -> &'a Message {
         let mut at = message;
         while let Some(held) = at.after.as_ref().and_then(|after| lock.walk.messages.iter().find(|held| held.key == *after)) {
             at = held;
         }
-        at.after.clone()
-    };
+        at
+    }
     let mut over = BTreeSet::new();
     for message in &lock.walk.messages {
         let name = called(project, &message.of)?.unwrap_or_default();
-        let at = first(message).map(|after| come_to(lock, &name, &after, false)).unwrap_or_default();
+        let first = first(lock, message);
+        let at = first.after.as_ref().map(|after| come_to(lock, &name, after, first.goes == Goes::Now)).unwrap_or_default();
         if !takes.contains(&message.key) && wanted(&name, &at) {
             over.insert(message.key.clone());
         }

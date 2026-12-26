@@ -36,6 +36,9 @@ const KEPT_COPIES: &str = ".vault-kept.json";
 const DEFAULT_IDLE: u64 = api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS;
 type Held = Arc<Mutex<Session>>;
 
+/// `session`, locked, also after a panic that held it: such a project is still locked at its limit, or when it's told to be.
+fn entered(session: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> { session.lock().unwrap_or_else(PoisonError::into_inner) }
+
 /// Identity of one physical mount, backed by its 128-bit `mount_nonce`. It survives
 /// reauthorization and Calcifer restarts (adoption of the same live mount), while a new unlock
 /// mints a fresh nonce so caches can never alias an older mount at the same OS path.
@@ -76,6 +79,8 @@ static OPERATED: LazyLock<Mutex<HashMap<platform::durable::FileId, PathBuf>>> = 
 /// What wakes each `Api`'s vault clock (`start`) before its next deadline: a session began or is closing, its mount ended, work on its
 /// project began or ended (`stir`), an operation's reply is ready. A wall-clock alarm, which a suspend or a clock change doesn't put off.
 static CLOCKS: Mutex<Vec<Weak<platform::alarm::Alarm>>> = Mutex::new(Vec::new());
+/// The thread of a vault clock.
+pub(crate) const CLOCK: &str = "vault-clock";
 /// How soon the clock looks at a vault again while what holds it or puts off its lock says nothing when it ends: a cut or a file
 /// move, a reader, an operation, a close a busy view or an unsaved page puts off.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -685,7 +690,7 @@ pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectW
         return None;
     }
     let session = held(&root)?;
-    let session = session.lock().expect("vault session");
+    let session = entered(&session);
     if let Some(scope) = session.worker_scope.as_ref() {
         return Some(scope.clone().with_project_root(root));
     }
@@ -704,7 +709,7 @@ pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], 
     let Some(session) = held(root) else {
         return false;
     };
-    let mut session = session.lock().expect("vault session");
+    let mut session = entered(&session);
     if session.unlocked_remote_scopes.get(&pin).is_some_and(|existing| existing == scope_id) {
         return true;
     }
@@ -752,7 +757,7 @@ fn worker_scope_targets_for_session(machines: &crate::machines::Machines, sessio
 /// Every open project's scope on each machine that holds it.
 pub(crate) fn remote_scopes(machines: &crate::machines::Machines) -> Vec<RemoteScope> {
     let sessions: Vec<Held> = SESSIONS.lock().expect("vault sessions").values().cloned().collect();
-    sessions.iter().flat_map(|session| worker_scope_targets_for_session(machines, &session.lock().expect("vault session"))).collect()
+    sessions.iter().flat_map(|session| worker_scope_targets_for_session(machines, &entered(&session))).collect()
 }
 
 /// Bounded best-effort timeout when locking a project's remote worker vault scopes.
@@ -936,13 +941,13 @@ fn key(e: project_vault::Error) -> Error {
         other => error("vault_key", other),
     }
 }
-fn held(root: &FsPath) -> Option<Held> { SESSIONS.lock().expect("vault sessions").get(root).cloned() }
+fn held(root: &FsPath) -> Option<Held> { SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).get(root).cloned() }
 
 /// Whether the encrypted project at `root` is locked: no session, and no conversion of its storage going (cl-1064).
 pub(crate) fn is_locked(root: &FsPath) -> bool {
     status(root).state == "locked" && !converting(root)
 }
-pub(crate) fn mount_identity(root: &FsPath) -> Option<MountIdentity> { held(root).map(|session| session.lock().expect("vault session").identity.clone()) }
+pub(crate) fn mount_identity(root: &FsPath) -> Option<MountIdentity> { held(root).map(|session| entered(&session).identity.clone()) }
 /// Whether `view` is an unencrypted project's own folder: no keybag behind it and no mounted view's place.
 pub(crate) fn ordinary_storage(view: &FsPath) -> bool {
     !encrypted(&logical(view)) && !in_a_view(view)
@@ -965,7 +970,7 @@ pub(crate) fn locked_now(root: &FsPath) -> bool { encrypted(root) && held(root).
 /// The canonical id is available without opening the project's content database.
 pub(crate) fn project_id(root: &FsPath) -> Option<String> {
     if let Some(session) = held(root) {
-        return Some(session.lock().expect("vault session").keybag.project_id().to_owned());
+        return Some(entered(&session).keybag.project_id().to_owned());
     }
     Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|keybag| keybag.info().project_id)
 }
@@ -990,7 +995,7 @@ pub(super) fn decrypted_since(dir: &FsPath, id: &str, locked: &FsPath) -> bool {
 /// An unlocked project's public code, kept in its keybag beside its id so a compact link finds it once locked (cl-984).
 pub(crate) fn keep_code(root: &FsPath, code: &str) -> Result<(), Error> {
     let Some(session) = held(root) else { return Ok(()) };
-    let mut session = session.lock().expect("vault session");
+    let mut session = entered(&session);
     if session.keybag.info().code == code { return Ok(()); }
     let mut keybag = session.keybag.clone();
     keybag.set_code(code).map_err(key)?;
@@ -1077,7 +1082,7 @@ pub(super) fn view(root: &FsPath) -> Result<PathBuf, Error> {
         return Ok(root.to_owned());
     }
     let Some(session) = held(root).filter(|_| !view_goes(root)) else { return Err(locked(root)); };
-    let mut session = session.lock().expect("vault session");
+    let mut session = entered(&session);
     if session.mount.reconcile().is_err() || !in_place(root) { mark_closing(&mut session); }
     if session.closing || expired(&session) || !session.mount.is_mounted().map_err(provider)? { return Err(locked(root)); }
     platform::durable::canonical(session.mount.view()).map_err(provider)
@@ -1094,7 +1099,7 @@ pub(super) fn keeps_index(root: &FsPath) -> bool {
 /// A key-holding work lease can drain already-authorized work while the viewing session is locking.
 fn work_view(root: &FsPath) -> Result<PathBuf, Error> {
     let Some(session) = held(root).filter(|_| !view_goes(root)) else { return Err(locked(root)); };
-    let mut session = session.lock().expect("vault session");
+    let mut session = entered(&session);
     session.mount.reconcile().map_err(provider)?;
     if !session.mount.is_mounted().map_err(provider)? { return Err(locked(root)); }
     // The provider guards its underlying path against plaintext fallback; lost mounts fail I/O.
@@ -1643,7 +1648,7 @@ impl Drop for Following {
 pub(crate) fn readable_token(path: &FsPath) -> Option<Arc<AtomicBool>> {
     let path = logical(path);
     let root = path.ancestors().find(|root| encrypted(root))?;
-    held(root).map(|session| session.lock().expect("vault session").readable.clone())
+    held(root).map(|session| entered(&session).readable.clone())
 }
 
 pub(crate) fn resolve_path(path: &FsPath) -> Result<PathBuf, Error> {
@@ -1794,7 +1799,7 @@ impl Drop for ViewGoes<'_> {
 fn lock_failed(root: &FsPath, failure: &Error) {
     once(root, "deadline lock", &failure.code, || format!("a project did not lock at its deadline yet: {}", failure.code));
     let next = failure.next.iter().cloned().chain(["cozy vault lock".to_owned()]).collect();
-    LOCK_NEXT.lock().expect("lock next").insert(root.to_owned(), next);
+    LOCK_NEXT.lock().unwrap_or_else(PoisonError::into_inner).insert(root.to_owned(), next);
 }
 
 /// What's said of a vault once for each `code` until its session closes (`forget_said`): a mount another program holds, a deadline
@@ -1802,7 +1807,7 @@ fn lock_failed(root: &FsPath, failure: &Error) {
 static SAID_ONCE: LazyLock<Mutex<BTreeSet<(PathBuf, &'static str, String)>>> = LazyLock::new(Mutex::default);
 
 pub(super) fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnOnce() -> String) {
-    if SAID_ONCE.lock().expect("vault said once").insert((root.to_owned(), what, code.to_owned())) { tracing::warn!("{}", said()); }
+    if SAID_ONCE.lock().unwrap_or_else(PoisonError::into_inner).insert((root.to_owned(), what, code.to_owned())) { tracing::warn!("{}", said()); }
 }
 
 fn forget_said(root: &FsPath) {
@@ -1813,7 +1818,7 @@ fn status(root: &FsPath) -> VaultStatus {
     let mut state = if encrypted(root) { "locked" } else { "plain" };
     let (mut view, mut expires, mut idle) = (None, None, DEFAULT_IDLE);
     if view_goes(root) { state = "locking"; } else if let Some(held_session) = held(root) {
-        let mut session = held_session.lock().expect("vault session");
+        let mut session = entered(&held_session);
         if session.mount.reconcile().is_err() || !in_place(root) { mark_closing(&mut session); }
         idle = session.idle;
         // Only removing the fully closed session acknowledges lock. A native volume can
@@ -2602,7 +2607,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
 /// unlock, else by its folder alone, as after a lock.
 fn index_encrypted(api: &Api, root: &FsPath) {
     let store = api.calcifer.store();
-    let open = held(root).map(|session| session.lock().expect("vault session").keybag.info());
+    let open = held(root).map(|session| entered(&session).keybag.info());
     let kept = match open {
         Some(info) => store.project_opened(&info.project_id, "", root, None, Some(&*info.code).filter(|code| !code.is_empty())).map(drop),
         None => store.known_in(root).and_then(|known| known.map_or(Ok(()), |id| store.project_locked(&id, root))),
@@ -2644,7 +2649,7 @@ pub(crate) fn detach_all() {
     let roots: Vec<PathBuf> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
     for root in roots {
         let _operation = operating(&root);
-        let closing = held(&root).is_some_and(|session| session.lock().expect("vault session").closing);
+        let closing = held(&root).is_some_and(|session| entered(&session).closing);
         if closing {
             continue;
         }
@@ -2658,7 +2663,7 @@ pub(crate) fn detach_all() {
         TRUSTED_KEYS.lock().expect("trusted vault recipients").remove(&root);
         ASKED.lock().expect("vault asks").remove(&root);
         OWED_SAID.lock().expect("owed said").remove(&root);
-        let mut session = session.lock().expect("vault session");
+        let mut session = entered(&session);
         let id = session.keybag.project_id().to_owned();
         KEY_ROOTS.lock().expect("vault project roots").remove(&id);
         sync_supervisor(&root, &mut session, true);
@@ -2682,7 +2687,7 @@ fn forget(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resu
 /// holds a read, which the transition waited for already. Unsettled runs are a hold of their own (`RUNS`): refused, and the sweeper
 /// finishes once they settle.
 fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, snapshot: bool) -> Result<(), Error> {
-    let available = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
+    let available = !encrypted(root) || held(root).is_some_and(|session| entered(&session).mount.is_mounted().unwrap_or(false));
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         let store = api.projects.transition_store(api, &project.id, transition)?;
         if !store.unsettled().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
@@ -2874,7 +2879,7 @@ fn settle_here(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
     // Only Linux says whose file is open in the view, so elsewhere it isn't taken from under a run here.
     if !cfg!(target_os = "linux") { going.remove("local"); }
     for (machine, runs) in going {
-        if let Some(session) = held(root) { session.lock().expect("vault session").let_go.insert(api.calcifer.machine_name_now(&machine), runs); }
+        if let Some(session) = held(root) { entered(&session).let_go.insert(api.calcifer.machine_name_now(&machine), runs); }
         api.calcifer.cancel_unanswered_for_lock(&id, &machine).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     }
     Ok(())
@@ -2902,7 +2907,7 @@ fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resul
     }
     if let Some(error) = saving(api, root) { return Err(error); }
     if let Some(held_session) = held(root) {
-        let mut session = held_session.lock().expect("vault session");
+        let mut session = entered(&held_session);
         mark_closing(&mut session);
     }
     vault_operation::revoke(root);
@@ -2912,7 +2917,7 @@ fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resul
 /// Another program with a file open in the project's view keeps it from locking, however the view would end: what that hasn't saved is never
 /// lost for a lock. Whether this computer's machine is `silent` too is said with it.
 fn free_of_others(api: &Api, root: &FsPath, silent: bool) -> Result<(), Error> {
-    let Some(view) = held(root).filter(|_| encrypted(root)).map(|session| session.lock().expect("vault session").mount.view().to_owned()) else { return Ok(()) };
+    let Some(view) = held(root).filter(|_| encrypted(root)).map(|session| entered(&session).mount.view().to_owned()) else { return Ok(()) };
     let others = others_using(&view);
     if others.is_empty() { return Ok(()); }
     let silent = silent || (api.machines.local.running() && !tokio::runtime::Handle::current().block_on(api.machines.answers("local")));
@@ -2933,17 +2938,17 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         false => Err(error),
     })?;
     // Its view gone already, there's nothing to ask its machine: what that has of it is cleaned up as for one that doesn't answer.
-    let gone = held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().is_ok_and(|mounted| !mounted));
+    let gone = held(root).is_some_and(|session| entered(&session).mount.is_mounted().is_ok_and(|mounted| !mounted));
     if !gone && let Err(used) = free_of_others(api, root, unanswered) {
         // What it ended is over, so the next try asks nothing more of the project.
         if let Some(id) = project_id(root) { api.calcifer.retire_project(&id); }
         return Err(used);
     }
-    let left_running = held(root).is_some_and(|session| session.lock().expect("vault session").let_go.contains_key("local"));
+    let left_running = held(root).is_some_and(|session| entered(&session).let_go.contains_key("local"));
     let sealed = match unanswered || gone || left_running {
         true => match (crate::private_io::let_go(root), held(root)) {
             // Nothing in a view that's gone says where it was.
-            (crate::private_io::Sealed::Closed, Some(session)) if gone => crate::private_io::Sealed::Owed(session.lock().expect("vault session").mount.view().to_owned()),
+            (crate::private_io::Sealed::Closed, Some(session)) if gone => crate::private_io::Sealed::Owed(entered(&session).mount.view().to_owned()),
             (sealed, _) => sealed,
         },
         false => tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root))?,
@@ -2963,7 +2968,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     }
     if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) { api.calcifer.retire_project(&id); }
     if let Some(held_session) = held(root) {
-        let mut session = held_session.lock().expect("vault session");
+        let mut session = entered(&held_session);
         // Remove derived remote/sync leaf keys from inside the encrypted view before unmounting.
         remove_remote_scope(session.mount.view());
         let _goes = ViewGoes::of(root);
@@ -3114,7 +3119,7 @@ fn forget_views(root: &FsPath) {
 fn end_if_gone(api: &Api, root: &FsPath) -> bool {
     if !folder_gone(root) && in_place(root) { return false; }
     let Some(session) = held(root) else { return false };
-    let id = session.lock().expect("vault session").keybag.project_id().to_owned();
+    let id = entered(&session).keybag.project_id().to_owned();
     // One that a link still finds is locked where it is. The index has that before the session goes, so whoever asks finds one of them.
     let now = real(root);
     if now != root && project_id(&now).as_ref() == Some(&id) && let Err(e) = api.calcifer.store().project_locked(&id, &now) {
@@ -3126,7 +3131,7 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
     if SESSIONS.lock().expect("vault sessions").remove(root).is_none() { return false; }
     tracing::warn!("a project: its folder moved or is gone, so its encrypted view ended");
     let remote_lock_targets = {
-        let mut session = session.lock().expect("vault session");
+        let mut session = entered(&session);
         if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
         if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
         let targets = worker_scope_targets_for_session(&api.machines, &session);
@@ -3154,7 +3159,7 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
     lock_remote_project_scopes(api, remote_lock_targets);
     // Its view let go, what Calcifer kept in the folder goes too (`.vault-runtime`), so the delete under way finishes on its next pass.
     // A folder that moved away took it along, and the next unlock there removes it.
-    let runtime = session.lock().expect("vault session").runtime.clone();
+    let runtime = entered(&session).runtime.clone();
     let _ = std::thread::Builder::new().name("vault-let-go".into()).spawn(move || {
         drop(session);
         let began = Instant::now();
@@ -3185,7 +3190,7 @@ static ENDERS: LazyLock<Mutex<BTreeMap<PathBuf, project_mount::Ender>>> = LazyLo
 /// `error!`, with what still held it.
 fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     tracing::error!("a project: its deadline lock had to force it closed after {} s; still holding it: {held_by}", LOCK_FORCE.as_secs());
-    if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
+    if let Some(session) = held(root) { mark_closing(&mut entered(&session)); }
     vault_operation::revoke(root);
     if let Err(failure) = end_work(api, root) { tracing::warn!("a project: a forced close couldn't end all its work: {}", failure.code); }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
@@ -3199,20 +3204,20 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     let _goes = ViewGoes::of(root);
     let session = SESSIONS.lock().expect("vault sessions").remove(root);
     if let (crate::private_io::Sealed::Owed(view), Some(session)) = (&sealed, &session) {
-        let session = session.lock().expect("vault session");
+        let session = entered(&session);
         let (ended, _) = api.machines.end_executors(session.keybag.info().project_id.as_str(), session.keybag.info().generation, view);
         if let Err(e) = api.machines.owe(session.keybag.project_id(), view, root, ended) { tracing::warn!("a project: a forced close's clean-up isn't owed to its machine: {e}"); }
         let _ = fs::write(session.runtime.join(OWED_MARK), b"");
     }
     if let Some(ender) = ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root) { ender.end(); }
     let _ = crate::runs::files::release_private(root);
-    if let Some(id) = project_id(root).or_else(|| session.as_ref().map(|session| session.lock().expect("vault session").keybag.project_id().to_owned())) {
+    if let Some(id) = project_id(root).or_else(|| session.as_ref().map(|session| entered(&session).keybag.project_id().to_owned())) {
         api.calcifer.retire_project(&id);
     }
     // Its provider gone, the session lets go of its mount at once; its runtime folder goes once nothing of it is owed.
     let (runtime, remote_lock_targets) = match session.as_ref() {
         Some(session) => {
-            let session = session.lock().expect("vault session");
+            let session = entered(&session);
             if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
             if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
             (Some(session.runtime.clone()), worker_scope_targets_for_session(&api.machines, &session))
@@ -3256,18 +3261,37 @@ pub(crate) fn start(api: &Arc<Api>) {
     let api = Arc::downgrade(api);
     let alarm = platform::alarm::Alarm::new().inspect_err(|e| tracing::warn!("vaults have no alarm, so the vault clock looks each second: {e}")).ok().map(Arc::new);
     CLOCKS.lock().unwrap_or_else(PoisonError::into_inner).extend(alarm.as_ref().map(Arc::downgrade));
-    let clock = std::thread::Builder::new().name("vault-clock".into()).spawn(move || {
+    let clock = std::thread::Builder::new().name(CLOCK.into()).spawn(move || {
         let _runtime = runtime.enter();
         loop {
             // Another `Api`'s clock may have left a deadline to this one.
             let Some(api) = api.upgrade() else { return wake_clock() };
-            let roots: Vec<PathBuf> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
-            let next = roots.into_iter().filter_map(|root| look(&api, &runtime, root)).chain(vault_operation::expire()).min();
+            let roots: Vec<PathBuf> = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect();
+            let looks = roots.into_iter().filter_map(|root| unbroken(&api, &runtime, root));
+            // One that panics is made up for as the clock looks next.
+            let next = looks.chain(std::panic::catch_unwind(vault_operation::expire).ok().flatten()).min();
             drop(api);
             wait(alarm.as_deref(), next);
         }
     });
     if let Err(e) = clock { tracing::warn!("no vault clock, so no vault locks itself: {e}"); }
+}
+
+/// `look`, whose panic ends neither the clock nor the look at another vault, and is said once. That vault is looked at again on a stir or
+/// at its limit. Past it, that's a deadline lock that failed, tried as often as any that can't lock yet.
+fn unbroken(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Option<SystemTime> {
+    let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look(api, runtime, root.clone())));
+    looked.unwrap_or_else(|_| {
+        let session = held(&root)?;
+        let session = entered(&session);
+        // Its mount isn't asked: that may be what panicked.
+        if !session.closing && !expired(&session) {
+            once(&root, "look", "panicked", || "a project: a look at its clocks broke off".into());
+            return session.timer.deadline();
+        }
+        lock_failed(&root, &error("vault_clock", "a look at its clocks broke off"));
+        Some(SystemTime::now() + ASKED_AGAIN)
+    })
 }
 
 /// Until `at` passes or a stir. With no alarm, each second at most, so a vault still locks at its deadline.
@@ -3360,7 +3384,7 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
     if end_if_gone(api, &root) { return None; }
     let work = working(api, &root);
     let (needs, deadline, past, until) = held(&root).map_or((false, None, false, None), |session| {
-        let mut session = session.lock().expect("vault session");
+        let mut session = entered(&session);
         if session.mount.reconcile().is_err() { mark_closing(&mut session); }
         // Work going holds it open, its maximum included: the clocks go on when the last of it ends. Only an explicit lock ends
         // it (owner 11-11: "runs count as activity"). A run its machine hasn't begun holds the idle clock alone (cl-1082).
@@ -3390,7 +3414,7 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
             lock_aside(runtime, root, move |root| {
                 // It answers: asked again after `ASKED_AGAIN`.
                 if !unanswered(&api, root) { return; }
-                if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
+                if let Some(session) = held(root) { mark_closing(&mut entered(&session)); }
                 lock_lapsed(&api, root, true);
                 ASKED.lock().expect("vault asks").remove(root);
                 nudge();
@@ -3415,7 +3439,7 @@ fn look(api: &Arc<Api>, runtime: &tokio::runtime::Handle, root: PathBuf) -> Opti
 fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
     let still_needs = || {
         !SHUTTING_DOWN.load(Ordering::Acquire)
-            && held(root).is_some_and(|session| lapsed(&session.lock().expect("vault session")))
+            && held(root).is_some_and(|session| lapsed(&entered(&session)))
     };
     // An explicit operation going finishes first: a lock ends the session itself.
     {
@@ -3423,7 +3447,7 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         if !still_needs() { return; }
         // A run its machine hasn't begun doesn't keep it open past its deadline (cl-1082): it ends before anything else, before a queued
         // run can begin. An explicit lock (closing) has ended the project's runs its own way.
-        let clocked = unanswered || held(root).is_some_and(|session| { let session = session.lock().expect("vault session"); !session.closing && expired(&session) });
+        let clocked = unanswered || held(root).is_some_and(|session| { let session = entered(&session); !session.closing && expired(&session) });
         if let Some(id) = project_id(root).filter(|_| clocked)
             && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"))
         {
@@ -3469,7 +3493,7 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         lock_failed(root, &failure);
         // Another program with a file open in its view says nothing as it lets go, so no stir can tell; its close is forced at the bound.
         // Cozy's own file there ends with its use, which stirs: tried again then.
-        let view = held(root).map(|session| session.lock().expect("vault session").mount.view().to_owned());
+        let view = held(root).map(|session| entered(&session).mount.view().to_owned());
         let files = holding_now(root).0 == FILES && !view.is_some_and(|view| own_files(&view));
         if timed_out_slice && !files {
             // Discard stirs from inside the timed-out slice before dropping `operating(root)`, so we genuinely
@@ -3510,7 +3534,7 @@ fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
     match holding_now(root).0 {
         RUNS => held.push("its runs, still settling".to_owned()),
         FILES => {
-            let view = self::held(root).map(|session| session.lock().expect("vault session").mount.view().to_owned());
+            let view = self::held(root).map(|session| entered(&session).mount.view().to_owned());
             held.push(format!("{} with a file open in its view", view.map_or_else(|| "another program".into(), |view| using(&view))));
         }
         _ => {}
@@ -3549,7 +3573,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     // gate, which any request in flight holds (that request restarted the clock itself).
     if ask.action == "activity" {
         if let Some(session) = held(root) {
-            let mut session = session.lock().expect("vault session");
+            let mut session = entered(&session);
             if !session.closing && !expired(&session) && session.timer.activity() {
                 session.active_ms = super::now_ms();
                 sync_supervisor(root, &mut session, false);
@@ -3579,7 +3603,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         HOLDING.lock().expect("vault holders").remove(root); // as this lock finds it
         // A lock that found the project busy already revoked its view: this one finishes it, and admits no receipt into
         // a view that can no longer be opened.
-        let revoked = held(root).is_some_and(|session| lapsed(&session.lock().expect("vault session")));
+        let revoked = held(root).is_some_and(|session| lapsed(&entered(&session)));
         // A read that holds it a moment is no reason to refuse: the lock waits its turn, as it does below for what ends. This turn only
         // admits its receipt, so what queues behind it goes on after.
         let busy = match held(root).filter(|_| !revoked).map(|_| transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)) {
@@ -3597,7 +3621,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
             Some(Err(busy)) => Some(busy),
             None => None,
         };
-        if let Some(session) = held(&root) { mark_closing(&mut session.lock().expect("vault session")); }
+        if let Some(session) = held(&root) { mark_closing(&mut entered(&session)); }
         // An explicit lock ends the project's work first, so nothing goes on billing behind a locked vault.
         ended = end_work(&api, &root)?;
         // Its runs on a local that doesn't answer settle here now (cl-1064), so the lock goes on rather than wait for them.
@@ -3653,7 +3677,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let decrypting = ask.action == "decrypt";
     let failed = |error: Error| if decrypting { decrypt_failed(root, error) } else { error };
     // Weak: a session that this replaces ends as it's replaced.
-    let open = held(root).filter(|session| !lapsed(&session.lock().expect("vault session"))).map(|session| Arc::downgrade(&session));
+    let open = held(root).filter(|session| !lapsed(&entered(&session))).map(|session| Arc::downgrade(&session));
     let made = change(api, root, ask, progress, &transition).map_err(|why| match held(root).map(|session| Arc::downgrade(&session)) {
         Some(now) if ask.action == "unlock" && !open.is_some_and(|open| open.ptr_eq(&now)) => shut_again(api, root, &transition, why),
         _ => why,
@@ -3723,7 +3747,7 @@ pub(super) fn sync_context(root: &FsPath) -> Result<SyncContext, Error> {
     let Some(session) = held(root) else {
         return Err(locked(root));
     };
-    let session = session.lock().expect("vault session");
+    let session = entered(&session);
     let keys = if let Some(keys) = session.sync_keys.as_ref() {
         keys.clone()
     } else if let Some(secret) = session.secret.as_ref() {
@@ -3852,7 +3876,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         let Some(session) = held(root) else {
             return Err(locked(root));
         };
-        if session.lock().expect("vault session").secret.is_none() {
+        if entered(&session).secret.is_none() {
             return Err(reauth_required());
         }
     }
@@ -3891,7 +3915,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let secret = keybag.unlock(credential(ask)?).map_err(key)?;
             drop(took);
             if let Some(session) = held(root) {
-                let mut session = session.lock().expect("vault session");
+                let mut session = entered(&session);
                 if session.mount.is_mounted().map_err(provider)? {
                     if session.keybag.info().key_id != keybag.info().key_id { return Err(error("vault_key", "the active keybag was replaced; close this mount before recovery")); }
                     let worker_scope = ProjectWorkerScope::derive(&secret);
@@ -3961,7 +3985,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         }
         "passphrase" | "recovery" => {
             let session = held(root).ok_or_else(|| locked(root))?;
-            let mut session = session.lock().expect("vault session");
+            let mut session = entered(&session);
             if session.closing || expired(&session) { return Err(locked(root)); }
             let secret = session.secret.as_ref().ok_or_else(reauth_required)?;
             let mut keybag = session.keybag.clone();
@@ -3980,7 +4004,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         "rotate" => {
             let session = held(root).ok_or_else(|| locked(root))?;
             let (created, copies) = {
-                let session = session.lock().expect("vault session");
+                let session = entered(&session);
                 super::vault_sync::new_generation(session.mount.view(), &session.keybag, new_passphrase(ask)?)?
             };
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
@@ -4032,7 +4056,7 @@ fn opens_unsaved(recorded: Result<(), Error>, unfinished: &mut Option<String>) -
 /// After an unlock that failed for `why`: what it opened closes, its view gone and its keys with it. One that can't go yet stays closing:
 /// nothing more reads it, and it locks as what holds it ends.
 fn shut_again(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, mut why: Error) -> Error {
-    if let Some(session) = held(root) { mark_closing(&mut session.lock().expect("vault session")); }
+    if let Some(session) = held(root) { mark_closing(&mut entered(&session)); }
     if let Err(left) = close(api, root, transition) && held(root).is_some() {
         let said = why.message.trim_end_matches('.');
         why.message = format!("{said}. The project isn't locked again yet: {}", left.message);
@@ -4100,7 +4124,7 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
     if let Some(id) = project_id(root) && api.calcifer.held_into(&id) {
         return false;
     }
-    let mounted = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
+    let mounted = !encrypted(root) || held(root).is_some_and(|session| entered(&session).mount.is_mounted().unwrap_or(false));
     if !mounted {
         return true;
     }
@@ -5389,7 +5413,7 @@ fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Erro
 /// Holds the project at `root` open for a copying in it, past its limits: that's work going. The clock looks again when it's done ([`look`]).
 fn stay_open(root: &FsPath) {
     let Some(session) = held(root) else { return };
-    let mut session = session.lock().expect("vault session");
+    let mut session = entered(&session);
     session.timer.hold(Hold::Working);
     sync_supervisor(root, &mut session, true);
 }
@@ -5909,7 +5933,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
     let published = work_view(root)?;
     let session = held(root).ok_or_else(|| locked(root))?;
     let (secret, info) = {
-        let session = session.lock().expect("vault session");
+        let session = entered(&session);
         (session.secret.as_ref().ok_or_else(reauth_required)?.duplicate(), session.keybag.info())
     };
     if super::kept_identity(&published).as_ref().is_none_or(|(id, _)| id != &info.project_id) {
@@ -5982,7 +6006,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
 /// A decrypt that failed after its close revoked the view leaves the project locking (its custody was being sealed, so the
 /// view isn't given back): it says so, and how to go on.
 fn decrypt_failed(root: &FsPath, failed: Error) -> Error {
-    let open = held(root).is_some_and(|session| !lapsed(&session.lock().expect("vault session")));
+    let open = held(root).is_some_and(|session| !lapsed(&entered(&session)));
     if !encrypted(root) || open { return failed; }
     Error::new(failed.kind, failed.code.clone(), format!("{}; the project locked as decrypting closed it", failed.message))
         .remedy("unlock the project, then decrypt it again").next("cozy vault unlock")
@@ -6011,7 +6035,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     progress.phase("validating");
     let managed = managed_tree(&source)?;
     let old_secret = match held(root) {
-        Some(session) => Some(session.lock().expect("vault session").secret.as_ref().ok_or_else(reauth_required)?.duplicate()),
+        Some(session) => Some(entered(&session).secret.as_ref().ok_or_else(reauth_required)?.duplicate()),
         None => None,
     };
     if old_secret.is_none() && plain_generation_for_encrypt(root, &keybag.info().project_id)? != keybag.info().generation {
@@ -6372,7 +6396,7 @@ pub(crate) fn open_payload(context: &str, value: &[u8]) -> Result<Option<Vec<u8>
     let known = known_root(&reference.project_id);
     let root = known.as_ref().unwrap_or(&reference.root);
     let view = if let Some(session) = held(root) {
-        let mut session = session.lock().expect("vault session");
+        let mut session = entered(&session);
         if session.keybag.project_id() != reference.project_id { return Err(error("vault_journal", "private journal project mismatch")); }
         session.mount.reconcile().map_err(provider)?;
         if !session.mount.is_mounted().map_err(provider)? { return Err(locked(root)); }
@@ -6421,7 +6445,7 @@ pub(super) async fn privacy(
     };
     if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
         if let Some(session) = held(&root) {
-            let mut session = session.lock().expect("vault session");
+            let mut session = entered(&session);
             if !session.closing && !expired(&session) && session.timer.activity() {
                 session.active_ms = super::now_ms();
                 sync_supervisor(&root, &mut session, false);

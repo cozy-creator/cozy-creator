@@ -59,9 +59,10 @@ fn now_ms() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// A project's own database, `objects.sqlite3` in its machine area: the object bookkeeping and the payloads its runs' rows in the
-/// machine journal name (`private_journal`). Its verified scope keeps this machine's one connection (`private_io::records`). Other
-/// programs may read the file at any time, and write to it while the project has no unfinished run here (`keep`).
+/// A project's own database, `objects.sqlite3` in its machine area: the object bookkeeping, its runs' plans (`plans`) and the payloads
+/// its runs' rows in the machine journal name (`private_journal`). Its verified scope keeps this machine's one connection
+/// (`private_io::records`). Other programs may read the file at any time, and write to it while the project has no unfinished run here
+/// (`keep`).
 pub(crate) struct Records {
     /// None once its scope closed.
     connection: Mutex<Option<Connection>>,
@@ -94,6 +95,7 @@ impl Records {
             )
             .map_err(failed)?;
         sealed::flushed_by(&connection, &durable).map_err(failed)?;
+        connection.execute_batch(crate::plans::TABLES).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
         // From here on a write is one try: whoever has the file open may keep it for as long as it likes, and its run then says so.
@@ -125,6 +127,14 @@ impl Records {
         }
         if let Some(Err(error)) = open.as_ref().map(sealed::let_go) {
             tracing::warn!("other programs still can't write to a project's records: {}", crate::private_io::kind(&failed(error)));
+        }
+    }
+
+    /// The project opens and has no unfinished run: its older plans go (`plans::clear`).
+    pub(crate) fn clear_plans(&self) {
+        let open = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Err(error)) = open.as_ref().map(crate::plans::clear) {
+            tracing::warn!("a project's older plans stay for now: {}", crate::private_io::kind(&failed(error)));
         }
     }
 
