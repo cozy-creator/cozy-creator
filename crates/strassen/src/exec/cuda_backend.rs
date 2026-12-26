@@ -2215,8 +2215,21 @@ impl LiveExecBackend {
         Ok(remaining)
     }
 
-    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
-        self.tensor_store.retain_saved(handle)
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId, tokens: usize) -> Result<usize, ExecError> {
+        self.tensor_store.retain_saved(handle, tokens)
+    }
+
+    /// See [`DeviceTensorStore::write_behind`]. What `writer` writes is a running chat's.
+    pub(crate) fn write_behind(&mut self, handle: &DeviceTensorId, writer: (u64, u64), from: usize) -> bool {
+        let may = self.tensor_store.write_behind(handle, writer, from);
+        if may {
+            self.running.insert(handle.id());
+        }
+        may
+    }
+
+    pub(crate) fn writer_is_now(&mut self, handle: &DeviceTensorId, writer: (u64, u64)) {
+        self.tensor_store.writer_is_now(handle, writer);
     }
 
     pub(crate) fn release_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
@@ -10585,8 +10598,8 @@ impl LiveExecBackend {
     }
 
     /// `handle`'s tensor as one with more rows along `axis`, which are zeros, where it lies. `None`
-    /// if it isn't on the GPU, somebody else holds it too, or there is no room for more behind it.
-    /// `handle` is gone otherwise.
+    /// if it isn't on the GPU, another running chat holds it too, or there is no room for more behind it.
+    /// `handle` is gone otherwise, those of saved chats too.
     pub fn grow_tensor(
         &mut self,
         handle: &DeviceTensorId,

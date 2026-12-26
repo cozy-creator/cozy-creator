@@ -3065,8 +3065,14 @@ impl CachedPrefixEntry {
     }
 
     fn bytes(&self) -> u64 {
-        self.state.values().map(DeviceTensorId::byte_len).sum()
+        bytes_of([self])
     }
+}
+
+/// What `entries` take. Those of one conversation share their rows.
+fn bytes_of<'a>(entries: impl IntoIterator<Item = &'a CachedPrefixEntry>) -> u64 {
+    let values = entries.into_iter().flat_map(|entry| entry.state.values());
+    values.map(|value| (value.id(), value.byte_len())).collect::<BTreeMap<_, _>>().into_values().sum()
 }
 
 #[test]
@@ -3271,19 +3277,32 @@ impl LlmPrefixCache {
         for idx in self.superseded_by(&entry).into_iter().rev() {
             Self::entry_release_ids(self.entries.remove(idx), &mut to_release);
         }
-        let mut bytes = entry.bytes() + self.entries.iter().map(CachedPrefixEntry::bytes).sum::<u64>();
         while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_entries || bytes > max_bytes)
+            && (self.entries.len() >= self.max_entries || bytes_of(self.entries.iter().chain([&entry])) > max_bytes)
         {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].last_used_seq)
                 .unwrap_or(0);
-            let old = self.entries.remove(oldest);
-            bytes -= old.bytes();
-            Self::entry_release_ids(old, &mut to_release);
+            Self::entry_release_ids(self.entries.remove(oldest), &mut to_release);
         }
         self.entries.push(entry);
         to_release
+    }
+
+    /// The tensor `id` is `grown` now, with more rows behind those that entries have of it.
+    pub(crate) fn grew(&mut self, id: u64, grown: &DeviceTensorId) {
+        let states = self.entries.iter_mut().flat_map(|entry| {
+            let state = &mut entry.state;
+            [&mut state.target].into_iter().chain(state.head.as_mut().map(|head| &mut head.state))
+        });
+        for State { cap, kept } in states {
+            for (keep, value) in kept.values_mut().filter(|(_, value)| value.id() == id) {
+                if let Keep::Rows { axis, tokens } = *keep {
+                    *cap = (*cap).max(grown.desc().shape[axis] * tokens);
+                }
+                *value = grown.clone();
+            }
+        }
     }
 
     /// Drain all entries and return their retained `DeviceTensorId`s for release.
@@ -6818,9 +6837,26 @@ fn record_step_with<'r>(
     Ok(recorded)
 }
 
-/// Whether no fork or saved prefix shares `value`.
+/// Whether the session may write `value` where it is: no fork shares it, and a saved prefix at most the rows before.
 fn is_own(host: &(dyn RequestHost + '_), value: &Tensor<'_>) -> bool {
-    value.interest_count() == 1 && host.is_handle_unaliased(value.handle_id(), 1)
+    let handle = value.handle_id();
+    value.interest_count() == 1 && (host.is_handle_unaliased(handle, 1) || host.writes_behind(handle))
+}
+
+/// Asks for the rows of the tokens from `from` on, for each value that saved prefixes have too. The session then writes on
+/// behind theirs. What has left the card is copied there instead.
+fn write_behind(host: &mut (dyn RequestHost + '_), state: &State<Tensor<'_>>, from: usize) {
+    for (keep, value) in state.kept.values() {
+        let handle = value.handle_id();
+        if let Keep::Rows { tokens, .. } = *keep
+            && value.interest_count() == 1
+            && !host.is_handle_unaliased(handle, 1)
+            && (host.writes_behind(handle) || !host.is_handle_host_spilled(handle))
+        {
+            // A saved prefix can end within the tokens of a row.
+            host.write_behind(handle, from / tokens * tokens);
+        }
+    }
 }
 
 /// The most that `run_step` takes at a time, beside what is there, to get ready what a step keeps with room for `cap`
@@ -6951,6 +6987,8 @@ fn run_step<'r>(
     let out_rows = if step.out_rows.is_empty() { &last } else { step.out_rows };
     let step = &Step { out_rows, ..*step };
     let room = kv_bucket_capacity(step.room.max(step.cursor + n));
+    // First, as making room for anything else could take these off the card.
+    write_behind(host, session.state_read_by(head)?, step.cursor);
     bring_back(host, session, head)?;
     let cap = session.state_read_by(head)?.cap.max(room);
 
@@ -7200,7 +7238,8 @@ fn keep_step<'r>(
             let mut start = vec![0; k.desc.shape.len()];
             start[axis] = cursor;
             let all = state.kept[&k.key].1.handle_id();
-            host.write_slice_unpublished(all, next.handle_id(), &start, 1)?;
+            let holders = if host.writes_behind(all) { usize::MAX } else { 1 };
+            host.write_slice_unpublished(all, next.handle_id(), &start, holders)?;
         } else {
             whole.push((k.key, (k.keep, next)));
         }
@@ -8307,8 +8346,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         next_logits = read.logits;
                         if end == room && end < full_n {
-                            // Saved before the rest is read, so that the copy it's read in is the only state it has to have on
-                            // the card. These rows are the prompt's own, and right whatever fails after them.
+                            // Saved before the rest is read, whose rows go behind these. These are the prompt's own, and right
+                            // whatever fails after them.
                             publish_prefix(host, self.session, model, config_digest)?;
                         }
                     }
