@@ -281,7 +281,10 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
     let whole = graph(&store, 4);
     let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
     let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
-    run(&mut some, &whole, &input(4, &mut seed)).unwrap();
+    // Each takes a buffer to load with, which counts as well.
+    for be in [&mut all, &mut some] {
+        run(be, &whole, &input(4, &mut seed)).unwrap();
+    }
     assert!(!some.keeps_experts_in_ram());
     let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
     let experts = room.stride as usize * EXPERTS;
