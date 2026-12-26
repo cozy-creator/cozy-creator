@@ -34,11 +34,11 @@ use tensorfs::store::Checkpoint;
 use crate::checkpoints::mount_h3_vae_on_store;
 use crate::image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_LATENT_CHANNELS, H3_IMAGE_MAX_PICTURES,
-    H3_IMAGE_NOISE_AUG, H3_IMAGE_STEPS, H3_IMAGE_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_VAE_SHORT_EDGES,
-    H3_IMAGE_VISION_SHORT_EDGES, MinimaxH3ImageConfig, bound_short_edge,
+    H3_IMAGE_NOISE_AUG, H3_IMAGE_STEPS, H3_IMAGE_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_VISION_SHORT_EDGES,
+    MinimaxH3ImageConfig, bound_short_edge,
     build_h3_image_packed_layout_with_compressed_refs, draw_h3_image_rng,
     encode_h3_image_reference_rgb8, h3_image_sigmas_f32, h3_image_timesteps,
-    pack_h3_image_condition_and_target_latents_with_prune, reference_latent_grid,
+    pack_h3_image_condition_and_target_latents_with_prune, reference_latent_grid, reference_size,
 };
 use crate::plugin_image_shared::{
     H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
@@ -374,9 +374,10 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in &ref_decoded {
+        for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
             let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
-                let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
+                let is_edit = idx == 0 && (norm.has_edit_target || norm.edit_frame.is_some());
+                let (vw, vh) = reference_size(w, h, is_edit).map_err(|e| invalid_op("reference_size", e))?;
                 let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
                 (vw, vh, grid)
             } else {
