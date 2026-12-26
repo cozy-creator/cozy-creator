@@ -359,33 +359,33 @@ impl EnhancerService {
             return Ok(reused(hit));
         }
 
-        // Join an existing in-flight call for the same cache key (e.g. Render arriving while
-        // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
-        // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
-        let (rewrite, joined) = {
-            let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
-            match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
-                Some(going) => (going, true),
-                None => {
-                    let rewrite = self.rewrite(
-                        cache_key.clone(),
-                        mode.clone(),
-                        fallback_label,
-                        asked,
-                        run_enhancer(),
-                    );
-                    in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
-                    (rewrite, false)
+        let mut own = Some((fallback_label, asked, run_enhancer));
+        loop {
+            // Join an existing in-flight call for the same cache key (e.g. Render arriving while
+            // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
+            // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
+            let (rewrite, joined) = {
+                let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
+                match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
+                    Some(going) => (going, true),
+                    None => {
+                        let (fallback_label, asked, run_enhancer) = own.take().expect("its own is asked once");
+                        let rewrite = self.rewrite(cache_key.clone(), mode.clone(), fallback_label, asked, run_enhancer());
+                        in_flight.insert(cache_key.clone(), rewrite.downgrade().expect("not polled yet"));
+                        (rewrite, false)
+                    }
                 }
-            }
-        };
-        match rewrite.await {
-            Ok(done) if joined => Ok(reused(done)),
-            Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
-            // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
-            Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-            Err(fail) if fail.error.code == vlm::NONE_FREE => Ok(EnhanceOutcome::Skipped { note: fail.error.message.clone(), later: true }),
-            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, later: false }),
+            };
+            return match rewrite.await {
+                // It joined a reading ahead, which takes only a free machine. Its own, a render's, takes any.
+                Err(fail) if joined && fail.error.code == vlm::NONE_FREE => continue,
+                Ok(done) if joined => Ok(reused(done)),
+                Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
+                // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
+                Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
+                Err(fail) if fail.error.code == vlm::NONE_FREE => Ok(EnhanceOutcome::Skipped { note: fail.error.message.clone(), later: true }),
+                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, later: false }),
+            };
         }
     }
 
@@ -1569,6 +1569,20 @@ mod tests {
             }
             other => panic!("expected both callers to receive Enhanced, got {other:?}"),
         }
+    }
+
+    /// A render pressed as the prompt is still being read ahead waits for that reading. With no machine free for it, the render reads the words itself.
+    #[tokio::test]
+    async fn a_render_doesnt_take_over_that_no_machine_was_free_to_read_ahead() {
+        let (svc, looked) = (EnhancerService::default(), tokio::sync::Notify::new());
+        let looked = Arc::new(looked);
+        let none_free = { let looked = looked.clone(); || async move { looked.notified().await; Err(Error::new(Kind::Unavailable, vlm::NONE_FREE, "Later.")) } };
+        let ahead = svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, none_free);
+        let written = || async { Ok(EnhancerPackageReply { prompt: "A lighthouse at dusk.".into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), params: BTreeMap::new() }) };
+        let render = svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, written);
+        let (ahead, render, ()) = tokio::join!(ahead, render, async { looked.notify_one() });
+        assert_eq!(ahead.unwrap(), EnhanceOutcome::Skipped { note: "Later.".into(), later: true });
+        assert!(matches!(render.unwrap(), EnhanceOutcome::Enhanced(done) if done.prompt == "A lighthouse at dusk."));
     }
 
     /// Two boxes wait for one rewrite: it lasts as long as one of them does, and no longer.
