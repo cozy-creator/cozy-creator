@@ -62,20 +62,6 @@ pub struct H3CondOptConfig {
     pub kv_min_vram_bytes: u64,
 }
 
-impl Default for H3CondOptConfig {
-    fn default() -> Self {
-        Self {
-            pcrg: None,
-            kv_cache_enabled: true,
-            kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::Auto,
-            kv_refresh_step: Some(4),
-            kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
-            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
-        }
-    }
-}
-
 impl H3CondOptConfig {
     /// Disable both PCRG pruning and `KvCache` cleanly (exact unpruned, uncached baseline).
     pub fn disabled() -> Self {
@@ -90,20 +76,13 @@ impl H3CondOptConfig {
         }
     }
 
-    /// Derive the default conditioning optimization policy for an [`InferenceProfile`] (`cr-623`):
-    /// - `Exact`: disabled (exact unpruned/uncached baseline control)
-    /// - `Quality` (`full`) and `Fast` (`standard`): the whole clip, + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`.
-    ///   A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so leaving tiles out changes people.
-    /// - `Aggressive` (`draft`, explicit max-speed opt-in): RGB-guided `8×8` tile PCRG
-    ///   (`anchor_every_frames = 8`, `rgb_delta_threshold = 0.060`,
-    ///   `rgb_spatial_detail_sensitivity = 1.2`, `rgb_spatial_flat_floor = 0.05`,
-    ///   `rgb_detail_weight_cap = 2.0`, `tile_score_quantile = 0.75`, `min_keep_ratio = 0.20`,
-    ///   `max_keep_ratio = 0.65`, `preserve_first_frame = true`, `preserve_last_frame = false`,
-    ///   `tile_size = 8`) + FP8 `KvCache` with 0 refreshes
-    pub fn for_profile(profile: InferenceProfile, sol_dense_steps: usize) -> Self {
-        let refresh = (sol_dense_steps > 0).then_some(sol_dense_steps);
+    /// What an [`InferenceProfile`] does to a clip (`cr-623`): only `Aggressive` does anything. It leaves out still 8×8 tiles. A tile
+    /// is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people.
+    ///
+    /// None keeps the clip's K and V between steps. The clip attends to the picture and changes with it, so that is an
+    /// approximation: in `standard` it turned a striped top black.
+    pub fn for_profile(profile: InferenceProfile) -> Self {
         match profile {
-            InferenceProfile::Exact => Self::disabled(),
             InferenceProfile::Aggressive => Self {
                 pcrg: Some(PcrgPruneConfig {
                     anchor_every_frames: 8,
@@ -124,10 +103,9 @@ impl H3CondOptConfig {
                     tile_score_quantile: 0.75,
                     require_rgb_guide: false,
                 }),
-                kv_refresh_step: None,
-                ..Self::default()
+                ..Self::disabled()
             },
-            _ => Self { kv_refresh_step: refresh, ..Self::default() },
+            _ => Self::disabled(),
         }
     }
 }
@@ -2551,30 +2529,13 @@ mod tests {
     }
 
     #[test]
-    fn only_draft_leaves_out_tiles_of_a_clip() {
-        let exact = H3CondOptConfig::for_profile(InferenceProfile::Exact, 4);
-        assert_eq!(exact, H3CondOptConfig::disabled());
-        assert!(exact.pcrg.is_none());
-        assert!(!exact.kv_cache_enabled);
-        assert_eq!(exact.kv_refresh_step, None);
+    fn only_aggressive_leaves_out_tiles_of_a_clip_and_none_keeps_its_keys_and_values() {
+        for finished in [InferenceProfile::Exact, InferenceProfile::Quality, InferenceProfile::Fast] {
+            let opt = H3CondOptConfig::for_profile(finished);
+            assert!(opt.pcrg.is_none() && !opt.kv_cache_enabled, "{finished:?}");
+        }
 
-        let quality = H3CondOptConfig::for_profile(InferenceProfile::Quality, 4);
-        assert!(quality.pcrg.is_none(), "`full` leaves out nothing of a clip");
-        assert!(quality.kv_cache_enabled);
-        assert_eq!(quality.kv_refresh_step, Some(4));
-
-        let fast = H3CondOptConfig::for_profile(InferenceProfile::Fast, 4);
-        assert!(fast.pcrg.is_none(), "`standard` leaves out nothing of a clip");
-        assert!(fast.kv_cache_enabled);
-        assert_eq!(fast.kv_policy, KvResidencyPolicy::Auto);
-        assert_eq!(fast.kv_min_vram_bytes, H3_DEFAULT_KV_MIN_VRAM_BYTES);
-        assert_eq!(fast.kv_refresh_step, Some(4));
-        assert_eq!(
-            H3CondOptConfig::for_profile(InferenceProfile::Fast, 0).kv_refresh_step,
-            None
-        );
-
-        let aggressive = H3CondOptConfig::for_profile(InferenceProfile::Aggressive, 2);
+        let aggressive = H3CondOptConfig::for_profile(InferenceProfile::Aggressive);
         let a_pcrg = aggressive.pcrg.as_ref().expect("Aggressive must enable RGB-guided PCRG");
         assert_eq!(a_pcrg.anchor_every_frames, 8);
         assert!((a_pcrg.rgb_delta_threshold - 0.060).abs() < 1e-6);
@@ -2587,8 +2548,7 @@ mod tests {
         assert_eq!(a_pcrg.tile_size, 8);
         assert!(!a_pcrg.require_rgb_guide);
         assert!(a_pcrg.preserve_first_frame && !a_pcrg.preserve_last_frame);
-        assert!(aggressive.kv_cache_enabled);
-        assert_eq!(aggressive.kv_refresh_step, None);
+        assert!(!aggressive.kv_cache_enabled);
     }
 
     #[test]

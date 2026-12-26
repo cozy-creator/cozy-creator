@@ -1419,7 +1419,7 @@ impl MinimaxH3Request {
             _ => None,
         };
         let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
-        let pruning = H3CondOptConfig::for_profile(profile, 0).pcrg;
+        let pruning = H3CondOptConfig::for_profile(profile).pcrg;
         let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
         let mut may_stay = 0;
 
@@ -3778,13 +3778,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
         },
         override_backend: attention_backend,
     })?;
-    let sparse_sched = if turbo {
-        h3_turbo_sparse_schedule(attn_policy.profile)
-    } else {
-        h3_regular_sparse_schedule(attn_policy.profile)
-    };
-    let cond_opt =
-        H3CondOptConfig::for_profile(attn_policy.profile, sparse_sched.dense_first_steps);
+    let cond_opt = H3CondOptConfig::for_profile(attn_policy.profile);
     let cfg = &meta.model_cfg;
 
     let run_res = req

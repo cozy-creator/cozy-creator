@@ -4011,8 +4011,8 @@ mod tests {
         };
 
         for fold in [false, true] {
-            // As the model runs it, but for clips this short.
-            let as_shipped = H3CondOptConfig { pcrg: None, kv_min_cond_tokens: 1, kv_min_vram_bytes: 0, ..H3CondOptConfig::default() };
+            // For clips this short.
+            let cached = H3CondOptConfig { kv_cache_enabled: true, kv_min_cond_tokens: 1, kv_min_vram_bytes: 0, ..H3CondOptConfig::disabled() };
             for (plan, adaln) in [(&plan, &adaln_src), (&silent, &silent_adaln), (&hears, &hears_adaln)] {
                 let mut run = |card_mib: u64, opt: &H3CondOptConfig| {
                     let mut card = LocalRunHarness::new().with_engine(Engine::cpu_with_vram_budget(SmArch::Sm120, card_mib << 20));
@@ -4022,17 +4022,17 @@ mod tests {
                 };
                 let case = format!("fold={fold}, sound heard {}, made {}", plan.num_condition_audio_rows, plan.target_audio_rows());
                 let whole_steps = run(8, &H3CondOptConfig::disabled());
-                let with_cache = run(8, &as_shipped);
+                let with_cache = run(8, &cached);
                 assert_ne!(with_cache, whole_steps, "{case}: the card has room for the model, a step and the cache");
                 assert_eq!(PLACE.get(), Some(KvResidencyPolicy::ForceVram), "{case}");
-                let in_ram = H3CondOptConfig { kv_policy: KvResidencyPolicy::ForceHost, ..as_shipped.clone() };
+                let in_ram = H3CondOptConfig { kv_policy: KvResidencyPolicy::ForceHost, ..cached.clone() };
                 assert_eq!(run(8, &in_ram), with_cache, "{case}: the same video wherever the cache lies");
-                assert_eq!(run(6, &as_shipped), whole_steps, "{case}: this card hasn't");
+                assert_eq!(run(6, &cached), whole_steps, "{case}: this card hasn't");
                 assert_eq!(PLACE.get(), None, "{case}");
                 // It has by the count, but is full when the second block is computed, writes its keys and values, or reads them.
                 for (step, doing) in [(0, "compute"), (0, "write"), (1, "read")] {
                     FULL_AT.set(Some((step, 1, doing)));
-                    assert_eq!(run(8, &as_shipped), whole_steps, "{case}, {doing}: the video goes on without the cache");
+                    assert_eq!(run(8, &cached), whole_steps, "{case}, {doing}: the video goes on without the cache");
                     assert_eq!(FULL_AT.get(), None);
                 }
             }
