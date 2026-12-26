@@ -11251,10 +11251,17 @@ mod option_b_pool_tests {
             held.store(false, Ordering::Relaxed);
             let next = machine.asks("next", OneGpu::GENERATION);
             machine.comes_to(&next, State::Completed);
-            let passes = engine.activity_epoch();
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let passes = engine.activity_epoch() - passes;
-            assert!(passes < 5, "{case}: dispatch was woken {passes} times in 300 ms");
+            // The last steps of the run that ended may still wake dispatch. Then nothing does.
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let before = engine.activity_epoch();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let woken = engine.activity_epoch() - before;
+                if woken == 0 {
+                    break;
+                }
+                assert!(Instant::now() < until, "{case}: dispatch is still woken, {woken} times in 300 ms");
+            }
             let waits = crate::private_journal::for_all(|| engine.get(&run)).unwrap();
             assert_eq!((waits.state == State::Queued, waits.waiting.is_some_and(|why| why.contains("folder"))), (!renders, !renders), "{case}");
             fs::rename(&elsewhere, &storage.view_root).unwrap();
