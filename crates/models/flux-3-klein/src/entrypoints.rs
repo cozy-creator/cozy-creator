@@ -240,6 +240,10 @@ const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 /// Configurable on [`KleinPrefixOptPolicy`] so unit tests can set `0`.
 pub const KLEIN_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
+/// Whether Klein Base keeps the K and V of prompt and references between steps. Off in every profile: with four live steps and one refresh it
+/// destroyed the small text of a menu that was to be kept, prices included (cr-612).
+const KEEPS_KV: bool = false;
+
 /// Mid-loop KV refresh cadence for FLUX.3 Klein Base (`cfg.flow_map == false`), where
 /// `cond_act(t_zero, None)` is strictly step-invariant while early steps form global layout via
 /// live warmup (`kv_warmup_steps`).
@@ -313,14 +317,9 @@ impl Default for KleinPrefixOptPolicy {
 }
 
 impl KleinPrefixOptPolicy {
-    /// Derive the default FLUX.3 Klein spatial-prune + 3-tier `KvCache` policy for `profile`:
-    /// - `Exact`: 100% unpruned + uncached bit-exact control.
-    /// - `Quality`: conservative `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 4`,
-    ///   capture at Step 4, 1 mid-loop refresh at `total_steps / 2`).
-    /// - `Fast`: default `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 2`,
-    ///   capture at Step 2, 1 refresh at `total_steps / 3`).
-    /// - `Aggressive`: aggressive `spatial_prune` + FP8 3-tier Base `KvCache` (`kv_warmup_steps = 0`,
-    ///   0 refreshes).
+    /// Derive the default FLUX.3 Klein policy for `profile`: `Exact` is unpruned and uncached, `Quality` prunes references conservatively,
+    /// `Fast` by default, `Aggressive` aggressively. Where [`KEEPS_KV`], all three keep K and V from Step 4 on, not earlier: taken in the first
+    /// step, a woman was in the picture twice. `Quality` refreshes them once at `total_steps / 2`, `Fast` at `total_steps / 3`.
     pub fn for_profile(profile: InferenceProfile) -> Self {
         let spatial_prune = SpatialRefPruneConfig::for_profile(profile);
         match profile {
@@ -335,7 +334,7 @@ impl KleinPrefixOptPolicy {
                 spatial_prune: None,
             },
             InferenceProfile::Quality => Self {
-                kv_enabled: true,
+                kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
@@ -345,27 +344,27 @@ impl KleinPrefixOptPolicy {
                 spatial_prune,
             },
             InferenceProfile::Fast => Self {
-                kv_enabled: true,
+                kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_warmup_steps: 2,
+                kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::OneThird,
                 spatial_prune,
             },
             InferenceProfile::Aggressive => Self {
-                kv_enabled: true,
+                kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
                 kv_min_cond_tokens: KLEIN_DEFAULT_KV_MIN_COND_TOKENS,
-                kv_warmup_steps: 0,
+                kv_warmup_steps: 4,
                 kv_refresh_schedule: KleinKvRefreshSchedule::None,
                 spatial_prune,
             },
             _ => Self {
-                kv_enabled: true,
+                kv_enabled: KEEPS_KV,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
                 kv_policy: KvResidencyPolicy::Auto,
                 kv_encrypt_disk: false,
@@ -408,6 +407,7 @@ fn flux3_klein_kv_cache_place(
         // Where the 28 single blocks cannot stay resident on the card beside the cache (e.g. 6–8
         // GiB caps), reloading every block every step would thrash PCIe; keep whole-step streaming.
         outweighs_loading: false,
+        only_on_card: false,
     };
     let d = cfg.dim;
     let half = cfg.head_dim / 2;
@@ -3005,28 +3005,28 @@ mod tests {
         );
         let quality = KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality);
         assert!(
-            quality.kv_enabled
-                && quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
+            quality.spatial_prune == Some(SpatialRefPruneConfig::conservative())
                 && quality.kv_warmup_steps == 4
                 && quality.kv_refresh_schedule == KleinKvRefreshSchedule::Half
                 && quality.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
         let fast = KleinPrefixOptPolicy::for_profile(InferenceProfile::Fast);
         assert!(
-            fast.kv_enabled
-                && fast.spatial_prune == Some(SpatialRefPruneConfig::default())
-                && fast.kv_warmup_steps == 2
+            fast.spatial_prune == Some(SpatialRefPruneConfig::default())
+                && fast.kv_warmup_steps == 4
                 && fast.kv_refresh_schedule == KleinKvRefreshSchedule::OneThird
                 && fast.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
         let aggr = KleinPrefixOptPolicy::for_profile(InferenceProfile::Aggressive);
         assert!(
-            aggr.kv_enabled
-                && aggr.spatial_prune == Some(SpatialRefPruneConfig::aggressive())
-                && aggr.kv_warmup_steps == 0
+            aggr.spatial_prune == Some(SpatialRefPruneConfig::aggressive())
+                && aggr.kv_warmup_steps == 4
                 && aggr.kv_refresh_schedule == KleinKvRefreshSchedule::None
                 && aggr.kv_min_cond_tokens == KLEIN_DEFAULT_KV_MIN_COND_TOKENS
         );
+        for policy in [exact, quality, fast, aggr, KleinPrefixOptPolicy::default()] {
+            assert!(!policy.kv_enabled, "small text and prices were wrong with it: {policy:?}");
+        }
         // Refresh schedule bounds (always strictly `> first_capture_step` and `< total_steps - 1`, never panics!).
         assert_eq!(KleinKvRefreshSchedule::Half.resolve(4, 50), vec![25]);
         assert_eq!(KleinKvRefreshSchedule::OneThird.resolve(2, 50), vec![16]);

@@ -41,6 +41,8 @@ pub struct KvCacheNeeds {
     pub beside: u64,
     /// Whether the cache saves more than it costs to load the model's blocks again in every step, where they can't stay beside it.
     pub outweighs_loading: bool,
+    /// Whether the cache pays only on the card, as for a few steps, which don't make up for the RAM that has to be pinned.
+    pub only_on_card: bool,
 }
 
 impl KvCacheNeeds {
@@ -52,7 +54,7 @@ impl KvCacheNeeds {
     /// change it, so that depends on what is free now.
     pub(crate) fn place(&self, room: RoomBeside) -> Option<KvResidencyPolicy> {
         let blocks_stay = room.on_card >= self.beside + LAYERS_ON_THEIR_WAY * self.layer;
-        let from_ram = room.in_ram >= self.all() && (blocks_stay || self.outweighs_loading);
+        let from_ram = !self.only_on_card && room.in_ram >= self.all() && (blocks_stay || self.outweighs_loading);
         let whole = self.beside + self.all();
         if room.on_card >= whole && (room.now >= whole || !from_ram) {
             return Some(KvResidencyPolicy::ForceVram);
@@ -297,7 +299,7 @@ mod tests {
     #[test]
     fn a_cache_lies_on_the_card_if_it_can_and_the_same_model_always_has_one_or_never() {
         use KvResidencyPolicy::{ForceHost, ForceVram};
-        let short = KvCacheNeeds { layers: 50, layer: 2, beside: 10, outweighs_loading: false };
+        let short = KvCacheNeeds { layers: 50, layer: 2, beside: 10, outweighs_loading: false, only_on_card: false };
         let place = |on_card, now, in_ram| short.place(RoomBeside { on_card, now, in_ram });
         assert_eq!(place(110, 110, 100), Some(ForceVram));
         assert_eq!(place(110, 109, 100), Some(ForceHost), "another program holds some of the card");
@@ -309,6 +311,11 @@ mod tests {
         let long = KvCacheNeeds { outweighs_loading: true, ..short };
         assert_eq!(long.place(RoomBeside { on_card: 0, now: 0, in_ram: 100 }), Some(ForceHost));
         assert_eq!(long.place(RoomBeside { on_card: 0, now: 0, in_ram: 99 }), None);
+        let few_steps = KvCacheNeeds { only_on_card: true, ..short };
+        for now in 0..=110 {
+            assert_eq!(few_steps.place(RoomBeside { on_card: 110, now, in_ram: 100 }), Some(ForceVram), "{now} are free: the card makes room");
+            assert_eq!(few_steps.place(RoomBeside { on_card: 109, now, in_ram: 100 }), None, "{now} are free: too large for the card");
+        }
         for (on_card, in_ram) in [(110, 100), (110, 99), (109, 100), (109, 99), (14, 100), (13, 100)] {
             let always = place(on_card, on_card, in_ram).is_some();
             assert!((0..=on_card).all(|now| place(on_card, now, in_ram).is_some() == always), "{on_card}, {in_ram}");
