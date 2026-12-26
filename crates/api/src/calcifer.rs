@@ -2442,6 +2442,11 @@ pub struct Quote {
     /// What a person is shown and charged.
     pub usd_micros_per_hour: i64,
     pub disk_gb: u32,
+    /// The machine's shape, where its provider states one: a machine with no GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<i64>,
     pub expected_hours: f64,
     pub expected_download_gb: u32,
     pub expected_total_usd_micros: i64,

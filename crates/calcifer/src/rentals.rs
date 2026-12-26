@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::{
+    disk::unsized_gb,
     machines::{Machines, internal, lock, not_found, pin_of, write_key},
     store::{Ask, AskKind, AskState, Endpoint, MachineRow, RunJournal, RunRow, State},
 };
@@ -430,7 +431,7 @@ impl Machines {
     pub(crate) async fn rent_for_render(self: &Arc<Self>, key: &str, hub: &str, order: &RenderOrder, over: Over) -> Result<String, Error> {
         lock(&self.renders).insert(key.to_owned(), over);
         let rented: Result<String, Error> = async {
-            let shape = Shape { gpus: order.gpus, agreed: Some(order.agreed), ..Shape::default() };
+            let shape = Shape { gpus: order.gpus, disk_gb: unsized_gb(&order.sku), agreed: Some(order.agreed), ..Shape::default() };
             let (mut ask, _) = self.ask_rent(key, hub, &order.sku, shape, None, false).await?;
             while ask.state == AskState::Pending {
                 let (answer, answered) = tokio::sync::oneshot::channel();
@@ -1038,7 +1039,8 @@ impl Machines {
                     Some(n) if n > 1 => format!("renting {n}× {card}"),
                     _ => format!("renting {card}"),
                 });
-                let shape = Shape { gpus, agreed: run.agreed, ..Shape::default() };
+                let disk_gb = me.disk_gb(hub, &sku, &run.spec, run.inputs.iter().map(|(_, length)| length).sum()).await;
+                let shape = Shape { gpus, disk_gb, agreed: run.agreed, ..Shape::default() };
                 let asked = me.ask_rent(&key, hub, &sku, shape, Some(run.id.clone()), false);
                 Ok(asked.await?.0)
             };
@@ -1122,15 +1124,16 @@ impl Machines {
             return Err(Error::new(Kind::Usage, "quote_needs_new", "Only a run on a new rental has a price."));
         };
         ::api::calcifer::machine_set(std::slice::from_ref(&submit.on))?;
-        self.rental_quote(&submit.hub, sku, Some(submit.spec.gpus).filter(|gpus| *gpus > 0)).await
+        let disk_gb = self.disk_gb(&submit.hub, sku, &submit.spec, submit.inputs.iter().map(|input| input.length).sum()).await;
+        self.rental_quote(&submit.hub, sku, Some(submit.spec.gpus).filter(|gpus| *gpus > 0), disk_gb).await
     }
 
-    /// What a rental of `gpus` (none: one) of `sku` at `hub` costs, for a run or for all a render sends (cl-1066), as `rent_for` and
+    /// What a rental of `gpus` (none: one) of `sku` with `disk_gb` at `hub` costs, for a run or for all a render sends (cl-1066), as `rent_for` and
     /// `render_order` would ask it. The product is honoured or refused, as `cozy machine rent` names it. Nothing is rented.
-    pub(crate) async fn rental_quote(&self, hub: &str, sku: &str, gpus: Option<u32>) -> Result<RunQuote, Error> {
+    pub(crate) async fn rental_quote(&self, hub: &str, sku: &str, gpus: Option<u32>, disk_gb: Option<u32>) -> Result<RunQuote, Error> {
         let sku = self.spelled_sku(hub, sku).await;
         self.admit_sku(hub, &sku, gpus.unwrap_or(1)).await?;
-        let quote = self.quote(hub, &sku, Shape { gpus, ..Shape::default() }).await?;
+        let quote = self.quote(hub, &sku, Shape { gpus, disk_gb, ..Shape::default() }).await?;
         Ok(RunQuote { sku, gpus, quote, note: None })
     }
 
@@ -1951,6 +1954,8 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
     Quote {
         usd_micros_per_hour: quote.price_usd_micros_per_hour,
         disk_gb: u32::try_from(quote.container_disk_gb).unwrap_or_default(),
+        vcpu_count: quote.vcpu_count,
+        memory_gb: quote.memory_gb,
         expected_hours: expected.hours,
         expected_download_gb: u32::try_from(expected.download_gb).unwrap_or_default(),
         expected_total_usd_micros: expected.total_usd_micros,
@@ -2282,6 +2287,7 @@ fn resolve_rental_image(requested: Option<String>) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct Shape {
     pub gpus: Option<u32>,
+    /// None: the Hub's default for the machine, 300 GB with a GPU (Paul, 11-16: "300GB worker discs by default").
     pub disk_gb: Option<u32>,
     /// The one provider to buy from: dev-only `--provider`.
     pub provider: Option<String>,
@@ -2291,10 +2297,6 @@ pub(crate) struct Shape {
     /// Optional worker container image override (`--image` or `COZY_RENTAL_IMAGE`).
     pub image: Option<String>,
 }
-
-/// The disk a rental asks for when its renter names none (Paul, 11-16: "300GB worker discs by default"). Asked for, it is
-/// bought whatever it adds to the price; a host that offers less gets its largest, which the quote says.
-pub(crate) const DISK_GB: u32 = 300;
 
 /// What an order's name begins with: a handle Calcifer mints, shown as its [`placeholder`] until its Hub names the host.
 const HANDLE: &str = "rent-";
@@ -2307,7 +2309,7 @@ fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, MlDsa65Key
     let signer = MlDsa65Keypair::generate().expect("ML-DSA-65 rental signing key");
     let request = types::RentalRequest {
         accelerator_count: shape.gpus.map(i64::from),
-        container_disk_gb: Some(i64::from(shape.disk_gb.unwrap_or(DISK_GB))),
+        container_disk_gb: shape.disk_gb.map(i64::from),
         creator_public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
         // The Hub holds a media plane's token hash; machines serve bytes over Read instead.
         media_token_sha256: hex::encode(Sha256::digest(&random[4..36])),
@@ -2783,6 +2785,8 @@ pub(crate) mod tests {
                 quote: types::RentalQuote {
                     price_usd_micros_per_hour: 100,
                     container_disk_gb: 80,
+                    vcpu_count: None,
+                    memory_gb: None,
                     expected_price: Default::default(),
                     provider: None,
                     datacenter: None,

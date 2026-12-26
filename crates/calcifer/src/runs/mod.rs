@@ -808,7 +808,7 @@ async fn quote_auto(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<RunQuote>
     let tools = crate::router::scoped_candidates_with_api(api, project_id.as_deref(), &resolved_hub, &parsed.node_kind, &parsed.original_prompt, &[])
         .await?
         .len();
-    let quoted = api.machines.rental_quote(&resolved_hub, sku, ask.gpus).await?;
+    let quoted = api.machines.rental_quote(&resolved_hub, sku, ask.gpus, crate::disk::unsized_gb(sku)).await?;
     let note = format!("Qwen4 picks one of {tools} {} tools there, and it runs on the same rental.", parsed.node_kind);
     Ok(Some(RunQuote { note: Some(note), ..quoted }))
 }

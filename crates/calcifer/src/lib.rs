@@ -17,7 +17,7 @@ mod coming;
 mod compaction;
 mod compute_machine;
 mod cozy;
-mod display_label;
+mod disk; mod display_label;
 mod enhance;
 mod eta;
 mod events;

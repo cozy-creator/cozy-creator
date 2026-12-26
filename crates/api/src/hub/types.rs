@@ -870,6 +870,11 @@ pub struct RentalQuote {
     pub price_usd_micros_per_hour: i64,
     #[serde(default)]
     pub container_disk_gb: i64,
+    /// The machine's shape, where its provider states one: a machine with no GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<i64>,
     pub expected_price: RentalPriceEstimate,
     /// Where the quoted offer is: for an ask that named its provider, or an admin's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
