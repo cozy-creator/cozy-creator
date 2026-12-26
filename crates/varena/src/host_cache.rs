@@ -125,6 +125,16 @@ pub struct PinnedHostBudget {
     limit_bytes: AtomicUsize,
     used_bytes: AtomicUsize,
     owed: Mutex<Owed>,
+    spare: OnceLock<Spare>,
+}
+
+/// What is kept in RAM only for as long as nothing else needs it. Neither reserves anything.
+#[derive(Clone, Copy, Debug)]
+pub struct Spare {
+    /// How much there is.
+    pub bytes: fn() -> usize,
+    /// Frees at least so many bytes of it, or all, and says how many.
+    pub free: fn(usize) -> usize,
 }
 
 /// RAII reservation crediting `bytes` back to [`PinnedHostBudget`] on drop.
@@ -158,7 +168,30 @@ impl PinnedHostBudget {
             limit_bytes: AtomicUsize::new(limit_bytes),
             used_bytes: AtomicUsize::new(0),
             owed: Mutex::default(),
+            spare: OnceLock::new(),
         })
+    }
+
+    /// `spare` makes way from now on before a reservation is refused.
+    pub fn gives_way(&self, spare: Spare) {
+        let _ = self.spare.set(spare);
+    }
+
+    /// How much would make way.
+    pub fn spare_bytes(&self) -> usize {
+        self.spare.get().map_or(0, |spare| (spare.bytes)())
+    }
+
+    /// Whether what's spare made way for the bytes that are `lacking`. If it isn't enough, nothing of it is lost.
+    fn makes_way(&self, lacking: usize) -> bool {
+        let enough = |spare: &&Spare| lacking > 0 && (spare.bytes)() >= lacking;
+        self.spare.get().filter(enough).is_some_and(|spare| (spare.free)(lacking) >= lacking)
+    }
+
+    /// Of `bytes` more, how many neither the limit nor the computer's free RAM has room for.
+    fn lacking(&self, bytes: usize) -> usize {
+        let live = usize::try_from(host_ledger::admission(&host_ledger::budget()).max(0)).unwrap_or(usize::MAX);
+        bytes.saturating_sub(self.remaining_bytes().min(live))
     }
 
     fn owed(&self) -> MutexGuard<'_, Owed> {
@@ -206,6 +239,10 @@ impl PinnedHostBudget {
     #[inline]
     pub fn set_limit_bytes(&self, limit: usize) {
         self.limit_bytes.store(limit, Ordering::Release);
+        let over = self.used_bytes().saturating_sub(limit);
+        if let Some(spare) = self.spare.get().filter(|_| over > 0) {
+            (spare.free)(over);
+        }
     }
 
     #[inline]
@@ -226,13 +263,15 @@ impl PinnedHostBudget {
                 bytes: 0,
             });
         }
-        let ok = self
-            .used_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = cur.checked_add(bytes)?;
-                (next <= self.limit_bytes.load(Ordering::Acquire)).then_some(next)
-            })
-            .is_ok();
+        let fits = || {
+            self.used_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.checked_add(bytes)?;
+                    (next <= self.limit_bytes.load(Ordering::Acquire)).then_some(next)
+                })
+                .is_ok()
+        };
+        let ok = fits() || self.makes_way(bytes.saturating_sub(self.remaining_bytes())) && fits();
         ok.then(|| PinnedHostReservation {
             budget: Arc::clone(self),
             bytes,
@@ -253,8 +292,8 @@ impl PinnedHostBudget {
 
     /// Reserve `bytes` against BOTH this budget and live `MemAvailable`/cgroup admission.
     pub fn try_reserve_live(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
-        let now = host_ledger::budget();
-        self.try_reserve_admitted(bytes, host_ledger::admission(&now))
+        let reserve = || self.try_reserve_admitted(bytes, host_ledger::admission(&host_ledger::budget()));
+        reserve().or_else(|| self.makes_way(self.lacking(bytes)).then(reserve)?)
     }
 
     /// Reserve `bytes` against BOTH this budget AND the cross-process host pin reservation guard.
@@ -262,7 +301,8 @@ impl PinnedHostBudget {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Option<(PinnedHostReservation, host_ledger::HostPinReservation)> {
-        let host_guard = host_ledger::try_reserve_pin(bytes as u64, 0)?;
+        let pin = || host_ledger::try_reserve_pin(bytes as u64, 0);
+        let host_guard = pin().or_else(|| self.makes_way(self.lacking(bytes)).then(pin)?)?;
         let Some(budget_guard) = self.try_reserve(bytes) else {
             drop(host_guard);
             return None;
@@ -308,6 +348,36 @@ mod tests {
         for (ram, reserve) in [(32, 8), (64, 16), (128, 16)] {
             assert_eq!(most_pinned_bytes(Some(ram * GIB)) as u64, (ram - reserve) * GIB * 70 / 100, "{ram} GiB");
         }
+    }
+
+    #[test]
+    fn what_is_spare_makes_way_only_if_it_is_enough() {
+        static KEPT: Mutex<Vec<PinnedHostReservation>> = Mutex::new(Vec::new());
+        fn bytes() -> usize {
+            KEPT.lock().unwrap().iter().map(PinnedHostReservation::bytes).sum()
+        }
+        fn free(bytes: usize) -> usize {
+            let (mut kept, mut freed) = (KEPT.lock().unwrap(), 0);
+            while freed < bytes && let Some(one) = kept.pop() {
+                freed += one.bytes();
+            }
+            freed
+        }
+        let budget = PinnedHostBudget::with_limit(8 * MIB);
+        budget.gives_way(Spare { bytes, free });
+        let keeps = |count: usize| {
+            let kept = (0..count).map(|_| budget.try_reserve(2 * MIB).unwrap()).collect::<Vec<_>>();
+            KEPT.lock().unwrap().extend(kept);
+        };
+        keeps(3);
+        let need = budget.try_reserve(5 * MIB).expect("two of them make way");
+        assert_eq!((budget.spare_bytes(), budget.used_bytes()), (2 * MIB, 7 * MIB));
+        assert!(budget.try_reserve(4 * MIB).is_none());
+        assert_eq!(budget.spare_bytes(), 2 * MIB, "not even without the last one");
+        drop(need);
+        keeps(1);
+        budget.set_limit_bytes(MIB);
+        assert_eq!(budget.used_bytes(), 0, "a lower limit holds for them too");
     }
 
     #[test]

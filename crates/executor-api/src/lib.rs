@@ -221,6 +221,9 @@ pub struct GpuResidency {
     /// Host RAM currently consumed by this worker against its scheduler-issued host credit.
     #[serde(skip_serializing_if = "is_zero")]
     pub host_ram_used_bytes: u64,
+    /// How much of its host RAM is saved chats of models that aren't on the GPU (cr-663): the first that [`Command::GiveBackRam`] takes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub saved_chats_bytes: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resident_models: Vec<ResidentModel>,
     /// `true` when emitted from a quiescent (between-invoke) executor point (`Load`, `Map`,
@@ -259,8 +262,9 @@ pub enum Command {
     /// Constructions no call of its needs go (tfs-303); consumed out of band, without a reply. Sent
     /// only to an executor whose hello says `releases`.
     Release(Release),
-    /// Other programs need the computer's RAM: a running call gives some back before its next step and goes on slower;
-    /// consumed out of band, without a reply. What came back shows in what its process holds.
+    /// Other programs need the computer's RAM: saved chats go at once (`GpuResidency::saved_chats_bytes`), then a running call gives
+    /// some back before its next step and goes on slower; consumed out of band, without a reply. What came back shows in what its
+    /// process holds.
     GiveBackRam(GiveBackRam),
     /// Evict all in-memory transient caches (Tier-0 stage memo, pre-encode cache, queued
     /// project-scoped preparations) associated with an encrypted/private project when that
@@ -2359,6 +2363,7 @@ mod tests {
                     varena_pinned_bytes: 4 << 30,
                     nccl_comm_bytes: 55 << 20,
                     host_ram_used_bytes: 12 << 30,
+                    saved_chats_bytes: 3 << 30,
                     resident_models: vec![],
                     quiescent: true,
                     varena_poisoned: false,
@@ -2372,6 +2377,7 @@ mod tests {
                     varena_pinned_bytes: 0,
                     nccl_comm_bytes: 0,
                     host_ram_used_bytes: 0,
+                    saved_chats_bytes: 0,
                     resident_models: vec![],
                     quiescent: false,
                     varena_poisoned: true,

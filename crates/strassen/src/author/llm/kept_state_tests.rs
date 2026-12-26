@@ -14,6 +14,7 @@ use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
+use crate::author::saved_chats::{drop_saved_chats, forget_saved_chats, saved_chats_bytes};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
@@ -2404,6 +2405,100 @@ fn multimodal_aba_rebind_weights_and_authority_scope_invalidate_cached_state() {
     assert!(sess_scope.forget_llm_prefix_scope("proj-a") >= 1);
     assert!(run_scoped(&mut sess_scope, "proj-b") >= 7, "forgetting proj-a preserves proj-b");
     assert_eq!(run_scoped(&mut sess_scope, "proj-a"), 0, "proj-a misses after forget");
+}
+
+/// [`weights`] as they're loaded from a file, `last` in one place of the last tensor.
+fn loaded(dir: &std::path::Path, last: f32) -> Arc<CheckpointWeightStore> {
+    use crate::exec::cuda_backend::WeightByteSource as _;
+    use tensorfs::format::{ALIGN, Body, Component, ComponentV2, Dtype as Stored, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, Tensor};
+
+    let files = tensorfs::store::Store::shared(dir).unwrap();
+    let (inline, _) = weights();
+    let mut bytes: Vec<u8> = vec![];
+    let tensors: Vec<Tensor> = [("token_embd.weight", VOCAB), ("lm_head.weight", VOCAB), ("draft_head.weight", VOCAB), ("idx_norm.weight", 1)]
+        .into_iter()
+        .map(|(key, rows)| {
+            let shape: Vec<u64> = if rows == 1 { vec![D as u64] } else { vec![rows as u64, D as u64] };
+            let offset = bytes.len().next_multiple_of(ALIGN as usize);
+            bytes.resize(offset, 0);
+            bytes.extend(inline.load_weight_bytes("m", key).unwrap());
+            let data = Location { chunk: 0, offset: offset as u64, length: (bytes.len() - offset) as u64 };
+            Tensor { key: key.into(), dtype: Stored::F32, shape, body: Body::Data(data) }
+        })
+        .collect();
+    let end = bytes.len() - 4;
+    bytes[end..].copy_from_slice(&last.to_le_bytes());
+    let chunk = files.put_bytes(&bytes).unwrap();
+    let groups = BTreeMap::from([(GROUP_PINNED_SHARED, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: chunk.length })]);
+    let tensor_groups = vec![GROUP_PINNED_SHARED; tensors.len()];
+    let component = Component { name: "m".into(), tensors, ..Default::default() };
+    let component = ComponentV2 { component, arch: "cozy.test.lm/1".into(), groups, tensor_groups };
+    let header = Header::new_v2(vec![chunk], None, vec![component], Metadata::new()).unwrap();
+    let header = files.put_bytes(&header.to_cbor().unwrap()).unwrap();
+    let checkpoint = Arc::new(files.checkpoint(&header).unwrap());
+    Arc::new(CheckpointWeightStore::from_checkpoint("m", checkpoint, "m").unwrap())
+}
+
+/// What a model had read of a chat is there again after another model had the card (cr-663), also when it's loaded anew then: for that
+/// chat's project and those weights, until that project is locked or RAM is short.
+#[test]
+fn a_saved_chat_outlives_its_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);
+    prompt.turn_boundaries = vec![7];
+    let asks = |session: &mut AuthorSession, store: &Arc<CheckpointWeightStore>, project: &str| {
+        let mut host = host_of(session, store, &names).with_authority_scope(Some(format!("project:{project}:chat")));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 6, DraftPolicy::Off).unwrap()
+        });
+        (said.tokens, said.usage.cached)
+    };
+    for engine in engines() {
+        // The model is loaded anew for each question, and nothing of it is left after.
+        let anew = |last: f32, project: &str| {
+            let store = loaded(dir.path(), last);
+            asks(&mut session_with(Arc::clone(&engine), &store), &store, project)
+        };
+        let (first, read) = anew(1.0, "mine");
+        assert_eq!(read, 0);
+        for _ in 0..2 {
+            let (again, read) = anew(1.0, "mine");
+            assert_eq!(again, first);
+            assert!(read >= 7, "{read}");
+        }
+        assert_eq!((anew(2.0, "mine").1, anew(1.0, "other").1), (0, 0));
+
+        assert!(forget_saved_chats("mine") > 0);
+        assert_eq!(anew(1.0, "mine").1, 0);
+        assert!(anew(1.0, "other").1 >= 7);
+        assert!(saved_chats_bytes() > 0);
+        drop_saved_chats(usize::MAX);
+        assert_eq!((anew(1.0, "mine").1, anew(1.0, "other").1), (0, 0));
+
+        let store = loaded(dir.path(), 1.0);
+        let mut session = session_with(Arc::clone(&engine), &store);
+        assert!(asks(&mut session, &store, "mine").1 >= 7);
+        // Another model needs a byte more than there is, then all it can get.
+        for needs in [session.backend().idle_scratch_bytes() + 1, usize::MAX] {
+            assert_eq!(saved_chats_bytes(), 0, "all are with their model");
+            session.reclaim_idle_storage(needs);
+            assert!(saved_chats_bytes() > 0);
+            let (again, read) = asks(&mut session, &store, "mine");
+            assert_eq!(again, first);
+            assert!(read >= 7, "{read}");
+        }
+        // Locked while its model answers another project, which can't hear of it then.
+        forget_saved_chats("mine");
+        assert!(asks(&mut session, &store, "other").1 >= 7);
+        session.settle_request_keep_warm();
+        assert_eq!(asks(&mut session, &store, "mine").1, 0);
+        drop(session);
+        for project in ["mine", "other"] {
+            forget_saved_chats(project);
+        }
+    }
 }
 
 #[test]

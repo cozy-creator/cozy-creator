@@ -1,0 +1,119 @@
+//! What saved chats have of models that made way for another one (cr-663). A model that leaves the card takes its chats' state with it, and
+//! if it's let go, that would be gone: the next question of a long chat would read all of it again, which takes longer than all else. So a
+//! session leaves its saved chats here, in the RAM of this process, and has them back at its next question; so does a later one with the
+//! same weights.
+//!
+//! They're the first to go when RAM is short, the one used longest ago before the others, as they can be read again. They're in RAM only,
+//! never in a file, and go when their project is locked.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Mutex, MutexGuard, Once,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+
+use super::{
+    llm::{CachedPrefixEntry, ModelState},
+    session::matches_project,
+};
+use crate::exec::tensor_store::InRam;
+
+/// The saved chats one session left at once.
+pub(crate) struct Left {
+    /// The weights that read them ([`super::weights::CheckpointWeightStore::content`]).
+    pub weights: [u8; 32],
+    /// The longest unused first, and which of `tensors` each has. Several can have the same.
+    pub chats: Vec<(CachedPrefixEntry, ModelState<u64>)>,
+    pub tensors: BTreeMap<u64, InRam>,
+}
+
+impl Left {
+    /// Lets go of the tensors that no chat has any more, and says how many bytes those were.
+    fn lets_go(&mut self) -> usize {
+        let had: BTreeSet<u64> = self.chats.iter().flat_map(|(_, state)| state.values().copied()).collect();
+        self.tensors.extract_if(.., |id, _| !had.contains(id)).map(|(_, tensor)| tensor.len()).sum()
+    }
+
+    /// When the one used longest ago was used.
+    fn oldest(&self) -> Option<u64> {
+        self.chats.first().map(|(chat, _)| chat.last_used_seq)
+    }
+}
+
+static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
+/// Projects that were locked or deleted, and when, as [`now`] counts.
+static GONE: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn held<T>(what: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    what.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Later each time it's asked, whichever model's chat it's for.
+pub(crate) fn now() -> u64 {
+    static CLOCK: AtomicU64 = AtomicU64::new(1);
+    CLOCK.fetch_add(1, Relaxed)
+}
+
+/// Whether the chat's project was locked since it was used. A model that was busy with another project then didn't hear of it.
+pub(crate) fn is_gone(chat: &CachedPrefixEntry) -> bool {
+    held(&GONE).iter().any(|(project, at)| chat.last_used_seq < *at && matches_project(chat.authority_scope.as_deref(), project))
+}
+
+pub(crate) fn leave(mut left: Left) {
+    static GIVES_WAY: Once = Once::new();
+    GIVES_WAY.call_once(|| {
+        varena::global_pinned_host_budget().gives_way(varena::Spare { bytes: || saved_chats_bytes() as usize, free: drop_saved_chats });
+    });
+    let mut all = held(&LEFT);
+    left.chats.retain(|(chat, _)| !is_gone(chat));
+    left.lets_go();
+    if !left.chats.is_empty() {
+        all.push(left);
+    }
+}
+
+pub(crate) fn is_empty() -> bool {
+    held(&LEFT).is_empty()
+}
+
+/// What sessions with these weights left. It's here no more.
+pub(crate) fn take(weights: &[u8; 32]) -> Vec<Left> {
+    held(&LEFT).extract_if(.., |left| left.weights == *weights).collect()
+}
+
+/// How much RAM they take.
+pub fn saved_chats_bytes() -> u64 {
+    held(&LEFT).iter().flat_map(|left| left.tensors.values()).map(|tensor| tensor.len() as u64).sum()
+}
+
+/// Drops them, the one used longest ago first, until `bytes` are free or none is left. Returns how many are.
+pub fn drop_saved_chats(bytes: usize) -> usize {
+    let mut all = held(&LEFT);
+    let mut freed = 0;
+    while freed < bytes && let Some(at) = (0..all.len()).min_by_key(|&at| all[at].oldest()) {
+        all[at].chats.remove(0);
+        freed += all[at].lets_go();
+        if all[at].chats.is_empty() {
+            all.remove(at);
+        }
+    }
+    if freed > 0 {
+        tracing::info!("{} MiB of saved chats made way in RAM", freed >> 20);
+    }
+    freed
+}
+
+/// Drops those of `project`, and has a session that is busy now drop its own once it's done. Returns how many chats went.
+pub fn forget_saved_chats(project: &str) -> usize {
+    held(&GONE).insert(project.to_owned(), now());
+    let mut gone = 0;
+    held(&LEFT).retain_mut(|left| {
+        let had = left.chats.len();
+        left.chats.retain(|(chat, _)| !matches_project(chat.authority_scope.as_deref(), project));
+        gone += had - left.chats.len();
+        left.lets_go();
+        !left.chats.is_empty()
+    });
+    gone
+}

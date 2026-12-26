@@ -17,7 +17,7 @@ pub mod chunk_slab;
 /// `MemAvailable`/cgroup admission.
 pub mod host_cache;
 pub use host_cache::{
-    PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes,
+    PinnedHostBudget, PinnedHostReservation, Spare, compute_host_cache_limit_bytes,
     detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows,
     live_host_admission_allows, live_host_ram_suffices, most_pinned_bytes, most_pinned_host_bytes, runs_slow_down,
     when_runs_slow_down,

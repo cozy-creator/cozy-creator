@@ -782,6 +782,8 @@ struct WorkerHandle {
     pending_nccl: Option<PendingNcclOp>,
     /// The models whose release gives the computer RAM back, by its last report.
     holds_ram: Vec<String>,
+    /// What saved chats of models that aren't on its GPU take of the computer's RAM, by that report.
+    saved_chats: u64,
     #[cfg(test)]
     reap_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -1750,6 +1752,17 @@ impl Reactor {
         Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
     }
 
+    /// Has a worker drop its saved chats of models that aren't on its GPU. One that is idle answers once they're gone.
+    fn begin_chats_drop(&self, gpu: &PhysicalGpuId, idle: bool) -> Option<PendingUnloadConfirm> {
+        let w = self.workers.get(gpu)?;
+        let c = w.client.as_ref()?;
+        tracing::info!(%gpu, saved_chats_mib = w.saved_chats >> 20, "a worker drops saved chats: the computer is short of RAM");
+        c.send_wire(&WireCommand::GiveBackRam(GiveBackRam { bytes: w.saved_chats, needed: 0 })).ok()?;
+        let waiter = if idle { c.start_rpc(&WireCommand::Hello, None, None, c.birth.is_some()).ok().map(|(_, _, rx, wake)| (rx, wake)) } else { None };
+        let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
+        Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: vec![], lease_ids: vec![], client: c.clone(), waiter })
+    }
+
     fn run(mut self, rx: mpsc::Receiver<InboxMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -1770,6 +1783,7 @@ impl Reactor {
                         }
                         if let Some(w) = self.workers.get_mut(gpu).filter(|w| w.incarnation == worker_incarnation) {
                             w.holds_ram = residency.resident_models.iter().filter(|m| m.holds_ram).map(|m| m.construction.clone()).collect();
+                            w.saved_chats = residency.saved_chats_bytes;
                         }
                     }
                     if let CoreEvent::NcclUniqueIdMinted {
@@ -2053,14 +2067,27 @@ impl Reactor {
                 }
                 InboxMsg::ReleaseHostRam { files, reply } => {
                     let from = files.map(|files| self.core.idle_that_make_room(&files));
-                    let idle = self.idle_gpus().into_iter().filter(|(_, gpu)| from.as_ref().is_none_or(|from| from.contains(gpu)));
-                    let step = idle.into_iter().find_map(|(_, gpu)| {
-                        let w = self.workers.get(&gpu)?;
-                        let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
-                        self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
-                    });
-                    let _ = reply.send(step);
+                    let idle: Vec<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
+                    let idle = || idle.iter().filter(|gpu| from.as_ref().is_none_or(|from| from.contains(gpu)));
+                    // Saved chats are read again more easily than anything else. A worker that runs something has them to give too.
+                    let has_chats = |gpu: &&PhysicalGpuId| self.workers.get(*gpu).is_some_and(|w| w.saved_chats > 0);
+                    let busy = || self.workers.keys().filter(|gpu| from.is_none() && !idle().any(|idle| idle == *gpu));
+                    let chats = idle().find(has_chats).map(|gpu| (gpu, true)).or_else(|| busy().find(has_chats).map(|gpu| (gpu, false)));
+                    if let Some((gpu, waits)) = chats.map(|(gpu, waits)| (gpu.clone(), waits)) {
+                        let step = self.begin_chats_drop(&gpu, waits);
+                        if let Some(w) = self.workers.get_mut(&gpu) {
+                            w.saved_chats = 0;
+                        }
+                        let _ = reply.send(step);
+                    } else {
+                        let step = idle().cloned().find_map(|gpu| {
+                            let w = self.workers.get(&gpu)?;
+                            let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
+                            self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
+                        });
+                        let _ = reply.send(step);
+                    }
                 }
                 InboxMsg::GiveBackHostRam { ram, reply } => {
                     let idle: BTreeSet<_> = self.idle_gpus().into_iter().map(|(_, gpu)| gpu).collect();
@@ -2918,6 +2945,7 @@ impl Reactor {
                         exit_thread: None,
                         pending_nccl: None,
                         holds_ram: vec![],
+                        saved_chats: 0,
                         #[cfg(test)]
                         reap_hook: None,
                     },
@@ -3004,6 +3032,7 @@ impl Reactor {
                         exit_thread,
                         pending_nccl: None,
                         holds_ram: vec![],
+                        saved_chats: 0,
                         #[cfg(test)]
                         reap_hook: spawned.reap_hook,
                     },
@@ -5795,6 +5824,15 @@ mod tests {
         assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
         (report(0, "model-a", true), report(1, "model-b", false));
         assert_eq!(sched.release_host_ram(), None, "it was asked already");
+
+        // Saved chats go before a model that's loaded (cr-663).
+        run(4, 1, "model-b", &b);
+        sched.residency_report(gpu_id(1), 1, GpuResidency {
+            gpu: gpu_id(1), local_ordinal: 1, worker_incarnation: 1, nvml_free_bytes: 70 * GIB, saved_chats_bytes: GIB,
+            resident_models: vec![ResidentModel { construction: "model-b".into(), gpu: 1, holds_ram: true, ..Default::default() }], ..Default::default()
+        });
+        assert_eq!(sched.release_host_ram(), Some((gpu_id(1), vec![])));
+        assert_eq!(sched.release_host_ram(), went(1, "model-b"));
         sched.stop();
     }
 

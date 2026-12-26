@@ -338,6 +338,19 @@ enum TensorBacking {
     },
 }
 
+/// A tensor of the host-RAM tier without a store.
+pub(crate) struct InRam {
+    desc: TensorDesc,
+    bytes: Arc<Vec<u8>>,
+    reservation: varena::PinnedHostReservation,
+}
+
+impl InRam {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 impl TensorBacking {
     #[inline]
     fn kind_name(&self) -> &'static str {
@@ -913,6 +926,29 @@ impl DeviceTensorStore {
             TensorBacking::HostRamTier { bytes, .. } => Ok(Some(Arc::clone(bytes))),
             _ => Ok(None),
         }
+    }
+
+    /// Takes a tensor out of the store, if it's in the host-RAM tier. Whoever has a handle of it has nothing then.
+    pub(crate) fn take_from_ram(&mut self, handle: &DeviceTensorId) -> Option<InRam> {
+        self.is_in_host_ram_tier(handle).ok().filter(|in_ram| *in_ram)?;
+        let entry = self.entries.remove(&handle.id)?;
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(entry.byte_len);
+        match entry.backing {
+            TensorBacking::HostRamTier { bytes, _budget_reservation: reservation } => Some(InRam { desc: entry.desc, bytes, reservation }),
+            _ => None,
+        }
+    }
+
+    /// Puts it into this store's host-RAM tier.
+    pub(crate) fn put_in_ram(&mut self, InRam { desc, bytes, reservation }: InRam) -> Result<DeviceTensorId, ExecError> {
+        let len = bytes.len() as u64;
+        self.insert_resident(desc, len, TensorBacking::HostRamTier { bytes, _budget_reservation: reservation }, "put_in_ram")
+    }
+
+    /// The bytes on the device that go with a tensor which only saved chats have. `None`: somebody else has it too.
+    pub(crate) fn idle_bytes_on_device(&self, handle: &DeviceTensorId) -> Option<u64> {
+        let entry = self.lookup_entry(handle, "idle_bytes_on_device").ok().filter(|entry| entry.is_idle())?;
+        Some(if matches!(entry.backing, TensorBacking::HostRamTier { .. }) { 0 } else { entry.byte_len })
     }
 
     pub(crate) fn is_in_host_ram_tier(&self, handle: &DeviceTensorId) -> Result<bool, ExecError> {

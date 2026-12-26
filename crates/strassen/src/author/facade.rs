@@ -8414,8 +8414,7 @@ impl RequestHost for SessionRequestHost<'_> {
         // failed retain leaves both the old cache and its LRU intact.
         let mut retained = Vec::new();
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
-            // Other conversations begin with the system turn too: they'd get the room of the one that wrote on behind it.
-            let tokens = if entry.is_system { usize::MAX } else { entry.consumed };
+            let tokens = entry.saves();
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
                 self.session.retain_saved(&dev, tokens)?;

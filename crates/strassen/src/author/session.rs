@@ -24,6 +24,7 @@ use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
     ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
 };
+use crate::author::saved_chats::{self, Left};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
@@ -1441,7 +1442,7 @@ impl AuthorSession {
         Ok(changed)
     }
 
-    /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): experts that wait
+    /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): chats of other models, experts that wait
     /// to come back, saved chats, the one read longest ago first, and results and merged weights that can be made again.
     fn give_back_idle(&mut self) {
         let ram = Arc::clone(self.backend.tensor_store().host_ram_budget());
@@ -1449,6 +1450,7 @@ impl AuthorSession {
         if owed() == 0 {
             return;
         }
+        ram.gave_back(saved_chats::drop_saved_chats(owed()));
         let before = self.backend.expert_bytes_in_ram();
         self.backend.drop_waiting_experts();
         ram.gave_back((before - self.backend.expert_bytes_in_ram()) as usize);
@@ -1577,6 +1579,7 @@ impl AuthorSession {
         query: &LlmPrefixQuery,
     ) -> Option<(usize, ModelState<DeviceTensorId>)> {
         self.release_forgotten();
+        self.take_saved_chats();
         let found = self.llm_prefix_cache.lookup_best(query)?;
         self.backend.left_behind.extend(found.1.values().map(DeviceTensorId::id));
         Some(found)
@@ -1588,6 +1591,68 @@ impl AuthorSession {
             let store = self.backend.tensor_store();
             let lost = self.llm_prefix_cache.take_lost(|saved| store.has(saved));
             self.release_saved(&lost);
+        }
+    }
+
+    /// Saved chats make way for another model: they leave the card for RAM, the longest unused first, until `bytes` of them have. One
+    /// that RAM has no room for is dropped, as it can be read again.
+    fn leave_saved_chats(&mut self, bytes: u64) {
+        let Some(weights) = self.weights.as_ref().filter(|_| !self.llm_prefix_cache.is_empty()).and_then(|store| store.content()) else {
+            // Nobody could tell later whose they are.
+            return self.clear_llm_prefix_cache();
+        };
+        let store = self.backend.tensor_store();
+        let entries = self.llm_prefix_cache.take_until(bytes, |tensor| store.idle_bytes_on_device(tensor));
+        let mut tensors = BTreeMap::new();
+        // With room for only some, those used last are the likeliest to be asked on.
+        for tensor in entries.iter().rev().flat_map(|entry| entry.state.values()) {
+            if !tensors.contains_key(&tensor.id())
+                && let Some(in_ram) = self.backend.take_to_ram(tensor)
+            {
+                tensors.insert(tensor.id(), in_ram);
+            }
+        }
+        let mut chats = Vec::new();
+        for mut entry in entries {
+            let state = std::mem::take(&mut entry.state);
+            let stuck: Vec<_> = state.values().filter(|tensor| !tensors.contains_key(&tensor.id())).cloned().collect();
+            self.release_saved(&stuck);
+            if stuck.is_empty() {
+                let Ok(state) = state.map(|tensor| Ok::<_, std::convert::Infallible>(tensor.id()));
+                chats.push((entry, state));
+            }
+        }
+        saved_chats::leave(Left { weights, chats, tensors });
+    }
+
+    /// Those that this session left, or an earlier one with the same weights.
+    fn take_saved_chats(&mut self) {
+        if saved_chats::is_empty() {
+            return;
+        }
+        let Some(weights) = self.weights.as_ref().and_then(|store| store.content()) else { return };
+        let (weights_revision, adapter_digest) = self.weights_revision_pair();
+        for Left { chats, tensors, .. } in saved_chats::take(&weights) {
+            let store = self.backend.tensor_store_mut();
+            let tensors: BTreeMap<u64, DeviceTensorId> = tensors.into_iter().filter_map(|(id, tensor)| Some((id, store.put_in_ram(tensor).ok()?))).collect();
+            tracing::info!("{} saved chats are back with their model", chats.len());
+            for (mut entry, state) in chats {
+                let tokens = entry.saves();
+                let mut held = Vec::new();
+                let state = state.map(|id| {
+                    let tensor = tensors.get(id).ok_or(())?;
+                    self.retain_saved(tensor, tokens).map_err(drop)?;
+                    held.push(tensor.clone());
+                    Ok::<_, ()>(tensor.clone())
+                });
+                let Ok(state) = state else {
+                    self.release_saved(&held);
+                    continue;
+                };
+                (entry.state, entry.weights_revision, entry.adapter_digest) = (state, weights_revision, adapter_digest);
+                self.store_llm_prefix(entry);
+            }
+            tensors.values().for_each(|tensor| drop(self.backend.release_tensor(tensor)));
         }
     }
 
@@ -1610,15 +1675,9 @@ impl AuthorSession {
         }
     }
 
-    fn clear_llm_prefix_cache_reporting(&mut self) -> bool {
-        let had_entries = !self.llm_prefix_cache.is_empty();
+    pub fn clear_llm_prefix_cache(&mut self) {
         let evicted = self.llm_prefix_cache.drain_all();
         self.release_saved(&evicted);
-        had_entries
-    }
-
-    pub fn clear_llm_prefix_cache(&mut self) {
-        let _ = self.clear_llm_prefix_cache_reporting();
     }
 
     /// Evict every cached LLM prefix entry belonging to `project` (exact scope match or
@@ -1898,7 +1957,7 @@ impl AuthorSession {
 
     /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
-        self.clear_llm_prefix_cache();
+        self.leave_saved_chats(u64::MAX);
         self.clear_reusable_cache();
         self.forget_fits();
         self.backend.drain_and_release_ephemeral();
@@ -1906,9 +1965,9 @@ impl AuthorSession {
 
     /// Retire idle execution storage up to `target` bytes:
     /// - For `target == usize::MAX`, performs a full [`Self::drain_ephemeral`].
-    /// - For finite `target > 0`, trims backend scratch first, clears `llm_prefix_cache` if
-    ///   `target` remains unsatisfied, evicts cold pinned weights only for the remaining
-    ///   shortfall, and clears `fits` whenever prefixes or pinned weights evict.
+    /// - For finite `target > 0`, trims backend scratch first, then has saved chats leave for RAM,
+    ///   evicts cold pinned weights only for the remaining shortfall, and clears `fits` whenever
+    ///   prefixes or pinned weights leave.
     ///
     /// Only the GPU memory manager (`varena`) can credit physical slabs once retirement fences
     /// have completed.
@@ -1928,10 +1987,10 @@ impl AuthorSession {
         let mut prefixes_evicted = false;
         if remaining > 0 {
             let tensors_before = self.tensor_store().resident_tensor_bytes() as usize;
-            let had_prefixes = self.clear_llm_prefix_cache_reporting();
+            self.leave_saved_chats(remaining as u64);
             let tensors_retired = tensors_before
                 .saturating_sub(self.tensor_store().resident_tensor_bytes() as usize);
-            prefixes_evicted = had_prefixes || tensors_retired > 0;
+            prefixes_evicted = tensors_retired > 0;
             remaining = remaining.saturating_sub(tensors_retired);
         }
 
@@ -2080,6 +2139,9 @@ impl AuthorSession {
     /// What a request held can leave the card now, a plan that lacked RAM may be tried again, and the fits of graphs
     /// whose plans are gone go.
     fn forget_request(&mut self) {
+        // Their project was locked while this session ran.
+        let gone = self.llm_prefix_cache.drop_those(saved_chats::is_gone);
+        self.release_saved(&gone);
         self.backend.running.clear();
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
@@ -2466,6 +2528,7 @@ impl AuthorSession {
 
 impl Drop for AuthorSession {
     fn drop(&mut self) {
+        self.leave_saved_chats(u64::MAX);
         self.clear_llm_prefix_cache();
         self.clear_reusable_cache();
     }

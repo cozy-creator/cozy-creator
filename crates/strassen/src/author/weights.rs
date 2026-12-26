@@ -11,6 +11,7 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use cozytensors::sha256::Sha256;
 use serde::Deserialize;
 use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
@@ -1001,6 +1002,35 @@ impl CheckpointWeightStore {
             return Err(named(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("has {length} bytes"))));
         }
         Ok(Arc::clone(cache().entry(cache_key).or_insert_with(|| Arc::new(file))))
+    }
+
+    /// What tells these weights apart from any others, also after they were loaded again: the checkpoints they're in, where, and the
+    /// adapters on them. `None` if some come from elsewhere.
+    pub(crate) fn content(&self) -> Option<[u8; 32]> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.overrides.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        let mut say = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        say(&state.adapter_digest_256);
+        for ((slot, key), entry) in &state.entries {
+            let (checkpoint, places) = match &entry.source {
+                EntrySource::RawLocation { checkpoint, location } => (checkpoint, vec![location]),
+                EntrySource::PackedEncoded { checkpoint, parts, .. } => (checkpoint, parts.iter().map(|part| &part.location).collect()),
+                EntrySource::Inline(_) | EntrySource::FileSlice { .. } => return None,
+            };
+            say(slot.as_bytes());
+            say(key.as_bytes());
+            say(checkpoint.id().sha256.as_bytes());
+            for place in places {
+                say([place.chunk, place.offset, place.length].map(u64::to_le_bytes).as_flattened());
+            }
+        }
+        Some(hash.finish())
     }
 
     #[inline]
