@@ -1563,8 +1563,12 @@ fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensor
     store.evict_to_host_ram_cpu(handle)
 }
 
+fn lacks_ram(moved: &Result<u64, ExecError>) -> bool {
+    matches!(moved, Err(ExecError::OutOfMemory { short, .. }) if short.memory == Memory::Ram)
+}
+
 /// Moves saved chats and then the longest idle tensors, up to `bytes` of them, to host memory, counting them in `total`.
-/// `in_use` stay, and `protected_ids` as long as there are others.
+/// `in_use` stay, and `protected_ids` as long as there are others. Without `may_forget`, what finds no RAM stays on the device.
 fn idle_to_host(
     engine: &Engine,
     store: &mut DeviceTensorStore,
@@ -1573,15 +1577,31 @@ fn idle_to_host(
     protected_ids: &BTreeSet<u64>,
     in_use: &BTreeSet<u64>,
     total: &mut u64,
+    may_forget: bool,
 ) -> Result<(), ExecError> {
     let idle = store.evict_lru_to_host_ram_candidates_excluding(bytes, protected_ids, in_use);
-    let done = idle.iter().try_for_each(|handle| {
-        let moved = to_host(engine, store, handle)?;
+    // Saved chats take the place of those used longer ago, if that is room for all that leave now. Which finds none is forgotten,
+    // the one used last least of all, and read again.
+    let (saved, others): (Vec<_>, Vec<_>) = idle.into_iter().partition(|handle| may_forget && store.is_only_saved(handle));
+    let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
+    let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram();
+    let mut leave = |handle: &DeviceTensorId, saved: bool| {
+        let mut moved = to_host(engine, store, handle);
+        if saved && takes_places && lacks_ram(&moved) && store.forget_saved(handle.byte_len()) > 0 {
+            moved = to_host(engine, store, handle);
+        }
+        if saved && lacks_ram(&moved) {
+            *total += store.forget_on_device(handle).unwrap_or(0);
+            return Ok(());
+        }
+        let moved = moved?;
         *total = total.saturating_add(moved);
         stats.host_ram_evictions_total += u64::from(moved > 0);
         stats.host_ram_evicted_bytes_total = stats.host_ram_evicted_bytes_total.saturating_add(moved);
         Ok(())
-    });
+    };
+    let done = saved.iter().rev().try_for_each(|handle| leave(handle, true));
+    let done = done.and_then(|()| others.iter().try_for_each(|handle| leave(handle, false)));
     (stats.resident_tensor_bytes, stats.host_ram_tier_bytes) = (store.resident_tensor_bytes(), store.host_ram_tier_bytes());
     done
 }
@@ -2035,6 +2055,22 @@ impl LiveExecBackend {
         false
     }
 
+    /// The same, but saved chats make way in RAM if that is enough.
+    pub(crate) fn make_ram_for_experts(&mut self, layers: &[ExpertLayer]) -> bool {
+        if self.has_ram_for_experts(layers) {
+            return true;
+        }
+        let needed: u64 = layers.iter().map(ExpertLayer::bytes_in_ram).sum();
+        let lacking = needed.saturating_sub(self.ram_for_experts());
+        if !(1..=self.tensor_store.saved_bytes_in_ram()).contains(&lacking) {
+            return false;
+        }
+        let forgotten = self.forget_saved(lacking);
+        let found = self.has_ram_for_experts(layers);
+        tracing::info!(layers = layers.len(), lacking, forgotten, found, "saved chats make way in RAM for experts");
+        found
+    }
+
     /// The bytes that the slots of each of these layers have copied in since it got them. The card has to be read for that.
     pub(crate) fn expert_bytes_copied(&self, layers: &[ExpertLayer]) -> Vec<u64> {
         #[cfg(feature = "cuda")]
@@ -2106,7 +2142,7 @@ impl LiveExecBackend {
         in_use: &BTreeSet<u64>,
         total: &mut u64,
     ) -> Result<(), ExecError> {
-        let done = idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, protected_ids, in_use, total);
+        let done = idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, protected_ids, in_use, total, self.dist.is_none());
         done.map_err(|err| err.measured_by(self))
     }
 
@@ -2277,9 +2313,25 @@ impl LiveExecBackend {
         Ok(remaining)
     }
 
-    /// See [`DeviceTensorStore::forget_saved`].
+    /// The most RAM that experts can have now: what they have, what is free, and what saved chats would leave them. Never more
+    /// than on a computer on which nothing else runs.
+    pub(crate) fn most_ram_for_experts(&self) -> u64 {
+        let computer = varena::most_pinned_bytes(platform::contain::host_memory::computer()) as u64;
+        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram()).min(computer)
+    }
+
+    pub(crate) fn tensor_store_has_forgotten(&mut self) -> bool {
+        self.tensor_store.has_forgotten()
+    }
+
+    /// See [`DeviceTensorStore::forget_saved`]. The ranks of a gang go on from the same saved chat, so none may forget one by itself.
     pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
+        if self.dist.is_some() {
+            return 0;
+        }
         let freed = self.tensor_store.forget_saved(bytes);
+        // Else the computer's free RAM doesn't show it before a second has passed.
+        platform::heap::give_back();
         self.sync_tensor_store_stats();
         freed
     }
@@ -12560,7 +12612,7 @@ impl LiveExecBackend {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
             // Without room in RAM weights leave after all.
             if let Err(error) =
-                idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, &BTreeSet::new(), &in_use, &mut moved)
+                idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, &BTreeSet::new(), &in_use, &mut moved, self.dist.is_none())
             {
                 tracing::warn!("idle tensors stay on the GPU: {error}");
             }

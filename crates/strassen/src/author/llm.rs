@@ -2464,8 +2464,9 @@ pub(crate) struct LmBucketKey {
     expert_slots: Option<SlotLayers>,
 }
 
-/// A model as [`room_of`] works it out for: its config, its weights and adapters, and the card's bytes.
-pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), u64);
+/// A model as [`room_of`] works it out for: its config, its weights and adapters, the card's bytes, and the whole GiB of RAM that its
+/// experts can have.
+pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), u64, u64);
 
 /// What an input after the fixed ones binds.
 #[derive(Debug, Clone, Copy)]
@@ -7662,20 +7663,21 @@ pub(crate) fn room_of<'r>(
     if tokens <= PROMPT_PIECE || limit <= PROMPT_PIECE {
         return Ok(own);
     }
-    let key = (session.config_digest, host.weights_revision(), card);
+    let ram = host.most_ram_for_experts() >> 30;
+    let key = (session.config_digest, host.weights_revision(), card, ram);
     if let Some(&room) = host.lm_rooms().and_then(|rooms| rooms.get(&key)) {
         return Ok(Some(room));
     }
     let began = Instant::now();
     let drafts = model.draft.is_some() && config["has_mtp_draft"] == true;
-    let room = match room_on_card(host, session, model, limit, card, drafts, wrap) {
+    let room = match room_on_card(host, session, model, limit, card, ram << 30, drafts, wrap) {
         Ok(room) => room,
         Err(why) => {
             tracing::warn!("how long a conversation fits this card isn't known: {why}");
             return Ok(own);
         }
     };
-    tracing::info!(room, limit, ms = began.elapsed().as_millis() as u64, "a conversation can get this long on this card");
+    tracing::info!(room, limit, ram_gib = ram, ms = began.elapsed().as_millis() as u64, "a conversation can get this long on this card");
     if let Some(rooms) = host.lm_rooms() {
         rooms.insert(key, room);
     }
@@ -7689,6 +7691,7 @@ fn room_on_card<'r>(
     model: &'static Lm,
     limit: usize,
     card: u64,
+    ram: u64,
     drafts: bool,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<usize> {
@@ -7711,7 +7714,7 @@ fn room_on_card<'r>(
             true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
             false => None,
         };
-        let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph))?;
+        let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph), ram)?;
         // Twice: a question during a summary needs a state of its own beside the summary's.
         let kept = recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept));
         let states = 2.0 * kept.map(|kept| kept.with_room(room).byte_len().unwrap_or(0)).sum::<u64>() as f64;

@@ -402,6 +402,11 @@ impl TensorEntry {
     fn only_saved(&self) -> bool {
         self.saved > 0 && self.writer.is_none()
     }
+
+    /// Nobody but saved chats holds it.
+    fn is_idle(&self) -> bool {
+        self.saved > 0 && self.refcount == self.saved
+    }
 }
 
 /// Runtime-owned store for device-resident immutable tensors, generation fencing
@@ -420,6 +425,8 @@ pub struct DeviceTensorStore {
     host_ram_tier_bytes: u64,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
     use_live_host_admission: bool,
+    /// Something of a saved chat was forgotten since this was last asked.
+    forgot: bool,
     host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
     #[cfg(feature = "cuda")]
     readback_staging: std::sync::Mutex<Option<crate::cuda_ffi::PinnedHostBuf>>,
@@ -470,6 +477,7 @@ impl DeviceTensorStore {
             host_ram_tier_bytes: 0,
             host_ram_budget,
             use_live_host_admission,
+            forgot: false,
             host_ram_reclaim: None,
             #[cfg(feature = "cuda")]
             readback_staging: std::sync::Mutex::new(None),
@@ -1468,15 +1476,24 @@ impl DeviceTensorStore {
         self.release_tensor(handle)
     }
 
+    /// What only saved chats have in RAM, by when it was used last: that, the tensor and its bytes.
+    fn saved_in_ram(&self) -> Vec<(u64, u64, u64)> {
+        let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
+        let idle = self.entries.iter().filter(|(_, entry)| entry.is_idle() && in_ram(entry));
+        let mut idle: Vec<_> = idle.map(|(&id, entry)| (entry.touch_seq, id, entry.byte_len)).collect();
+        idle.sort_unstable();
+        idle
+    }
+
+    pub(crate) fn saved_bytes_in_ram(&self) -> u64 {
+        self.saved_in_ram().iter().map(|(.., bytes)| bytes).sum()
+    }
+
     /// Drops what only saved chats have in RAM, what was used longest ago first, until `bytes` are free there. Those chats have to
     /// be read again. Returns how many are.
     pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
-        let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
-        let idle = self.entries.iter().filter(|(_, entry)| entry.refcount == entry.saved && in_ram(entry));
-        let mut idle: Vec<_> = idle.map(|(&id, entry)| (entry.touch_seq, id, entry.byte_len)).collect();
-        idle.sort_unstable();
         let mut freed = 0;
-        for (_, id, len) in idle {
+        for (_, id, len) in self.saved_in_ram() {
             if freed >= bytes {
                 break;
             }
@@ -1484,7 +1501,26 @@ impl DeviceTensorStore {
             freed += len;
         }
         self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(freed);
+        self.forgot |= freed > 0;
         freed
+    }
+
+    pub(crate) fn is_only_saved(&self, handle: &DeviceTensorId) -> bool {
+        self.entries.get(&handle.id).is_some_and(TensorEntry::is_idle)
+    }
+
+    /// Drops a tensor from the device that only saved chats have. Returns its bytes, or `None` if somebody else needs it.
+    pub(crate) fn forget_on_device(&mut self, handle: &DeviceTensorId) -> Option<u64> {
+        self.is_only_saved(handle).then_some(())?;
+        let gone = self.entries.remove(&handle.id)?;
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(gone.byte_len);
+        self.forgot = true;
+        Some(gone.byte_len)
+    }
+
+    /// Whether some saved chat lost anything since the last time this was asked.
+    pub(crate) fn has_forgotten(&mut self) -> bool {
+        std::mem::take(&mut self.forgot)
     }
 
     /// Whether the tensor is still kept.

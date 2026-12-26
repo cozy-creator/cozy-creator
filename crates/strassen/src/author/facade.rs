@@ -1412,10 +1412,14 @@ pub trait RequestHost {
         None
     }
     /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
-    /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
-    /// time as it can run with.
-    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+    /// those of the model's draft `head`, but only the fewest experts if `ram` bytes can hold the
+    /// others, and with as few weights at a time as it can run with.
+    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>, _ram: u64) -> AuthorResult<(u64, u64)> {
         Ok((0, 0))
+    }
+    /// The RAM that a mixture's experts can have now.
+    fn most_ram_for_experts(&self) -> u64 {
+        u64::MAX
     }
     /// How many tokens a conversation can have here, by the model that reads it: worked out once.
     #[allow(private_interfaces)]
@@ -7634,8 +7638,12 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.backend().engine().model_ceiling_bytes()
     }
 
-    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
-        self.session.step_bytes(graph, head)
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph, head, ram)
+    }
+
+    fn most_ram_for_experts(&self) -> u64 {
+        self.session.backend().most_ram_for_experts()
     }
 
     #[allow(private_interfaces)]
