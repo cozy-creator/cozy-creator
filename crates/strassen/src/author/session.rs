@@ -1297,9 +1297,11 @@ impl AuthorSession {
         ExpertFitted { step: counted(stays && fit.seen.contains(&step)), draft_head: counted(fit.draft_head) }
     }
 
-    /// Counts what `steps` of a language model, each with whether it is its draft head's, need on the card beside the
-    /// `state` of the running chats, and chooses the expert slots anew if that no longer fits. True if they changed.
-    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], state: u64) -> AuthorResult<bool> {
+    /// Counts what `steps` of a language model, each with whether it is its draft head's, need on the card beside what the
+    /// running chats keep, `kept` now and `more` with these steps, and chooses the expert slots anew if that no longer
+    /// fits. True if they changed.
+    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], kept: u64, more: u64) -> AuthorResult<bool> {
+        let state = kept + more;
         let Some(limits) = self.expert_limits() else { return Ok(false) };
         self.sync_store_if_mutated();
         let (loaded, weights) = (self.backend.resident_pinned_bytes() > 0, self.weights_revision_pair());
@@ -1307,7 +1309,8 @@ impl AuthorSession {
             self.expert_fit = ExpertFit::of(Vec::new(), weights);
         }
         self.expert_fit.loaded = loaded;
-        let mut only_due = self.expert_fit.is_due() && state <= self.expert_fit.state();
+        // Then nothing asks for memory, so no experts leave: another program may have it just now.
+        let mut only_due = more == 0 && self.expert_fit.is_due();
         for &(graph, draft_head) in steps {
             if self.expert_fit.seen.contains(&graph.fingerprint) {
                 continue;
