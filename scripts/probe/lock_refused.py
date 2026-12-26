@@ -17,12 +17,12 @@ for turn in range(int(os.environ.get("TURNS", 3))):
         if p.vault().get("state") != "locked": say(f"{tag}: locked on the sound disk:", p.lock().code)
         u = p.unlock(); check(f"{tag}: it opens again", u.code == 0, u); have = p.cozy("get", "--json").out; check(f"{tag}: what was saved is there", '"before"' in have, have[-300:])
         if going: end = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]; say(f"{tag}: the run is", end); check(f"{tag}: the run is over", end and end[0][0] == "canceled", end)
-            b = ticks(); time.sleep(2); say(f"{tag}: in two seconds after the unlock Calcifer works {ticks() - b} ticks of 200")
-            for _ in range(60):
-                now = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]
-                if now and now[0][0] not in ("queued", "in_progress"): break
-                time.sleep(1)
-            say(f"{tag}: the run a minute later:", now, "|", p.cozy("run", "show", number, "--json").out[:700])
-            q = p.cozy("run", "cancel", number, "--json", timeout=60); time.sleep(3); say(f"{tag}: canceled by hand:", q.code, (q.out + q.err)[-200:].strip(), [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number])
+        b = ticks(); time.sleep(2); say(f"{tag}: in two seconds after the unlock Calcifer works {ticks() - b} ticks of 200")
+        for _ in range(60):
+            now = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]
+            if now and now[0][0] not in ("queued", "in_progress"): break
+            time.sleep(1)
+        say(f"{tag}: the run a minute later:", now, "|", p.cozy("run", "show", number, "--json").out[:700])
+        q = p.cozy("run", "cancel", number, "--json", timeout=60); time.sleep(3); say(f"{tag}: canceled by hand:", q.code, (q.out + q.err)[-200:].strip(), [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number])
         c, o = edit(h, p, "after"); check(f"{tag}: an edit is saved", c == 0, o); h.kill(); disk.end()
 chrome.close(); pw.stop(); finish()
