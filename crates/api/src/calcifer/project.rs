@@ -1347,9 +1347,21 @@ pub struct AssetPatch {
     /// both changed the same value, this one stands. A field without heads is put whole.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub made_on: BTreeMap<String, Vec<String>>,
+    /// A page closes before a save of these fields is answered, so `made_on` is from before that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Unanswered>,
     /// Words typed, as splices made on the project at `heads`: merged by character with whatever was written since (cl-904).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
+}
+
+/// A save whose answer nobody waited for: if it was done, the fields it set were changed on from what it said.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Unanswered {
+    /// Its `Idempotency-Key`.
+    pub key: String,
+    pub fields: Map<String, Value>,
 }
 
 /// Splices of a box's words, by where they are: a field, or words in one (`prompt`), made on the project document as it

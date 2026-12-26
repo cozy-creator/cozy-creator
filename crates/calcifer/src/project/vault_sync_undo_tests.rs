@@ -581,6 +581,20 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             let right = as_read(field, right.clone());
             assert_eq!((&said["fields"][field], &read(name, field).await.0), (&right, &right), "{case}");
         }
+        // As a page closes before the save that made it `was` is answered: it names that one, and has the heads from before it. That save was done, or never came.
+        for done in [true, false] {
+            let key = crate::project::new_key();
+            save(name, json!({"fields": {field: if done { theirs.clone() } else { was.clone() }}})).await;
+            let (_, before) = read(name, field).await;
+            if done {
+                let said = reqwest::Client::new().patch(format!("{}/assets/{name}", a.2)).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
+                assert_eq!(said.status(), 200);
+            }
+            save(name, json!({"fields": {field: theirs}})).await;
+            let first = if done { &was } else { &theirs };
+            save(name, json!({"fields": {field: mine}, "made_on": {field: before}, "after": {"key": key, "fields": {field: first}}})).await;
+            assert_eq!(read(name, field).await.0, as_read(field, right.clone()), "{case}, as the page closes, the save before it done: {done}");
+        }
         // Made on what it's at, on heads nobody has, or on none, it's what was sent.
         for on in [read(name, field).await.1, nowhere.clone(), Value::Null] {
             let body = if on.is_null() { json!({"fields": {field: mine}}) } else { json!({"fields": {field: mine}, "made_on": {field: on}}) };

@@ -364,6 +364,10 @@ export type AssetPatch = { fields?: { [key in string]: JsonValue }, tool?: strin
  */
 made_on?: { [key in string]: Array<string> },
 /**
+ * A page closes before a save of these fields is answered, so `made_on` is from before that one.
+ */
+after?: Unanswered | null,
+/**
  * Words typed, as splices made on the project at `heads`: merged by character with whatever was written since (cl-904).
  */
 typed?: Typed | null, };
@@ -4208,6 +4212,15 @@ export type Typed = { heads: Array<string>, fields: { [key in string]: Array<Spl
  * write as a page goes, and a save on its way) lands once.
  */
 to?: { [key in string]: string }, };
+
+/**
+ * A save whose answer nobody waited for: if it was done, the fields it set were changed on from what it said.
+ */
+export type Unanswered = {
+/**
+ * Its `Idempotency-Key`.
+ */
+key: string, fields: { [key in string]: JsonValue }, };
 
 /**
  * When a history entry was undone, and by whom.

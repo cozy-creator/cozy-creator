@@ -94,6 +94,7 @@ fn main() {
     v.visit::<project::Copies>();
     v.visit::<project::Copied>();
     v.visit::<project::AssetPatch>();
+    v.visit::<project::Unanswered>();
     v.visit::<project::AssetPatched>();
     v.visit::<project::AssetDeleted>();
     v.visit::<project::VersionMoved>();
