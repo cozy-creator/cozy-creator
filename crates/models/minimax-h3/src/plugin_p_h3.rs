@@ -481,13 +481,14 @@ async fn run_ph3_entrypoint<'r>(
         let (target_lat_h, target_lat_w) = validate_even_latent_grid(target_width, target_height, ratio, "p_h3_image")?;
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
-            let (vw, vh) = resolve_ph3_reference_vae_size(
-                norm.upscale, idx, w, h, target_width, target_height, vae_grid,
-            )?;
+            // The lock and the source's places need the canvas's own patches, also where a reference would be smaller.
+            let (vw, vh) = if idx == 0 && patches.is_some() {
+                (target_width, target_height)
+            } else {
+                resolve_ph3_reference_vae_size(norm.upscale, idx, w, h, target_width, target_height, vae_grid)?
+            };
             ref_vae_resized.push((vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?));
         }
-
-        let patches = patches.filter(|_| ref_vae_resized.first().is_some_and(|r| (r.0, r.1) == (target_width, target_height)));
 
         // 2. Encode Qwen3-VL-4B [12, 18, 24, 30] + FinalNorm -> GPU FP32 `TextConnector` -> `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
