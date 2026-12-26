@@ -278,6 +278,10 @@ pub(crate) struct Engine {
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
+    /// The runs whose outcome is being written, or is written and not on the disk (`kept_outcome`).
+    unsure_outcomes: Mutex<HashSet<RunKey>>,
+    /// The disk refused that a project's records are gone (`retired`).
+    retirement_refused: AtomicBool,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
     /// Each running run's text outputs so far (xs-209), and what it thought before them, dropped at its end:
@@ -553,6 +557,8 @@ impl Engine {
             preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
+            unsure_outcomes: Mutex::default(),
+            retirement_refused: Default::default(),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
             run_stops: Mutex::new(HashMap::new()),
@@ -1385,7 +1391,28 @@ impl Engine {
             j.retire_project(project_id)
         })?;
         // A disk that refuses it keeps no project open.
-        flush.wait_or_say("that a project's records are gone here");
+        if let Err(error) = self.retired(flush) { tracing::warn!("a locked project's records are gone here, but not from the disk yet: {error}"); }
+        self.empty_wal();
+        Ok(())
+    }
+    /// Waits until the records of a project are gone from the disk, too. If that refuses it, dispatch goes on asking (`retire_refused`).
+    fn retired(&self, flush: JournalFlush) -> io::Result<()> {
+        let flushed = flush.wait();
+        if flushed.is_err() {
+            self.retirement_refused.store(true, Ordering::Release);
+            self.notify_activity();
+        }
+        flushed
+    }
+    /// What a project's end here left on the disk as that refused it goes as soon as it takes it. The error until then.
+    fn retire_refused(&self) -> io::Result<()> {
+        if !self.retirement_refused.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(error) = self.with_journal(|_| Ok(())) {
+            self.retirement_refused.store(true, Ordering::Release);
+            return Err(error);
+        }
         self.empty_wal();
         Ok(())
     }
@@ -1492,7 +1519,7 @@ impl Engine {
             Ok(!held)
         })?;
         drop(owned);
-        let flushed = flush.wait();
+        let flushed = self.retired(flush);
         if went {
             let left: Vec<RunKey> = left.into_iter().collect();
             for run in &left {
@@ -2036,9 +2063,11 @@ impl Engine {
     }
     /// The same, for who goes by it: once it's on the disk, which may have refused it.
     pub(crate) fn kept_outcome(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        let held = self.public_terminal(id)?;
-        if held.is_some() && self.backend.sealed_vault.is_none() {
+        let (held, key) = (self.public_terminal(id)?, self.run_key(id));
+        let unsure = || self.unsure_outcomes.lock().unwrap();
+        if held.is_some() && unsure().contains(&key) {
             self.with_journal(|_| Ok(()))?;
+            unsure().remove(&key);
         }
         Ok(held)
     }
@@ -2309,7 +2338,13 @@ impl Engine {
             .and_then(|r| r.result)
             .map(|res| res.artifacts.into_iter().map(|a| a.path).collect())
             .unwrap_or_default();
-        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()))?;
+        let key = self.run_key(id);
+        self.unsure_outcomes.lock().unwrap().insert(key.clone());
+        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()));
+        if !committed.as_ref().is_err_and(crate::journal::unwritten) {
+            self.unsure_outcomes.lock().unwrap().remove(&key);
+        }
+        let committed = committed?;
         // Once the public terminal is committed, every output has been retained in the object
         // store; unlink `results/` copies immediately instead of waiting for `reclaim::sweep`.
         if self.private_storage(id).ok().flatten().is_none() && self.backend.sealed_vault.is_some() {
@@ -4830,7 +4865,7 @@ impl Engine {
         let mut due = self.unsettled.lock().unwrap().clone();
         let ends: Vec<RunKey> = self.unwritten_ends.lock().unwrap().keys().cloned().collect();
         due.extend(ends.iter().filter(|key| key.scope == self.current_vault_scope()).map(|key| self.of_project(&key.id)));
-        let mut failed = None;
+        let mut failed = self.retire_refused().err();
         for project in due {
             failed = failed.or(match project {
                 None => self.settle(None, true).1,
@@ -5787,25 +5822,50 @@ pub(crate) mod tests {
         assert_eq!(engine.finish(&run, failed()).unwrap().state, State::Failed);
     }
 
-    /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. A project
-    /// locks all the same.
+    /// cl-1659: a project locks though the disk refuses that its records are gone here. They go as soon as it takes it, without another write.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_project_s_records_go_once_the_disk_takes_it() {
+        let (_dir, engine, project, at, _) = a_project_to_move();
+        let storage = project_open(&project, &at, 1);
+        let run = goes_in(&engine, "run", &storage);
+        ends(&engine, &run);
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        let named = || ["", "-wal"].iter().any(|end| {
+            let file = fs::read(engine.root.join(format!("executions.sqlite3{end}"))).unwrap();
+            file.windows(project.len()).any(|part| part == project.as_bytes())
+        });
+        assert!(named());
+        disk.refuse(true);
+        engine.close_private_storage(&project).unwrap();
+        assert!(crate::journal::unwritten(&engine.reconcile_if_needed().unwrap_err()) && named());
+        disk.refuse(false);
+        engine.reconcile_if_needed().unwrap();
+        assert!(!named());
+    }
+
+    /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. One from
+    /// before is.
     #[cfg(unix)]
     #[test]
     fn an_outcome_that_the_disk_refused_is_not_told() {
-        let (_dir, engine, project, at, _) = a_project_to_move();
-        let storage = project_open(&project, &at, 1);
-        let run = goes_in_none(&engine, "run");
+        let (_dir, engine, ..) = a_project_to_move();
+        let (before, run) = (goes_in_none(&engine, "before"), goes_in_none(&engine, "run"));
         let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
         disk.set_wal(true);
-        let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
-        engine.finish(&run, Outcome::Completed(result)).unwrap();
+        for run in [&before, &run] {
+            let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+            engine.finish(run, Outcome::Completed(result)).unwrap();
+        }
+        engine.commit_public_terminal(&before, b"outcome".to_vec()).unwrap();
         disk.refuse(true);
         assert!(crate::journal::unwritten(&engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap_err()));
         for _ in 0..3 {
             assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
         }
         assert!(engine.result_copies_spent(&run).is_err());
-        engine.close_private_storage(&storage.project_id).unwrap();
+        assert!(engine.kept_outcome(&before).unwrap().is_some());
         disk.refuse(false);
         assert_eq!(engine.kept_outcome(&run).unwrap().as_deref(), Some(b"outcome".as_slice()));
     }
