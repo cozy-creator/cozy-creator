@@ -22,6 +22,9 @@ pub const ALL_TARGETS: &[&str] = &[
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
+    "ideogram-4-6/generate",
+    "ideogram-4-6/image",
+    "ideogram-4-6/quantize",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -116,6 +119,24 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "flux.3-klein/upscale",
         package: "flux.3-klein",
         function: "upscale",
+        internal: false,
+    },
+    TargetSpec {
+        target: "ideogram-4-6/generate",
+        package: "ideogram-4-6",
+        function: "generate",
+        internal: false,
+    },
+    TargetSpec {
+        target: "ideogram-4-6/image",
+        package: "ideogram-4-6",
+        function: "image",
+        internal: false,
+    },
+    TargetSpec {
+        target: "ideogram-4-6/quantize",
+        package: "ideogram-4-6",
+        function: "quantize",
         internal: false,
     },
     TargetSpec {
@@ -383,6 +404,14 @@ pub mod flux_3_klein {
     pub const IMAGE: &str = "flux.3-klein/image";
     pub const QUANTIZE: &str = "flux.3-klein/quantize";
     pub const UPSCALE: &str = "flux.3-klein/upscale";
+}
+
+/// Canonical endpoint targets for `_/ideogram-4-6`.
+pub mod ideogram_4_6 {
+    pub const PACKAGE: &str = "ideogram-4-6";
+    pub const GENERATE: &str = "ideogram-4-6/generate";
+    pub const IMAGE: &str = "ideogram-4-6/image";
+    pub const QUANTIZE: &str = "ideogram-4-6/quantize";
 }
 
 /// Canonical endpoint targets for `_/minimax-h3`.

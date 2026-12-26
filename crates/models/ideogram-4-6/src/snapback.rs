@@ -3,15 +3,25 @@
 //! Restores pixels of an edited output image that did not change relative to the reference:
 //! 1. Mean RGB L1 diff `d = mean(|out - cref|)` on `[0, 255]`.
 //! 2. Separable Gaussian blur (`sigma = 8.0`, reflect-101 border).
-//! 3. Threshold `core = (d >= 15.0)` (optionally OR'd with a user binary mask `> 127`).
+//! 3. Threshold `diff_core = (d >= 15.0)` while preserving continuous `[0.0, 1.0]` soft brush mask
+//!    weights (resized with antialiased separable bilinear filtering).
 //! 4. Exact 2D Euclidean distance transform (`Felzenszwalb-Huttenlocher` O(W·H) L2 EDT) ->
-//!    smoothstep feather alpha (`feather = 60.0`).
-//! 5. CIE-Lab (D65) ring shade-matching on the elliptical ring `dist <= round(feather) && !core`
-//!    (when `ring.count > 50`).
-//! 6. Alpha blend `clamp(ref * (1 - a) + out * a, 0, 255) as u8`.
+//!    smoothstep feather alpha (`feather = 60.0`), combined continuously via `alpha.max(soft_mask)`.
+//! 5. Guarded & bounded CIE-Lab (D65) ring shade-matching over genuinely still ring pixels
+//!    (`de < KEEP_STILL_DELTA_E = 6.0`, requiring `>= 16` still pixels; skipped if fewer) with
+//!    per-channel Lab shift clamped to `[-6.0, 6.0]` so cast shadows / glow halos never invert
+//!    subject tint.
+//! 6. Alpha blend `clamp(ref * (1 - a) + out * a, 0, 255).round() as u8`.
 
 use strassen::{Error, Result};
+use strassen_media::edit_preserve::KEEP_STILL_DELTA_E;
 use strassen_media::image::RgbImage;
+
+/// Minimum genuinely still (`de < KEEP_STILL_DELTA_E`) ring pixels required to apply Lab shade-matching.
+const SNAPBACK_MIN_STILL_RING_PX: usize = 16;
+
+/// Per-channel CIE-Lab shift cap (`±6.0` Lab units, matching `KEEP_STILL_DELTA_E`).
+const SNAPBACK_MAX_LAB_CHANNEL_SHIFT: f32 = KEEP_STILL_DELTA_E;
 
 /// Default L1 diff threshold (`15.0` on `[0, 255]`).
 pub const SNAPBACK_DEFAULT_CHANGE_THR: f32 = 15.0;
@@ -44,7 +54,8 @@ impl Default for SnapbackParams {
 
 /// Restore pixels of `output` that the edit did not change from `reference`.
 ///
-/// - `mask`: optional grayscale `[mask_w * mask_h]` mask (`> 127` forces pixel into `core`).
+/// - `mask`: optional grayscale `[mask_w * mask_h]` soft mask normalized continuously to
+///   `[0.0, 1.0]` and resized with antialiased separable bilinear filtering.
 /// - `change_reference`: optional alternative reference image used only to measure pixel diffs
 ///   (defaults to `reference`).
 pub fn diff_snapback(
@@ -129,16 +140,16 @@ pub fn diff_snapback(
         diff = gaussian_blur_f32(&diff, w, h, params.blur);
     }
 
-    // 3. Binary core mask: d >= change_thr (OR user mask > 127).
-    let mut core = vec![false; n];
-    let mut any_core = false;
+    // 3. Diff core (`d >= change_thr`) + continuous `[0.0, 1.0]` soft brush mask (bilinear resized).
+    let mut diff_core = vec![false; n];
+    let mut any_diff_core = false;
     for i in 0..n {
         if diff[i] >= params.change_thr {
-            core[i] = true;
-            any_core = true;
+            diff_core[i] = true;
+            any_diff_core = true;
         }
     }
-    if let Some((mask_bytes, mw, mh)) = mask {
+    let soft_mask: Option<Vec<f32>> = if let Some((mask_bytes, mw, mh)) = mask {
         if mw == 0 || mh == 0 || mask_bytes.len() != mw * mh {
             return Err(Error::Config(format!(
                 "diff_snapback invalid mask {mw}x{mh} (bytes={})",
@@ -147,20 +158,40 @@ pub fn diff_snapback(
         }
         let crop = strassen_media::resize::cover_crop_region(mw, mh, w, h)
             .map_err(|e| Error::Config(format!("diff_snapback mask cover-crop failed: {e}")))?;
-        for y in 0..h {
-            let sy = crop.y + ((y * crop.height) / h).min(crop.height - 1);
-            for x in 0..w {
-                let sx = crop.x + ((x * crop.width) / w).min(crop.width - 1);
-                if mask_bytes[sy * mw + sx] > 127 {
-                    core[y * w + x] = true;
-                    any_core = true;
-                }
+        let mut cropped = Vec::with_capacity(crop.width * crop.height);
+        for y in 0..crop.height {
+            let row = (crop.y + y) * mw + crop.x;
+            for x in 0..crop.width {
+                cropped.push(f32::from(mask_bytes[row + x]) * (1.0 / 255.0));
             }
         }
-    }
+        let mut weights = if crop.width == w && crop.height == h {
+            cropped
+        } else {
+            strassen_media::resize::resize_bilinear_planes_f32(
+                &cropped,
+                1,
+                crop.height,
+                crop.width,
+                h,
+                w,
+            )
+            .map_err(|e| Error::Config(format!("diff_snapback mask bilinear resize failed: {e}")))?
+        };
+        for v in &mut weights {
+            *v = v.clamp(0.0, 1.0);
+        }
+        Some(weights)
+    } else {
+        None
+    };
 
-    // Fast path: nothing changed -> return reference verbatim!
-    if !any_core {
+    let any_mask = soft_mask
+        .as_ref()
+        .is_some_and(|m| m.iter().any(|&v| v > 0.0));
+
+    // Fast path: nothing changed and mask is empty -> return reference verbatim!
+    if !any_diff_core && !any_mask {
         return Ok(RgbImage {
             width: w,
             height: h,
@@ -168,34 +199,75 @@ pub fn diff_snapback(
         });
     }
 
-    // 4. Exact 2D L2 Euclidean distance transform of `!core` (0 on core, L2 distance outside).
-    let dist_sq = euclidean_distance_transform_sq(&core, w, h);
-    let mut alpha = vec![0.0_f32; n];
-    if params.feather > 0.0 {
-        let inv_feather = 1.0 / params.feather;
-        for i in 0..n {
-            let d = dist_sq[i].sqrt();
-            let t = (1.0 - d * inv_feather).clamp(0.0, 1.0);
-            alpha[i] = t * t * (3.0 - 2.0 * t);
-        }
+    // 4. Exact 2D L2 Euclidean distance transform of `!diff_core` -> smoothstep feather, combined
+    //    continuously with `soft_mask` so soft brush strokes keep continuous `[0.0, 1.0]` weights.
+    let diff_dist_sq = if any_diff_core {
+        Some(euclidean_distance_transform_sq(&diff_core, w, h))
     } else {
-        for i in 0..n {
-            alpha[i] = if core[i] { 1.0 } else { 0.0 };
+        None
+    };
+    let mut alpha = vec![0.0_f32; n];
+    if let Some(ref dist_sq) = diff_dist_sq {
+        if params.feather > 0.0 {
+            let inv_feather = 1.0 / params.feather;
+            for i in 0..n {
+                let d = dist_sq[i].sqrt();
+                let t = (1.0 - d * inv_feather).clamp(0.0, 1.0);
+                alpha[i] = t * t * (3.0 - 2.0 * t);
+            }
+        } else {
+            for i in 0..n {
+                alpha[i] = if diff_core[i] { 1.0 } else { 0.0 };
+            }
+        }
+    }
+    if let Some(ref m) = soft_mask {
+        for (a, &mw) in alpha.iter_mut().zip(m.iter()) {
+            if mw > *a {
+                *a = mw;
+            }
         }
     }
 
-    // 5. CIE-Lab ring shade-matching on elliptical ring `dist <= r && !core`.
+    // 5. Guarded & bounded CIE-Lab ring shade-matching: average ONLY genuinely still ring pixels
+    //    (`de < KEEP_STILL_DELTA_E`, requiring `>= SNAPBACK_MIN_STILL_RING_PX` still pixels; skip
+    //    if fewer) and clamp per-channel `(dl, da, db)` magnitude so shadow/glow halos never
+    //    invert subject tint.
     let mut out_rgb = output.data.clone();
     if params.shade_match {
-        let ring_r = (params.feather.round() as i32).max(1) as f32;
-        let ring_r_sq = ring_r * ring_r;
-        let mut ring_count = 0usize;
-        let mut sum_dl = 0.0_f64;
-        let mut sum_da = 0.0_f64;
-        let mut sum_db = 0.0_f64;
+        let mut ring_seed = diff_core.clone();
+        let mut any_ring_seed = any_diff_core;
+        if let Some(ref m) = soft_mask {
+            for (seed, &mw) in ring_seed.iter_mut().zip(m.iter()) {
+                if mw >= 0.5 {
+                    *seed = true;
+                    any_ring_seed = true;
+                }
+            }
+        }
+        let ring_dist_sq_storage;
+        let ring_dist_sq: Option<&[f32]> = if !any_ring_seed {
+            None
+        } else if soft_mask.is_none() {
+            diff_dist_sq.as_deref()
+        } else {
+            ring_dist_sq_storage = euclidean_distance_transform_sq(&ring_seed, w, h);
+            Some(&ring_dist_sq_storage)
+        };
 
-        for i in 0..n {
-            if !core[i] && dist_sq[i] <= ring_r_sq {
+        if let Some(ring_dist_sq) = ring_dist_sq {
+            let ring_r = (params.feather.round() as i32).max(1) as f32;
+            let ring_r_sq = ring_r * ring_r;
+            let mut ring_count = 0usize;
+            let mut sum_dl = 0.0_f64;
+            let mut sum_da = 0.0_f64;
+            let mut sum_db = 0.0_f64;
+
+            for i in 0..n {
+                let in_mask = soft_mask.as_ref().is_some_and(|m| m[i] > 0.0);
+                if diff_core[i] || in_mask || ring_dist_sq[i] > ring_r_sq {
+                    continue;
+                }
                 let p = i * 3;
                 let (ol, oa, ob) = rgb_u8_to_lab(out_rgb[p], out_rgb[p + 1], out_rgb[p + 2]);
                 let (rl, ra, rb) = rgb_u8_to_lab(
@@ -203,30 +275,41 @@ pub fn diff_snapback(
                     ref_img.data[p + 1],
                     ref_img.data[p + 2],
                 );
-                sum_dl += f64::from(rl - ol);
-                sum_da += f64::from(ra - oa);
-                sum_db += f64::from(rb - ob);
-                ring_count += 1;
+                let dl = rl - ol;
+                let da = ra - oa;
+                let db = rb - ob;
+                let de = (dl * dl + da * da + db * db).sqrt();
+                if de < KEEP_STILL_DELTA_E {
+                    sum_dl += f64::from(dl);
+                    sum_da += f64::from(da);
+                    sum_db += f64::from(db);
+                    ring_count += 1;
+                }
             }
-        }
 
-        if ring_count > 50 {
-            let inv = 1.0 / (ring_count as f64);
-            let dl = (sum_dl * inv) as f32;
-            let da = (sum_da * inv) as f32;
-            let db = (sum_db * inv) as f32;
-            for i in 0..n {
-                let p = i * 3;
-                let (l, a, b) = rgb_u8_to_lab(out_rgb[p], out_rgb[p + 1], out_rgb[p + 2]);
-                let (r, g, bl) = lab_to_rgb_u8(l + dl, a + da, b + db);
-                out_rgb[p] = r;
-                out_rgb[p + 1] = g;
-                out_rgb[p + 2] = bl;
+            if ring_count >= SNAPBACK_MIN_STILL_RING_PX {
+                let inv = 1.0 / (ring_count as f64);
+                let dl = ((sum_dl * inv) as f32)
+                    .clamp(-SNAPBACK_MAX_LAB_CHANNEL_SHIFT, SNAPBACK_MAX_LAB_CHANNEL_SHIFT);
+                let da = ((sum_da * inv) as f32)
+                    .clamp(-SNAPBACK_MAX_LAB_CHANNEL_SHIFT, SNAPBACK_MAX_LAB_CHANNEL_SHIFT);
+                let db = ((sum_db * inv) as f32)
+                    .clamp(-SNAPBACK_MAX_LAB_CHANNEL_SHIFT, SNAPBACK_MAX_LAB_CHANNEL_SHIFT);
+                if dl.abs() >= 0.05 || da.abs() >= 0.05 || db.abs() >= 0.05 {
+                    for i in 0..n {
+                        let p = i * 3;
+                        let (l, a, b) = rgb_u8_to_lab(out_rgb[p], out_rgb[p + 1], out_rgb[p + 2]);
+                        let (r, g, bl) = lab_to_rgb_u8(l + dl, a + da, b + db);
+                        out_rgb[p] = r;
+                        out_rgb[p + 1] = g;
+                        out_rgb[p + 2] = bl;
+                    }
+                }
             }
         }
     }
 
-    // 6. Final alpha blend: clamp(ref * (1 - a) + out * a, 0, 255).
+    // 6. Final alpha blend: clamp(ref * (1 - a) + out * a, 0, 255).round().
     let mut res = vec![0u8; n * 3];
     for (i, &a) in alpha.iter().enumerate() {
         let p = i * 3;
@@ -242,7 +325,7 @@ pub fn diff_snapback(
             let inv_a = 1.0 - a;
             for c in 0..3 {
                 let v = f32::from(ref_img.data[p + c]) * inv_a + f32::from(out_rgb[p + c]) * a;
-                res[p + c] = v.clamp(0.0, 255.0) as u8;
+                res[p + c] = v.clamp(0.0, 255.0).round() as u8;
             }
         }
     }
@@ -500,5 +583,170 @@ fn lab_to_rgb_u8(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
     let g = (linear_to_srgb(gl.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
     let b_u8 = (linear_to_srgb(bl.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
     (r, g, b_u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_snapback_preserves_unchanged_background_and_honors_explicit_mask() {
+        let (w, h) = (64usize, 64usize);
+        let ref_img = RgbImage {
+            width: w,
+            height: h,
+            data: vec![100u8; w * h * 3],
+        };
+        // Slight global drift (+3 < change_thr=15) -> returns reference verbatim when unmasked.
+        let slight = RgbImage {
+            width: w,
+            height: h,
+            data: vec![103u8; w * h * 3],
+        };
+        let unchanged = diff_snapback(&slight, &ref_img, None, None, SnapbackParams::default()).unwrap();
+        assert_eq!(unchanged.data, ref_img.data);
+
+        // Explicit mask over a 16x16 center square forces output inside core while restoring corners.
+        let mut out = ref_img.clone();
+        let mut mask = vec![0u8; w * h];
+        for y in 24..40 {
+            for x in 24..40 {
+                let p = (y * w + x) * 3;
+                out.data[p] = 220;
+                out.data[p + 1] = 40;
+                out.data[p + 2] = 40;
+                mask[y * w + x] = 255;
+            }
+        }
+        let snapped = diff_snapback(
+            &out,
+            &ref_img,
+            Some((&mask, w, h)),
+            None,
+            SnapbackParams {
+                feather: 6.0,
+                shade_match: false,
+                ..SnapbackParams::default()
+            },
+        )
+        .unwrap();
+        // Corner pixel far outside mask/feather is restored verbatim from reference.
+        assert_eq!(&snapped.data[0..3], &[100, 100, 100]);
+        // Center pixel inside mask keeps edited red value verbatim.
+        let c = (32 * w + 32) * 3;
+        assert_eq!(&snapped.data[c..c + 3], &[220, 40, 40]);
+    }
+
+    #[test]
+    fn diff_snapback_preserves_continuous_soft_mask_and_guards_shadow_halo_shade_match() {
+        let (w, h) = (48usize, 48usize);
+        let ref_img = RgbImage {
+            width: w,
+            height: h,
+            data: vec![100u8; w * h * 3],
+        };
+        // 1. P1-2: Subtle edit below change_thr (`100 -> 110`) with continuous soft mask weights
+        //    (64/255 ≈ 0.25, 128/255 ≈ 0.50, 192/255 ≈ 0.75) blends smoothly without hard
+        //    binarization at `> 127`.
+        let subtle = RgbImage {
+            width: w,
+            height: h,
+            data: vec![110u8; w * h * 3],
+        };
+        let mut soft_mask = vec![0u8; w * h];
+        soft_mask[10 * w + 10] = 64;
+        soft_mask[10 * w + 20] = 128;
+        soft_mask[10 * w + 30] = 192;
+        let soft_out = diff_snapback(
+            &subtle,
+            &ref_img,
+            Some((&soft_mask, w, h)),
+            None,
+            SnapbackParams {
+                shade_match: false,
+                ..SnapbackParams::default()
+            },
+        )
+        .unwrap();
+        let v0 = soft_out.data[0];
+        let v64 = soft_out.data[(10 * w + 10) * 3];
+        let v128 = soft_out.data[(10 * w + 20) * 3];
+        let v192 = soft_out.data[(10 * w + 30) * 3];
+        assert_eq!(v0, 100);
+        assert_eq!(v64, 103); // 100 + 10 * (64/255) = 102.51 -> 103
+        assert_eq!(v128, 105); // 100 + 10 * (128/255) = 105.02 -> 105
+        assert_eq!(v192, 108); // 100 + 10 * (192/255) = 107.53 -> 108
+
+        // 2. P1-6: A strong colored halo (`de >> 6.0`) covering the entire shade-match ring around
+        //    a masked subject MUST skip shade-match instead of inverting subject tint!
+        let mut halo_out = RgbImage {
+            width: w,
+            height: h,
+            data: (0..(w * h)).flat_map(|_| [100u8, 100, 160]).collect(), // strong blue glow (`de > 20`)
+        };
+        let mut center_mask = vec![0u8; w * h];
+        for y in 16..32 {
+            for x in 16..32 {
+                let p = (y * w + x) * 3;
+                halo_out.data[p] = 180;
+                halo_out.data[p + 1] = 180;
+                halo_out.data[p + 2] = 180; // neutral gray subject
+                center_mask[y * w + x] = 255;
+            }
+        }
+        let halo_snapped = diff_snapback(
+            &halo_out,
+            &ref_img,
+            Some((&center_mask, w, h)),
+            None,
+            SnapbackParams {
+                change_thr: 200.0, // isolate ring solely to the non-still blue halo
+                blur: 0.0,
+                feather: 6.0,
+                shade_match: true,
+            },
+        )
+        .unwrap();
+        let cp = (24 * w + 24) * 3;
+        assert_eq!(
+            &halo_snapped.data[cp..cp + 3],
+            &[180, 180, 180],
+            "non-still halo ring must skip shade-match and leave subject tint neutral"
+        );
+
+        // 3. P1-6: Small genuine still drift (`de < 6.0`, `>= 16` still ring pixels) DOES apply
+        //    bounded Lab shade-matching so the subject aligns cleanly with the reference tone.
+        let mut still_drift = RgbImage {
+            width: w,
+            height: h,
+            data: vec![106u8; w * h * 3], // subtle +6 RGB (~2.3 ΔE < 6.0)
+        };
+        for y in 16..32 {
+            for x in 16..32 {
+                let p = (y * w + x) * 3;
+                still_drift.data[p] = 180;
+                still_drift.data[p + 1] = 180;
+                still_drift.data[p + 2] = 180;
+            }
+        }
+        let matched = diff_snapback(
+            &still_drift,
+            &ref_img,
+            Some((&center_mask, w, h)),
+            None,
+            SnapbackParams {
+                change_thr: 200.0,
+                blur: 0.0,
+                feather: 6.0,
+                shade_match: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            matched.data[cp] < 178 && matched.data[cp] > 165,
+            "still ring drift should apply bounded downward shade-match, got {:?}",
+            &matched.data[cp..cp + 3]
+        );
+    }
 }
 

@@ -28,6 +28,58 @@ use super::{
 // Headless On-Device `execute_encode_text` (`f0fb08ccc` §4)
 // ============================================================================
 
+/// Pack selected hidden-state taps according to [`LayerPack`]:
+/// - `Concat`: concatenate along the last (feature) axis -> `[B?, S, L * D]`.
+/// - `Stack`: insert a layer axis at dim 1 -> `[B?, L, S, D]` (or `[S, L, D]` for rank-2).
+/// - `Interleaved`: feature-interleave `(B?, S, D, L) -> (B?, S, D * L)` so `out[.., c * L + l] == layer[l][.., c]`.
+pub(super) fn pack_tapped_layers<'g>(
+    ops: &Ops<'g>,
+    selected_layers: &[Value<'g>],
+    pack: LayerPack,
+) -> AuthorResult<Value<'g>> {
+    if selected_layers.len() == 1 {
+        return Ok(selected_layers[0]);
+    }
+    let first_desc = ops.desc(selected_layers[0])?;
+    let rank = first_desc.shape.len();
+    match pack {
+        LayerPack::Concat => ops.concat(selected_layers, rank - 1),
+        LayerPack::Stack => {
+            let mut unsqueezed = Vec::with_capacity(selected_layers.len());
+            for &lv in selected_layers {
+                let mut s = first_desc.shape.clone();
+                s.insert(1, 1);
+                unsqueezed.push(ops.reshape(lv, s)?);
+            }
+            ops.concat(&unsqueezed, 1)
+        }
+        LayerPack::Interleaved => {
+            let num_layers = selected_layers.len();
+            let cat = ops.concat(selected_layers, rank - 1)?;
+            let d = first_desc.shape[rank - 1];
+            if rank == 2 {
+                let s = first_desc.shape[0];
+                let r3 = ops.reshape(cat, [s, num_layers, d])?;
+                let p3 = ops.permute(r3, &[0, 2, 1])?;
+                ops.reshape(p3, [s, d * num_layers])
+            } else if rank == 3 {
+                let (b, s) = (first_desc.shape[0], first_desc.shape[1]);
+                let r4 = ops.reshape(cat, [b, s, num_layers, d])?;
+                let p4 = ops.permute(r4, &[0, 1, 3, 2])?;
+                ops.reshape(p4, [b, s, d * num_layers])
+            } else {
+                Err(AuthorError::InvalidShape {
+                    op: "Request::encode_text(LayerPack::Interleaved)".into(),
+                    detail: format!(
+                        "LayerPack::Interleaved expects rank 2 or 3 hidden states, got shape {:?}",
+                        first_desc.shape
+                    ),
+                })
+            }
+        }
+    }
+}
+
 fn encode_text_cache_fingerprint(cond_digest: &[u8; 32]) -> GraphFingerprint {
     let mut h = Sha256::new();
     h.update(b"strassen.encode_text.cache/1:");
@@ -361,28 +413,7 @@ where
                 }
                 selected_layers.push(v);
             }
-            let packed_hidden = if selected_layers.len() == 1 {
-                selected_layers[0]
-            } else {
-                let first_desc = ops.desc(selected_layers[0])?;
-                let rank = first_desc.shape.len();
-                match spec.taps.pack {
-                    LayerPack::Concat => ops.concat(&selected_layers, rank - 1)?,
-                    LayerPack::Stack => {
-                        let mut unsqueezed = Vec::with_capacity(selected_layers.len());
-                        for &lv in &selected_layers {
-                            let mut s = first_desc.shape.clone();
-                            s.insert(1, 1);
-                            unsqueezed.push(ops.reshape(lv, s)?);
-                        }
-                        ops.concat(&unsqueezed, 1)?
-                    }
-                    LayerPack::Interleaved => {
-                        let seq_axis = if rank >= 3 { 1 } else { 0 };
-                        ops.concat(&selected_layers, seq_axis)?
-                    }
-                }
-            };
+            let packed_hidden = pack_tapped_layers(ops, &selected_layers, spec.taps.pack)?;
             let mut outs = Vec::with_capacity(1 + selected_layers.len());
             outs.push(packed_hidden);
             outs.extend(selected_layers);

@@ -96,10 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_14_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 14);
-        assert_eq!(ALL_SPECS.len(), 14);
-        assert_eq!(strassen_specs().count(), 11);
+    fn catalog_contains_all_15_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 15);
+        assert_eq!(ALL_SPECS.len(), 15);
+        assert_eq!(strassen_specs().count(), 12);
         assert_eq!(llm_specs().count(), 3);
 
         let mut ids = HashSet::new();
@@ -215,6 +215,14 @@ mod tests {
         assert_eq!(
             find_spec("flux-3-klein").map(|s| s.id),
             Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find_spec("ideogram-4.6").map(|s| s.id),
+            Some("_/ideogram-4-6")
+        );
+        assert_eq!(
+            find_spec_by_application("ideogram_4_6:app").map(|s| s.id),
+            Some("_/ideogram-4-6")
         );
         assert_eq!(
             find_spec("_/flux.3-klein@0.13.2").map(|s| s.id),
@@ -913,6 +921,25 @@ mod tests {
             .map(|w| w.output_id)
             .collect();
         assert_eq!(out_ids, ["int8", "w4a8"]);
+
+        // Also assert Ideogram 4.6's canonical compact-JSON SHA-256 recipe fingerprints (cr-701).
+        let ideo_spec = &models::ideogram_4_6::SPEC;
+        let ideo_doc = ideo_spec.to_package_manifest_json();
+        let ideo_recipes = ideo_doc["recipes"].as_array().expect("ideogram-4-6 recipes array");
+        assert_eq!(ideo_recipes.len(), 2);
+        for recipe_json in ideo_recipes {
+            let name = recipe_json["name"].as_str().unwrap();
+            let canonical_plan = canonical_compact_json(&recipe_json["plan"]);
+            let digest = Sha256::digest(canonical_plan.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let expected_fp = format!("sha256:{hex}");
+            assert_eq!(
+                recipe_json["fingerprint"].as_str(),
+                Some(expected_fp.as_str()),
+                "ideogram-4-6 recipe {name} fingerprint must match sha256(canonical_json(plan))"
+            );
+            assert_eq!(recipe_json["plan"]["components"], json!(["transformer"]));
+        }
     }
 
     #[test]

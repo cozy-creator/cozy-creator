@@ -52,6 +52,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
     "_/character",
     "_/flux.3-klein",
+    "_/ideogram-4-6",
     "_/qwen-image-2",
     "_/minimax-h3",
     "_/orbit",
@@ -135,7 +136,6 @@ const REMOVED: &[Removed] = &[
     gone("_/hunyuan-image-3", &[], "HunyuanImage 3.0", None),
     gone("_/hy-nomas", &[], "Hy-Nomas", None),
     gone("_/ideogram-4", &[], "Ideogram 4", None),
-    gone("_/ideogram-4-6", &[], "Ideogram 4.6", None),
     gone("_/kandinsky-6", &["_/kandinsky-6.0"], "Kandinsky 6.0", None),
     gone("_/krea-2", &[], "Krea 2", None),
     gone("_/ltx-2.5", &[], "LTX-2.5", None),
@@ -748,17 +748,17 @@ mod tests {
         for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
             assert_eq!(removed(name).map(|model| model.title), Some("SDXL"), "{name}");
         }
-        for (name, title) in [("ltx25", "LTX-2.5"), ("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image"), ("ideogram-46", "Ideogram 4.6")] {
+        for (name, title) in [("ltx25", "LTX-2.5"), ("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image")] {
             assert_eq!(removed(name).map(|model| model.title), Some(title), "{name}");
         }
-        for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "qwen3.5/ask", ""] {
+        for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "ideogram-4-6/image", "qwen3.5/ask", ""] {
             assert_eq!(removed(name), None, "{name}");
         }
     }
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 14);
+        assert_eq!(BUILTINS.len(), 15);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -898,6 +898,9 @@ mod tests {
         check_default("flux.3-klein", "image", serde_json::json!(4));
         check_default("flux.3-klein", "upscale", serde_json::json!(4));
 
+        check_default("ideogram-4-6", "generate", serde_json::Value::Null);
+        check_default("ideogram-4-6", "image", serde_json::json!(4));
+
         check_default("p-h3-image", "generate", serde_json::Value::Null);
         check_default("p-h3-image", "upscale", serde_json::json!(8));
 
@@ -941,6 +944,7 @@ mod tests {
         for (pkg, eps) in [
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..]),
             ("flux.3-klein", &["generate", "generate_turbo", "image"][..]),
+            ("ideogram-4-6", &["generate", "image"][..]),
             ("minimax-h3-image", &["generate"][..]),
             ("p-h3-image", &["generate"][..]),
         ] {
@@ -1056,6 +1060,7 @@ mod tests {
         }
         for (pkg, expected_lanes) in [
             ("flux.3-klein", &["fp8", "int8", "nvfp4", "w4a8"][..]),
+            ("ideogram-4-6", &["fp8", "int8"][..]),
             ("qwen-image-2", &["int8", "w4a8"][..]),
             ("p-h3-image", &["fp8", "int8", "nvfp4"][..]),
             ("minimax-h3", &["bf16", "fp8", "int8", "nvfp4"][..]),
@@ -1347,7 +1352,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 14);
+        assert_eq!(actual_servable.len(), 15);
 
         for target in [
             "_/birefnet",
@@ -1363,6 +1368,9 @@ mod tests {
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
+            "_/ideogram-4-6",
+            "ideogram-4-6/image",
+            "ideogram-4.6/generate",
             "_/qwen-image-2",
             "qwen-image-2/image",
             "_/minimax-h3",
