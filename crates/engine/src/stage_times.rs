@@ -1,4 +1,4 @@
-//! How long an attempt was in each stage it showed and how long each step of a loop took, by this machine's clock: a run's
+//! How long a run was in each stage it showed and how long each step of a loop took, by this machine's clock: a run's
 //! `attribution`, from which Calcifer says what the next run like it takes. A runtime only says that a stage begins and a step is done.
 use executor_api::Frame;
 use serde::Serialize;
@@ -71,13 +71,18 @@ impl StageTimes {
         }
     }
 
+    /// It stops at `at` until it goes on, in the stage it's in or another. The time between is in none.
+    pub(crate) fn pause(&mut self, at: u64) {
+        self.leave(at);
+    }
+
     fn leave(&mut self, at: u64) {
         if let Some(now) = self.now.take() {
             self.stages.entry(now.stage).or_default().add(at, at.saturating_sub(now.since) as f64);
         }
     }
 
-    /// The attempt ended at `at`, and its last stage with it. None: it showed no stage.
+    /// The run ended at `at`, and its last stage with it. None: it showed no stage.
     pub(crate) fn ended(&mut self, at: u64) -> Option<serde_json::Value> {
         self.leave(at);
         (!self.stages.is_empty()).then(|| serde_json::json!(self))
@@ -106,5 +111,23 @@ mod tests {
         assert_eq!(out["steps"]["denoising"]["series"], serde_json::json!([[5_000, 2_000.0], [6_000, 1_000.0], [7_000, 1_000.0]]));
         assert_eq!((out["steps"].as_object().unwrap().len(), out["steps"]["denoising"]["count"].as_u64()), (1, Some(3)));
         assert_eq!(StageTimes::default().ended(1), None);
+    }
+
+    /// A render that others' runs paused for a minute: the next one like it isn't said to take that minute too.
+    #[test]
+    fn a_pause_is_in_no_stage_and_in_no_step() {
+        let mut times = StageTimes::default();
+        let step = |step: u64, ms: f64| Frame { position: Some(step), total: Some(4), step_ms: Some(ms), ..Frame::default() };
+        times.saw("denoising", &Frame::default(), 1_000);
+        times.saw("denoising", &step(1, 0.0), 2_000);
+        times.saw("denoising", &step(2, 0.0), 3_000);
+        times.pause(3_100);
+        times.saw("loading", &Frame::default(), 63_100);
+        times.saw("denoising", &Frame::default(), 63_600);
+        times.saw("denoising", &step(3, 0.0), 64_600);
+        times.saw("denoising", &step(4, 0.0), 65_600);
+        let out = times.ended(65_700).unwrap();
+        assert_eq!((out["stages"]["denoising"]["total_ms"].as_f64(), out["stages"]["loading"]["total_ms"].as_f64()), (Some(4_200.0), Some(500.0)));
+        assert_eq!(out["steps"]["denoising"]["series"], serde_json::json!([[2_000, 1_000.0], [3_000, 1_000.0], [64_600, 1_000.0], [65_600, 1_000.0]]));
     }
 }

@@ -4992,10 +4992,12 @@ impl Pool {
         let active_job_id = Arc::new(std::sync::atomic::AtomicU64::new(grant.job_id.0));
         let mut pre_invoke_retries = 0u8;
         let mut registered_birth: Option<Birth> = None;
+        // Of all its parts, if it's paused in between.
+        let mut times = crate::stage_times::StageTimes::default();
         loop {
             match self.execute_permanent_gang_once(
                 engine, id, &held, &plan, grant, calls, files, &active_job_id,
-                pre_invoke_retries, &mut registered_birth,
+                pre_invoke_retries, &mut registered_birth, &mut times,
             ) {
                 Ok(PermanentGangStep::Done(out)) => return Ok(out),
                 Ok(PermanentGangStep::Paused(resume_rx)) => {
@@ -5054,6 +5056,7 @@ impl Pool {
         self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: &HeldGeneration, base_plan: &Plan,
         grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>, files: &RunFiles,
         active_job_id: &Arc<std::sync::atomic::AtomicU64>, attempt: u8, registered_birth: &mut Option<Birth>,
+        times: &mut crate::stage_times::StageTimes,
     ) -> io::Result<PermanentGangStep> {
         let has_gpu = crate::private_journal::HasGpu::now();
         let job_id = grant.job_id;
@@ -5330,7 +5333,9 @@ impl Pool {
 
         // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
         let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
-        let seen = Arc::new(Mutex::new(crate::calls::Seen::beginning(engine, id)));
+        let mut beginning = crate::calls::Seen::beginning(engine, id);
+        beginning.times = std::mem::take(times);
+        let seen = Arc::new(Mutex::new(beginning));
         let on_progress: crate::scheduler::shell::ProgressFn = {
             let engine = Arc::clone(engine);
             let pool = Arc::clone(self);
@@ -5487,6 +5492,9 @@ impl Pool {
         let reply = match exec_outcome {
             Ok(GangExecOutcome::Paused { next_step, total_steps, resume_rx }) => {
                 drop(driver);
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.times.pause(crate::machine::lifecycle::now_ms() as u64);
+                *times = std::mem::take(&mut seen.times);
                 let _ = engine.append_log(
                     id,
                     "info",
