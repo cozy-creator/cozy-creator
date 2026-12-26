@@ -894,14 +894,16 @@ pub fn draft_forward<'g>(
 }
 
 /// As measured on an RTX 5090, the most of stories, code and a chat (cr-575). Right with drafts and without: the 9B in Q8_0
-/// 383 and 385 of 400 answers (cr-454), in Q4_K 197 and 196 of 370, the 27B in Q4_K 298 and 296 of 370 (cr-575). No other size
-/// or precision was measured.
+/// 383 and 385 of 400 answers (cr-454), in Q4_K 197 and 196 of 370, in bf16 220 and 219; the 27B in Q4_K 298 and 296, in Q8_0 301 and
+/// 302 (cr-575). No other size or precision was measured.
 fn round_cost(facts: &SlotFacts) -> Option<f64> {
     let config = facts.config::<Qwen35Config>().ok()?;
     match (config.hidden_size, config.trunk_layers, facts.encoding()?) {
         (4096, 32, WeightEncoding::GgmlQ8_0) => Some(1.57),
         (4096, 32, WeightEncoding::GgmlQ4K) => Some(1.66),
-        (5120, 64, WeightEncoding::GgmlQ4K) => Some(1.41),
+        (4096, 32, WeightEncoding::Bf16) => Some(1.49),
+        (5120, 64, WeightEncoding::GgmlQ8_0) => Some(1.35),
+        (5120, 64, WeightEncoding::GgmlQ4K) => Some(1.45),
         _ => None,
     }
 }
