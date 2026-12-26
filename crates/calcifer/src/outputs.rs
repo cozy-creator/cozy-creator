@@ -109,6 +109,12 @@ impl Exports {
         Replacing(self, key)
     }
 
+    /// Whether whoever serves a file can do that now, whichever it is.
+    #[cfg(test)]
+    pub(crate) fn serves(&self) -> bool {
+        self.replacing.try_lock().is_ok_and(|replacing| replacing.is_empty())
+    }
+
     /// `read` of `key`'s row and its file, while neither is replaced.
     fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
         let replacing = lock(&self.replacing);
