@@ -263,6 +263,11 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         removed
     }
 
+    /// What [`Self::idle_victims`] free for `target`.
+    pub(super) fn idle_bytes(&self, target: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
+        self.idle_victims(target, stays).iter().map(|key| self.entries[key].bytes).sum()
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -749,6 +754,37 @@ mod tests {
         assert!(worked_with > 0);
         be.reclaim_idle_storage(worked_with);
         assert_eq!((be.idle_scratch_bytes(), be.resident_pinned_weight_count()), (0, 3));
+    }
+
+    /// A step that lacked room which no weight could give it failed at its first try, before every answer at a limit. Fails if idle
+    /// tensors don't leave before the try, or if they leave where weights that the step doesn't read can.
+    #[test]
+    fn idle_tensors_leave_for_what_no_weight_can_give_before_the_step_tries() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        for (name, b) in ["a", "b"].into_iter().flat_map(|name| (0..3).map(move |b| (name, b))) {
+            be.insert_weight_f32("model", format!("{name}.{b}"), &vec![1.0; 256]);
+        }
+        let (ga, la, ia) = three_layers("model", "a", 16);
+        let (gb, lb, ib) = three_layers("model", "b", 16);
+        OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
+        OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
+        let [idle, kept] = [0; 2].map(|_| be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap());
+        be.running = BTreeSet::from([kept.id()]);
+        const LIMIT: u64 = 1 << 30;
+        be.config.oom_limit_bytes = Some(LIMIT);
+        // The same plan each time: which one has room isn't asked here.
+        let runner = OomStepDownRunner::new().with_first_plan_only(true);
+        let step_that_lacks = |be: &mut LiveExecBackend, bytes: u64| {
+            be.uncounted = LIMIT + bytes - (be.resident_pinned_bytes() + be.idle_scratch_bytes() as u64 + 2 * 64);
+            runner.run_host(&ga, &la, be, &ia).unwrap();
+        };
+        step_that_lacks(&mut be, 1);
+        assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap(), "one of the other weights is enough");
+        assert_eq!(be.resident_pinned_weight_count(), 5);
+        step_that_lacks(&mut be, 2 * 1024 + 1);
+        assert_eq!([&idle, &kept].map(|t| be.tensor_store.is_in_host_ram_tier(t).unwrap()), [true, false]);
+        assert_eq!(be.resident_pinned_weight_count(), 3, "its own stay");
     }
 
     /// The GPU in a step, and RAM where a tensor should have gone there before it.

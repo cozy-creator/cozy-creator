@@ -9380,9 +9380,14 @@ impl ExecBackend for LiveExecBackend {
             true => self.beyond_limit(missing_bytes.saturating_add(arena_len as u64)),
             false => u64::MAX,
         };
-        if idle_first && self.retain_pinned_within_budget && lacking > 0 {
+        let bytes = match idle_first {
+            true => lacking,
+            false if self.running.is_empty() => 0,
+            false => lacking.saturating_sub(self.cpu_pinned.idle_bytes(lacking, |key| required_pinned.contains_key(key))),
+        };
+        if self.retain_pinned_within_budget && bytes > 0 {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
-            if let Err(error) = self.move_idle_tensors(lacking, &BTreeSet::new(), &in_use, &mut moved) {
+            if let Err(error) = self.move_idle_tensors(bytes, &BTreeSet::new(), &in_use, &mut moved) {
                 tracing::warn!("idle tensors stay on the device: {error}");
             }
             lacking = lacking.saturating_sub(moved);
@@ -12527,7 +12532,14 @@ impl LiveExecBackend {
             true => 0,
             false => lacking(required_arena_bytes as u64),
         };
-        if let Some(bytes) = idle_first.map(|least| least.max(lacking)).filter(|&bytes| retains && bytes > 0) {
+        // Where weights that the plan doesn't read leave before idle tensors, these go for what those can't cover. Only language
+        // models say which tensors they keep.
+        let bytes = match idle_first {
+            Some(least) => least.max(lacking),
+            None if self.running.is_empty() => 0,
+            None => lacking.saturating_sub(state.pinned.idle_bytes(lacking, |key| required_pinned.contains_key(key))),
+        };
+        if retains && bytes > 0 {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
             // Without room in RAM weights leave after all.
             if let Err(error) =
