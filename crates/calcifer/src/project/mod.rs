@@ -227,6 +227,13 @@ impl Canceled {
     }
 }
 
+/// What goes on for a project, until it's stopped (`stop`): then nothing more begins.
+#[derive(Default)]
+struct Tasks {
+    going: Vec<tokio::task::AbortHandle>,
+    stopped: bool,
+}
+
 pub(crate) struct Project {
     id: String,
     code: String,
@@ -257,7 +264,7 @@ pub(crate) struct Project {
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
     /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
-    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    tasks: Mutex<Tasks>,
     /// Its folder, open: where that is now tells it, moved, from a copy (`copied_from`). None of an encrypted one's.
     place: Option<std::fs::File>,
     /// Tells the walker something was asked.
@@ -1435,7 +1442,7 @@ pub(crate) fn left(api: &Api, id: &str) {
 /// its walk and its chats' calls. Its machines go on with its runs. `project_busy`: its database is still in use where it was.
 fn stop(api: &Api, open: &Project) -> Result<(), Error> {
     left(api, &open.id);
-    for task in open.tasks.lock().expect("tasks lock").drain(..) { task.abort(); }
+    open.stops();
     api.projects.lingering.lock().expect("lingering lock").remove(&open.id);
     crate::events::release_project_readers(&open.id);
     crate::events::project_closed(&open.id);
@@ -1612,11 +1619,24 @@ impl Project {
 
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
-        let task = tokio::spawn(task);
         let mut tasks = self.tasks.lock().expect("tasks lock");
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(task.abort_handle());
+        let task = tokio::spawn(task);
+        if tasks.stopped {
+            task.abort();
+            return task;
+        }
+        tasks.going.retain(|task| !task.is_finished());
+        tasks.going.push(task.abort_handle());
         task
+    }
+
+    /// Stops what goes on for it, each task at its next wait, and all that would still begin.
+    fn stops(&self) -> Vec<tokio::task::AbortHandle> {
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        tasks.stopped = true;
+        let going = std::mem::take(&mut tasks.going);
+        going.iter().for_each(tokio::task::AbortHandle::abort);
+        going
     }
 }
 
