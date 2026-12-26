@@ -55,6 +55,8 @@ pub(super) struct PinnedWeightCache<V> {
     models: BTreeMap<String, ModelReads>,
     /// When those that left were last read, as long as [`ModelReads::again`] can learn from it.
     left: BTreeMap<WeightKey, u64>,
+    /// The last step of the model that a draft head writes for.
+    target_step: Option<u64>,
 }
 
 /// When a model's weights (those of a slot) were read.
@@ -76,7 +78,7 @@ impl<V: PinnedAllocation> Default for PinnedWeightCache<V> {
 
 impl<V: PinnedAllocation> PinnedWeightCache<V> {
     pub(super) fn new() -> Self {
-        Self { entries: BTreeMap::new(), total_bytes: 0, steps: 0, models: BTreeMap::new(), left: BTreeMap::new() }
+        Self { entries: BTreeMap::new(), total_bytes: 0, steps: 0, models: BTreeMap::new(), left: BTreeMap::new(), target_step: None }
     }
 
     #[inline] pub(super) fn len(&self) -> usize { self.entries.len() }
@@ -141,16 +143,23 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
     /// What is needed last leaves first, which is the lower number here: weights of models that the last step didn't read,
     /// unread longest first. Then those of its own model that a round has passed over. Then its others, read last first:
     /// a model that goes round its blocks needs the one it just read last. What the last step itself read leaves after
-    /// all others, as a chat's next step reads it again.
+    /// all others, as a chat's next step reads it again. Just before that goes what a draft head's target read last, the
+    /// head's own first: a head's step only runs if the target's weights stay ([`Self::unread_since`]).
     fn leaves(&self, key: &WeightKey, last_read: u64) -> (u8, u64) {
         match self.models.get(&key.0) {
             Some(model) if model.last == self.steps => match last_read {
-                last if last == self.steps => (3, 0),
+                last if last == self.steps => (4, 0),
+                last if self.target_step.is_some_and(|step| last >= step) => (3, u64::MAX - last),
                 last if last < model.again => (1, last),
                 last => (2, u64::MAX - last),
             },
             _ => (0, last_read),
         }
+    }
+
+    /// Says which step was the last of the model that a draft head writes for, if there is one.
+    pub(super) fn set_target_step(&mut self, step: Option<u64>) {
+        self.target_step = step;
     }
 
     /// The last step prepared.
@@ -595,6 +604,26 @@ mod tests {
         // A prompt and three steps of the answer, which share all but one weight.
         let answers = turns(6, &|card| card.step("chat", 0..6) + (0..3).map(|_| card.step("chat", (0..5).chain([6]))).sum::<u64>());
         assert_eq!(answers, [2; 4]); // 2
+    }
+
+    /// A picture encoder, a model and its draft head share a slot, and one of nine weights has no room. The encoder makes
+    /// way for the head's step, and the head for the encoder's, but the model that both work for for neither.
+    #[test]
+    fn a_draft_heads_target_stays_while_encoder_and_head_make_way_for_each_other() {
+        let mut card = Card::new(8);
+        let (encoder, target, head) = (0..2, 2..8, 8..9);
+        let mut target_step = None;
+        let mut step = |weights: &std::ops::Range<usize>, of_head: bool| {
+            card.cache.set_target_step(target_step);
+            let loaded = card.step("chat", weights.clone());
+            target_step = if of_head { target_step } else { Some(card.cache.step()) };
+            loaded
+        };
+        let message = |step: &mut dyn FnMut(&std::ops::Range<usize>, bool) -> u64| {
+            [step(&encoder, false), step(&target, false), step(&head, true), step(&target, false), step(&head, true), step(&target, false)]
+        };
+        assert_eq!(message(&mut step), [2, 6, 1, 0, 0, 0]);
+        assert_eq!([message(&mut step), message(&mut step)], [[1, 0, 1, 0, 0, 0]; 2]);
     }
 
     fn budget() -> HardwareBudget {

@@ -2144,6 +2144,7 @@ impl AuthorSession {
             runner = runner.with_room(None);
         }
         let of_draft_head = matches!(drafted, Drafted::Head);
+        self.backend.set_target_step((of_draft_head || self.draft_head.most_bytes > 0).then_some(self.last_step));
         if of_draft_head || parent.is_some() {
             let first = runner.first_rung(graph, ladder, &self.backend, inputs, output_bindings);
             let plan = ladder.plan(first)?;

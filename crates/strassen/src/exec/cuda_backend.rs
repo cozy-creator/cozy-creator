@@ -1904,7 +1904,8 @@ impl LiveExecBackend {
     }
 
     /// Whether the weights that steps from `step` on have read stay where they are when another, which reads `needed`,
-    /// takes `bytes` beside them. `prepare` lets those go first that are needed last.
+    /// takes `bytes` beside them. `prepare` lets the others go first if `step` is a draft head's target's
+    /// ([`Self::set_target_step`]).
     pub(crate) fn weights_stay_beside(&self, bytes: u64, step: u64, needed: &BTreeSet<WeightKey>) -> bool {
         let lacking = self.beyond_limit(bytes);
         if !self.retain_pinned_within_budget || lacking == 0 {
@@ -1915,6 +1916,15 @@ impl LiveExecBackend {
             return lacking <= state.pinned.unread_since(step, needed);
         }
         lacking <= self.cpu_pinned.unread_since(step, needed)
+    }
+
+    /// Says which step was the last of the model that a draft head writes for, if there is one: what it read leaves last.
+    pub(crate) fn set_target_step(&mut self, step: Option<u64>) {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &mut self.cuda_state {
+            state.pinned.set_target_step(step);
+        }
+        self.cpu_pinned.set_target_step(step);
     }
 
     /// The last step prepared.
