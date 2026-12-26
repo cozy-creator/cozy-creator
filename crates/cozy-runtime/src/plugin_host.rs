@@ -2494,6 +2494,7 @@ impl PluginHost {
                                     .insert("caller_adapters".into(), Value::Array(callers));
                             }
                             run_warnings = std::mem::take(&mut outcome.meta.warnings);
+                            run_warnings.extend(undeclared_outputs(spec, &call.entrypoint, &outcome.emitted_sidecars));
                             let peak = outcome
                                 .meta
                                 .peak_vram_bytes
@@ -2673,6 +2674,21 @@ fn insert_primary_binding_weights(
     );
     load_weights.insert_checkpoint("model", Arc::clone(active_dit), active_model_comp);
     load_weights.insert_checkpoint("primary", Arc::clone(&bind.primary_checkpoint), primary_comp);
+}
+
+/// A warning for each file beside the main output that `entrypoint`'s interface doesn't name: nothing that reads the
+/// interface can keep it or pass it on.
+fn undeclared_outputs(
+    spec: &cozy_plugin_spec::ModelSpec,
+    entrypoint: &str,
+    emitted: &[EmittedSidecar],
+) -> Vec<String> {
+    let result = spec.entrypoint(entrypoint).and_then(|ep| serde_json::from_str::<Value>(ep.result_json?).ok());
+    let declares = |name: &str| result.as_ref().and_then(|result| result["fields"].as_array())
+        .is_some_and(|fields| fields.iter().any(|field| field["name"] == name));
+    emitted.iter().filter(|file| !declares(&file.output_id))
+        .map(|file| format!("{}/{entrypoint} made `{}`, which its interface doesn't name, so it isn't kept", spec.id, file.output_id))
+        .collect()
 }
 
 fn convert_entrypoint_output(
@@ -2957,6 +2973,18 @@ mod tests {
         writer.push_rgb8_chunk_owned(vec![0; 256 * 256 * 3 * 12], 12).unwrap();
         writer.finish().unwrap();
         req.image_from_host(HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?, &ImageEncode::png()).await
+    }
+
+    #[test]
+    fn a_file_the_interface_does_not_name_is_said() {
+        let made = |output_id: &str| EmittedSidecar {
+            output_id: output_id.into(), ref_name: String::new(), spool_filename: String::new(),
+            kind: "tensor".into(), media_type: String::new(), bytes: vec![], extra_fields: Default::default(),
+        };
+        let h3 = &cozy_model_catalog::models::minimax_h3::SPEC;
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents")]), Vec::<String>::new());
+        assert!(undeclared_outputs(h3, "generate", &[made("latents"), made("av_context")])[0].contains("`av_context`"));
+        assert_eq!(undeclared_outputs(&TEST_SPEC, "generate", &[made("latents")]).len(), 1);
     }
 
     const TEST_ENTRYPOINTS: &[cozy_plugin_spec::EntrypointSpec] =

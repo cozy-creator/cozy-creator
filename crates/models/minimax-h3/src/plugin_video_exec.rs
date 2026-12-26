@@ -4046,6 +4046,10 @@ pub async fn execute_minimax_h3_on_request(
     .await
 }
 
+/// The output a take's latents are handed out as: the name its interface declares, by which they stay on the machine
+/// and a pickup finds them.
+pub(crate) const H3_LATENTS_OUTPUT: &str = "latents";
+
 /// Emit a completed [`MinimaxH3ExecOutput`] onto `&mut Request<'_>` and return a typed [`Video`].
 pub fn emit_minimax_h3_video_on_request(
     req: &mut Request<'_>,
@@ -4078,7 +4082,7 @@ pub fn emit_minimax_h3_video_on_request(
         .av_context_safetensors
         .into_iter()
         .map(|bytes| SidecarArtifactSpec {
-            output_id: "av_context".into(),
+            output_id: H3_LATENTS_OUTPUT.into(),
             ref_name: "av_context.safetensors".into(),
             spool_filename: "tensor-av_context.safetensors".into(),
             kind: "tensor".into(),
@@ -4409,8 +4413,11 @@ async fn prepare_h3_upscale_on_request<'r>(
 
     let mut draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width, up_req.resolution);
     let mut effective_prompt = up_req.prompt.clone();
-    let (mut lat_shape, mut lat_vals): ([usize; 5], Vec<f32>) = if let Some(ref lat_src) = up_req.latents {
-        match read_media_raw_bytes(lat_src).and_then(|b| load_upscale_input_latents(&b, v_channels)) {
+    // What a take hands out to be gone on from is only its end, so it's upscaled from its video.
+    let latents = up_req.latents.as_ref().map(read_media_raw_bytes)
+        .filter(|read| !read.as_ref().is_ok_and(|bytes| AVContext::decode_safetensors(bytes).is_ok()));
+    let (mut lat_shape, mut lat_vals): ([usize; 5], Vec<f32>) = if let Some(read) = latents {
+        match read.and_then(|b| load_upscale_input_latents(&b, v_channels)) {
             Ok((shape, vals, lat_text)) => {
                 if effective_prompt.is_empty() && let Some(t) = lat_text {
                     effective_prompt = t;
