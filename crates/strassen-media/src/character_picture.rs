@@ -5,18 +5,19 @@ use crate::{Result, crop_rgba8};
 
 const HEIGHT: usize = 1024;
 
+/// The body sheets of 24 December 2026 were drawn whole in this size, both views in one picture, and the front one may cross the middle.
+const DRAWN_WHOLE: (u32, u32) = (2048, 2048);
+
 /// The views it takes: the calm face, which is the left half of the face sheet, and the body from the front and from behind, the halves of
-/// the body sheet. That's how `workflows/character` puts them together. A sheet of another shape, drawn whole before that, stays whole.
-fn views((face_w, face_h): (u32, u32), (body_w, body_h): (u32, u32)) -> (CropRegion, Vec<CropRegion>) {
-    let whole = |w: u32, h: u32| CropRegion { x: 0, y: 0, width: w as usize, height: h as usize };
-    let halves = |w: u32, h: u32| {
-        let (left, all) = ((w / 2) as usize, whole(w, h));
+/// the body sheet. `workflows/character` puts both together so, whatever their shape is once the white around the figure is trimmed.
+fn views(face: (u32, u32), body: (u32, u32)) -> (CropRegion, Vec<CropRegion>) {
+    let whole = |(w, h): (u32, u32)| CropRegion { x: 0, y: 0, width: w as usize, height: h as usize };
+    let halves = |sheet| {
+        let all = whole(sheet);
+        let left = all.width / 2;
         [CropRegion { width: left, ..all }, CropRegion { x: left, width: all.width - left, ..all }]
     };
-    let shape = |w: u32, h: u32| f64::from(w) / f64::from(h.max(1));
-    let face = if (1.9..=2.1).contains(&shape(face_w, face_h)) { halves(face_w, face_h)[0] } else { whole(face_w, face_h) };
-    let body = if (1.4..=1.6).contains(&shape(body_w, body_h)) { halves(body_w, body_h).to_vec() } else { vec![whole(body_w, body_h)] };
-    (face, body)
+    (halves(face)[0], if body == DRAWN_WHOLE { vec![whole(body)] } else { halves(body).to_vec() })
 }
 
 /// The width that `view` has at `height`.
@@ -73,21 +74,24 @@ mod tests {
 
     #[test]
     fn a_character_is_one_picture_of_the_calm_face_and_the_body_from_both_sides() {
-        let (face_size, body_size) = ((400, 200), (360, 240));
-        let (face, body) = (sheet(face_size, RED, GREEN), sheet(body_size, BLUE, GRAY));
-        let (picture, size) = character_picture((&face, face_size), (&body, body_size)).unwrap();
-        assert_eq!((size, character_picture_size(face_size, body_size)), ((1024 + 384, 1024), size));
-        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&picture[(y * size.0 as usize + x) * 4..][..4]).unwrap();
-        assert_eq!([at(10, 10), at(1000, 1000)], [RED; 2]);
-        assert_eq!([at(1040, 10), at(1390, 500)], [BLUE; 2]);
-        assert_eq!([at(1040, 530), at(1390, 1010)], [GRAY; 2]);
-        assert!(!picture.as_chunks::<4>().0.contains(&GREEN), "the smiling half stays out");
+        // The body sheet as it's stitched, 3:2, and with the white around a wide and around a slim figure trimmed.
+        for (body_size, width) in [((360, 240), 384), ((284, 240), 303), ((180, 240), 192)] {
+            let face_size = (400, 200);
+            let (face, body) = (sheet(face_size, RED, GREEN), sheet(body_size, BLUE, GRAY));
+            let (picture, size) = character_picture((&face, face_size), (&body, body_size)).unwrap();
+            assert_eq!((size, character_picture_size(face_size, body_size)), ((1024 + width, 1024), size));
+            let at = |x: u32, y: usize| <[u8; 4]>::try_from(&picture[(y * size.0 as usize + x as usize) * 4..][..4]).unwrap();
+            assert_eq!([at(10, 10), at(1000, 1000)], [RED; 2]);
+            assert_eq!([at(1040, 10), at(size.0 - 10, 500)], [BLUE; 2], "{body_size:?}");
+            assert_eq!([at(1040, 530), at(size.0 - 10, 1010)], [GRAY; 2], "{body_size:?}");
+            assert!(!picture.as_chunks::<4>().0.contains(&GREEN), "the smiling half stays out");
+        }
     }
 
     #[test]
     fn a_body_sheet_drawn_whole_isnt_cut_through() {
-        let body = sheet((300, 300), BLUE, GRAY);
-        let (picture, size) = character_picture((&sheet((400, 200), RED, GREEN), (400, 200)), (&body, (300, 300))).unwrap();
+        let body = sheet(DRAWN_WHOLE, BLUE, GRAY);
+        let (picture, size) = character_picture((&sheet((400, 200), RED, GREEN), (400, 200)), (&body, DRAWN_WHOLE)).unwrap();
         assert_eq!(size, (2048, 1024));
         let at = |x: usize| <[u8; 4]>::try_from(&picture[(500 * 2048 + x) * 4..][..4]).unwrap();
         assert_eq!([at(1100), at(2000)], [BLUE, GRAY]);
