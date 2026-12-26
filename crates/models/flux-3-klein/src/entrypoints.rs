@@ -58,7 +58,7 @@ use crate::layout::{
     prepare_multi_reference_rgba, prepare_single_reference_rgba, reference_canvas,
     resolve_flux3_effective_prompt,
 };
-pub use crate::layout::prepared_reference_dims;
+pub use crate::layout::{fitted_as_single, prepared_reference_dims};
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
     flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_head,
@@ -124,11 +124,11 @@ fn klein_ref_prep_policy(
 fn klein_standard_ref_rgba(
     rgba: &[u8],
     (src_w, src_h): (u32, u32),
-    total_cond_refs: usize,
+    as_single: bool,
     patch_px: u32,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)> {
     let (buf, w, h) = if patch_px == FLUX3_PATCH_PX {
-        if total_cond_refs <= 1 {
+        if as_single {
             let p = prepare_single_reference_rgba(rgba, src_w, src_h)?;
             (p.rgba8, p.width, p.height)
         } else {
@@ -1441,14 +1441,14 @@ async fn run_klein_entrypoint<'r>(
             req,
             layout,
             klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve),
-            |_, canvas_dims| {
+            |r, canvas_dims| {
                 if patch_px == FLUX3_PATCH_PX {
-                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
+                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, fitted_as_single(total_cond_refs, r.is_edit))?)
                 } else {
                     Ok(canvas_dims)
                 }
             },
-            |rgba, dims, _| klein_standard_ref_rgba(rgba, dims, total_cond_refs, patch_px),
+            |rgba, dims, r| klein_standard_ref_rgba(rgba, dims, fitted_as_single(total_cond_refs, r.is_edit), patch_px),
         )
         .await?;
         let mut ref_tensors =
@@ -1961,7 +1961,7 @@ fn build_klein_layout(
                     (ew, eh)
                 }
             } else { (sw, sh) };
-            prepared_reference_dims(rw, rh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
+            prepared_reference_dims(rw, rh, fitted_as_single(total_cond_refs, has_edit_target && idx == 0)).map_err(|e| ModelError::InvalidInput(e.to_string()))
         },
     )?;
     if is_single_upscale_canvas {
@@ -2071,6 +2071,7 @@ mod tests {
     ) -> Result<PreparedImageRefRgba> {
         let interior_preserve = !layout.upscale
             && is_pure_outpaint(edit_frame, &layout.effective_prompt, total_cond_refs);
+        let as_single = fitted_as_single(total_cond_refs, layout.has_edit_target && idx == 0);
         prepare_image_reference_rgba(
             rgba,
             src_dims,
@@ -2080,12 +2081,12 @@ mod tests {
             klein_ref_prep_policy(patch_px, 4, interior_preserve),
             |canvas_dims| {
                 if patch_px == FLUX3_PATCH_PX {
-                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
+                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, as_single)?)
                 } else {
                     Ok(canvas_dims)
                 }
             },
-            |buf, dims| klein_standard_ref_rgba(buf, dims, total_cond_refs, patch_px),
+            |buf, dims| klein_standard_ref_rgba(buf, dims, as_single, patch_px),
         )
     }
 
@@ -2512,8 +2513,8 @@ mod tests {
             expected_tall
         );
 
-        // 3. Multi-ref with primary outpaint keeps admission ref tokens aligned with multi-ref cap.
-        let staged_multi = make_staged(&[("img0", 1024, 1024), ("img1", 1024, 1024)]);
+        // 3. Multi-ref with primary outpaint: the picture to edit is fitted as a lone one, the other under 1 MP.
+        let staged_multi = make_staged(&[("img0", 2048, 2048), ("img1", 2048, 2048)]);
         let multi_hints = pkg
             .prepare_invocation(
                 "image",
@@ -2535,14 +2536,11 @@ mod tests {
         let multi_layout = multi_hints.prepared_state::<KleinResolvedLayout>().unwrap();
         let expected_4mp_wide = resolve_flux3_klein_size(2048, 1024, 4.0).unwrap();
         assert_eq!((multi_layout.width, multi_layout.height), expected_4mp_wide);
-        // Under `cr-584`, multi-ref edits keep reference 0 clean & unpadded (overlap 1024x1024)
-        // and disable `edit_preserve` interior locking/pasting.
+        // Multi-ref edits keep reference 0 clean & unpadded (its whole overlap) and disable
+        // `edit_preserve` interior locking/pasting.
         assert!(multi_hints.features.get("edit_preserve").is_none());
-        let expected_multi_prep = prepared_reference_dims(1024, 1024, 2).unwrap();
-        assert_eq!(
-            (multi_layout.references[0].prep_width, multi_layout.references[0].prep_height),
-            expected_multi_prep
-        );
+        let sizes: Vec<_> = multi_layout.references.iter().map(|r| (r.prep_width, r.prep_height)).collect();
+        assert_eq!(sizes, [(2048, 2048), (1024, 1024)]);
 
         // 4. Pixel-level verification of `prepare_klein_reference_rgba` for pure crop and outpaint.
         let (sw, sh) = (64u32, 64u32);
