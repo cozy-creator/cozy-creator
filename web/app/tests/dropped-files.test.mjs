@@ -121,7 +121,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
     store = new CanvasStore(new Proxy(client, {
       get: (of, key) => async (...asked) => { try { return await (of[key] ?? (() => ({})))(...asked) } finally { asked.find((one) => one?.heard)?.heard(++revision) } },
       has: () => true,
-    }), outbox.scoped(() => store?.projectId ?? id, id), id, [], {
+    }), outbox.scoped(() => store?.projectId ?? id, id), id, [], [], {
       machines: () => machines, askMachine() {}, readAgain() {}, forget() {}, forgotten() {},
     })
     store.addTools([tool, chat])
