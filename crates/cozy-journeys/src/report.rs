@@ -95,6 +95,8 @@ pub struct Receipt {
 #[derive(Clone, Debug)]
 pub struct ReceiptContext {
     pub cozy_bin: PathBuf,
+    /// Its digest before the first journey (`hash_executable_sha256`).
+    pub tested_binary_sha256: String,
     pub scope: String,
     pub filtered: bool,
     pub git_sha: Option<String>,
@@ -150,7 +152,10 @@ fn detect_git_sha(explicit: Option<&str>) -> String {
 
 /// Build a canonical [`Receipt`] from the finished [`SuiteSummary`] and [`ReceiptContext`].
 pub fn build_receipt(summary: &SuiteSummary, ctx: &ReceiptContext) -> std::io::Result<Receipt> {
-    let tested_binary_sha256 = hash_executable_sha256(&ctx.cozy_bin)?;
+    let tested_binary_sha256 = ctx.tested_binary_sha256.clone();
+    if hash_executable_sha256(&ctx.cozy_bin)? != tested_binary_sha256 {
+        return Err(std::io::Error::other("the tested program was replaced while the journeys ran"));
+    }
     let git_sha = detect_git_sha(ctx.git_sha.as_deref());
     let pins = probe_executable_kernel_pins(&ctx.cozy_bin);
     let pod = ctx
@@ -205,10 +210,10 @@ pub fn write_suite_summary(
         let bytes = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
         std::fs::write(file, bytes)?;
     }
+    let receipt = build_receipt(summary, receipt_ctx)?;
     let summary_bytes = serde_json::to_vec_pretty(summary).map_err(std::io::Error::other)?;
     std::fs::write(artifacts_dir.join("summary.json"), summary_bytes)?;
     std::fs::write(artifacts_dir.join("verdict.txt"), format!("{}\n", summary.verdict))?;
-    let receipt = build_receipt(summary, receipt_ctx)?;
     let receipt_bytes = serde_json::to_vec_pretty(&receipt).map_err(std::io::Error::other)?;
     std::fs::write(artifacts_dir.join("receipt.json"), receipt_bytes)?;
     Ok(receipt)

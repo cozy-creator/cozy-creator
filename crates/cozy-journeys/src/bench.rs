@@ -1704,6 +1704,7 @@ mod tests {
             };
             let ctx = ReceiptContext {
                 cozy_bin: fake_bin.clone(),
+                tested_binary_sha256: crate::report::hash_executable_sha256(&fake_bin).unwrap(),
                 scope: "gpu".into(),
                 filtered: false,
                 git_sha: Some("5dc496dd06".into()),

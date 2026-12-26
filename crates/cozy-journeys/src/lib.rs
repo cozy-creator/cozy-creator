@@ -35,7 +35,7 @@ use crate::{
     chat::{ChatArgs, run_chat},
     harness::{HarnessConfig, guard_environment},
     journeys::{JourneyId, parse_journey_list, run_suite},
-    report::{ReceiptContext, write_suite_summary},
+    report::{ReceiptContext, hash_executable_sha256, write_suite_summary},
 };
 
 /// Which journey tier to run.
@@ -219,9 +219,17 @@ pub async fn cli_main() -> ExitCode {
         git_sha: cli.git_sha.clone(),
     };
 
+    let tested_binary_sha256 = match hash_executable_sha256(&config.cozy_bin) {
+        Ok(digest) => digest,
+        Err(err) => {
+            eprintln!("cozy-journeys: failed to read {}: {err}", config.cozy_bin.display());
+            return ExitCode::from(2);
+        }
+    };
     let summary = run_suite(&config, &selected).await;
     let receipt_ctx = ReceiptContext {
         cozy_bin: cli.cozy_bin,
+        tested_binary_sha256,
         scope: cli.scope.as_str().to_owned(),
         filtered,
         git_sha: cli.git_sha,
