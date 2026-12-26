@@ -87,11 +87,16 @@ vite() {
 sources=(crates Cargo.toml Cargo.lock rust-toolchain.toml)
 vite || sources+=(web)
 # What this checkout is compiled from that its RC doesn't have, by file: edits, committed or not. None: GitHub's builds serve it.
+# A merge by hand writes the files first, then the index and HEAD: until it's done they'd all look like edits.
 edits() {
-    local branch
+    local branch lock
+    lock=$(git rev-parse --git-path index.lock)
+    # A lock that a killed git left holds nothing up.
+    while [[ -e $lock ]] && pgrep -x git > /dev/null; do sleep 0.2; done
     branch=$(git symbolic-ref --short -q HEAD) && [[ $branch == rc/* ]] && git rev-parse -q --verify "origin/$branch" > /dev/null \
         || { printf '%s\n' "a checkout that isn't on an RC's branch"; return; }
-    git diff --name-only "$(git merge-base HEAD "origin/$branch")" -- "${sources[@]}" || return
+    git diff --quiet "origin/$branch" -- "${sources[@]}" \
+        || git diff --name-only "$(git merge-base HEAD "origin/$branch")" -- "${sources[@]}" || return
     git ls-files --others --exclude-standard -- "${sources[@]}"
 }
 # The commit of GitHub's newest finished build of this RC: follow_once fetches the tag that rc-dev.yaml moves to it.
