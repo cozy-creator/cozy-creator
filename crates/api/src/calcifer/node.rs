@@ -427,7 +427,7 @@ pub fn field_schema(field: &ToolField) -> Value {
         said["title"] = json!(field.label);
     }
     if let Some(description) = &field.description {
-        said["description"] = json!(description);
+        said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{description} {ours}.")));
     }
     if let Some(default) = &field.default {
         said["default"] = default.clone();
@@ -735,6 +735,8 @@ mod tests {
         assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));
         assert!(schema["properties"]["turbo"].get("description").is_none());
         assert_eq!(explain_tool(&tool, &["turbo"]).unwrap().len(), 1);
+        let seed = ToolField { ty: FieldType::Seed, description: Some("Which noise it starts from.".into()), ..ToolField::default() };
+        assert_eq!(field_schema(&seed)["description"], "Which noise it starts from. Null draws a new one each render.");
     }
 
     #[test]

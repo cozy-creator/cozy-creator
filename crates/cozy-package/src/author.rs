@@ -690,7 +690,9 @@ summary = "Canonical wire field regression test"
         }
         assert_eq!(fields[0].ty, Type::Str);
         assert_eq!(fields[0].wire, Wire::Required);
-        assert_eq!(fields[0].extra.get("doc"), Some(&json!("Title text")));
+        let tool = &api::calcifer::tool::tools_of("acme/canonical-fields", "0.1.0", &iface, "")[0];
+        assert_eq!((tool.fields[0].field.as_str(), tool.fields[0].description.as_deref()), ("title", Some("Title text")));
+        assert_eq!(tool.fields[1].description, None);
         assert_eq!(fields[1].ty, Type::Int);
         assert_eq!(fields[1].wire, Wire::Optional);
         assert_eq!(fields[2].ty, Type::Float);
