@@ -1,6 +1,7 @@
 //! Memory-pressure triggers exist only on Linux so far (PSI and cgroup counters).
 use super::HostMode;
 use crate::{Error, Result, Seam};
+use std::time::Duration;
 
 pub struct Pressure(());
 
@@ -21,7 +22,7 @@ impl Pressure {
         Nudge(())
     }
 
-    pub fn wait(&mut self) -> Result<()> {
+    pub fn wait(&mut self, _: Option<Duration>) -> Result<()> {
         Err(Error::unsupported(Seam::Pressure))
     }
 }

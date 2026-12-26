@@ -647,6 +647,37 @@ fn a_deletion_makes_no_other_file() {
     assert!(!others().is_empty());
 }
 
+/// var-028: a run stopped because other programs needed the RAM goes back in line there, and says why once it was its last attempt.
+#[test]
+fn a_run_stopped_for_the_computers_ram_goes_back_in_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    store.put_machine(&MachineRow {
+        name: "pod".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(),
+        rental_id: None, endpoint: None, key: dir.path().join("pod.key"),
+        state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    let id = RunId::mint([43; 12]);
+    store.submit(id.as_str(), id.as_str(), NewRun {
+        project: None, id: id.clone(), kind: Kind::Call, target: "test/chat".into(), hub: None,
+        machine: Some("pod".into()), pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join("out"),
+        warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+        batch: String::new(), job: None, task: Task::None,
+    }).unwrap();
+    let said = "Other programs needed this computer's RAM, so this was stopped.";
+    let outcome = v1::Outcome { status: "failed".into(), reason: Some(Reason { code: RAM_TAKEN.into(), message: said.into(), ..Default::default() }), ..Default::default() };
+    for attempt in 1..=ATTEMPTS {
+        assert!(store.mark_sent(id.as_str(), "pod").unwrap());
+        store.accept(id.as_str(), "pod", &v1::RunState { number: attempt.into(), state: "running".into(), started_at_ms: now_ms() as u64, ..Default::default() }).unwrap();
+        store.settle(id.as_str(), &outcome, 1).unwrap();
+        let row = store.run(id.as_str()).unwrap().unwrap();
+        let again = attempt < ATTEMPTS;
+        assert_eq!((row.state == State::Queued, row.attempt, row.machine.as_deref()), (again, attempt + u32::from(again), Some("pod")));
+    }
+    let end = store.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap().reason.expect("why it ended");
+    assert_eq!((end.code.as_str(), end.message.as_str()), (RAM_TAKEN, said));
+}
+
 /// cl-1529: a machine that lost its journal has no record of a run. One that hadn't ended is sent again; one whose end is on record here isn't.
 #[test]
 fn a_run_whose_end_is_known_is_not_sent_again_to_a_machine_without_a_record_of_it() {

@@ -155,6 +155,21 @@ fn a_job_with_files_leaves_room_for_others_and_a_paused_one_may_be_short() {
     assert!(sent(&m.apply(Event::FilesGone { job_id: JobId(9) }), 1));
 }
 
+/// var-028: with the computer's RAM gone, a job pauses at its next step, however few are left, and nothing starts until there is some.
+#[test]
+fn without_ram_a_job_pauses_and_goes_on_once_there_is_some() {
+    let mut m = Machine::new(&[24 * GIB; 2], &[0; 2]);
+    assert!(sent(&m.submit(JobSpec { total_steps: Some(20), ..job(1, 1) }), 1));
+    m.apply(Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1000), remaining_ms: Some(1000) });
+    let gone = m.apply(Event::HostRam { gone: true });
+    assert!(gone.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(1), .. })));
+    assert!(!sent(&m.submit(job(2, 1)), 2), "it started without RAM");
+    assert!(!sent(&m.apply(Event::JobPaused { job_id: JobId(1), state_bytes: 40 << 20, next_step: 19, total_steps: 20 }), 1));
+    assert_eq!(m.c.short_of_ram(Tick(m.at)), BTreeSet::from([JobId(1), JobId(2)]));
+    let back = m.apply(Event::HostRam { gone: false });
+    assert!(sent(&back, 1) && sent(&back, 2));
+}
+
 #[test]
 fn a_job_on_two_gpus_starts_once_the_one_short_of_memory_has_it() {
     for (needs, held) in [(None, 22 * GIB + 900 * MIB), (Some(6 * GIB), 20 * GIB)] {
