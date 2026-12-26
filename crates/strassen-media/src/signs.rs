@@ -1,13 +1,29 @@
-//! Signs that an FFmpeg which a run waits for moves on, for whoever would otherwise take a slow one for a hang.
+//! Signs that an FFmpeg which a run waits for goes on working, for whoever would otherwise take a slow one for a hang.
+//!
+//! Its work is the only thing that shows it: on a computer whose memory is full the kernel can be busy for minutes on its behalf before it
+//! has taken a single frame. One that waits, for a frame or for ever, gives no sign.
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "ffmpeg")]
+use std::{
+    io,
+    process::{Child, Command, Output},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    time::Instant,
+};
+
+#[cfg(feature = "ffmpeg")]
+use platform::{
+    liveness::{ProcessSampler, SAMPLE_INTERVAL, State, Tracker},
+    process::Birth,
+};
 
 thread_local! {
     static COUNTED_IN: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
 }
 
-/// Counts in `signs` what every FFmpeg gets done that `run` starts on this thread.
+/// Counts in `signs` what every FFmpeg gives that `run` starts on this thread.
 pub fn counted_in<T>(signs: &Arc<AtomicU64>, run: impl FnOnce() -> T) -> T {
     struct Before(Option<Arc<AtomicU64>>);
     impl Drop for Before {
@@ -19,18 +35,48 @@ pub fn counted_in<T>(signs: &Arc<AtomicU64>, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-/// Gives the signs of the run on whose thread it was made, on any thread. Outside of one nobody hears them.
+/// Gives the signs of the run on whose thread it was made, on any thread.
 #[derive(Clone, Debug)]
-pub struct Sign(Option<Arc<AtomicU64>>);
+pub struct Sign(Arc<AtomicU64>);
 
 impl Sign {
-    pub fn of_this_run() -> Self {
-        Self(COUNTED_IN.with_borrow(Clone::clone))
+    /// `None` outside of a run, where nobody would hear them.
+    pub fn of_this_run() -> Option<Self> {
+        COUNTED_IN.with_borrow(Clone::clone).map(Self)
     }
 
     pub fn give(&self) {
-        if let Some(signs) = &self.0 {
-            signs.fetch_add(1, Ordering::Release);
-        }
+        self.0.fetch_add(1, Ordering::Release);
     }
+}
+
+/// Watches a process until it is dropped.
+#[cfg(feature = "ffmpeg")]
+#[must_use]
+pub struct Watch(#[expect(dead_code, reason = "dropped, it ends the watching thread")] Option<Sender<()>>);
+
+/// Gives this run a sign whenever `child`, or what it has started, has worked since the last look: used the processor or moved bytes.
+#[cfg(feature = "ffmpeg")]
+pub fn watch(child: &Child) -> Watch {
+    let Some((sign, birth)) = Sign::of_this_run().zip(Birth::of(child.id()).ok()) else { return Watch(None) };
+    let (over, ends) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut sampler, mut tracker) = (ProcessSampler::new(birth), Tracker::new(Instant::now()));
+        let mut look = || tracker.observe(&sampler.sample(0), Instant::now()).state;
+        look();
+        while ends.recv_timeout(SAMPLE_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+            if look() == State::Working {
+                sign.give();
+            }
+        }
+    });
+    Watch(Some(over))
+}
+
+/// [`Command::output`], watched.
+#[cfg(feature = "ffmpeg")]
+pub fn output(cmd: &mut Command) -> io::Result<Output> {
+    let child = cmd.spawn()?;
+    let _watch = watch(&child);
+    child.wait_with_output()
 }

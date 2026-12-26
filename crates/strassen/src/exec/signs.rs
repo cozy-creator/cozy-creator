@@ -126,7 +126,7 @@ impl Signs {
     }
 
     /// Calls `told` when there are new signs, on a thread of its own, until `run` is over. Several between two looks count as one.
-    /// An FFmpeg that `run` starts gives them too: a finished video isn't lost because writing it takes long.
+    /// An FFmpeg that `run` starts gives them too while it works: a finished video isn't lost because writing it takes long.
     ///
     /// A sign doesn't say whose it is: it counts for everyone who listens on this engine. That is right only as long as one run at a time
     /// computes on it, or those that do take turns in one worker, as chats do: another's signs would hide that this one hangs.
@@ -255,7 +255,7 @@ mod tests {
 
         // An encoder is fed on a thread of its own. Were one left over, it wouldn't hide that the next run hangs.
         let encoder = signs.with(tell, || {
-            let encoder = strassen_media::signs::Sign::of_this_run();
+            let encoder = strassen_media::signs::Sign::of_this_run().unwrap();
             let gives = encoder.clone();
             std::thread::spawn(move || gives.give()).join().unwrap();
             encoder
