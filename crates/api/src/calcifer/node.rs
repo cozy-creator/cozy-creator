@@ -662,7 +662,7 @@ pub fn words(field: &ToolField) -> String {
             Some(kinds) => format!("text; <name> mentions a node ({} only)", or_list(kinds)),
             None => "text; <name> mentions a node".to_owned(),
         },
-        FieldType::Toggle => format!("true or false{}{}", if field.auto { ", or null for the tool's choice" } else { "" }, default(&default_value)),
+        FieldType::Toggle => format!("true or false{}{}", if field.auto && !field.inferable { ", or null for the tool's choice" } else { "" }, default(&default_value)),
         FieldType::Number => {
             let number = |n: f64| if n.fract() == 0.0 { format!("{n:.0}") } else { n.to_string() };
             let range = match (field.min, field.max) {
