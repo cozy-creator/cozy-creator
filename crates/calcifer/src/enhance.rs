@@ -809,6 +809,9 @@ fn describe_canvas_expansion(
         .iter()
         .filter(|m| m.kind.eq_ignore_ascii_case("image"))
         .count();
+    if image_count == 0 {
+        return None;
+    }
     let interior = if strassen_media::edit_frame::is_pure_outpaint(Some(ef), prompt_text, image_count) {
         "interior preserved"
     } else {
@@ -981,10 +984,10 @@ pub(crate) fn compile_project_prompt(
         }
     }
 
-    let edit_frame_val = bound
-        .payload
-        .get("edit_frame")
-        .or_else(|| call.fields.get("edit_frame"));
+    // Only honor `edit_frame` when the active tool's binder actually kept it in `bound.payload`
+    // (switching a box with a leftover `edit_frame` to a tool that does not declare `edit_frame`
+    // must never leak `canvas_expansion` or blank-outpaint skipping, `cl-1740`).
+    let edit_frame_val = bound.payload.get("edit_frame");
     if is_blank_single_image_outpaint(edit_frame_val, &prompt_text, &media) {
         return Ok(None);
     }
@@ -2255,5 +2258,14 @@ mod tests {
         )
         .expect("pure crop compiles");
         assert_eq!(pure_crop.canvas_expansion, None);
+
+        // Pure T2I (zero attached images) with a leftover outpaint `edit_frame` must NOT leak `canvas_expansion`.
+        let t2i_with_leftover_frame: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "A lantern-lit mountain shrine at dusk",
+            "edit_frame": {"x": -0.25, "y": -0.15, "w": 1.5, "h": 1.3},
+        }))
+        .unwrap();
+        let t2i = compile_bound_prompt(qwen2_call, &t2i_with_leftover_frame).expect("t2i compiles");
+        assert_eq!(t2i.canvas_expansion, None);
     }
 }

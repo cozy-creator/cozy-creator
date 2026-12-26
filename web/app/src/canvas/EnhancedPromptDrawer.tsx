@@ -158,8 +158,10 @@ export function EnhancedPromptDrawer({
           : setting
   const off = enhancerMode === "off"
   const tool = view.asset?.tool ?? null
+  const serverTool = view.serverAsset?.tool ?? null
   const rawModels = store.valueOf(name, "models") ?? null
   const models = JSON.stringify(rawModels)
+  const editFrame = JSON.stringify(store.valueOf(name, "edit_frame") ?? null)
   const basis = view.asset?.basis
   const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
   const activeModelKey = useMemo(() => activeEnhancedModelKey(tool, rawModels), [tool, models])
@@ -169,6 +171,10 @@ export function EnhancedPromptDrawer({
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
   const outdated = !rewrite && Boolean(activeRaw?.prompt)
+  const reqKey =
+    store.projectId && tool
+      ? `${store.projectId}|${name}|${tool}|${models}|${editFrame}|${basis ?? ""}|${enhancerMode}|${prompt.trim()}`
+      : ""
 
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -177,7 +183,7 @@ export function EnhancedPromptDrawer({
   const abortRef = useRef<AbortController | null>(null)
   const lastRequestedRef = useRef<string>("")
   const prevBlurRef = useRef(blurTick)
-  const prevToolRef = useRef<string | null>(tool)
+  const prevToolRef = useRef<string | null>(serverTool)
 
   useEffect(() => {
     return () => {
@@ -190,8 +196,7 @@ export function EnhancedPromptDrawer({
     async (opts: { speculative: boolean; force: boolean }) => {
       const projectId = store.projectId
       const trimmed = prompt.trim()
-      if (!projectId || !tool || !trimmed || enhancerMode === "off" || waits) return
-      const reqKey = `${projectId}|${name}|${tool}|${models}|${enhancerMode}|${trimmed}`
+      if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits) return
       if (!opts.force && reqKey === lastRequestedRef.current) return
       lastRequestedRef.current = reqKey
 
@@ -210,12 +215,21 @@ export function EnhancedPromptDrawer({
           controller.signal,
         )
         if (controller.signal.aborted) return
+        if (res.model_key && activeModelKey && stripKeyPrefix(res.model_key) !== activeModelKey) {
+          if (lastRequestedRef.current === reqKey) {
+            lastRequestedRef.current = ""
+          }
+          return
+        }
         if (res.status === "skipped" && res.note) {
           setNote(res.note)
         } else {
           setNote(null)
         }
       } catch {
+        if (lastRequestedRef.current === reqKey) {
+          lastRequestedRef.current = ""
+        }
         // Speculative/background enhancement errors never disrupt prompt editing.
       } finally {
         if (abortRef.current === controller) {
@@ -224,13 +238,13 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [store, name, tool, models, prompt, enhancerMode, waits, client],
+    [store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, client],
   )
 
-  // Speculative pre-enhance after ~1.8s idle pause (cancelled cleanly on further typing).
+  // Speculative pre-enhance after ~1.8s idle pause (cancelled cleanly on further typing or pending tool switch).
   useEffect(() => {
     const trimmed = prompt.trim()
-    if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool) {
+    if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool || serverTool !== tool) {
       // Its own end resets `busy`; asked for again if it's wanted again.
       abortRef.current?.abort()
       lastRequestedRef.current = ""
@@ -240,23 +254,28 @@ export function EnhancedPromptDrawer({
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
     return () => window.clearTimeout(timer)
-  }, [prompt, enhancerMode, waits, models, store.projectId, tool, triggerEnhance])
+  }, [prompt, enhancerMode, waits, models, editFrame, basis, store.projectId, tool, serverTool, triggerEnhance])
 
-  // Speculative pre-enhance immediately when switching tools on an existing prompt (`cl-1740`).
+  // Speculative pre-enhance immediately once a switched tool has committed on Calcifer (`cl-1740`).
   useEffect(() => {
+    if (!tool || serverTool !== tool) return
     if (tool === prevToolRef.current) return
     prevToolRef.current = tool
-    if (enhancerMode === "off" || waits || !prompt.trim() || !store.projectId || !tool) return
+    if (enhancerMode === "off" || waits || !prompt.trim() || !store.projectId) return
+    if (entry) {
+      lastRequestedRef.current = reqKey
+      return
+    }
     void triggerEnhance({ speculative: true, force: false })
-  }, [tool, enhancerMode, waits, prompt, store.projectId, triggerEnhance])
+  }, [tool, serverTool, entry, reqKey, enhancerMode, waits, prompt, store.projectId, triggerEnhance])
 
   // Speculative pre-enhance immediately on prompt box exit (blur).
   useEffect(() => {
     if (blurTick === prevBlurRef.current) return
     prevBlurRef.current = blurTick
-    if (enhancerMode === "off" || !prompt.trim()) return
+    if (enhancerMode === "off" || !prompt.trim() || serverTool !== tool) return
     void triggerEnhance({ speculative: true, force: false })
-  }, [blurTick, enhancerMode, prompt, triggerEnhance])
+  }, [blurTick, enhancerMode, prompt, serverTool, tool, triggerEnhance])
 
   const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
@@ -288,7 +307,7 @@ export function EnhancedPromptDrawer({
             <button
               type="button"
               className="tb canvas-control"
-              disabled={busy || off || waits || !prompt.trim()}
+              disabled={busy || off || waits || serverTool !== tool || !prompt.trim()}
               onClick={() => void triggerEnhance({ speculative: false, force: true })}
             >
               {busy ? "Enhancing…" : "Refresh"}

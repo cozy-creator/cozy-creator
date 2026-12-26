@@ -537,13 +537,14 @@ pub mod ops {
             payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
             payload.insert("thinking".into(), Value::Bool(plan.thinking));
             payload.insert("max_tokens".into(), json!(plan.max_tokens));
-            // When an explicit seed is supplied (e.g. Refresh) on a greedy (`temperature == 0`)
+            // When a non-zero seed is supplied (e.g. Refresh) on a greedy (`temperature == 0`)
             // official upsampler, lift to modest sampling so distinct seeds vary the rewrite.
-            let (temperature, top_p) = if input.seed.is_some() && plan.temperature <= 0.0 {
-                (0.35, Some(0.9))
-            } else {
-                (f64::from(plan.temperature), plan.top_p.map(f64::from))
-            };
+            let (temperature, top_p) =
+                if input.seed.is_some_and(|s| s != 0) && plan.temperature <= 0.0 {
+                    (0.35, Some(0.9))
+                } else {
+                    (f64::from(plan.temperature), plan.top_p.map(f64::from))
+                };
             payload.insert("temperature".into(), json!(temperature));
             if let Some(top_p) = top_p {
                 payload.insert("top_p".into(), json!(top_p));
@@ -1247,9 +1248,9 @@ mod tests {
         assert_eq!(off_seeded_calls[0].payload["payload"]["seed"], json!(123));
         assert!((off_seeded_calls[0].payload["payload"]["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-6);
 
-        // 4. Greedy official branch (`p-h3-image/generate`, temperature 0.0): `seed: None` stays
-        //    greedy (`0.0`, `seed: 0`); `seed: 123` lifts temperature to `0.35`, `top_p: 0.9` so
-        //    Refresh produces distinct completions.
+        // 4. Greedy official branch (`p-h3-image/generate`, temperature 0.0): `seed: None` and
+        //    explicit `seed: 0` both stay greedy (`0.0`, `seed: 0`); non-zero `seed: 123` lifts
+        //    temperature to `0.35`, `top_p: 0.9` so Refresh produces distinct completions.
         let ph3_reply = json!({
             "texts": ["A candid photograph of a red fox in winter snow."],
             "finish_reason": "stop"
@@ -1266,6 +1267,20 @@ mod tests {
         );
         assert_eq!(ph3_default_calls[0].payload["payload"]["seed"], json!(0));
         assert_eq!(ph3_default_calls[0].payload["payload"]["temperature"], json!(0.0));
+
+        let (_, ph3_zero_seed_calls) = run_enhance_with_mock(
+            json!({
+                "prompt": "a red fox in snow",
+                "mode": "official",
+                "target_model": "p-h3-image/generate",
+                "seed": 0
+            }),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            ph3_reply.clone(),
+        );
+        assert_eq!(ph3_zero_seed_calls[0].payload["payload"]["seed"], json!(0));
+        assert_eq!(ph3_zero_seed_calls[0].payload["payload"]["temperature"], json!(0.0));
 
         let (_, ph3_seeded_calls) = run_enhance_with_mock(
             json!({

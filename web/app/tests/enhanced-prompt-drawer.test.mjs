@@ -1,0 +1,158 @@
+import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { dirname, resolve } from "node:path"
+import { describe, it } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+import ts from "typescript"
+
+if (typeof globalThis.document === "undefined") {
+  globalThis.document = {
+    visibilityState: "visible",
+    addEventListener() {},
+    removeEventListener() {},
+  }
+}
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  }
+}
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+      const baseDir = dirname(fileURLToPath(context.parentURL))
+      for (const candidate of [
+        resolve(baseDir, `${specifier}.ts`),
+        resolve(baseDir, `${specifier}.tsx`),
+        resolve(baseDir, specifier, "index.ts"),
+      ]) {
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true }
+        }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith(".css")) {
+      return { format: "module", source: "export default {};", shortCircuit: true }
+    }
+    if (url.endsWith(".json")) {
+      return { format: "module", source: `export default ${readFileSync(fileURLToPath(url), "utf8")};`, shortCircuit: true }
+    }
+    if (url.endsWith(".ts") || url.endsWith(".tsx")) {
+      const raw = readFileSync(fileURLToPath(url), "utf8")
+      const { outputText } = ts.transpileModule(raw, {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
+        fileName: fileURLToPath(url),
+      })
+      return { format: "module", source: outputText, shortCircuit: true }
+    }
+    return nextLoad(url, context)
+  },
+})
+
+const { activeEnhancedModelKey, selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+
+describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-1740)", () => {
+  it("matches Rust format::model_key across prefixes, releases, primary checkpoints, and auxiliary slots", () => {
+    assert.equal(activeEnhancedModelKey(null, null), null)
+    assert.equal(activeEnhancedModelKey("", null), null)
+    assert.equal(activeEnhancedModelKey("_/minimax-h3-image/generate@0.29.0", null), "minimax-h3-image/generate")
+    assert.equal(activeEnhancedModelKey("local/qwen-image-2/image", null), "qwen-image-2/image")
+    assert.equal(
+      activeEnhancedModelKey("qwen-image-2/image", {
+        vae: { ref: "org/custom-vae@0.1.0" },
+        model: { ref: "org/qwen-custom@0.2.0" },
+      }),
+      "qwen-image-2/image@org/qwen-custom",
+    )
+    assert.equal(
+      activeEnhancedModelKey("qwen-image-2/image", {
+        vae: { ref: "org/custom-vae@0.1.0" },
+        lora: { ref: "org/style-lora@0.1.0" },
+      }),
+      "qwen-image-2/image",
+    )
+    assert.equal(
+      activeEnhancedModelKey("flux.3-klein/image", "org/klein-base@0.5.0"),
+      "flux.3-klein/image@org/klein-base",
+    )
+  })
+
+  it("never leaks another model's enhanced prompt when switching tools or checkpoints", () => {
+    const enhancedMap = {
+      "minimax-h3-image/generate": {
+        prompt: "<Picture 1> shows the base scene. The woman in <Picture 2> is <Subject 1>.",
+        active: true,
+        basis: "basis-1",
+        rewriter: "qwen4",
+        rewriter_label: "Qwen-4",
+      },
+      "qwen-image-2/image": {
+        prompt: "Edit <image1> to place <image2> in a lantern-lit courtyard.",
+        active: true,
+        basis: "basis-2",
+        rewriter: "qwen4",
+        rewriter_label: "Qwen-4",
+      },
+      "flux.3-klein/image": {
+        prompt: "Inactive entry that must never be returned.",
+        active: false,
+        basis: "basis-3",
+        rewriter: "qwen4",
+      },
+    }
+
+    // Switched optimistically from minimax-h3-image to qwen-image-2 while basis is still basis-1:
+    // MUST NOT return minimax-h3-image's entry even though its basis matches basis-1!
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-1", "qwen4"),
+      undefined,
+    )
+    // Switched to a model with no enhanced entry yet while basis is still basis-1:
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "p-h3-image/generate", "basis-1", "qwen4"),
+      undefined,
+    )
+    // Matching model key + basis + rewriter returns ONLY that model's entry:
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-2", "qwen4")?.prompt,
+      "Edit <image1> to place <image2> in a lantern-lit courtyard.",
+    )
+    // Checkpoint override isolates from bare tool key:
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image@org/custom", "basis-2", "qwen4"),
+      undefined,
+    )
+    // Explicitly inactive entry, mismatched rewriter, or off mode return undefined:
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "flux.3-klein/image", "basis-3", "qwen4"),
+      undefined,
+    )
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-2", "official"),
+      undefined,
+    )
+    assert.equal(
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-2", "off"),
+      undefined,
+    )
+    // Legacy `_/`-prefixed map key still resolves for the matching model only:
+    const prefixed = {
+      "_/qwen-image-2/image": enhancedMap["qwen-image-2/image"],
+    }
+    assert.equal(
+      selectActiveEnhancedEntry(prefixed, "qwen-image-2/image", "basis-2", "qwen4")?.prompt,
+      "Edit <image1> to place <image2> in a lantern-lit courtyard.",
+    )
+  })
+})
