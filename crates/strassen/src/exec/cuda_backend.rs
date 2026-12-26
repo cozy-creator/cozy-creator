@@ -227,7 +227,7 @@ enum LoadedWeightBytes {
         spans: Vec<WeightSpan>,
         total_len: usize,
         /// Merged on the GPU once the spans are there.
-        adapters: Option<Box<WeightAdapters>>,
+        adapters: Option<Arc<WeightAdapters>>,
     },
 }
 #[cfg(feature = "cuda")]
@@ -324,14 +324,14 @@ impl LoadedWeightBytes {
         Some((bf16_bytes, zc_exact))
     }
 
-    /// Queues the weight for `dst[off..]`, within the ring's `load`. One with adapters is also
-    /// started, and merged on the same stream behind its copies. `merge_work` as in
-    /// [`WeightAdapters::merge_on_gpu`].
+    /// Queues the weight for `dst[off..]`, within the ring's `load`. One with adapters is merged on
+    /// the same stream behind its copies. `merge_work` as in [`WeightAdapters::merge_on_gpu`]: the
+    /// same for all of a load's weights.
     fn queue(
         &self,
-        cuda: &CudaEngineInner,
+        cuda: &Arc<CudaEngineInner>,
         dma_ring: &mut PinnedDmaRing,
-        merge_work: Option<&MergeWork>,
+        merge_work: &mut Option<Arc<MergeWork>>,
         dst: &Arc<DeviceBuf>,
         dst_offset: usize,
     ) -> Result<(), ExecError> {
@@ -356,7 +356,6 @@ impl LoadedWeightBytes {
                     off += span.len();
                 }
                 if let Some(adapters) = adapters {
-                    dma_ring.start_queued()?;
                     adapters.merge_on_gpu(cuda, dma_ring, merge_work, dst, dst_offset)?;
                 }
                 Ok(())
@@ -398,7 +397,7 @@ fn load_weight_for_dma_ref(
             LoadedWeightBytes::Spans {
                 total_len,
                 spans,
-                adapters: adapters.map(Box::new),
+                adapters: adapters.map(Arc::new),
             }
         } else if adapters.is_some() {
             return Err(ExecError::Unsupported {
@@ -423,18 +422,18 @@ fn load_weight_for_dma_ref(
 }
 
 /// Merges the adapted weights that `plan` streams every step and keeps the results in RAM, as far
-/// as they fit. Returns GPU memory for merging the others in their streaming slot: `work` from the
-/// last call if it is large enough.
+/// as they fit. Returns those copies, and GPU memory for merging the others in their streaming slot:
+/// `work` from the last call if it is large enough.
 #[cfg(feature = "cuda")]
 fn keep_merged_copies(
     plan: &CompiledPlan,
     host_weights: &BTreeMap<(String, String), Vec<u8>>,
     source: &dyn WeightByteSource,
-    cuda: &CudaEngineInner,
+    cuda: &Arc<CudaEngineInner>,
     dma_ring: &mut PinnedDmaRing,
-    work: Option<MergeWork>,
+    work: Option<Arc<MergeWork>>,
     signs: &Signs,
-) -> Result<Option<MergeWork>, ExecError> {
+) -> Result<(Vec<Arc<Vec<u8>>>, Option<Arc<MergeWork>>), ExecError> {
     // Holding this plan's copies keeps the cache from dropping one to store another.
     let mut held = Vec::new();
     let mut missing = Vec::new();
@@ -456,19 +455,23 @@ fn keep_merged_copies(
         }
     }
     let Some((_, first)) = missing.first() else {
-        return Ok(None);
+        return Ok((held, None));
     };
     let cache = Arc::clone(first.cache());
+    // One memory serves all these merges, so the one that needs the most comes first.
+    missing.sort_by_cached_key(|(_, a)| std::cmp::Reverse(a.work_size(cuda).0));
     let mut room = cache.room_for_plan(missing.iter().map(|(_, a)| a.bytes()).sum());
     let largest = missing.iter().map(|(_, a)| a.bytes()).max().unwrap_or(0);
     let mut readbacks: Vec<ReadBack> = Vec::new();
     let mut staging: Option<Arc<DeviceBuf>> = None;
+    let mut merge_work = None;
     let mut copies = Vec::with_capacity(missing.len());
     std::thread::scope(|scope| {
         let mut copying = VecDeque::new();
         for (w, adapters) in &missing {
             let bytes = adapters.bytes();
-            if bytes > room || !cache.admits(bytes) {
+            let on_their_way: usize = copying.iter().map(|(a, _): &(&WeightAdapters, _)| a.bytes()).sum();
+            if bytes > room || !cache.admits(bytes + on_their_way) {
                 copies.push((adapters, None));
                 continue;
             }
@@ -482,7 +485,7 @@ fn keep_merged_copies(
                 }
             };
             let loaded = load_weight_for_dma_ref(host_weights, Some(source), w)?;
-            dma_ring.load(|ring| loaded.queue(cuda, ring, None, staging, 0))?;
+            dma_ring.load(|ring| loaded.queue(cuda, ring, &mut merge_work, staging, 0))?;
             signs.give();
             if readbacks.is_empty()
                 && let Some((earlier, copy)) = copying.pop_front()
@@ -507,24 +510,29 @@ fn keep_merged_copies(
         }
         Ok::<_, ExecError>(())
     })?;
-    let unkept: Vec<_> = copies.iter().filter(|(_, copy)| copy.is_none()).collect();
-    unkept
-        .iter()
-        .map(|(adapters, _)| adapters.work_size())
-        .reduce(|(most, any), (size, dense)| (most.max(size), any || dense))
-        .map(|(bytes, dense)| match work {
-            Some(work) if work.holds(bytes, dense) => Ok(work),
-            _ => {
-                tracing::info!(
-                    weights = unkept.len(),
-                    mib = unkept.iter().map(|(a, _)| a.bytes()).sum::<usize>() >> 20,
-                    "too little RAM to keep these LoRA weights merged: they are merged at every step"
-                );
-                MergeWork::alloc(cuda, bytes, dense)
-            }
-        })
-        .transpose()
-        .map_err(|e| missing[0].1.explain(e))
+    drop(merge_work);
+    let unkept: Vec<_> = (copies.iter().filter(|(_, copy)| copy.is_none())).map(|(a, _)| *a).collect();
+    held.extend(copies.into_iter().filter_map(|(_, copy)| copy));
+    if unkept.is_empty() {
+        return Ok((held, None));
+    }
+    if work.is_none() {
+        tracing::info!(
+            weights = unkept.len(),
+            mib = unkept.iter().map(|a| a.bytes()).sum::<usize>() >> 20,
+            "too little RAM to keep these LoRA weights merged: they are merged at every step"
+        );
+    }
+    let was_least = work.as_ref().is_some_and(|work| work.is_least());
+    // The card may have more room by now.
+    if let Some(work) = work.filter(|work| !work.is_least() && unkept.iter().all(|a| a.can_use(cuda, work))) {
+        return Ok((held, Some(work)));
+    }
+    let work = MergeWork::alloc_for(cuda, &unkept).map_err(|e| missing[0].1.explain(e))?;
+    if !was_least {
+        work.say_if_least();
+    }
+    Ok((held, Some(Arc::new(work))))
 }
 
 #[cfg(feature = "cuda")]
@@ -1167,8 +1175,10 @@ struct CudaExecState {
     // Experts of layers that are getting another number of slots.
     experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
+    /// The merged copies in RAM that the running plan streams. While they're held here, nothing drops them.
+    merged_copies: Vec<Arc<Vec<u8>>>,
     /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
-    merge_work: Option<MergeWork>,
+    merge_work: Option<Arc<MergeWork>>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
     graph_ns: usize,
@@ -1262,7 +1272,7 @@ impl CudaExecState {
         for (buf, _) in self.prepared_outputs.values() {
             bytes = bytes.saturating_add(buf.bytes());
         }
-        bytes.saturating_add(self.merge_work.as_ref().map_or(0, MergeWork::bytes))
+        bytes.saturating_add(self.merge_work.as_ref().map_or(0, |work| work.bytes()))
     }
 
     // Graphs and stream dependencies must already be retired. These sizes only
@@ -1312,6 +1322,7 @@ impl CudaExecState {
             expert_run: RunMark::default(),
             experts_in_ram: BTreeMap::new(),
             staged: BTreeMap::new(),
+            merged_copies: Vec::new(),
             merge_work: None,
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
@@ -2440,7 +2451,7 @@ impl LiveExecBackend {
         let loaded =
             load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), weight)?;
         let staging = merge_staging(cuda, loaded.len())?;
-        ring.load(|ring| loaded.queue(cuda, ring, None, &staging, 0))?;
+        ring.load(|ring| loaded.queue(cuda, ring, &mut None, &staging, 0))?;
         read_back(&staging, loaded.len(), cuda.copy_stream())
     }
 
@@ -6621,39 +6632,30 @@ impl LiveExecBackend {
                 .cast_dtype(dst_f32_ptr, scratch_ptr, n as i64, 0, dst_code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         } else {
-            dispatch_cuda_linear(
-                cuda,
-                sib_plan.dtype,
-                x_ptr,
-                base_w_ptr,
-                None,
-                scratch_ptr,
-                1,
-                sib_plan.total_out,
-                sib_plan.in_features,
-                stream,
-            )
-            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-            if keep_f32 {
-                let dst_f32_ptr = state
-                    .f32_decode_scratch
-                    .as_ref()
-                    .ok_or_else(|| ExecError::Backend {
+            let shape = [1, sib_plan.total_out, sib_plan.in_features];
+            let kept_f32 = match (keep_f32, state.f32_decode_scratch.as_ref()) {
+                (false, _) => None,
+                (true, Some(scratch)) => Some(scratch.lin_ptr()),
+                (true, None) => {
+                    return Err(ExecError::Backend {
                         context: node.name.clone(),
-                        detail: "fused BF16 sibling linear keep_f32 missing f32_decode_scratch"
-                            .to_owned(),
-                    })?
-                    .lin_ptr();
-                let src_code = dtype_to_cast_code(sib_plan.dtype)?;
+                        detail: "fused BF16 sibling linear keep_f32 missing f32_decode_scratch".to_owned(),
+                    });
+                }
+            };
+            if let Some(out) = kept_f32
+                && try_matvec(cuda, x_ptr, (base_w_ptr, sib_plan.dtype), (out, DType::F32), shape, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?
+            {
+                return Ok(());
+            }
+            let [rows, n, k] = shape;
+            dispatch_cuda_linear(cuda, sib_plan.dtype, x_ptr, base_w_ptr, None, scratch_ptr, rows, n, k, stream)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            if let Some(out) = kept_f32 {
+                let from = dtype_to_cast_code(sib_plan.dtype)?;
                 cuda.ops()
-                    .cast_dtype(
-                        scratch_ptr,
-                        dst_f32_ptr,
-                        sib_plan.total_out as i64,
-                        src_code,
-                        0,
-                        stream,
-                    )
+                    .cast_dtype(scratch_ptr, out, n as i64, from, 0, stream)
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 return Ok(());
             }
@@ -9525,7 +9527,7 @@ impl ExecBackend for LiveExecBackend {
             staged.offsets.clear();
             let (mut cursor, mut total_bytes) = (0usize, 0u64);
             let h2d_t0 = Instant::now();
-            let merge_work = state.merge_work.as_ref();
+            let merge_work = &mut state.merge_work;
             let loaded = dma_ring.load(|dma_ring| {
                 for w in weights {
                     let payload = load_weight_for_dma_ref(
@@ -9810,7 +9812,7 @@ impl ExecBackend for LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("terminal_join", 0, e))?;
-            let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
                 context: "terminal_join".to_owned(),
                 detail: "CUDA state not initialized".to_owned(),
             })?;
@@ -9822,6 +9824,7 @@ impl ExecBackend for LiveExecBackend {
             }
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("terminal_join_sync", 0, e))?;
+            state.merged_copies.clear();
             self.cost_tracker.finish_run(None);
             return Ok(());
         }
@@ -10669,6 +10672,7 @@ impl LiveExecBackend {
                     state.prepared_exec_generation.wrapping_add(1).max(1);
                 state.last_residency_mode = None;
                 state.events.clear();
+                state.merged_copies.clear();
                 state.trim_scratch(target);
                 state.alloc_witness = None;
                 state.cached_quant_act = None;
@@ -12742,14 +12746,15 @@ impl LiveExecBackend {
             PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
         });
         let merge_work = state.merge_work.take();
+        state.merged_copies.clear();
         if let Some(src) = weight_source {
             // Merges that need the most memory go first, while the card still has room.
             missing_keys.sort_by_cached_key(|(key, _)| {
                 let adapters = src.adapters_for_ref(&required_pinned[key]);
-                std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size().0))
+                std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size(cuda).0))
             });
             match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work, self.engine.signs()) {
-                Ok(work) => state.merge_work = work,
+                Ok((copies, work)) => (state.merged_copies, state.merge_work) = (copies, work),
                 Err(e) => {
                     state.dma_ring = Some(dma_ring);
                     return Err(e);
@@ -12764,6 +12769,7 @@ impl LiveExecBackend {
         let upload_t0 = Instant::now();
         let signs = self.engine.signs();
         let mut loaded: Vec<(WeightKey, (PinnedWeightBuf, u64))> = Vec::new();
+        let mut merge_work = None;
         let queue_slabs = |dma_ring: &mut PinnedDmaRing| -> Result<(), ExecError> {
             for (members, is_ggml) in &slab_groups {
                 super::cancel::check()?;
@@ -12778,7 +12784,7 @@ impl LiveExecBackend {
                     detail: format!("slab size {total_data_u64} exceeds usize"),
                 })?;
                 let alloc_len = total_data.saturating_add(extra_tail).max(256);
-                let slab = weight_buf(alloc_len, "prepare_cuda_pinned_slab")?;
+                let slab = dma_ring.making_room(&mut merge_work, || weight_buf(alloc_len, "prepare_cuda_pinned_slab"))?;
                 stats.total_device_allocations = stats.total_device_allocations.saturating_add(1);
                 let mut off = 0usize;
                 let mut offsets = Vec::with_capacity(members.len());
@@ -12794,7 +12800,7 @@ impl LiveExecBackend {
                             actual: len,
                         });
                     }
-                    loaded.queue(cuda, dma_ring, None, &slab, off)?;
+                    loaded.queue(cuda, dma_ring, &mut merge_work, &slab, off)?;
                     signs.give();
                     uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
                     offsets.push((key.clone(), off as u64, *expected_bytes));
@@ -12847,7 +12853,7 @@ impl LiveExecBackend {
                             0
                         };
                         let alloc_len = data.len().saturating_add(extra_tail).max(256);
-                        let buf = weight_buf(alloc_len, "prepare_cuda_pinned")?;
+                        let buf = dma_ring.making_room(&mut merge_work, || weight_buf(alloc_len, "prepare_cuda_pinned"))?;
                         stats.total_device_allocations =
                             stats.total_device_allocations.saturating_add(1);
                         let mut bf16_norm = None;
@@ -12856,7 +12862,7 @@ impl LiveExecBackend {
                         let mut f32_conv = None;
                         let mut gdn_a_log = None;
                         if !data.is_empty() {
-                            data.queue(cuda, dma_ring, None, &buf, 0)?;
+                            data.queue(cuda, dma_ring, &mut merge_work, &buf, 0)?;
                             signs.give();
                             // Pin a lossless BF16 mirror of small F32 RMSNorm weights when EVERY
                             // element is bit-exact BF16 either directly (`raw_exact`, e.g. Qwen3
@@ -13046,6 +13052,7 @@ impl LiveExecBackend {
             loaded.clear();
         }
         let mut done = copied.flatten();
+        drop(merge_work);
         let uploaded_elapsed = upload_t0.elapsed();
         let uploaded_kind = stats.record_dma_outcome(dma_ring.take_outcome());
         if done.is_ok() {
@@ -21238,33 +21245,25 @@ fn launch_cuda_moe_packed_ggml(
     }
     let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
     let rw_dt = weight_dtype(router_weight)?;
-    let rw_f32 = if rw_dt == DType::F32 {
-        rw_ptr
-    } else {
-        cuda.ops()
-            .cast_dtype(
-                rw_ptr,
-                rw_f32,
-                (experts * in_features) as i64,
-                dtype_to_cast_code(rw_dt)?,
-                0,
-                stream,
-            )
+    let router_x = if rw_dt == DType::F32 { x_f32 } else { x_ptr };
+    let shape = [tokens, experts, in_features];
+    let launched = (rw_dt == DType::F32 || rw_dt == in_dtype)
+        && try_matvec(cuda, router_x, (rw_ptr, rw_dt), (logits_f32, DType::F32), shape, stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
-        rw_f32
-    };
-    cuda.cublas()
-        .linear_f32(
-            x_f32,
-            rw_f32,
-            logits_f32,
-            tokens,
-            experts,
-            in_features,
-            cuda.cublas_workspace(),
-            stream,
-        )
-        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    if !launched {
+        let rw_f32 = if rw_dt == DType::F32 {
+            rw_ptr
+        } else {
+            let numel = (experts * in_features) as i64;
+            cuda.ops()
+                .cast_dtype(rw_ptr, rw_f32, numel, dtype_to_cast_code(rw_dt)?, 0, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            rw_f32
+        };
+        cuda.cublas()
+            .linear_f32(x_f32, rw_f32, logits_f32, tokens, experts, in_features, cuda.cublas_workspace(), stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
     if let Some(rb) = router_bias {
         let rb_ptr = resolve_cuda_weight_ptr(state, rb, weight_slot)?;
         let rb_dt = weight_dtype(rb)?;
@@ -23137,6 +23136,55 @@ fn dispatch_cuda_quant_linear(
     }
 }
 
+/// Whether ggml's matrix-vector kernel is the faster one for `rows` rows of `[rows, k] @ [n, k]^T`. cuBLASLt gives so
+/// small a product to a handful of blocks. Measured on an RTX 4090 and an RTX 5090 (cr-521).
+#[cfg(feature = "cuda")]
+fn matvec_is_faster(weight: DType, out: DType, rows: usize, n: usize, k: usize) -> bool {
+    let few = rows <= 3 || (rows <= 7 && n * k <= 1 << 18);
+    k >= 1024
+        && k % 2 == 0
+        && match (weight, out) {
+            (DType::F32, DType::F32) => (2..=8).contains(&rows) && n <= 256 && rows * k <= 1 << 14,
+            (DType::Bf16, DType::F32) => n <= 512 && few,
+            // The result's cast is a second launch.
+            (DType::Bf16, DType::Bf16) => (rows == 1 && n == 1) || (rows >= 2 && few && (16..=256).contains(&n)),
+            _ => false,
+        }
+}
+
+/// `out = x @ w^T` by that kernel, or `false` where cuBLASLt is to do it. `x` has the weight's dtype.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn try_matvec(
+    cuda: &CudaEngineInner,
+    x: CuDevicePtr,
+    (w, w_dtype): (CuDevicePtr, DType),
+    (out, out_dtype): (CuDevicePtr, DType),
+    [rows, n, k]: [usize; 3],
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<bool, Error> {
+    let ops = cuda.ops();
+    let scratch = cuda.cublas_workspace();
+    let casts = out_dtype != DType::F32;
+    if !matvec_is_faster(w_dtype, out_dtype, rows, n, k)
+        || !ops.has_ggml()
+        || x % 8 != 0
+        || w % 8 != 0
+        || (casts && scratch.bytes() < rows * n * 4)
+    {
+        return Ok(false);
+    }
+    let ty = GgmlType::from_dtype(w_dtype)
+        .ok_or_else(|| Error::Unsupported(format!("dense product with a {w_dtype} matrix")))?
+        .as_raw();
+    let product = if casts { scratch.ptr() } else { out };
+    ops.ggml_mul_mat_vec_f((w, ty), (x, ty), product, k as i32, n as i32, rows as i32, stream)?;
+    if casts {
+        ops.cast_dtype(product, out, (rows * n) as i64, 0, dtype_to_cast_code(out_dtype).map_err(|e| Error::Unsupported(e.to_string()))?, stream)?;
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_cuda_linear(
@@ -23151,6 +23199,11 @@ fn dispatch_cuda_linear(
     in_features: usize,
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
+    if b_ptr.is_none()
+        && try_matvec(cuda, x_ptr, (w_ptr, dtype), (out_ptr, dtype), [rows, out_features, in_features], stream)?
+    {
+        return Ok(());
+    }
     let ws = cuda.cublas_workspace();
     match dtype {
         DType::Bf16 => {
@@ -31312,6 +31365,74 @@ mod cr444_runtime_safety_tests {
             );
         }
         eprintln!("[pass] dense Q8_0 SwiGLU widths 1..=8 + 9/16 verified on live CUDA");
+    }
+
+    /// Against the product in F64, for all rows `matvec_is_faster` takes, captured and replayed.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn dense_products_of_few_rows_are_right_to_a_rounding() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] dense_products_of_few_rows_are_right_to_a_rounding: no CUDA GPU");
+            return;
+        };
+        const K: usize = 1024;
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: Some(512 * 1024 * 1024),
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let value = |i: usize, seed: usize| (((i * 7919 + seed * 104_729) % 4001) as f32 - 2000.0) / 1000.0;
+        for (dtype, encoding) in [(DType::F32, WeightEncoding::F32), (DType::Bf16, WeightEncoding::Bf16)] {
+            let held = |v: f32| if dtype == DType::F32 { v } else { bf16_bits_to_f32(f32_to_bf16_bits(v)) };
+            let bytes = |v: &[f32]| -> Vec<u8> {
+                if dtype == DType::F32 {
+                    v.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    v.iter().flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes()).collect()
+                }
+            };
+            for n in [16, 64, 256] {
+                assert!(matvec_is_faster(dtype, dtype, 3, n, K));
+                let w: Vec<f32> = (0..n * K).map(|i| held(value(i, 1))).collect();
+                let store = Arc::new(CheckpointWeightStore::new());
+                store.insert_bytes("model", "few.weight", vec![n, K], encoding, bytes(&w)).unwrap();
+                let config = LiveBackendConfig { enable_cuda_graphs: true, ..LiveBackendConfig::default() };
+                let mut be = LiveExecBackend::with_config(Arc::clone(&engine), config);
+                be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                for rows in (1..=9).filter(|rows| matvec_is_faster(dtype, dtype, *rows, n, K)) {
+                    let desc = TensorDesc::contiguous(vec![rows, K], dtype);
+                    let graph =
+                        Net::record(&[("x", desc)], store.as_ref(), |net, xs| net.linear("few", xs[0], n)).unwrap();
+                    let plan = compile_plan_for(&graph, &be, &budget).unwrap().plans.remove(0);
+                    for step in 0..4 {
+                        let x: Vec<f32> = (0..rows * K).map(|i| held(value(i, 2 + step))).collect();
+                        let inputs = BTreeMap::from([(graph.inputs[0], bytes(&x))]);
+                        let out = be.execute_plan_with_graph_capture(&graph, &plan, &inputs).unwrap();
+                        let got = &out.outputs[&graph.outputs[0]];
+                        assert_eq!(got.len(), rows * n * dtype.byte_size());
+                        for (i, got) in got.chunks_exact(dtype.byte_size()).enumerate() {
+                            let got = match *got {
+                                [a, b] => bf16_bits_to_f32(u16::from_le_bytes([a, b])),
+                                [a, b, c, d] => f32::from_le_bytes([a, b, c, d]),
+                                _ => unreachable!(),
+                            };
+                            let (x, w) = (&x[i / n * K..][..K], &w[i % n * K..][..K]);
+                            let terms = || x.iter().zip(w).map(|(x, w)| f64::from(*x) * f64::from(*w));
+                            let (want, size) = (terms().sum::<f64>(), terms().map(f64::abs).sum::<f64>());
+                            let rounding = if dtype == DType::F32 { 0.0 } else { want.abs() / 256.0 };
+                            assert!(
+                                (f64::from(got) - want).abs() <= rounding + size * 1e-6,
+                                "{dtype:?}, {rows} rows of {n}, step {step}, value {i}: {got}, not {want}"
+                            );
+                        }
+                    }
+                }
+                assert!(be.stats().cuda_graph_replays > 0);
+            }
+        }
     }
 
     /// `cr-454` Blocker #1 regression guard: a Qwen3.5-style Q8_0 block (zero-center RMSNorm ->

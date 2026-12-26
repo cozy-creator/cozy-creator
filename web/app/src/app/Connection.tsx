@@ -2,6 +2,7 @@ import { QueryClient } from "@tanstack/react-query"
 import { createContext, useContext } from "react"
 import { Client } from "../api/client"
 import { EventStream } from "../api/events"
+import { forgetPictures } from "../api/kept"
 import { Outbox } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
 import { applyRunsToLists, hearing, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
@@ -643,6 +644,7 @@ export function isPrivateProjectQuery(id: string, queryKey: readonly unknown[]):
 export async function connect(): Promise<Boot> {
   const attempt = signal(0)
   const signedOut = signal(false)
+  signedOut.subscribe(() => forgetPictures())
   const client = new Client(sameOrigin(), { signedOut: () => signedOut.set(true), attempt: (n: number) => attempt.set(n) })
   let status: CalciferStatus
   try {
@@ -684,6 +686,7 @@ export async function connect(): Promise<Boot> {
     canvases.delete(id)
     forgetProjectView(id)
     revokeProjectMedia(id)
+    forgetPictures(id)
     clearSteady(id)
     // Its protection status and its address stay: they are what the locked page shows. Dropped, they are asked again, and the lock
     // they answer retires the project again, and again (a locked project opened from the list reloaded for ever, Paul 11-16).
@@ -699,8 +702,10 @@ export async function connect(): Promise<Boot> {
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {
     if (id) protectProjectView(id, true)
     if (state === "unlocked") { outbox.allowProject(id); return }
-    if (id) retireProject(id)
-    else privateViewEpoch.set(privateViewEpoch.get() + 1)
+    if (id) return retireProject(id)
+    // The connection was gone, and nothing is known of any project since: their pictures are asked for again.
+    forgetPictures()
+    privateViewEpoch.set(privateViewEpoch.get() + 1)
   }, true)
   // Before a lock, a storage change or a stop closes a project, Calcifer asks for what its pages typed of it: this tab writes its own now
   // and, once each is answered, says so. One that can't be written says why in its box; the project closes all the same.

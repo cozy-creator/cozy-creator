@@ -6,8 +6,8 @@
 //! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project, its vault's configuration on the disk.
 //! 4. `cozy status --json` and `cozy vault status --json` confirm unlocked encrypted vault.
 //! 5. Applies a plaintext canary text node into the encrypted project.
-//! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext on disk. Open or locked, this computer's
-//!    index has only its folder.
+//! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext: neither in the project's folder, open or
+//!    locked, nor where the view was. Open or locked, this computer's index has only its folder.
 //! 7. Wrong passphrase fails with `vault_unlock_failed`.
 //! 8. Unlock via passphrase restores readable access.
 //! 9. Lock + unlock via `cozy1...` recovery secret restores readable access.
@@ -15,11 +15,12 @@
 //! 11. `cozy open --json` returns a live HTTP 200 `/p/<code>` URL.
 //! 12. A run that needs no GPU (`echo.wat`): locked right after it, nothing it said is on disk, and it reads the same once unlocked.
 //! 13. Locked with a run still going: the lock ends the run, and the project runs again.
+//! 14. The power goes in the middle of its last save: the project opens with every save before it, and says what happened (Linux).
 use serde_json::{Value, json};
 
 use crate::harness::{
     CozyRunner, HarnessConfig, JourneyError, ScratchProject, http_client, parse_last_json, random_hex,
-    refusal_code, scan_dir_for_plaintext,
+    refusal_code, scan_dir_for_plaintext, scan_ended_view,
 };
 
 const ECHO_TOML: &str = r#"[package]
@@ -81,6 +82,90 @@ fn config_on_disk(project: &std::path::Path) -> Result<Option<bool>, JourneyErro
         )));
     }
     Ok(asked.status.success().then_some(true))
+}
+
+/// Where the log of the open database in `view` ends, by the index that SQLite keeps beside it.
+fn log_end(view: &std::path::Path) -> Result<u64, JourneyError> {
+    let index = std::fs::read(view.join("project.db-shm"))?;
+    let pages = index.get(16..20).ok_or_else(|| JourneyError::Assertion("the log has no index".into()))?;
+    Ok(32 + u64::from(u32::from_ne_bytes(pages.try_into().expect("four bytes"))) * 4120)
+}
+
+/// Shows the project `id` as a page does, so that it stays open as long as the answer is there. Its last close empties its log.
+async fn as_a_page(runner: &CozyRunner, id: &str) -> Result<reqwest::Response, JourneyError> {
+    let failed = |e: reqwest::Error| JourneyError::Assertion(format!("a page's stream failed: {e}"));
+    let dirs = match &runner.env().isolated_root {
+        Some(home) => vec![home.join(".cozy/run")],
+        None => [("XDG_RUNTIME_DIR", "cozy"), ("HOME", ".cozy/run")]
+            .into_iter()
+            .filter_map(|(key, below)| Some(std::path::PathBuf::from(std::env::var_os(key)?).join(below)))
+            .collect(),
+    };
+    let record = dirs.iter().find_map(|dir| std::fs::read(dir.join("calcifer.lock.holder")).ok());
+    let holder: Value = serde_json::from_slice(&record.ok_or_else(|| JourneyError::Assertion("no Calcifer says where it listens".into()))?)?;
+    let (address, token) = (holder["address"].as_str().unwrap_or_default(), holder["token"].as_str().unwrap_or_default());
+    let client = http_client()?;
+    let events = format!("http://{address}/v1/events");
+    let mut page = client.get(&events).bearer_auth(token).header("Accept", "text/event-stream").send().await.map_err(failed)?;
+    let mut said = String::new();
+    let stream = loop {
+        if let Some((_, rest)) = said.split_once("\"stream\":\"")
+            && let Some((stream, _)) = rest.split_once('"')
+        {
+            break stream.to_owned();
+        }
+        let some = page.chunk().await.map_err(failed)?;
+        said += &String::from_utf8_lossy(&some.ok_or_else(|| JourneyError::Assertion(format!("a page's stream ended: {said}")))?);
+    };
+    let shown = client.put(format!("{events}/{stream}")).bearer_auth(token).json(&json!({"projects": [id], "machines": false, "gpus": false}));
+    let held: Value = shown.send().await.map_err(failed)?.json().await.map_err(failed)?;
+    if held["held"][0] != id {
+        return Err(JourneyError::Assertion(format!("the page doesn't hold the project open: {held}")));
+    }
+    Ok(page)
+}
+
+/// Copies the open project's folder to `copy` as it is on the disk now, and damages one block of its last save: a power loss leaves it so.
+fn as_a_power_loss_leaves_it(scratch: &ScratchProject, view: &std::path::Path, copy: &std::path::Path) -> Result<(), JourneyError> {
+    // The kernel answers from memory for a second how large a mounted file is, and from when.
+    let log = || std::fs::metadata(view.join("project.db-wal")).and_then(|log| Ok((log.len(), log.modified()?)));
+    let mut shown = log()?;
+    loop {
+        let before = shown;
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        shown = log()?;
+        if shown == before {
+            break;
+        }
+    }
+    let (size, time) = shown;
+    let end = log_end(view)?;
+    let copied = std::process::Command::new("cp").arg("-a").args([scratch.path.as_path(), copy]).status()?;
+    if !copied.success() || log()? != shown {
+        return Err(JourneyError::Assertion("the open project's folder wasn't copied as it was".into()));
+    }
+    // 16 bytes, then each block of 4 KiB with 28 more. Its name is encrypted too, its time isn't.
+    let stored = 16 + size / 4096 * 4124 + if size.is_multiple_of(4096) { 0 } else { size % 4096 + 28 };
+    let (mut dirs, mut logs) = (vec![copy.join("project.vault.data")], vec![]);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let (path, about) = entry.and_then(|entry| Ok((entry.path(), entry.metadata()?)))?;
+            if about.is_dir() {
+                dirs.push(path);
+            } else if about.len() == stored && about.modified()? == time {
+                logs.push(path);
+            }
+        }
+    }
+    let [stored] = &logs[..] else {
+        return Err(JourneyError::Assertion(format!("{} files may be the encrypted log", logs.len())));
+    };
+    let mut bytes = std::fs::read(stored)?;
+    let block = (end - 2 * 4120 - 2060) / 4096;
+    let at = (16 + block * 4124 + 100) as usize;
+    bytes[at..at + 64].iter_mut().for_each(|byte| *byte ^= 0xff);
+    std::fs::write(stored, bytes)?;
+    Ok(())
 }
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
@@ -190,6 +275,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         )));
     }
 
+    let view_of = |status: &Value| status["view"].as_str().map(std::path::PathBuf::from).ok_or_else(|| JourneyError::Assertion(format!("no view: {status}")));
+    let view = view_of(&vault_unlocked)?;
+
     // 5. Write a real plaintext canary text node into the encrypted project.
     let canary_yaml = format!("secret_note:\n  kind: text\n  text: \"{canary}\"\n");
     runner.run_ok_stdin(
@@ -200,6 +288,13 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     )?;
 
     only_its_folder_in_the_index(runner, &scratch.path, &[id, &code], "open")?;
+    if scan_dir_for_plaintext(&view, canary.as_bytes())?.is_empty() {
+        return Err(JourneyError::Assertion("the canary isn't found in the open view: the search proves nothing".into()));
+    }
+    let readable = scan_dir_for_plaintext(&scratch.path, canary.as_bytes())?;
+    if !readable.is_empty() {
+        return Err(JourneyError::Assertion(format!("an open project can be read in its own folder: {readable:?}")));
+    }
 
     // 6. Lock the project, confirm `project_locked` refusal, unmounted view, and ZERO plaintext on disk.
     runner.run_json("lock project", &["lock", "--json"], &scratch.path)?;
@@ -230,10 +325,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             locked_get.stdout, locked_get.stderr
         )));
     }
-    let leaked_files = scan_dir_for_plaintext(&scratch.path, canary.as_bytes())?;
+    let mut leaked_files = scan_dir_for_plaintext(&scratch.path, canary.as_bytes())?;
+    leaked_files.extend(scan_ended_view(&view, canary.as_bytes())?);
     if !leaked_files.is_empty() {
         return Err(JourneyError::Assertion(format!(
-            "plaintext canary leaked on disk inside locked encrypted project: {leaked_files:?}"
+            "plaintext canary leaked by the locked encrypted project: {leaked_files:?}"
         )));
     }
     only_its_folder_in_the_index(runner, &scratch.path, &[id, &code], "locked")?;
@@ -366,10 +462,12 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let unlock = |label: &str| runner.run_json(label, &["unlock", "--passphrase-file", &pass2.to_string_lossy(), "--json"], &scratch.path);
     let record = |label: &str, run: &str| runner.run_ok(label, &["run", "watch", run, "--once", "--json"], &scratch.path).map(|rec| rec.stdout);
     runner.run_json("run without a GPU", &["run", &echo, &input, "--json"], &scratch.path)?;
+    let view = view_of(&runner.run_json("the view of a run", &["vault", "status", "--json"], &scratch.path)?)?;
     runner.run_json("lock right after a run", &["lock", "--json"], &scratch.path)?;
-    let leaked = scan_dir_for_plaintext(&scratch.path, said.as_bytes())?;
+    let mut leaked = scan_dir_for_plaintext(&scratch.path, said.as_bytes())?;
+    leaked.extend(scan_ended_view(&view, said.as_bytes())?);
     if !leaked.is_empty() {
-        return Err(JourneyError::Assertion(format!("a run's text is on disk in the locked project: {leaked:?}")));
+        return Err(JourneyError::Assertion(format!("a run's text can be read of the locked project: {leaked:?}")));
     }
     unlock("unlock after a run")?;
     let first = record("the run, unlocked", "1")?;
@@ -396,6 +494,33 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     runner.run_json("run again", &["run", &echo, &input, "--json"], &scratch.path)?;
     if record("the first run, after both locks", "1")? != first {
         return Err(JourneyError::Assertion("the first run's record changed across a lock".into()));
+    }
+
+    // 14.
+    if cfg!(target_os = "linux") {
+        let vault = runner.run_json("where it's readable", &["vault", "status", "--json"], &scratch.path)?;
+        let view = vault["view"].as_str().ok_or_else(|| JourneyError::Assertion(format!("no view in {vault}")))?;
+        let page = as_a_page(runner, id).await?;
+        for name in ["first", "second", "third"] {
+            let node = format!("{name}:\n  kind: text\n  text: \"{}\"\n", "words ".repeat(900));
+            runner.run_ok_stdin("a save before the power goes", &["apply", "-f", "-", "--json"], &scratch.path, &node)?;
+        }
+        let (copy, away) = (scratch.support_dir.join("copy"), scratch.support_dir.join("away"));
+        as_a_power_loss_leaves_it(&scratch, std::path::Path::new(view), &copy)?;
+        drop(page);
+        runner.run_json("lock before the power loss", &["lock", "--json"], &scratch.path)?;
+        std::fs::rename(&scratch.path, away)?;
+        std::fs::rename(copy, &scratch.path)?;
+        unlock("unlock after a power loss")?;
+        let nodes = runner.run_json("get nodes after a power loss", &["get", "--all", "--json"], &scratch.path)?;
+        let there = |name: &str| nodes["nodes"].get(name).is_some();
+        if !["secret_note", "first", "second"].into_iter().all(there) {
+            return Err(JourneyError::Assertion(format!("a save before the last one is gone after a power loss: {nodes}")));
+        }
+        let status = runner.run_json("what it says after a power loss", &["status", "--json"], &scratch.path)?;
+        if !status["warnings"].to_string().contains("damaged the end of") {
+            return Err(JourneyError::Assertion(format!("nothing says that a save was damaged: {status}")));
+        }
     }
 
     scratch.mark_succeeded();

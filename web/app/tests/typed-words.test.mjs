@@ -260,6 +260,16 @@ it("keeps what was saved when news of another box comes that was told before", a
   assert.equal(prompt(), "p, and more")
 })
 
+it("says that what's typed is lost with a box that was deleted, and only then", async () => {
+  for (const [does, said] of [[() => {}, []], [({ type }) => type("prompt", "p, and more"), ["hero was deleted, and what you typed in it is lost"]], [async ({ type, settle }) => { type("prompt", "p, and more"); await settle() }, []]]) {
+    const hers = page(serving())
+    await does(hers)
+    const began = nextProjectOrder()
+    hers.store.applyState({ id: "p", name: "p", assets: [], queue: [], entities: [], heads: ["9"], began, wholeBegan: began })
+    assert.deepEqual(hers.notes, said)
+  }
+})
+
 it("keeps what's typed when the box can't be read after a refusal", async () => {
   const calcifer = serving(), { own, notes, hear, settle, type, typeRow, rows } = page(calcifer)
   own.unread = true

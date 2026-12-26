@@ -930,7 +930,7 @@ impl Runs {
             Ok(_) if ahead && crate::ahead::guess(self.service.engine.run_name(id).sent_as()) => {
                 priority::prepare(crate::ahead::place(self.service.engine.run_name(id).sent_as()), false, rank)
             }
-            Ok(record) if ahead => priority::ahead(record.root_seq(), rank),
+            Ok(record) if ahead => priority::ahead(crate::run_table::turn(record.root_seq()), rank),
             Ok(record) => next(record.root_seq()),
             Err(_) => priority::BEHIND,
         }
@@ -1041,24 +1041,27 @@ impl Runs {
                 Err(refusal) => answers.push(Some(Err(refusal))),
             }
         }
-        // A list's items are sent again after a restart (Calcifer re-sends its lists): their acceptance needn't outlive a crash, so it
-        // isn't synced. Synced, it waited ~1 s for the disk while the machine downloaded at full speed (cl-1123, 44087750572).
-        let synced = !drafts.iter().all(|(_, id, ..)| crate::ahead::hidden(id));
-        let accepting = (drafts.iter_mut())
+        // A list's items are in memory only.
+        let (items, mut runs): (Vec<_>, Vec<_>) = drafts.into_iter().partition(|(_, id, ..)| crate::ahead::hidden(id));
+        let accepting = (runs.iter_mut())
             .map(|(_, id, spec, invocation, references)| crate::journal::Accepting {
                 id,
                 digest: &spec.digest,
                 invocation: std::mem::take(&mut **invocation),
                 objects: references,
-                // Nor is it kept for a restart: its list is sent again, and the start forgets it (`Journal::forget_lists`).
-                spec: if crate::ahead::hidden(id) { &[] } else { spec.journaled.as_slice() },
+                spec: spec.journaled.as_slice(),
             })
-            .collect();
-        let accepted = self.service.engine.accept_runs(actor, accepting, synced)?;
+            .collect::<Vec<_>>();
+        let mut accepted = match accepting.is_empty() {
+            true => vec![],
+            false => self.service.engine.accept_runs(actor, accepting, true)?,
+        };
+        accepted.extend(items.iter().map(|(_, id, spec, invocation, _)| self.service.engine.accept_item(actor, id, &spec.digest, (**invocation).clone())));
+        runs.extend(items);
         drop(custody);
         // One whose preparation can't start holds up none of the others, and waits for its project's next opening.
         let mut failed = None;
-        for ((at, _, spec, ..), accepted) in drafts.into_iter().zip(accepted) {
+        for ((at, _, spec, ..), accepted) in runs.into_iter().zip(accepted) {
             answers[at] = Some(match accepted {
                 Ok((record, new)) => {
                     if new {
@@ -1646,6 +1649,7 @@ impl Runs {
         let stop = Some(&stoppable.stop);
         let destination = spec.weights_destination.trim_start_matches("model://");
         let publisher = &self.publisher;
+        let caller = self.service.engine.run_name(id);
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
         let hub_access = || {
             hub.as_ref().ok_or_else(|| {
@@ -1664,7 +1668,7 @@ impl Runs {
                 Some(file) => crate::published::ModelSource::Written { file, object: &choice.source },
                 None => crate::published::ModelSource::Named(&choice.source),
             };
-            let import = crate::activity::Import::new(&choice.source, self.service.engine.run_name(id).sent_as());
+            let import = crate::activity::Import::new(&choice.source, caller.sent_as());
             let made = publisher.make_source(source, choice, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 // Said before the model is downloaded, so that who reads it can still stop.
                 if let Some(warning) = stage.strip_prefix("warning: ") {
@@ -1699,13 +1703,13 @@ impl Runs {
             let sha256 = tensorfs::sha256::hex(&header.digest);
             let held = crate::storage::held(publisher.store(), &sha256)
                 .map_err(|_| refused("checkpoint_absent", format!("This machine doesn't have the model sha256:{sha256}. Run what made it on this machine, or choose a model from the Hub.")))?;
-            publisher.held_for(&self.service, hub_access().ok(), &held, self.order(id, spec, 0)).map_err(|(code, message)| refused(code, message))?;
+            publisher.held_for(&self.service, hub_access().ok(), &held, self.order(id, spec, 0), caller.sent_as()).map_err(|(code, message)| refused(code, message))?;
             let row = json!({"parameter": choice.parameter, "checkpoint": format!("sha256:{sha256}")});
             (held, None, row)
         } else if let Some(named) = if destination.is_empty() { None } else { self.held_named(id, choice, &mut own_store)? } {
             // A Hub commit held here is the request's to publish only as the Hub serves it to its account.
             let named = match named.tree.is_some() && !named.model.starts_with("local/") {
-                true => publisher.checkpoint(&self.service, hub_access()?, named, self.order(id, spec, 0)).map_err(|(code, message)| refused(code, message))?,
+                true => publisher.checkpoint(&self.service, hub_access()?, named, self.order(id, spec, 0), caller.sent_as()).map_err(|(code, message)| refused(code, message))?,
                 false => named,
             };
             let header = named.header().map_err(|(code, message)| refused(code, message))?.clone();
@@ -1810,7 +1814,8 @@ impl Runs {
     /// absent bytes for the slot's, cl-1104).
     fn record_reads(&self, id: &str, installation: Option<&Installation>, selected: &[(String, Vec<String>)]) {
         let Ok(record) = self.service.engine.get(id) else { return };
-        if record.invocation.local_private.is_some() {
+        let unwritten = record.submission.as_ref().is_some_and(|sent| self.service.engine.lists.unwritten(&sent.request_id));
+        if record.invocation.local_private.is_some() || unwritten {
             return;
         }
         let sent = crate::journal::function_key(&record.invocation.package, &record.invocation.entrypoint);
@@ -2384,7 +2389,7 @@ impl Runs {
         let caller = self.service.engine.run_name(id);
         match crate::ahead::guess(caller.sent_as()) {
             true => crate::origin::priority::prepare(crate::ahead::place(caller.sent_as()), true, rank),
-            false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| record.root_seq()), rank),
+            false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| crate::run_table::turn(record.root_seq())), rank),
         }
     }
 
@@ -4319,6 +4324,99 @@ mod model_need_tests {
         assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
+    /// The plan of an item kept only while its computer is connected, what the Hub answered for it and what its function reads are
+    /// nowhere in the journal. Any other's are kept for its call; and once an earlier build's plans are cleared, what the Hub answered
+    /// still makes them again without it.
+    #[test]
+    fn a_connected_items_plan_is_kept_in_memory() {
+        use api::machine as v1;
+        use tensorfs::format::{Model, Tree};
+        let signer = crate::api::auth::VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
+        let actor = actor_id(signer);
+        for connected in [false, true] {
+            let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let mut runs = local_package(dir.path(), "_/minimax-h3");
+            // Its Hub holds a model and a LoRA that aren't here.
+            let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+            writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+            let hub = writer.store().clone();
+            let released = [("base", 1), ("look", 2)].map(|(name, byte)| {
+                let store = runs.publisher.store();
+                let mine = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
+                let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
+                let parts: Vec<_> = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
+                let weights = hub.put_bytes(&[byte; 2 * 4096]).unwrap();
+                let header = Header::new_v2(vec![weights; parts.len()], None, parts, Default::default()).unwrap();
+                let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+                let tree = hub.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+                let name = format!("author/{name}");
+                hub.update_ref(&name, |_| {
+                    let mut model = Model::new(&name);
+                    model.set_lane("1.0", "bf16", tree.clone());
+                    model.add_checkpoint(tree.clone());
+                    Some(model)
+                }).unwrap();
+                tree
+            });
+            let source = hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None };
+            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source.clone());
+            let engine = runs.service.engine.clone();
+            let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
+            let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
+            let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
+            crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+            let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+            engine.bind_installation(Installation {
+                actor: actor.clone(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+            }).unwrap();
+            // One by its release with a LoRA, the other by its commit.
+            let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
+            let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
+            let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
+            let second = v1::ModelChoice { manifest: released[0].id(), ..base("second") };
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Installation("two".into())),
+                entrypoint: "make".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                models: vec![first, second],
+                ..Default::default()
+            };
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
+            let prepared = |runs: &Arc<Runs>| {
+                crate::ahead::put(runs, signer, crate::ahead::PREPARE, vec![item.clone()], lifecycle.admit().unwrap()).unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let run = loop {
+                    match runs.service.engine.get_public(Some(&actor), "cozy:prepare:guess") {
+                        Ok(run) if run.state.terminal() => break run,
+                        _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                    assert!(std::time::Instant::now() < until);
+                };
+                assert_eq!(run.state, crate::journal::State::Completed, "{:?}", run.failure);
+            };
+            prepared(&runs);
+            let told = [released[0].sha256.as_str(), "author/base", "author/look", "resolve-v2", "commit-v1"];
+            let written = || told.map(|text| crate::journal::holds(dir.path(), text));
+            let journal = engine.root.join("executions.sqlite3");
+            let open = || rusqlite::Connection::open(&journal).unwrap();
+            let rows = || ["preparations", "resolutions", "held_names", "function_reads"]
+                .map(|table| open().query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
+            assert_eq!((rows(), written()), ([!connected; 4], [!connected; 5]));
+            drop((engine, runs));
+            assert_eq!(written(), [!connected; 5]);
+            if !connected {
+                open().execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
+                drop(at);
+                let mut runs = local_package(dir.path(), "_/minimax-h3");
+                Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
+                assert_eq!(rows(), [false, false, true, false]);
+                prepared(&runs);
+            }
+        }
+    }
+
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
     #[test]
     fn a_peers_upload_is_made_of_none_of_the_owners_local_weights() {
@@ -5279,77 +5377,12 @@ mod model_need_tests {
     }
 
     #[test]
-    fn upcoming_and_prepare_items_are_both_marked_background() {
-        let upcoming = format!("{}job-1", crate::ahead::UPCOMING);
-        let prepare = format!("{}guess-1", crate::ahead::PREPARE);
-        let real_run = "run-abc12345";
-        assert!(crate::ahead::hidden(&upcoming));
-        assert!(crate::ahead::hidden(&prepare));
-        assert!(!crate::ahead::hidden(real_run));
-
-        // Verify Journal::jobs() excludes background=true runs (both prepare and upcoming)
-        // while still counting real user runs.
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = crate::journal::Journal::open(dir.path()).unwrap();
-        let inv = |id: &str| crate::journal::Invocation {
-            package: "pkg".into(),
-            entrypoint: "run".into(),
-            prepares: crate::ahead::hidden(id),
-            background: crate::ahead::hidden(id),
-            ..Default::default()
-        };
-        let accepted = journal
-            .accept_runs(
-                "actor-1",
-                vec![
-                    crate::journal::Accepting {
-                        id: &upcoming,
-                        digest: "d-upcoming",
-                        invocation: inv(&upcoming),
-                        objects: &[],
-                        spec: &[],
-                    },
-                    crate::journal::Accepting {
-                        id: &prepare,
-                        digest: "d-prepare",
-                        invocation: inv(&prepare),
-                        objects: &[],
-                        spec: &[],
-                    },
-                ],
-            )
-            .unwrap();
-        assert_eq!(accepted.len(), 2);
-        assert!(accepted[0].as_ref().unwrap().0.invocation.background);
-        assert!(accepted[1].as_ref().unwrap().0.invocation.background);
-        for (record, _) in accepted.iter().flatten() {
-            assert_eq!(record.invocation.priority(), api::machine::Priority::Batch);
-            let kept = serde_json::to_string(record).unwrap();
-            assert!(!kept.contains("batch"), "an engine from before cl-1607 can't read the word: {kept}");
-            let mut newer = serde_json::to_value(&record.invocation).unwrap();
-            newer["priority"] = "later".into();
-            assert_eq!(serde_json::from_value::<crate::journal::Invocation>(newer).unwrap().priority, api::machine::Priority::Normal, "a stored word it doesn't know");
-        }
-
-        let (working, ended_ms) = journal.jobs(0).unwrap();
-        assert!(!working, "background upcoming/prepare runs must not hold Lifecycle::working()");
-        assert_eq!(ended_ms, 0, "background upcoming/prepare runs must not advance ended_ms");
-
-        let real = journal
-            .accept_runs(
-                "actor-1",
-                vec![crate::journal::Accepting {
-                    id: real_run,
-                    digest: "d-real",
-                    invocation: inv(real_run),
-                    objects: &[],
-                    spec: &[],
-                }],
-            )
-            .unwrap();
-        assert!(!real[0].as_ref().unwrap().0.invocation.background);
-        let (working, _) = journal.jobs(0).unwrap();
-        assert!(working, "real user run must hold Lifecycle::working()");
+    fn what_nobody_asked_for_gives_way_and_an_unknown_priority_is_normal() {
+        let guess = crate::journal::Invocation { background: true, ..Default::default() };
+        assert_eq!(guess.priority(), api::machine::Priority::Batch);
+        let mut newer = serde_json::to_value(crate::journal::Invocation::default()).unwrap();
+        newer["priority"] = "later".into();
+        assert_eq!(serde_json::from_value::<crate::journal::Invocation>(newer).unwrap().priority, api::machine::Priority::Normal);
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod sys;
 pub mod sealed;
 #[cfg(feature = "sqlite")]
 pub mod torn;
+pub mod views;
 #[cfg(feature = "sqlite")]
 pub mod wal;
 
@@ -288,6 +289,27 @@ pub fn private_dir(path: &Path) -> Result<()> {
     sys::protect_private_dir(path)
 }
 
+/// This user's own private folder in `/tmp`, made if it isn't there. One that is a link, or another user's, is refused.
+#[cfg(unix)]
+pub fn own_tmp() -> Result<PathBuf> {
+    let uid = crate::process::effective_uid();
+    own_dir(PathBuf::from(format!("/tmp/cozy-vault-{uid}")), uid)
+}
+#[cfg(unix)]
+fn own_dir(dir: PathBuf, uid: u32) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(Error::io("create directory", &dir)(e)),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(Error::io("stat", &dir))?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(Error::io("use", &dir)(io::Error::new(io::ErrorKind::PermissionDenied, "it isn't this user's own folder")));
+    }
+    sys::protect_private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// The absolute path with every symlink resolved, in the spelling a user writes: Windows'
 /// `canonicalize` answers a verbatim `\\?\` path, which is shortened where it can be.
 pub fn canonical(path: &Path) -> Result<PathBuf> {
@@ -514,6 +536,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_users_own_folder_is_never_a_link_or_another_users() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let dir = scratch_dir("own-dir");
+        let uid = crate::process::effective_uid();
+        let own = own_dir(dir.join("own"), uid).unwrap();
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::metadata(own_dir(own.clone(), uid).unwrap()).unwrap().mode() & 0o777, 0o700);
+        symlink(&own, dir.join("link")).unwrap();
+        fs::write(dir.join("file"), b"").unwrap();
+        for (at, uid) in [(dir.join("link"), uid), (dir.join("file"), uid), (own, uid + 1)] {
+            assert!(matches!(own_dir(at, uid), Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

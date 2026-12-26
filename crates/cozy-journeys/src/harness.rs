@@ -912,6 +912,29 @@ pub fn scan_dir_for_plaintext(root: &Path, needle: &[u8]) -> Result<Vec<PathBuf>
     Ok(hits)
 }
 
+/// Files with `needle` in them where the ended `view` was. That folder isn't in the project's, and is closed until the computer restarts, so
+/// it's opened for the look alone. One that wasn't closed is an error.
+pub fn scan_ended_view(view: &Path, needle: &[u8]) -> Result<Vec<PathBuf>, JourneyError> {
+    // On Windows a view is a drive, and gone.
+    #[cfg(not(unix))]
+    return scan_dir_for_plaintext(view, needle);
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let mode = |at: &Path, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode));
+        let outside = view.parent().ok_or_else(|| JourneyError::Guard(format!("{} is no view", view.display())))?;
+        let closed = fs::metadata(outside)?.permissions().mode() & 0o777 == 0;
+        mode(outside, 0o700)?;
+        let was = fs::symlink_metadata(view).ok().filter(fs::Metadata::is_dir).map(|view| view.permissions().mode() & 0o777);
+        let found = was.map_or(Ok(()), |_| mode(view, 0o700)).map_err(JourneyError::Io).and_then(|()| scan_dir_for_plaintext(outside, needle));
+        was.map_or(Ok(()), |was| mode(view, was)).and(mode(outside, 0))?;
+        if !closed {
+            return Err(JourneyError::Assertion(format!("the folder of an ended view is open: {}", outside.display())));
+        }
+        found
+    }
+}
+
 /// Build an HTTP client for checking live Calcifer/Web UI endpoints.
 pub fn http_client() -> Result<reqwest::Client, JourneyError> {
     reqwest::Client::builder()
@@ -1722,4 +1745,32 @@ mod tests {
         assert_eq!(verify_pod_candidate_identity(&exp, &obs).unwrap().sidecar_sha256.as_deref(), Some("d".repeat(64).as_str()));
     }
 
+
+    /// What a program left where a view was is found, and the folder is as closed afterwards as before.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_left_where_a_view_was_is_found() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let temp = tempfile::tempdir().unwrap();
+        let (outside, view) = (temp.path().join("one"), temp.path().join("one/view"));
+        let set = |at: &Path, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+        let mode = |at: &Path| fs::metadata(at).unwrap().permissions().mode() & 0o777;
+        fs::create_dir_all(&view).unwrap();
+        for left in [false, true] {
+            if left {
+                fs::write(view.join("saved.txt"), "a MARKER in it").unwrap();
+            }
+            set(&view, 0);
+            set(&outside, 0);
+            let found = scan_ended_view(&view, b"MARKER").unwrap();
+            assert_eq!(found, if left { vec![view.join("saved.txt")] } else { vec![] });
+            assert_eq!(mode(&outside), 0);
+            set(&outside, 0o700);
+            assert_eq!(mode(&view), 0);
+            set(&view, 0o700);
+        }
+        // One that isn't closed is said, whatever is in it.
+        assert!(scan_ended_view(&view, b"nothing").is_err());
+        set(&outside, 0o700);
+    }
 }

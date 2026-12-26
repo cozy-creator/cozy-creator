@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef } from "react"
+import { type ReactNode, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { useConnection } from "../app/Connection"
 import { retireMedia } from "../app/media"
@@ -10,6 +10,7 @@ import { useCanvasStore } from "./context"
 import { useFocusLayer } from "./FocusFrame"
 import { clearGlimpsedAt, Glimpse } from "./media/Glimpse"
 import { Answer, LatentPreview, MakingBackdrop, Progress, Said, useWords } from "./media/MakingBackdrop"
+import { FirstFrame, FirstFrames } from "./media/FirstFrame"
 import { Player } from "./media/MediaPlayer"
 import { clearArrivedMedia, FramePicture, Thumb } from "./media/Thumb"
 import {
@@ -56,6 +57,7 @@ interface MediaRenderContext {
   readonly setAspect: (aspect: number) => void
   readonly onVideoTime: (seconds: number) => void
   readonly onLost: () => void
+  readonly frames: FirstFrames
   readonly playbackOf: (fps: number) => VideoPlayback
 }
 
@@ -76,6 +78,7 @@ const renderPlayer = (player: ActivePlayerParams, ctx: MediaRenderContext): Reac
     seek={ctx.view.ui.seek}
     onTime={player.field === "video" ? ctx.onVideoTime : undefined}
     onLost={ctx.onLost}
+    onDrawn={ctx.focused && player.path ? (video) => ctx.frames.drawn(player.path!, video) : undefined}
     auto={player.playsOn !== undefined}
     from={player.playsOn}
     controller={ctx.focused && player.field === "video" ? ctx.playbackOf(player.fps) : undefined}
@@ -111,7 +114,9 @@ const MEDIA_RENDERERS: MediaRendererMap = {
     ),
   }),
   active_player: (state, ctx) => ({
-    pixels: state.backdrop ? (
+    pixels: ctx.focused && state.field === "video" && state.path ? (
+      <FirstFrame frames={ctx.frames} path={state.path} beside={state.beside ?? []} />
+    ) : state.backdrop ? (
       <FramePicture
         key={state.backdrop.sha256}
         sha256={state.backdrop.sha256}
@@ -204,6 +209,8 @@ export function Media({
   const arriving = useArriving(view)
   const run = activeMediaRun(view, arriving)
   const writing = useWords(view, run)
+  const [frames] = useState(() => new FirstFrames(client.transport))
+  useEffect(() => () => frames.clear(), [frames])
   // The take its glimpse was playing as, opened, landing: its player plays on from there.
   const playhead = useRef<Playhead | null>(null)
 
@@ -237,6 +244,7 @@ export function Media({
     playhead,
     setAspect: (aspect) => store.setAspect(name, aspect),
     onVideoTime: (seconds) => store.patchUi(name, { scrub: seconds }),
+    frames,
     onLost: () => store.lostFile(shownOf(view)?.sha256 ?? ""),
     playbackOf: (fps) => store.playbackOf(name, fps),
   })

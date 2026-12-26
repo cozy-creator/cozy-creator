@@ -163,6 +163,11 @@ impl Link {
         self.machine.close_private().await.map_err(LinkError::from)
     }
 
+    /// Gives the output `digest` a second name, `dest`, where its machine can (`ComputeMachine::link_output`).
+    pub(crate) async fn link_output(&self, target: &OutputAt, digest: &str, dest: &std::path::Path) -> bool {
+        self.machine.link_output(target, digest, dest).await.unwrap_or(false)
+    }
+
     /// Reads `[range.0, range.1)` (or all when `range.1 <= range.0`) of an output at revision `rev`
     /// (0: its newest). `lane` and `fresh` are connection-pool hints for remote bulk lanes.
     pub(crate) async fn read_output(

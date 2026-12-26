@@ -555,6 +555,21 @@ async fn run_ph3_entrypoint<'r>(
             None => None,
         };
         let target_init = upscale_init.as_deref().unwrap_or(&draws.target_noise);
+        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
+        if prune_cfg.is_some() {
+            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_grids.iter()) {
+                ref_rgb_guides.push(
+                    SpatialRgbGuide::from_rgb8(
+                        rgb,
+                        *vw as usize,
+                        *vh as usize,
+                        (lh / 2) as usize,
+                        (lw / 2) as usize,
+                    )
+                    .map_err(|e| invalid_op("p_h3_image::rgb_guide", e))?,
+                );
+            }
+        }
         let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
             &ref_slices,
             &ref_noise_slices,
@@ -563,18 +578,23 @@ async fn run_ph3_entrypoint<'r>(
             target_lat_w,
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            norm.upscale || interior_preserve,
+            prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
+            norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
             patches,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if packed_latents.spatial_stats.refs_compressed > 0 {
+        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
+            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
+                / packed_latents.spatial_stats.tokens_before as f64;
             tracing::info!(
                 refs_compressed = packed_latents.spatial_stats.refs_compressed,
                 tokens_before = packed_latents.spatial_stats.tokens_before,
                 tokens_after = packed_latents.spatial_stats.tokens_after,
+                kept_ratio = format_args!("{kept_ratio:.4}"),
                 full_res = packed_latents.spatial_stats.full_res_tokens,
                 pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
                 dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
+                rgb_guided = !ref_rgb_guides.is_empty(),
                 "p-h3-image spatial reference token compression complete"
             );
         }

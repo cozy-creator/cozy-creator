@@ -229,8 +229,6 @@ pub(crate) fn end_left(_view: &Path) -> Result<()> {
     ))
 }
 
-pub(crate) fn detach_moved(_view: &Path) {}
-
 pub(crate) fn ender_cleanup(_view: &Path, _live: bool) {}
 
 pub(crate) fn install_permissions(_file: &File, _executable: bool) -> Result<()> {
@@ -304,10 +302,6 @@ impl MountState {
             return Err(Error::Invalid(missing_msg));
         }
         Ok((Self { identity }, helpers))
-    }
-
-    pub(crate) fn view_now(&self, _guard: Option<&ViewGuard>) -> Option<PathBuf> {
-        None
     }
 
     pub(crate) fn disarm(&mut self) {}

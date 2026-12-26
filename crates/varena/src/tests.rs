@@ -549,6 +549,18 @@ fn sha256_weight_dedup_shares_physical_2mib_slabs_zero_extra_vram() {
     drop(pin_b);
 }
 
+/// Fails if a run is refused for good by a worker that has loaded no library yet, though it would fit once it has.
+#[test]
+fn what_is_kept_back_for_unloaded_libraries_is_known() {
+    let mgr = GpuMemoryManager::with_backend(Arc::new(MockBackend::new(0, 6 * GIB, 0)));
+    let (before, may_come) = (mgr.usable_capacity_bytes(), mgr.unmeasured_reserve_bytes());
+    assert!(may_come > 0);
+    let taken = 14 * MIB;
+    mgr.record_baseline_overhead(taken);
+    assert_eq!(mgr.usable_capacity_bytes(), before + may_come - taken);
+    assert_eq!(mgr.unmeasured_reserve_bytes(), 0);
+}
+
 #[test]
 fn select_regime_thresholds_and_6gib_vram_cap() {
     // 1. Measured usable VRAM formula: NVML_free_at_open - baseline - slack, respecting 6 GiB cap.

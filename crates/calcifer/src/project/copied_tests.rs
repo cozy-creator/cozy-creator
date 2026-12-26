@@ -360,6 +360,12 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     let left_here = own("left").await;
     for (_, driver) in crate::lock(&api.calcifer.drivers).drain() { driver.task.abort(); }
     until(|| crate::lock(&api.calcifer.driving).is_empty()).await;
+    // The project's store reads by a connection that's idle, and opens another if none is: refused while it's away. The test's own looks
+    // go by it too, so there are enough from before.
+    fn reads_at_once(store: &ProjectStore, reads: usize) {
+        store.read(|_| { if reads > 1 { reads_at_once(store, reads - 1); } Ok(()) }).unwrap();
+    }
+    reads_at_once(&store, 8);
     away(true);
     api.calcifer.attach_project(&store).unwrap();
     waits_for_it(&going).await;
@@ -912,13 +918,15 @@ async fn files_are_sent_to_a_project_where_it_is_now() {
         let _ = client.send(said[said.len() / 2..].into()).await;
         drop(client);
         let answer = answer.await.unwrap();
-        if how == "opened" {
-            assert_eq!(answer.unwrap(), StatusCode::CREATED);
+        if let ("opened", Ok(status)) = (how, &answer) {
+            assert_eq!(*status, StatusCode::CREATED);
         } else {
-            assert_eq!(answer.unwrap_err().code, if how == "copied" { "file_held" } else { "project_unknown" }, "{how}");
-            if how != "copied" { until(|| !ours(&root)).await; }
+            // Also as "opened", if it comes to the new place before its store has closed in the old one.
+            let told = if matches!(how, "opened" | "copied") { "file_held" } else { "project_unknown" };
+            assert_eq!(answer.unwrap_err().code, told, "{how}");
+            if told == "project_unknown" { until(|| !ours(&root)).await; }
             api.projects.open(&api, &root).unwrap();
-            // Its first sending may still let go of the store: refused until then, as a client is, which asks again.
+            // Refused until that has closed, as a client is, which asks again.
             until(|| crate::runs::files::hold_in(&api, &id, b"sent after").is_ok()).await;
             let (state, scope, name) = asks(&api, &id, &::api::ids::Digest::of(said.as_bytes()).to_string());
             let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_LENGTH, said.len().into())]);

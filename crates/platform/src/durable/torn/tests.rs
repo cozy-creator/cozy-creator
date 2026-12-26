@@ -1,7 +1,7 @@
 //! The calls by which SQLite reads, writes and cuts files, and `super::read`, stand for an encrypted folder: a block is read or written
 //! as a whole, and a torn one only written.
 #![allow(unsafe_code)]
-use super::{BACKING, Kept, beside, kept};
+use super::{Kept, beside, kept, views::Behind};
 use crate::durable::{Durable, sealed};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{
@@ -24,6 +24,9 @@ const ALWAYS: u32 = u32::MAX;
 
 /// Of a file, by its number, the blocks that can't be read, and how often. It is held open, so no other file gets that number.
 static TORN: Mutex<BTreeMap<u64, (File, BTreeMap<u64, u32>)>> = Mutex::new(BTreeMap::new());
+
+/// Where the encrypted log of the last database is that a block was torn of.
+static BEHIND: Mutex<Option<Behind>> = Mutex::new(None);
 
 fn number(file: c_int) -> u64 {
     // SAFETY: only asks about an open file.
@@ -152,8 +155,11 @@ fn block_fails(database: &Path, block: u64, times: u32, torn: bool) {
     let mut files = TORN.lock().unwrap();
     files.clear();
     files.insert(log.ino(), (file, BTreeMap::from([(block, times)])));
-    let backing = database.with_file_name(BACKING);
+    // Somewhere else than the view, which doesn't tell where.
+    let backing = database.parent().unwrap().join("elsewhere/files");
     let _ = fs::remove_dir_all(&backing);
+    let behind = Behind::new(database.parent().unwrap(), &backing);
+    *BEHIND.lock().unwrap() = Some(behind);
     if torn {
         fs::create_dir_all(backing.join("inner")).unwrap();
         let stored = File::create(backing.join("inner/stored")).unwrap();

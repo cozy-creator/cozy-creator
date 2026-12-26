@@ -492,21 +492,6 @@ pub(crate) fn detach_stale(view: &Path) {
     }
 }
 
-pub(crate) fn detach_moved(view: &Path) {
-    // Its runtime folder's name is its own, so the end of its path finds it wherever its project's folder is.
-    let named: PathBuf = view.components().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
-    let Ok(table) = fs::read("/proc/self/mountinfo") else { return };
-    for line in table.split(|byte| *byte == b'\n') {
-        let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
-        let Some(separator) = fields.iter().position(|field| *field == b"-") else { continue };
-        if fields.get(separator + 1) != Some(&b"fuse.securefs".as_slice()) { continue }
-        let Some(at) = fields.get(4).map(|at| PathBuf::from(OsString::from_vec(unescape_mount_path(at)))) else { continue };
-        if at.ends_with(&named) {
-            detach(&at, STALE);
-        }
-    }
-}
-
 pub(crate) fn ender_cleanup(view: &Path, _live: bool) {
     detach_stale(view);
 }
@@ -562,13 +547,6 @@ impl MountState {
             return Err(Error::Invalid(missing_msg));
         }
         Ok((Self { identity }, helpers))
-    }
-
-    pub(crate) fn view_now(&self, guard: Option<&ViewGuard>) -> Option<PathBuf> {
-        if let Some(guard) = guard {
-            return guard.path_now();
-        }
-        self.identity.as_deref().and_then(linux_mounted_at)
     }
 
     pub(crate) fn disarm(&mut self) {}

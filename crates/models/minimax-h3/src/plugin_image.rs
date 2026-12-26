@@ -374,8 +374,10 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in &ref_decoded {
-            let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
+        for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
+            // The lock and the source's places need the canvas's own patches, also where a reference would be smaller.
+            let extended = idx == 0 && interior_preserve && outpaint_overlap_tok_rect.is_some();
+            let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID && !extended {
                 let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
                 let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
                 (vw, vh, grid)
@@ -459,6 +461,44 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
+        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
+        if prune_cfg.is_some() {
+            let ratio_px = cfg.vae_encoder.spatial_compression_ratio();
+            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_even_grids.iter()) {
+                let (used_w, used_h) = ((lw as usize) * ratio_px, (lh as usize) * ratio_px);
+                if used_w > *vw as usize || used_h > *vh as usize {
+                    return Err(invalid_op(
+                        "minimax_h3_image::rgb_guide",
+                        format!("latent pixel span ({used_w}x{used_h}) exceeds resized ref ({vw}x{vh})"),
+                    ));
+                }
+                let guide = if used_w == *vw as usize && used_h == *vh as usize {
+                    SpatialRgbGuide::from_rgb8(
+                        rgb,
+                        *vw as usize,
+                        *vh as usize,
+                        (lh / 2) as usize,
+                        (lw / 2) as usize,
+                    )
+                } else {
+                    let mut cropped = Vec::with_capacity(used_w * used_h * 3);
+                    for y in 0..used_h {
+                        let start = y * (*vw as usize) * 3;
+                        cropped.extend_from_slice(&rgb[start..start + used_w * 3]);
+                    }
+                    SpatialRgbGuide::from_rgb8(
+                        &cropped,
+                        used_w,
+                        used_h,
+                        (lh / 2) as usize,
+                        (lw / 2) as usize,
+                    )
+                }
+                .map_err(|e| invalid_op("minimax_h3_image::rgb_guide", e))?;
+                ref_rgb_guides.push(guide);
+            }
+        }
+
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
@@ -469,18 +509,23 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             target_lat_w,
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            interior_preserve,
+            prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
+            norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
             outpaint_overlap_tok_rect.filter(|_| can_latent_blend),
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if packed_latents.spatial_stats.refs_compressed > 0 {
+        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
+            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
+                / packed_latents.spatial_stats.tokens_before as f64;
             tracing::info!(
                 refs_compressed = packed_latents.spatial_stats.refs_compressed,
                 tokens_before = packed_latents.spatial_stats.tokens_before,
                 tokens_after = packed_latents.spatial_stats.tokens_after,
+                kept_ratio = format_args!("{kept_ratio:.4}"),
                 full_res = packed_latents.spatial_stats.full_res_tokens,
                 pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
                 dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
+                rgb_guided = !ref_rgb_guides.is_empty(),
                 "minimax-h3-image spatial reference token compression complete"
             );
         }

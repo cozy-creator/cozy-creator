@@ -578,13 +578,13 @@ impl Publisher {
     /// A checkpoint held here, named by its header: a Hub checkpoint pulled by hash is the request's
     /// only as `checkpoint` serves it. A nonempty version can be private too. Local headers
     /// made here have no Hub provenance and keep their local-custody path.
-    pub(crate) fn held_for(&self, service: &Service, source: Option<&hub::Source>, header: &ObjectRef, order: u64) -> Result<(), Failure> {
+    pub(crate) fn held_for(&self, service: &Service, source: Option<&hub::Source>, header: &ObjectRef, order: u64, caller: &str) -> Result<(), Failure> {
         let Some(pulled) = Pulled::of(&self.store, header).map_err(io_failure)? else {
             return Ok(());
         };
         let named = Named { model: pulled.model, lane: pulled.lane, tree: Some(pulled.tree), ..Named::default() };
         match source {
-            Some(source) => self.checkpoint(service, source, named, order).map(drop),
+            Some(source) => self.checkpoint(service, source, named, order, caller).map(drop),
             None => Err(("model_resolution_failed", format!("Checkpoint {} is unavailable without Hub access. Sign in with cozy login <email> on the computer that sent this run", named.shown()))),
         }
     }
@@ -898,15 +898,15 @@ impl Publisher {
     /// A capability's frozen roots are checked at the origin before local bytes are reused.
     /// `kept`: a list item's (`ahead::item`), whose capability's answer is kept a while for it (`ASKED`); a call's is asked fresh,
     /// with the free VRAM its last was asked with while that answer isn't `dated`.
-    pub(crate) fn resolve(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, kept: bool) -> Result<Named, Failure> {
-        self.resolve_by(service, source, named, hardware, order, kept, &|named, hardware| Answer::ask(&self.machine, source, named, hardware))
+    pub(crate) fn resolve(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, caller: &str) -> Result<Named, Failure> {
+        self.resolve_by(service, source, named, hardware, order, caller, &|named, hardware| Answer::ask(&self.machine, source, named, hardware))
     }
 
     /// [`Publisher::resolve`], the Hub asked by `ask` when no held answer serves.
-    fn resolve_by(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, kept: bool,
+    fn resolve_by(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, caller: &str,
         ask: &dyn Fn(&Named, &Hardware) -> Result<Answer, Failure>) -> Result<Named, Failure> {
         if named.tree.is_some() {
-            return self.checkpoint(service, source, named, order);
+            return self.checkpoint(service, source, named, order, caller);
         }
         let (named, forward) = forward(source, named, self.machine.ended());
         let answer = if let Some(capability) = &source.capability {
@@ -926,7 +926,7 @@ impl Publisher {
             let steady = held.as_ref().filter(|answer| !answer.dated(&self.store, hardware)).cloned();
             match (steady, held) {
                 // A call's may read less by now, so the Hub is asked again: with the same free VRAM, or a chat would change lanes.
-                (steady, _) if !kept => {
+                (steady, _) if !crate::ahead::hidden(caller) => {
                     drop(asked);
                     let answer = ask(&named, steady.as_ref().map_or(hardware, |answer| &answer.hardware))?;
                     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), answer.clone()));
@@ -949,14 +949,14 @@ impl Publisher {
             let key = json!([RESOLVE, origin, named.model, named.release, named.lane, hardware.gpus, hardware.plain,
                 hardware.components, hardware.free_vram.is_some()]);
             let name = key.to_string();
-            let held = service.engine.read_journal(|j| j.named(&name)).map_err(io_failure)?;
+            let held = service.engine.named(caller, &name).map_err(io_failure)?;
             let held = held.and_then(|(answer, read)| Some((serde_json::from_str::<Answer>(&answer).ok()?, read)));
             // With none of its file here the Hub is asked for it anyway, and one from before its conversion is no answer any more.
             let here = held.as_ref().and_then(|(answer, _)| storage::structure(&self.store, &answer.header.id()).ok());
             let old = here.as_ref().is_some_and(|(_, read)| old(read));
             let dated = here.is_none() || old || held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
             match held {
-                Some((answer, read)) if !dated => {
+                Some((answer, read)) if !dated && !(stale(read) && service.engine.lists.unwritten(caller)) => {
                     if stale(read) {
                         self.refresh(service, source, &named, name, answer.hardware.clone());
                     }
@@ -965,7 +965,7 @@ impl Publisher {
                 held => match (ask(&named, hardware), held) {
                     (Ok(answer), _) => {
                         let kept = serde_json::to_string(&answer).map_err(|e| io_failure(io::Error::other(e)))?;
-                        service.engine.with_journal(|j| j.bind_named(&name, &kept)).map_err(io_failure)?;
+                        service.engine.keep_named(caller, &name, kept).map_err(io_failure)?;
                         answer
                     }
                     (Err((code, why)), Some(_)) if old => {
@@ -1041,7 +1041,7 @@ impl Publisher {
     /// length and format; a checkpoint resolves to its header and lane. A hash may name a private
     /// checkpoint, so only a prior anonymous read serves an anonymous request from the journal.
     /// A capability checks its current frozen root authority at the origin before held bytes are reused.
-    pub(crate) fn checkpoint(&self, service: &Service, source: &hub::Source, named: Named, order: u64) -> Result<Named, Failure> {
+    pub(crate) fn checkpoint(&self, service: &Service, source: &hub::Source, named: Named, order: u64, caller: &str) -> Result<Named, Failure> {
         #[derive(serde::Deserialize, serde::Serialize)]
         struct Held {
             tree: Option<ObjectRef>,
@@ -1052,7 +1052,7 @@ impl Publisher {
         }
         let tree = named.tree()?.clone();
         let key = json!(["commit-v1", hub::origin_key(&source.origin).unwrap_or_default(), named.model, tree.id()]).to_string();
-        let held: Option<Held> = service.engine.read_journal(|j| j.named(&key)).map_err(io_failure)?
+        let held: Option<Held> = service.engine.named(caller, &key).map_err(io_failure)?
             .and_then(|(held, _)| serde_json::from_str(&held).ok());
         let reader = match &source.capability {
             Some(capability) => capability.account(self.machine.ended()),
@@ -1083,7 +1083,7 @@ impl Publisher {
         if let Some(reader) = reader {
             held.readers.insert(reader);
             let answer = serde_json::to_string(&held).map_err(|e| io_failure(io::Error::other(e)))?;
-            service.engine.with_journal(|j| j.bind_named(&key, &answer)).map_err(io_failure)?;
+            service.engine.keep_named(caller, &key, answer).map_err(io_failure)?;
         }
         Ok(Named { tree: held.tree, lane: held.lane, header: Some(held.header), ..named })
     }
@@ -1111,7 +1111,7 @@ impl Publisher {
         // One Hub call (xs-210): a grant resolves it and lists what comes, unless its answer is held (then one of its commit).
         let granted = Mutex::new(None);
         let ask = |named: &Named, hardware: &Hardware| self.granted(source, named, hardware, structure, stop, &granted);
-        let named = self.resolve_by(service, source, named, hardware, order, false, &ask).map_err(failed)?;
+        let named = self.resolve_by(service, source, named, hardware, order, "", &ask).map_err(failed)?;
         // Held payload bytes move nothing; resolve already checked capability-backed authority.
         let components = structure.then_some(&[][..]);
         let granted = granted.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1859,7 +1859,7 @@ impl Publisher {
     }
 
     /// The run's plan and its precision warnings, its slots resolved (`grants`) and the plan journaled
-    /// for its installation.
+    /// for its installation, unless it's kept in memory only (`ahead::Lists::unwritten`).
     fn model(
         &self,
         service: &Service,
@@ -1898,6 +1898,9 @@ impl Publisher {
                 native_executor.as_ref(),
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
+        if service.engine.lists.unwritten(job.caller.sent_as()) {
+            return Ok((plan, warnings, imported));
+        }
         service
             .engine
             .bind_preparation(Preparation {
@@ -2013,7 +2016,7 @@ impl Publisher {
                 // A model passed by value (a ModelArtifact a run here produced): held here.
                 let grant = self.held_grant(installation, &path, reference)?;
                 let header = storage::held(&self.store, &sha256::hex(&reference.digest)).map_err(io_failure)?;
-                self.held_for(service, request.source.as_ref(), &header, job.order)?;
+                self.held_for(service, request.source.as_ref(), &header, job.order, job.caller.sent_as())?;
                 return Ok((grant, None, vec![], None));
             }
             if choice.model.starts_with("local/") && choice.manifest.is_none() {
@@ -2053,7 +2056,7 @@ impl Publisher {
             // One Hub call (xs-210): a grant resolves it and lists its tree and header, unless its answer is held.
             let granted_remote = Mutex::new(None);
             let ask = |named: &Named, hardware: &Hardware| self.granted(source, named, hardware, true, job.stop.as_ref(), &granted_remote);
-            let named = self.resolve_by(service, source, named, &hardware, job.order, crate::ahead::hidden(job.caller.sent_as()), &ask)?;
+            let named = self.resolve_by(service, source, named, &hardware, job.order, job.caller.sent_as(), &ask)?;
             let granted_remote = granted_remote.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             if crate::ahead::hidden(job.caller.sent_as()) {
                 tracing::info!("run {}: the Hub granted a model's reads in {} ms, resolved it in {} ms", job.caller, granted.as_millis(), (began.elapsed() - granted).as_millis());
@@ -2110,7 +2113,7 @@ impl Publisher {
             }
             if let Some(choice) = find_slot_choice(slot, &choices, |c| !c.adapters.is_empty()) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
-                let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(job.caller.sent_as()));
+                let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, job.caller.sent_as());
                 // It adapts a component this call runs (`components=`; none declared: any).
                 let runs = find_slot_choice(slot, &choices, |c| !c.components.is_empty())
                     .map(|c| c.components.clone())
@@ -5401,7 +5404,7 @@ mod tests {
                 "scope_a catalog must advance when held model SHA moves"
             );
             let resolved = publisher
-                .resolve(&service, &source, named.clone(), &hardware, 0, false)
+                .resolve(&service, &source, named.clone(), &hardware, 0, "")
                 .unwrap();
             assert_eq!(resolved.tree.as_ref(), Some(&new_tree));
             assert_eq!(resolved.header.as_ref(), Some(&new_header));

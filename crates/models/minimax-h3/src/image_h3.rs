@@ -840,6 +840,7 @@ pub fn pack_h3_image_condition_and_target_latents(
         target_latent_w,
         noise_aug,
         None,
+        None,
         false,
         None,
     )?;
@@ -847,13 +848,15 @@ pub fn pack_h3_image_condition_and_target_latents(
 }
 
 /// Mix reference conditioning latents with Gaussian `noise_aug`, patchify, and optionally apply
-/// `strassen::diffusion::spatial_prune::compress_spatial_ref_tokens` to `<Picture 1..N>` (`cr-612`).
+/// `strassen::diffusion::spatial_prune::compress_spatial_ref_tokens_with_rgb_guide` to
+/// `<Picture 1..N>` (`cr-612`).
 ///
-/// Spatial gradient energy & border-mode detection run on the **noiseless** patchified VAE latent
-/// so 0.1% `noise_aug` (0.999) jitter never degrades uniform-margin detection, while the emitted
-/// tokens carry the exact `noise_aug`-mixed 1×1 patches (bit-identical to unpruned!) and
-/// F64-averaged 2×2 pooled mixed patches at exact `(y + 0.5, x + 0.5)` centroid coordinates. Target
-/// image latents are NEVER pruned.
+/// When `rgb_guides` is `Some(guides)`, patch energy & border background detection run in clean
+/// normalized sRGB space (separating flat studio margins from fine foreground detail cleanly even
+/// under unit-variance `H3VaeEncoder` latents); otherwise scoring falls back to the noiseless
+/// patchified VAE latent. In both modes, emitted tokens carry the exact `noise_aug`-mixed 1×1
+/// patches (bit-identical to unpruned!) and F64-averaged 2×2 pooled mixed patches at exact
+/// `(y + 0.5, x + 0.5)` centroid coordinates. Target image latents are NEVER pruned.
 ///
 /// `source`: the patches of the first reference that the picture to extend fills. The model gets those alone, each at its place on the
 /// canvas (cr-629): what fills the rest for the VAE it would repeat.
@@ -866,11 +869,21 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
     target_latent_w: u32,
     noise_aug: f32,
     prune_cfg: Option<&SpatialRefPruneConfig>,
+    rgb_guides: Option<&[SpatialRgbGuide]>,
     protect_first_ref: bool,
     source: Option<(u32, u32, u32, u32)>,
 ) -> Result<PackedH3ImageLatents> {
     if references.len() != reference_noise.len() {
         return Err(MinimaxH3Error::Geometry("references/noise len mismatch".into()));
+    }
+    if let Some(gs) = rgb_guides
+        && gs.len() != references.len()
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "rgb_guides len ({}) != references len ({})",
+            gs.len(),
+            references.len()
+        )));
     }
     let patch_dim = H3_IMAGE_LATENT_CHANNELS * 4;
     let (level, inv_level) = (noise_aug, 1.0f32 - noise_aug);
@@ -915,8 +928,16 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
                 rh as usize,
                 rw as usize,
             )?;
-            let res = compress_spatial_ref_tokens(&clean_patched, gh, gw, patch_dim, None, cfg)
-                .map_err(|e| MinimaxH3Error::Geometry(format!("h3 spatial_prune ref {idx}: {e}")))?;
+            let res = compress_spatial_ref_tokens_with_rgb_guide(
+                &clean_patched,
+                gh,
+                gw,
+                patch_dim,
+                None,
+                rgb_guides.map(|gs| &gs[idx]),
+                cfg,
+            )
+            .map_err(|e| MinimaxH3Error::Geometry(format!("h3 spatial_prune ref {idx}: {e}")))?;
             if stats.record_result(&res) {
                 let mut compressed_mixed = Vec::with_capacity(res.kept_tokens * patch_dim);
                 for (&(cy, cx), &wt) in res.coords_yx.iter().zip(&res.weights) {

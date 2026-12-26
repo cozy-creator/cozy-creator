@@ -26,6 +26,7 @@ import { pressBeganOutside } from "../ui/press"
 import { tabShown, useSignal } from "../ui/signal"
 import { shown as lookShown, showAppearance } from "../ui/theme"
 import { useConnection } from "./Connection"
+import { useCoveredTyping } from "./coveredTyping"
 import { reloadWhenSafe, useReloadHold } from "./reload"
 import { order as rentalOrder } from "../panels/machines/order"
 import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
@@ -511,13 +512,17 @@ export function Shell() {
   const [checking, setChecking] = useState(false)
   // A cached unlocked status is not authority after selecting or adopting a project.
   const freshChecked = vault.isSuccess && vault.isFetchedAfterMount
+  // Asked anew, and with the stream there to say of a lock that comes after.
+  const uncover = useCallback((answer: { isError: boolean }) => { if (!answer.isError && stream.health.get().state === "live") setChecking(false) }, [stream])
   // Cached ordinary content stays editable offline; a remembered private project needs fresh verification.
   const knownPlainCache = Boolean(id && vault.data?.encrypted === false && vault.data.state === "plain" && !privateProject(id))
   const checked = freshChecked || knownPlainCache
   const allowed = Boolean(vault.data && (vault.data.state === "plain" || vault.data.state === "unlocked"))
   const uncertain = Boolean(vault.data?.encrypted && vault.isError)
   const revoked = Boolean(checked && vault.data?.encrypted && (vault.data.state === "locked" || vault.data.state === "locking"))
-  const readable = !id || (verified === id && checked && allowed && !checking && !uncertain)
+  // An encrypted one only while its stream is live: a lock is said there.
+  const heard = live || !vault.data?.encrypted
+  const readable = !id || (verified === id && checked && allowed && !checking && !uncertain && heard)
   // Temporary verification covers the existing canvas. Its private drafts, queued edits and
   // imports stay in memory; only a confirmed lock releases their ownership.
   const heldCanvas = !id || (verified === id && !revoked)
@@ -531,15 +536,16 @@ export function Shell() {
   }, [readable])
   // Opened here: used now, as Calcifer records it when it's shown.
   useEffect(() => { if (id && readable) opened(id) }, [id, readable])
+  // Not as the stream comes back: what the vault said before that is old by then, and the next effect asks it anew.
   useEffect(() => {
-    if (checked && document.visibilityState === "visible" && (live || !vault.data?.encrypted)) setChecking(false)
-  }, [id, vault.dataUpdatedAt, vault.isFetchedAfterMount, checked, live, vault.data?.encrypted])
+    if (checked && document.visibilityState === "visible" && heard) setChecking(false)
+  }, [id, vault.dataUpdatedAt, vault.isFetchedAfterMount, checked, vault.data?.encrypted])
   // An encrypted project's page is covered while its stream is down: a Calcifer that crashed said no `locking`, and the page shows nothing
   // of it until the stream is back and the vault still says unlocked (cl-1067).
   useEffect(() => {
     if (!id || !vault.data?.encrypted) return
     if (!live) { setChecking(true); return }
-    void vault.refetch().then((answer) => { if (!answer.isError) setChecking(false) })
+    void vault.refetch().then(uncover)
   }, [id, vault.data?.encrypted, live, vault.refetch])
   const to = useTo()
   const navigate = useNavigate()
@@ -631,7 +637,7 @@ export function Shell() {
     const cover = () => flushSync(() => setChecking(true))
     const recheck = () => {
       cover()
-      void vault.refetch().then((answer) => { if (!answer.isError) setChecking(false) })
+      void vault.refetch().then(uncover)
     }
     const visible = () => { if (document.visibilityState === "hidden") cover(); else recheck() }
     document.addEventListener("visibilitychange", visible)
@@ -652,7 +658,7 @@ export function Shell() {
     const ask = left > 0 ? setTimeout(() => void vault.refetch(), Math.max(left / 2, left - EXPIRY_ASK_MS)) : undefined
     const timer = setTimeout(() => {
       flushSync(() => setChecking(true))
-      void vault.refetch().then((answer) => { if (!answer.isError) setChecking(false) })
+      void vault.refetch().then(uncover)
     }, left)
     return () => { clearTimeout(ask); clearTimeout(timer) }
   }, [id, vault.data?.encrypted, vault.data?.state, vault.data?.expires_at_ms, vault.refetch])
@@ -733,6 +739,8 @@ export function Shell() {
       window.removeEventListener("keydown", key)
     }
   }, [open, navigate, to])
+  const unsure = !readable && Boolean(id) && !between && (checking || !checked || uncertain || !heard)
+  const meanwhile = useCoveredTyping(id, readable ? "shown" : unsure ? "covered" : revoked ? "locked" : "gone")
   const reserveHistory = !revoked && (!id || heldCanvas || Boolean(between) || waiting)
   const host = between
     ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null }
@@ -767,7 +775,7 @@ export function Shell() {
         </div>
       )}
       <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>
-      {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>{vault.data?.state === "locked" ? "This project is locked." : vault.data?.state === "locking" && vault.data.holding !== "left" ? "Locking this project…" : "This project isn't locked yet."}</p></main> : <ProjectLocked id={id} />)}
+      {!readable && id && !between && (unsure ? <main className="gate">{meanwhile}{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate">{meanwhile}<p>{vault.data?.state === "locked" ? "This project is locked." : vault.data?.state === "locking" && vault.data.holding !== "left" ? "Locking this project…" : "This project isn't locked yet."}</p></main> : <ProjectLocked id={id}>{meanwhile}</ProjectLocked>)}
       <AnimatePresence>
         {handle?.drawer && (
           <m.aside

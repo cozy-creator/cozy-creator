@@ -471,6 +471,7 @@ pub(crate) mod tests {
     use crate::exec::graph::{DType, Moe, MoeKeys, OpGraph, Router, TensorDesc};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared, resident_step_bytes};
+    use crate::toolkit::diffusion::f32_to_bf16_bits;
 
     pub(crate) const EXPERTS: usize = 64;
     pub(crate) const TOP_K: usize = 2;
@@ -495,28 +496,40 @@ pub(crate) mod tests {
 
     /// The weights of a mixture in Qwen4's encodings: Q4_K gate and up, Q6_K down.
     pub(crate) fn mixture() -> Arc<CheckpointWeightStore> {
+        mixture_of(DIM, WeightEncoding::F32)
+    }
+
+    pub(crate) fn mixture_of(dim: usize, router_encoding: WeightEncoding) -> Arc<CheckpointWeightStore> {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         let store = Arc::new(CheckpointWeightStore::new());
-        let router: Vec<f32> =
-            (0..EXPERTS * DIM).map(|_| (noise(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
-        store.insert_f32("model", "ffn_gate_inp.weight", [EXPERTS, DIM], &router).unwrap();
+        let router = (0..EXPERTS * dim).map(|_| (noise(&mut seed) % 2001) as f32 / 1000.0 - 1.0);
+        let router = if router_encoding == WeightEncoding::F32 {
+            router.flat_map(f32::to_le_bytes).collect()
+        } else {
+            router.flat_map(|v| f32_to_bf16_bits(v).to_le_bytes()).collect()
+        };
+        store.insert_bytes("model", "ffn_gate_inp.weight", vec![EXPERTS, dim], router_encoding, router).unwrap();
         // 0.002 and 0.001 in F16, at the block's scale fields.
         let (q4, q6) = ((WeightEncoding::GgmlQ4K, 144, &[0, 2][..]), (WeightEncoding::GgmlQ6K, 210, &[208][..]));
         for (name, (encoding, block, scales)) in [("gate", q4), ("up", q4), ("down", q6)] {
-            let mut bytes: Vec<u8> = (0..EXPERTS * DIM * block).map(|_| noise(&mut seed) as u8).collect();
+            let mut bytes: Vec<u8> = (0..EXPERTS * dim * block * dim / 256).map(|_| noise(&mut seed) as u8).collect();
             for b in bytes.chunks_exact_mut(block) {
                 for &at in scales {
                     b[at..at + 2].copy_from_slice(&0x1419_u16.to_le_bytes());
                 }
             }
             let key = format!("ffn_{name}_exps.weight");
-            store.insert_bytes("model", &key, vec![EXPERTS, DIM, DIM], encoding, bytes).unwrap();
+            store.insert_bytes("model", &key, vec![EXPERTS, dim, dim], encoding, bytes).unwrap();
         }
         store
     }
 
     pub(crate) fn graph(store: &CheckpointWeightStore, tokens: usize) -> OpGraph {
-        let x = TensorDesc::contiguous(vec![1, tokens, DIM], DType::F32);
+        graph_of(store, tokens, DIM, DType::F32)
+    }
+
+    pub(crate) fn graph_of(store: &CheckpointWeightStore, tokens: usize, dim: usize, dtype: DType) -> OpGraph {
+        let x = TensorDesc::contiguous(vec![1, tokens, dim], dtype);
         let keys = MoeKeys {
             router: "ffn_gate_inp".into(),
             expert_prefix: "experts".into(),
@@ -530,7 +543,7 @@ pub(crate) mod tests {
             experts: EXPERTS,
             top_k: TOP_K,
             shared: 0,
-            hidden: DIM,
+            hidden: dim,
             act: FfnAct::SwiGlu,
             router: Router::default(),
             keys,
