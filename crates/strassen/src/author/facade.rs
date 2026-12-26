@@ -1381,6 +1381,15 @@ pub trait RequestHost {
         false
     }
     /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
+    /// Lets the handle's chat write the rows of the tokens from `from` on where they are, if that changes nothing that anyone
+    /// else reads: saved chats have those before. False if it needs a copy.
+    fn write_behind(&mut self, _handle_id: u64, _from: usize) -> bool {
+        false
+    }
+    /// Whether [`Self::write_behind`] let it.
+    fn writes_behind(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_only_handle(&self, _handle_id: u64) -> bool {
         false
     }
@@ -6172,6 +6181,8 @@ pub struct SessionRequestHost<'a> {
     declared_roles: BTreeSet<String>,
     role_adapters: BTreeMap<String, Vec<String>>,
     next_id: u64,
+    /// Tells its handles from other requests'.
+    nonce: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
     kv_caches: HashMap<u64, TieredKvStore>,
@@ -6259,6 +6270,7 @@ impl<'a> SessionRequestHost<'a> {
             declared_roles: BTreeSet::new(),
             role_adapters: BTreeMap::new(),
             next_id: 1,
+            nonce: NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed),
             handles: HashMap::new(),
             states: HashMap::new(),
             kv_caches: HashMap::new(),
@@ -7566,6 +7578,16 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn write_behind(&mut self, handle_id: u64, from: usize) -> bool {
+        let writer = (self.nonce, handle_id);
+        self.handles.get(&handle_id).is_some_and(|dev| self.session.backend_mut().write_behind(dev, writer, from))
+    }
+
+    fn writes_behind(&self, handle_id: u64) -> bool {
+        let writer = (self.nonce, handle_id);
+        self.handles.get(&handle_id).is_some_and(|dev| self.session.tensor_store().writes_behind(dev, writer))
+    }
+
     fn is_only_handle(&self, handle_id: u64) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else { return false };
         self.handles.values().filter(|other| other.id() == dev_id.id()).count() == 1
@@ -7913,8 +7935,13 @@ impl RequestHost for SessionRequestHost<'_> {
         let Some(grown) = self.session.grow_tensor(&dev_id, desc, axis)? else {
             return Ok(None);
         };
+        let wrote_behind = self.session.tensor_store().writes_behind(&grown, (self.nonce, handle_id));
         self.handles.remove(&handle_id);
-        Ok(Some(self.register_device_handle(grown)))
+        let record = self.register_device_handle(grown.clone());
+        if wrote_behind {
+            self.session.backend_mut().writer_is_now(&grown, (self.nonce, record.0));
+        }
+        Ok(Some(record))
     }
 
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
@@ -8359,7 +8386,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_saved(&dev)?;
+                self.session.retain_saved(&dev, entry.consumed)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
