@@ -82,6 +82,13 @@ pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String
     let same = &mut divided.same;
     let mut names: Vec<_> = pictures.iter().collect();
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    // The language model tends to make up looks for somebody it's told is shown. A made-up look works against the picture.
+    for entry in &mut same.people {
+        let shown = names.iter().find(|name| entry.strip_prefix(name.as_str()).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)));
+        if let Some(name) = shown {
+            *entry = name.to_string();
+        }
+    }
     for text in same.people.iter_mut()
         .chain([&mut same.look, &mut same.place, &mut same.light, &mut same.camera, &mut same.sound, &mut same.music])
         .chain(divided.segments.iter_mut().flat_map(|segment| [&mut segment.happens, &mut segment.ends]))
@@ -138,7 +145,7 @@ mod tests {
 
     fn reply(first: &str, second: &str) -> String {
         json!({
-            "same": {"look": "anime", "people": ["Amy", "the baker: a man of fifty"], "place": "a stage", "light": "a spotlight",
+            "same": {"look": "anime", "people": ["Amy — a slender woman in black", "Amyl: a man of fifty"], "place": "a stage", "light": "a spotlight",
                      "camera": "circles Amy", "sound": "rain", "music": ""},
             "segments": [{"happens": first, "ends": "Amy stands still."}, {"happens": second, "ends": "Amy bows."}],
         }).to_string()
@@ -150,7 +157,7 @@ mod tests {
         let pictures = ["Amy".to_owned()];
         let (divided, whole) = answered(&reply("Amy sings \"fly me home tonight\".", "Amy sagt: Gute Nacht"), prompt, 2, &pictures).unwrap();
         assert!(whole);
-        assert_eq!(divided.same.people[0], "<Amy>");
+        assert_eq!(divided.same.people, ["<Amy>", "Amyl: a man of fifty"]);
         assert_eq!(divided.same.camera, "circles <Amy>");
         assert_eq!(divided.segments[0].happens, "<Amy> sings \"fly me home tonight\".");
         assert_eq!(named("Amyl and <Amy>, Amy's", "Amy"), "Amyl and <Amy>, <Amy>'s");
