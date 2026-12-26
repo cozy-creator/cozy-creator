@@ -1,4 +1,4 @@
-import base64, io, json, os, subprocess, sys, time
+import base64, io, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -21,8 +21,10 @@ class Home:
         return p
     def project(s, name, plain=False):
         d = W / "projects" / name; d.parent.mkdir(exist_ok=True); pw = W / f"{name}.pass"; pw.write_text("scratch-passphrase-1")
-        s.cozy(*(["new", d, "--unencrypted"] if plain else ["new", d, "--passphrase-file", pw, "--recovery-out", W / f"{name}.rec"]), "--no-open", "--json")
-        return d
+        for _ in range(3):  # cl-1703: now and then it fails with "Broken pipe"
+            if not s.cozy(*(["new", d, "--unencrypted"] if plain else ["new", d, "--passphrase-file", pw, "--recovery-out", W / f"{name}.rec"]), "--no-open", "--json").returncode: return d
+            shutil.rmtree(d, ignore_errors=True); (W / f"{name}.rec").unlink(missing_ok=True)
+        raise SystemExit(f"{name} couldn't be made")
 
 def noise(w, h, seed, grain=6):
     """A picture with a photo's sort of detail: soft shapes and a little grain, so its files are as big as real ones."""
