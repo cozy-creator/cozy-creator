@@ -1620,11 +1620,10 @@ impl Project {
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
         let mut tasks = self.tasks.lock().expect("tasks lock");
-        let task = tokio::spawn(task);
         if tasks.stopped {
-            task.abort();
-            return task;
+            return tokio::spawn(async {});
         }
+        let task = tokio::spawn(task);
         tasks.going.retain(|task| !task.is_finished());
         tasks.going.push(task.abort_handle());
         task
