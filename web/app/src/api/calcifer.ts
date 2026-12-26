@@ -2741,12 +2741,16 @@ appearance?: Appearance | null, covered?: ProjectEventCursor | null, };
 /**
  * The canvas view, saved inside its project's database.
  */
-export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>, };
+export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>,
+/**
+ * The takes that cards show in place of the one that stands, as a person looked at them last, by id.
+ */
+viewed: Array<string>, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, viewed?: Array<string> | null, };
 
 /**
  * A canvas position and zoom level.

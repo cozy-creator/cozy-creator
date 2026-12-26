@@ -483,6 +483,45 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
   }
 })
 
+test("UI-5: A card shows the picture dropped on it last after a reload, and none was approved by it", async ({ page }, testInfo) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-5", testInfo)
+  const proj = createScratchProject("ui5_looked")
+  const pictures = [40, 48, 56].map((width) => {
+    fs.mkdirSync(testInfo.outputDir, { recursive: true })
+    const file = path.join(testInfo.outputDir, `${width}.png`)
+    fs.writeFileSync(file, makeTestPng(width))
+    return { file, width }
+  })
+  try {
+    runCozy(["apply", "-f", "-"], proj.projectDir, `shot:\n  kind: image\n  takes:\n    - file: ${pictures[0].file}\n`)
+    const box = () => (JSON.parse(runCozy(["get", "--json"], proj.projectDir)).nodes as Array<{ name: string; approved: number | null; latest: string }>).find(({ name }) => name === "shot")
+    /** The picture on the card, by its width. */
+    const shows = () => readInspection(page, (insp) => insp.cards().find(({ name }) => name === "shot")?.rendered?.media.width)
+    await page.goto(proj.url)
+    await waitForCanvasReady(page)
+    await expect.poll(shows).toBe(pictures[0].width)
+    const files = await page.context().newCDPSession(page)
+    for (const [i, { file, width }] of pictures.slice(1).entries()) {
+      const at = (await readInspection(page, (insp) => insp.pointFor("shot", "body")))!
+      for (const type of ["dragEnter", "dragOver", "drop"] as const)
+        await files.send("Input.dispatchDragEvent", { type, x: at.x, y: at.y, data: { items: [], files: [file], dragOperationsMask: 1 } })
+      await expect.poll(() => box()?.latest).toMatch(new RegExp(`^${i + 2} `))
+      await expect.poll(shows).toBe(width)
+    }
+    await shots.snap(page, "dropped_last")
+    expect(box()?.approved).toBe(1)
+    await page.reload()
+    await waitForCanvasReady(page)
+    await expect.poll(shows).toBe(pictures[2].width)
+    await shots.snap(page, "after_a_reload")
+    expect(box()?.approved).toBe(1)
+    health.assertClean("UI-5 looked at last")
+  } finally {
+    proj.cleanup()
+  }
+})
+
 test("UI-5: What is typed while an encrypted project is covered goes in where it was typed, and is dropped if the project is locked", async ({ page }, testInfo) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-5", testInfo)

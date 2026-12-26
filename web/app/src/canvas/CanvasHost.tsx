@@ -10,7 +10,7 @@ import { isProjectRetired } from "../api/transport"
 import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
-import { loadSelection, loadToolsShut, loadViewport, saveToolsShut } from "../app/view"
+import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
 import type { Canvas, Opened } from "../api/calcifer"
 import type { Project } from "../types"
 import { type Ask, asked, giveUp } from "../app/making"
@@ -287,7 +287,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   const [store] = useState(() => {
     const kept = projectId ? canvases.get(projectId) : undefined
     if (kept instanceof CanvasStore && kept.active) return kept
-    const made: CanvasStore = new CanvasStore(client, outbox.scoped(() => made.projectId, projectId), projectId, loadSelection(projectId))
+    const made: CanvasStore = new CanvasStore(client, outbox.scoped(() => made.projectId, projectId), projectId, loadSelection(projectId), loadViewed(projectId))
     return made
   })
   const focusedName = useSignal(store.focusedName)

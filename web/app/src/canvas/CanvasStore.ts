@@ -102,6 +102,7 @@ import {
   valueIn,
   valuesOf,
   viewedFailedVersion,
+  viewedTake,
   watched,
   widthFor,
 } from "./shown"
@@ -145,7 +146,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { edits, endTrimmed, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { plainProject } from "../app/view"
+import { plainProject, saveViewed } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
   EMPTY_SET,
@@ -532,6 +533,8 @@ export class CanvasStore {
   >()
   private selectedIds = new Set<NodeId>()
   private initialSelection: Set<string>
+  /** The takes that cards showed as the project was left. */
+  private initialViewed: Set<string>
   private hotId: NodeId | null = null
   private typing: { id: NodeId; fields: string; edit: string } | null = null
   private pulling: { id: NodeId; was?: Box; field?: Field; shown: Set<NodeId> } | null = null
@@ -591,6 +594,7 @@ export class CanvasStore {
     outbox: OutboxPort,
     projectId: string | null = null,
     selected: Iterable<string> = [],
+    viewed: Iterable<string> = [],
     ports?: Partial<CanvasPorts>,
   ) {
     this.client = client
@@ -599,6 +603,7 @@ export class CanvasStore {
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
     this.initialSelection = new Set(selected)
+    this.initialViewed = new Set(viewed)
     const { signal: abortSignal } = this.lifecycle
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.flush(true), {
@@ -729,6 +734,15 @@ export class CanvasStore {
     if (prev && prev.serverName !== record.serverName) {
       this.servedRevision.set(this.servedRevision.get() + 1)
     }
+    if (prev && (prev.ui.viewed !== record.ui.viewed || prev.asset !== record.asset) && viewedTake(prev) !== viewedTake(record)) this.keepViewed()
+  }
+
+  /** A reload finds each card as it was looked at last (cl-1711). */
+  private keepViewed() {
+    const project = this.projectId
+    const viewed = [...this.records.values()].flatMap((rec) => viewedTake(rec) ?? [])
+    if (!project || !saveViewed(project, viewed)) return
+    this.outbox.add({ view: `${project} viewed`, send: (once, action) => this.client.patchProjectView(project, { viewed }, { once, action }) })
   }
 
   private updateRecord(id: NodeId, fn: (record: NodeRecord) => NodeRecord, notify = true): NodeRecord | undefined {
@@ -929,6 +943,7 @@ export class CanvasStore {
     this.versionFetchInFlight.clear()
     this.selectedIds.clear()
     this.initialSelection.clear()
+    this.initialViewed.clear()
     this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
     for (const told of [...this.hearing]) told()
@@ -2719,6 +2734,7 @@ export class CanvasStore {
 
       const attachedTo = row.attached_to?.trim() || undefined
       const collapsed = Boolean(row.collapsed && item.asset?.kind === "text") || undefined
+      const looked = item.asset?.prefixes?.find((take) => take.id && this.initialViewed.delete(take.id))?.number
       const render: RenderOverlay = making.length
         ? {
             kind: "streaming",
@@ -2749,6 +2765,7 @@ export class CanvasStore {
           noMachine: item.noMachine,
           warnings: item.warnings,
           landing: this.landings.delete(item.name) || undefined,
+          viewed: looked === item.asset?.version ? undefined : looked,
           attachedTo,
           attachedHostId: attachedTo ? this.findHostIdByName(attachedTo) : undefined,
           collapsed,

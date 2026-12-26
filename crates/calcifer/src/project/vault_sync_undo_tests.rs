@@ -747,3 +747,26 @@ async fn a_pin_follows_its_photo_to_a_new_name() {
         }
     }
 }
+
+/// Which takes the cards show is the view of who sits here (cl-1711): no edit of the project, so nothing for Undo, and no other computer gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_cards_show_is_no_edit_and_stays_on_its_computer() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let (status, said) = ask("POST", &a, "assets", json!({"name": "note", "tool": "", "fields": {"text": "x"}})).await;
+    assert!((200..300).contains(&status), "{said}");
+    let project = async || (names::opened(&a.1).seq, ask("GET", &a, "history?limit=200", Value::Null).await.1);
+    let viewed = async |of: &Computer| serde_json::from_str::<Value>(&ask("GET", of, "view", Value::Null).await.1).unwrap()["viewed"].clone();
+    let before = project().await;
+    let (status, said) = ask("PATCH", &a, "view", json!({"viewed": ["a-take"]})).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(project().await, before);
+    for of in [&a, &b, &a] {
+        f.sync_open(&of.1, &of.0).await.unwrap();
+    }
+    assert!(names::opened(&b.1).written.get("note").is_some());
+    // The rest of the view is saved by itself, and leaves this as it is.
+    assert_eq!(ask("PATCH", &a, "view", json!({"selection": ["note"]})).await.0, 200);
+    assert_eq!((viewed(&a).await, viewed(&b).await), (json!(["a-take"]), json!([])));
+}

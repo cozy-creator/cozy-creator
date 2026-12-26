@@ -17,6 +17,9 @@ pub struct ProjectView {
     pub viewport: Option<ProjectViewport>,
     #[serde(default)]
     pub selection: Vec<String>,
+    /// The takes that cards show in place of the one that stands, as a person looked at them last, by id.
+    #[serde(default)]
+    pub viewed: Vec<String>,
 }
 
 /// Supplied view fields replace the corresponding saved fields.
@@ -27,6 +30,8 @@ pub struct ProjectViewPatch {
     pub viewport: Option<ProjectViewport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewed: Option<Vec<String>>,
 }
 
 /// A canvas position and zoom level.
