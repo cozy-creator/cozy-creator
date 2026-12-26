@@ -2640,12 +2640,16 @@ mod tests {
         // Its output, and 2 MiB to spare.
         session.spec.hw_budget.usable_vram_bytes = whole.least_bytes().unwrap() + (6 << 20);
         let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
-        let ids: BTreeSet<u64> = tensors.iter().map(DeviceTensorId::id).collect();
-        let planned = session.backend.tensor_store().bytes_on_device(&ids);
-        assert_eq!(planned, 16 << 20);
-        let nodes = |planned| session.plans_that_fit(&graph, planned).unwrap().0.graph.nodes.len();
-        assert_eq!(nodes(planned), graph.nodes.len(), "it fits whole");
-        assert!(nodes(0) > graph.nodes.len(), "beside as much of others' it doesn't");
+        let (beside, _) = session.plans_that_fit(&graph, 0).unwrap();
+        assert!(beside.graph.nodes.len() > graph.nodes.len(), "beside as much of others' it doesn't");
+        // While they lie on the card, the next step takes the same plans.
+        assert_eq!([(); 2].map(|()| session.resolve_beside(&graph, 16 << 20).unwrap().1), [false, true]);
+        let bound = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
+        // Without its first input the step is planned, but doesn't run.
+        assert!(session.execute_planned(&graph, &bound, &BTreeMap::new(), false, Drafted::No, None).is_err());
+        let (planned, cached, _) = session.resolve_compiled(&graph).unwrap();
+        assert!(cached);
+        assert_eq!(planned.ladder.graph.nodes.len(), graph.nodes.len(), "it fits whole");
     }
 
     const BLOCK: u64 = 4 << 20;
