@@ -229,6 +229,8 @@ pub(crate) struct ExpertFit {
     pub within_answer: bool,
     /// The first layers whose experts RAM could be page-locked for, once it couldn't be for all that should have left.
     ram_for: Option<usize>,
+    /// How many layers had slots before other programs needed the RAM of some.
+    pub gave_back: Option<usize>,
     /// Steps run since one lacked memory or experts came back from being streamed, a draft head's too.
     pub steps: u64,
     /// How many to stream before a lack of memory is taken to be over, and what the chat kept that met it.
@@ -434,6 +436,41 @@ impl ExpertFit {
             self.lacked_with = self.state;
         }
         true
+    }
+
+    /// Has slots in fewer layers, so that `owed` bytes of RAM can be given back, as long as the model stays on the card with
+    /// that. If it can't and that leaves less than `needed`, its layers are streamed, with no experts in RAM. False if nothing
+    /// changes.
+    pub(crate) fn give_back(
+        &mut self,
+        limits: ExpertLimits,
+        state: u64,
+        (owed, needed): (u64, u64),
+        ram: impl FnMut(&[ExpertLayer]) -> bool,
+    ) -> bool {
+        let Some(now) = self.slots.filter(|_| self.resident) else { return false };
+        self.state = state;
+        let slots = self.fewest();
+        let stays = |layers| self.fits(limits, Some(SlotLayers { layers, slots }), SPARE_BYTES);
+        let least = (1..now.layers).find(|&layers| stays(layers)).unwrap_or(now.layers);
+        let (mut layers, mut given) = (now.layers, 0);
+        while given < owed && layers > least {
+            layers -= 1;
+            given += self.layers[layers].bytes_in_ram();
+        }
+        if given < needed {
+            layers = 0;
+        }
+        if layers == now.layers {
+            return false;
+        }
+        self.gave_back = self.gave_back.max(Some(now.layers));
+        self.choose_fewer(limits, Some(layers), ram)
+    }
+
+    /// There's RAM again for the experts that gave theirs back: the next choice is as if they never had.
+    pub(crate) fn take_back(&mut self) {
+        (self.ram_for, self.chosen, self.gave_back) = (None, false, None);
     }
 
     /// How each layer keeps its experts: in these slots, or all on the card.
@@ -1032,6 +1069,25 @@ pub(crate) mod tests {
         assert_eq!((fit.slots, fit.resident), (None, false));
         assert!(!fit.choose(card, GIB / 3, |_| unreachable!()), "and not asked for with every chat that grows");
         assert!(!fit.choose_fewer(card, Some(0), ram_for(40)));
+    }
+
+    #[test]
+    fn ram_that_other_programs_need_is_given_back_and_later_taken_again() {
+        let (mut fit, card, state) = (qwen4(), card_of(15 * GIB), GIB / 4);
+        let layer = fit.layers[0].bytes_in_ram();
+        assert!(fit.choose(card, state, ram_for(40)));
+        let all = fit.slots.unwrap();
+        assert!(fit.give_back(card, state, (2 * layer - 1, 0), ram_for(40)));
+        assert_eq!(fit.slots.unwrap().layers, all.layers - 2);
+        // Many times slower only if others have to have more than the model can do without on the card.
+        assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
+        assert!(fit.resident && fit.fits(card, fit.slots, 0));
+        assert!(!fit.give_back(card, state, (40 * layer, 0), ram_for(40)));
+        assert!(fit.give_back(card, state, (40 * layer, layer), ram_for(40)));
+        assert_eq!((fit.slots, fit.resident), (None, false));
+        fit.take_back();
+        assert!(fit.choose(card, state, ram_for(40)));
+        assert_eq!(fit.slots, Some(all));
     }
 
     /// What the card does with a step: the table changes, the copies run, the products read the slots.

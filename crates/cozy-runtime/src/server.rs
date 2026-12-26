@@ -1784,6 +1784,10 @@ impl ExecutorSession {
                 self.on_preview(&preview.request_id, preview.for_ms);
                 Ok(None)
             }
+            Command::GiveBackRam(ram) => {
+                give_back_ram(ram);
+                Ok(None)
+            }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
                 self.emit_residency_report(writer, true)?;
@@ -5770,6 +5774,7 @@ impl ExecutorSession {
             self.worker_state
                 .set_worker_incarnation(invoke.worker_incarnation);
         }
+        varena::global_pinned_host_budget().owe(0, 0);
         if let Some(credit_bytes) = invoke.host_ram_credit_bytes {
             self.worker_state.set_host_ram_credit_bytes(credit_bytes);
             self.vram_authority
@@ -6735,6 +6740,7 @@ fn run_prepared_plugin_invoke(
     } = exec;
 
     let req_id = invoke.request_id.clone();
+    let _running = RunningCall::start(&req_id);
     let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
     let slots_view: Vec<BoundSlot<'_>> = owned_slots.iter().map(OwnedBoundSlot::as_bound).collect();
     let binding = AppBinding {
@@ -10655,6 +10661,64 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
         || lower.contains("ncclunhandledcudaerror")
 }
 
+/// The next step gives it back, between two steps of what runs.
+fn give_back_ram(ram: executor_api::GiveBackRam) {
+    let [bytes, needed] = [ram.bytes, ram.needed].map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+    varena::global_pinned_host_budget().owe(bytes, needed);
+}
+
+/// Until it drops, the calls are told once each that they go on much slower for want of RAM.
+struct TellsSlower;
+
+impl TellsSlower {
+    fn through(sink: Arc<dyn FrameSink>) -> Self {
+        varena::when_runs_slow_down(Some(Arc::new(move || {
+            for (call, told) in RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+                if std::mem::replace(told, true) {
+                    continue;
+                }
+                let frame = Frame {
+                    event: Some(Event::Progress),
+                    request_id: call.clone(),
+                    kind: Kind::Log,
+                    name: "Other programs need this computer's RAM, so this goes on much slower.".into(),
+                    value: json!("warning"),
+                    ..Frame::default()
+                };
+                if let Ok(frame) = serde_json::to_value(&frame) {
+                    let _ = sink.send_frame(&frame);
+                }
+            }
+        })));
+        Self
+    }
+}
+
+impl Drop for TellsSlower {
+    fn drop(&mut self) {
+        varena::when_runs_slow_down(None);
+    }
+}
+
+/// The calls that run in this process now, and whether each was told that it's slower for want of RAM.
+static RUNNING_CALLS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// One of them, until it drops.
+struct RunningCall(String);
+
+impl RunningCall {
+    fn start(id: &str) -> Self {
+        RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned(), false);
+        Self(id.to_owned())
+    }
+}
+
+impl Drop for RunningCall {
+    fn drop(&mut self) {
+        RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
 /// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`,
 /// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
@@ -10683,6 +10747,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
     let (llm_yield_sink, state_sink) = (yield_sink.clone(), yield_sink.clone());
+    let _tells = yield_sink.clone().map(TellsSlower::through);
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10754,6 +10819,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     yield_cmd.attempt_id,
                                 );
                             }
+                            Ok(Command::GiveBackRam(ram)) => give_back_ram(ram),
                             Ok(Command::AbortNcclComm(abort)) => {
                                 if abort.worker_incarnation == 0
                                     || abort.worker_incarnation

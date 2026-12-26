@@ -331,7 +331,8 @@ fn room(cgroup: &Path, limits: &[&str], usage: &str) -> Option<i64> {
     Some(bound.saturating_sub(used.saturating_sub(inactive.saturating_add(active))) as i64)
 }
 
-/// `/proc/<pid>/status`'s `RssAnon`.
+/// `/proc/<pid>/status`'s `RssAnon` and `RssShmem`. RAM that a process had CUDA lock is in the first, RAM that CUDA gave it
+/// locked in the second.
 pub(super) fn resident(pid: u32) -> io::Result<super::Resident> {
     let text = fs::read_to_string(format!("/proc/{pid}/status"))?;
     let field = |name: &str| {
@@ -340,7 +341,7 @@ pub(super) fn resident(pid: u32) -> io::Result<super::Resident> {
             .map(|kib| kib * 1024)
             .ok_or_else(|| io::Error::other(format!("no {name} in /proc/{pid}/status")))
     };
-    Ok(super::Resident { anon: field("RssAnon")? })
+    Ok(super::Resident { anon: field("RssAnon")? + field("RssShmem")? })
 }
 
 pub(super) fn process(pid: u32) -> io::Result<ProcessMemory> {
@@ -367,6 +368,17 @@ pub(super) fn process(pid: u32) -> io::Result<ProcessMemory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CUDA locks RAM as shared memory.
+    #[test]
+    fn a_process_holds_its_shared_memory_too() {
+        let held = || resident(std::process::id()).unwrap().anon;
+        let before = held();
+        let mut shared = crate::shm::SharedSlab::create("held", 64 << 20).unwrap();
+        shared.as_mut_slice().fill(1);
+        let more = held().saturating_sub(before);
+        assert!(more >= 48 << 20, "{more}");
+    }
 
     /// By a rental whose host swaps to a file and whose container may not, and by hosts without such a limit.
     #[test]

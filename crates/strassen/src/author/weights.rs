@@ -1801,6 +1801,11 @@ impl CheckpointWeightStore {
         self.adapters_changed(&mut st)
     }
 
+    /// Drops merged weights of no plan until `bytes` of RAM are free again: they can be merged anew. Returns how many are.
+    pub(crate) fn give_back_ram(&self, bytes: usize) -> usize {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).baked_cache.give_back(bytes)
+    }
+
     /// Keep merged weights in `cache`. Stores can share one: every entry names its store.
     pub fn attach_baked_cache(&self, cache: Arc<BakedWeightCache>) {
         self.state

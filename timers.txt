@@ -176,6 +176,7 @@ crates/engine/src/machine/receipt.rs | opened | recv_timeout | SAMPLE_INTERVAL |
 crates/engine/src/machine/receipt.rs | opened#2 | recv_timeout | 250ms | e | post-exit pipe drain grace for startup receipt
 crates/engine/src/machine/speed.rs | first_download | tokio::timeout | GAP | d | link-speed floor observation window (owner ruling)
 crates/engine/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
+crates/engine/src/memory.rs | Host::asked_in_vain | elapsed_cmp | LEAST_BETWEEN | e | with less than 1 GiB left to other programs, runs pause, or end and go back in line, once a whole look passed and nothing came back
 crates/engine/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
 crates/engine/src/private_io.rs | taken | elapsed_cmp | 20ms | e | a run gives its GPU back once the thread that takes its files from its project's folder hasn't moved for platform::contain::STALL; one that moves is waited for
 crates/engine/src/private_io.rs | taken | wait_timeout | 20ms | n | how often that thread is looked at
