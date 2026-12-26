@@ -473,7 +473,7 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
   | | GPU memory limit | measured |
   |---|---|---|
   | 5 s from text | 6 GiB | 59 s (RTX 5090) |
-  | 15 s from text | 6 GiB | 371 s; 364 s at 8 GiB, 351 s at 12 (RTX 4090 at 350 W), the same file each time |
+  | 15 s from text | 5 GiB | 378 s; 368 s at 6 GiB, 365 s at 8, 351 s at 12 (RTX 4090 at 350 W), the same file each time. Another program really held the rest of the card; no 6 GB card was tried |
   | 5 s, `generate` with a 5 s clip as reference | 6 GiB | 240 s (RTX 4090 at 350 W) |
   | 5 s, `edit` of a 5 s clip with two pictures | 10 GiB, less not tried | 273 s (RTX 5090) |
   | 15 s, `generate` with a 15 s clip and a picture | 12 GiB, with nothing else on the card: 2 MiB stay free | 1,528 s (RTX 4090 at 350 W) |
