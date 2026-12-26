@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use cozy_plugin_spec::ImageFormat;
+use executor_api::StagedInputError;
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::author::{ChildDispatcher, ChildWaitPermit};
@@ -17,7 +19,6 @@ use strassen::{Error, Result};
 use strassen_model::LazyResource;
 use tensorfs::store::{Checkpoint, ObjectFetcher};
 
-use crate::media_io::{ImageFormat, StagedInputError};
 use crate::plugin_host::TeBinding;
 use crate::server::{GeneratedImage, OutputSchema};
 
@@ -92,6 +93,30 @@ pub fn strip_unconsumed_host_fields(payload: &Value, consumed_fields: &[&str]) -
 // ============================================================================
 // Binding, LoadCtx, RunCtx, Policies, and Outputs
 // ============================================================================
+
+/// Semantic role of a prompt-referenced image (`<name>` = `Reference`, `<edit:name>` = `Edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferenceRole {
+    #[default]
+    Reference,
+    Edit,
+}
+
+impl ReferenceRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Edit => "edit",
+        }
+    }
+}
+
+/// A picture as it reached the model: the digest of the bytes decoded and its role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundReference {
+    pub digest: String,
+    pub role: ReferenceRole,
+}
 
 /// Semantic residency and hot-swap role of a bound checkpoint slot (`cl-1499`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -578,7 +603,7 @@ pub enum AppOutputs {
         height: u32,
         seed: u64,
         /// Each picture the model read, in its order (`result.references`).
-        references: Vec<crate::media_io::BoundReference>,
+        references: Vec<BoundReference>,
         /// The model's own request fields as the run used them (`steps`, `guidance`), and what else it says of the run.
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,

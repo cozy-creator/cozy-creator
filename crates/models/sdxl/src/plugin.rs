@@ -41,13 +41,12 @@ use strassen::tokenizer::Tokenizer;
 use strassen::nn;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::DenoiseGeometry;
-use strassen_components::media::encode_image_rgba;
 use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
 use strassen_media::edit_frame::{EditFrame, PreparedEditFrame, is_pure_outpaint, prepare_edit_frame};
 use strassen_media::fit::SizeRule;
 use strassen_media::image::{
-    ImageOutputFormat, decode_image_file_rgb, decode_image_file_rgba, f32_chw_to_rgba_u8,
-    rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
+    ImageOutputFormat, decode_image_file_rgb, decode_image_file_rgba, encode_image_rgba,
+    f32_chw_to_rgba_u8, rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
 };
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
