@@ -611,9 +611,9 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     /// How each graph's last run fitted.
     fits: HashMap<ExecutableKey, Fit>,
-    /// The graphs for which RAM had no room for what leaves the card with their blocks, and how they run instead until
-    /// the request ends: with all of it there.
-    on_card: HashMap<GraphFingerprint, Arc<OpGraph>>,
+    /// This request's graphs in which something travels ([`OpGraph::travels`]), each with all of it on the card for the
+    /// whole run instead. `None`: the card has no room for that.
+    on_card: HashMap<GraphFingerprint, Option<Arc<OpGraph>>>,
     /// Whether the tensors of all running requests stay on the card beside the last step.
     running_fit: bool,
     draft_head: DraftHead,
@@ -2066,6 +2066,34 @@ impl AuthorSession {
         })
     }
 
+    /// `graph` with nothing that travels, if the card has room for it beside its smallest plan.
+    fn on_card_beside_a_plan(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> AuthorResult<Option<Arc<OpGraph>>> {
+        if let Some(known) = self.on_card.get(&graph.fingerprint) {
+            return Ok(known.clone());
+        }
+        let on_card = Arc::new(graph.clone().with_all_beside());
+        let fits = match self.resolve_compiled(&on_card) {
+            Err(err) if err.lacks_room_on_card() => false,
+            compiled => {
+                let compiled = compiled?.0;
+                let ladder = &compiled.ladder;
+                let kept = self.backend.kept_bytes(&tensors_of(inputs), &BTreeSet::new());
+                let beside = kept.saturating_add(surviving_bytes(&on_card, output_bindings)).max(on_card.beside);
+                let least = ladder.peak(ladder.last()).saturating_add(beside);
+                self.backend.room().is_none_or(|room| least <= room)
+            }
+        };
+        tracing::info!(fits, "a step with all that its blocks read and make on the card");
+        let on_card = fits.then_some(on_card);
+        self.on_card.insert(graph.fingerprint, on_card.clone());
+        Ok(on_card)
+    }
+
     fn plan_and_execute(
         &mut self,
         graph: &OpGraph,
@@ -2075,8 +2103,18 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        if let Some(on_card) = self.on_card.get(&graph.fingerprint).cloned() {
-            return self.plan_and_execute(&on_card, inputs, output_bindings, allow_graph_capture, drafted, parent);
+        // With all of it on the card a run copies the least, and needs no RAM.
+        if !graph.travels.is_empty()
+            && let Some(on_card) = self.on_card_beside_a_plan(graph, inputs, output_bindings)?
+        {
+            let parent = parent.as_deref_mut();
+            match self.plan_and_execute(&on_card, inputs, output_bindings, allow_graph_capture, drafted, parent) {
+                Err(err) if err.lacks_room_on_card() => {
+                    tracing::info!("from now on what only one block of this step reads or makes goes where its weights go: {err}");
+                    self.on_card.insert(graph.fingerprint, None);
+                }
+                done => return done,
+            }
         }
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let ladder = &compiled.ladder;
@@ -2105,19 +2143,6 @@ impl AuthorSession {
         };
         let (bound_out, step_down) = match run(&mut self.backend) {
             Ok(ok) => ok,
-            Err(err) if err.lacks_ram() && !graph.travels.is_empty() => {
-                tracing::info!("a step keeps all that it reads and makes on the card: {err}");
-                let on_card = Arc::new(graph.clone().with_all_beside());
-                let done = self.plan_and_execute(&on_card, inputs, output_bindings, allow_graph_capture, drafted, parent);
-                return match done {
-                    Err(refused) if refused.lacks_room_on_card() => Err(err.into()),
-                    Err(failed) => Err(failed),
-                    Ok(done) => {
-                        self.on_card.insert(graph.fingerprint, on_card);
-                        Ok(done)
-                    }
-                };
-            }
             Err(err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. })) => {
                 if let Some(parent) = parent.as_deref_mut()
                     && self.same_cuda_device_engine(parent.backend.engine())

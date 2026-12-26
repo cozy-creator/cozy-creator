@@ -868,10 +868,20 @@ impl DeviceTensorStore {
         self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, "what_travels_with_blocks").map(drop)
     }
 
-    /// RAM for a tensor of `len` bytes that is still to be made.
-    pub(crate) fn ram_for(&self, len: usize) -> Result<RamForTensor, ExecError> {
-        let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "ram_for_output")?;
-        Ok(RamForTensor { bytes: vec![0; len], reserved })
+    /// RAM for tensors of `lens` bytes that are still to be made. The system gives pages only as they are written to,
+    /// which takes one thread longer than the card's copy later.
+    pub(crate) fn ram_for(&self, lens: &[usize]) -> Result<Vec<RamForTensor>, ExecError> {
+        let reserve = |&len: &usize| self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "ram_for_output");
+        let reserved = lens.iter().map(reserve).collect::<Result<Vec<_>, _>>()?;
+        let mut ram: Vec<_> = reserved.into_iter().map(|reserved| RamForTensor { bytes: Vec::new(), reserved }).collect();
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+        std::thread::scope(|scope| {
+            for part in ram.chunks_mut(lens.len().div_ceil(threads).max(1)) {
+                // Zeros would be promised, not written.
+                scope.spawn(|| part.iter_mut().for_each(|ram| ram.bytes = vec![1; ram.reserved.bytes()]));
+            }
+        });
+        Ok(ram)
     }
 
     pub(crate) fn insert_in_ram(&mut self, desc: TensorDesc, ram: RamForTensor) -> Result<DeviceTensorId, ExecError> {

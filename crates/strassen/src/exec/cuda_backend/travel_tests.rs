@@ -145,18 +145,17 @@ fn without_ram_for_what_leaves_the_card_a_run_ends_and_loses_nothing() {
     assert_eq!(be.readback_device_tensor(&made[BLOCKS]).unwrap(), want);
 }
 
-/// Fails if such a step ends, or takes a smaller plan, which needs more RAM still.
+/// Fails if something goes to RAM that has room on the card, or if a step says that the card is full where RAM is.
 #[test]
-fn without_that_ram_a_step_keeps_all_of_it_on_the_card_if_it_can() {
+fn all_of_it_stays_on_the_card_where_a_plan_has_room_beside_it() {
     let [_, graph] = graphs("model");
-    let rows = |rows: usize| varena::PinnedHostBudget::with_limit(rows * ROW as usize);
-    // One block stays in 11 MiB. Beside the plans of a larger one there's room for all rows.
-    let session = |card_mib: u64, ram| {
+    // Beside the plans of the larger card there's room for all rows, and one block's stay on the smaller one.
+    let session = |card_mib: u64, limit_mib: u64, rows: usize| {
         let spec = RequestSpec::new(1, OperationId::new("test", "travel"), budget(card_mib));
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         let inputs = fill(session.backend_mut());
-        session.backend_mut().config_mut().oom_limit_bytes = Some(11 << 20);
-        session.backend_mut().set_host_ram_tier_budget(ram);
+        session.backend_mut().config_mut().oom_limit_bytes = Some(limit_mib << 20);
+        session.backend_mut().set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(rows * ROW as usize));
         (session, inputs)
     };
     let step = |session: &mut AuthorSession, inputs: &[DeviceTensorId]| {
@@ -166,21 +165,19 @@ fn without_that_ram_a_step_keeps_all_of_it_on_the_card_if_it_can() {
         let made: Vec<Vec<u8>> = graph.outputs.iter().map(&mut read).collect();
         Ok::<_, crate::author::AuthorError>((made, session.stats().host_ram_tier_bytes / ROW))
     };
-    let (mut roomy, inputs) = session(64, rows(2 * BLOCKS));
-    let (want, away) = step(&mut roomy, &inputs).unwrap();
-    assert!(away > 0 && away % 2 == 0, "{away}");
+    let (mut large, inputs) = session(64, 26, 0);
+    let (want, away) = step(&mut large, &inputs).unwrap();
+    assert_eq!(away, 0);
+    assert_eq!(step(&mut large, &inputs).unwrap(), (want.clone(), 0));
 
-    let (mut short, its_inputs) = session(64, rows(1));
-    for _ in 0..2 {
-        assert_eq!(step(&mut short, &its_inputs).unwrap(), (want.clone(), 0));
-    }
-    // Those that were in RAM by then come back. What the first step made stays there.
-    roomy.backend_mut().set_host_ram_tier_budget(rows(0));
-    assert_eq!(step(&mut roomy, &inputs).unwrap(), (want, away / 2));
+    let (mut small, inputs) = session(16, 11, 2 * BLOCKS);
+    let (made, away) = step(&mut small, &inputs).unwrap();
+    assert!(made == want && away > 0 && away % 2 == 0, "{away}");
 
-    let (mut small, its_inputs) = session(16, rows(1));
-    let refused = step(&mut small, &its_inputs).unwrap_err();
+    let (mut full, inputs) = session(16, 11, 1);
+    let refused = step(&mut full, &inputs).unwrap_err();
     assert!(refused.lacks_room_on_card() && matches!(&refused, crate::author::AuthorError::Exec(err) if err.lacks_ram()), "{refused:?}");
+    assert_eq!(full.stats().host_ram_tier_bytes, 0);
 }
 
 /// Fails if what the plan counts already is counted beside it too: then no weight seems to help.

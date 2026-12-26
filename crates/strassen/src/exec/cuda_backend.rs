@@ -9501,10 +9501,9 @@ impl ExecBackend for LiveExecBackend {
             .filter(|id| output_bindings.get(id).copied() == Some(ExecOutputBinding::Device))
             .partition(|&id| plan.away(graph, id));
         self.outputs_in_ram.clear();
-        for val in to_ram {
-            let ram = self.tensor_store.ram_for(plan.arena.value_slices[&val].len as usize);
-            self.outputs_in_ram.insert(val, ram.map_err(|err| err.measured_by(self))?);
-        }
+        let lens: Vec<usize> = to_ram.iter().map(|val| plan.arena.value_slices[val].len as usize).collect();
+        let ram = self.tensor_store.ram_for(&lens).map_err(|err| err.measured_by(self))?;
+        self.outputs_in_ram = to_ram.into_iter().zip(ram).collect();
         if device_out_ids.is_empty() {
             #[cfg(feature = "cuda")]
             if let Some(state) = self.cuda_state.as_mut() {
