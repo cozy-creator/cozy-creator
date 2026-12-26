@@ -11,7 +11,7 @@ import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
-import { Asks, canWork, Did, LetsWork } from "./ChatWork"
+import { Asks, Did } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
@@ -374,7 +374,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           focusComposer()
         }}><Icon name="plus" />New conversation</button>
       </div>
-      {settings && <div className="chat-settings canvas-control">{canWork(store.toolFieldsOf(name)) && <LetsWork name={name} view={view} />}<AssetEdit name={name} view={view} editing asked={field} /></div>}
+      {settings && <div className="chat-settings canvas-control"><AssetEdit name={name} view={view} editing asked={field} /></div>}
       <div
         className="chat-said"
         ref={list}

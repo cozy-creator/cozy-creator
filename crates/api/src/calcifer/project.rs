@@ -344,7 +344,7 @@ pub struct Called {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// One of Cozy's functions, which the box lists by name (cl-1486).
+    /// One of Cozy's functions (cl-1486).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     /// What it did, in a few words, once it has: `Changed shot_2`.
@@ -355,8 +355,8 @@ pub struct Called {
     pub failed: bool,
 }
 
-/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
-/// name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
+/// can call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Function {

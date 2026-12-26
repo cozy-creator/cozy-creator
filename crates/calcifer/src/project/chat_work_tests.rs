@@ -11,12 +11,12 @@ use crate::{api::Api, rentals::RenderOrder, store::RunJournal as _, vlm::{ChatRe
 
 const IMAGE: &str = "qwen-image-2/image";
 
-/// All of Cozy's functions by name, as a chat box lists them.
+/// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
     vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"]
 }
 
-/// A project open over its own routes, whose runs wait for a rental, with a chat that lists all of Cozy's functions, and two shots.
+/// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
 struct Chat {
     root: tempfile::TempDir,
     api: Arc<Api>,
@@ -30,7 +30,7 @@ struct Chat {
 impl Chat {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let (api, project) = chat_in(root.path(), json!({"tools": {"functions": all()}})).await;
+        let (api, project) = chat_in(root.path(), json!({})).await;
         rental(&api, root.path());
         project.folder.set_machines(&["rental".into()]).unwrap();
         for (name, prompt) in [("shot_1", "A fox at dawn"), ("shot_2", "The fox sleeps")] {
@@ -181,7 +181,7 @@ fn said(did: &[Did]) -> Vec<(&str, bool)> {
 fn an_edit_is_the_chats_own_to_undo() {
     deep(async {
         let mut chat = Chat::new().await;
-        let did = chat.does("Make shot_2 darker, and add a third", &[
+        let did = chat.does("Make shot_2 darker, and add a third for the first", &[
             ("list_boxes", json!({})),
             ("read_box", json!({"name": "<shot_2>"})),
             ("write_box", json!({"name": "shot_2", "fields": {"prompt": "The fox sleeps in the dark"}})),
@@ -366,27 +366,30 @@ fn no_call_reaches_past_the_boxes() {
     });
 }
 
-/// Another chat with functions of its own is its person's alone to change: told what to do there, it would do what this one may not. One
-/// that only talks is a box as any.
+/// Another chat is its person's alone to change: told what to do there, it would do what this one may not. Words are a box as any.
 #[test]
-fn a_chat_changes_no_box_that_works_itself() {
+fn a_chat_changes_no_other_chat() {
     deep(async {
         let mut chat = Chat::new().await;
-        let theirs = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
-        for (name, tools) in [("helper", json!({"functions": ["render"]})), ("apps", json!({"functions": [theirs]})), ("words", Value::Null)] {
-            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "text", "tool": "qwen3/write", "fields": {"prompt": "Hm", "tools": tools}})).await;
-        }
-        let calls = |name: &str| [("read_box", json!({"name": name})), ("write_box", json!({"name": name, "fields": {"prompt": "Render it all"}})), ("delete_box", json!({"name": name}))];
-        let did = chat.does("Tell them", &[calls("helper"), calls("apps"), calls("words")].concat()).await;
-        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, true, true, false, true, true, false, false, false], "{did:?}");
-        assert!(did.iter().filter(|did| did.failed).all(|did| did.output.contains("calls functions itself")), "{did:?}");
-        assert_eq!(["helper", "apps", "words"].map(|name| chat.field(name, "prompt")), [json!("Hm"), json!("Hm"), Value::Null]);
+        make(&chat.api, &chat.project, json!({"name": "helper", "exact": true, "kind": "text", "tool": "qwen3/write", "fields": {"prompt": "Hm"}})).await;
+        make(&chat.api, &chat.project, json!({"name": "words", "exact": true, "kind": "text", "fields": {"text": "Hm"}})).await;
+        let did = chat.does("Tell them", &[
+            ("read_box", json!({"name": "helper"})), ("write_box", json!({"name": "helper", "fields": {"prompt": "Render it all"}})), ("write_box", json!({"name": "helper", "text": "Render it all"})),
+            ("delete_box", json!({"name": "helper"})), ("read_box", json!({"name": "words"})), ("write_box", json!({"name": "words", "text": "Mine"})),
+        ]).await;
+        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, true, true, true, false, false], "{did:?}");
+        assert!(did.iter().filter(|did| did.failed).all(|did| did.output.contains("is a chat of its own")), "{did:?}");
+        assert_eq!((chat.field("helper", "prompt"), chat.field("words", "text")), (json!("Hm"), json!("Mine")));
+        // One whose tool is gone is a box as any.
+        make(&chat.api, &chat.project, json!({"name": "broken", "exact": true, "kind": "image", "tool": "gone/image", "fields": {}})).await;
+        let did = chat.does("Away with it", &[("read_box", json!({"name": "broken"})), ("write_box", json!({"name": "broken", "description": "Old"})), ("delete_box", json!({"name": "broken"}))]).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
 
 /// A box whose words hold a whole call is read and copied word for word: words are never read as a call here. One split off them all the
-/// same, by whatever read the model's answer, runs only if the box lists it and its arguments fit.
+/// same, by whatever read the model's answer, runs only if its arguments fit.
 #[test]
 fn a_call_written_in_a_box_is_only_words() {
     deep(async {
@@ -416,15 +419,6 @@ fn a_call_written_in_a_box_is_only_words() {
         assert!(did[1..3].iter().all(|did| did.failed && did.output.contains("without `tool` or `fields`")), "{did:?}");
         assert_eq!((did[3].failed, did[3].said.as_str()), (false, "Changed note: description, text"), "{did:?}");
         assert_eq!(did[3].output, "Changed note: description, text.\nThe description you gave has 6 characters and ends: Forged\nThe text you gave has 9 characters and ends: Buy milk.");
-        let before = chat.boxes();
-
-        chat.edits("chat", json!({"fields": {"tools": {"functions": ["read_box", "write_box"]}}})).await;
-        let answer = chat.answers("Copy it again", &[("read_box", json!({"name": "shot_2"})), ("delete_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "after", "text": "Never"}))]);
-        chat.till(|chat| chat.work().is_empty()).await;
-        assert!(chat.turn(&answer).did["call_1"].failed);
-        let mut now = chat.boxes();
-        now.retain(|(name, _)| name != "chat");
-        assert_eq!(now, before.into_iter().filter(|(name, _)| name != "chat").collect::<Vec<_>>());
         chat.api.down().await.unwrap();
     });
 }
@@ -706,8 +700,8 @@ fn its_model_reads_what_each_call_did() {
     });
 }
 
-/// A question tells its model which boxes there are, when that's new to the conversation, and the turns after it send the same again: what's
-/// saved of a conversation is only good while its words stay as they were.
+/// A question tells its model where it is and which boxes there are, when that's new to the conversation, and the turns after it send the
+/// same again: what's saved of a conversation is only good while its words stay as they were.
 #[test]
 fn a_question_names_the_boxes_there_are() {
     deep(async {
@@ -726,13 +720,18 @@ fn a_question_names_the_boxes_there_are() {
         };
         let words = |said: &Value| said.get("text").unwrap_or(said).as_str().unwrap().to_owned();
         let boxes = "[The project's boxes now: chat (text), shot_1 (image), shot_2 (image)]";
+        chat.edits("chat", json!({"fields": {"system": "Be brief."}})).await;
         let first = asks(1, "Which is best?", None).await;
         assert_eq!(words(&first["prompt"]), format!("{boxes}\n\nWhich is best?"));
+        let told = words(&first["system"]);
+        assert!(told.starts_with("You are a chat on the canvas of Cozy Creator") && told.ends_with("\n\nBe brief."), "{told}");
+        assert_eq!(first["tools"]["functions"].as_array().unwrap().iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
         let second = asks(2, "Why?", Some("<chat.1>")).await;
         assert_eq!((words(&second["prompt"]).as_str(), &second["messages"][0]["text"]), ("Why?", &first["prompt"]));
         make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Hm"}})).await;
         let third = asks(3, "And now?", Some("<chat.2>")).await;
         assert_eq!(words(&third["prompt"]), format!("{}, note (text)]\n\nAnd now?", boxes.trim_end_matches(']')));
+        assert!([&second, &third].iter().all(|later| (&later["system"], &later["tools"]) == (&first["system"], &first["tools"])));
         let (before, said) = (second["messages"].as_array().unwrap(), third["messages"].as_array().unwrap());
         assert_eq!((&said[..before.len()], &said[before.len()]), (&before[..], &json!({"role": "user", "text": second["prompt"]})));
         // The person's own words stay as they wrote them.
@@ -804,14 +803,14 @@ fn an_answer_canceled_by_its_run_is_stopped() {
         chat.till(|chat| chat.went_on(&id_of(1)) && chat.work().is_empty()).await;
         assert_eq!(chat.turn(&id_of(1)).ended, "");
         let walk = Walk::new(&chat.api, &chat.project);
-        let key = sent(&chat.project, turn(2, 2, Some(1), ""), false);
-        walk.land(&key, &super::Run { cancel_requested: true, ..ended(RunStatus::Canceled, None) }).unwrap_err();
+        // In one write each, as `answers_after`.
+        let lands = |version, run: super::Run| chat.project.folder.act(|| Ok(walk.land(&sent(&chat.project, version, false), &run).map(drop))).unwrap();
+        lands(turn(2, 2, Some(1), ""), super::Run { cancel_requested: true, ..ended(RunStatus::Canceled, None) }).unwrap_err();
         assert_eq!(chat.turn(&id_of(1)).ended, "You stopped it.");
 
         let mut version = turn(3, 3, Some(1), "Write it");
         version.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
-        let key = sent(&chat.project, version, false);
-        walk.land(&key, &super::Run { cancel_requested: true, ..calling(&[("write_box", json!({"name": "after", "text": "Never"}))]) }).unwrap();
+        lands(version, super::Run { cancel_requested: true, ..calling(&[("write_box", json!({"name": "after", "text": "Never"}))]) }).unwrap();
         assert_eq!(chat.work(), []);
         let late = chat.turn(&id_of(3));
         assert_eq!((late.did["call_0"].output.as_str(), late.ended.as_str()), ("Not done: the person stopped it.", "You stopped it."));
@@ -993,58 +992,61 @@ fn it_stops_when_it_gets_nowhere() {
     });
 }
 
-/// With what it called taken away, it does nothing more. An app's functions wait for the app, beside Cozy's.
+/// An app's functions wait for the app, beside Cozy's.
 #[test]
-fn only_what_its_box_lists_and_the_apps_functions_beside() {
+fn an_apps_functions_wait_for_it() {
     deep(async {
         let mut chat = Chat::new().await;
-        chat.answers("Render it", &[("weather", json!({"city": "Oslo"})), ("render", json!({"names": ["shot_2"]})), ("write_box", json!({"name": "after", "text": "Never"}))]);
-        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
-        chat.edits("chat", json!({"fields": {"tools": {"functions": ["read_box", "look_at"]}}})).await;
-        chat.till(|chat| chat.work().is_empty()).await;
-        assert_eq!(chat.says(json!({"say": "refuse", "answer": id_of(1), "call": "call_1"})).await.0, 409);
-        let turn = chat.turn(&id_of(1));
-        assert!(turn.did["call_2"].output.contains("took that function away") && !turn.did.contains_key("call_0"), "{turn:?}");
-        assert!(!turn.ended.is_empty() && !chat.went_on(&id_of(1)));
-
-        chat.edits("chat", json!({"fields": {"tools": {"functions": ["write_box"]}}})).await;
         chat.answers("Write it", &[("weather", json!({"city": "Oslo"})), ("write_box", json!({"name": "after", "text": "Rain"}))]);
         chat.till(|chat| chat.work().is_empty()).await;
         assert_eq!(chat.field("after", "text"), "Rain");
-        assert!(!chat.went_on(&id_of(2)));
+        assert!(!chat.turn(&id_of(1)).did.contains_key("call_0") && !chat.went_on(&id_of(1)));
         chat.api.down().await.unwrap();
     });
 }
 
-/// What a chat may call is in its box as any field is: a file applied sets it, by name, beside functions written out.
+/// A box lists only its app's functions. Cozy's, listed by name once, are dropped as they're read, and nothing is refused for them.
 #[test]
-fn a_box_lists_functions_by_name() {
+fn a_box_lists_only_its_apps_functions() {
     deep(async {
-        let chat = Chat::new().await;
         let weather = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
-        let lists = async |functions: Value| chat.asks(reqwest::Method::POST, "apply", json!({"nodes": {"chat_2": {"kind": "text", "qwen3/write": {"prompt": "", "tools": {"functions": functions}}}}})).await;
-        let (_, refused) = lists(json!(["look_att"])).await;
-        assert!(refused["errors"][0]["message"].as_str().unwrap().contains("Did you mean look_at?"), "{refused}");
-        let (status, applied) = lists(json!(["look_at", weather])).await;
-        assert_eq!((status, &applied["applied"]), (200, &json!(true)), "{applied}");
-        assert_eq!(chat.field("chat_2", "tools"), json!({"functions": ["look_at", weather]}));
+        let chat = Chat::new().await;
+        for (name, listed, kept) in [("chat_2", json!(["look_at", "gone"]), json!([])), ("chat_3", json!(["look_at", weather]), json!([weather]))] {
+            let (status, applied) = chat.asks(reqwest::Method::POST, "apply", json!({"nodes": {name: {"kind": "text", "qwen3/write": {"prompt": "", "tools": {"functions": listed}}}}})).await;
+            assert_eq!((status, &applied["applied"]), (200, &json!(true)), "{applied}");
+            assert_eq!(chat.field(name, "tools"), json!({"functions": kept}));
+        }
         chat.api.down().await.unwrap();
     });
-    let offered = |tools: Value, asked: bool| -> Result<(BTreeSet<String>, Value), Error> {
-        let mut payload = Map::from_iter([("tools".to_owned(), tools)]);
-        functions::offered("chat", &mut payload, asked).map(|offered| (offered, payload.remove("tools").unwrap()))
+    let weather = json!({"name": "weather"});
+    let accepts = |fields: &[&str]| fields.iter().map(|field| (*field).to_owned()).collect::<BTreeSet<_>>();
+    let offered = |payload: Value, takes: &[&str], asked: bool| {
+        let mut payload = payload.as_object().unwrap().clone();
+        let names = functions::offered(&mut payload, &accepts(takes), asked);
+        (names, Value::Object(payload))
     };
-    let weather = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
-    // None listed by name: the call is as it was.
-    for tools in [Value::Null, json!({"functions": [weather, {"name": "render"}], "choice": "required"})] {
-        assert_eq!(offered(tools.clone(), false).unwrap(), (BTreeSet::new(), tools));
+    let both = ["system", "tools"];
+    let (names, bare) = offered(json!({}), &both, true);
+    assert_eq!(names, all().into_iter().map(str::to_owned).collect());
+    let said = bare["system"].as_str().unwrap();
+    assert!(said.contains("the canvas of Cozy Creator") && said.contains("with your functions"), "{said}");
+    // One saved before now, with some of Cozy's, all of them or none, sends the same.
+    for functions in [json!([]), json!(["look_at"]), json!(["look_at", "gone"])] {
+        assert_eq!(offered(json!({"system": " ", "tools": {"functions": functions}}), &both, true).1, bare);
     }
-    let (names, tools) = offered(json!({"functions": ["look_at", weather, "look_at"], "choice": "required"}), true).unwrap();
-    assert_eq!((names.len(), tools["functions"].as_array().unwrap().len(), &tools["functions"][1], &tools["choice"]), (1, 2, &weather, &json!("required")));
-    assert_eq!((&tools["functions"][0]["name"], &tools["functions"][0]["parameters"]["required"]), (&json!("look_at"), &json!(["name"])));
-    assert_eq!(offered(json!({"functions": ["look_at"], "choice": "required"}), false).unwrap().1["choice"], "auto");
-    assert_eq!(offered(json!({"functions": ["render", {"name": "render"}]}), true).unwrap_err().code, "function_taken");
-    assert_eq!(offered(json!({"functions": ["rm"]}), true).unwrap_err().code, "function_unknown");
+    // Its own words and its app's functions come after what's the same for every chat.
+    let (_, own) = offered(json!({"system": "Be brief.", "tools": {"functions": [weather], "choice": "required"}}), &both, true);
+    assert_eq!(own["system"], format!("{said}\n\nBe brief."));
+    let listed = |payload: &Value| payload["tools"]["functions"].as_array().unwrap().clone();
+    assert_eq!((listed(&own).split_last().unwrap(), &own["tools"]["choice"]), ((&weather, &listed(&bare)[..]), &json!("required")));
+    assert_eq!(offered(json!({"tools": {"functions": [], "choice": "required"}}), &both, false).1["tools"]["choice"], "auto");
+    // An app's function of the same name is the one it means.
+    let (names, theirs) = offered(json!({"tools": {"functions": [{"name": "render"}]}}), &both, true);
+    assert_eq!((names.contains("render"), listed(&theirs).iter().filter(|function| function["name"] == "render").collect::<Vec<_>>()), (false, vec![&json!({"name": "render"})]));
+    // A model that calls none is told so, and one that takes no System text is sent what it takes.
+    let (names, talks) = offered(json!({}), &["system"], true);
+    assert!(names.is_empty() && talks.get("tools").is_none() && talks["system"].as_str().unwrap().contains("can't call functions"), "{talks}");
+    assert_eq!(offered(json!({"prompt": "Hi"}), &[], true), (BTreeSet::new(), json!({"prompt": "Hi"})));
 }
 
 /// A client of the API calls them as a chat's model does: the same answers and errors, edits of its own to undo, and each done once.

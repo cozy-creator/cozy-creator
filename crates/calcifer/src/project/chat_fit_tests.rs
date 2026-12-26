@@ -117,9 +117,11 @@ impl Model {
         if (summary && (wait || sums == Sums::Later)) || (asked.contains("HOLD") && *self.holds.lock().unwrap()) {
             return None;
         }
-        let own = *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
-        let read: u64 = said().map(tokens).sum();
-        let fits = self.card.lock().unwrap().filter(|_| read > 1_000).map_or(own, |card| card.min(own));
+        // What a chat on a canvas is told and may call is read before its conversation. The limits here are of the conversation.
+        let front = tokens(words(heard.input.get("system").unwrap_or(&Value::Null))) + heard.input.get("tools").map_or(0, |tools| tokens(&tools.to_string()));
+        let own = front + *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
+        let read = front + said().skip(1).map(tokens).sum::<u64>();
+        let fits = self.card.lock().unwrap().filter(|_| read > front + 1_000).map_or(own, |card| own.min(front + card));
         let refused = read >= own;
         let (text, finish) = match (summary, sums) {
             (true, Sums::Empty) => (String::new(), "stop"),
@@ -134,7 +136,7 @@ impl Model {
             let message = format!("the conversation is {read} tokens and this model reads at most {own}. Start a new one.");
             v1::Outcome { status: "failed".into(), reason: Some(v1::Reason { code: "context_length_exceeded".into(), message, origin: "request".into(), ..Default::default() }), ..Default::default() }
         } else {
-            let target = self.target.lock().unwrap().unwrap_or(fits);
+            let target = self.target.lock().unwrap().map_or(fits, |target| front + target);
             let mut result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "fits": fits, "target": target}});
             if finish == "capacity" {
                 result["capacity_resource"] = json!("kv_cache");
@@ -194,7 +196,9 @@ impl Chat {
     pub(super) async fn with(root: tempfile::TempDir, api: Arc<Api>, project: Arc<Project>, tool: &str, limit: u64) -> Self {
         rental(&api, root.path());
         project.folder.set_machines(&["rental".into()]).unwrap();
-        make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": tool, "fields": {"system": "Be brief."}})).await;
+        // An app's own of their names stand in for Cozy's here, which weigh more than most of what's said.
+        let functions: Vec<Value> = ["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"].map(|name| json!({"name": name})).into();
+        make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": tool, "fields": {"system": "Be brief.", "tools": {"functions": functions}}})).await;
         Self::open(root, api, project, Model::new(limit)).await
     }
 
@@ -374,7 +378,8 @@ fn a_long_chat_goes_on_from_its_own_summaries() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
         chat.talks_past(2).await;
-        let last = chat.asks(&long("RECALL")).await;
+        // Longer than what may still be left right after a summary was made.
+        let last = chat.asks(&long(&long("RECALL"))).await;
         let shown = chat.shown("chat").await;
         assert_eq!(shown.last().unwrap().2, FACTS);
         assert_eq!(shown.len() as u32, last);
@@ -394,7 +399,9 @@ fn a_long_chat_goes_on_from_its_own_summaries() {
             let said = before.all();
             assert_eq!(&sums.messages()[..said.len()], &said[..]);
             assert_eq!((sums.messages().len(), &sums.messages()[said.len()]["role"]), (said.len() + 1, &json!("assistant")));
-            assert_eq!(sums.input["system"], before.input["system"]);
+            // Also what comes first, though it may call nothing now.
+            assert_eq!((&sums.input["system"], &sums.input["tools"]["functions"]), (&before.input["system"], &before.input["tools"]["functions"]));
+            assert_eq!(sums.input["tools"]["choice"], "closed");
             let (opening, kept) = after.messages().split_first().unwrap();
             assert!(words(&opening["text"]).contains("The person told me these: FACT-marigold FACT-berth-14."), "{opening}");
             let from = sums.messages().iter().position(|message| *message == kept[0]).unwrap();
