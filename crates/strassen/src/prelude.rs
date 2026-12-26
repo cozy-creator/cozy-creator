@@ -266,8 +266,9 @@ pub use crate::toolkit::diffusion::pcrg::{
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
-    validate_compressed_ref_coords,
+    SpatialRgbGuide, WhiteMarginPruneConfig, WhiteMarginPruneResult, compress_spatial_ref_tokens,
+    compress_spatial_ref_tokens_with_rgb_guide, prune_white_margin_tokens_guide,
+    prune_white_margin_tokens_rgb, validate_compressed_ref_coords,
 };
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

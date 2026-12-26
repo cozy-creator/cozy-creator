@@ -186,6 +186,7 @@ export interface NodeUiState {
   readonly queued?: boolean
   readonly noRoom?: NoRoom
   readonly noMachine?: NoMachine
+  readonly rewriting?: boolean
   readonly warnings?: string[]
   readonly viewed?: number
   readonly characterLook?: string

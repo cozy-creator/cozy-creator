@@ -28,7 +28,7 @@ Stay **strictly grounded** in what is visible in the attached pictures plus only
 
 ### Stage 2 — Target Overview & Preservation Relationships
 - State the target image directly (`The target image shows...`). When editing `<Picture 1>`, state the requested change(s) and preserve everything the user left untouched — never lock an attribute the user asked to change.
-- Use `fully preserved` only for elements/regions that stay completely unchanged; use `partially preserved` for subjects/scenes adapting to a new pose, lighting, setting, or requested edit (including swapped characters taking on `<Picture 1>`'s scene without carrying over a donor photo's unrelated background).
+- Use `fully preserved` only for elements/regions that stay completely unchanged; use `partially preserved` for subjects/scenes adapting to a new pose, lighting, setting, or requested edit (including character references taking on the target scene's environment and lighting: extract only the person's identity, hair, build, and clothing from `<Picture N>` and completely discard any plain white studio backdrop, sheet grid, or unrelated donor background).
 
 ### Stage 3 — Requested Changes Only
 - Describe only the changes and integration the user asked for (such as clean lighting match and consistent naturally exposed skin tone on character swaps, coherent complementary garments when replacing a full casual outfit like a hoodie and sweatpants with a coat, or seamless border extension on outpaints while keeping existing content intact unless modified).

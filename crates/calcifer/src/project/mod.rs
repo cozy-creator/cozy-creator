@@ -273,6 +273,8 @@ pub(crate) struct Project {
     canceled: Notify,
     /// What was canceled by its id.
     canceled_ids: Mutex<Canceled>,
+    /// The takes that wait for rewrites, their own prompt's or those of others they go with, by id.
+    rewriting: Mutex<HashSet<String>>,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -642,6 +644,7 @@ impl Projects {
                     asked: Notify::new(),
                     canceled: Notify::new(),
                     canceled_ids: Mutex::default(),
+                    rewriting: Mutex::default(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -1738,6 +1741,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
             let why = match waits.as_slice() {
+                [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "prompts are being rewritten".to_owned(),
                 [] => "next".to_owned(),
                 [a, b, c] => format!("after {a}, {b}, {c}"),
                 [a, b, c, more @ ..] => format!("after {a}, {b}, {c} and {} more", more.len()),
@@ -4267,7 +4271,8 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let held = walker.unable.get(&job.key).map(|held| &held.offer);
         let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine }
+        let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
     };
     graph.open_jobs().into_iter().map(row).collect()
 }
@@ -5180,7 +5185,7 @@ struct Ready {
     offer: Option<Offer>,
 }
 
-/// A run being sent, until it has gone or hasn't.
+/// A run being sent, or a take that waits for rewrites, until that's over.
 struct OnTheWay<'a>(&'a Mutex<HashSet<String>>, String);
 
 impl<'a> OnTheWay<'a> {
@@ -7313,6 +7318,8 @@ impl Walk {
             };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
+            // Until it's sent, as it waits for the others' rewrites too.
+            let mut _rewriting = None;
             let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
@@ -7382,14 +7389,28 @@ impl Walk {
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode,
                             };
+                            let (in_line, is_in_line) = tokio::sync::oneshot::channel();
                             let place = crate::enhance::Place {
                                 project: Some(self.project.id.clone()),
                                 on: target.on.clone(),
                                 hub: target.hub.clone(),
                                 cancel,
+                                in_line: Some(in_line),
                                 ..Default::default()
                             };
-                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
+                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false));
+                            let outcome = tokio::select! {
+                                biased;
+                                made_before = &mut rewrite => made_before,
+                                // What's ready goes in line after it, so that its model needn't be loaded between two renders, and doesn't wait until it's made.
+                                _ = is_in_line => {
+                                    member.awaits_rewrite();
+                                    _rewriting = Some(OnTheWay::new(&self.project.rewriting, &key));
+                                    self.sync();
+                                    crate::events::project_settled(&self.folder().dir);
+                                    rewrite.await
+                                }
+                            };
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -7920,7 +7941,7 @@ impl Walk {
         if stopped {
             return Ok(());
         }
-        // With the others, unless it left them to wait for an install.
+        // With the others, unless it left them to wait for something of its own.
         let sent = match member.on().as_ref() == Some(&submit.on) {
             true => match member.submit(key, submit.clone()).await {
                 // Its batch never reached Calcifer's record, or met a moment's outage: sent alone, under the same key, as often as that takes.

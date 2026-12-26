@@ -46,9 +46,6 @@ use crate::{
 
 /// MiniMax-H3 blocks that always run dense (never sparse Sol).
 pub const H3_DENSE_LAYERS: &[usize] = &[0, 1];
-/// MiniMax-H3 Video DiT outlier-key blocks (`norm_k` gain outliers) that always run lossless Exact
-/// 16-bit attention across every Sol schedule (`cr-669`).
-pub const H3_OUTLIER_LAYERS: &[usize] = &[45, 48, 49];
 
 /// Canonical MiniMax-H3 Turbo Sol sparse schedule (`4+4` Fast / `2+6` Aggressive).
 pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
@@ -61,7 +58,7 @@ pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttent
         dense_last_steps: 0,
         tau_x100: 100,
         dense_layers: H3_DENSE_LAYERS,
-        outlier_layers: H3_OUTLIER_LAYERS,
+        outlier_layers: &[],
     }
 }
 
@@ -76,7 +73,7 @@ pub const fn h3_regular_sparse_schedule(profile: InferenceProfile) -> SparseAtte
         dense_last_steps: 0,
         tau_x100: 100,
         dense_layers: H3_DENSE_LAYERS,
-        outlier_layers: H3_OUTLIER_LAYERS,
+        outlier_layers: &[],
     }
 }
 
@@ -91,7 +88,7 @@ pub const fn h3_upscale_sparse_schedule(profile: InferenceProfile) -> SparseAtte
         dense_last_steps: 0,
         tau_x100,
         dense_layers: H3_DENSE_LAYERS,
-        outlier_layers: H3_OUTLIER_LAYERS,
+        outlier_layers: &[],
     }
 }
 
@@ -195,6 +192,9 @@ pub struct H3ReferenceInput {
     pub has_audio: Option<bool>,
     /// A sound that only lends a character its voice (`voice_owner`): it's never the video's own.
     pub lends_voice: bool,
+    /// `true` when this reference carries `role == "edit"` (must NEVER have white-margin token
+    /// pruning applied).
+    pub is_edit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -580,6 +580,7 @@ fn parse_typed_prompt_references(
                 source,
                 has_audio,
                 lends_voice: prompt_ref.voice_owner.is_some(),
+                is_edit,
             },
             prompt_ref,
             always_include,
@@ -1188,6 +1189,7 @@ pub fn prepare_edit_request(
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
                 lends_voice: false,
+                is_edit: true,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
@@ -1320,7 +1322,7 @@ pub fn prepare_ref2va_segment_request(
             false
         };
         let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(kind, PromptReferenceKind::Character, is_anchor);
+            classify_media_kind(kind, PromptReferenceKind::Subject, is_anchor);
         let name = match item
             .label
             .as_deref()
@@ -1339,6 +1341,7 @@ pub fn prepare_ref2va_segment_request(
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
                 lends_voice: false,
+                is_edit: false,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
@@ -1426,7 +1429,7 @@ impl MinimaxH3Request {
             H3_DEFAULT_FULL_STEPS
         };
         let prompt_refs = vec![
-            PromptReference::new("Image 1", PromptReferenceKind::Character).with_source_index(0),
+            PromptReference::new("Image 1", PromptReferenceKind::Subject).with_source_index(0),
         ];
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
@@ -1465,6 +1468,7 @@ impl MinimaxH3Request {
                 },
                 has_audio: Some(false),
                 lends_voice: false,
+                is_edit: false,
             }],
             first_frame,
             last_frame,
@@ -2174,6 +2178,7 @@ mod tests {
             source: MediaSource::Staged(path.clone()),
             has_audio: Some(false),
             lends_voice: false,
+            is_edit: false,
         };
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
         let range = |req: &MinimaxH3Request| {
@@ -2322,8 +2327,8 @@ mod tests {
              from <Picture 1> while applying the requested edits and subject replacements."
         ));
         assert!(!p.contains("<Scene>: fully_preserved"));
-        assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
-        assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
+        assert!(p.contains("<Woman1> is the subject shown in <Picture 2>."));
+        assert!(p.contains("<Person2> is the subject shown in <Picture 3>."));
         assert!(p.contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains(&format!("<Person2>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
@@ -2459,7 +2464,7 @@ mod tests {
         assert!(
             donor_req
                 .effective_prompt
-                .contains("<Woman1> is the character shown in <Picture 1>.")
+                .contains("<Woman1> is the subject shown in <Picture 1>.")
         );
         assert!(
             donor_req
@@ -2536,7 +2541,7 @@ mod tests {
             "plate": "silent_plate",
             "edit": "character_swap",
             "prompt": {
-                "text": "subject_definitions:\n<Subject 1> is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
+                "text": "subject_definitions:\n<Subject 1> (S1) is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
                 "references": [
                     { "key": "Picture 1", "type": "image", "file": "eve_face" }
                 ]
@@ -2564,6 +2569,9 @@ mod tests {
         assert!(!req_q1_silent.effective_prompt.contains("Upbeat pop music"));
         assert!(!req_q1_silent.effective_prompt.contains("audio reuse"));
         assert!(!req_q1_silent.effective_prompt.contains("Soundtrack of the guide plate"));
+        // The spoken line stays as it was written, though the clip has no sound.
+        assert!(req_q1_silent.effective_prompt.contains("<Subject 1> (S1) is the person from <Picture 1>."));
+        assert!(req_q1_silent.effective_prompt.contains("[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n"));
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`

@@ -786,4 +786,109 @@ mod tests {
             .collect();
         assert_eq!(primary_slots, vec!["model"]);
     }
+
+    #[test]
+    fn qwen_image_2_canvas_recommended_steps_and_strict_quant_recipes() {
+        use sha2::{Digest, Sha256};
+
+        fn canonical_compact_json(v: &serde_json::Value) -> String {
+            match v {
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let parts: Vec<String> = keys
+                        .into_iter()
+                        .map(|k| {
+                            format!(
+                                "{}:{}",
+                                serde_json::to_string(k).unwrap(),
+                                canonical_compact_json(&map[k])
+                            )
+                        })
+                        .collect();
+                    format!("{{{}}}", parts.join(","))
+                }
+                serde_json::Value::Array(items) => {
+                    let parts: Vec<String> = items.iter().map(canonical_compact_json).collect();
+                    format!("[{}]", parts.join(","))
+                }
+                other => serde_json::to_string(other).unwrap(),
+            }
+        }
+
+        let spec = &models::qwen_image_2::SPEC;
+        let canvas = spec.canvas.expect("qwen-image-2 canvas policy");
+        assert_eq!(
+            (canvas.grid, canvas.min_side, canvas.max_side, canvas.max_mp, canvas.default_mp),
+            (32, 64, 4096, 16.0, 4.0)
+        );
+        let rec = spec
+            .prompting
+            .recommended
+            .expect("qwen-image-2 recommended defaults");
+        assert_eq!(rec.steps, Some(40));
+
+        let recipe_names: Vec<&str> = spec.recipes.iter().map(|r| r.name).collect();
+        assert_eq!(recipe_names, ["int8", "w4a8"]);
+        for recipe in spec.recipes {
+            assert!(
+                recipe.calibrate.is_none(),
+                "qwen-image-2 recipe {} must not reference Python calibrator",
+                recipe.name
+            );
+            assert!(
+                recipe
+                    .plan
+                    .include
+                    .contains(&"text_encoder.blk.*.attn_[qkv].weight")
+                    && recipe
+                        .plan
+                        .include
+                        .contains(&"text_encoder.blk.*.attn_output.weight"),
+                "qwen-image-2 recipe {} must tighten TE attention include globs",
+                recipe.name
+            );
+            assert!(
+                !recipe
+                    .plan
+                    .include
+                    .contains(&"text_encoder.blk.*.attn_[qkvo]*.weight"),
+                "qwen-image-2 recipe {} must not use loose attn_[qkvo]* glob",
+                recipe.name
+            );
+        }
+
+        let doc = spec.to_package_manifest_json();
+        let recipes_json = doc["recipes"].as_array().expect("recipes array");
+        assert_eq!(recipes_json.len(), 2);
+        for recipe_json in recipes_json {
+            let name = recipe_json["name"].as_str().unwrap();
+            let canonical_plan = canonical_compact_json(&recipe_json["plan"]);
+            let digest = Sha256::digest(canonical_plan.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let expected_fp = format!("sha256:{hex}");
+            assert_eq!(
+                recipe_json["fingerprint"].as_str(),
+                Some(expected_fp.as_str()),
+                "qwen-image-2 recipe {name} fingerprint must match sha256(canonical_json(plan))"
+            );
+        }
+
+        let quantize_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
+        assert_eq!(quantize_ep.export, None, "non-calibrated quantize uses default export");
+        assert_eq!(quantize_ep.accelerator, Some(false), "CPU quantize does not require GPU");
+        let slot_names: Vec<&str> = quantize_ep
+            .slots
+            .expect("quantize slots")
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(slot_names, ["source"]);
+        let out_ids: Vec<&str> = quantize_ep
+            .weights_outputs
+            .iter()
+            .map(|w| w.output_id)
+            .collect();
+        assert_eq!(out_ids, ["int8", "w4a8"]);
+    }
 }

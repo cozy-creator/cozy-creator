@@ -26,7 +26,6 @@ pub mod aspect;
 #[cfg(feature = "ffmpeg")]
 pub mod async_mux;
 pub mod audio;
-pub mod cell_equalizer;
 pub mod color;
 pub mod edit_frame;
 pub mod edit_preserve;
@@ -78,11 +77,6 @@ pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, CanvasOrientation, ResolutionTier, bound_short_edge,
     fit_video_canvas, parse_aspect_pair, parse_reduced_aspect_ratio, picture_size,
     resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
-};
-pub use cell_equalizer::{
-    CELL_EQUALIZER_GAIN_BOUNDS, CELL_EQUALIZER_MEASURE_EVERY, CELL_EQUALIZER_MOST_TEXTURE,
-    CELL_EQUALIZER_OUTLIER, CELL_EQUALIZER_RADIUS, CELL_EQUALIZER_SIGMA, CellEqualizer,
-    denormalize_ncthw_to_rgb8_frames_equalized,
 };
 pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
@@ -155,8 +149,7 @@ pub use mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
-    mux_video_with_source_audio,
-    ffprobe_available,
+    ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
@@ -189,7 +182,8 @@ pub use tiling::{
 };
 pub use video::{
     DecodedPackedRgb8Video, DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames,
-    extract_stereo_audio_window, frames_shown, select_aac_sample_rate, trim_stereo_audio_to_frames,
+    extract_stereo_audio_window, extract_stereo_audio_window_at_frame, frames_shown,
+    select_aac_sample_rate, slice_stereo_audio_for_frame_range, trim_stereo_audio_to_frames,
 };
 #[cfg(feature = "ffmpeg")]
 pub use video::{

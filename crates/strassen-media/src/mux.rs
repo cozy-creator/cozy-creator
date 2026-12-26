@@ -1221,6 +1221,20 @@ pub struct Mp4WriteSummary {
     pub has_audio: bool,
 }
 
+#[cfg(feature = "ffmpeg")]
+impl Mp4WriteSummary {
+    /// Verify this mux wrote a positive, exact `expected_frames` count.
+    pub fn verify_frames(&self, expected_frames: usize) -> Result<()> {
+        if expected_frames == 0 || self.frames_written != expected_frames {
+            return Err(MediaError::Runtime(format!(
+                "incomplete MP4 mux: wrote {}/{expected_frames} frames",
+                self.frames_written
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Maximum RGB8 chunks queued in flight between GPU decode and the async `ffmpeg` stdin thread.
 #[cfg(feature = "ffmpeg")]
 const MP4_STDIN_QUEUE_CAPACITY: usize = 4;
@@ -1475,6 +1489,13 @@ impl Mp4StreamWriter {
         })
     }
 
+    /// Finalize the MP4 container and verify `expected_frames > 0` and exact `frames_written`.
+    pub fn finish_verified(self, expected_frames: usize) -> Result<Mp4WriteSummary> {
+        let summary = self.finish()?;
+        summary.verify_frames(expected_frames)?;
+        Ok(summary)
+    }
+
     /// Waits until ffmpeg has ended; if it failed, the error is what ffmpeg said.
     fn end(&mut self) -> Result<()> {
         drop(self.video_tx.take());
@@ -1511,6 +1532,28 @@ impl Mp4StreamWriter {
         }
         deferred_broken_pipe.map_or(Ok(()), |err| Err(err.into()))
     }
+}
+
+/// Encode packed `RGB8` frames (plus optional stereo F32 PCM) via [`Mp4StreamWriter`] to
+/// `cfg.output_path`, optionally verify `frame_count > 0` and exact frames written, and return
+/// the finished MP4 bytes.
+#[cfg(feature = "ffmpeg")]
+pub fn mux_rgb8_mp4_bytes(
+    cfg: Mp4StreamWriterConfig,
+    frames_rgb: &[u8],
+    frame_count: usize,
+    audio: Option<(&[f32], &[f32])>,
+    verify_frames: bool,
+) -> Result<Vec<u8>> {
+    let out_path = cfg.output_path.clone();
+    let mut writer = Mp4StreamWriter::start(cfg, audio)?;
+    writer.push_rgb8_chunk(frames_rgb, frame_count)?;
+    if verify_frames {
+        let _ = writer.finish_verified(frame_count)?;
+    } else {
+        let _ = writer.finish()?;
+    }
+    Ok(fs::read(&out_path)?)
 }
 
 /// Probed audio stream summary for a video container or standalone audio file (WAV/MP3/FLAC/M4A/OGG).
@@ -3047,5 +3090,50 @@ mod tests {
             .unwrap()
         );
         assert!(!silent_out.exists());
+
+        // 7. `Mp4WriteSummary::verify_frames`, `finish_verified`, and `mux_rgb8_mp4_bytes`.
+        summary.verify_frames(8).unwrap();
+        assert!(summary.verify_frames(0).is_err());
+        assert!(summary.verify_frames(7).is_err());
+
+        let verified_path = dir.path().join("verified.mp4");
+        let mut vw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&verified_path, w, h).with_preset("ultrafast"),
+            None,
+        )
+        .unwrap();
+        vw.push_rgb8_chunk(&chunk, 8).unwrap();
+        assert_eq!(vw.finish_verified(8).unwrap().frames_written, 8);
+
+        let mismatched_path = dir.path().join("mismatched.mp4");
+        let mut mw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&mismatched_path, w, h).with_preset("ultrafast"),
+            None,
+        )
+        .unwrap();
+        mw.push_rgb8_chunk(&chunk, 8).unwrap();
+        assert!(mw.finish_verified(9).is_err());
+
+        let bytes_av = mux_rgb8_mp4_bytes(
+            Mp4StreamWriterConfig::new(dir.path().join("bytes_av.mp4"), w, h)
+                .with_preset("ultrafast"),
+            &chunk,
+            8,
+            Some((&audio, &audio)),
+            true,
+        )
+        .unwrap();
+        assert!(!bytes_av.is_empty());
+        assert!(
+            mux_rgb8_mp4_bytes(
+                Mp4StreamWriterConfig::new(dir.path().join("bytes_zero.mp4"), w, h)
+                    .with_preset("ultrafast"),
+                &[],
+                0,
+                None,
+                true,
+            )
+            .is_err()
+        );
     }
 }
