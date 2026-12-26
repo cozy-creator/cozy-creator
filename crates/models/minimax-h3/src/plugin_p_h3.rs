@@ -372,8 +372,9 @@ async fn run_ph3_entrypoint<'r>(
     };
     let all_timesteps = ph3_image_timesteps();
     let steps_per_img = (PH3_IMAGE_STEPS - first_step).max(1);
+    strassen_model::diffusion::TRIAL_LOCK.store((norm.seed / 1_000_000) as usize, std::sync::atomic::Ordering::Relaxed);
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, PH3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+        req, meta.dit_lane, norm.seed % 1_000_000, PH3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);

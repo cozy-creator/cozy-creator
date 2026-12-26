@@ -915,8 +915,15 @@ pub async fn finish_rgba8_webp_output(
 /// anchors the known original overlap region before handing final seam refinement to the DiT.
 pub const OUTPAINT_LATENT_CLAMP_FRACTION: f32 = 0.40;
 
+/// Trial (cr-635): how many steps the lock holds; 0: as the fraction says.
+pub static TRIAL_LOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Number of initial Euler steps (`1..=num_steps`) that receive latent outpaint clamping.
 pub fn outpaint_early_clamp_steps(num_steps: usize) -> usize {
+    let trial = TRIAL_LOCK.load(std::sync::atomic::Ordering::Relaxed);
+    if trial > 0 {
+        return trial.min(num_steps);
+    }
     if num_steps <= 1 {
         return 0;
     }

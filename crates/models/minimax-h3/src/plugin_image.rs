@@ -269,8 +269,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let ratio = cfg.vae_decoder.patch_size_s as u32;
     let vae_grid = ratio * 2;
     let norm = &layout.req;
+    strassen_model::diffusion::TRIAL_LOCK.store((norm.seed / 1_000_000) as usize, std::sync::atomic::Ordering::Relaxed);
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+        req, meta.dit_lane, norm.seed % 1_000_000, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
 
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;

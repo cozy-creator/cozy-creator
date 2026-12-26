@@ -1425,6 +1425,7 @@ async fn run_klein_entrypoint<'r>(
         )
     } else {
         // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
+        strassen_model::diffusion::TRIAL_LOCK.store((layout.seed / 1_000_000) as usize, std::sync::atomic::Ordering::Relaxed);
         let _ = enter_text_encode_stage(req, TE_SLOT);
         let (pos_embeds, pos_seq) =
             encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
@@ -1554,7 +1555,7 @@ async fn run_klein_entrypoint<'r>(
         let init_f32 = match start_latent.as_ref() {
             Some(start) => {
                 let noise_bf16 = req.noise(&flux3_klein_latent_noise_spec(
-                    layout.seed,
+                    layout.seed % 1_000_000,
                     img_tokens,
                     cfg.in_channels,
                     DType::Bf16,
@@ -1569,7 +1570,7 @@ async fn run_klein_entrypoint<'r>(
                 .await?
             }
             None => req.noise(&flux3_klein_latent_noise_spec(
-                layout.seed,
+                layout.seed % 1_000_000,
                 img_tokens,
                 cfg.in_channels,
                 DType::F32,
@@ -1814,7 +1815,7 @@ async fn run_klein_entrypoint<'r>(
                 }
             })?;
             let meta = KleinResumeMeta {
-                seed: layout.seed,
+                seed: layout.seed % 1_000_000,
                 rows,
                 cols,
                 pos_seq,
