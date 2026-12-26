@@ -2659,16 +2659,18 @@ impl Calcifer {
         };
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
-                let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
+                let (mut said, mut level) = (format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter), "info");
                 let payload = unwritten.payload(run, &made.prompt, &made.chosen).map(|(payload, typed, applied)| {
                     if !applied.is_empty() {
+                        // What a run is about to cost can hang on it, so `cozy run` prints it, where it keeps an `info` to its log.
+                        level = "note";
                         said = format!("{said} {}", ::api::param_inference::chosen_words(&applied));
                     }
                     asked.typed = typed;
                     asked.chosen = applied;
                     payload
                 });
-                (payload, "info", said)
+                (payload, level, said)
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note }) => {
