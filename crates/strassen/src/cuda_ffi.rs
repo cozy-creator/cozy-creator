@@ -2572,7 +2572,7 @@ impl Drop for Ram {
 /// locked (`cr-519`). The budget for page-locked RAM counts it from the start.
 pub(crate) struct RamToLock {
     ram: Ram,
-    reserved: varena::PinnedHostReservation,
+    reserved: Option<varena::PinnedHostReservation>,
     /// Holds the RAM in the machine's ledger until it is in use.
     _pin: varena::ledger::host::HostPinReservation,
 }
@@ -2581,7 +2581,13 @@ impl RamToLock {
     /// `None` if the budget or the machine has no room for `bytes`.
     pub(crate) fn try_alloc(bytes: usize, budget: &Arc<varena::PinnedHostBudget>) -> Option<Self> {
         let (reserved, _pin) = budget.try_reserve_live_for_alloc(bytes)?;
-        Some(Self { ram: Ram::uninit(bytes)?, reserved, _pin })
+        Some(Self { ram: Ram::uninit(bytes)?, reserved: Some(reserved), _pin })
+    }
+
+    /// The same for `bytes` that the caller has in the budget: `None` if the machine has no room for them.
+    pub(crate) fn counted_elsewhere(bytes: usize) -> Option<Self> {
+        let _pin = varena::ledger::host::try_reserve_pin(bytes as u64, 0)?;
+        Some(Self { ram: Ram::uninit(bytes)?, reserved: None, _pin })
     }
 
     pub(crate) fn as_uninit(&mut self) -> UninitByteSlice<'_> {
@@ -2603,7 +2609,7 @@ impl RamToLock {
             ram: Some(self.ram),
             owner_device: driver.current_device(),
             owner_context: driver.current_context().unwrap_or(std::ptr::null_mut()),
-            budget_reservation: Some(self.reserved),
+            budget_reservation: self.reserved,
             driver,
         };
         locked.on_card = locked.driver.mem_host_on_card(ptr.cast())?;

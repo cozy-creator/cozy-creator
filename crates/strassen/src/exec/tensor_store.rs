@@ -30,7 +30,7 @@ use crate::exec::graph::{TensorDesc, ValId};
 use crate::exec::planner::ResidencyMode;
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, DeviceBuf};
+use crate::cuda_ffi::{ContextHandle, CuDevicePtr, CudaDriver, DeviceBuf, PinnedHostBuf, RamToLock};
 #[cfg(feature = "cuda")]
 use crate::engine::CudaEngineInner;
 
@@ -326,14 +326,82 @@ fn failed_slice_restore(
     }
 }
 
+/// A tensor's bytes in the computer's RAM.
+pub struct HostBytes(Bytes);
+
+enum Bytes {
+    Ordinary(Vec<u8>),
+    /// Page-locked: the card copies from there by itself, and twice as fast.
+    #[cfg(feature = "cuda")]
+    Locked(PinnedHostBuf),
+}
+
+#[cfg(feature = "cuda")]
+impl HostBytes {
+    /// `len` page-locked bytes, if the machine has room for them. Who asks has them in the budget.
+    pub(crate) fn lock(driver: &Arc<CudaDriver>, context: ContextHandle, len: usize) -> Option<Self> {
+        let mut ram = RamToLock::counted_elsewhere(len)?;
+        let filled = ram.as_uninit().zero();
+        let locked = driver.push_context(context).and_then(|_current| ram.lock(Arc::clone(driver), filled));
+        locked.map(|locked| Self(Bytes::Locked(locked))).inspect_err(|err| tracing::info!("RAM isn't page-locked: {err}")).ok()
+    }
+
+    pub(crate) fn locked(&self) -> Option<&PinnedHostBuf> {
+        if let Bytes::Locked(locked) = &self.0 { Some(locked) } else { None }
+    }
+
+    pub(crate) fn locked_mut(&mut self) -> Option<&mut PinnedHostBuf> {
+        if let Bytes::Locked(locked) = &mut self.0 { Some(locked) } else { None }
+    }
+}
+
+impl From<Vec<u8>> for HostBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Bytes::Ordinary(bytes))
+    }
+}
+
+impl Clone for HostBytes {
+    fn clone(&self) -> Self {
+        self.to_vec().into()
+    }
+}
+
+impl std::ops::Deref for HostBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Bytes::Ordinary(bytes) => bytes,
+            #[cfg(feature = "cuda")]
+            Bytes::Locked(locked) => locked.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for HostBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.0 {
+            Bytes::Ordinary(bytes) => bytes,
+            #[cfg(feature = "cuda")]
+            Bytes::Locked(locked) => locked.as_mut_slice(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for HostBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 enum TensorBacking {
     #[cfg(feature = "cuda")]
     CudaDevice(DeviceBuf),
-    CpuResident(Arc<Vec<u8>>),
+    CpuResident(Arc<HostBytes>),
     /// Planner-owned host-RAM tier (`Q1 Option-B`): strictly crate-private, charged against
     /// `varena::PinnedHostBudget`, zero disk I/O.
     HostRamTier {
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<HostBytes>,
         _budget_reservation: varena::PinnedHostReservation,
     },
 }
@@ -386,7 +454,7 @@ pub(crate) const TRAVELLING: &str = "what_travels_with_blocks";
 
 /// See [`DeviceTensorStore::ram_for`].
 pub(crate) struct RamForTensor {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: HostBytes,
     reserved: varena::PinnedHostReservation,
 }
 
@@ -829,7 +897,7 @@ impl DeviceTensorStore {
         self.insert_resident(
             desc,
             len,
-            TensorBacking::CpuResident(Arc::new(bytes)),
+            TensorBacking::CpuResident(Arc::new(bytes.into())),
             "insert_cpu_resident",
         )
     }
@@ -863,7 +931,7 @@ impl DeviceTensorStore {
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
         let reserved = self.try_reserve_host_ram_tier(bytes.len(), ShortAt::GpuFull, "host_ram_tier_insert")?;
-        self.insert_in_ram(desc, RamForTensor { bytes, reserved })
+        self.insert_in_ram(desc, RamForTensor { bytes: bytes.into(), reserved })
     }
 
     /// Refuses `bytes` that RAM has no room for, like [`Self::ram_for`], and takes none.
@@ -871,18 +939,23 @@ impl DeviceTensorStore {
         self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, TRAVELLING).map(drop)
     }
 
-    /// RAM for tensors of `lens` bytes that are still to be made. The first write to it takes one thread longer than the
-    /// card's copy, so several do it, and get it themselves: the allocator already writes.
-    pub(crate) fn ram_for(&self, lens: &[usize]) -> Result<Vec<RamForTensor>, ExecError> {
+    /// RAM for tensors of `lens` bytes that are still to be made: what `lock` gives, or ordinary RAM. The first write to it
+    /// takes one thread longer than the card's copy, so several do it, and get it themselves: the allocator already writes.
+    pub(crate) fn ram_for(
+        &self,
+        lens: &[usize],
+        lock: &(dyn Fn(usize) -> Option<HostBytes> + Sync),
+    ) -> Result<Vec<RamForTensor>, ExecError> {
         let of = |&len: &usize| {
             let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, TRAVELLING)?;
-            Ok(RamForTensor { bytes: Vec::new(), reserved })
+            Ok(RamForTensor { bytes: Vec::new().into(), reserved })
         };
         let mut ram = lens.iter().map(of).collect::<Result<Vec<_>, ExecError>>()?;
         let left = Mutex::new(ram.iter_mut());
         let write = || loop {
             let Some(ram) = left.lock().unwrap_or_else(|e| e.into_inner()).next() else { return };
-            ram.bytes = vec![1; ram.reserved.bytes()];
+            let len = ram.reserved.bytes();
+            ram.bytes = lock(len).unwrap_or_else(|| vec![1; len].into());
         };
         std::thread::scope(|scope| {
             for _ in 1..lens.len().min(8) {
@@ -906,7 +979,7 @@ impl DeviceTensorStore {
         &self,
         handle: &DeviceTensorId,
         expected_desc: &TensorDesc,
-    ) -> Result<Option<Arc<Vec<u8>>>, ExecError> {
+    ) -> Result<Option<Arc<HostBytes>>, ExecError> {
         let exp = expected_desc
             .byte_len()
             .map_err(|e| ExecError::InvalidTensorBinding {
@@ -1164,7 +1237,7 @@ impl DeviceTensorStore {
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         // Dropping the prior `CudaDevice(DeviceBuf)` immediately releases GPU VRAM.
         entry.backing = TensorBacking::HostRamTier {
-            bytes: Arc::new(host_bytes),
+            bytes: Arc::new(host_bytes.into()),
             _budget_reservation: res,
         };
         self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(byte_len);
@@ -1204,7 +1277,7 @@ impl DeviceTensorStore {
         &self,
         handle: &DeviceTensorId,
         expected_desc: &TensorDesc,
-    ) -> Result<Arc<Vec<u8>>, ExecError> {
+    ) -> Result<Arc<HostBytes>, ExecError> {
         let exp = expected_desc
             .byte_len()
             .map_err(|e| ExecError::InvalidTensorBinding {
@@ -1347,8 +1420,8 @@ impl DeviceTensorStore {
     pub fn readback_cpu(&self, handle: &DeviceTensorId) -> Result<(Vec<u8>, bool), ExecError> {
         let entry = self.lookup_entry(handle, "readback_tensor")?;
         match &entry.backing {
-            TensorBacking::CpuResident(arc) => Ok((arc.as_ref().clone(), true)),
-            TensorBacking::HostRamTier { bytes, .. } => Ok((bytes.as_ref().clone(), false)),
+            TensorBacking::CpuResident(arc) => Ok((arc.to_vec(), true)),
+            TensorBacking::HostRamTier { bytes, .. } => Ok((bytes.to_vec(), false)),
             #[cfg(feature = "cuda")]
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "readback_cpu".to_owned(),
@@ -1414,8 +1487,8 @@ impl DeviceTensorStore {
                 }
                 Ok((out, true))
             }
-            TensorBacking::HostRamTier { bytes, .. } => Ok((bytes.as_ref().clone(), false)),
-            TensorBacking::CpuResident(arc) => Ok((arc.as_ref().clone(), true)),
+            TensorBacking::HostRamTier { bytes, .. } => Ok((bytes.to_vec(), false)),
+            TensorBacking::CpuResident(arc) => Ok((arc.to_vec(), true)),
         }
     }
 

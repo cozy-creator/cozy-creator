@@ -7527,6 +7527,7 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<Vec<HandleRecord>> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
+        self.session.backend_mut().yield_gate.clone_from(&self.yield_gate);
         if input_handles.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
                 op: "SessionRequestHost::run_graph_handles".into(),

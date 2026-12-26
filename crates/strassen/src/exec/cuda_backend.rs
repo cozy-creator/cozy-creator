@@ -28,13 +28,14 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::yield_gate::StepYieldGate;
 use crate::{Error, Memory, Shortage};
 use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
-use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing, UploadSource};
+use crate::exec::dma_stage::{DmaUploadOutcome, LockedCopies, PinnedDmaRing, UploadSource};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{
@@ -84,6 +85,8 @@ use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, RamForTensor, StateSlot,
     StateSlotId,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::tensor_store::HostBytes;
 use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(feature = "cuda")]
 use crate::exec::ulysses::UlyssesShardPlan;
@@ -1164,6 +1167,7 @@ pub(crate) fn compute_growth_arena_bytes(
 struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
     dma_ring: Option<PinnedDmaRing>,
+    locked_copies: LockedCopies,
     arena: Option<DeviceBuf>,
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
@@ -1310,6 +1314,7 @@ impl CudaExecState {
     fn new() -> Self {
         Self {
             dma_ring: None,
+            locked_copies: LockedCopies::default(),
             arena: None,
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
@@ -1497,6 +1502,8 @@ pub struct LiveExecBackend {
     cpu_slot_inputs: BTreeMap<ValId, (SlotRef, usize)>,
     /// RAM for the outputs that travel with a block that is copied in for the run.
     outputs_in_ram: BTreeMap<ValId, RamForTensor>,
+    /// Tells that somebody waits for the card.
+    pub(crate) yield_gate: Option<Arc<StepYieldGate>>,
     /// The ends of blocks of the graph that runs behind which there is a sign (`exec::signs`).
     signs_after: Vec<NodeId>,
     /// What was computed since the last one.
@@ -1562,6 +1569,7 @@ impl LiveExecBackend {
             in_place: BTreeMap::new(),
             cpu_slot_inputs: BTreeMap::new(),
             outputs_in_ram: BTreeMap::new(),
+            yield_gate: None,
             cpu_pinned: PinnedWeightCache::new(),
             cpu_staged: BTreeMap::new(),
             cpu_ready_events: BTreeSet::new(),
@@ -3008,6 +3016,10 @@ impl LiveExecBackend {
         });
         self.active_direct_input_ids.clear();
         self.outputs_in_ram.clear();
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &mut self.cuda_state {
+            state.locked_copies.finish();
+        }
         self.work_since_sign = plan.signs.since(self.work_since_sign);
         if done.is_ok() && self.work_since_sign >= WORK_PER_SIGN {
             self.work_since_sign = 0;
@@ -9502,7 +9514,18 @@ impl ExecBackend for LiveExecBackend {
             .partition(|&id| plan.away(graph, id));
         self.outputs_in_ram.clear();
         let lens: Vec<usize> = to_ram.iter().map(|val| plan.arena.value_slices[val].len as usize).collect();
-        let ram = self.tensor_store.ram_for(&lens).map_err(|err| err.measured_by(self))?;
+        #[cfg(feature = "cuda")]
+        let card = self.engine.cuda_inner().ok().map(|cuda| (cuda.driver_arc(), cuda.context_handle()));
+        #[cfg(feature = "cuda")]
+        let lock = |len: usize| {
+            // Locking takes 0.1 s a GiB, so whoever waits for the card goes first.
+            let waits = |gate: &Arc<StepYieldGate>| gate.is_yield_requested() || gate.is_clean_yield_requested();
+            let (driver, context) = card.as_ref().filter(|_| !self.yield_gate.as_ref().is_some_and(waits))?;
+            HostBytes::lock(driver, *context, len)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let lock = |_: usize| None;
+        let ram = self.tensor_store.ram_for(&lens, &lock).map_err(|err| err.measured_by(self))?;
         self.outputs_in_ram = to_ram.into_iter().zip(ram).collect();
         if device_out_ids.is_empty() {
             #[cfg(feature = "cuda")]
@@ -9762,7 +9785,7 @@ impl ExecBackend for LiveExecBackend {
                     detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned(),
                 })?;
             staged.offsets.clear();
-            let (mut cursor, mut total_bytes) = (0usize, 0u64);
+            let (mut cursor, mut total_bytes, mut by_itself) = (0usize, 0u64, 0u64);
             let mut places = Vec::with_capacity(inputs.len());
             let h2d_t0 = Instant::now();
             let merge_work = state.merge_work.as_ref();
@@ -9825,7 +9848,11 @@ impl ExecBackend for LiveExecBackend {
                         return Err(ExecError::UnplannedAllocation { count: 1 });
                     }
                     let ptr = staged.buf.ptr_at(cursor).map_err(|e| map_strassen_err("weight_h2d_input", *bytes, e))?;
-                    dma_ring.queue(&staged.buf, cursor, &UploadSource::Bytes(held, 0), len)?;
+                    match state.locked_copies.start(cuda, &staged.buf, cursor, &held)? {
+                        // The card does it, so it takes no time here.
+                        true => by_itself += *bytes,
+                        false => dma_ring.queue(&staged.buf, cursor, &UploadSource::Bytes(held, 0), len)?,
+                    }
                     places.push((*val, ptr, tensor));
                     cursor += len;
                     total_bytes = total_bytes.saturating_add(*bytes);
@@ -9848,7 +9875,7 @@ impl ExecBackend for LiveExecBackend {
                 .streamed_bytes_h2d_total
                 .saturating_add(total_bytes);
             self.cost_tracker
-                .record_h2d(total_bytes, h2d_elapsed, h2d_kind);
+                .record_h2d(total_bytes - by_itself, h2d_elapsed, h2d_kind);
             return Ok(());
         }
 
@@ -10436,7 +10463,12 @@ impl ExecBackend for LiveExecBackend {
                 let cuda = self.engine.cuda_inner().map_err(failed)?;
                 let arena = self.cuda_state.as_ref().and_then(|state| state.arena.as_ref());
                 let arena = arena.ok_or(ExecError::UnplannedAllocation { count: 1 })?;
-                arena.download_at_sync(off, &mut ram.bytes, cuda.compute_stream()).map_err(failed)?;
+                let stream = cuda.compute_stream();
+                let copied = match ram.bytes.locked_mut() {
+                    Some(locked) => arena.download_at_to_pinned_sync(off, locked, len, stream),
+                    None => arena.download_at_sync(off, &mut ram.bytes, stream),
+                };
+                copied.map_err(failed)?;
                 self.leaving.insert(val_id, true);
                 return Ok(());
             }
