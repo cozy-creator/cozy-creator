@@ -516,7 +516,7 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 }
 
 /// Most of what an edit takes are its references' keys and values. Under 12 GiB those of one picture at 4 megapixels
-/// only just fit beside a step. Under 6 GiB those of two at 1 megapixel don't, so it goes block by block.
+/// only just fit beside a step. Under 6 GiB those of two at 1 megapixel leave hardly any for weights.
 fn edits_with_little_memory(
     config: &HarnessConfig,
     runner: &CozyRunner,
