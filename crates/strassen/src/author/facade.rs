@@ -7052,7 +7052,7 @@ impl<'a> SessionRequestHost<'a> {
             backend.reclaim_idle_storage(lacking);
             let left = weights - backend.resident_pinned_bytes();
             if left > 0 {
-                tracing::info!("{left} B of weights left the card, as {lacking} B of a cache had no room");
+                tracing::info!("{left} B of weights left the card, as {lacking} B for {op} had no room");
             } else if backend.idle_scratch_bytes() == scratch {
                 return done.map_err(AuthorError::Exec);
             }
