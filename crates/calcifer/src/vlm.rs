@@ -694,7 +694,7 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel } = place;
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -719,6 +719,7 @@ pub(crate) async fn run_json_call(
             cancel,
         )
         .await?;
+        drop(in_line);
         asked.result_value().await
     }
     .await;

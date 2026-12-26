@@ -7370,17 +7370,21 @@ impl Walk {
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode,
                             };
+                            let (in_line, is_in_line) = tokio::sync::oneshot::channel();
                             let place = crate::enhance::Place {
                                 project: Some(self.project.id.clone()),
                                 on: target.on.clone(),
                                 hub: target.hub.clone(),
                                 cancel,
+                                in_line: Some(in_line),
                                 ..Default::default()
                             };
                             let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false));
-                            let outcome = match (&mut rewrite).now_or_never() {
-                                Some(made_before) => made_before,
-                                None => {
+                            let outcome = tokio::select! {
+                                biased;
+                                made_before = &mut rewrite => made_before,
+                                // What's ready goes after it, or its model would be loaded between two renders; and no one waits for it to be made.
+                                _ = is_in_line => {
                                     member.awaits_rewrite();
                                     _rewriting = Some(OnTheWay::new(&self.project.rewriting, &key));
                                     self.sync();

@@ -622,7 +622,7 @@ impl Member {
         }
     }
 
-    /// Waits for its prompt's rewrite: it goes with those that wait for theirs, and what's ready goes without them (cl-1714).
+    /// Its prompt's rewrite is in line: it goes with those that wait for theirs, and what's ready goes without them (cl-1714).
     pub(crate) fn awaits_rewrite(&self) {
         let mut held = self.0.lock().expect("member lock");
         if let Some(together) = held.take() {
