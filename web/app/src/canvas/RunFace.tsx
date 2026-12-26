@@ -35,6 +35,8 @@ export interface Face {
   count?: string
   /** The download or install it waits on, on its machine, which its words lead to: that alone shows how far it is (cl-1205, cl-1218). */
   leads?: { machine: string; on: string }
+  /** Its machine paused it (cl-1707). */
+  paused?: boolean
 }
 
 /** Where a box's "Waiting for download" or "Waiting for install" leads: its machine's drawer, at that one's row. */
@@ -119,7 +121,7 @@ export function clearSteady(project: string) {
 }
 
 /** Its two lines' words, by what is known of it: the most specific first. Past its first attempt, line 1 says which and why (cl-1173). A
- *  new phase shows once it has lasted STEADY_MS; its own count, and an end, show at once, and so does what this page asked itself
+ *  new phase shows once it has lasted STEADY_MS; its own count, an end, and a pause's begin and end show at once, and so does what this page asked itself
  *  (queued, no run yet). The first this page sees of a run under way (it just opened, or the run came from elsewhere) has a phase
  *  whose age is its machine's to say: one it last saw move STEADY_MS ago or more shows at once, and any other waits as a new phase
  *  does, its machine and Cancel shown meanwhile, so a phase gone in a blink is never said first and left standing (e2e 44244383401
@@ -139,7 +141,8 @@ export function faceOf(seen: Seen, now = Date.now()): Face {
   }
   // Nothing of this render is shown yet: none here, the one before it ended, or what's here is another run's.
   const fresh = !was || ENDS.includes(was.face.phase) || (was.run !== undefined && was.run !== run)
-  if (ENDS.includes(face.phase) || (!fresh && was.key === key)) return show()
+  // A pause lasts, and says why nothing moves: it begins and ends here as its dot says it.
+  if (ENDS.includes(face.phase) || (!fresh && (was.key === key || was.face.paused !== face.paused))) return show()
   const moved = seen.run?.progress?.at_ms
   if (run !== undefined && (fresh || was.run === undefined) && moved && now - moved >= STEADY_MS) return show()
   if (fresh) {
@@ -212,9 +215,10 @@ function faceNow(seen: Seen): Face {
   if (progress?.stage || progress?.total) {
     const { words, count } = stageParts(progress, run.display_label || undefined)
     // Paused, it waits for GPUs others have (cl-1707).
-    const phase = phaseOf(progress.stage) === "paused" ? "queued" : bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
+    const paused = phaseOf(progress.stage) === "paused"
+    const phase = paused ? "queued" : bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
     const numbers = [count, progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""].filter(Boolean).join(" · ")
-    return face(phase, count || !numbers ? words : `${words},`, where, numbers || undefined)
+    return { ...face(phase, count || !numbers ? words : `${words},`, where, numbers || undefined), ...(paused && { paused }) }
   }
   return face("work", run.machine_state === "preparing" ? "Preparing" : "Starting")
 }
