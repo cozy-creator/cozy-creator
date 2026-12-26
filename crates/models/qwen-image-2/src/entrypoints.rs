@@ -73,6 +73,181 @@ const QWEN2_REFERENCE_MIN_PIXELS: u64 = 65_536;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
+
+/// Exact 1:1 overlap-scale dimensions and centered M-RoPE offset placing an unpadded `<image1>`
+/// overlap onto its exact target sub-rectangle in `(eff_w, eff_h)` (`cr-664`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen2ShiftedRopePlacement {
+    pub prep_width: u32,
+    pub prep_height: u32,
+    pub ox_lat: i32,
+    pub oy_lat: i32,
+    pub ov_lat_w: i32,
+    pub ov_lat_h: i32,
+    pub rope_offset_hw: (i32, i32),
+}
+
+impl Qwen2ShiftedRopePlacement {
+    /// Recompute `(h_off, w_off)` if the actual encoded latent grid `(ov_lat_h, ov_lat_w)` differs
+    /// from the planned grid (clamping origin safely in-bounds).
+    pub fn rope_offset_for_grid(
+        self,
+        ov_lat_h: u32,
+        ov_lat_w: u32,
+        target_lat_h: u32,
+        target_lat_w: u32,
+    ) -> (i32, i32) {
+        let (ov_h, ov_w) = (ov_lat_h as i32, ov_lat_w as i32);
+        let (t_h, t_w) = (target_lat_h as i32, target_lat_w as i32);
+        let oy = self.oy_lat.clamp(0, (t_h - ov_h).max(0));
+        let ox = self.ox_lat.clamp(0, (t_w - ov_w).max(0));
+        (
+            qwen2_centered_rope_offset(oy, t_h, ov_h),
+            qwen2_centered_rope_offset(ox, t_w, ov_w),
+        )
+    }
+}
+
+/// Centered M-RoPE offset aligning unshifted reference coords `-(ov - ov/2)..(ov/2)` to target
+/// coords `origin..origin+ov` inside `-(target - target/2)..(target/2)`.
+#[inline]
+pub fn qwen2_centered_rope_offset(origin_lat: i32, target_lat: i32, ov_lat: i32) -> i32 {
+    origin_lat - (target_lat - target_lat / 2) + (ov_lat - ov_lat / 2)
+}
+
+/// Compute exact 1:1 overlap-scale `<image1>` dimensions (aligned to `QWEN2_REFERENCE_ALIGN = 32`
+/// so latent dims are even and match `QWEN2_IMG_TOKENS_PER_SLOT = 4`) and shifted centered M-RoPE
+/// `(h_off, w_off)` for a Workflow (2) edit + canvas expansion frame (`ef.has_outpaint()`).
+pub fn qwen2_shifted_rope_placement(
+    ef: EditFrame,
+    (src_w, src_h): (u32, u32),
+    (eff_w, eff_h): (u32, u32),
+    vae_scale: u32,
+) -> Qwen2ShiftedRopePlacement {
+    let vae_scale = vae_scale.max(1);
+    let align = QWEN2_REFERENCE_ALIGN.max(vae_scale.saturating_mul(2));
+    let ox0 = ef.x.max(0.0);
+    let ox1 = (ef.x + ef.w).min(1.0);
+    let oy0 = ef.y.max(0.0);
+    let oy1 = (ef.y + ef.h).min(1.0);
+
+    let (fw, fh) = ef.framed_dimensions(src_w, src_h);
+    let ar_mismatch = src_w > 0 && src_h > 0 && aspect_ratio_mismatches(fw, fh, eff_w, eff_h);
+
+    let (dst_x0, dst_y0, dst_w, dst_h) = if ar_mismatch {
+        // Explicit aspect override differs from `edit_frame`: uniform contain scale prevents
+        // stretching `<image1>` while centering extra margins (matching `prepare_edit_frame`).
+        let frame_w_px = ef.w * f64::from(src_w);
+        let frame_h_px = ef.h * f64::from(src_h);
+        let s = (f64::from(eff_w) / frame_w_px).min(f64::from(eff_h) / frame_h_px);
+        let lead_x = (f64::from(eff_w) - frame_w_px * s) * 0.5;
+        let lead_y = (f64::from(eff_h) - frame_h_px * s) * 0.5;
+        (
+            lead_x + (ox0 - ef.x) * f64::from(src_w) * s,
+            lead_y + (oy0 - ef.y) * f64::from(src_h) * s,
+            (ox1 - ox0) * f64::from(src_w) * s,
+            (oy1 - oy0) * f64::from(src_h) * s,
+        )
+    } else {
+        (
+            ((ox0 - ef.x) / ef.w) * f64::from(eff_w),
+            ((oy0 - ef.y) / ef.h) * f64::from(eff_h),
+            ((ox1 - ox0) / ef.w) * f64::from(eff_w),
+            ((oy1 - oy0) / ef.h) * f64::from(eff_h),
+        )
+    };
+
+    let snap_align = |v: f64, max_dim: u32| -> u32 {
+        let step = f64::from(align);
+        let snapped = (v / step).round().max(1.0) as u32 * align;
+        snapped.clamp(align.min(max_dim), max_dim)
+    };
+    let mut prep_w = snap_align(dst_w, eff_w);
+    let mut prep_h = snap_align(dst_h, eff_h);
+
+    // Prevent extreme zoom-out overlaps from dropping below Qwen3-VL `smart_resize` `min_pixels`
+    // (`65,536`), which would otherwise upscale the VLM image while leaving the VAE grid smaller.
+    if u64::from(eff_w) * u64::from(eff_h) >= QWEN2_REFERENCE_MIN_PIXELS
+        && u64::from(prep_w) * u64::from(prep_h) < QWEN2_REFERENCE_MIN_PIXELS
+    {
+        let scale = (QWEN2_REFERENCE_MIN_PIXELS as f64
+            / (f64::from(prep_w) * f64::from(prep_h)).max(1.0))
+            .sqrt();
+        let ceil_align = |v: f64, max_dim: u32| -> u32 {
+            let step = f64::from(align);
+            ((v / step).ceil().max(1.0) as u32 * align).clamp(align.min(max_dim), max_dim)
+        };
+        prep_w = ceil_align(f64::from(prep_w) * scale, eff_w);
+        prep_h = ceil_align(f64::from(prep_h) * scale, eff_h);
+        while u64::from(prep_w) * u64::from(prep_h) < QWEN2_REFERENCE_MIN_PIXELS {
+            if prep_w + align <= eff_w && (prep_w <= prep_h || prep_h + align > eff_h) {
+                prep_w += align;
+            } else if prep_h + align <= eff_h {
+                prep_h += align;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let target_lat_w = (eff_w / vae_scale) as i32;
+    let target_lat_h = (eff_h / vae_scale) as i32;
+    let ov_lat_w = (prep_w / vae_scale) as i32;
+    let ov_lat_h = (prep_h / vae_scale) as i32;
+
+    const EPS: f64 = 1e-6;
+    let compute_origin = |dst_start: f64,
+                          dst_span: f64,
+                          prep_span: u32,
+                          open_lo: bool,
+                          open_hi: bool,
+                          target_lat: i32,
+                          ov_lat: i32|
+     -> i32 {
+        let max_o = (target_lat - ov_lat).max(0);
+        if !ar_mismatch && !open_lo && open_hi {
+            return 0;
+        }
+        if !ar_mismatch && open_lo && !open_hi {
+            return max_o;
+        }
+        // Preserve overlap center across 32-px snapping so symmetric expansions always map to
+        // exact `(0, 0)` offset and off-center 4-sided expansions stay centered on `dst`.
+        let adjusted_start = dst_start + (dst_span - f64::from(prep_span)) * 0.5;
+        ((adjusted_start / f64::from(vae_scale)).round() as i32).clamp(0, max_o)
+    };
+
+    let ox_lat = compute_origin(
+        dst_x0,
+        dst_w,
+        prep_w,
+        ef.x < -EPS,
+        ef.x + ef.w > 1.0 + EPS,
+        target_lat_w,
+        ov_lat_w,
+    );
+    let oy_lat = compute_origin(
+        dst_y0,
+        dst_h,
+        prep_h,
+        ef.y < -EPS,
+        ef.y + ef.h > 1.0 + EPS,
+        target_lat_h,
+        ov_lat_h,
+    );
+
+    let h_off = qwen2_centered_rope_offset(oy_lat, target_lat_h, ov_lat_h);
+    let w_off = qwen2_centered_rope_offset(ox_lat, target_lat_w, ov_lat_w);
+    Qwen2ShiftedRopePlacement {
+        prep_width: prep_w,
+        prep_height: prep_h,
+        ox_lat,
+        oy_lat,
+        ov_lat_w,
+        ov_lat_h,
+        rope_offset_hw: (h_off, w_off),
+    }
+}
 /// White beside the source, which the model paints over in all four geometries tried, with the original pasted back (`cl-1463`).
 pub const QWEN2_OUTPAINT_FILL: OutpaintFill = OutpaintFill::White;
 pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
@@ -750,6 +925,8 @@ struct Qwen2ResumeMeta {
     has_padded_tokens: bool,
     ref_grids: Vec<(u32, u32)>,
     #[serde(default)]
+    ref_spatial_offsets: Vec<(i32, i32)>,
+    #[serde(default)]
     ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
     /// [`denoise`].
     #[serde(default)]
@@ -795,6 +972,16 @@ fn decode_qwen2_resume_checkpoint(
     let raw_ref_tokens = validate_ref_grids_tokens(
         &ckpt.meta.ref_grids, layout.references.len(), QWEN2_MAX_REFERENCES, 1, QWEN2_IMG_TOKENS_PER_SLOT, op,
     )?;
+    if ckpt.meta.ref_spatial_offsets.len() > ckpt.meta.ref_grids.len() {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint ref_spatial_offsets len ({}) > ref_grids len ({})",
+                ckpt.meta.ref_spatial_offsets.len(),
+                ckpt.meta.ref_grids.len()
+            ),
+        });
+    }
     let total_ref_tokens = match ckpt.meta.ref_compressed_coords.as_deref() {
         Some(compressed) => validate_compressed_ref_coords(&ckpt.meta.ref_grids, compressed, 1)
             .map_err(|e| AuthorError::InvalidShape {
@@ -872,6 +1059,7 @@ async fn run_qwen2_entrypoint<'r>(
         image_pad_mask,
         ref_latents,
         ref_grids,
+        ref_spatial_offsets,
         ref_compressed_coords,
         by_block,
         spatial_stats,
@@ -910,6 +1098,7 @@ async fn run_qwen2_entrypoint<'r>(
             ckpt.image_pad_mask,
             ref_latents,
             ckpt.meta.ref_grids,
+            ckpt.meta.ref_spatial_offsets,
             ckpt.meta.ref_compressed_coords,
             ckpt.meta.by_block,
             SpatialRefPruneStats::default(),
@@ -952,6 +1141,26 @@ async fn run_qwen2_entrypoint<'r>(
             },
         )
         .await?;
+        let workflow2_expand = !layout.upscale
+            && !interior_preserve
+            && layout.edit_frame.is_some_and(|ef| ef.has_outpaint());
+        let ref_spatial_offsets = if workflow2_expand
+            && let (Some(ef), Some(r0), Some(&(ov_lat_h, ov_lat_w))) = (
+                layout.edit_frame,
+                layout.references.first(),
+                prep_refs.grids.first(),
+            )
+        {
+            let placement = qwen2_shifted_rope_placement(
+                ef,
+                (r0.src_width, r0.src_height),
+                (eff_w, eff_h),
+                vae_scale,
+            );
+            vec![placement.rope_offset_for_grid(ov_lat_h, ov_lat_w, target_lat_h, target_lat_w)]
+        } else {
+            Vec::new()
+        };
         let ref_digests = layout.ref_digests(false, false);
 
         // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
@@ -1039,6 +1248,7 @@ async fn run_qwen2_entrypoint<'r>(
             encoded.meta.image_pad_mask,
             ref_latents,
             prep_refs.grids,
+            ref_spatial_offsets,
             ref_compressed_coords,
             false,
             spatial_stats,
@@ -1054,7 +1264,7 @@ async fn run_qwen2_entrypoint<'r>(
         text_seq_len,
         (target_lat_h, target_lat_w),
         &ref_grids,
-        &[],
+        &ref_spatial_offsets,
         ref_compressed_coords.as_deref(),
         image_pad_mask.as_deref(),
         has_padded_tokens,
@@ -1100,6 +1310,7 @@ async fn run_qwen2_entrypoint<'r>(
                 text_seq_len,
                 has_padded_tokens,
                 ref_grids,
+                ref_spatial_offsets,
                 ref_compressed_coords,
                 by_block: !whole,
             };
@@ -1165,6 +1376,8 @@ async fn run_qwen2_entrypoint<'r>(
     tracing::info!(
         native_te = has_native_te, resumed = start_step > 0, start_step, turbo = layout.turbo,
         steps = actual_steps, refs = layout.references.len(), prefix_len = joint.prefix_len,
+        ref0_grid = ?ref_grids.first(),
+        ref0_rope_offset = ?ref_spatial_offsets.first(),
         whole_steps = whole,
         kv_storage = ?if whole { KvStorageDType::Bf16 } else { policy.kv_storage_dtype },
         kv_vram_layers = kv_stats.as_ref().map_or(0, |s| s.vram_layers),
@@ -1257,23 +1470,25 @@ fn resolve_ref_dims(
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
     let (w, h) = if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
-        if !upscale && !allow_outpaint_padding && ref_count > 1 {
-            // For multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
-            // `QwenImage21Pipeline`'s 1 MP condition area using the cropped/overlap aspect ratio
-            // (handling no-frame, pure-crop, and outpaint uniformly with zero letterbox slabs) so
-            // 4+ references never blow the 32-layer BF16 prefix KV budget on 24–32 GiB GPUs.
-            let (rw, rh) = edit_frame.map_or((src_w, src_h), |ef| ef.overlap_dimensions(src_w, src_h));
-            calculate_qwen2_reference_dimensions(rw, rh)?
-        } else if let Some(ef) = edit_frame
+        if let Some(ef) = edit_frame
             && !upscale
             && ef.has_outpaint()
             && !allow_outpaint_padding
         {
-            // Clean unpadded overlap conditioning (`cr-584`): keep source overlap's unstretched
-            // aspect ratio so `<image1>` is neither white-padded nor cover-cropped.
-            let (ov_w, ov_h) = ef.overlap_dimensions(src_w, src_h);
-            let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
-            QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", ov_w, ov_h, canvas_mp)?
+            // Workflow (2) edit + canvas expansion (`cr-664`): exact 1:1 overlap-scale `<image1>`
+            // paired with centered M-RoPE `ref_spatial_offsets` (single-ref and multi-ref alike).
+            let placement = qwen2_shifted_rope_placement(
+                ef,
+                (src_w, src_h),
+                (canvas_w, canvas_h),
+                QWEN2_VAE_SCALE_FACTOR,
+            );
+            (placement.prep_width, placement.prep_height)
+        } else if !upscale && !allow_outpaint_padding && ref_count > 1 {
+            // For non-outpaint multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
+            // `QwenImage21Pipeline`'s 1 MP condition area using the cropped aspect ratio.
+            let (rw, rh) = edit_frame.map_or((src_w, src_h), |ef| ef.overlap_dimensions(src_w, src_h));
+            calculate_qwen2_reference_dimensions(rw, rh)?
         } else if upscale || edit_frame.is_some() || !aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h) {
             if u64::from(canvas_w) * u64::from(canvas_h) <= QWEN2_MAX_PIXELS {
                 (canvas_w, canvas_h)
@@ -2176,6 +2391,7 @@ mod tests {
                 text_seq_len: 3,
                 has_padded_tokens: false,
                 ref_grids: vec![],
+                ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block: false,
             },
@@ -2228,6 +2444,7 @@ mod tests {
             text_seq_len: 3,
             has_padded_tokens: true,
             ref_grids: vec![(2, 2)],
+            ref_spatial_offsets: vec![(-3, 5)],
             ref_compressed_coords: None,
             by_block: false,
         };
@@ -2246,6 +2463,7 @@ mod tests {
             decode_qwen2_resume_checkpoint(&raw_full, &layout, &tiny_cfg, 64, 64, 2, 4).unwrap();
         assert!(dec_full.meta.turbo && dec_full.meta.has_padded_tokens);
         assert_eq!(dec_full.meta.ref_grids, vec![(2, 2)]);
+        assert_eq!(dec_full.meta.ref_spatial_offsets, vec![(-3, 5)]);
         assert_eq!(dec_full.ref_latents.as_ref(), Some(&refs));
         assert_eq!(dec_full.image_pad_mask.as_deref(), Some(pad_mask.as_slice()));
         assert_eq!(dec_full.outpaint_mask.as_deref(), Some(valid_out_mask.as_slice()));
@@ -2271,6 +2489,13 @@ mod tests {
         {
             let mut m = base_meta.clone();
             m.ref_grids = vec![(u32::MAX, u32::MAX)];
+            let raw = pack_raw(2, 4, m, &latent, &prompt, Some(&refs), Some(&pad_mask), None, None);
+            assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            // More spatial offsets than reference grids must fail closed.
+            let mut m = base_meta.clone();
+            m.ref_spatial_offsets = vec![(0, -1), (2, 3)];
             let raw = pack_raw(2, 4, m, &latent, &prompt, Some(&refs), Some(&pad_mask), None, None);
             assert!(decode_qwen2_resume_checkpoint(&raw, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
         }
@@ -2498,6 +2723,7 @@ mod tests {
                                 text_seq_len: 3,
                                 has_padded_tokens: false,
                                 ref_grids,
+                                ref_spatial_offsets: vec![],
                                 ref_compressed_coords: ref_comp_coords,
                                 by_block,
                             };
@@ -3067,12 +3293,22 @@ mod tests {
             ref0.prep_width,
             ref0.prep_height
         );
-        assert!(
-            u64::from(ref0.prep_width) * u64::from(ref0.prep_height) <= 1_200_000,
-            "4-ref <image1> must stay near upstream 1 MP cap to avoid 32-layer BF16 KV OOM (got {}x{})",
-            ref0.prep_width,
-            ref0.prep_height
+        // Under `cr-664`, Workflow (2) edit+expand sizes `<image1>` at exact 1:1 overlap scale
+        // inside the 4 MP target canvas (1344x2048 on 2048x2048) paired with centered M-RoPE
+        // offsets instead of shrinking `<image1>` to 1 MP.
+        let expected_p = qwen2_shifted_rope_placement(
+            headlock_frame,
+            (sw, sh),
+            (layout_4.width, layout_4.height),
+            QWEN2_VAE_SCALE_FACTOR,
         );
+        assert_eq!(
+            (ref0.prep_width, ref0.prep_height),
+            (expected_p.prep_width, expected_p.prep_height),
+            "Workflow (2) edit+expand <image1> must use exact 1:1 overlap scale"
+        );
+        assert_eq!((ref0.prep_width, ref0.prep_height), (1344, 2048));
+        assert_eq!(expected_p.rope_offset_hw, (0, -14));
         let interior_4 = layout_4.has_edit_target
             && is_pure_outpaint(
                 layout_4.edit_frame,
@@ -3298,6 +3534,7 @@ mod tests {
                 text_seq_len: 3,
                 has_padded_tokens: false,
                 ref_grids: vec![],
+                ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block,
             };
@@ -3391,6 +3628,7 @@ mod tests {
         )
         .unwrap();
         assert!(!dec_legacy.meta.by_block, "missing legacy by_block must default to false");
+        assert!(dec_legacy.meta.ref_spatial_offsets.is_empty());
         assert!(dec_legacy.meta.ref_compressed_coords.is_none());
 
         // Explicit `by_block: true` round-trips through wire serialization.
@@ -3406,6 +3644,7 @@ mod tests {
                 text_seq_len: 3,
                 has_padded_tokens: false,
                 ref_grids: vec![],
+                ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block: true,
             },
@@ -3462,6 +3701,7 @@ mod tests {
                     text_seq_len: 3,
                     has_padded_tokens: true,
                     ref_grids,
+                    ref_spatial_offsets: vec![],
                     ref_compressed_coords: coords,
                     by_block: false,
                 },
@@ -3828,5 +4068,173 @@ mod tests {
             resolve_ref_dims(true, false, None, false, 1, 0, 512, 512, 2048, 2048).unwrap(),
             (2048, 2048)
         );
+    }
+
+    #[test]
+    fn qwen2_shifted_rope_placement_and_mrope_alignment_cover_all_expand_geometries() {
+        use crate::build_qwen2_rope_ids_with_offsets;
+
+        let verify_mrope_exact = |label: &str,
+                                  ef: EditFrame,
+                                  src: (u32, u32),
+                                  canvas: (u32, u32),
+                                  expected_off: Option<(i32, i32)>|
+         -> Qwen2ShiftedRopePlacement {
+            let p = qwen2_shifted_rope_placement(ef, src, canvas, QWEN2_VAE_SCALE_FACTOR);
+            assert!(p.prep_width.is_multiple_of(QWEN2_REFERENCE_ALIGN), "{label}: prep_width alignment");
+            assert!(p.prep_height.is_multiple_of(QWEN2_REFERENCE_ALIGN), "{label}: prep_height alignment");
+            assert!(p.prep_width >= QWEN2_REFERENCE_ALIGN && p.prep_width <= canvas.0, "{label}");
+            assert!(p.prep_height >= QWEN2_REFERENCE_ALIGN && p.prep_height <= canvas.1, "{label}");
+            let (t_h, t_w) = (canvas.1 / QWEN2_VAE_SCALE_FACTOR, canvas.0 / QWEN2_VAE_SCALE_FACTOR);
+            let (ov_h, ov_w) = (p.prep_height / QWEN2_VAE_SCALE_FACTOR, p.prep_width / QWEN2_VAE_SCALE_FACTOR);
+            assert_eq!((p.ov_lat_h, p.ov_lat_w), (ov_h as i32, ov_w as i32), "{label}");
+            assert!(p.ox_lat >= 0 && p.ox_lat + p.ov_lat_w <= t_w as i32, "{label}");
+            assert!(p.oy_lat >= 0 && p.oy_lat + p.ov_lat_h <= t_h as i32, "{label}");
+            if let Some(exp) = expected_off {
+                assert_eq!(p.rope_offset_hw, exp, "{label}: unexpected rope_offset_hw");
+            }
+
+            // Build full M-RoPE IDs (1 text + ref0 + 1 text + target) and verify ref0 token (r, c)
+            // matches target token (oy_lat + r, ox_lat + c) on BOTH H and W axes bit-exact!
+            let ref_toks = (ov_h * ov_w) as usize;
+            let tgt_toks = (t_h * t_w) as usize;
+            let mut mask = Vec::with_capacity(1 + ref_toks + 1 + tgt_toks);
+            mask.push(false);
+            mask.resize(mask.len() + ref_toks, true);
+            mask.push(false);
+            mask.resize(mask.len() + tgt_toks, true);
+            let ids = build_qwen2_rope_ids_with_offsets(
+                &[(1, ov_h, ov_w), (1, t_h, t_w)],
+                &mask,
+                &[p.rope_offset_hw, (0, 0)],
+            )
+            .unwrap();
+            let ref_base = 1;
+            let tgt_base = 1 + ref_toks + 1;
+            for r in 0..ov_h as usize {
+                for c in 0..ov_w as usize {
+                    let ref_id = ids[ref_base + r * ov_w as usize + c];
+                    let tgt_r = (p.oy_lat as usize) + r;
+                    let tgt_c = (p.ox_lat as usize) + c;
+                    let tgt_id = ids[tgt_base + tgt_r * t_w as usize + tgt_c];
+                    assert_eq!(
+                        (ref_id[1], ref_id[2]),
+                        (tgt_id[1], tgt_id[2]),
+                        "{label}: ref ({r},{c}) M-RoPE {ref_id:?} != target ({tgt_r},{tgt_c}) {tgt_id:?}"
+                    );
+                }
+            }
+            p
+        };
+
+        // 1. Symmetric expansion (exact grid + real 16:9 cafe 1536x864 -> 3040x1376): `(0, 0)`.
+        let sym = EditFrame::rect(-0.25, -0.10, 1.50, 1.20);
+        let p_sym = verify_mrope_exact("symmetric_exact", sym, (1600, 1600), (2400, 1920), Some((0, 0)));
+        assert_eq!((p_sym.prep_width, p_sym.prep_height, p_sym.ox_lat, p_sym.oy_lat), (1600, 1600, 25, 10));
+        let p_cafe = verify_mrope_exact("symmetric_cafe_4mp", sym, (1536, 864), (3040, 1376), Some((0, 0)));
+        assert_eq!((p_cafe.prep_width, p_cafe.prep_height, p_cafe.ox_lat, p_cafe.oy_lat), (2016, 1152, 32, 7));
+
+        // 2. Right-only expansion: negative `w_off` aligning left edge bit-exact (`ox_lat = 0`).
+        let right = EditFrame::rect(0.0, 0.0, 1.50, 1.0);
+        let p_right = verify_mrope_exact("right_only", right, (1600, 1600), (2400, 1600), Some((0, -25)));
+        assert_eq!((p_right.ox_lat, p_right.oy_lat), (0, 0));
+
+        // 3. Left-only expansion: positive `w_off` aligning right edge bit-exact.
+        let left = EditFrame::rect(-0.50, 0.0, 1.50, 1.0);
+        let p_left = verify_mrope_exact("left_only", left, (1600, 1600), (2400, 1600), Some((0, 25)));
+        assert_eq!((p_left.ox_lat, p_left.oy_lat), (50, 0));
+
+        // 4. Top-only & bottom-only expansions.
+        let top = EditFrame::rect(0.0, -0.50, 1.0, 1.50);
+        let p_top = verify_mrope_exact("top_only", top, (1600, 1600), (1600, 2400), Some((25, 0)));
+        assert_eq!((p_top.ox_lat, p_top.oy_lat), (0, 50));
+
+        let bottom = EditFrame::rect(0.0, 0.0, 1.0, 1.50);
+        let p_bot = verify_mrope_exact("bottom_only", bottom, (1600, 1600), (1600, 2400), Some((-25, 0)));
+        assert_eq!((p_bot.ox_lat, p_bot.oy_lat), (0, 0));
+
+        // 5. Asymmetric crop + expand (crop left 25% + expand right 50%; expand top 25% + crop bottom 25%).
+        let asym = EditFrame::rect(0.25, -0.25, 1.25, 1.0);
+        let p_asym = verify_mrope_exact("asym_crop_expand", asym, (1600, 1600), (2048, 1600), None);
+        assert_eq!(p_asym.ox_lat, 0, "left-cropped/right-expanded must touch left edge");
+        assert_eq!(
+            p_asym.oy_lat + p_asym.ov_lat_h,
+            (1600 / QWEN2_VAE_SCALE_FACTOR) as i32,
+            "top-expanded/bottom-cropped must touch bottom edge"
+        );
+        assert!(p_asym.rope_offset_hw.0 > 0 && p_asym.rope_offset_hw.1 < 0);
+
+        // 6. Explicit aspect-mismatched canvas (16:9 source + expand frame forced onto 1:1 canvas):
+        //    uniform contain scaling keeps 16:9 aspect (zero stretch!) and aligns M-RoPE cleanly.
+        let p_ar = verify_mrope_exact("aspect_mismatch", sym, (1920, 1080), (2048, 2048), Some((0, 0)));
+        assert_eq!((p_ar.prep_width, p_ar.prep_height), (1376, 768));
+
+        // 7. Extreme zoom-out stays >= `QWEN2_REFERENCE_MIN_PIXELS` (65,536) so Qwen3-VL `smart_resize`
+        //    never upscales `<image1>` past the VAE latent grid.
+        let extreme = EditFrame::rect(-2.5, -2.5, 6.0, 6.0);
+        let p_ext = verify_mrope_exact("extreme_zoom_out", extreme, (1024, 1024), (1024, 1024), Some((0, 0)));
+        assert!(u64::from(p_ext.prep_width) * u64::from(p_ext.prep_height) >= QWEN2_REFERENCE_MIN_PIXELS);
+    }
+
+    #[test]
+    fn qwen2_workflow2_edit_expand_resolves_shifted_rope_dims_and_preserves_workflow1_and_5ref_layout() {
+        let ef = EditFrame::rect(-0.25, -0.10, 1.50, 1.20);
+        let (src_w, src_h) = (1536, 864);
+        let (cw, ch) = (3040, 1376);
+
+        // Workflow (2) edit + expand (`allow_outpaint_padding == false`) locks exact 1:1
+        // overlap-scale `<image1>` (`2016x1152`) for both single-ref and 5-ref edits.
+        for ref_count in [1usize, 5] {
+            let d = resolve_ref_dims(false, true, Some(ef), false, ref_count, 0, src_w, src_h, cw, ch).unwrap();
+            assert_eq!(d, (2016, 1152));
+        }
+
+        // Extra references (`idx >= 1`) stay at ~1 MP.
+        for idx in 1..5 {
+            let d = resolve_ref_dims(false, true, Some(ef), false, 5, idx, 2048, 1024, cw, ch).unwrap();
+            assert_eq!(d, calculate_qwen2_reference_dimensions(2048, 1024).unwrap());
+        }
+
+        // Workflow (1) Pure Outpainting (`allow_outpaint_padding == true`) is 100% invariant.
+        let d_pure = resolve_ref_dims(
+            false,
+            true,
+            Some(ef.with_preserve_interior(true)),
+            true,
+            1,
+            0,
+            src_w,
+            src_h,
+            cw,
+            ch,
+        )
+        .unwrap();
+        assert_eq!(d_pure, (cw, ch));
+
+        // Full 5-reference joint layout (`base + 4 character sheets`) with shifted M-RoPE on ref 0
+        // and `(0, 0)` on refs 1..4 produces 11 block-causal prefix segments and valid RoPE tables.
+        let ref_grids = [(4u32, 6u32), (2, 4), (4, 4), (2, 4), (4, 4)];
+        let target_grid = (6u32, 10u32);
+        let mut mask = vec![false; 2];
+        for &(rh, rw) in &ref_grids {
+            let slots = (rh as usize * rw as usize) / QWEN2_IMG_TOKENS_PER_SLOT;
+            mask.resize(mask.len() + slots, true);
+            mask.push(false);
+        }
+        let joint = build_joint_layout_with_compressed_refs(
+            mask.len(),
+            target_grid,
+            &ref_grids,
+            &[(-1, -2)],
+            None,
+            Some(&mask),
+            false,
+            crate::QWEN2_ROPE_AXES_DIMS,
+        )
+        .unwrap();
+        assert_eq!(joint.token_metadata.prefix_segments.len(), 11);
+        assert_eq!(joint.reference_tokens, 24 + 8 + 16 + 8 + 16);
+        assert_eq!(joint.target_len, 60);
+        assert_eq!(joint.prefix_len + joint.target_len, joint.total_len);
     }
 }
