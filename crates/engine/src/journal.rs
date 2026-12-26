@@ -12,6 +12,8 @@ use std::{
 
 // Status observation cursor allocation, not a duration or liveness policy.
 const REVISION_WINDOW: u64 = 1 << 32;
+/// The last of a history's entries (`Execution::history`) until it has its revision.
+const ENTERING: u64 = u64::MAX;
 /// How far past its last kept revision a run goes on once its journal is opened again: a power loss may have cost it routine
 /// revisions its observers had read, each a window (`Engine::with_journal_coalesced`).
 const REOPENED: u64 = REVISION_WINDOW << 16;
@@ -264,6 +266,10 @@ pub(crate) struct Execution {
     /// Reserved observation cursor ceiling. Older stored records default to no reservation.
     #[serde(default)]
     pub revision_ceiling: u64,
+    /// Its history's entries (outputs, calls, log lines) since it last changed otherwise: the revision it had before them, and the last
+    /// one's. They change nothing of the run, so what was observed of it meanwhile still counts (`base`).
+    #[serde(default)]
+    pub history: (u64, u64),
     #[serde(default)]
     pub attempt: u32,
     #[serde(default)]
@@ -380,6 +386,21 @@ impl Execution {
             held.processes.clear();
         }
         Some(held)
+    }
+    /// The revision of its last change but for its history's entries: what is observed of it is observed on this (`ProgressSnapshot::on`).
+    pub(crate) fn base(&self) -> u64 {
+        match self.history {
+            (base, last) if last == self.revision || last == ENTERING => base,
+            _ => self.revision,
+        }
+    }
+    /// The change under way only adds to its history (`Journal::transition` gives it its revision).
+    fn enters_history(&mut self) {
+        self.history = (self.base(), ENTERING);
+    }
+    /// Its revision as an observation numbered `count` shows it: past its own, and never past the ceiling, which its next change passes.
+    fn observed_at(&mut self, count: u64) {
+        self.revision = self.revision.saturating_add(count).min(self.revision_ceiling).max(self.revision);
     }
     /// Its progress is observed: an attempt running, or a run preparing inside itself.
     /// A running or queued run carries volatile observations (progress, what it waits for).
@@ -528,7 +549,11 @@ pub(crate) struct ProgressSnapshot {
     pub place: Option<u32>,
     /// The downloads and installs it waits on, shown in `detail` over its own detail, kept here.
     pub waits: Option<(Waits, String)>,
-    pub revision: u64,
+    /// What it was observed on (`Execution::base`), and how many observations there were on that, with this one: its revision is that
+    /// many past its record's, whatever the run's history has taken since (cl-1707: a log line hid that a run had paused). The count
+    /// begins anew only on a new base, past every revision there was: each change makes one, and so does an engine's start (`reopened`).
+    pub on: u64,
+    pub count: u64,
     /// When it last moved (Unix ms).
     pub at_ms: u64,
 }
@@ -564,42 +589,51 @@ pub(crate) struct Waits {
     pub models: Vec<String>,
     pub left: u64,
     pub installs: Vec<(String, String)>,
+    /// It's paused between two steps while others have its GPUs (cl-1707).
+    pub paused: bool,
 }
 
 impl Waits {
     /// It waits on the same downloads and installs as `other`, whatever bytes each has left.
     pub(crate) fn same(&self, other: &Waits) -> bool {
-        self.on == other.on && self.models == other.models && self.installs == other.installs
+        self.on == other.on && self.models == other.models && self.installs == other.installs && self.paused == other.paused
     }
 
-    /// `downloads` and `installs` as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`); none once
-    /// it waits on neither.
-    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>) -> Option<Waits> {
-        match (downloads, installs.is_empty()) {
+    /// `downloads`, `installs` and a pause as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`,
+    /// `observe_pause`); none once it waits on none.
+    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>, paused: bool) -> Option<Waits> {
+        match (downloads, installs.is_empty() && !paused) {
             (None, true) => None,
-            (downloads, _) => Some(Waits { installs, ..downloads.unwrap_or_default() }),
+            (downloads, _) => Some(Waits { installs, paused, ..downloads.unwrap_or_default() }),
         }
     }
 
     /// Its downloads alone, as their observer said them; none: it waits on none.
     pub(crate) fn downloads(&self) -> Option<Waits> {
-        (!self.on.is_empty()).then(|| Waits { installs: vec![], ..self.clone() })
+        (!self.on.is_empty()).then(|| Waits { installs: vec![], paused: false, ..self.clone() })
     }
 
     /// The progress detail they show over the run's own `detail`: its enclosing scope (what the stage is part of) and that it waits
     /// on them, by name, with no bytes of its own: they are the downloads'. An install it waits on says first: its weights come
-    /// meanwhile (cl-966).
+    /// meanwhile (cl-966). Paused, it keeps its count of steps and its preview, but no step's time: none runs.
     pub(crate) fn over(&self, detail: &str) -> String {
-        let own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let mut own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let scoped = |own: &Value, label: String| match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
+            Some((scope, _)) => format!("{scope} / {label}"),
+            None => label,
+        };
+        if self.paused && self.installs.is_empty() && self.on.is_empty() {
+            own["stage"] = scoped(&own, "paused".to_owned()).into();
+            own["step_ms"] = 0.0.into();
+            own["step_steady_ms"] = 0.0.into();
+            return own.to_string();
+        }
         let packages: Vec<String> = self.installs.iter().map(|(_, package)| package.clone()).collect();
         let label = match packages.is_empty() {
             true => format!("waiting for {} to download", said(&self.models)),
             false => format!("waiting for {} to install", said(&packages)),
         };
-        let stage = match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
-            Some((scope, _)) => format!("{scope} / {label}"),
-            None => label,
-        };
+        let stage = scoped(&own, label);
         let on: Vec<&String> = self.installs.iter().map(|(on, _)| on).chain(&self.on).collect();
         serde_json::json!({"stage": stage, "waiting_on": on, "bytes_left": self.left, "step_ms": 0.0}).to_string()
     }
@@ -616,20 +650,30 @@ fn said(models: &[String]) -> String {
 }
 
 impl ProgressSnapshot {
+    /// `on` and `count` of the observation of `record`, as its journal has it, that comes after `held`. A new base's first number is for
+    /// what was said before it and still counts (`overlay`).
+    pub(crate) fn next(record: &Execution, held: Option<&Self>) -> (u64, u64) {
+        let on = record.base();
+        (on, held.filter(|held| held.on == on).map_or(2, |held| held.count.saturating_add(1)))
+    }
+
     pub(crate) fn overlay(&self, record: &mut Execution) -> bool {
         if self.completed_units < record.completed_units {
             return false;
         }
-        if self.revision <= record.revision {
+        if self.on != record.base() {
             // The record has changed since: its width, its needs, a fetch that ended. That takes back nothing a run at work has said.
-            let at_work = matches!(record.state, State::Starting | State::Running) && self.waiting.is_none();
+            if !matches!(record.state, State::Starting | State::Running) || self.waiting.is_some() {
+                return false;
+            }
             let new = self.completed_units > record.completed_units || !self.detail.is_empty() && record.progress.as_ref() != Some(&self.detail);
-            if at_work && new {
+            if new {
                 record.completed_units = self.completed_units;
                 record.progress = Some(self.detail.clone()).filter(|detail| !detail.is_empty()).or(record.progress.take());
                 record.progress_at_ms = self.at_ms;
             }
-            return at_work && new;
+            record.observed_at(1);
+            return new;
         }
         record.completed_units = self.completed_units;
         if !self.detail.is_empty() {
@@ -637,7 +681,7 @@ impl ProgressSnapshot {
         }
         record.waiting = self.waiting.clone();
         record.place = self.place;
-        record.revision = record.revision.max(self.revision);
+        record.observed_at(self.count);
         record.progress_at_ms = self.at_ms;
         true
     }
@@ -814,8 +858,8 @@ fn execution_context(id: &str) -> String { format!("execution:{id}") }
 fn payload_context(id: &str, slot: &str) -> String { format!("execution:{id}:{slot}") }
 /// Where a run stands. Of a project's run only its row here says it, so changing it asks nothing of the project's folder (cl-1529);
 /// what the run is and what it made is in the payload the row names. An earlier build's row lacks some: its payload still says those.
-pub(crate) const STANDS: [&str; 13] = [
-    "state", "revision", "revision_ceiling", "attempt", "waiting_reason", "process", "width", "starting_at_ms", "started_at_ms",
+pub(crate) const STANDS: [&str; 14] = [
+    "state", "revision", "revision_ceiling", "history", "attempt", "waiting_reason", "process", "width", "starting_at_ms", "started_at_ms",
     "finished_at_ms", "running_revision", "executed_ms", "executor",
 ];
 /// How far a run says it is: as of the last change of its payload, and no change of it by itself.
@@ -1101,11 +1145,13 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)
 }
 
-/// Every unfinished run's next revision passes each cursor an observer may hold (`REOPENED`): its end is never one already read.
+/// Every unfinished run's next revision passes each cursor an observer may hold (`REOPENED`): its end is never one already read. So does
+/// the run's own, as what was observed of it is counted anew from there (`ProgressSnapshot::count`).
 fn reopened(connection: &Connection) -> io::Result<()> {
     connection
         .execute(
-            "UPDATE executions SET record=json_set(record,'$.revision_ceiling',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1)
+            "UPDATE executions SET record=json_set(record,'$.revision_ceiling',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1,
+                                                         '$.revision',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1)
              WHERE state NOT IN ('completed','failed','canceled')",
             [REOPENED],
         )
@@ -3398,6 +3444,7 @@ fn insert(
         finished_at_ms: 0,
         acceptance_boot_id: boot.into(),
         revision_ceiling: 1,
+        history: (0, 0),
         attempt: 0,
         waiting_reason: waiting.map(String::from),
         waiting: None,
@@ -3883,6 +3930,9 @@ impl Journal {
             } else {
                 record.revision
             };
+            if record.history.1 == ENTERING {
+                record.history.1 = record.revision;
+            }
             tx.execute(
                 "UPDATE executions SET record=?1,state=?2,updated_ms=?3 WHERE id=?4",
                 params![encoded_execution(&record, was)?, record.state.name(), timestamp(), id],
@@ -3921,6 +3971,7 @@ impl Journal {
                         "only a running execution publishes products",
                     ));
                 }
+                record.enters_history();
                 Ok(true)
             },
             |tx, record| {
@@ -4033,7 +4084,10 @@ impl Journal {
         let record = self.update_with(
             id,
             progress,
-            |record| Ok(!record.state.terminal()),
+            |record| {
+                record.enters_history();
+                Ok(!record.state.terminal())
+            },
             |tx, record| {
                 tx.execute(insert, params![id, record.revision as i64, at_ms, write_payload(tx, id, &format!("log:{}", record.revision), entry)?])
                     .map_err(db_error)?;
@@ -4070,7 +4124,10 @@ impl Journal {
         let record = self.update_with(
             id,
             progress,
-            |record| Ok(!record.state.terminal()),
+            |record| {
+                record.enters_history();
+                Ok(!record.state.terminal())
+            },
             |tx, record| {
                 appended = true;
                 tx.execute(
@@ -5080,6 +5137,7 @@ mod tests {
             finished_at_ms: 1_000 + ms,
             acceptance_boot_id: String::new(),
             revision_ceiling: 1,
+            history: (0, 0),
             attempt: 1,
             waiting_reason: None,
             waiting: None,
@@ -5159,6 +5217,7 @@ mod tests {
             finished_at_ms: 0,
             acceptance_boot_id: String::new(),
             revision_ceiling: 1,
+            history: (0, 0),
             attempt: 1,
             waiting_reason: None,
             waiting: None,
