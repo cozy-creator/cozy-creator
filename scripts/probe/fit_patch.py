@@ -7,8 +7,8 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
         let small_card = std::env::var("HOME").ok().and_then(|home| std::fs::read_to_string(format!("{home}/.cozy/config.toml")).ok()).is_some_and(|config| config.contains("gpu_memory_limit"));
         // A chat that no summary comes for outgrows its card, and later its model.
         let unsummed = asked_json.contains("NOSUMMARY");
-        let (own, card) = if unsummed { (6_144, 4_096) } else if small_card { (16_384, 10_240) } else { (4_096, 4_096) };
-        let fits = |read: usize| if read > if unsummed { 2_000 } else { 4_096 } { card } else { own };
+        let (own, card) = if unsummed { (6_144, 2_048) } else if small_card { (16_384, 10_240) } else { (4_096, 4_096) };
+        let fits = |read: usize| if read > if unsummed { 1_000 } else { 4_096 } { card } else { own };
         let mut refused = false;
         let told: Value = serde_json::from_str(&asked_json).unwrap_or_default();
         let mut said = String::new();
