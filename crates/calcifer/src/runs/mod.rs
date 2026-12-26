@@ -2772,7 +2772,7 @@ pub(crate) mod tests {
                 // Asked again, it's the whole shot again, in the words that were typed.
                 let row = store.run(run.as_str()).unwrap().unwrap();
                 let again = super::asked(&row, &api.calcifer.prompt(&row).unwrap()).unwrap();
-                assert_eq!((&again.input["duration_s"], &again.input["prompt"]), (&serde_json::json!(60), &serde_json::json!("A fox runs through snow.")));
+                assert_eq!((&again.input["duration_s"], &again.input["prompt"]["text"]), (&serde_json::json!(60), &serde_json::json!("A fox runs through snow.")));
                 api.down().await.unwrap();
             }
         });
