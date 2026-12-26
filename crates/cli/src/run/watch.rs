@@ -119,7 +119,7 @@ fn write_snapshot_body(
     grid(&["COMPONENT", "ATTENTION", "GEMM"], measured, component_rows).write(ctx, "components", out)?;
     let gpus = grid(&["GPU", "ARCH", "KERNEL", "STATE", "COMPILE", "DETAIL"], measured, gpu_rows);
     gpus.write(ctx, "attention kernels", out)?;
-    grid(&["GPU", "MOST IN USE"], measured, memory_rows).write(ctx, "memory", out)?;
+    grid(&["GPU", "MOST IN USE ON THE CARD"], measured, memory_rows).write(ctx, "memory", out)?;
     if !run.calls.is_empty() {
         writeln!(out, "\ncalls")?;
         let mut table =

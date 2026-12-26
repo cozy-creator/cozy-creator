@@ -70,7 +70,7 @@ export function Report({ report }: { report: Measurements }) {
               kernel.detail,
             ])}
           />
-          <Table head={["GPU", "Most memory in use"]} rows={(measured.memory ?? []).map((memory) => [`GPU ${memory.gpu}`, bytes(memory.peak)])} />
+          <Table head={["GPU", "Most memory in use on the card"]} rows={(measured.memory ?? []).map((memory) => [`GPU ${memory.gpu}`, bytes(memory.peak)])} />
         </div>
       ))}
     </>
