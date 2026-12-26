@@ -703,6 +703,11 @@ impl DeviceTensorStore {
     pub(crate) fn bytes_kept_with(&self, ids: &BTreeSet<u64>) -> u64 {
         self.entries.iter().filter(|(id, entry)| entry.stays || ids.contains(*id)).map(|(_, entry)| entry.byte_len).sum()
     }
+    /// What those of the tensors `ids` take that are on the device now.
+    pub(crate) fn bytes_on_device(&self, ids: &BTreeSet<u64>) -> u64 {
+        let there = self.places().filter(|(id, in_ram)| !in_ram && ids.contains(id)).map(|(id, _)| id).collect();
+        self.bytes_of(&there)
+    }
     /// Every tensor, and whether it is in RAM.
     pub(crate) fn places(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
         self.entries.iter().map(|(&id, entry)| (id, matches!(entry.backing, TensorBacking::HostRamTier { .. })))

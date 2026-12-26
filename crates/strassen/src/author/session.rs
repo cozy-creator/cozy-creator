@@ -1965,10 +1965,12 @@ impl AuthorSession {
         )
     }
 
-    fn resolve_compiled(
-        &mut self,
-        graph: &OpGraph,
-    ) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
+    fn resolve_compiled(&mut self, graph: &OpGraph) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
+        self.resolve_beside(graph, 0)
+    }
+
+    /// `planned` bytes of the tensors on the card are in the plans of `graph` themselves.
+    fn resolve_beside(&mut self, graph: &OpGraph, planned: u64) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
@@ -1976,12 +1978,12 @@ impl AuthorSession {
         let target = self.target();
         let key = self.executable_key(graph);
         if let Some(hit) = self.plan_cache.get(&key)
-            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_beside(graph)))
+            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_beside(graph, planned)))
         {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
         } else {
-            let (ladder, room) = self.plans_that_fit(graph)?;
+            let (ladder, room) = self.plans_that_fit(graph, planned)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
                 ladder,
@@ -1995,18 +1997,19 @@ impl AuthorSession {
         }
     }
 
-    /// What a step of `graph` may take: beside it the card holds the run's tensors, and what the step gives out.
-    fn room_beside(&self, graph: &OpGraph) -> u64 {
-        let kept = self.backend.tensor_store().resident_tensor_bytes() + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
+    /// What a step of `graph` may take: beside it the card holds the run's tensors, but for the `planned` bytes that its plans
+    /// have themselves, and what the step gives out.
+    fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
+        let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
         self.backend.memory_limit().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept)
     }
 
     /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
     /// which it does; and the room for which they are the right ones. They're given up for others only once there's a block's
     /// weights more room than those need, so that two steps don't make each other change plans.
-    fn plans_that_fit(&self, graph: &OpGraph) -> Result<(PlanLadder, Range<u64>), PlanError> {
+    fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
-        let (room, mut chosen_for) = (self.room_beside(graph), 0..u64::MAX);
+        let (room, mut chosen_for) = (self.room_beside(graph, planned), 0..u64::MAX);
         let block = graph.blocks.iter().map(|block| block.weight_bytes).max().unwrap_or(0);
         let least = |plans: &Result<PlanLadder, PlanError>| match plans {
             Ok(ladder) => ladder.least_bytes().ok(),
@@ -2246,7 +2249,8 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
+        let planned = self.backend.tensor_store().bytes_on_device(&planned_tensors(graph, inputs));
+        let (compiled, cache_hit, key) = self.resolve_beside(graph, planned)?;
         let (ladder, graph) = (&compiled.ladder, &compiled.ladder.graph);
         let runner = self
             .runner(&key)
@@ -2594,6 +2598,54 @@ mod tests {
         let (adapted, _) = s.step_bytes(&whole, None).unwrap();
         let all = whole.pinned_weight_bytes;
         assert!((all..all + (8 << 20)).contains(&adapted), "adapted experts stay, and count once: {adapted} for {all}");
+    }
+
+    #[test]
+    fn what_travels_with_blocks_leaves_a_steps_attention_whole() {
+        use crate::exec::graph::{AttentionMask, AttentionParams};
+        const ROWS: usize = 8192;
+        const HIDDEN: usize = 128;
+        let store = Arc::new(CheckpointWeightStore::new());
+        for name in ["to_q", "to_k", "to_v", "to_out"] {
+            for i in 0..2 {
+                let key = format!("blocks.{i}.{name}.weight");
+                store.insert_f32("model", key, [HIDDEN, HIDDEN], &vec![0.0; HIDDEN * HIDDEN]).unwrap();
+            }
+        }
+        let kept = TensorDesc::contiguous([1, ROWS, 4, HIDDEN / 4], crate::DType::F32);
+        let x = TensorDesc::contiguous([ROWS, HIDDEN], crate::DType::F32);
+        let inputs = [("x", x), ("k0", kept.clone()), ("v0", kept.clone()), ("k1", kept.clone()), ("v1", kept.clone())];
+        let graph = Net::record(&inputs, &store, |net, xs| {
+            (0..2).try_fold(xs[0], |x, i| {
+                net.block(i, "blocks", |net| {
+                    let split = |name: &str| net.reshape(net.linear(name, x, HIDDEN)?, [1, ROWS, 4, HIDDEN / 4]);
+                    let k = net.concat(&[xs[1 + 2 * i], split("to_k")?], 1)?;
+                    let v = net.concat(&[xs[2 + 2 * i], split("to_v")?], 1)?;
+                    let params =
+                        AttentionParams { heads: 4, kv_heads: 4, head_dim: HIDDEN / 4, mask: AttentionMask::Dense, scale: None };
+                    let attended = net.reshape(net.attention(split("to_q")?, k, v, params)?, [ROWS, HIDDEN])?;
+                    net.add(x, net.linear("to_out", attended, HIDDEN)?)
+                })
+            })
+        })
+        .unwrap();
+        let read = graph.inputs[1..].iter().copied().collect();
+        let graph = graph.with_in_place(read).with_room_beside();
+        assert_eq!(graph.travels.len(), 4);
+
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        session.rebind_weights(store);
+        let whole = session.plans_that_fit(&graph, 0).unwrap().0;
+        assert_eq!(whole.graph.nodes.len(), graph.nodes.len());
+        // Its output, and 2 MiB to spare.
+        session.spec.hw_budget.usable_vram_bytes = whole.least_bytes().unwrap() + (6 << 20);
+        let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
+        let ids: BTreeSet<u64> = tensors.iter().map(DeviceTensorId::id).collect();
+        let planned = session.backend.tensor_store().bytes_on_device(&ids);
+        assert_eq!(planned, 16 << 20);
+        let nodes = |planned| session.plans_that_fit(&graph, planned).unwrap().0.graph.nodes.len();
+        assert_eq!(nodes(planned), graph.nodes.len(), "it fits whole");
+        assert!(nodes(0) > graph.nodes.len(), "beside as much of others' it doesn't");
     }
 
     const BLOCK: u64 = 4 << 20;
