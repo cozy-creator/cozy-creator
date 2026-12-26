@@ -1302,7 +1302,13 @@ fn resolve_ref_dims(
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
     if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
-        // The picture to edit gets the canvas's area, however many references come with it.
+        // Trial: beside other references the picture to edit gets the canvas's area up to 2 MP.
+        let beside = ref_count > 1 && !upscale && !allow_outpaint_padding;
+        let (canvas_w, canvas_h) = if beside && u64::from(canvas_w) * u64::from(canvas_h) > 2 << 20 {
+            QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", canvas_w, canvas_h, 2.0)?
+        } else {
+            (canvas_w, canvas_h)
+        };
         if let Some(ef) = edit_frame
             && !upscale
             && !allow_outpaint_padding
