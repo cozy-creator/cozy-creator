@@ -698,6 +698,14 @@ pub fn overlap_patches((x, y, w, h): (u32, u32, u32, u32), patch_px: u32) -> Opt
     (cols > 0 && rows > 0).then_some((col, row, cols, rows))
 }
 
+/// What the model is told when `picture` is to be extended and the person wrote nothing. With no words at all it may frame the picture
+/// instead.
+pub fn extend_prompt(picture: &str) -> String {
+    format!(
+        "Extend {picture} naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged."
+    )
+}
+
 /// The row and column of each patch of [`overlap_patches`], in reading order.
 pub fn patch_places((col, row, cols, rows): (u32, u32, u32, u32)) -> Vec<(f32, f32)> {
     (row..row + rows).flat_map(|y| (col..col + cols).map(move |x| (y as f32, x as f32))).collect()

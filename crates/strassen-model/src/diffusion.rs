@@ -15,7 +15,7 @@ use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgba8, overlap_patches,
+    crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
@@ -1130,18 +1130,21 @@ where
             });
         }
         let cond_dims = cond_dims_for_edit(canvas_dims)?;
-        let use_pixel_preserve = policy.allow_pixel_preserve
-            && (policy.outpaint_blend == OutpaintBlendMode::PixelPaste || cond_dims != canvas_dims);
         let framed = prepare_conditioned_edit_frame_rgba_with_fill(
-            rgba, src_dims, canvas_dims, cond_dims, &ef, use_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
+            rgba, src_dims, canvas_dims, cond_dims, &ef, policy.allow_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
         )?;
+        // A model that locks the latents takes the original's colour from it at any size (`paste_original_rgba8`).
+        let edit_source = framed.edit_source.filter(|_| {
+            policy.outpaint_blend == OutpaintBlendMode::LatentEarly
+                || outpaint_paste_allowed(framed.outpaint_mask.as_deref(), &ef, src_dims.0, src_dims.1, canvas_dims.0, canvas_dims.1)
+        });
         let overlap_tok_rect = (policy.outpaint_blend == OutpaintBlendMode::LatentEarly && framed.outpaint_mask.is_some())
             .then(|| overlap_patches(framed.overlap_rect, policy.patch_px))
             .flatten();
         return Ok(PreparedImageRefRgba {
             rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
             width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
-            overlap_tok_rect, edit_source: framed.edit_source,
+            overlap_tok_rect, edit_source,
         });
     }
     let (vae_rgba, vlm_rgb, width, height) = prep_standard(rgba, src_dims)?;

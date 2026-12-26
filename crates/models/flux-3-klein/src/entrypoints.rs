@@ -23,9 +23,9 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
-    is_pure_outpaint, patch_places,
+    extend_prompt, is_pure_outpaint, outpaint_paste_allowed, patch_places,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
@@ -44,7 +44,7 @@ use strassen_model::{
     ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
-    preserve_outpaint_rgba8, resolve_prepared_or, validate_ref_grids_tokens,
+    resolve_prepared_or, validate_ref_grids_tokens,
 };
 
 use crate::config::{
@@ -1420,8 +1420,11 @@ async fn run_klein_entrypoint<'r>(
     } else {
         // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
         let _ = enter_text_encode_stage(req, TE_SLOT);
-        let (pos_embeds, pos_seq) =
-            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
+        let interior_preserve = !layout.upscale
+            && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+        let extend = (interior_preserve && is_blank_edit_prompt(&layout.effective_prompt)).then(|| extend_prompt("image 1"));
+        let prompt = extend.as_ref().unwrap_or(&layout.effective_prompt);
+        let (pos_embeds, pos_seq) = encode_klein_prompt(req, prompt, cfg.joint_attention_dim).await?;
         req.tap("text.hidden", &pos_embeds)?;
 
         let neg_pair = if !cfg.flow_map && layout.guidance_scale > 1.0 {
@@ -1433,8 +1436,6 @@ async fn run_klein_entrypoint<'r>(
         };
 
         // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
-        let interior_preserve = !layout.upscale
-            && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
         let prep_refs = prepare_staged_image_references(
             req,
             layout,
@@ -1816,20 +1817,20 @@ async fn run_klein_entrypoint<'r>(
     )
     .await?;
     let rgb_host = req.readback(&rgb_dev).await?;
-    let rgba_full = decoded_host_tensor_to_rgba8(
+    let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let rgba_full = if !layout.upscale
-        && !layout.references.is_empty()
-        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs)
+    if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
+        (&outpaint_mask, &raw_edit_source, &layout.edit_frame, layout.references.first())
     {
-        preserve_outpaint_rgba8(
-            rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
-            raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
-        )?
-    } else {
-        rgba_full
-    };
+        let paste = outpaint_paste_allowed(
+            Some(mask), frame, source.src_width, source.src_height, layout.width, layout.height,
+        );
+        paste_original_rgba8(&mut rgba_full, canvas, mask, paste).map_err(|e| AuthorError::InvalidOp {
+            op: "flux3_klein::paste_original".into(),
+            detail: e.to_string(),
+        })?;
+    }
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(
@@ -2560,11 +2561,11 @@ mod tests {
         assert_eq!(mask[32 * 128 + 64], 0, "center source overlap must be 0");
         // Under `cl-1463` + `cr-584`:
         // - Workflow (1) single-ref pure outpaint (`preserve_interior: true` or blank prompt) uses
-        //   rectified-flow `LatentEarly` (`overlap_tok_rect`) instead of pixel paste (`edit_source`).
+        //   rectified-flow `LatentEarly` (`overlap_tok_rect`), and gets the original back at the end (`edit_source`, `cr-629`).
         // - Workflow (2) multi-ref edits AND prompt-driven edits (`preserve_interior: false`)
         //   disable BOTH `LatentEarly` and `PixelPaste` and keep reference 0 cleanly unpadded.
         assert_eq!(prep_out.overlap_tok_rect, Some((2, 0, 4, 4)));
-        assert!(prep_out.edit_source.is_none(), "single-ref LatentEarly must not double-apply edit_preserve");
+        assert!(prep_out.edit_source.is_some());
         let mut blank_prompt_layout = test_layout.clone();
         blank_prompt_layout.effective_prompt = String::new();
         let prep_blank = prepare_klein_reference_rgba(
@@ -2777,7 +2778,7 @@ mod tests {
         assert!(dec3.len() == 8 * 8 * 4 && dec3.chunks_exact(4).all(|px| px == [191, 64, 128, 255]));
 
         // 2. 4-channel AlphaVAE: encodes [1, 4, H, W] natively (alpha alters encoded tokens),
-        //    decodes native 4-ch RGBA with A=64, and `preserve_outpaint_rgba8` keeps A=64 intact.
+        //    decodes native 4-ch RGBA with A=64, and only opaque pixels of the original go back into it.
         let rgba_half_alpha: Vec<u8> = (0..8)
             .flat_map(|_| (0..8).flat_map(|x| [240u8, 20, 20, if x < 4 { 255 } else { 0 }]))
             .collect();
@@ -2789,11 +2790,11 @@ mod tests {
         assert_ne!(toks_a, toks_o, "4-ch AlphaVAE must encode alpha channel into latents");
         assert!(dec4.len() == 8 * 8 * 4 && dec4.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
         let edit_src = SourceImage::rgba8(8, 8, rgba_half_alpha).unwrap();
-        let preserved = preserve_outpaint_rgba8(
-            dec4, 8, 8, Some(&vec![0u8; 8 * 8]), Some(&edit_src), "flux3_klein::edit_preserve",
-        )
-        .unwrap();
-        assert!(preserved.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
+        let mut pasted = dec4;
+        paste_original_rgba8(&mut pasted, &edit_src, &[0u8; 8 * 8], true).unwrap();
+        for (i, px) in pasted.chunks_exact(4).enumerate() {
+            assert_eq!(px, [240, 20, 20, if i % 8 < 4 { 255 } else { 64 }]);
+        }
     }
 
     #[test]

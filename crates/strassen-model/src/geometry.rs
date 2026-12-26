@@ -394,7 +394,7 @@ pub fn prepare_conditioned_edit_frame_rgba_with_fill(
     let outpaint_mask = full_rgb.mask_gray;
     let overlap_rect = full_rgb.overlap_rect;
     let full_rgba = prepare_edit_frame_rgba8_with_fill(rgba, sw, sh, frame, cw, ch, fill).map_err(ef_err)?;
-    let edit_source = if allow_edit_source && outpaint_paste_allowed(outpaint_mask.as_deref(), frame, sw, sh, cw, ch) {
+    let edit_source = if allow_edit_source && outpaint_mask.is_some() {
         Some(SourceImage::rgba8(cw as usize, ch as usize, full_rgba.clone())
             .map_err(|e| author_op_err(format!("{op_prefix}::edit_source"), e))?)
     } else {

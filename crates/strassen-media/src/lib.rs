@@ -78,7 +78,7 @@ pub use aspect::{
 };
 pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, extend_prompt,
     PreparedEditFrame, PreparedUnpaddedOutpaint, aspect_ratio_mismatches,
     build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8, crop_edit_frame_overlap_rgba8,
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, overlap_patches, patch_places, prepare_edit_frame,
@@ -91,7 +91,7 @@ pub use edit_preserve::{
     KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
     KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
     Kept, SourceImage, blend_outpaint_mask_rgb8, is_transparent, keep_unchanged,
-    keep_unchanged_with_config, preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked,
+    keep_unchanged_with_config, paste_original_rgba8, preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked,
     preserve_unchanged_rgba8_masked,
 };
 pub use fit::{

@@ -23,7 +23,7 @@ use strassen_components::vae::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
-    is_blank_edit_prompt, is_pure_outpaint,
+    extend_prompt, is_blank_edit_prompt, is_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
@@ -1403,7 +1403,7 @@ fn build_qwen2_layout(
     // Workflow (1) pure outpaint, `OutpaintFill::White` needs an explicit continuation prompt so
     // Qwen-Image 2.1 extends the scene instead of keeping the padded border margins blank.
     let effective_prompt = if interior_preserve && is_blank_edit_prompt(&effective_prompt) {
-        "Extend <image1> naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged.".to_owned()
+        extend_prompt("<image1>")
     } else {
         effective_prompt
     };

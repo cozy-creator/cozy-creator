@@ -18,7 +18,7 @@ use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgb8, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
+    crop_edit_frame_overlap_rgb8, extend_prompt, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
@@ -424,7 +424,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
         }
-        let formatted_prompt = format_minimax_h3_image_preformatted_prompt(&norm.prompt, media_items.len());
+        let extend = (interior_preserve && is_blank_edit_prompt(&norm.prompt)).then(|| extend_prompt("<Picture 1>"));
+        let formatted_prompt =
+            format_minimax_h3_image_preformatted_prompt(extend.as_ref().unwrap_or(&norm.prompt), media_items.len());
         let text_dim = cfg.dit.text_dim as usize;
         let (hidden, text_tokens, token_tags) = encode_qwen3_vl_prompt(
             req,
