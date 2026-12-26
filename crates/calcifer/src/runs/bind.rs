@@ -2017,6 +2017,17 @@ pub(crate) fn refuse_unknown_fields(
         .next(describe_next_command(target, release))
 }
 
+/// A run's word that a choice doesn't have, as a run outside a project refuses it.
+pub(crate) fn refuse_choice(target: &str, path: &str, members: &[Value], value: &Value) -> Error {
+    let detail = not_offered(path, members, value);
+    invalid("request_payload_invalid", format!("{target} can't take these inputs:\n  {detail}")).next(describe_next_command(target, None))
+}
+
+fn not_offered(path: &str, members: &[Value], value: &Value) -> String {
+    let offered: Vec<String> = members.iter().map(|m| m.as_str().map_or_else(|| m.to_string(), str::to_owned)).collect();
+    format!("{path}: {} is not one of {}", shown(value), offered.join(", "))
+}
+
 /// Fail-fast refusal for an undeclared field inside a nested object (`Owner decision 2026-12-22 / cr-455`).
 pub(crate) fn refuse_nested_unknown_field(
     target: &str,
@@ -2713,14 +2724,7 @@ fn check(ty: &Type, value: &mut Value, path: &str) -> Vec<String> {
             vec![]
         }
         (Type::Literal(members), value) => {
-            let allowed: Vec<String> = (members.iter())
-                .map(|m| m.as_str().map_or_else(|| m.to_string(), str::to_owned))
-                .collect();
-            vec![format!(
-                "{path}: {} is not one of {}",
-                shown(value),
-                allowed.join(", ")
-            )]
+            vec![not_offered(path, members, value)]
         }
         (
             Type::Union {

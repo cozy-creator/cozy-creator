@@ -755,7 +755,7 @@ export interface MinimaxH3EditRequest {
   prompt?: ModelPromptInput;
   duration_s?: number | null;
   turbo?: boolean;
-  quality?: "draft" | "standard" | "full";
+  quality?: "fast" | "standard" | "full";
   seed?: number | null;
 }
 
@@ -766,7 +766,7 @@ export interface MinimaxH3Fl2vaSegmentRequest {
   duration_s: number;
   steps?: number | null;
   turbo: boolean;
-  quality?: "draft" | "standard" | "full";
+  quality?: "fast" | "standard" | "full";
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
   canvas: number[];
@@ -785,7 +785,7 @@ export interface MinimaxH3GenerateRequest {
   turbo?: boolean;
   hear_source_audio?: boolean;
   generate_audio?: boolean;
-  quality?: "draft" | "standard" | "full";
+  quality?: "fast" | "standard" | "full";
   steps?: number | null;
   carried_frames?: 22 | 39 | 56;
   seed?: number | null;
@@ -828,7 +828,7 @@ export interface MinimaxH3Ref2vaSegmentRequest {
   latents?: boolean;
   earlier_latents?: ModelMediaInput[];
   earlier_videos?: ModelMediaInput[];
-  quality?: "draft" | "standard" | "full";
+  quality?: "fast" | "standard" | "full";
   assets: Array<{ asset: ModelMediaInput; label?: string; fidelity?: "auto" | "high" | "low" | "medium" }>;
 }
 
@@ -840,7 +840,7 @@ export interface MinimaxH3RegenerateShotRequest {
   resolution?: "768p" | "1080p" | "1440p" | "2160p";
   denoise?: number;
   seed: number;
-  quality?: "draft" | "standard" | "full";
+  quality?: "fast" | "standard" | "full";
 }
 
 /** Request payload for `minimax-h3/retake`: A range of a take made again from `prompt`, its picture and sound, the rest kept (README.md): the take is cut at the range's edges on H3's grid and only the middle is made, going on from the 22 frames before it, and landing on a shot change at its end or else on the 39 frames after it, held with their sound. */
@@ -850,7 +850,7 @@ export interface MinimaxH3RetakeRequest {
   end_s: number;
   prompt?: ModelPromptInput;
   turbo?: boolean;
-  quality?: "draft" | "standard" | "full";
+  quality?: "fast" | "standard" | "full";
   seed?: number | null;
 }
 

@@ -94,7 +94,7 @@ impl H3CondOptConfig {
     /// - `Exact`: disabled (exact unpruned/uncached baseline control)
     /// - `Quality` (`full`) and `Fast` (`standard`): the whole clip, + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`.
     ///   A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so leaving tiles out changes people.
-    /// - `Aggressive` (`draft`, explicit max-speed opt-in): RGB-guided `8×8` tile PCRG
+    /// - `Aggressive` (`fast`, explicit max-speed opt-in): RGB-guided `8×8` tile PCRG
     ///   (`anchor_every_frames = 8`, `rgb_delta_threshold = 0.060`,
     ///   `rgb_spatial_detail_sensitivity = 1.2`, `rgb_spatial_flat_floor = 0.05`,
     ///   `rgb_detail_weight_cap = 2.0`, `tile_score_quantile = 0.75`, `min_keep_ratio = 0.20`,
@@ -2551,7 +2551,7 @@ mod tests {
     }
 
     #[test]
-    fn only_draft_leaves_out_tiles_of_a_clip() {
+    fn only_fast_leaves_out_tiles_of_a_clip() {
         let exact = H3CondOptConfig::for_profile(InferenceProfile::Exact, 4);
         assert_eq!(exact, H3CondOptConfig::disabled());
         assert!(exact.pcrg.is_none());
