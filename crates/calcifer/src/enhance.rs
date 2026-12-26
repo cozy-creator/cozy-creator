@@ -23,7 +23,8 @@ use ::api::{
     calcifer::On,
     canonical_prompt::{
         CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, has_selectable_media,
-        parse_raw_selected_slots, resolve_prompt_guide, validate_selected_slots,
+        parse_raw_selected_slots, renumber_positional_label, resolve_prompt_guide,
+        validate_selected_slots,
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
@@ -1658,8 +1659,29 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
     }
 }
 
+/// Renumbers a positional reference `key` stored in `prompt.references[].key` (or a map key in
+/// map-form `prompt.references`), handling both unbracketed (`"Picture 3"`, `"image3"`,
+/// `"image_3"`, `"ref_image_2"`) and already-formatted labels (`"<Picture 3>"`, `"image 3"`).
+fn renumber_positional_ref_key(key: &str, img_pos: usize) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(renumbered) = renumber_positional_label(trimmed, img_pos) {
+        return Some(renumbered);
+    }
+    let bracketed = format!("<{trimmed}>");
+    renumber_positional_label(&bracketed, img_pos).and_then(|s| {
+        s.strip_prefix('<')
+            .and_then(|t| t.strip_suffix('>'))
+            .map(str::to_owned)
+    })
+}
+
 /// Filters `payload[primary_field].references` on a direct `cozy run` according to fail-closed
-/// validated `selected_slots` (`xs-294`), returning the exact 1-indexed slots kept for provenance.
+/// validated `selected_slots` (`xs-294`) and atomically renumbers any positional image `key`s
+/// (such as `"Picture 3"` -> `"Picture 2"`) so `RefIndex::lookup` stays 1-for-1 aligned with the
+/// renumbered `prompt.text`. Returns the exact 1-indexed slots kept for provenance.
 pub(crate) fn apply_selected_slots_to_payload(
     primary_field: &str,
     payload: &mut Map<String, Value>,
@@ -1689,14 +1711,72 @@ pub(crate) fn apply_selected_slots_to_payload(
                     idx += 1;
                     kept_set.contains(&slot)
                 });
+                let mut img_pos = 0usize;
+                for item in items.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let is_image = obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image")
+                        .eq_ignore_ascii_case("image");
+                    if !is_image {
+                        continue;
+                    }
+                    img_pos += 1;
+                    if let Some(old_key) = obj.get("key").and_then(Value::as_str)
+                        && let Some(new_key) = renumber_positional_ref_key(old_key, img_pos)
+                        && new_key != old_key
+                    {
+                        obj.insert("key".to_owned(), Value::String(new_key));
+                    }
+                }
             }
             Some(Value::Object(map)) => {
+                let old_map = std::mem::take(map);
+                let mut new_map = Map::with_capacity(old_map.len());
                 let mut idx = 0usize;
-                map.retain(|_, _| {
+                let mut img_pos = 0usize;
+                for (k, mut val) in old_map {
+                    // Match `compile_bound_prompt`'s exact `filter_map` predicate so skipped
+                    // non-object / blank-string entries never shift slot numbering.
+                    let counts_as_ref = matches!(&val, Value::Object(_))
+                        || matches!(&val, Value::String(file) if !file.trim().is_empty());
+                    if !counts_as_ref {
+                        continue;
+                    }
                     let slot = prompt_ref_offset + idx + 1;
                     idx += 1;
-                    kept_set.contains(&slot)
-                });
+                    if !kept_set.contains(&slot) {
+                        continue;
+                    }
+                    let is_image = match &val {
+                        Value::Object(obj) => obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image")
+                            .eq_ignore_ascii_case("image"),
+                        Value::String(_) => true,
+                        _ => false,
+                    };
+                    let mut final_map_key = k;
+                    if is_image {
+                        img_pos += 1;
+                        if let Some(new_k) = renumber_positional_ref_key(&final_map_key, img_pos) {
+                            final_map_key = new_k;
+                        }
+                        if let Value::Object(ref mut obj) = val
+                            && let Some(old_key) = obj.get("key").and_then(Value::as_str)
+                            && let Some(new_key) = renumber_positional_ref_key(old_key, img_pos)
+                            && new_key != old_key
+                        {
+                            obj.insert("key".to_owned(), Value::String(new_key));
+                        }
+                    }
+                    new_map.insert(final_map_key, val);
+                }
+                *map = new_map;
             }
             _ => {}
         }
@@ -3002,7 +3082,9 @@ mod tests {
             .collect();
         assert_eq!(files, vec!["sha256:1111", "sha256:2222", "sha256:4444"]);
 
-        // Direct `cozy run` with leading video `plate` at slot 1 shifts `prompt.references` by +1.
+        // Direct `cozy run` with leading video `plate` at slot 1 shifts `prompt.references` by +1
+        // AND atomically renumbers positional `"Picture N"` keys so `RefIndex::lookup` matches
+        // the renumbered `prompt.text` 1-for-1 (no stale `"Picture 3"`/`"Picture 4"` aliasing).
         let h3_vid = ::api::builtins::find("minimax-h3").expect("minimax-h3");
         let h3_vid_iface = h3_vid.interface();
         let h3_edit_call = h3_vid_iface
@@ -3014,7 +3096,7 @@ mod tests {
             "plate": "sha256:0000",
             "edit": "character_swap",
             "prompt": {
-                "text": "Swap <Picture 1> <Picture 2> and <Picture 3>",
+                "text": "Swap <Picture 1> <Picture 2> with <Picture 3> <Picture 4>",
                 "references": [
                     {
                         "key": "Picture 1", "type": "image", "role": "reference", "file": "sha256:2222",
@@ -3024,28 +3106,77 @@ mod tests {
                         "key": "Picture 2", "type": "image", "role": "reference", "file": "sha256:3333",
                         "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "body" }
                     },
-                    { "key": "Picture 3", "type": "image", "role": "reference", "file": "sha256:4444" }
+                    {
+                        "key": "Picture 3", "type": "image", "role": "reference", "file": "sha256:4444",
+                        "metadata": { "character_id": "bob-id", "look_id": "default", "sheet": "face" }
+                    },
+                    {
+                        "key": "Picture 4", "type": "image", "role": "reference", "file": "sha256:5555",
+                        "metadata": { "character_id": "bob-id", "look_id": "default", "sheet": "body" }
+                    }
                 ]
             }
         }))
         .unwrap();
         let video_canonical = compile_bound_prompt(h3_edit_call, &video_payload).expect("compiles");
-        assert_eq!(video_canonical.media.len(), 4);
+        assert_eq!(video_canonical.media.len(), 5);
         assert_eq!(video_canonical.media[0].role, "edit");
         assert_eq!(video_canonical.media[0].kind, "video");
         let vid_applied = apply_selected_slots_to_payload(
             "prompt",
             &mut video_payload,
-            &[1, 2, 4],
+            &[1, 2, 4, 5],
             &video_canonical.media,
         );
-        assert_eq!(vid_applied, vec![1, 2, 4]);
-        let vid_files: Vec<&str> = video_payload["prompt"]["references"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["file"].as_str().unwrap())
-            .collect();
-        assert_eq!(vid_files, vec!["sha256:2222", "sha256:4444"]);
+        assert_eq!(vid_applied, vec![1, 2, 4, 5]);
+        let vid_refs = video_payload["prompt"]["references"].as_array().unwrap();
+        let vid_files: Vec<&str> = vid_refs.iter().map(|r| r["file"].as_str().unwrap()).collect();
+        let vid_keys: Vec<&str> = vid_refs.iter().map(|r| r["key"].as_str().unwrap()).collect();
+        assert_eq!(vid_files, vec!["sha256:2222", "sha256:4444", "sha256:5555"]);
+        assert_eq!(
+            vid_keys,
+            vec!["Picture 1", "Picture 2", "Picture 3"],
+            "kept positional keys must be renumbered sequentially for MiniMax-H3 RefIndex"
+        );
+
+        // Map-form `prompt.references` skips invalid/blank entries just like `compile_bound_prompt`
+        // and renumbers positional map + inner `key` entries atomically.
+        let mut map_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:0000",
+            "edit": "character_swap",
+            "prompt": {
+                "text": "Swap <Picture 1> <Picture 2> and <Picture 3>",
+                "references": {
+                    "Picture 0_empty": "   ",
+                    "Picture 1": {
+                        "key": "Picture 1", "type": "image", "role": "reference", "file": "sha256:2222",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "face" }
+                    },
+                    "Picture 2": {
+                        "key": "Picture 2", "type": "image", "role": "reference", "file": "sha256:3333",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "body" }
+                    },
+                    "Picture 3": {
+                        "key": "Picture 3", "type": "image", "role": "reference", "file": "sha256:4444"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let map_canonical = compile_bound_prompt(h3_edit_call, &map_payload).expect("map compiles");
+        assert_eq!(map_canonical.media.len(), 4);
+        let map_applied = apply_selected_slots_to_payload(
+            "prompt",
+            &mut map_payload,
+            &[1, 2, 4],
+            &map_canonical.media,
+        );
+        assert_eq!(map_applied, vec![1, 2, 4]);
+        let kept_map = map_payload["prompt"]["references"].as_object().unwrap();
+        assert_eq!(kept_map.len(), 2);
+        assert_eq!(kept_map["Picture 1"]["file"], json!("sha256:2222"));
+        assert_eq!(kept_map["Picture 1"]["key"], json!("Picture 1"));
+        assert_eq!(kept_map["Picture 2"]["file"], json!("sha256:4444"));
+        assert_eq!(kept_map["Picture 2"]["key"], json!("Picture 2"));
     }
 }

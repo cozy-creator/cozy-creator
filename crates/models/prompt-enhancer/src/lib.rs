@@ -589,6 +589,8 @@ fn usable(
         canonical,
         &selection.kept_media,
         &selection.original_labels,
+        &selection.cited_dropped_labels,
+        selection.selected_slots.is_some(),
         &selection.prompt,
     )
     .map_err(|why| unusable(why.to_string()))?;
@@ -2041,7 +2043,41 @@ N/A";
             assert_eq!(out.prompt, all_four_prompt);
         }
 
-        // 5. Combined `params` + `selected_slots` works cleanly in a single JSON response.
+        // 5. Rejects prose that still cites a dropped slot (dangling label / premature manual renumbering).
+        let (dangling_err, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "<Picture 1> edited with <Picture 2>, <Picture 3>, and <Picture 4>.",
+                    "selected_slots": [1, 2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            dangling_err.is_err(),
+            "citing dropped slot <Picture 3> must be rejected as a dangling media label"
+        );
+        let (manual_renum_err, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "<Picture 1> edited with <Picture 2> and <Picture 3>.",
+                    "selected_slots": [1, 2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            manual_renum_err.is_err(),
+            "premature manual renumbering (<Picture 4> -> <Picture 3>) must fail closed"
+        );
+
+        // 6. Combined `params` + `selected_slots` works cleanly in a single JSON response.
         let mut combined_req = req;
         combined_req["inferable_params"] = json!([{
             "name": "aspect_ratio",

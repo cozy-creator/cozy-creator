@@ -613,6 +613,10 @@ pub struct MediaSelectionOutcome {
     pub kept_media: Vec<CanonicalMedia>,
     /// Original pre-renumbering `label` for each entry in `kept_media` (parallel index).
     pub original_labels: Vec<String>,
+    /// Original labels of dropped slots that were still cited in `prompt_text` before renumbering.
+    /// Non-empty means the enhancer contradicted `selected_slots` (or prematurely renumbered labels),
+    /// allowing strict validators to fail closed via `ValidationError::DanglingMediaLabel`.
+    pub cited_dropped_labels: Vec<String>,
     /// Original 1-indexed `CanonicalMedia.slot` numbers that survived selection (`None` when
     /// dynamic selection was inactive or failed closed because `raw_requested` was omitted/invalid).
     pub selected_slots: Option<Vec<usize>>,
@@ -622,8 +626,9 @@ pub struct MediaSelectionOutcome {
 /// (`xs-294`):
 /// 1. Validates `raw_requested` against `canonical.media` (falling back cleanly to all slots if
 ///    dynamic selection is inactive, `raw_requested` is `None`, or any slot is out of range).
-/// 2. Restores any dropped slot whose original label still appears in `prompt_text` so a dropped
-///    reference can never leave a dangling label or silently alias another image.
+/// 2. Records any dropped slot's original label that still appears in `prompt_text` (after
+///    stripping `<think>` blocks) in `cited_dropped_labels` instead of silently restoring it, so
+///    downstream validation rejects dangling or prematurely-renumbered citations loudly.
 /// 3. Renumbers kept prompt-attached image labels atomically across both `kept_media` and `prompt`.
 pub fn apply_selected_slots_and_renumber(
     canonical: &CanonicalPrompt,
@@ -634,6 +639,7 @@ pub fn apply_selected_slots_and_renumber(
         prompt: prompt_text.to_owned(),
         kept_media: canonical.media.clone(),
         original_labels: canonical.media.iter().map(|m| m.label.clone()).collect(),
+        cited_dropped_labels: Vec::new(),
         selected_slots: None,
     };
 
@@ -647,15 +653,19 @@ pub fn apply_selected_slots_and_renumber(
         return unchanged();
     };
 
-    let mut kept_set: BTreeSet<usize> = validated.into_iter().collect();
+    let kept_set: BTreeSet<usize> = validated.into_iter().collect();
+    let cleaned_for_check = crate::think::strip_think_blocks(prompt_text);
 
-    // Fail closed if the rewritten prompt still cites a dropped slot's original label:
-    // keep that slot so no label dangles or silently remaps onto another picture.
+    // Record any dropped slot's original label still cited in the rewritten prose so strict
+    // validation rejects dangling references and premature manual renumbering loudly.
+    let mut cited_dropped_labels = Vec::new();
     for m in &canonical.media {
         let label = m.label.trim();
-        if !kept_set.contains(&m.slot) && !label.is_empty() && contains_media_label(prompt_text, label)
+        if !kept_set.contains(&m.slot)
+            && !label.is_empty()
+            && contains_media_label(&cleaned_for_check, label)
         {
-            kept_set.insert(m.slot);
+            cited_dropped_labels.push(label.to_owned());
         }
     }
 
@@ -690,6 +700,7 @@ pub fn apply_selected_slots_and_renumber(
         prompt: renumbered_prompt,
         kept_media,
         original_labels,
+        cited_dropped_labels,
         selected_slots: Some(selected_slots),
     }
 }
@@ -1117,14 +1128,15 @@ mod tests {
         assert_eq!(parse_raw_selected_slots(Some(&json!(["1"]))), None);
         assert_eq!(parse_raw_selected_slots(None), None);
 
-        // Guard 5: if rewritten prompt still cites dropped `<Picture 3>`, fail closed and keep slot 3.
+        // Guard 5: if rewritten prompt still cites dropped `<Picture 3>`, record it in
+        // `cited_dropped_labels` instead of silently restoring slot 3 so validation rejects loudly.
         let dangling = apply_selected_slots_and_renumber(
             &prompt,
             "<Picture 1> uses <Picture 2>, <Picture 3>, and <Picture 4>.",
             Some(&[1, 2, 4]),
         );
-        assert_eq!(dangling.selected_slots, Some(vec![1, 2, 3, 4]));
-        assert_eq!(dangling.kept_media.len(), 4);
+        assert_eq!(dangling.selected_slots, Some(vec![1, 2, 4]));
+        assert_eq!(dangling.cited_dropped_labels, vec!["<Picture 3>"]);
 
         // Video plate at slot 1 (empty label) + mixed standalone `<Sophia>` image:
         // dropping Alice body (slot 4, `<Picture 3>`) renumbers Bob (`<Picture 4>` -> `<Picture 3>`)
