@@ -2134,6 +2134,7 @@ async fn decode_and_mux_h3_video_audio(
         && deliver_start_frame == 0
         && let Some(MediaSource::Staged(ref source_plate_path)) = eff_req.guide_video
     {
+        req.progress(1, 1, "decoding");
         req.stage("compositing");
         let comp_out_path = work_dir.join("minimax-h3-composited.mp4");
         let mut comp_cfg = match eff_req.composite {
@@ -2211,7 +2212,12 @@ async fn decode_and_mux_h3_video_audio(
         }
     };
     let mp4_bytes = fs::read(&mp4_path).map_err(|e| invalid_op("read_mp4", e))?;
-    req.progress(1, 1, "decoding");
+    let final_stage = if composite_report.is_some() {
+        "compositing"
+    } else {
+        "decoding"
+    };
+    req.progress(1, 1, final_stage);
 
     Ok(H3DecodedMuxResult {
         mp4_bytes,
