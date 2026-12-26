@@ -1137,10 +1137,14 @@ async fn prepare(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> R
 
 async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> Result<Prepared, Error> {
     // Resolved first on the first of its set; all placement flows through `placement::candidates`.
-    if let Some(named) = ask.project.as_deref() {
-        let store = api.projects.store(api, named).await?;
-        store.admit_new_work().map_err(|error| refused(error.into()))?;
-    }
+    let opened = match ask.project.as_deref() {
+        Some(named) => {
+            let store = api.projects.store(api, named).await?;
+            store.admit_new_work().map_err(|error| refused(error.into()))?;
+            Some(store)
+        }
+        None => None,
+    };
     api::calcifer::machine_set(&ask.on)?;
     // Validate `--rewriter` upfront for `For::Quote`, `For::Estimate`, and `For::Run` alike so
     // an invalid rewriter flag refuses before placement, quoting, or rental provisioning (`cl-1496`).
@@ -1150,6 +1154,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         api,
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
+    // A person's run says it, not what Cozy asks a model for itself (`submit_internal_run`).
+    let ended = opened.as_ref().filter(|_| purpose == For::Run && ask.on.is_empty() && !key.starts_with("vlm-")).and_then(|store| store.machines_ended());
+    drop(opened);
     let set = candidates.machines;
     let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));
@@ -1252,7 +1259,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         }
     };
     let (mut submit, mut notes, remote_inputs, explicit_fields) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
-    for warning in placement_warnings {
+    if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
+        api.projects.store(api, named).await?.machines_ended_said();
+    }
+    for warning in placement_warnings.into_iter().chain(ended) {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
     let preferred_machines: Vec<String> = remote_inputs
@@ -2490,6 +2500,43 @@ pub(crate) mod tests {
             for guide in [None, Some("Name the subject first.".to_owned())] {
                 other.prompt_guide = guide;
                 assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Once the last machine a project chose has ended, a person's next run says so, and none after it. Choosing anew says nothing either.
+    #[test]
+    fn a_run_says_once_that_the_chosen_machines_ended() {
+        use ::api::calcifer::MachineState::{Booting, Ended};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            let machine = |name: &str, state| api.calcifer.maintenance_store().put_machine(&rented(dir.path(), name, state)).unwrap();
+            let choose = |key: &str, machines: &[&str]| {
+                let body = serde_json::json!({ "machines": machines });
+                reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", key).json(&body).send()
+            };
+            let says = async |key: &str| {
+                let ask = RunRequest {
+                    target: "_/qwen4/ask".into(), project: Some(id.clone()), input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                };
+                match super::prepare(&api, key, &ask, super::For::Run).await {
+                    Ok(super::Prepared::Run { notes, .. }) => notes.iter().filter(|note| note.message.contains("None of the machines chosen for this project")).count(),
+                    Ok(_) => panic!("{key} installs something first"),
+                    Err(e) => panic!("{key}: {}", e.message),
+                }
+            };
+            machine("other", Booting);
+            for (round, anew) in [("first", false), ("second", true)] {
+                machine("chosen", Booting);
+                assert!(choose(round, &["chosen"]).await.unwrap().status().is_success());
+                machine("chosen", Ended);
+                assert_eq!(says("vlm-its-own").await, 0);
+                if anew {
+                    assert!(choose("anew", &["other"]).await.unwrap().status().is_success());
+                }
+                assert_eq!([says("a-persons").await, says("the-next").await], [usize::from(!anew), 0]);
             }
             api.down().await.unwrap();
         });

@@ -41,11 +41,11 @@ use crate::{
 /// Which journey tier to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Scope {
-    /// Free CPU-only real journeys (J1, J2, J7a).
+    /// Free CPU-only real journeys (J1, J2, J7a, J8).
     Cpu,
     /// GPU journeys requiring a local GPU or `--on <machine>` (J3, J4, J5, J6a, J6b, J7b).
     Gpu,
-    /// Every CLI journey (J1–J7).
+    /// Every CLI journey (J1–J8).
     All,
 }
 

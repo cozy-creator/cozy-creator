@@ -51,7 +51,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use platform::durable::{self, create_dir_below, DiskClass};
+use platform::durable::{self, create_dir_below, DiskClass, FileId};
 
 use crate::err::{Code, Refusal};
 use crate::format::{self, is_digest, ObjectRef};
@@ -285,6 +285,8 @@ impl Shared {
 
 pub(crate) struct OpenStore {
     pub(crate) id: u64,
+    /// The folder itself. Moved or deleted, it leaves its path to another, whose store is opened beside this one and takes its entry.
+    pub(crate) folder: FileId,
     pub(crate) shared: Shared,
     pub(crate) released: Arc<writer::ReleaseSignal>,
 }
@@ -326,8 +328,9 @@ impl Store {
         create_dir_below(root.parent().unwrap_or(&root), &root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
         loop {
+            let folder = FileId::at(&real).map_err(|e| fail("look at", &real)(e.into()))?;
             let mut open = open_stores();
-            if let Some(entry) = open.get(&real) {
+            if let Some(entry) = open.get(&real).filter(|entry| entry.folder == folder) {
                 if let Some(store) = entry.shared.upgrade(&real) {
                     return Ok(store);
                 }
@@ -354,6 +357,7 @@ impl Store {
                 real,
                 OpenStore {
                     id: owner.id(),
+                    folder,
                     shared: Shared::of(&store),
                     released: owner.release_signal(),
                 },

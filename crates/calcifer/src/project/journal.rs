@@ -291,6 +291,9 @@ impl ProjectStore {
     pub(crate) fn owner_id(&self)->Option<&str> {Some(&self.project.id)}
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
     pub(super) fn project(&self) -> &Arc<Project> { &self.project }
+    /// `Folder::machines_ended`.
+    pub(crate) fn machines_ended(&self) -> Option<String> { self.project.folder.machines_ended() }
+    pub(crate) fn machines_ended_said(&self) { self.project.folder.machines_ended_said() }
     pub(crate) fn owner(&self) -> RunOwner { RunOwner { project: self.project.clone(), controller: self.controller.clone() } }
     pub(crate) fn input_root(&self) -> store::Result<PathBuf> {
         self.validate()?;

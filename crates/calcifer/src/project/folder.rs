@@ -39,6 +39,8 @@ const RUNS_OF: &str = "runs_calcifer";
 pub(super) const UNREAD: &str = "unread";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
+/// Those of `MACHINES` that ended last, while no run has said so.
+const MACHINES_ENDED: &str = "machines_ended";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
 const APPEARANCE: &str = "appearance";
 
@@ -1325,8 +1327,6 @@ struct Shared {
     journal: Mutex<JournalReaders>,
     /// The pages in `project.db`'s WAL as `writing`'s last commit left it, and whether a checkpoint is going.
     logged: Arc<std::sync::atomic::AtomicI32>,
-    /// The pages past which it's too long (`Shared::checkpoint`).
-    long: std::sync::atomic::AtomicI32,
     checkpointing: std::sync::atomic::AtomicBool,
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
@@ -1349,28 +1349,6 @@ struct Shared {
     file_sizes: Mutex<HashMap<String, u64>>,
     /// The packages installed here, once the project is opened with them.
     packages: OnceLock<Arc<PackagesStore>>,
-}
-
-impl Shared {
-    /// Moves what the WAL holds into the database beside the writes, until it has caught up with them: the next commit then begins the WAL
-    /// again, unless somebody still reads what it held before. While that never happens it only grows, so past `long` the writes wait for
-    /// the rest (cl-1657). If a reader stands in the way of that, it's tried again once the WAL is twice as long.
-    fn checkpoint(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut before = 0;
-        loop {
-            let moved = db::checkpoint(conn)?;
-            let pages = self.logged.load(Relaxed);
-            if pages >= self.long.load(Relaxed) {
-                let _writing = self.writing.lock();
-                let long = if db::begin_wal_anew(conn) { crate::store::LONG_WAL_PAGES } else { pages.saturating_mul(2) };
-                self.long.store(long, Relaxed);
-                return Ok(());
-            }
-            if moved >= pages || moved <= before { return Ok(()); }
-            before = moved;
-        }
-    }
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1671,7 +1649,6 @@ fn shared(dir: &Path) -> Arc<Shared> {
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
         logged: Arc::default(),
-        long: crate::store::LONG_WAL_PAGES.into(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
         refused: std::sync::atomic::AtomicBool::default(),
@@ -2013,18 +1990,53 @@ impl Folder {
 
     /// The machines its runs go to (cl-873), each by name; none: any machine. A local setting, as its route code is: not the
     /// project's document, so no history step or export carries it.
-    pub(crate) fn machines(&self) -> Vec<String> {
-        let kept = self.reading_db(|conn| db::meta(conn, MACHINES)).ok().flatten();
-        kept.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default()
+    pub(crate) fn machines(&self) -> Result<Vec<String>, Error> {
+        let unread = |why: String| {
+            Error::new(Kind::Unavailable, "project_machines", format!("Cozy can't read which machines this project chose, so its runs go to none: {why}."))
+                .remedy("Choose its machines again, or name one for this run.")
+                .next("cozy machine use <machine>")
+        };
+        match self.reading_db(|conn| db::try_meta(conn, MACHINES))?.map_err(|e| unread(e.to_string()))? {
+            Some(kept) => serde_json::from_str(&kept).map_err(|e| unread(e.to_string())),
+            None => Ok(vec![]),
+        }
     }
 
     /// The machines its runs go to, in one transaction (or the act it's in).
     pub(crate) fn set_machines(&self, machines: &[String]) -> Result<(), Error> {
         let kept = (!machines.is_empty()).then(|| serde_json::to_string(machines).expect("names serialize"));
         self.act(|| {
-            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((MACHINES.to_owned(), kept));
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.extend([(MACHINES.to_owned(), kept), (MACHINES_ENDED.to_owned(), None)]);
             Ok(())
         })
+    }
+
+    /// Its last machines, `named`, have ended: it has none chosen, which its next run says ([`Self::machines_ended`]).
+    pub(crate) fn end_machines(&self, named: &[String]) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.extend([(MACHINES.to_owned(), None), (MACHINES_ENDED.to_owned(), Some(named.join(", ")))]);
+            Ok(())
+        })
+    }
+
+    /// What its next run says of its machines, if its last ones ended since it chose them.
+    pub(crate) fn machines_ended(&self) -> Option<String> {
+        let named = self.reading_db(|conn| db::meta(conn, MACHINES_ENDED)).ok().flatten()?;
+        Some(format!("None of the machines chosen for this project is there any more ({named}), so its runs go to any of yours now."))
+    }
+
+    /// A run said it, if there was anything to say.
+    pub(crate) fn machines_ended_said(&self) {
+        if self.machines_ended().is_none() {
+            return;
+        }
+        let said = self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((MACHINES_ENDED.to_owned(), None));
+            Ok(())
+        });
+        if let Err(e) = said {
+            tracing::warn!(code = %e.code, "a project's next run says again that its machines ended");
+        }
     }
 
     /// How the page looks with it open (cl-1097); none: as everywhere. A local setting, as its machines are.
@@ -2661,14 +2673,13 @@ impl Folder {
     }
 
     /// After a commit: once the WAL holds CHECKPOINT_PAGES, a checkpoint moves them into the database beside the writes, and the next
-    /// commit begins the WAL again.
+    /// commit begins the WAL again. One that commits outran leaves them there, for the one a later commit starts.
     fn checkpoint_beside(&self) {
         let full = self.shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::CHECKPOINT_PAGES;
         if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (shared, path) = (self.shared.clone(), self.db());
             std::thread::spawn(move || {
-                let done = db::open(&path).map_err(|error| error.code.to_string()).and_then(|conn| shared.checkpoint(&conn).map_err(|error| format!("{:?}", error.sqlite_error_code())));
-                if let Err(why) = done { tracing::warn!("a project: its log couldn't be copied into its database: {why}"); }
+                db::checkpoint(&path);
                 shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
                 shared.ended.ring();
             });
@@ -4433,35 +4444,5 @@ mod audit_tests {
             folder.durable().sync_count() > syncs_after_durable,
             "durable Folder::act must complete fdatasync before returning"
         );
-    }
-
-    /// Saves that follow each other closely outrun each checkpoint beside them, and somebody always reads: the WAL still begins again
-    /// (cl-1657).
-    #[test]
-    fn a_wal_stays_short_while_saves_follow_each_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = init_project(dir.path());
-        let save = |n: usize| {
-            let document = format!(r#"{{"of":"{}"}}"#, format!("{n:08}").repeat(50_000)); // every page of it changes
-            let write = "INSERT INTO project_view(singleton,document) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET document=excluded.document";
-            folder.journal_write(|tx| Ok(tx.execute(write, [&document])?)).unwrap();
-            std::fs::metadata(dir.path().join("project.db-wal")).unwrap().len()
-        };
-        let saved = std::sync::atomic::AtomicBool::new(false);
-        let longest = std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| while !saved.load(std::sync::atomic::Ordering::Relaxed) {
-                    let reader = db::connect(&folder.db(), true).unwrap();
-                    let tx = reader.unchecked_transaction().unwrap();
-                    tx.query_row("SELECT length(document) FROM project_view", [], |_| Ok(())).ok();
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                });
-            }
-            let savers = [0, 1, 2, 3].map(|own| scope.spawn(move || (0..375).map(|n| save(4 * n + own)).max().unwrap()));
-            let longest = savers.map(|saver| saver.join());
-            saved.store(true, std::sync::atomic::Ordering::Relaxed);
-            longest.map(Result::unwrap).into_iter().max().unwrap()
-        });
-        assert!(longest < 150_000_000, "600 MB written, and the WAL had {} MB", longest / 1_000_000);
     }
 }
