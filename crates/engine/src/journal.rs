@@ -1015,7 +1015,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)?;
     connection.execute_batch("BEGIN; CREATE TABLE IF NOT EXISTS machine_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS update_run_ids(actor TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(actor,id));
-            CREATE TABLE IF NOT EXISTS installations(actor TEXT NOT NULL,alias TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,alias));
             CREATE TABLE IF NOT EXISTS warm_sets(actor TEXT NOT NULL,position INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,position));
             CREATE TABLE IF NOT EXISTS public_terminals(execution INTEGER PRIMARY KEY REFERENCES executions(id),outcome BLOB NOT NULL,events BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS run_products(execution INTEGER NOT NULL REFERENCES executions(id),sequence INTEGER NOT NULL,at_ms INTEGER NOT NULL,product BLOB NOT NULL,PRIMARY KEY(execution,sequence));
@@ -1123,6 +1122,8 @@ const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", 
     ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
 /// Those of them that only an earlier build wrote a project's rows in (`plans`).
 const PLANS: [(&str, &str); 3] = [("resolutions", "actor"), ("held_names", "name"), ("preparations", "actor")];
+/// An installation of a package that's in its encrypted project, whose row only an earlier build wrote here (`plans`).
+const IN_PROJECT: &str = "json_extract(record,'$.in_project') IS NOT NULL";
 
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`).
@@ -1773,10 +1774,7 @@ impl Journal {
         validate_scope(&record.actor, &record.alias, &record.generation)?;
         let scope = crate::private_io::current().filter(|_| record.package.starts_with("local/"));
         let actor = if scope.is_some() { metadata_actor(&record.actor) } else { record.actor.clone() };
-        let mut index = serde_json::json!({"generation": record.generation});
-        if scope.as_ref().is_some_and(|project| !project.ordinary) {
-            index["in_project"] = 1.into();
-        }
+        let index = serde_json::json!({"generation": record.generation});
         let prior: Option<String> = self
             .connection
             .query_row("SELECT record FROM installations WHERE actor=?1 AND alias=?2", params![actor, record.alias], |row| row.get(0))
@@ -2747,12 +2745,27 @@ impl Journal {
         Ok(())
     }
 
-    /// What an earlier build kept here of projects' plans goes. A run that waits is planned again after a restart (`prepare_again`).
+    /// What an earlier build kept here of projects' plans goes: a run that waits is planned again after a restart (`prepare_again`). So do the
+    /// installations of encrypted projects' own packages, but for a project with an unfinished run, which looks them up. They go as it
+    /// locks, or at a later start.
     fn forget_projects_plans(&mut self) -> io::Result<()> {
-        if self.keyed(&PLANS)?.is_empty() { return Ok(()); }
+        let owned: Vec<String> = {
+            let mut statement = self.connection.prepare(&format!("SELECT DISTINCT actor FROM installations WHERE {IN_PROJECT}")).map_err(db_error)?;
+            let rows = statement.query_map([], |row| row.get(0)).map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        let mut unused = vec![];
+        for actor in owned {
+            let project = crate::private_io::keyed_by(&actor).unwrap_or_default();
+            if !self.private_active(project)? { unused.push(actor); }
+        }
+        if unused.is_empty() && self.keyed(&PLANS)?.is_empty() { return Ok(()); }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         for (table, column) in PLANS {
             tx.execute(&format!("DELETE FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'"), []).map_err(db_error)?;
+        }
+        for actor in &unused {
+            tx.execute(&format!("DELETE FROM installations WHERE actor=?1 AND {IN_PROJECT}"), [actor]).map_err(db_error)?;
         }
         tx.execute("DELETE FROM machine_metadata WHERE key='secure_delete'", []).map_err(db_error)?;
         commit(tx)
