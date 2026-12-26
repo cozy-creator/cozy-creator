@@ -34,6 +34,11 @@ pub struct DenoiseGeometry {
     pub beside_steps_bytes: u64,
 }
 
+/// What a step of a model that states its tokens needs at least on one GPU, beside its weights: so many bytes for each token
+/// and third of its width, the run's own tensors included. MiniMax H3's
+/// `a_step_fits_wherever_admission_lets_it_in` compares it with the planner.
+pub const LEAST_THIRDS_ON_ONE_GPU: u64 = 22;
+
 impl DenoiseGeometry {
     /// Construct an explicit denoising geometry.
     pub const fn new(

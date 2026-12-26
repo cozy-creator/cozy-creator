@@ -1355,15 +1355,21 @@ mod tests {
         }
     }
 
-    /// What a whole step of 15 s from text needs, first and last layer included, with its attention in groups of heads. 8 GiB
-    /// leave some 7,490 MiB on an RTX 4090, 6 GiB leave 5,440 (cr-619).
-    #[test]
-    fn a_step_of_15_s_fits_in_6_gib_by_groups_of_heads() {
+    /// The tokens of 15 s from 36 tokens of text.
+    const FROM_TEXT: usize = 109_098;
+    /// Those of 15 s that go by a clip as long and a picture, as cr-619's run counted them.
+    const WITH_CLIP: usize = 233_678;
+
+    /// A whole step of 15 s with so many tokens in all, dense and with Sol, first and last layer included, with its
+    /// feed-forward in so many `parts`; and the kernel of its attention.
+    fn steps_of_15_s(rows: usize, parts: usize) -> [(strassen::exec::graph::OpGraph, &'static str); 2] {
         let mut cfg = MinimaxH3Config::fl2va();
         // Every block needs the same, and checking each plan of all 50 takes an unoptimized build minutes.
         let blocks = std::mem::replace(&mut cfg.num_layers, 4);
         let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, 362, 36, Vec::new()).unwrap();
-        let (rows, text, audio, video) = (geom.total_tokens, 36, geom.audio_tokens, geom.target_video_tokens);
+        assert_eq!(geom.total_tokens, FROM_TEXT);
+        let (audio, video) = (geom.audio_tokens, geom.target_video_tokens);
+        let given = rows - audio - video;
         let (h, ff, inner) = (cfg.hidden_size as usize, cfg.ffn_dim as usize, cfg.attn_inner_dim() as usize);
         let (hd, half) = (cfg.attention_head_dim as usize, H3_ROPE_HALF_ROTARY_DIM);
         let (video_width, audio_width) = (cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize);
@@ -1392,27 +1398,22 @@ mod tests {
         }
         let segment = |start, len, tag| crate::runner::H3PackedSegment { start, len, t_slot: 0, tag };
         let policy = AttentionPolicy::from_sparse_schedule(h3_turbo_sparse_schedule(InferenceProfile::Fast), InferenceProfile::Fast, SmArch::Sm89);
-        let mut all = Vec::new();
-        // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
-        for (step_idx, kernel, on_a_card) in [
-            (0, "attention_int8_mma", [10_358, 6_578, 5_082, 4_172]),
-            (6, "block_sparse_attention_int8_mma", [10_940, 6_868, 5_082, 4_172]),
-        ] {
+        [(0, "attention_int8_mma"), (6, "block_sparse_attention_int8_mma")].map(|(step_idx, kernel)| {
             let spec = crate::runner::H3Ref2VaStepSpec {
                 blocks: crate::runner::H3DitBlockSpec {
-                    segments: vec![segment(0, text, H3_TEXT_TAG), segment(text, audio, H3_AUDIO_TAG), segment(text + audio, video, H3_VIDEO_TAG)],
+                    segments: vec![segment(0, given, H3_TEXT_TAG), segment(given, audio, H3_AUDIO_TAG), segment(given + audio, video, H3_VIDEO_TAG)],
                     step_idx,
                     total_steps: 8,
                     global_seq_len: rows,
-                    protected_prefix: text + audio,
+                    protected_prefix: given.min(16_580) + audio,
                     attn_policy: policy.clone(),
                     outlier_key_blocks: vec![false; cfg.num_layers],
                     sequence_parallel: false,
-                    ff_stripes: 8,
+                    ff_stripes: parts,
                     fold_norm_weights: true,
                 },
                 pack_runs: vec![
-                    crate::runner::H3PackRun::Static { offset: 0, len: text },
+                    crate::runner::H3PackRun::Static { offset: 0, len: given },
                     crate::runner::H3PackRun::TargetAudio { offset: 0, len: audio },
                     crate::runner::H3PackRun::TargetVideo { offset: 0, len: video },
                 ],
@@ -1426,7 +1427,7 @@ mod tests {
             let inputs = [
                 ("video", of(&[video, video_width], DType::F32)),
                 ("audio", of(&[audio, audio_width], DType::F32)),
-                ("text", of(&[text, h], DType::Bf16)),
+                ("given", of(&[given, h], DType::Bf16)),
                 ("adaln", of(&[blocks, 3, 6, h], DType::Bf16)),
                 ("norm_out", of(&[2, 2, h], DType::Bf16)),
                 ("cos", of(&[rows, half], DType::F32)),
@@ -1442,34 +1443,67 @@ mod tests {
                     ops, &cfg, &spec, xs[0], Some(xs[1]), Some(xs[2]), None, xs[3], xs[4], xs[5], xs[6], Some((xs[7], xs[8])), Some((xs[9], xs[10])),
                 )?;
                 Ok(vec![ops.add(xs[0], ops.scale_by(video.unwrap(), xs[11])?)?, ops.add(xs[1], ops.scale_by(audio.unwrap(), xs[11])?)?])
-            })
-            .unwrap();
-            // Every plan there is within `usable` is checked as it is before it runs, those whose weights come and go too.
-            let plans = |graph: &strassen::exec::graph::OpGraph, tight, usable| {
-                let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
-                let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
-                let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(room_of_its_own(graph, node))).unwrap();
-                for plan in ladder.plans().unwrap() {
-                    assert!(!tight || plan.quant_act_scratch_bytes > 0);
-                    strassen::exec::check::verify_schedule(graph, plan).unwrap();
-                    bind_cuda_plan(graph, plan).unwrap();
-                    assert!(plan.arena.kernel_choices.iter().any(|choice| choice.kernel_id == kernel));
-                }
-                ladder.least_bytes().unwrap()
-            };
-            let in_groups = |groups| {
-                let cut = strassen::exec::heads::in_groups(&g, groups).expect("H3's attention can be taken apart");
-                let least = plans(&cut, true, 60 << 30);
-                assert_eq!(plans(&cut, true, least), least);
-                least >> 20
-            };
-            let whole = plans(&g, false, 60 << 30) >> 20;
-            let calculated = [whole, in_groups(2), in_groups(4), in_groups(8)];
-            eprintln!("15 s, {kernel}: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
-            all.push((calculated, on_a_card));
+            });
+            (g.unwrap(), kernel)
+        })
+    }
+
+    /// The least a plan of `graph` needs. Every plan there is within `usable` is checked as it is before it runs, those whose
+    /// weights come and go too.
+    fn least(graph: &strassen::exec::graph::OpGraph, kernel: &str, tight: bool, usable: u64) -> u64 {
+        let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+        let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
+        let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(room_of_its_own(graph, node))).unwrap();
+        for plan in ladder.plans().unwrap() {
+            assert!(!tight || plan.quant_act_scratch_bytes > 0);
+            strassen::exec::check::verify_schedule(graph, plan).unwrap();
+            bind_cuda_plan(graph, plan).unwrap();
+            assert!(plan.arena.kernel_choices.iter().any(|choice| choice.kernel_id == kernel));
         }
-        for (calculated, on_a_card) in all {
-            assert!(calculated.iter().zip(on_a_card).all(|(&calculated, card): (&u64, u64)| calculated.abs_diff(card) <= 4), "{calculated:?} for {on_a_card:?}");
+        ladder.least_bytes().unwrap()
+    }
+
+    fn least_in_groups(graph: &strassen::exec::graph::OpGraph, kernel: &str, groups: usize) -> u64 {
+        let cut = strassen::exec::heads::in_groups(graph, groups).expect("H3's attention can be taken apart");
+        let needs = least(&cut, kernel, true, 60 << 30);
+        assert_eq!(least(&cut, kernel, true, needs), needs);
+        needs
+    }
+
+    /// What a whole step of 15 s from text needs, with its attention in groups of heads. 8 GiB leave some 7,470 MiB on an
+    /// RTX 4090, 6 GiB leave 5,420 and 5 GiB 4,400 (cr-619, cr-664).
+    #[test]
+    fn a_step_of_15_s_fits_in_6_gib_by_groups_of_heads() {
+        // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
+        let on_a_card = [[10_358, 6_578, 5_082, 4_172], [10_940, 6_868, 5_082, 4_172]];
+        let calculated = steps_of_15_s(FROM_TEXT, 8).map(|(step, kernel)| {
+            [least(&step, kernel, false, 60 << 30), least_in_groups(&step, kernel, 2), least_in_groups(&step, kernel, 4), least_in_groups(&step, kernel, 8)].map(|bytes| bytes >> 20)
+        });
+        eprintln!("15 s: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
+        assert!(calculated.iter().flatten().zip(on_a_card.iter().flatten()).all(|(calculated, card): (&u64, &u64)| calculated.abs_diff(*card) <= 4));
+    }
+
+    /// With the smallest budget that admission lets a run in with, and with larger ones, a step fits beside the run's own
+    /// tensors. Its feed-forward goes in fewer parts with a larger budget, and 15 s with a clip as long were let in at 10 GiB
+    /// where they needed 10.3 (cr-664).
+    #[test]
+    fn a_step_fits_wherever_admission_lets_it_in() {
+        const MIB: u64 = 1 << 20;
+        let cfg = MinimaxH3Config::fl2va();
+        let (h, ff) = (cfg.hidden_size as u64, cfg.ffn_dim as usize);
+        // Beside the step the card held 298 and 411 MiB of the run's own tensors, by the session's log on an RTX 4090.
+        for (rows, kept) in [(FROM_TEXT, 298 * MIB), (WITH_CLIP, 411 * MIB)] {
+            let a_block = 372 * MIB;
+            let counted = (rows as u64 * h * strassen::models::LEAST_THIRDS_ON_ONE_GPU).div_ceil(3) + a_block;
+            for budget in [counted, 9_600 * MIB, 11_520 * MIB, 15_360 * MIB].into_iter().filter(|&budget| budget >= counted) {
+                let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+                let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);
+                for (step, kernel) in steps_of_15_s(rows, parts) {
+                    let needs = least_in_groups(&step, kernel, 8) + kept;
+                    eprintln!("{rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB", budget / MIB, needs / MIB);
+                    assert!(needs <= budget, "{rows} tokens in {parts} parts need {} of {} MiB", needs / MIB, budget / MIB);
+                }
+            }
         }
     }
 
