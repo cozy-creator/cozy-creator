@@ -1,6 +1,7 @@
 //! A chat made to fit its model (cl-1543): the model that answered last sums up the older turns (`compaction`), as an ordinary run of the
 //! project. That happens ahead of time, once an answer leaves little room: behind everything anyone asked for, and out of the way of what
-//! waits for its machine. A question that fits isn't held up by it; one that doesn't waits for the summary under way, or for one of its own.
+//! waits for its machine. A question that fits the GPU isn't held up by it; one that doesn't waits for the summary under way, or for one of
+//! its own.
 //!
 //! A summary under way ahead of time is in the walk's record (`Owed::sums`) from the write that lists its answer, and goes as it's kept
 //! there (`Turn::ahead`) or as why there's none is (`Turn::unsummed`). Its run's key says all it was asked, so a restart finds that run.
@@ -227,13 +228,12 @@ impl Walk {
             let fresh = if tried.is_some() { &[][..] } else { chat::fresh(&line) };
             let ready = chat::ahead(fresh);
             let shorter = ready.as_ref().map(|ready| chat::view(self.folder(), lock, name, &after, &turn.returned, Some(ready))).transpose()?;
-            if let Some(view) = shorter.as_ref().filter(|view| Room { tokens: scale.whole(view.messages.iter().chain([&question])), ..room }.answers(most)) {
-                turn.summed = ready;
-                return Ok(view.clone());
-            }
+            let sent = shorter.as_ref().map_or(room, |view| Room { tokens: scale.whole(view.messages.iter().chain([&question])), ..room });
             // Too long whatever is summed up: its model reads it all the same if only the GPU has no room for it, and refuses it if not.
             let fits = scale.whole([&question]) < room.target;
-            if refused.is_none() && !fits {
+            // Past its target but not past what fits its GPU, it goes at once and is summed up after the answer.
+            let at_once = refused.is_none() && (!fits || Room { target: room.fits, ..sent }.answers(most));
+            if at_once || (shorter.is_some() && sent.answers(most)) {
                 turn.summed = ready;
                 return Ok(shorter.unwrap_or(view));
             }
