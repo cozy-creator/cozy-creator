@@ -1616,7 +1616,7 @@ impl EphemeralDiskDir {
         &mut self,
         layer: usize,
         write_seq: u64,
-        bytes: &[u8],
+        parts: &[&[u8]],
     ) -> Result<PathBuf, ExecError> {
         let path = self.dir.join(format!("layer_{layer:04}_seq_{write_seq}.kv"));
         let mut opts = OpenOptions::new();
@@ -1630,7 +1630,7 @@ impl EphemeralDiskDir {
             context: "kv_disk_write".to_owned(),
             detail: format!("failed to create slab '{}': {e}", path.display()),
         })?;
-        if let Err(e) = file.write_all(bytes) {
+        if let Err(e) = parts.iter().try_for_each(|part| file.write_all(part)) {
             let _ = fs::remove_file(&path);
             return Err(ExecError::Backend {
                 context: "kv_disk_write".to_owned(),
@@ -3996,15 +3996,12 @@ impl TieredKvStore {
                 context: "kv_disk_encrypt".to_owned(),
                 detail: format!("AES-256-GCM seal failed for layer {layer}"),
             })?;
-        let mut env = Vec::with_capacity(DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + buf.len());
-        env.extend_from_slice(&DISK_ENC_MAGIC);
-        env.extend_from_slice(&nonce);
-        env.extend_from_slice(&buf);
+        let parts: [&[u8]; 3] = [&DISK_ENC_MAGIC, &nonce, &buf];
 
-        let file_bytes = env.len() as u64;
+        let file_bytes = parts.iter().map(|part| part.len() as u64).sum::<u64>();
         let path = self
             .ensure_disk_dir()?
-            .write_slab_file(layer, write_seq, &env)?;
+            .write_slab_file(layer, write_seq, &parts)?;
         self.disk_write_bytes = self.disk_write_bytes.saturating_add(file_bytes);
 
         Ok(LayerEntry {
