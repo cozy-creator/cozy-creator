@@ -1,6 +1,6 @@
 // Incremental DOM/a11y bridge (name overlays, screen-reader card list, live selection announcements,
 // hover tooltip text, world transform/fade sync, and `canvasAt` hit-test) extracted from Stage.tsx.
-import { isRenderAsked, placingOf, type CanvasStore, type ElementNode, type NodeRecord } from "../CanvasStore"
+import { isRenderAsked, type CanvasStore, type ElementNode, type NodeRecord } from "../CanvasStore"
 import { SAID, unseenSaid, viewState } from "../StateDot"
 import type { Board } from "./Board"
 import type { Hit } from "./CardView"
@@ -176,7 +176,7 @@ export function createDomBridge(o: DomBridgeOptions): DomBridge {
     const list: CardSummary[] = nodes.map((node) => {
       const view = store.get(node.data.name)
       const state = view ? viewState(view) : null
-      const going = Boolean(view?.asset && !placingOf(view) && (view.asset.standing === "making" || view.ui.queued || isRenderAsked(view)))
+      const going = Boolean(view?.asset && (view.asset.standing === "making" || view.ui.queued || isRenderAsked(view)))
       const label = `${view?.localName ?? node.data.name}${state ? `, ${state}` : ""}`
       const selected = Boolean(node.selected)
       const was = prevCardsById.get(node.id)

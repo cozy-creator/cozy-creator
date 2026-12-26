@@ -274,6 +274,11 @@ pub(crate) async fn serve_http(
             let tls_res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await;
             drop(hs_permit);
             if let Ok(Ok(stream)) = tls_res {
+                let openers = Arc::new(crate::sealed_vault::Openers::default());
+                let service = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+                    request.extensions_mut().insert(openers.clone());
+                    hyper::service::Service::call(&service, request)
+                });
                 if stream.get_ref().1.alpn_protocol() == Some(b"http/1.1".as_slice()) {
                     let _ = http1.serve_connection(TokioIo::new(stream), service).await;
                 } else {
