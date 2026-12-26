@@ -2998,7 +2998,7 @@ pub(crate) mod tests {
         api.machines.rent_for(&row, row.wants.strip_prefix("new:").unwrap());
         let ordered = tokio::time::timeout(std::time::Duration::from_secs(30), quotes.recv()).await.expect("no card was quoted").unwrap();
         assert_eq!((ordered["sku"].as_str(), ordered["accelerator_count"].as_i64()), (Some("rtx-5090"), Some(2)), "{ordered}");
-        // Refused, the run says the Hub's own code: a script tells a price above the one agreed from any other refusal (cl-1721).
+        // Refused, the run says the Hub's own code: that its price has risen, and not any other refusal (cl-1721).
         let refused = async {
             loop {
                 if let Some(reason) = store.recorded(&super::auto_route_run_key("size")).unwrap().unwrap().0.reason { break reason; }

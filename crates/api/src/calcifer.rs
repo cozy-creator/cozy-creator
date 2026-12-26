@@ -2458,8 +2458,8 @@ pub struct Agreed {
     pub usd_micros_per_hour: i64,
 }
 
-/// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is, so that whoever types
-/// it as their limit gets a machine at that price.
+/// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is: nobody
+/// pays more than they were shown.
 pub fn usd_an_hour(micros: i64) -> String {
     let mills = micros.saturating_add(999) / 1000;
     let places = if mills % 10 == 0 { 2 } else { 3 };

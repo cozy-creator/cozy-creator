@@ -549,13 +549,6 @@ pub(crate) fn usd(micros: i64) -> String {
     format!("${:.2}", micros as f64 / 1e6)
 }
 
-/// An amount in US dollars as it's typed (`1.10`, `$1.10`), in USD micros.
-pub(crate) fn usd_micros(typed: &str) -> Result<i64, String> {
-    let usd: f64 = typed.trim().trim_start_matches('$').parse().map_err(|_| "an amount in US dollars, such as 1.10".to_owned())?;
-    let micros = (usd * 1e6).round();
-    if (1.0..1e12).contains(&micros) { Ok(micros as i64) } else { Err("an amount above 0, such as 1.10".to_owned()) }
-}
-
 use crate::util::now_ms;
 
 #[cfg(test)]

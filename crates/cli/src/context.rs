@@ -17,8 +17,6 @@ pub(crate) struct Context {
     pub full: bool,
     /// `--yes`: agreed without being asked.
     pub yes: bool,
-    /// `--max-price`: the most to pay an hour for a machine the command rents, in USD micros.
-    pub max_price: Option<i64>,
     pub config: Config,
     pub home: Home,
     /// The user's home directory: services and `~` are relative to it.
@@ -34,7 +32,6 @@ impl Context {
             json,
             full,
             yes,
-            max_price: None,
             config: loaded.config,
             home: loaded.home,
             user_home: loaded.user_home,
