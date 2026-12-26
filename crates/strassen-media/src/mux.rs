@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "ffmpeg")]
 use crate::image::RgbImage;
 #[cfg(feature = "ffmpeg")]
-use crate::signs::{self, Watch};
+use crate::signs::{self, Sign, Watch};
 use crate::{MediaError, Result};
 
 /// Default shot-cut picture block-mean MAD threshold (`0.08`).
@@ -1232,19 +1232,18 @@ const MP4_STDIN_QUEUE_CAPACITY: usize = 4;
 
 #[cfg(feature = "ffmpeg")]
 fn spawn_stdin_writer(
-    stdin: ChildStdin,
-    buf_capacity: usize,
+    mut stdin: ChildStdin,
+    frame_bytes: usize,
     rx: Receiver<Vec<u8>>,
 ) -> JoinHandle<std::io::Result<()>> {
+    let sign = Sign::of_this_run();
     thread::spawn(move || {
-        let mut writer = BufWriter::with_capacity(buf_capacity, stdin);
         while let Ok(chunk) = rx.recv() {
-            writer.write_all(&chunk)?;
-        }
-        if let Err(err) = writer.flush()
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            return Err(err);
+            // Frame by frame: a decoder hands over dozens at once.
+            for frame in chunk.chunks(frame_bytes) {
+                stdin.write_all(frame)?;
+                sign.iter().for_each(Sign::give);
+            }
         }
         Ok(())
     })
@@ -1409,7 +1408,7 @@ impl Mp4StreamWriter {
         };
 
         let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(MP4_STDIN_QUEUE_CAPACITY);
-        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes.min(4 * 1024 * 1024), video_rx);
+        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes, video_rx);
 
         Ok(Self {
             config,
@@ -2794,11 +2793,11 @@ mod tests {
         assert!(bad_rat.validate().is_err());
     }
 
-    /// cr-656: on a computer whose memory was full the kernel worked for minutes for an ffmpeg that had not taken a frame yet, and at 240 s the
-    /// run of a finished video was ended as a hang. The watch here is the engine's own, with a limit of 2.5 s.
+    /// cr-656: a finished video whose encoder is slow isn't lost at 240 s. One that takes nothing is still ended, busy or not (cl-1435). The
+    /// watch here is the engine's own, with a limit of 2.5 s.
     #[cfg(all(feature = "ffmpeg", target_os = "linux"))]
     #[test]
-    fn an_encoder_that_works_is_not_taken_for_a_hang_and_one_that_does_nothing_is() {
+    fn a_slow_encoder_is_not_taken_for_a_hang_and_one_that_gets_nowhere_is() {
         use platform::liveness::{Evidence, Observation, Tracker};
         use std::{os::unix::fs::PermissionsExt, sync::Arc, time::{Duration, Instant}};
         const LIMIT: Duration = Duration::from_millis(2500);
@@ -2811,8 +2810,8 @@ mod tests {
             path
         };
         let encoders = [
-            encoder("busy", "read -r t _ < /proc/uptime; end=$((${t%.*} + 6)); while read -r t _ < /proc/uptime; [ ${t%.*} -lt $end ]; do :; done; cat > /dev/null"),
             encoder("slow", "for n in $(seq 12); do head -c 196608 > /dev/null; sleep 0.4; done"),
+            encoder("busy", "while [ $SECONDS -lt 6 ]; do :; done; cat > /dev/null"),
             encoder("still", "exec sleep 6"),
             // About 10 ms of work each second.
             encoder("dozing", "exec 9<> <(:); while [ $SECONDS -lt 6 ]; do read -t 0.9 -u 9; for ((i = 0; i < 3000; i++)); do :; done; done"),
@@ -2846,7 +2845,7 @@ mod tests {
             })
         };
         let ended = thread::scope(|scope| encoders.map(|encoder| scope.spawn(|| ended_for(encoder))).map(|run| run.join().unwrap()));
-        assert_eq!(ended, [None, None, Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress)]);
+        assert_eq!(ended, [None, Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress)]);
     }
 
     /// A real one: signs while it makes 3 s of video at the pace it plays, and none while it waits for the next frame.
@@ -2858,8 +2857,8 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let out = ffmpeg_file_arg(&dir.path().join("works.mp4")).unwrap();
-        let args = ["-y", "-loglevel", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc=s=640x360:d=3"].map(OsString::from);
+        let out = ffmpeg_file_arg(&dir.path().join("works.avi")).unwrap();
+        let args = ["-y", "-loglevel", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "testsrc=s=640x360:d=3", "-c:v", "rawvideo"].map(OsString::from);
         let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).chain([out.as_os_str()]).collect();
         let signs = Arc::new(AtomicU64::new(0));
         signs::counted_in(&signs, || run_ffmpeg_checked(&args)).unwrap();

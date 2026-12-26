@@ -1,7 +1,5 @@
-//! Signs that an FFmpeg which a run waits for goes on working, for whoever would otherwise take a slow one for a hang.
-//!
-//! Its work is the only thing that shows it: on a computer whose memory is full the kernel can be busy for minutes on its behalf before it
-//! has taken a single frame. One that waits, for a frame or for ever, gives no sign.
+//! Signs that an FFmpeg which a run waits for gets on, for whoever would otherwise take a slow one for a hang: each frame that it takes, and
+//! each second in which it moves bytes. One that waits gives none, nor does one that is only busy.
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,14 +8,10 @@ use std::{
     io,
     process::{Child, Command, Output},
     sync::mpsc::{self, RecvTimeoutError, Sender},
-    time::Instant,
 };
 
 #[cfg(feature = "ffmpeg")]
-use platform::{
-    liveness::{ProcessSampler, SAMPLE_INTERVAL, State, Tracker},
-    process::Birth,
-};
+use platform::{liveness::SAMPLE_INTERVAL, process::meter};
 
 thread_local! {
     static COUNTED_IN: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
@@ -50,31 +44,25 @@ impl Sign {
     }
 }
 
-/// What an FFmpeg may use a second and still count as waiting, 5 % of a core. From 7 on it wakes up by itself now and then, and Linux counts
-/// in steps of 10 ms, so with less than that a waiting one would seem to work every minute or so. One that works uses a whole core or more,
-/// or moves bytes. The time it waits for a CPU doesn't count: on a busy computer one that only wakes up has 0.2 s of that at times.
-#[cfg(feature = "ffmpeg")]
-const DOZING_CPU_NS_PER_SEC: u64 = 50_000_000;
-
 /// Watches a process until it is dropped.
 #[cfg(feature = "ffmpeg")]
 #[must_use]
 pub struct Watch(#[expect(dead_code, reason = "dropped, it ends the watching thread")] Option<Sender<()>>);
 
-/// Gives this run a sign whenever `child`, or what it has started, has worked since the last look: used the processor or moved bytes.
+/// Gives this run a sign for each second in which `child` has moved bytes.
 #[cfg(feature = "ffmpeg")]
 pub fn watch(child: &Child) -> Watch {
-    let Some((sign, birth)) = Sign::of_this_run().zip(Birth::of(child.id()).ok()) else { return Watch(None) };
-    let (over, ends) = mpsc::channel();
+    let Some(sign) = Sign::of_this_run() else { return Watch(None) };
+    let ((over, ends), pid) = (mpsc::channel(), child.id());
     std::thread::spawn(move || {
-        let mut sampler = ProcessSampler::new(birth).used_only();
-        let mut tracker = Tracker::new(Instant::now()).with_idle_cpu_ns_per_sec(DOZING_CPU_NS_PER_SEC);
-        let mut look = || tracker.observe(&sampler.sample(0), Instant::now()).state;
-        look();
+        let moved = || meter(pid).map_or(0, |(_, bytes)| bytes);
+        let mut before = moved();
         while ends.recv_timeout(SAMPLE_INTERVAL) == Err(RecvTimeoutError::Timeout) {
-            if look() == State::Working {
+            let now = moved();
+            if now > before {
                 sign.give();
             }
+            before = now;
         }
     });
     Watch(Some(over))

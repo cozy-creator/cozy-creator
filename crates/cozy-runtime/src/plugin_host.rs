@@ -3095,9 +3095,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let encoder = dir.path().join("encoder");
-        // Busy for 5 s before it takes a frame.
-        let busy = "read -r t _ < /proc/uptime; end=$((${t%.*} + 5)); while read -r t _ < /proc/uptime; [ ${t%.*} -lt $end ]; do :; done; cat > /dev/null";
-        std::fs::write(&encoder, format!("#!/bin/sh\n{busy}\n")).unwrap();
+        std::fs::write(&encoder, "#!/bin/sh\nfor n in $(seq 12); do head -c 196608 > /dev/null; sleep 0.4; done\n").unwrap();
         std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut reg = PluginRegistry::new();
@@ -3115,7 +3113,7 @@ mod tests {
             let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
             signs += usize::from(frame.substep.is_some());
         }
-        assert!(signs >= 3, "{signs} signs in 5 s, looked for once a second");
+        assert!(signs >= 3, "{signs} signs in 4.8 s, looked for once a second");
     }
 
     #[test]

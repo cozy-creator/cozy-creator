@@ -390,16 +390,6 @@ pub fn meter(pid: u32) -> Option<(u64, u64)> {
     sys::meter(pid)
 }
 
-/// [`meter`] without the time its threads only waited for a CPU. On a busy computer that is a good part of a second now and then, for a
-/// process that did nothing but wake up.
-pub fn used(pid: u32) -> Option<(u64, u64)> {
-    #[cfg(target_os = "linux")]
-    return sys::used(pid);
-    // The others count no waiting in the first place.
-    #[cfg(not(target_os = "linux"))]
-    return sys::meter(pid);
-}
-
 /// The bytes a process has written: what an install lands (its downloads, unpacked wheels).
 /// `None`: unreadable.
 pub fn written_bytes(pid: u32) -> Option<u64> {
@@ -700,26 +690,6 @@ pub fn spawn_staged_command(cmd: &mut Command) -> io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// cr-656: two that share one CPU have used no more of it together than there was, though each also waited for the other.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn waiting_for_a_cpu_is_not_using_it() {
-        use std::time::{Duration, Instant};
-        let allowed = std::fs::read_to_string("/proc/self/status").unwrap();
-        let first = allowed.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).unwrap().trim().split([',', '-']).next().unwrap().to_owned();
-        let mut busy = [(); 2].map(|()| std::process::Command::new("taskset").args(["-c", &first, "sh", "-c", "while :; do :; done"]).spawn().unwrap());
-        std::thread::sleep(Duration::from_millis(300));
-        let sum = |of: fn(u32) -> Option<(u64, u64)>| busy.iter().map(|child| of(child.id()).unwrap().0).sum::<u64>();
-        let (started, used_before, meter_before) = (Instant::now(), sum(used), sum(meter));
-        std::thread::sleep(Duration::from_secs(1));
-        let (used, metered) = (sum(used) - used_before, sum(meter) - meter_before);
-        let passed = started.elapsed().as_nanos() as u64;
-        busy.iter_mut().for_each(|child| { let _ = child.kill(); let _ = child.wait(); });
-        assert!(used > 0 && used < passed * 13 / 10, "{used} ns of {passed}");
-        assert!(metered >= used, "{metered} ns, {used} of them used");
-        eprintln!("used {used}, with the waiting {metered}, of {passed} ns");
-    }
 
     #[test]
     fn retry_on_etxtbsy_recovers_transient_busy_and_bounds_exhaustion() {
