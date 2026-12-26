@@ -7427,13 +7427,19 @@ fn undrafted_warning(policy: DraftPolicy) -> serde_json::Value {
     })
 }
 
-fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
+/// Why there's no room to draft in `session`, if so. What a saved chat shares may have left the card: a step copies it there first.
+fn no_room_to_draft(host: &dyn RequestHost, session: &Session<'_>) -> Option<&'static str> {
     let Some(headroom) = host.speculative_vram_headroom_bytes() else {
-        return false;
+        return Some("how much GPU memory is free isn't known");
     };
-    headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
-        && host.may_have_room_now()
-        && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
+    if headroom < AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES {
+        return Some("too little GPU memory is free");
+    }
+    if !host.may_have_room_now() {
+        return Some("a step was just refused GPU memory");
+    }
+    let left = |t: &Tensor<'_>| is_own(host, t) && host.is_handle_host_spilled(t.handle_id());
+    session.state.values().any(left).then_some("some of its state isn't on the GPU")
 }
 
 /// How long a conversation can get, in tokens ([`crate::Request::room`]).
@@ -7952,7 +7958,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Some(Draft { mode: DraftMode::ShiftedOwnKv, .. })
                         )
                         && self.opts.max_tokens > 2
-                        && auto_draft_vram_ok(host, self.session);
+                        && no_room_to_draft(host, self.session).is_none();
                     tried_drafting = auto_eligible;
                     let initial_draft_k: usize = if has_filter {
                         0
@@ -8166,8 +8172,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 // The weights and the target's state are there by now.
                                 let evicted = host.is_cuda_host()
                                     && host.backend_residency_counters().1 > pinned_evicted_before;
-                                if is_auto_draft && (evicted || !auto_draft_vram_ok(host, session)) {
-                                    undrafted = Some("too little GPU memory is free".to_owned());
+                                let no_room = match evicted {
+                                    true => Some("weights left the GPU for it"),
+                                    false => no_room_to_draft(host, session),
+                                };
+                                if let Some(why) = no_room.filter(|_| is_auto_draft) {
+                                    undrafted = Some(why.to_owned());
                                     return Ok(());
                                 }
                                 let hidden = out.hidden.as_ref().ok_or_else(|| AuthorError::InvalidOp {
@@ -8298,8 +8308,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         Err(err) => {
                             // Not even one state of it had room. Whoever can shorten it hears how long one fits.
                             let prompt = self.prompt.len();
-                            let no_room = !tried_drafting && err.lacks_room_on_card();
-                            let fits = no_room.then(|| room_of(host, self.session, model, prompt, &wrap_tensor).ok()).flatten().flatten();
+                            let outgrown = !tried_drafting && err.outgrew_memory();
+                            let fits = outgrown.then(|| room_of(host, self.session, model, prompt, &wrap_tensor).ok()).flatten().flatten();
                             let err = match fits.filter(|&fits| fits < prompt) {
                                 Some(limit) => {
                                     tracing::warn!("a conversation of {prompt} tokens, where {limit} fit, has no room: {err}");
@@ -8319,7 +8329,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     Ok(None) => None,
                     // A draft head also needs every prompt row the target read. The session is as it
                     // was, so the prompt can be read again with the memory of an undrafted answer.
-                    Err(e) if tried_drafting && e.is_oom() => {
+                    Err(e) if tried_drafting && e.lacks_room_on_card() => {
                         tracing::warn!("this answer isn't drafted: {e}");
                         self.draft = DraftPolicy::Off;
                         self.phase = undrafted;
@@ -9134,7 +9144,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             {
                                 ctrl.record_round(k, tentative_accepted.len());
                                 *draft_k = ctrl.current_k();
-                                if *draft_k > 0 && !auto_draft_vram_ok(host, self.session) {
+                                if *draft_k > 0 && no_room_to_draft(host, self.session).is_some() {
                                     *draft_k = 0;
                                     ctrl.disable();
                                 }
@@ -9863,13 +9873,14 @@ mod mtp_auto_tests {
     fn draft_policy_auto_drafts_from_the_saved_prefix_of_a_chat() {
         let head = peaked_head(5, 4.0);
         let store = make_weights(head.clone(), head);
-        let chat = |draft: DraftPolicy| -> Vec<Generated> {
+        let chat = |draft: DraftPolicy, saved_in_ram: bool| -> Vec<Generated> {
             let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
             let mut host = SessionRequestHost::new(&mut sess)
                 .with_resolver(store.as_ref())
                 .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
                 .unwrap()
-                .with_tokenizer("m", tiny_tokenizer());
+                .with_tokenizer("m", tiny_tokenizer())
+                .with_saved_in_ram(saved_in_ram);
             let opts = GenerateOptions {
                 max_tokens: 6,
                 draft,
@@ -9890,13 +9901,14 @@ mod mtp_auto_tests {
                 })
                 .collect()
         };
-        for (turn, (drafted, plain)) in
-            chat(DraftPolicy::Auto).iter().zip(chat(DraftPolicy::Off)).enumerate()
-        {
-            assert_eq!(drafted.tokens, plain.tokens, "turn {turn}");
-            assert!(drafted.usage.cached >= plain.usage.cached, "turn {turn}");
-            assert_eq!(plain.usage.cached > 0, turn > 0, "turn {turn}");
-            assert!(drafted.usage.accepted > 0, "turn {turn}");
+        for saved_in_ram in [false, true] {
+            let chats = [DraftPolicy::Auto, DraftPolicy::Off].map(|draft| chat(draft, saved_in_ram));
+            for (turn, (drafted, plain)) in chats[0].iter().zip(&chats[1]).enumerate() {
+                assert_eq!(drafted.tokens, plain.tokens, "turn {turn}");
+                assert!(drafted.usage.cached >= plain.usage.cached, "turn {turn}");
+                assert_eq!(plain.usage.cached > 0, turn > 0, "turn {turn}");
+                assert!(drafted.usage.accepted > 0, "turn {turn}, saved in RAM: {saved_in_ram}");
+            }
         }
     }
 
@@ -9996,6 +10008,37 @@ mod mtp_auto_tests {
         let lacked = ask(short, true).unwrap_err();
         assert!(lacked.is_oom(), "{lacked}");
         ask(long, false).unwrap();
+    }
+
+    /// A card that can't hold a step of it by its plan, with a draft head or without: refused with what fits. Not what others left too
+    /// little for, as that can come back.
+    #[test]
+    fn a_conversation_without_a_plan_for_its_card_is_refused_with_what_fits() {
+        let store = make_weights(peaked_head(5, 4.0), peaked_head(5, 4.0));
+        let mut sess = make_session(Arc::clone(&store), 4096, None);
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_resolver(store.as_ref())
+            .with_slot_config("m", &serde_json::json!({"max_position_embeddings": 32_768, "has_mtp_draft": true}))
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer())
+            .with_speculative_vram_headroom_bytes(Some(4 << 30))
+            .with_card_bytes(1);
+        for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
+            let opts = GenerateOptions { max_tokens: 4, draft, ..GenerateOptions::default() };
+            let mut ask = |tokens: usize| {
+                with_request(&mut host, |req| {
+                    let mut s = req.session("m");
+                    block_on(req.generate(&mut s, &Tokens::from_ids(&vec![2; tokens]), &TINY_MTP_LM, &opts))
+                })
+                .unwrap_err()
+            };
+            let lacked = ask(PROMPT_PIECE);
+            assert!(lacked.outgrew_memory() && !lacked.is_oom(), "{draft:?}: {lacked}");
+            let refused = ask(PROMPT_PIECE + 404);
+            assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{draft:?}: {refused}");
+        }
+        let others = crate::Error::ForeignMemoryPressure { requested_bytes: 2, available_driver_bytes: 1, cap_remaining_bytes: 2, foreign_used_bytes: 1 };
+        assert!(!AuthorError::from(others).outgrew_memory());
     }
 
     #[test]
