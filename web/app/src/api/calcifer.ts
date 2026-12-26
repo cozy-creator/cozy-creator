@@ -4379,7 +4379,7 @@ summary?: SummaryNow | null,
  */
 unsummed?: string | null,
 /**
- * A chat's: it's longer than fits the GPU that answered, and not summed up, so the next answers can be slow.
+ * A chat's: the GPU that answered had no room for all of it, and it isn't summed up, so the next answers can be slow.
  */
 slow?: boolean,
 /**

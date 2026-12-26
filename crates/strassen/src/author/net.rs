@@ -94,8 +94,9 @@ pub enum AuthorError {
     Check(#[from] CheckError),
     #[error("execution error: {0}")]
     Exec(#[from] ExecError),
-    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}")]
-    ContextLengthExceeded { prompt: usize, limit: usize },
+    /// `on_card`: the model reads more than `limit`, but this GPU had no room for it.
+    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}{}", if *on_card { " on this GPU" } else { "" })]
+    ContextLengthExceeded { prompt: usize, limit: usize, on_card: bool },
     #[error("request cancelled")]
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]

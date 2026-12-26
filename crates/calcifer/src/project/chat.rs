@@ -288,6 +288,12 @@ pub(crate) fn unsummed<'a>(fresh: &[(&folder::Version, &'a Turn)], room: Room) -
     fresh.iter().find_map(|(_, turn)| turn.unsummed.as_ref()).filter(|failed| !room.grown(failed.tokens))
 }
 
+/// Whether what comes after `version`, an answer of `held`'s, can be slow: its GPU had no room for all of the conversation, and there's no
+/// summary for the next question to go on from.
+pub(crate) fn slow(held: &Asset, version: &folder::Version) -> bool {
+    version.turn.as_ref().and_then(|turn| turn.room).is_some_and(Room::over) && ahead(fresh(&line(held, version).0)).is_none()
+}
+
 /// `asked` as a read of the project says it: no more of its text than an answer's.
 pub(crate) fn shown(mut asked: Question) -> Question {
     let end = asked.text.floor_char_boundary(super::WORDS_MAX);

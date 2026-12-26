@@ -510,8 +510,9 @@ fn a_paste_too_long_for_the_card_is_read() {
     });
 }
 
-/// A chat longer than fits its card goes on: one from a larger card is read whole once, and then summed up in parts that fit. One that no
-/// summary comes for goes on whole, and the person is told that it can be slow. So does an app that sends as much itself.
+/// A chat longer than fits its card goes on: one from a larger card is read whole once, and then summed up in parts that fit, or goes on
+/// from the summary it has. One that no summary comes for goes on whole, and once it has no room even alone the person is told that it can
+/// be slow. So does an app that sends as much itself.
 #[test]
 fn a_chat_longer_than_fits_its_card_goes_on() {
     deep(async {
@@ -532,9 +533,25 @@ fn a_chat_longer_than_fits_its_card_goes_on() {
         chat.down().await;
 
         let chat = Chat::new(SMALL, 40_000).await;
+        *chat.model.target.lock().unwrap() = Some(12_000);
+        chat.talks(9).await;
+        assert_eq!(chat.model.summaries(), 1);
+        (*chat.model.target.lock().unwrap(), *chat.model.card.lock().unwrap()) = (None, Some(4_096));
+        chat.asks(&filler("Point 10.")).await;
+        assert!(chat.shown("chat").await.pop().unwrap().3.is_none() && !slow(&chat).await);
+        chat.asks("RECALL").await;
+        let last = chat.shown("chat").await.pop().unwrap();
+        assert_eq!((last.2.as_str(), last.3.is_some(), chat.model.summaries()), (FACTS, true, 1));
+        chat.down().await;
+
+        let chat = Chat::new(SMALL, 40_000).await;
         *chat.model.card.lock().unwrap() = Some(4_096);
         chat.model.sums(Sums::Empty);
-        chat.talks(7).await;
+        chat.talks(5).await;
+        assert!(!slow(&chat).await);
+        for n in 6..=9 {
+            chat.asks(&filler(&format!("Point {n}."))).await;
+        }
         chat.asks("RECALL").await;
         let shown = chat.shown("chat").await;
         assert!(shown.iter().all(|(_, _, _, summary, failure)| summary.is_none() && failure.is_none()));
