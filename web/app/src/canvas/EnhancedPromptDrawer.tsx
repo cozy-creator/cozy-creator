@@ -123,6 +123,7 @@ export function EnhancedPromptDrawer({
       const controller = new AbortController()
       abortRef.current = controller
       setBusy(true)
+      setUnread(null)
       if (opts.force) setNote(null)
       try {
         await store.save(name)
