@@ -1649,6 +1649,37 @@ fn an_answer_goes_on_while_its_state_grows() {
     });
 }
 
+/// An answer needs more room than the saved rows it goes on from have. On a GPU they grow where they are, and the saved prompt has the
+/// longer buffer then: fails if they're copied, or if the prompt can't be read any more.
+#[test]
+fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
+    everywhere(|host, model| {
+        let ids = with_request(host, |req| nearly_full(model, req));
+        for draft in [DraftPolicy::Off, DraftPolicy::Force(3)] {
+            host.session_mut().clear_llm_prefix_cache();
+            save(host, model, &ids[..200]);
+            let before = saved_bytes(host.session_mut());
+            let want = with_request(host, |req| ask(model, req, &ids, 13, DraftPolicy::Off, false).tokens);
+            // The second time there's room already.
+            for _ in 0..2 {
+                let got = with_request(host, |req| ask(model, req, &ids, 13, draft, true));
+                assert_eq!((got.tokens, got.usage.cached >= 200), (want.clone(), true), "{draft:?}");
+            }
+            let after = saved_bytes(host.session_mut());
+            assert!(before.iter().all(|(key, bytes)| after.get(key).is_none_or(|now| now == bytes)), "{draft:?}");
+            if host.is_cuda_host() {
+                let rows = saved(host.session()).into_iter().flat_map(|(_, values)| values);
+                let rows = rows.filter(|(.., keep, _)| matches!(keep, Keep::Rows { tokens: 1, .. }));
+                let mut buffers: BTreeMap<(bool, StateKey), BTreeSet<u64>> = BTreeMap::new();
+                for (head, key, _, t) in rows {
+                    buffers.entry((head, key)).or_default().insert(t.id());
+                }
+                assert!(buffers.len() >= 2 && buffers.values().all(|ids| ids.len() == 1), "{draft:?}: {buffers:?}");
+            }
+        }
+    });
+}
+
 #[test]
 fn chats_that_take_turns_share_a_graph() {
     const TOKENS: usize = 24;

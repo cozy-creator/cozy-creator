@@ -1433,12 +1433,12 @@ impl DeviceTensorStore {
     }
 
     /// Whether `writer` may write the rows of the tokens from `from` on, though saved chats have the tensor too. Only one
-    /// may, for as long as it holds the tensor, and only behind all that was saved.
+    /// may, for as long as it holds the tensor, and only behind all that was saved. What never was may be shared by others.
     pub(crate) fn write_behind(&mut self, handle: &DeviceTensorId, writer: (u64, u64), from: usize) -> bool {
         let Some(entry) = self.entries.get_mut(&handle.id).filter(|entry| entry.writer.is_none_or(|now| now == writer)) else {
             return false;
         };
-        entry.writer = (from >= entry.saved_to).then_some(writer);
+        entry.writer = (entry.saved_to > 0 && from >= entry.saved_to).then_some(writer);
         entry.writer.is_some()
     }
 
