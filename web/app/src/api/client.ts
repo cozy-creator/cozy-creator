@@ -42,6 +42,9 @@ import type {
   Machine,
   MachineList,
   MachineUpdate,
+  MessageChange,
+  MessageNow,
+  MessageSay,
   ModelDetail,
   ModelEdit,
   ModelEdited,
@@ -707,6 +710,21 @@ export class Client {
   /** A person's no to what chat `name` asks. */
   refuseWork(id: string, name: string, said: Extract<WorkSay, { say: "refuse" }>): Promise<WorkNow[]> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/work`, said)
+  }
+
+  /** Puts a message in line in chat `name` (cl-1743). */
+  lineUp(id: string, name: string, said: MessageSay, write: WriteInTurn): Promise<MessageNow[]> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/messages`, said, undefined, write)
+  }
+
+  /** All of a message in line. */
+  message(id: string, name: string, take: string): Promise<MessageNow> {
+    return this.json(`${project(id)}/assets/${encodeURIComponent(name)}/messages/${take}`)
+  }
+
+  /** Changes a message in line, or sends it. */
+  changeMessage(id: string, name: string, take: string, change: MessageChange, write: WriteInTurn): Promise<MessageNow[]> {
+    return this.write("PATCH", `${project(id)}/assets/${encodeURIComponent(name)}/messages/${take}`, change, undefined, write)
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */

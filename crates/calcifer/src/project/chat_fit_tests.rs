@@ -13,14 +13,14 @@ use super::{Project, Read, assets, chat_tests::{deep, make}, made_new, migrate_t
 use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
 use crate::{api::{Api, follow_tests}, store::{RunJournal as _, RunRow, State as Sent}};
 
-const SMALL: &str = "qwen3/write";
+pub(super) const SMALL: &str = "qwen3/write";
 const LARGE: &str = "qwen3.5/write";
 const SUMS_UP: &str = "Write a summary of all of it so far";
-const FACTS: &str = "FACT-marigold FACT-berth-14";
+pub(super) const FACTS: &str = "FACT-marigold FACT-berth-14";
 
 /// How it writes a summary.
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Sums {
+pub(super) enum Sums {
     #[default]
     Well,
     /// No words.
@@ -35,7 +35,7 @@ enum Sums {
 
 /// What a run asked, and what came of it.
 #[derive(Clone)]
-struct Heard {
+pub(super) struct Heard {
     target: String,
     input: Map<String, Value>,
     summary: bool,
@@ -48,13 +48,13 @@ impl Heard {
     }
 
     /// Its conversation, its question last.
-    fn all(&self) -> Vec<Value> {
+    pub(super) fn all(&self) -> Vec<Value> {
         self.messages().iter().cloned().chain(self.input.get("prompt").map(|prompt| json!({"role": "user", "text": prompt}))).collect()
     }
 }
 
 /// A model that counts words as tokens.
-struct Model {
+pub(super) struct Model {
     /// The most it reads, by function.
     limits: Mutex<BTreeMap<&'static str, u64>>,
     /// The most that fits its card, which it finds out with more than 1,000. It reads more all the same.
@@ -63,7 +63,7 @@ struct Model {
     target: Mutex<Option<u64>>,
     sums: Mutex<Sums>,
     /// It takes its time over a question that says HOLD.
-    holds: Mutex<bool>,
+    pub(super) holds: Mutex<bool>,
     heard: Mutex<Vec<Heard>>,
 }
 
@@ -95,15 +95,15 @@ impl Model {
         self.limits.lock().unwrap().insert(function, limit);
     }
 
-    fn sums(&self, how: Sums) {
+    pub(super) fn sums(&self, how: Sums) {
         *self.sums.lock().unwrap() = how;
     }
 
-    fn heard(&self) -> Vec<Heard> {
+    pub(super) fn heard(&self) -> Vec<Heard> {
         self.heard.lock().unwrap().clone()
     }
 
-    fn summaries(&self) -> usize {
+    pub(super) fn summaries(&self) -> usize {
         self.heard().iter().filter(|heard| heard.summary && !heard.refused).count()
     }
 
@@ -148,7 +148,7 @@ impl Model {
 }
 
 /// Answers `project`'s runs with `model` until it's closed.
-fn answering(api: Arc<Api>, project: String, model: Arc<Model>) -> JoinHandle<()> {
+pub(super) fn answering(api: Arc<Api>, project: String, model: Arc<Model>) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok(store) = api.projects.store(&api, &project).await {
             // Asked before the runs are read: one of them may be over by the time summaries wait no more.
@@ -170,18 +170,18 @@ fn answering(api: Arc<Api>, project: String, model: Arc<Model>) -> JoinHandle<()
 }
 
 /// A project with a chat whose runs go to `model`.
-struct Chat {
-    root: tempfile::TempDir,
-    api: Arc<Api>,
-    project: Arc<Project>,
-    at: String,
-    http: reqwest::Client,
-    model: Arc<Model>,
-    answering: JoinHandle<()>,
+pub(super) struct Chat {
+    pub(super) root: tempfile::TempDir,
+    pub(super) api: Arc<Api>,
+    pub(super) project: Arc<Project>,
+    pub(super) at: String,
+    pub(super) http: reqwest::Client,
+    pub(super) model: Arc<Model>,
+    pub(super) answering: JoinHandle<()>,
 }
 
 impl Chat {
-    async fn new(tool: &str, limit: u64) -> Self {
+    pub(super) async fn new(tool: &str, limit: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
         let api = build_test_api(root.path());
         let dir = root.path().join("project");
@@ -191,14 +191,14 @@ impl Chat {
         Self::with(root, api, project, tool, limit).await
     }
 
-    async fn with(root: tempfile::TempDir, api: Arc<Api>, project: Arc<Project>, tool: &str, limit: u64) -> Self {
+    pub(super) async fn with(root: tempfile::TempDir, api: Arc<Api>, project: Arc<Project>, tool: &str, limit: u64) -> Self {
         rental(&api, root.path());
         project.folder.set_machines(&["rental".into()]).unwrap();
         make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": tool, "fields": {"system": "Be brief."}})).await;
         Self::open(root, api, project, Model::new(limit)).await
     }
 
-    async fn open(root: tempfile::TempDir, api: Arc<Api>, project: Arc<Project>, model: Arc<Model>) -> Self {
+    pub(super) async fn open(root: tempfile::TempDir, api: Arc<Api>, project: Arc<Project>, model: Arc<Model>) -> Self {
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
         let routes = super::routes(&api).with_state(api.clone());
@@ -207,14 +207,14 @@ impl Chat {
         Self { root, api, project, at, http: reqwest::Client::new(), model, answering }
     }
 
-    async fn post(&self, path: &str, body: Value) -> Value {
+    pub(super) async fn post(&self, path: &str, body: Value) -> Value {
         let reply = self.http.post(format!("{}/{path}", self.at)).json(&body).send().await.unwrap();
         let (ok, said) = (reply.status().is_success(), reply.json().await.unwrap_or_default());
         assert!(ok, "{path}: {said}");
         said
     }
 
-    async fn till(&self, what: &str, come: impl Fn(&Self) -> bool) {
+    pub(super) async fn till(&self, what: &str, come: impl Fn(&Self) -> bool) {
         let waits = async {
             while !come(self) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -227,7 +227,7 @@ impl Chat {
     }
 
     /// `question` sent to box `name`, `n` takes, after its answer `after`.
-    async fn sends(&self, name: &str, question: &str, after: Option<u32>, n: u32) {
+    pub(super) async fn sends(&self, name: &str, question: &str, after: Option<u32>, n: u32) {
         let mut asked = json!({"names": [name], "on": ["rental"], "question": question, "n": n});
         if let Some(after) = after {
             asked["pickup"] = json!({"take": format!("<{name}.{after}>"), "out_frame": 0});
@@ -235,12 +235,12 @@ impl Chat {
         self.post("runs", asked).await;
     }
 
-    fn newest(&self, name: &str) -> u32 {
+    pub(super) fn newest(&self, name: &str) -> u32 {
         self.project.folder.lock().unwrap().asset(name).map_or(0, |held| held.versions.iter().map(|version| version.number).max().unwrap_or(0))
     }
 
     /// `question` sent to the chat after its answer `after`, and answered, or kept with why it isn't, and nothing under way then: its number.
-    async fn asks_after(&self, after: Option<u32>, question: &str) -> u32 {
+    pub(super) async fn asks_after(&self, after: Option<u32>, question: &str) -> u32 {
         let newest = self.newest("chat");
         self.sends("chat", question, after, 1).await;
         self.till(question, |chat| chat.newest("chat") > newest && chat.idle()).await;
@@ -248,7 +248,7 @@ impl Chat {
     }
 
     /// The same after its newest answer.
-    async fn asks(&self, question: &str) -> u32 {
+    pub(super) async fn asks(&self, question: &str) -> u32 {
         self.asks_after(Some(self.newest("chat")).filter(|newest| *newest > 0), question).await
     }
 
@@ -258,7 +258,7 @@ impl Chat {
     }
 
     /// Nor summed up.
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         self.rests() && self.project.folder.walk_now().unwrap().walk.sums.is_empty()
     }
 
@@ -283,13 +283,13 @@ impl Chat {
     }
 
     /// Box `name` as the page has it.
-    async fn row(&self, name: &str) -> Asset {
+    pub(super) async fn row(&self, name: &str) -> Asset {
         let Json(read) = state(State(self.api.clone()), Path(self.project.id.clone()), axum::extract::Query(Read { assets: true })).await.unwrap();
         read.assets.into_iter().find(|row| row.name == name).unwrap()
     }
 
     /// Its versions: number, question, answer, summary and why it failed.
-    async fn shown(&self, name: &str) -> Vec<(u32, String, String, Option<SummaryNow>, Option<Error>)> {
+    pub(super) async fn shown(&self, name: &str) -> Vec<(u32, String, String, Option<SummaryNow>, Option<Error>)> {
         let answer = |main: Option<api::calcifer::project::MainFile>| main.and_then(|main| main.text).unwrap_or_default();
         self.row(name).await.prefixes.into_iter().map(|version| (version.number, version.asked.unwrap().text, answer(version.main), version.summary, version.failure)).collect()
     }
@@ -299,7 +299,7 @@ impl Chat {
         takes_now(&self.project, &self.project.folder.walk_now().unwrap()).into_values().flatten().find_map(|take| take.summing).filter(|sum| sum.run.is_some())
     }
 
-    fn id_of(&self, number: u32) -> String {
+    pub(super) fn id_of(&self, number: u32) -> String {
         self.project.folder.lock().unwrap().asset("chat").unwrap().version(number).unwrap().id.clone()
     }
 
@@ -327,7 +327,7 @@ impl Chat {
         store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM runs WHERE idempotency_key LIKE ?1 || '%'", [prefix], |row| row.get(0))?)).unwrap()
     }
 
-    async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
+    pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
         self.api.down().await.unwrap();
         (self.root, self.model)
@@ -335,12 +335,12 @@ impl Chat {
 }
 
 /// `said` and 580 words more.
-fn filler(said: &str) -> String {
+pub(super) fn filler(said: &str) -> String {
     format!("{said} {}", "word ".repeat(580).trim_end())
 }
 
 /// A question that fits its model only once older messages are summed up, after `talks(6)`.
-fn long(said: &str) -> String {
+pub(super) fn long(said: &str) -> String {
     format!("{said} {}", "word ".repeat(1_200).trim_end())
 }
 

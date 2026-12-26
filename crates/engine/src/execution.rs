@@ -55,12 +55,24 @@ pub(crate) enum Said {
 /// A text output's words: the output, its item, and which of the two they are.
 pub(crate) type Words = (String, u32, Said);
 
-/// What was said of one, its parts one after another. `began`: the byte its newest part, `part`, begins at.
+/// What was said of one, its parts one after another. `began`: the byte its newest part, `part`, begins at. `ended`: all of it is.
 #[derive(Default)]
 struct Told {
     text: String,
     part: u32,
     began: usize,
+    ended: bool,
+}
+
+/// How much of each output's words a follower heard, in bytes, and whether it heard that there are no more.
+pub(crate) type Heard = BTreeMap<Words, (usize, bool)>;
+
+/// Words a follower hasn't heard: whose, from which byte, and whether they're the last.
+pub(crate) struct News {
+    pub of: Words,
+    pub at: u64,
+    pub words: String,
+    pub ended: bool,
 }
 
 /// A run's newest preview: the step it shows and its picture; `n` counts them from 1.
@@ -3712,8 +3724,12 @@ impl Engine {
     /// or lagging deltas never duplicate committed bytes. Memory only, and only while it runs.
     pub(crate) fn observe_text(&self, id: &str, frame: &executor_api::TextFrame) {
         let key = self.run_key(id);
-        if frame.delta.is_empty() || frame.output.is_empty() || !self.owned.lock().contains(&key) {
+        if (frame.delta.is_empty() && !frame.ended) || frame.output.is_empty() || !self.owned.lock().contains(&key) {
             return;
+        }
+        if frame.ended {
+            self.texts.lock().unwrap().get_mut(&key).into_iter().flat_map(BTreeMap::values_mut).for_each(|told| told.ended = true);
+            return self.words_moved();
         }
         let said = match frame.part_kind.as_str() {
             "" | "text" => Said::Answer,
@@ -3748,37 +3764,43 @@ impl Engine {
             }
             told.text.push_str(slice);
         }
+        self.words_moved();
+    }
+
+    fn words_moved(&self) {
         let mut epoch = self.activity.lock().unwrap();
         epoch.words = epoch.words.saturating_add(1);
         self.activity_changed.notify_all();
     }
 
-    /// Run `id`'s text outputs past what a follower has heard of each (`heard`, bytes): each
-    /// output, its starting byte offset, and the words it hasn't heard; `heard` moves past them.
-    pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<Words, usize>) -> Vec<(Words, u64, String)> {
+    /// Run `id`'s text outputs past what a follower has heard of each: `heard` moves past them.
+    pub(crate) fn texts_after(&self, id: &str, heard: &mut Heard) -> Vec<News> {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
         let Some(outputs) = texts.get(&key) else { return vec![] };
         let mut news = vec![];
-        for (key, Told { text, .. }) in outputs {
-            let at = heard.entry(key.clone()).or_default();
-            if text.len() > *at {
-                let start = *at as u64;
-                news.push((key.clone(), start, text[*at..].to_owned()));
-                *at = text.len();
+        for (key, Told { text, ended, .. }) in outputs {
+            let (at, over) = heard.entry(key.clone()).or_default();
+            if text.len() > *at || (*ended && !*over) {
+                let from = (*at).min(text.len());
+                news.push(News { of: key.clone(), at: from as u64, words: text[from..].to_owned(), ended: *ended });
+                (*at, *over) = (text.len(), *ended);
             }
         }
         news
     }
 
     /// Whether run `id` has words a follower that heard `heard` hasn't.
-    pub(crate) fn texts_untold(&self, id: &str, heard: &BTreeMap<Words, usize>) -> bool {
+    pub(crate) fn texts_untold(&self, id: &str, heard: &Heard) -> bool {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
         texts.get(&key).is_some_and(|outputs| {
             outputs
                 .iter()
-                .any(|(key, told)| told.text.len() > heard.get(key).copied().unwrap_or(0))
+                .any(|(key, told)| {
+                    let (at, over) = heard.get(key).copied().unwrap_or_default();
+                    told.text.len() > at || (told.ended && !over)
+                })
         })
     }
 
@@ -5635,7 +5657,7 @@ pub(crate) mod tests {
         let told: Vec<(Said, String)> = engine
             .texts_after("r1", &mut BTreeMap::new())
             .into_iter()
-            .map(|((.., said), _, text)| (said, text))
+            .map(|news| (news.of.2, news.words))
             .collect();
         assert_eq!(
             told,
@@ -5644,6 +5666,15 @@ pub(crate) mod tests {
                 (Said::Answer, "I'll look. It's here.".to_owned())
             ]
         );
+        // Its last word is told as that at once, to one who has heard all of them too.
+        let mut heard = Heard::new();
+        engine.texts_after("r1", &mut heard);
+        assert!(!engine.texts_untold("r1", &heard));
+        engine.observe_text("r1", &executor_api::TextFrame { output: "text".into(), ended: true, ..Default::default() });
+        assert!(engine.texts_untold("r1", &heard));
+        let told: Vec<_> = engine.texts_after("r1", &mut heard).into_iter().map(|news| (news.of.2, news.words, news.ended)).collect();
+        assert_eq!(told, [(Said::Thinking, String::new(), true), (Said::Answer, String::new(), true)]);
+        assert!(!engine.texts_untold("r1", &heard) && engine.texts_after("r1", &mut heard).is_empty());
     }
 
     /// Project `project` open in the folder `at`, at its `generation`.

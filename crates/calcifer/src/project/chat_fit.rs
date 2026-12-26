@@ -64,6 +64,10 @@ impl Sum {
     /// What the answer `listed`, which `pending`'s run made, leaves to be summed up ahead of the next question.
     pub(super) fn due(lock: &Lock, pending: &Pending, listed: &Version, run: &Run) -> Option<Self> {
         let turn = listed.turn.as_ref().filter(|turn| turn.calls.is_empty())?;
+        // A message in line asks for its own if it needs one, and would call this one off.
+        if super::chat_line::next(lock, &listed.id) {
+            return None;
+        }
         let room = turn.room.filter(|room| room.tight())?;
         let line = lock.asset(&pending.asset).map_or_else(|| vec![(listed, turn)], |held| chat::line(held, listed).0);
         let fresh = chat::fresh(&line);

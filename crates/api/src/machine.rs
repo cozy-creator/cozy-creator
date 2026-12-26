@@ -1113,13 +1113,16 @@ pub struct OutputTextDelta {
     /// Starting UTF-8 byte offset of `delta` within the item's committed output text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_offset: Option<u64>,
+    /// It says no more: these are its last words, maybe none. What's left is to keep them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 impl OutputTextDelta {
     /// `delta` of output `output`'s item `index` (0: a single output; from 1, a list's).
     pub fn new(output: &str, index: u32, delta: String, sequence_number: u64) -> Self {
         let item_id = if index == 0 { output.to_owned() } else { format!("{output}/{index}") };
-        Self { kind: OUTPUT_TEXT_DELTA.into(), item_id, output_index: index.saturating_sub(1), content_index: 0, delta, sequence_number, byte_offset: None }
+        Self { kind: OUTPUT_TEXT_DELTA.into(), item_id, output_index: index.saturating_sub(1), content_index: 0, delta, sequence_number, byte_offset: None, ended: false }
     }
 
     /// The same words as thinking: its item, offsets and place are the thinking's own.
