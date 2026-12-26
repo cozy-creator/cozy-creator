@@ -1513,6 +1513,8 @@ pub struct LiveExecBackend {
     /// Whether the session chose which experts stay, so that all steps of its model fit. What leaves of its weights is read
     /// again then.
     pub(crate) model_fits: bool,
+    /// Whether a language model's step reads a prompt. It runs once, and the answer's steps come after it.
+    pub(crate) reads_prompt: bool,
     /// The least bytes of tensors that the whole model had no room beside when it was tried.
     pub(crate) refused_beside: Option<u64>,
     /// Whether layers are streamed for now whose experts are to come back.
@@ -1628,6 +1630,7 @@ impl LiveExecBackend {
             running: BTreeSet::new(),
             left_behind: BTreeSet::new(),
             model_fits: false,
+            reads_prompt: false,
             refused_beside: None,
             #[cfg(feature = "cuda")]
             experts_streamed: false,
@@ -1882,6 +1885,17 @@ impl LiveExecBackend {
             return Ok(bytes.saturating_add(scratch));
         }
         Ok(bytes)
+    }
+
+    /// What is loaded of the models of `graph` that it doesn't read, but for `counted`.
+    pub(crate) fn loaded_beside(&self, graph: &OpGraph, counted: &[WeightKey]) -> u64 {
+        let mut reads = graph.weight_bytes(true);
+        reads.extend(counted.iter().map(|key| (key.clone(), 0)));
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            return state.pinned.bytes_beside(&reads);
+        }
+        self.cpu_pinned.bytes_beside(&reads)
     }
 
     pub(crate) fn has_weights(&self, keys: &[WeightKey]) -> bool {
@@ -9343,20 +9357,20 @@ impl ExecBackend for LiveExecBackend {
         // plan VRAM exceed the GPU cap (zero disk I/O, zero post-Ready allocations).
         self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes, 0, &BTreeSet::new())?;
 
-        // Where the experts that stay were chosen, idle tensors make way for what the step lacks before the weights of the
-        // model's other steps do.
+        // Where the experts that stay were chosen, or a prompt is read, idle tensors make way for what the step lacks before the
+        // weights of the model's other steps do.
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let idle_first = self.cuda_state.as_ref().and_then(|state| {
                 let slots = experts::beside_slots(&state.pinned, &required_pinned);
-                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits))?;
+                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits || self.reads_prompt))?;
                 // Beside slots at least what the plan counts, which has the small buffers in it that are still to be made.
                 let counted = plan.peak_total_vram_bytes + others + self.tensor_store.resident_tensor_bytes();
                 Some(self.memory_limit().filter(|_| slots).map_or(0, |limit| counted.saturating_sub(limit)))
             });
             return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes, idle_first);
         }
-        let idle_first = self.model_fits && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
+        let idle_first = (self.model_fits || self.reads_prompt) && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
 
         // CPU execution path mirrors CUDA: hold exactly this plan's arena and pinned weights.
         let arena_len =

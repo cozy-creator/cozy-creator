@@ -1993,6 +1993,7 @@ impl AuthorSession {
         self.backend.running.clear();
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
+        self.backend.reads_prompt = false;
         let plans = &self.plan_cache.entries;
         self.fits.retain(|key, fit| {
             fit.ram_rung = 0;
@@ -2231,11 +2232,16 @@ impl AuthorSession {
         };
         let fit = least.saturating_add(all) <= room;
         let kept = if fit { all } else { alone };
+        // Blocks that a prompt's step loads for itself push out what the answer's steps read, and they load that again.
+        let counted_with_head: &[_] = if for_head > 0 { &self.draft_head.weights } else { &[] };
+        let others = if self.backend.reads_prompt { self.backend.loaded_beside(graph, counted_with_head) } else { 0 };
+        let others = Some(others).filter(|others| least.saturating_add(kept).saturating_add(*others) <= room).unwrap_or(0);
         let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(head) <= room;
         // By the best plan for each, as the last one may have left the head its room already.
         let lacked = runner.start(ladder, room, 0).1;
-        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked), None);
-        let without = runner.first_or(counted(kept), ladder, &self.backend, room, kept + surviving, &in_use);
+        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked + others), None);
+        let beside = kept + surviving + others;
+        let without = runner.keeping_free(others).first_or(counted(kept), ladder, &self.backend, room, beside, &in_use);
         let mut with = counted(kept + head);
         let mut rounding = 0;
         if with > 0 && self.backend.has_weights(&self.draft_head.weights) {
@@ -2253,7 +2259,7 @@ impl AuthorSession {
             self.backend.running.retain(|id| in_use.contains(id));
         }
         self.running_fit = fit;
-        Ok(runner.keeping_free(keep_free).with_room(self.step_room))
+        Ok(runner.keeping_free(keep_free + others).with_room(self.step_room))
     }
 
     /// [`Self::count_draft_head`], once for the same two steps. `None` if the head's can't be planned.
