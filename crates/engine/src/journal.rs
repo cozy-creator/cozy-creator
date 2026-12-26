@@ -1143,6 +1143,9 @@ impl Journal {
             .map_err(db_error)?;
         // While the disk refuses it, a stop still reaches its run, and nothing that needs the disk counts as done.
         platform::durable::sealed::goes_on(&connection).map_err(db_error)?;
+        // From here on: it also opens while the disk refuses it.
+        let durable = platform::durable::Durable::on_disk(root.join(FILE));
+        platform::durable::sealed::flushed_by(&connection, &durable).map_err(db_error)?;
         // What a torn log leaves beside it is no use to anybody, and would keep rows of a project that locks later (`retire_project`).
         for kept in platform::durable::torn::kept(&root.join(FILE)) {
             for file in [kept.database, kept.log] {
@@ -1152,8 +1155,6 @@ impl Journal {
         let workspace_id = init_schema(&connection)?;
         reopened(&connection)?;
         platform::durable::sync_dir(root)?;
-        let durable = platform::durable::Durable::on_disk(root.join(FILE));
-        platform::durable::sealed::flushed_by(&connection, &durable).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,

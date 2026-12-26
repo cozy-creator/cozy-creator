@@ -278,8 +278,10 @@ pub(crate) struct Engine {
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
-    /// The runs whose outcome is being written, or is written and not on the disk (`kept_outcome`).
+    /// The runs whose outcome is being written, or is written and not on the disk (`kept_outcome`). None can be told apart, so all wait, if
+    /// the disk refused what an earlier engine left, as this one began (`unsure_since_start`).
     unsure_outcomes: Mutex<HashSet<RunKey>>,
+    unsure_since_start: AtomicBool,
     /// The disk refused that a project's records are gone (`retired`).
     retirement_refused: AtomicBool,
     /// Each running run's previews (cr-282), dropped at its end.
@@ -413,6 +415,11 @@ fn stop_preparation<T>(
     Ok((record, prep_stop, halt))
 }
 
+/// Whether the disk refuses what an earlier engine left in `journal`, just opened: some of it may be in memory alone.
+fn is_unsure(journal: &Journal) -> bool {
+    journal.committed().0.refused().is_some()
+}
+
 /// See `Engine::hold_objects`.
 pub(crate) struct Custody<'a>(&'a Engine, Option<String>);
 impl Drop for Custody<'_> {
@@ -513,6 +520,7 @@ impl Engine {
         } else {
             Arc::new(crate::blob_store::BlobStore::default_local(root))
         };
+        let unsure = journal.as_ref().is_some_and(|journal: &Mutex<Journal>| is_unsure(&journal.lock().unwrap()));
         let records = journal.as_ref().map(|journal: &Mutex<Journal>| journal.lock().unwrap().records()).unwrap_or_default();
         let backend = Arc::new(crate::run_table::JournalBackend {
             journal,
@@ -558,6 +566,7 @@ impl Engine {
             faults: Mutex::new(HashMap::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
             unsure_outcomes: Mutex::default(),
+            unsure_since_start: unsure.into(),
             retirement_refused: Default::default(),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
@@ -2065,8 +2074,9 @@ impl Engine {
     pub(crate) fn kept_outcome(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         let (held, key) = (self.public_terminal(id)?, self.run_key(id));
         let unsure = || self.unsure_outcomes.lock().unwrap();
-        if held.is_some() && unsure().contains(&key) {
+        if held.is_some() && (self.unsure_since_start.load(Ordering::Acquire) || unsure().contains(&key)) {
             self.with_journal(|_| Ok(()))?;
+            self.unsure_since_start.store(false, Ordering::Release);
             unsure().remove(&key);
         }
         Ok(held)
@@ -5820,6 +5830,46 @@ pub(crate) mod tests {
         }
         disk.refuse(false);
         assert_eq!(engine.finish(&run, failed()).unwrap().state, State::Failed);
+    }
+
+    /// cl-1659: an earlier engine left an outcome, and there's no room to write its log anew. Nobody knows whether it's on the disk, so it's
+    /// told once all of that is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_an_earlier_engine_left_waits_for_the_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
+        let (dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        ends(&engine, &run);
+        engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap();
+        goes_in_none(&engine, "going");
+        let left = dir.path().join("left");
+        fs::create_dir(&left).unwrap();
+        for end in ["", "-wal"] {
+            fs::copy(engine.root.join(format!("executions.sqlite3{end}")), left.join(format!("executions.sqlite3{end}"))).unwrap();
+        }
+        fs::File::create(left.join("executions.sqlite3-shm")).unwrap();
+        // No new file in it, as on a full disk.
+        let mode = |mode| fs::set_permissions(&left, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let journal = Journal::open(&left);
+        mode(0o755);
+        assert!(is_unsure(&journal.unwrap()));
+
+        // As one that opened such a journal.
+        engine.unsure_since_start.store(true, Ordering::Release);
+        let disk = engine.with_journal_coalesced(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal_coalesced(|j| j.move_catalog()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        disk.refuse(false);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+        disk.refuse(true);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
     }
 
     /// cl-1659: a project locks though the disk refuses that its records are gone here. They go as soon as it takes it, without another write.
