@@ -55,7 +55,8 @@ const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa
 const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
 
 describe("While a dropped file is on its way to Calcifer", () => {
-  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, outbox, store, placer, assets
+  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets
+  const gone = () => { if (away) throw new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" }) }
   const read = (list) => {
     const began = nextProjectOrder()
     store.applyState({ id, assets: (assets = list), entities: [], began, wholeBegan: began, heads: [`h${began}`] })
@@ -71,6 +72,8 @@ describe("While a dropped file is on its way to Calcifer", () => {
     machines = ["m"]
     answered = Promise.resolve()
     worked = undefined
+    asked = []
+    away = false
     const etags = new Map()
     const held = new Map(list.map(({ name, fields }) => [name, fields]))
     const client = {
@@ -93,8 +96,8 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return { etag: etags.get(name) ?? "none", was, fields: { ...said, ...("timeline" in said && { timeline: null }) }, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
-      render: async (_, names, __, ___, { question, pickup }) => (sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
-      chatWork: async (_, name, { say, answer }) => (await worked?.promise, sent.push(`${name}: ${say} ${answer}`), []),
+      render: async (_, names, __, ___, { question, pickup }) => (gone(), sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      chatWork: async (_, name, { say, answer }) => (gone(), await worked?.promise, sent.push(`${name}: ${say} ${answer}`), asked),
       refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
       cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
       cancelTakes: async (_, takes) => (sent.push(`cancel ${takes}`), {}),
@@ -349,6 +352,34 @@ describe("While a dropped file is on its way to Calcifer", () => {
       worked.resolve()
       await Promise.all([yes, stopped])
       assert.deepEqual(sent, ["talk: agree a1", "cancel a1"])
+    })
+
+    it("and what's taken back while Calcifer is away isn't sent when it's back, only the cancel", async () => {
+      open(card("shot", "a cat"), { ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      away = true
+      void store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      await settled()
+      void store.stopWork("a1")
+      await settled()
+      assert.equal(store.get("talk").ui.saying, undefined)
+      store.run("shot")
+      await settled()
+      const [{ id: take }] = optimisticTakesOf(store.get("shot"))
+      store.cancelTake("shot", { id: take })
+      away = false
+      outbox.back()
+      await settled(300)
+      assert.deepEqual([sent, optimisticTakesOf(store.get("shot"))], [["cancel a1", `cancel ${take}`], []])
+    })
+
+    it("and a yes that Calcifer asks again for is said, also when the chat is opened later", async () => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      asked = [{ answer: "a1", asks: { ...asks, what: "render shot twice" } }]
+      await store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      assert.equal(store.get("talk").ui.asksAgain, "c1")
+      asked = []
+      await store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      assert.equal(store.get("talk").ui.asksAgain, undefined)
     })
   })
 

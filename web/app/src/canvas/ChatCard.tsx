@@ -221,7 +221,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const typed = written()
   // What a person let it do waits for the files being saved: Stop takes it back.
   const saying = view.ui.saying
-  const busy = Boolean(live) || Boolean(work ? !work.asks || !typed.trim() : saying)
+  const busy = Boolean(live || saying || (work && (!work.asks || !typed.trim())))
   const ready = Boolean(typed.trim()) && !busy
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
@@ -335,7 +335,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {thought && <Thoughts text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
-                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} />}
+                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
                 {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++
                   atEnd.current = true

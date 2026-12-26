@@ -201,6 +201,8 @@ export interface NodeUiState {
   readonly chat?: ChatUi
   /** The answer of a chat's that a person has just said yes or no to, or go on, until Calcifer has heard it. */
   readonly saying?: string
+  /** What a chat asks again after a yes, by its call: it would come to something else by now, and nothing was done. */
+  readonly asksAgain?: string
   /** A chat's `tools` as they were when it was last kept from working on the project (cl-1486). */
   readonly hadTools?: { readonly [setting: string]: JsonValue }
   readonly continuing?: Pickup

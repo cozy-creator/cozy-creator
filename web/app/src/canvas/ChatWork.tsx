@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
-import { useCallback, useState } from "react"
-import type { Agreed, Called, WorkAsks, WorkSay } from "../api/calcifer"
+import { useCallback } from "react"
+import type { Agreed, Called, WorkAsks } from "../api/calcifer"
 import { machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { usd } from "../panels/format"
@@ -54,23 +54,17 @@ export function Did({ calls, working }: { calls: readonly Called[]; working: boo
 }
 
 /** What answer `answer` of a chat asks its person before it does it: what that is and, of a render, where and what that costs. */
-export function Asks({ name, answer, asks, saying }: { name: string; answer: string; asks: WorkAsks; saying: boolean }) {
+export function Asks({ name, answer, asks, saying, changed }: { name: string; answer: string; asks: WorkAsks; saying: boolean; changed: boolean }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const { data } = useQuery(machinesQuery(client))
   const machines = useSignal(store.machineSet).split(",").filter(Boolean)
-  const [changed, setChanged] = useState(false)
   const renders = Object.keys(asks.takes ?? {})
   const text = renders.join("\n")
   const most = Math.max(1, ...Object.values(asks.takes ?? {}))
   // biome-ignore lint/correctness/useExhaustiveDependencies: the boxes, as text
   const quote = useCallback(({ on, gpus }: Card) => client.renderQuote(store.projectId!, renders, on, { gpus, n: most }), [client, store, text, most])
-  const say = async (said: WorkSay) => {
-    const now = await store.sayToChat(name, said)
-    // It would come to something else by now: nothing was done, and it asks again.
-    setChanged(Boolean(now?.some((work) => work.answer === answer && work.asks?.call === asks.call)))
-  }
-  const agree = (card?: Card, agreed?: Agreed) => void say({ say: "agree", answer, asked: asks, on: card ? [card.on] : [], gpus: card?.gpus, agreed })
+  const agree = (card?: Card, agreed?: Agreed) => void store.sayToChat(name, { say: "agree", answer, asked: asks, on: card ? [card.on] : [], gpus: card?.gpus, agreed })
   const where = machines.map((machine) => {
     const held = data?.machines.find((other) => other.name === machine)
     const price = held?.rental ? ` (rented, ${usd(held.rental.usd_micros_per_hour)}/h)` : ""
@@ -84,9 +78,9 @@ export function Asks({ name, answer, asks, saying }: { name: string; answer: str
       {homeless && <p className="muted">No machine is up. You can rent one for it.</p>}
       <div className="chat-asks-say">
         {homeless
-          ? <NewRental quote={quote} onAgree={agree} />
+          ? <NewRental quote={quote} disabled={saying} onAgree={agree} />
           : <button type="button" className="tb primary canvas-control" disabled={saying} onClick={() => agree()}>{renders.length ? "Render" : "Yes"}</button>}
-        <button type="button" className="tb canvas-control" disabled={saying} onClick={() => void say({ say: "refuse", answer, call: asks.call })}>Don't</button>
+        <button type="button" className="tb canvas-control" disabled={saying} onClick={() => void store.sayToChat(name, { say: "refuse", answer, call: asks.call })}>Don't</button>
       </div>
       {saying && <p className="muted">Waiting…</p>}
     </div>

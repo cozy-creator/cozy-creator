@@ -97,6 +97,8 @@ export class Outbox {
   /** How many files each locked project never got. Nothing else is known of them any more. */
   private missing = new Map<string, number>()
   private cancelled = new WeakSet<Action<any>>()
+  /** Taken back while being tried, and why: not tried again. */
+  private calledOff = new WeakMap<Action<any>, unknown>()
   private active = new Map<Action<any>, AbortController>()
 
   /** The existing shared queue, with project ownership attached by its canvas. */
@@ -227,10 +229,16 @@ export class Outbox {
     return this.queue.find((action) => !held.has(action))
   }
 
-  /** Takes back what `uses` `project` and isn't sent yet: by `name`, or all that waits. Whether there was any. */
+  /** Takes back what `uses` `project`: by `name`, or all that waits and wasn't tried. Whether there was any that Calcifer can't have heard of: one
+   *  that was tried may have landed. */
   private giveUp(project: string | null, error: unknown, name?: string): boolean {
     const held = this.held()
-    const given = this.queue.filter((action) => action.project === project && action.uses && !this.active.has(action) && (name === undefined ? held.has(action) : action.uses.includes(name)))
+    const mine = this.queue.filter((action) => action.project === project && action.uses && (name === undefined ? held.has(action) : action.uses.includes(name)))
+    const given = mine.filter((action) => !this.active.has(action))
+    if (name !== undefined) {
+      for (const action of mine) if (this.active.has(action)) this.calledOff.set(action, error)
+      for (const wake of [...this.wakes]) wake()
+    }
     for (const action of given) this.settle(action)
     for (const action of given) action.refused?.(error)
     if (given.length) void this.drain()
@@ -304,6 +312,7 @@ export class Outbox {
     const id = crypto.randomUUID()
     for (let tries = 1; ; tries++) {
       if (this.cancelled.has(action)) return
+      if (this.calledOff.has(action)) return this.refuse(action, this.calledOff.get(action))
       const trying = new AbortController()
       this.active.set(action, trying)
       this.trying = trying
@@ -314,7 +323,7 @@ export class Outbox {
         if (this.cancelled.has(action)) return
         if (lost(error)) {
           this.tell({ slow: true, held: error instanceof ApiError && HELD.has(error.body.code) ? error.message : undefined })
-          if (!trying.signal.aborted) await this.wait(tries)
+          if (!trying.signal.aborted && !this.calledOff.has(action)) await this.wait(tries)
           continue
         }
         const was = tries > 1 && error instanceof ApiError ? action.landed?.(error) : undefined
