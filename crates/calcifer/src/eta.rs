@@ -15,6 +15,7 @@ use api::{
     machine::{Basis, JobSize, TimedRun},
 };
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 /// How many of the newest runs like it a prior stands on.
 const RECENT: usize = 5;
@@ -43,6 +44,8 @@ pub(crate) struct Took {
     /// Its size as its machine kept it (its function's own variables, cl-1286), else as `JobSize::of` reads its input: what a quote
     /// scales it from (`like`).
     pub size: JobSize,
+    /// What it was asked.
+    pub asked: Map<String, Value>,
     /// Effective per-GPU VRAM cap in bytes under which this run executed (`0`: uncapped, `cl-1452`).
     pub memory_limit_bytes: u64,
 }
@@ -143,6 +146,7 @@ impl Took {
             stages,
             tail_ms,
             size: measured.size,
+            asked: Map::new(),
             memory_limit_bytes: measured.memory_limit_bytes,
         })
     }
@@ -169,6 +173,20 @@ impl Took {
         scaled.megapixels = Some(want);
         (scaled, true)
     }
+}
+
+/// Whether two inputs ask for as much: each size they say (`JobSize::of`) but `scaled`'s, and the turbo switch, which changes the steps
+/// of a run that names none. A video twice as long is timed by no run of the shorter one (cr-627).
+pub(crate) fn as_much(asked: &Map<String, Value>, ran: &Map<String, Value>, scaled: &[&str]) -> bool {
+    let sizes = |input: &Map<String, Value>| {
+        let mut values = JobSize::of(&Value::Object(input.clone())).values;
+        values.retain(|name, _| !scaled.contains(&name.as_str()));
+        values
+    };
+    let (asked_sizes, ran_sizes) = (sizes(asked), sizes(ran));
+    asked.get("turbo") == ran.get("turbo")
+        && asked_sizes.len() == ran_sizes.len()
+        && asked_sizes.iter().all(|(name, want)| ran_sizes.get(name).is_some_and(|had| (want - had).abs() <= SAME_SIZE * had.abs()))
 }
 
 fn steps_of(track: &Track) -> Option<Steps> {
@@ -267,33 +285,30 @@ impl Prior {
         Prior { basis, runs: 0, lead_ms: ms, stages: vec![], tail_ms: 0.0, confidence, weight: GPU_WEIGHT }
     }
 
-    /// As asked for `steps` steps, where its input says: each stage that steps takes that many.
+    /// As asked for `steps` steps, where its input says: the stage that steps longest takes that many. What another counts is its own,
+    /// such as the clips of a reference video.
     pub(crate) fn with_steps(mut self, steps: Option<u64>) -> Self {
-        for each in self.stages.iter_mut().filter_map(|stage| stage.steps.as_mut()) {
-            each.count = steps.filter(|n| *n > 0).unwrap_or(each.count);
+        let longest = self.stages.iter_mut().filter_map(|stage| stage.steps.as_mut()).max_by(|a, b| a.ms(a.count).total_cmp(&b.ms(b.count)));
+        if let (Some(longest), Some(steps)) = (longest, steps.filter(|n| *n > 0)) {
+            longest.count = steps;
         }
         self
     }
 
-    /// Its stage's time, at `steps` steps when it steps and they're known.
-    fn stage_ms(&self, at: usize, steps: Option<u64>) -> f64 {
+    fn stage_ms(&self, at: usize) -> f64 {
         let stage = &self.stages[at];
-        match (stage.steps, steps) {
-            (Some(each), Some(count)) => each.ms(count),
-            (Some(each), None) => each.ms(each.count),
-            _ => stage.ms,
-        }
+        stage.steps.map_or(stage.ms, |steps| steps.ms(steps.count))
     }
 
-    /// The whole run, from its start: at `steps` steps where it steps.
-    pub(crate) fn total_ms(&self, steps: Option<u64>) -> f64 {
-        self.lead_ms + (0..self.stages.len()).map(|at| self.stage_ms(at, steps)).sum::<f64>() + self.tail_ms
+    /// The whole run, from its start.
+    pub(crate) fn total_ms(&self) -> f64 {
+        self.lead_ms + (0..self.stages.len()).map(|at| self.stage_ms(at)).sum::<f64>() + self.tail_ms
     }
 
     /// What follows stage `after` (none: all of them), to its end.
     fn rest_ms(&self, after: Option<usize>) -> f64 {
         let from = after.map_or(0, |at| at + 1);
-        (from..self.stages.len()).map(|at| self.stage_ms(at, None)).sum::<f64>() + self.tail_ms
+        (from..self.stages.len()).map(|at| self.stage_ms(at)).sum::<f64>() + self.tail_ms
     }
 }
 
@@ -565,7 +580,7 @@ impl Clock {
             (None, ..) => {
                 let queued = self.quoted.and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
                 let fetching = self.fetching_ms.unwrap_or(0.0);
-                ((fetching, 1.0), (prior?.total_ms(None)).max(queued - fetching))
+                ((fetching, 1.0), (prior?.total_ms()).max(queued - fetching))
             }
             // The whole run's time alone: what's left of it, or what its own steps say once they say more.
             (Some(started), stage, Some(whole)) => {
@@ -590,7 +605,7 @@ impl Clock {
                 let stepping = self.steps.as_ref().filter(|steps| steps.stage == *name && steps.total > 0);
                 let current = match (stepping, index) {
                     (Some(steps), _) => self.steps_left(steps, *index, *at, now)?,
-                    (None, Some(index)) => left_of(prior?.stage_ms(*index, None), now - at),
+                    (None, Some(index)) => left_of(prior?.stage_ms(*index), now - at),
                     // A stage the prior doesn't know: nothing is known of it.
                     (None, None) => {
                         prior?;
@@ -703,6 +718,40 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_timed_by_those_that_asked_for_as_much() {
+        let input = |value: Value| value.as_object().unwrap().clone();
+        let short = input(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }));
+        let scaled = ["megapixels", "steps"];
+        let alike = |other: Value, scaled: &[&str]| as_much(&input(other), &short, scaled);
+        assert!(alike(serde_json::json!({ "duration_s": 5.2, "megapixels": 4.0, "steps": 30 }), &scaled));
+        assert!(!alike(serde_json::json!({ "duration_s": 15, "megapixels": 1.0, "steps": 8 }), &scaled));
+        assert!(!alike(serde_json::json!({ "megapixels": 1.0, "steps": 8 }), &scaled));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "turbo": true }), &scaled));
+        // A run is called slow only by those of its own pixels and steps.
+        assert!(alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), &[]));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 4.0, "steps": 8 }), &[]));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 30 }), &[]));
+    }
+
+    /// A video made with three reference clips, asked for again with twice the steps: the clips stay three (cr-627).
+    #[test]
+    fn the_asked_steps_are_the_samplers_and_no_other_stages() {
+        let measured = serde_json::json!({ "attribution": {
+            "stages": {
+                "encoding references": { "started_unix_ms": 1_000.0, "ended_unix_ms": 13_000.0, "total_ms": 12_000.0 },
+                "denoising": { "started_unix_ms": 13_000.0, "ended_unix_ms": 33_000.0, "total_ms": 20_000.0 }
+            },
+            "steps": {
+                "encoding references": { "count": 3, "series": [[5_000.0, 4_000.0], [9_000.0, 4_000.0], [13_000.0, 4_000.0]] },
+                "denoising": { "count": 20, "first_ms": 1_000.0, "total_ms": 20_000.0 }
+            }
+        } });
+        let took = Took::of("here", "", 1_000, 32_000, &measured.to_string(), None).unwrap();
+        let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
+        assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
+    }
+
+    #[test]
     fn uncapped_history_does_not_seed_6gib_capped_prior_across_steps_and_decode() {
         const CAP_6G: u64 = 6 << 30;
         let uncapped_json = serde_json::json!({
@@ -769,9 +818,9 @@ mod tests {
         let warm_6g: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();
         let prior_6g = Prior::of(&warm_6g, "pod-1", "RTX 4090", Some(1.0)).unwrap();
         assert_eq!(prior_6g.basis, EtaBasis::Machine);
-        assert!(prior_6g.total_ms(Some(40)) > 150_000.0);
+        assert!(prior_6g.total_ms() > 150_000.0);
         let warm_uncapped: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == 0).cloned().collect();
         let prior_uncapped = Prior::of(&warm_uncapped, "pod-1", "RTX 4090", Some(1.0)).unwrap();
-        assert!(prior_uncapped.total_ms(Some(40)) < 20_000.0);
+        assert!(prior_uncapped.total_ms() < 20_000.0);
     }
 }
