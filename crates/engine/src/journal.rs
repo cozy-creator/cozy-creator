@@ -4676,6 +4676,30 @@ mod tests {
         assert_eq!(ids(&journal).len(), 3);
     }
 
+    /// Encrypted projects' own packages that an earlier build installed here go at a start, but for a project with an unfinished run.
+    #[test]
+    fn an_earlier_builds_own_packages_go_unless_a_run_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        journal.bind_installation(Installation { actor: "actor".into(), alias: "everybodys".into(), generation: "a".repeat(32), package: "author/package".into(), ..Default::default() }).unwrap();
+        for project in ["going", "without"] {
+            let record = serde_json::json!({ "in_project": project, "package": "local/own" }).to_string();
+            journal.connection.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", params![format!("local-private:{}:{project}:actor", project.len()), project, record]).unwrap();
+        }
+        let run = Accepting { id: "run", digest: "sha256:1", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap();
+        journal.connection.execute("UPDATE executions SET invocation=json_set(invocation,'$.local_private',json('{\"project_id\":\"going\"}'))", []).unwrap();
+        let left = |journal: &mut Journal| -> Vec<String> {
+            journal.forget_projects_plans().unwrap();
+            let mut statement = journal.connection.prepare("SELECT alias FROM installations ORDER BY alias").unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(left(&mut journal), ["everybodys", "going"]);
+        journal.connection.execute("UPDATE executions SET state='failed'", []).unwrap();
+        assert_eq!(left(&mut journal), ["everybodys"]);
+    }
+
     /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
     /// revision or its row says, and its next revision passes every one its observers had read.
     #[test]
