@@ -1897,19 +1897,6 @@ frames?: number | null,
 metadata?: { [key in string]: JsonValue }, };
 
 /**
- * One make_room that took bytes: its step, what asked, what it needed and freed, and its waits.
- */
-export type MakeRoom = { gpu: number, step: number,
-/**
- * What asked.
- */
-trigger: string, need: number, freed: number,
-/**
- * The release events it waited on.
- */
-waited: number, };
-
-/**
  * One executor's measurements.
  */
 export type Measured = {
@@ -1925,19 +1912,7 @@ stages: Array<ReportStage>, models: Array<ReportModel>, components: Array<Report
  * Every GPU's attention kernels (the one that served, the others and why not), then where each package
  * Triton set it loaded came from (its `state`: shipped, compiled or store).
  */
-kernels: Array<ReportKernel>,
-/**
- * Each GPU's whole request.
- */
-memory: Array<ReportMemory>,
-/**
- * Each GPU's plan steps.
- */
-steps: Array<Step>,
-/**
- * Each make_room that had to take bytes.
- */
-make_room: Array<MakeRoom>, };
+kernels: Array<ReportKernel>, memory: Array<ReportMemory>, };
 
 /**
  * A memoizable run's or call's computation.
@@ -2137,11 +2112,6 @@ export type ModelUnpublished = { model: string, release: string,
  * Whether this call changed the release's visibility.
  */
 unpublished: boolean, };
-
-/**
- * Bytes moved and, when they took time, their rate and its share of the measured ceiling.
- */
-export type Moved = { bytes: number, gbps: number | null, ceiling_share: number | null, };
 
 /**
  * `POST /v1/projects/{id}/assets`: a tool dropped on the canvas. Under an `Idempotency-Key`, a retry makes no `_2`.
@@ -3107,30 +3077,9 @@ gpu: number | null, arch: string, kernel: string, state: string, served: boolean
 progress: number | null, compile_ms: number, detail: string, };
 
 /**
- * One GPU's memory over the request: bytes moved by source, stall, peaks, what make_room took and what was left.
+ * The most memory in use on a GPU while it ran, as the driver read it: other programs' too.
  */
-export type ReportMemory = { gpu: number,
-/**
- * What its allocator figures cover: `request`, or the process.
- */
-scope: string,
-/**
- * Bytes kept from the manager's retention, leased and filled, read from the store, and
- * refilled from a derived entry.
- */
-kept: Moved, leased: Moved, store: Moved, derived: Moved, stall_ms: number,
-/**
- * The most it held on the device.
- */
-peak: number | null, compute: number | null,
-/**
- * What make_room took, by class.
- */
-evicted: Array<Taken>,
-/**
- * What it still held at the end.
- */
-leftover: number | null, };
+export type ReportMemory = { gpu: number, peak: number, };
 
 /**
  * A model slot's checkpoint as its machine resolved it.
@@ -3642,13 +3591,6 @@ export type Stalled = { since_ms: number, machine: string, usd_micros_per_hour?:
 export type Standing = "current" | "making" | "missing";
 
 /**
- * One plan step of a GPU: the free bytes at its start, the bytes its binds found mapped (hit),
- * adopted (kept), read (store) and refilled (derived), how many were prefetched, and what
- * make_room took in it.
- */
-export type Step = { gpu: number, step: number, capacity: number | null, hit: number, kept: number, store: number, derived: number, prefetched: number, evicted: Array<Taken> | null, };
-
-/**
  * How many steps a stage took, and each one's mean time.
  */
 export type Steps = { count: number, each_ms: number, };
@@ -3772,11 +3714,6 @@ character_look?: string | null,
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
 why?: string | null, };
-
-/**
- * Bytes make_room took of one class (F, O, S, N, D, W, P).
- */
-export type Taken = { class: string, bytes: number, };
 
 /**
  * `GET /v1/targets?target=`: what a run of `target` calls, resolved as `POST /v1/runs` resolves it.
