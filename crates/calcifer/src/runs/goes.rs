@@ -101,7 +101,7 @@ mod tests {
             let frames = (payload["duration_s"].as_f64().unwrap() * 24.0).round() as u32;
             assert_eq!(frames, end - start, "go {n}");
             assert_eq!((payload.contains_key("first_frame"), payload.contains_key("last_frame")), (n == 0, n == 4));
-            assert!(words.contains(&format!("Step {}.", n + 1)) && words.contains("a dog: white, brown ears.") && words.contains("non_diegetic_music: N/A"), "{words}");
+            assert!(words.contains(&format!("Step {}.", n + 1)) && words.contains("<Amy>.") && !words.contains("a dog") && words.contains("non_diegetic_music: N/A"), "{words}");
             assert_eq!(payload["prompt"]["text"], words);
             assert_eq!(words.contains(&format!("without a cut. She stands at {n}.")), n > 0, "{words}");
             let fields: Vec<&str> = files.iter().map(|file| file.field.as_str()).collect();
