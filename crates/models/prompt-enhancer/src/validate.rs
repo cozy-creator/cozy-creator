@@ -17,6 +17,7 @@ pub enum ValidationError {
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
     MissingWords(String),
+    TaggedHeading,
 }
 
 impl fmt::Display for ValidationError {
@@ -34,6 +35,7 @@ impl fmt::Display for ValidationError {
                 write!(f, "enhancer dropped required media reference label {label:?}")
             }
             Self::MissingWords(words) => write!(f, "enhancer dropped the quoted words {words:?}"),
+            Self::TaggedHeading => f.write_str("enhancer wrote its headings as tags, where they are plain words with a colon"),
         }
     }
 }
@@ -155,6 +157,9 @@ pub fn validate_enhanced_output(
     if cleaned.lines().all(says_nothing) {
         return Err(ValidationError::Empty);
     }
+    if cleaned.lines().any(is_tagged_heading) {
+        return Err(ValidationError::TaggedHeading);
+    }
 
     let lower = cleaned.to_ascii_lowercase();
     for &prefix in CHATTER_PREFIXES {
@@ -250,6 +255,17 @@ pub fn holds_notes(text: &str) -> bool {
         let Some((label, after)) = line.split_once("**").filter(|(before, _)| before.chars().all(list)).and_then(|(_, rest)| rest.split_once("**")) else { return false };
         label.trim_end().ends_with([':', '：']) || after.trim_start().starts_with([':', '：', '—', '–', '|', '·'])
     })
+}
+
+/// A heading in brackets, `<summary: …>`, or its end, `</retention_analysis>`. `<red_coat>` is a box's name.
+fn is_tagged_heading(line: &str) -> bool {
+    let Some(tag) = line.trim_start().strip_prefix('<') else { return false };
+    let (closes, tag) = tag.strip_prefix('/').map_or((false, tag), |tag| (true, tag));
+    let (word, after) = tag.split_at(tag.find(|c: char| !c.is_ascii_lowercase() && c != '_').unwrap_or(tag.len()));
+    if closes {
+        return word.contains('_') && after.starts_with('>');
+    }
+    !word.is_empty() && after.strip_prefix(':').is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
 }
 
 /// A blank line, or a section's label with nothing in it (`overall_soundscape: N/A`).
@@ -526,6 +542,19 @@ mod tests {
             (r#"{"subject": "a red fox", "style": "watercolor"}"#, "A fox in loose washes of color."),
         ] {
             assert_eq!(lost(prompt, rewritten), None, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn headings_written_as_tags_are_no_prompt() {
+        let canonical = CanonicalPrompt { prompt: "with <gardener> instead".into(), media: vec![], edit_mode: None, negative_prompt: None, aspect_ratio: None };
+        // As Qwen4 wrote it for "Ersetze den Mann … durch <gardener>, Ton aus".
+        let tagged = "subject_definitions:\n<gardener> is a man in a raincoat.\n</subject_definitions>\n<summary: [video editing + character swap]>\n<retention_analysis:\nGuide plate: partially_preserved\n</retention_analysis>";
+        for text in [tagged, "<summary: [video editing]>", "<retention_analysis:\nGuide plate"] {
+            assert_eq!(validate_enhanced_output(&canonical, text), Err(ValidationError::TaggedHeading), "{text}");
+        }
+        for text in ["summary:\n[video editing] With <gardener>.", "<red_coat> is a coat.\nShe says <d><french>Bonne nuit.</french></d>", "<edit:clip> at night"] {
+            assert!(validate_enhanced_output(&canonical, text).is_ok(), "{text}");
         }
     }
 
