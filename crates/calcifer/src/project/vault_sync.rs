@@ -1679,7 +1679,7 @@ pub(crate) async fn materialize_cloned_view(
         }
         // Copies nobody has merged yet are parted here as a sync parts them.
         doc.settle_names(&sides)?;
-        doc.settle_texts(&sides)?;
+        doc.settle_boxes(&sides)?;
         if doc.has_assets_namespace() {
             lock.assets = doc.project_assets(&BTreeMap::new())?;
         }
