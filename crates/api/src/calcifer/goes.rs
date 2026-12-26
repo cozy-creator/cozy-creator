@@ -199,15 +199,19 @@ impl Goes {
         fits
     }
 
-    /// The words of the go in hand: what's the same in the whole shot, how the one before ended, and what happens in this one.
+    /// The words of the go in hand: what's the same in the whole shot, how the one before ended, and what happens in this one. Whoever
+    /// isn't in it goes unsaid, or its model shows them all the same.
     fn told(&self) -> Option<String> {
         let divided = self.divided.as_ref()?;
         let (same, segment) = (&divided.same, divided.segments.get(self.made.len())?);
         let before = self.made.len().checked_sub(1).and_then(|last| divided.segments.get(last));
+        let told: Vec<&str> = before.map(|before| before.ends.as_str()).into_iter().chain([segment.happens.as_str(), segment.ends.as_str()]).collect();
+        // The first is whom it's about, also where a segment only says "she".
+        let people: Vec<&String> = same.people.iter().enumerate().filter(|(n, who)| *n == 0 || speaks_of(&told, who)).map(|(_, who)| who).collect();
         let of = |name: &str| match name {
             "on" => before.map_or(String::new(), |before| format!("{GOES_ON}{}", sentence(&before.ends))),
             "look" => sentence(&same.look),
-            "people" => same.people.iter().map(|who| sentence(who)).collect(),
+            "people" => people.iter().map(|who| sentence(who)).collect(),
             "place" => sentence(&same.place),
             "light" => sentence(&same.light),
             "camera" => sentence(&same.camera),
@@ -326,6 +330,24 @@ impl Goes {
         let whole = self.ends.last().copied().unwrap_or_default();
         format!("This is {:.0} s of the {:.0} s asked for ({} of {} segments).", self.seconds(made), self.seconds(whole), self.made.len(), self.ends.len())
     }
+}
+
+/// Whether `texts` name the one that `entry` of `Same::people` describes ("the baker: a stout man …"). Somebody shown in a picture always
+/// counts as named: the model has the picture. A word too many is better than somebody who changes their looks.
+fn speaks_of(texts: &[&str], entry: &str) -> bool {
+    const ARTICLES: [&str; 26] = [
+        "the", "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem", "einen", "une", "les", "los", "las", "una", "uno", "unos", "unas", "gli", "uma",
+        "het", "een", "and", "und",
+    ];
+    if entry.starts_with('<') {
+        return true;
+    }
+    let name = entry.split([':', '(', ',', ';', '—', '–']).next().unwrap_or(entry).to_lowercase();
+    let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let telling: Vec<String> = words(&name).into_iter().filter(|word| word.len() > 2 && !ARTICLES.contains(&word.as_str())).collect();
+    // As the word begins ("the watchmaker's"); within one where words aren't written apart.
+    let has = |text: &str| telling.iter().any(|word| words(text).iter().any(|other| other.starts_with(word)) || !word.is_ascii() && text.contains(word.as_str()));
+    telling.is_empty() || texts.iter().any(|text| has(&text.to_lowercase()))
 }
 
 /// `text` as a sentence with a space after it; nothing of nothing.
