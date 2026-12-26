@@ -30,12 +30,7 @@ pub struct Measured {
     /// Every GPU's attention kernels (the one that served, the others and why not), then where each package
     /// Triton set it loaded came from (its `state`: shipped, compiled or store).
     pub kernels: Vec<Kernel>,
-    /// Each GPU's whole request.
     pub memory: Vec<Memory>,
-    /// Each GPU's plan steps.
-    pub steps: Vec<Step>,
-    /// Each make_room that had to take bytes.
-    pub make_room: Vec<MakeRoom>,
 }
 
 /// Where part of an executor's span went: a stage's time, its longest legs and its steps.
@@ -151,77 +146,11 @@ pub struct Kernel {
     pub detail: String,
 }
 
-/// One GPU's memory over the request: bytes moved by source, stall, peaks, what make_room took and what was left.
+/// The most memory in use on a GPU while it ran, as the driver read it: other programs' too.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ReportMemory"))]
 #[serde(default)]
 pub struct Memory {
     pub gpu: u32,
-    /// What its allocator figures cover: `request`, or the process.
-    pub scope: String,
-    /// Bytes kept from the manager's retention, leased and filled, read from the store, and
-    /// refilled from a derived entry.
-    pub kept: Moved,
-    pub leased: Moved,
-    pub store: Moved,
-    pub derived: Moved,
-    pub stall_ms: f64,
-    /// The most it held on the device.
-    pub peak: Option<u64>,
-    pub compute: Option<u64>,
-    /// What make_room took, by class.
-    pub evicted: Vec<Taken>,
-    /// What it still held at the end.
-    pub leftover: Option<u64>,
-}
-
-/// Bytes moved and, when they took time, their rate and its share of the measured ceiling.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct Moved {
-    pub bytes: u64,
-    pub gbps: Option<f64>,
-    pub ceiling_share: Option<f64>,
-}
-
-/// Bytes make_room took of one class (F, O, S, N, D, W, P).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct Taken {
-    pub class: String,
-    pub bytes: u64,
-}
-
-/// One plan step of a GPU: the free bytes at its start, the bytes its binds found mapped (hit),
-/// adopted (kept), read (store) and refilled (derived), how many were prefetched, and what
-/// make_room took in it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct Step {
-    pub gpu: u32,
-    pub step: u32,
-    pub capacity: Option<u64>,
-    pub hit: u64,
-    pub kept: u64,
-    pub store: u64,
-    pub derived: u64,
-    pub prefetched: u64,
-    pub evicted: Option<Vec<Taken>>,
-}
-
-/// One make_room that took bytes: its step, what asked, what it needed and freed, and its waits.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct MakeRoom {
-    pub gpu: u32,
-    pub step: u32,
-    /// What asked.
-    pub trigger: String,
-    pub need: u64,
-    pub freed: u64,
-    /// The release events it waited on.
-    pub waited: u32,
+    pub peak: u64,
 }

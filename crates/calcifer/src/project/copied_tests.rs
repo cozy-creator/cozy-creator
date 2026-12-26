@@ -784,6 +784,8 @@ async fn files_are_sent_to_a_project_where_it_is_now() {
             assert_eq!(answer.unwrap_err().code, if how == "copied" { "file_held" } else { "project_unknown" }, "{how}");
             if how != "copied" { until(|| !ours(&root)).await; }
             api.projects.open(&api, &root).unwrap();
+            // Its first sending may still let go of the store: refused until then, as a client is, which asks again.
+            until(|| crate::runs::files::hold_in(&api, &id, b"sent after").is_ok()).await;
             let (state, scope, name) = asks(&api, &id, &::api::ids::Digest::of(said.as_bytes()).to_string());
             let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_LENGTH, said.len().into())]);
             assert!(crate::runs::files::project_put(state, scope, name, headers, said.into()).await.unwrap().status().is_success(), "{how}");

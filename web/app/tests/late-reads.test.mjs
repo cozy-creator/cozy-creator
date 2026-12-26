@@ -44,11 +44,13 @@ const page = async (first) => {
   }
   const observer = new QueryObserver(queries, projectQuery(client, stream, "p"))
   observer.subscribe(() => {})
+  const states = []
+  queries.getQueryCache().subscribe(({ type, query }) => { if (type === "updated" && query.state.data) states.push(query.state.data) })
   const state = () => queries.getQueryData(["project", "p"])
   const next = async (what) => { await until(() => asked.length); const read = asked.shift(); assert.equal(read.what, what); return read }
   const say = (event) => { for (const listener of [...listeners]) listener(event) }
   if (first) { (await next("whole")).answer(first); await until(state) }
-  return { bridge, listeners, say, next, state, until, photos: (name) => state()?.assets.find((asset) => asset.name === name)?.fields.photos, heads: (name) => state().headsOf?.[name] }
+  return { bridge, listeners, say, next, state, states, until, photos: (name) => state()?.assets.find((asset) => asset.name === name)?.fields.photos, heads: (name) => state().headsOf?.[name] }
 }
 
 it("keeps what the stream said of a box after a read of it that's answered later", async () => {
@@ -155,4 +157,19 @@ it("puts nothing that waits for the next frame over a whole read that has it alr
   say(changed(at(5), [box("far", ["z"])]))
   await until(() => photos("far")[0] === "z")
   assert.deepEqual(photos("hero"), ["n3"])
+})
+
+it("never says that it's as new as a read with a box in it from before that", async () => {
+  // What the stream says of `hero` during the read, and what the page shows of it then: what's in the event, or else what was read.
+  for (const [event, shown] of [[changed(at(3), [box("hero", ["n3"])]), "n3"], [{ ...changed(at(3), []), assets: ["hero"], rows: undefined }, "n2"]]) {
+    const { bridge, say, next, state, states, until, photos } = await page(whole(1, box("hero", ["n1"]), box("other", ["a"])))
+    const { began } = state()
+    bridge.readAgain("p", ["hero", "other"])
+    const read = await next("hero,other")
+    say(event)
+    read.answer({ found: [box("hero", ["n2"]), box("other", ["b"])], gone: [], heads: ["h2"], covered: at(2) })
+    await until(() => photos("other")[0] === "b")
+    const since = states.filter((state) => state.began > began).map(({ assets }) => assets.find(({ name }) => name === "hero").fields.photos[0])
+    assert.deepEqual([...new Set(since)], [shown])
+  }
 })

@@ -126,8 +126,8 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     identity.payload = None;
     // The item it is the request of, if any, is no part of what it is (cl-1123): the two have one identity.
     identity.predicted = None;
-    // Scheduling priority is dispatch metadata, not what the request computes (xs-262).
-    identity.priority = v1::RequestPriority::default();
+    // Its priority says when it runs, not what it computes.
+    identity.priority = v1::Priority::default();
     identity.hub = hub.map(|hub| v1::HubAccess {
         origin: hub.origin.trim_end_matches('/').into(),
         ..Default::default()

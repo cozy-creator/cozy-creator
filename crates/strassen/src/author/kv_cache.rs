@@ -24,7 +24,42 @@ pub use crate::exec::kv_cache::{
     KvStorageDType, KvTier,
 };
 
+use crate::author::facade::RoomBeside;
+
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
+
+/// From RAM, one layer is read while the next is on its way.
+const LAYERS_ON_THEIR_WAY: u64 = 2;
+
+/// What a cache needs beside a model's steps ([`crate::author::Request::place_kv_cache`]), in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvCacheNeeds {
+    pub layers: usize,
+    /// Each layer, as it is stored.
+    pub layer: u64,
+    /// On the card in a step that reads the cache, wherever its layers lie.
+    pub beside: u64,
+    /// Whether the cache saves more than it costs to load the model's blocks again in every step, where they can't stay beside it.
+    pub outweighs_loading: bool,
+}
+
+impl KvCacheNeeds {
+    pub(crate) fn all(&self) -> u64 {
+        self.layers as u64 * self.layer
+    }
+
+    /// Whether there is a cache depends only on how large card and RAM are, as it can change what the model makes. Where it lies doesn't
+    /// change it, so that depends on what is free now.
+    pub(crate) fn place(&self, room: RoomBeside) -> Option<KvResidencyPolicy> {
+        let blocks_stay = room.on_card >= self.beside + LAYERS_ON_THEIR_WAY * self.layer;
+        let from_ram = room.in_ram >= self.all() && (blocks_stay || self.outweighs_loading);
+        let whole = self.beside + self.all();
+        if room.on_card >= whole && (room.now >= whole || !from_ram) {
+            return Some(KvResidencyPolicy::ForceVram);
+        }
+        from_ram.then_some(KvResidencyPolicy::ForceHost)
+    }
+}
 
 /// Request-scoped 3-tier layered KV cache (`VRAM` → pinned `HostRamTier` → ephemeral `DiskTier`).
 ///
@@ -257,6 +292,27 @@ mod tests {
             .backend_mut()
             .set_host_ram_tier_budget(Arc::clone(&budget));
         (session, budget)
+    }
+
+    #[test]
+    fn a_cache_lies_on_the_card_if_it_can_and_the_same_model_always_has_one_or_never() {
+        use KvResidencyPolicy::{ForceHost, ForceVram};
+        let short = KvCacheNeeds { layers: 50, layer: 2, beside: 10, outweighs_loading: false };
+        let place = |on_card, now, in_ram| short.place(RoomBeside { on_card, now, in_ram });
+        assert_eq!(place(110, 110, 100), Some(ForceVram));
+        assert_eq!(place(110, 109, 100), Some(ForceHost), "another program holds some of the card");
+        assert_eq!(place(110, 0, 99), Some(ForceVram), "too little RAM: the card has to make room");
+        assert_eq!(place(109, 109, 100), Some(ForceHost));
+        assert_eq!(place(14, 0, 100), Some(ForceHost));
+        assert_eq!(place(109, 109, 99), None);
+        assert_eq!(place(13, 13, 100), None, "a block would have to leave the card");
+        let long = KvCacheNeeds { outweighs_loading: true, ..short };
+        assert_eq!(long.place(RoomBeside { on_card: 0, now: 0, in_ram: 100 }), Some(ForceHost));
+        assert_eq!(long.place(RoomBeside { on_card: 0, now: 0, in_ram: 99 }), None);
+        for (on_card, in_ram) in [(110, 100), (110, 99), (109, 100), (109, 99), (14, 100), (13, 100)] {
+            let always = place(on_card, on_card, in_ram).is_some();
+            assert!((0..=on_card).all(|now| place(on_card, now, in_ram).is_some() == always), "{on_card}, {in_ram}");
+        }
     }
 
     fn det_bf16_host_tensor(shape: &[usize], seed: usize) -> HostTensor {

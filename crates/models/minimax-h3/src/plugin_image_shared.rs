@@ -16,7 +16,7 @@ use strassen::prelude::*;
 use strassen::QuantLane;
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
-    crop_edit_frame_overlap_rgb8, prepare_edit_frame_with_options,
+    crop_edit_frame_overlap_rgb8, overlap_patches, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
@@ -105,9 +105,7 @@ pub(crate) fn apply_h3_edit_frame(
         )
         .map_err(strassen::Error::Config)?;
         if p.mask_gray.is_some() {
-            let (ox, oy, ow, oh) = p.overlap_rect;
-            overlap_tok_rect =
-                Some((ox / vae_grid, oy / vae_grid, ow.div_ceil(vae_grid), oh.div_ceil(vae_grid)));
+            overlap_tok_rect = overlap_patches(p.overlap_rect, vae_grid);
         }
         mask = p.mask_gray;
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);

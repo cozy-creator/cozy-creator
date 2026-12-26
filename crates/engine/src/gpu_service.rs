@@ -29,7 +29,7 @@ use crate::{
             GangExecOutcome, GangGrant, GangInvokePayload, JobAction, JobMeta, NodeScheduler,
             SchedulerReleaseOutcome, SpawnedWorker, WorkerSpawner,
         },
-        types::{FreeMemory, GpuDeviceInfo, GpuStatusOverlay, JobPriority, JobSpec, PairwiseTopology, Tick},
+        types::{FreeMemory, GpuDeviceInfo, GpuStatusOverlay, JobSpec, PairwiseTopology, Priority, Tick},
     },
     sealed_vault::{RootKey, RunKey},
 };
@@ -2419,6 +2419,11 @@ impl Pool {
         tell();
     }
 
+    /// Whether `waiting` gets a GPU of `running` before that ends.
+    pub(crate) fn pauses(&self, waiting: Option<JobId>, running: Option<JobId>) -> bool {
+        waiting.zip(running).is_some_and(|(waiting, running)| self.scheduler.pauses(waiting, running))
+    }
+
     /// Why `job` isn't started, when only too little free memory keeps it off an idle GPU.
     pub(crate) fn short_of_memory(&self, job: JobId) -> Option<String> {
         let (gpu, has, asks) = self.scheduler.short_of_memory(job)?;
@@ -2601,6 +2606,20 @@ impl Pool {
             .filter(|o| (o.ordinal as usize) < self.devices.len())
             .map(|o| self.index(o.ordinal as usize))
             .collect()
+    }
+
+    /// The runs on this machine's GPUs, each with its job. Empty while a GPU is free.
+    pub(crate) fn gpu_holders(&self) -> Vec<(RunKey, Option<JobId>)> {
+        let mut held: Vec<(RunKey, Option<JobId>)> = vec![];
+        for gpu in self.scheduler.gpu_occupancy().into_iter().filter(|gpu| !gpu.out_of_service) {
+            if !gpu.busy {
+                return vec![];
+            }
+            if let Some(run) = gpu.run_key.filter(|run| !held.iter().any(|(known, _)| known == run)) {
+                held.push((run, gpu.job_id));
+            }
+        }
+        held
     }
 
     /// Records the granted GPU lane (`state: "grant"`, machine GPU indices, and real width) on the
@@ -3275,7 +3294,7 @@ impl Pool {
         }
     }
 
-    /// Bring a warm-set member to `Level::Host | Level::Gpu` by submitting a `JobPriority::Background`
+    /// Bring a warm-set member to `Level::Host | Level::Gpu` by submitting a `Priority::Batch`
     /// job to `NodeScheduler` when a GPU is idle and no foreground request is queued.
     fn load_member(
         self: &Arc<Self>,
@@ -3313,7 +3332,7 @@ impl Pool {
         let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
         let spec = JobSpec {
             id: job_id,
-            priority: JobPriority::Background,
+            priority: Priority::Batch,
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
@@ -4555,13 +4574,6 @@ impl Pool {
         } else {
             ep_caps.concurrency
         };
-        // Children inherit their root run's priority; head-of-line scheduling is granted by
-        // `Core::next_candidate` ONLY while an ancestor is parked holding a GPU (`GEMINI-NEXT-11` §4 #4).
-        let priority = match engine.priority(record) {
-            api::machine::RequestPriority::Speculative => JobPriority::Background,
-            api::machine::RequestPriority::Background => JobPriority::Normal,
-            api::machine::RequestPriority::Interactive => JobPriority::Interactive,
-        };
         let estimated_one_gpu_ms = crate::estimate::whole_ms(engine, record, self.memory_limit_bytes())
             .ok()
             .flatten()
@@ -4598,7 +4610,7 @@ impl Pool {
         JobSpec {
             id: self.host_budget.alloc_job_id(),
             scope_id,
-            priority,
+            priority: record.invocation.priority(),
             model_key: plan.construction.clone(),
             allowed_widths,
             is_gang_capable,
@@ -4706,7 +4718,7 @@ impl Pool {
             return Ok(None);
         }
         // Foreground admission yields mismatched background preloads (`#5158`).
-        if spec.priority != JobPriority::Background {
+        if spec.priority != Priority::Batch {
             self.yield_to(std::slice::from_ref(&plan.construction));
         }
         let scope = engine.current_vault_scope();
@@ -5451,7 +5463,7 @@ impl Pool {
         };
         // Drop `_permanent_gpu_guard` and sync resident accounting inside `before_release`
         // STRICTLY BEFORE `JobPaused` or `JobFinished` notifies the reactor, so an immediately
-        // dispatched `High` job never sees `is_permanent_gpu_active(gpu) == true` and skips eviction!
+        // dispatched `Interactive` job never sees `is_permanent_gpu_active(gpu) == true` and skips eviction!
         let mut permanent_gpu_guard = Some(self.mark_permanent_gpus_active(&grant.gang_gpus));
         let exec_outcome = grant.execute_gang_with_release_hook(payload, |failed_or_canceled, ok| {
             drop(permanent_gpu_guard.take());
@@ -6663,7 +6675,7 @@ impl Pool {
     }
 
     /// Background prefetch hint from a running parent (`model_prefetch`), scheduled via
-    /// `NodeScheduler` at `JobPriority::Background`.
+    /// `NodeScheduler` at `Priority::Batch`.
     pub(crate) fn prefetch(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
@@ -6699,7 +6711,7 @@ impl Pool {
                     let per_rank_vram_bytes = pool.plan_per_rank_vram_bytes(&plan, held.record.native_executor.as_ref());
                     let spec = JobSpec {
                         id: job_id,
-                        priority: JobPriority::Background,
+                        priority: Priority::Batch,
                         model_key: plan.construction.clone(),
                         allowed_widths: vec![1],
                         is_gang_capable: false,
@@ -9410,7 +9422,7 @@ mod option_b_pool_tests {
         let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
         let held_h3 = catalog.resolve("11111111111111111111111111111111").unwrap();
 
-        let accept = |id: &str, gpus: u32, prio: api::machine::RequestPriority| {
+        let accept = |id: &str, gpus: u32, prio: api::machine::Priority| {
             engine.accept_runs("u", vec![crate::journal::Accepting {
                 id, digest: &format!("sha256:{id}"),
                 invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus, priority: prio, ..Default::default() },
@@ -9429,14 +9441,14 @@ mod option_b_pool_tests {
             p
         };
 
-        let gang_spec = pool.build_job_spec(&engine, &accept("r-gang4", 4, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let gang_spec = pool.build_job_spec(&engine, &accept("r-gang4", 4, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         assert_eq!((gang_spec.allowed_widths.as_slice(), gang_spec.explicit_width, gang_spec.per_rank_host_ram_bytes, gang_spec.per_rank_host_ram_credit_bytes), (&[4][..], true, 2 * GIB, 32 * GIB));
-        let same_int = pool.build_job_spec(&engine, &accept("r-strassen-int", 1, api::machine::RequestPriority::Interactive), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        let normal_w1 = pool.build_job_spec(&engine, &accept("r-normal", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let same_int = pool.build_job_spec(&engine, &accept("r-strassen-int", 1, api::machine::Priority::Interactive), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let normal_w1 = pool.build_job_spec(&engine, &accept("r-normal", 1, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
 
         // Drive all specs built by production `build_job_spec` through `Core`:
-        // 1) Owner decision (2026-12-23, cr-497): a 4-GPU Regular gang yields cleanly for High
-        //    (`Command::YieldWorkerJob` on rank 0), while same-tier Regular queues FIFO without churn!
+        // 1) Owner decision (2026-12-23, cr-497): a 4-GPU Normal gang yields cleanly for Interactive
+        //    (`Command::YieldWorkerJob` on rank 0), while same-tier Normal queues FIFO without churn!
         let mut core = Core::new();
         let gids: Vec<_> = (0..4).map(|i| PhysicalGpuId::new(format!("GPU-prod-{i}"))).collect();
         let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB });
@@ -9449,39 +9461,39 @@ mod option_b_pool_tests {
         let _ = core.apply(Tick(13), Event::JobProgress { job_id: gang_spec.id, gpu: gids[0].clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
 
         for g in &gids { assert_eq!(core.gpu_status_overlays()[g].tier2_yield_eta_ms, Some(500)); }
-        // Same-tier Regular queues FIFO behind running 4-GPU Regular without peer shrink churn.
+        // Same-tier Normal queues FIFO behind running 4-GPU Normal without peer shrink churn.
         assert!(core.apply(Tick(14), Event::SubmitJob(normal_w1.clone())).is_empty());
-        // High (Interactive) triggers unified YieldWorkerJob on rank 0 of the 4-GPU Regular gang!
+        // Interactive triggers unified YieldWorkerJob on rank 0 of the 4-GPU Normal gang!
         let yield_cmds = core.apply(Tick(15), Event::SubmitJob(same_int.clone()));
         assert!(yield_cmds.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id, gpu, .. } if *job_id == gang_spec.id && *gpu == gids[0])));
-        // When the 4-GPU gang finishes/exits, queued High dispatches cleanly.
+        // When the 4-GPU gang finishes/exits, queued Interactive dispatches cleanly.
         let after_gang = core.apply(Tick(18), Event::JobFinished { job_id: gang_spec.id, ok: true, detail: String::new() });
         assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
         let _ = core.apply(Tick(20), Event::JobFinished { job_id: same_int.id, ok: true, detail: String::new() });
-        let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         let idle_cmds = core.apply(Tick(22), Event::SubmitJob(idle_norm.clone()));
         assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::YieldWorkerJob { .. })));
 
-        // 2) Single-GPU node with production `build_job_spec` (`cr-497`): same-tier Regular queues
-        //    FIFO while High (Interactive) yields the running Regular job cleanly on the same worker!
+        // 2) Single-GPU node with production `build_job_spec` (`cr-497`): same-tier Normal queues
+        //    FIFO while Interactive yields the running Normal job cleanly on the same worker!
         let mut s_core = Core::new();
         let g0 = gids[0].clone();
         let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
         let _ = s_core.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 });
-        let mut single_victim = pool.build_job_spec(&engine, &accept("r-single-bg", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let mut single_victim = pool.build_job_spec(&engine, &accept("r-single-bg", 1, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 1, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         single_victim.per_rank_host_ram_bytes = 64 * GIB;
         single_victim.per_rank_host_ram_credit_bytes = 128 * GIB;
         let _ = s_core.apply(Tick(10), Event::SubmitJob(single_victim.clone()));
         let _ = s_core.apply(Tick(11), Event::JobProgress { job_id: single_victim.id, gpu: g0.clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
         assert_eq!(s_core.gpu_status_overlays()[&g0].tier2_yield_eta_ms, Some(500));
-        // (a) Ordinary same-tier Regular job queues FIFO without preempting.
+        // (a) Ordinary same-tier Normal job queues FIFO without preempting.
         assert!(s_core.apply(Tick(12), Event::SubmitJob(normal_w1)).is_empty());
-        // (b) High (Interactive) Strassen job triggers YieldWorkerJob on the same permanent worker!
+        // (b) Interactive Strassen job triggers YieldWorkerJob on the same permanent worker!
         let single_yield = s_core.apply(Tick(13), Event::SubmitJob(same_int));
         assert!(single_yield.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id, gpu, .. } if *job_id == single_victim.id && *gpu == g0)));
 
         // B4a: explicit forced width 2 built by production `build_job_spec` carries `explicit_width = true`.
-        let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::Priority::Normal), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width, forced2.yieldable), (&[2][..], true, true));
 
         // cr-497 review #3: unified Strassen `Plan::at(width)` keeps `plan.construction` invariant across 1 <-> 2 <-> 4!
@@ -9555,8 +9567,7 @@ mod option_b_pool_tests {
                 "name": "generate",
                 "capabilities": {
                     "concurrency": "multiplexed",
-                    "step_yieldable": true,
-                    "priority_class": "interactive"
+                    "step_yieldable": true
                 }
             }]
         });
@@ -9978,7 +9989,7 @@ mod option_b_pool_tests {
             p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
             p
         };
-        let acquire_grant = |priority: JobPriority, construction: &str| {
+        let acquire_grant = |priority: Priority, construction: &str| {
             let (tx, rx) = std::sync::mpsc::channel();
             pool.scheduler().submit_job(
                 JobSpec { id: pool.host_budget.alloc_job_id(), priority, model_key: construction.into(), allowed_widths: vec![1], ..JobSpec::default() },
@@ -9990,13 +10001,13 @@ mod option_b_pool_tests {
         wait_idle();
 
         // 1. Prewarm failure releases lease immediately -> 0 leases leaked.
-        assert!(pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-fail", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-prewarm-fail"), &[]).is_err());
+        assert!(pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-fail", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-prewarm-fail"), &[]).is_err());
         assert_eq!(lease_counts(&writer), (0, 0));
         assert!(pool.active_worker_leases().is_empty());
 
         // 2. Prewarm success binds 1 bounded lease; evict_idle() returns lease count to 0.
         wait_idle();
-        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-dit", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-prewarm-dit"), &[]).expect("prewarm ok");
+        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-dit", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-prewarm-dit"), &[]).expect("prewarm ok");
         assert_eq!(lease_counts(&writer), (1, 4096));
         wait_idle();
         pool.evict_idle().expect("evict_idle");
@@ -10005,12 +10016,12 @@ mod option_b_pool_tests {
 
         // 3. P1-11: isolated custom-GPU grant releases idle permanent worker's warm DiT BEFORE spawn,
         //    while active-permanent-GPU guard protects Tier-1/Tier-2 active permanent workers.
-        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-resident-dit", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-resident-dit"), &[]).expect("prewarm resident");
+        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-resident-dit", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-resident-dit"), &[]).expect("prewarm resident");
         assert_eq!(lease_counts(&writer), (1, 4096));
         wait_idle();
         released.lock().unwrap().clear();
 
-        let g_guard = acquire_grant(JobPriority::Interactive, "c-custom-guard");
+        let g_guard = acquire_grant(Priority::Interactive, "c-custom-guard");
         let active_guard = pool.mark_permanent_gpus_active(&g_guard.gang_gpus);
         assert_eq!(pool.evict_idle_permanent_for_grant(&g_guard, None), 0);
         assert!(released.lock().unwrap().is_empty() && lease_counts(&writer) == (1, 4096));
@@ -10020,17 +10031,17 @@ mod option_b_pool_tests {
 
         let rec_custom = engine.accept_runs("u", vec![crate::journal::Accepting {
             id: "run-standalone-custom", digest: "sha256:run-standalone-custom",
-            invocation: crate::journal::Invocation { package: "_/custom-kernels".into(), entrypoint: "generate".into(), gpus: 1, priority: api::machine::RequestPriority::Interactive, ..Default::default() },
+            invocation: crate::journal::Invocation { package: "_/custom-kernels".into(), entrypoint: "generate".into(), gpus: 1, priority: api::machine::Priority::Interactive, ..Default::default() },
             objects: &[], spec: b"{}",
         }], false).unwrap().into_iter().next().unwrap().unwrap().0;
         let files = pool.takes(&rec_custom, &held_custom, &make_plan(&held_custom, "c-custom-run", &blob_b.sha256, 8192), true)(&engine, &rec_custom.id).unwrap();
-        assert!(pool.execute_standalone_worker(&engine, &rec_custom.id, catalog.resolve("55555555555555555555555555555555").unwrap(), make_plan(&held_custom, "c-custom-run", &blob_b.sha256, 8192), Some(acquire_grant(JobPriority::Interactive, "c-custom-run")), None, files).is_err());
+        assert!(pool.execute_standalone_worker(&engine, &rec_custom.id, catalog.resolve("55555555555555555555555555555555").unwrap(), make_plan(&held_custom, "c-custom-run", &blob_b.sha256, 8192), Some(acquire_grant(Priority::Interactive, "c-custom-run")), None, files).is_err());
         wait_pred(Box::new(|| lease_counts(&writer) == (0, 0)));
         assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-resident-dit")));
 
         // 4. Foreground Strassen run switching constructions evicts unrelated idle preload first.
         wait_idle();
-        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-bg-preload", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-bg-preload"), &[]).expect("prewarm bg");
+        pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-bg-preload", &blob_a.sha256, 4096), acquire_grant(Priority::Batch, "c-bg-preload"), &[]).expect("prewarm bg");
         assert_eq!(lease_counts(&writer), (1, 4096));
         wait_idle();
         released.lock().unwrap().clear();
@@ -10063,7 +10074,7 @@ mod option_b_pool_tests {
             let notes = log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.split_once(' ')?.1).ok());
             notes.filter(|note| note["event"] == "host_short").map(|note| (note["missing"].as_u64().unwrap(), note["models"].to_string())).collect::<Vec<_>>()
         };
-        let running = acquire_grant(JobPriority::Interactive, "c-fg-qwen");
+        let running = acquire_grant(Priority::Interactive, "c-fg-qwen");
         for _ in 0..5 {
             host.nudge();
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -10107,7 +10118,7 @@ mod option_b_pool_tests {
         crate::published::publish_native_generation(&gens_dir, "66666666666666666666666666666666", "_/minimax-h3", "0.30.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
         let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
         let held_h3 = catalog.resolve("66666666666666666666666666666666").unwrap();
-        let accept = |id: &str, prio: api::machine::RequestPriority| {
+        let accept = |id: &str, prio: api::machine::Priority| {
             engine.accept_runs("u", vec![crate::journal::Accepting {
                 id, digest: &format!("sha256:{id}"),
                 invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus: 1, priority: prio, ..Default::default() },
@@ -10126,9 +10137,9 @@ mod option_b_pool_tests {
         };
 
         // Strassen streaming admission is capped at 4 GiB per rank; uncapped demand adds activation overhead (`B5`).
-        let h3_spec = pool48.build_job_spec(&engine, &accept("r-h3", api::machine::RequestPriority::Background), &held_h3, &mk_plan(&held_h3, 24 * GIB));
+        let h3_spec = pool48.build_job_spec(&engine, &accept("r-h3", api::machine::Priority::Normal), &held_h3, &mk_plan(&held_h3, 24 * GIB));
         assert_eq!((h3_spec.per_rank_vram_bytes, h3_spec.concurrent_vram_bytes), (4 * GIB, 27 * GIB));
-        let h3_cap6 = pool6.build_job_spec(&engine, &accept("r-h3-6g", api::machine::RequestPriority::Background), &held_h3, &mk_plan(&held_h3, 24 * GIB));
+        let h3_cap6 = pool6.build_job_spec(&engine, &accept("r-h3-6g", api::machine::Priority::Normal), &held_h3, &mk_plan(&held_h3, 24 * GIB));
         assert_eq!(h3_cap6.per_rank_vram_bytes, 4 * GIB);
 
         pool48.stop().expect("stop pool48");

@@ -208,7 +208,7 @@ pub use crate::author::facade::{
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::kv_cache::{
-    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvCache, KvCacheConfig, KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
     KvStorageDType, KvTier,
 };
 pub use crate::author::llm::{

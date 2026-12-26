@@ -273,6 +273,9 @@ pub struct TakeNow {
     /// A Character's: the destination Look id (`"default"` or a named Look's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.

@@ -27,7 +27,7 @@ pub(crate) struct Call {
     pub project_scope: Option<String>,
     pub gpus: u32,
     pub lane: String,
-    pub priority: api::machine::RequestPriority,
+    pub priority: api::machine::Priority,
     pub inputs: Vec<crate::journal::InputFile>,
     /// GPUs its plan runs on: 0 deviceless.
     pub degree: u32,
@@ -1128,13 +1128,8 @@ impl Service {
             }
         }
         source_ready.sort_by(|(sa, a), (sb, b)| {
-            let prio = |r: &Execution| match r.invocation.priority {
-                api::machine::RequestPriority::Interactive => 0u8,
-                api::machine::RequestPriority::Background => 1u8,
-                api::machine::RequestPriority::Speculative => 2u8,
-            };
-            prio(a)
-                .cmp(&prio(b))
+            (b.invocation.priority())
+                .cmp(&a.invocation.priority())
                 .then_with(|| a.accepted_at_ms.cmp(&b.accepted_at_ms))
                 .then_with(|| {
                     a.id.parse::<u64>()
@@ -1144,6 +1139,7 @@ impl Service {
                 .then_with(|| sa.cmp(sb))
         });
 
+        let on_gpus = if source_ready.is_empty() { vec![] } else { self.on_gpus(&pool) };
         let (mut place, held) = (0, self.engine.held());
         let mut next_gpu: Option<(RunKey, Execution, Plan)> = None;
         let mut next_gpu_seen = false;
@@ -1215,6 +1211,7 @@ impl Service {
                         0 => holders.len() >= self.parallelism,
                         _ => holders.len() > self.parallelism,
                     };
+                    let mut others: Vec<(&Option<String>, &Execution)> = vec![];
                     // As the log says it: the runs holding the CPU by their numbers here.
                     let mut numbered = None;
                     let why = if held {
@@ -1224,23 +1221,25 @@ impl Service {
                     } else if cpu_full {
                         let runs: Vec<&str> = holders.iter().map(|(_, holder)| holder.id.as_str()).collect();
                         numbered = Some(format!("waiting for this machine's CPU, held by {}", runs.join(", ")));
-                        self.cpu_wait(&scope, &record, &holders)
+                        others.extend(holders.iter().map(|(scope, holder)| (scope, holder)));
+                        self.cpu_wait(&scope, &record, &others)
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
                         match sent {
                             Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
                             Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),
-                            _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned()),
+                            _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| {
+                                others.extend(on_gpus.iter().map(|(scope, holder, _)| (scope, holder)));
+                                let held: Vec<_> = on_gpus.iter().map(|(scope, holder, job)| (scope, holder, pool.pauses(sent, *job))).collect();
+                                self.gpu_wait(&scope, &record, &held)
+                            }),
                         }
                     } else if no_room {
                         WAITS_FOR_ROOM.to_owned()
                     } else {
                         "waiting for its turn".to_owned()
                     };
-                    let private = cpu_full
-                        && holders.iter().any(|(hscope, holder)| {
-                            hscope != &scope || holder.invocation.local_private.is_some()
-                        });
+                    let private = others.iter().any(|(hscope, holder)| *hscope != &scope || holder.invocation.local_private.is_some());
                     self.waits_for(&key, &record, numbered.as_deref().unwrap_or(&why), private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
                         crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
@@ -1343,13 +1342,40 @@ impl Service {
         let function = api::interface::entrypoint(&held.record.interface, &run.entrypoint);
         function.map_or(Ok(0), |function| self.engine.files_size(&record.id, function, &run.input, &run.inputs))
     }
-    /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them as its readers hear them
-    /// (`others`, cl-1223), by their callers' ids, which each caller names as people know them (`waiting for LAB2-12 to finish with
-    /// this machine's CPU`), and another project's only as that.
-    fn cpu_wait(&self, record_scope: &Option<String>, record: &Execution, holders: &[(Option<String>, Execution)]) -> String {
+    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with its job there.
+    fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, Option<crate::scheduler::JobId>)> {
+        let asked = |key: &RunKey| {
+            crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
+                let run = self.engine.get(&key.id)?;
+                if run.invocation.root.is_empty() { Ok(run) } else { self.engine.get(&run.invocation.root) }
+            })
+        };
+        pool.gpu_holders().into_iter().filter_map(|(key, job)| Some((key.scope.clone(), asked(&key).ok()?, job))).collect()
+    }
+    /// What GPU run `record` waits for: those holding the GPUs that pause for it, else those that end first.
+    pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(&Option<String>, &Execution, bool)]) -> String {
+        let said = |pausing: bool| {
+            let those: Vec<_> = held.iter().filter(|(.., pauses)| *pauses == pausing).map(|(scope, holder, _)| (*scope, *holder)).collect();
+            self.others_said(scope, record, &those)
+        };
+        match said(true) {
+            Some(pausing) => format!("waiting for {pausing} to pause"),
+            None => said(false).map_or_else(|| "waiting for a free GPU".to_owned(), |busy| format!("waiting for {busy} to finish")),
+        }
+    }
+    /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them.
+    fn cpu_wait(&self, scope: &Option<String>, record: &Execution, holders: &[(&Option<String>, &Execution)]) -> String {
+        match self.others_said(scope, record, holders) {
+            None => "waiting for this machine's CPU to free up".to_owned(),
+            Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
+        }
+    }
+    /// `holders` as the readers of `record` hear them (`others`, cl-1223): by their callers' ids, which each caller names as people know
+    /// them (`waiting for LAB2-12 to finish`), and another project's only as that.
+    fn others_said(&self, record_scope: &Option<String>, record: &Execution, holders: &[(&Option<String>, &Execution)]) -> Option<String> {
         let ids: Vec<(String, &Option<String>, &Execution)> = holders
             .iter()
-            .map(|(scope, holder)| {
+            .map(|&(scope, holder)| {
                 let caller = if scope == record_scope {
                     crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.run_name(&holder.id).sent_as().to_owned())
                 } else {
@@ -1369,10 +1395,7 @@ impl Service {
                     }
                 })
         };
-        match Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or") {
-            None => "waiting for this machine's CPU to free up".to_owned(),
-            Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
-        }
+        Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or")
     }
     /// Run `record` left waiting `why` this pass: this machine's log says so when what it waits for changes. A project's run (each of
     /// a rental's is), or a wait that names one (`private`), it doesn't say: no log of the machine's names a project's run (cl-1130).
@@ -1384,7 +1407,7 @@ impl Service {
         let (_, said) = waits.entry(key.clone()).or_insert_with(|| (std::time::Instant::now(), String::new()));
         if said.as_str() != why {
             // Said again only when what it waits on changes, not its bytes so far (cl-1185: 134 lines a second while a download moved).
-            let moved = gist(said) != gist(why);
+            let moved = gist(api::machine::waits_on(said)) != gist(api::machine::waits_on(why));
             why.clone_into(said);
             drop(waits);
             if moved && !why.is_empty() { tracing::info!(run = %record.id, "queue: {why}"); }

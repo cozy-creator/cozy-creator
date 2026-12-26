@@ -4070,7 +4070,6 @@ mod tests {
         assert!(ep.no_enhance);
         let caps = pkg.spec().entrypoint_capabilities("enhance");
         assert!(caps.ephemeral_outputs);
-        assert!(caps.is_interactive());
 
         // Child schema hashes computed by prompt-enhancer MUST match qwen_lm's exact registered
         // Operation schema hashes bit-for-bit so Engine::calls schema verification never drifts.
