@@ -274,7 +274,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let ratio = cfg.vae_decoder.patch_size_s as u32;
     let vae_grid = ratio * 2;
     let norm = &layout.req;
-    let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
+    let (attn_policy, _) = resolve_image_attn_and_seed(
         req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
 
