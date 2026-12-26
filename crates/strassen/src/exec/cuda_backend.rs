@@ -423,8 +423,8 @@ fn load_weight_for_dma_ref(
 }
 
 /// Merges the adapted weights that `plan` streams every step and keeps the results in RAM, as far
-/// as they fit. Returns GPU memory for merging the others in their streaming slot: `work` from the
-/// last call if it is large enough.
+/// as they fit. Returns those copies, and GPU memory for merging the others in their streaming slot:
+/// `work` from the last call if it is large enough.
 #[cfg(feature = "cuda")]
 fn keep_merged_copies(
     plan: &CompiledPlan,
@@ -434,7 +434,7 @@ fn keep_merged_copies(
     dma_ring: &mut PinnedDmaRing,
     work: Option<MergeWork>,
     signs: &Signs,
-) -> Result<Option<MergeWork>, ExecError> {
+) -> Result<(Vec<Arc<Vec<u8>>>, Option<MergeWork>), ExecError> {
     // Holding this plan's copies keeps the cache from dropping one to store another.
     let mut held = Vec::new();
     let mut missing = Vec::new();
@@ -456,7 +456,7 @@ fn keep_merged_copies(
         }
     }
     let Some((_, first)) = missing.first() else {
-        return Ok(None);
+        return Ok((held, None));
     };
     let cache = Arc::clone(first.cache());
     let mut room = cache.room_for_plan(missing.iter().map(|(_, a)| a.bytes()).sum());
@@ -468,7 +468,8 @@ fn keep_merged_copies(
         let mut copying = VecDeque::new();
         for (w, adapters) in &missing {
             let bytes = adapters.bytes();
-            if bytes > room || !cache.admits(bytes) {
+            let on_their_way: usize = copying.iter().map(|(a, _): &(&WeightAdapters, _)| a.bytes()).sum();
+            if bytes > room || !cache.admits(bytes + on_their_way) {
                 copies.push((adapters, None));
                 continue;
             }
@@ -508,7 +509,7 @@ fn keep_merged_copies(
         Ok::<_, ExecError>(())
     })?;
     let unkept: Vec<_> = copies.iter().filter(|(_, copy)| copy.is_none()).collect();
-    unkept
+    let work = unkept
         .iter()
         .map(|(adapters, _)| adapters.work_size())
         .reduce(|(most, any), (size, dense)| (most.max(size), any || dense))
@@ -524,7 +525,9 @@ fn keep_merged_copies(
             }
         })
         .transpose()
-        .map_err(|e| missing[0].1.explain(e))
+        .map_err(|e| missing[0].1.explain(e))?;
+    held.extend(copies.into_iter().filter_map(|(_, copy)| copy));
+    Ok((held, work))
 }
 
 #[cfg(feature = "cuda")]
@@ -1167,6 +1170,8 @@ struct CudaExecState {
     // Experts of layers that are getting another number of slots.
     experts_in_ram: BTreeMap<WeightKey, Arc<experts::HostExperts>>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
+    /// The merged copies in RAM that the running plan streams. While they're held here, nothing drops them.
+    merged_copies: Vec<Arc<Vec<u8>>>,
     /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
     merge_work: Option<MergeWork>,
     events: BTreeMap<EventId, SyncEvent>,
@@ -1312,6 +1317,7 @@ impl CudaExecState {
             expert_run: RunMark::default(),
             experts_in_ram: BTreeMap::new(),
             staged: BTreeMap::new(),
+            merged_copies: Vec::new(),
             merge_work: None,
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
@@ -9801,7 +9807,7 @@ impl ExecBackend for LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("terminal_join", 0, e))?;
-            let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
                 context: "terminal_join".to_owned(),
                 detail: "CUDA state not initialized".to_owned(),
             })?;
@@ -9813,6 +9819,7 @@ impl ExecBackend for LiveExecBackend {
             }
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("terminal_join_sync", 0, e))?;
+            state.merged_copies.clear();
             self.cost_tracker.finish_run(None);
             return Ok(());
         }
@@ -10660,6 +10667,7 @@ impl LiveExecBackend {
                     state.prepared_exec_generation.wrapping_add(1).max(1);
                 state.last_residency_mode = None;
                 state.events.clear();
+                state.merged_copies.clear();
                 state.trim_scratch(target);
                 state.alloc_witness = None;
                 state.cached_quant_act = None;
@@ -12733,6 +12741,7 @@ impl LiveExecBackend {
             PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
         });
         let merge_work = state.merge_work.take();
+        state.merged_copies.clear();
         if let Some(src) = weight_source {
             // Merges that need the most memory go first, while the card still has room.
             missing_keys.sort_by_cached_key(|(key, _)| {
@@ -12740,7 +12749,7 @@ impl LiveExecBackend {
                 std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size().0))
             });
             match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work, self.engine.signs()) {
-                Ok(work) => state.merge_work = work,
+                Ok((copies, work)) => (state.merged_copies, state.merge_work) = (copies, work),
                 Err(e) => {
                     state.dma_ring = Some(dma_ring);
                     return Err(e);
