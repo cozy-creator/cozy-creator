@@ -2682,12 +2682,15 @@ fn undeclared_outputs(
     spec: &cozy_plugin_spec::ModelSpec,
     entrypoint: &str,
     emitted: &[EmittedSidecar],
-) -> Vec<String> {
+) -> Vec<Value> {
     let result = spec.entrypoint(entrypoint).and_then(|ep| serde_json::from_str::<Value>(ep.result_json?).ok());
     let declares = |name: &str| result.as_ref().and_then(|result| result["fields"].as_array())
         .is_some_and(|fields| fields.iter().any(|field| field["name"] == name));
     emitted.iter().filter(|file| !declares(&file.output_id))
-        .map(|file| format!("{}/{entrypoint} made `{}`, which its interface doesn't name, so it isn't kept", spec.id, file.output_id))
+        .map(|file| serde_json::json!({
+            "field": file.output_id, "kind": "warn", "requested": "", "applied": "", "source": "runtime",
+            "reason": format!("{}/{entrypoint} made `{}`, which its interface doesn't name, so it isn't kept", spec.id, file.output_id),
+        }))
         .collect()
 }
 
@@ -2982,8 +2985,8 @@ mod tests {
             kind: "tensor".into(), media_type: String::new(), bytes: vec![], extra_fields: Default::default(),
         };
         let h3 = &cozy_model_catalog::models::minimax_h3::SPEC;
-        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents")]), Vec::<String>::new());
-        assert!(undeclared_outputs(h3, "generate", &[made("latents"), made("av_context")])[0].contains("`av_context`"));
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents")]), Vec::<Value>::new());
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents"), made("av_context")])[0]["field"], "av_context");
         assert_eq!(undeclared_outputs(&TEST_SPEC, "generate", &[made("latents")]).len(), 1);
     }
 
