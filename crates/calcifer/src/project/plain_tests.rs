@@ -147,6 +147,25 @@ fn a_rewrite_runs_on_the_machine_it_is_asked_for() {
     });
 }
 
+/// A rewrite made while its prompt is typed goes to an idle machine, as urgent as a render's: a render can come to wait for that very run.
+#[test]
+fn a_rewrite_made_ahead_goes_as_a_renders_does() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let store = api.calcifer.maintenance_store();
+        let idle = MachineRow { state: MachineState::Ready, ..store.machine("rental").unwrap().unwrap() };
+        store.put_machine(&idle).unwrap();
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let typed = super::vlm_routes::enhance_asset(
+            State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+        );
+        sent(&api, &project, "prompt-enhancer/enhance", async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
+        assert_eq!(priority(&api, &project).await, Priority::Normal);
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
