@@ -1996,7 +1996,7 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     };
 
     let base = api.calcifer.link("rental-away").unwrap().unwrap();
-    let link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-away", &base).await.unwrap();
+    let link = crate::private_io::existing_run_link(&super::super::Located::named(&vault.id, &vault.root), "rental-away", &base).await.unwrap();
     link.runs(u64::MAX, 1).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(is_open().await);
@@ -2060,7 +2060,7 @@ async fn a_rental_out_of_reach_ends_the_run_of_a_locked_project() {
 
     let scope = worker_scope_for_project(&vault.root).unwrap().scope_id_for_worker(&server.spki_id()).unwrap();
     let base = api.calcifer.link(&row.name).unwrap().unwrap();
-    crate::private_io::existing_run_link(&vault.id, &vault.root, &row.name, &base).await.unwrap().runs(u64::MAX, 1).await.unwrap();
+    crate::private_io::existing_run_link(&super::super::Located::named(&vault.id, &vault.root), &row.name, &base).await.unwrap().runs(u64::MAX, 1).await.unwrap();
     let run = super::super::copied_tests::asked_of(&api, &vault.root, Some(&row.name));
     server.begin(&scope, &key.verifying_key(), run.as_str()).unwrap();
     let project = api.projects.open(&api, &vault.root).unwrap();
@@ -2297,7 +2297,7 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
     follow(&api, "rental-live").await;
     // Exercise private_io::existing_run_link -> Link::with_project_scope(Some(scope)) -> auto-unlock!
     let base_link = api.calcifer.link("rental-live").unwrap().expect("live remote link");
-    let scoped_link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-live", &base_link)
+    let scoped_link = crate::private_io::existing_run_link(&super::super::Located::named(&vault.id, &vault.root), "rental-live", &base_link)
         .await
         .expect("encrypted project remote link should attach Cozy-Project-Scope");
 
@@ -2527,7 +2527,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
         session.sync_keys = None;
     }
     assert!(worker_scope_for_project(&vault.root).is_none());
-    let remote_err = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-adopted", &base_link)
+    let remote_err = crate::private_io::existing_run_link(&super::super::Located::named(&vault.id, &vault.root), "rental-adopted", &base_link)
         .await
         .err()
         .expect("older adopted mount without remote-scope.json must require reauth");
@@ -2591,7 +2591,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
     }
 
     // Remote encrypted GPU link works immediately after restart without re-unlocking.
-    let scoped_link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-adopted", &base_link)
+    let scoped_link = crate::private_io::existing_run_link(&super::super::Located::named(&vault.id, &vault.root), "rental-adopted", &base_link)
         .await
         .expect("adopted encrypted project must build scoped remote link without re-unlocking");
     let payload = b"CANARY_ADOPTED_REMOTE_SCOPE_BYTES_9001";
@@ -2847,7 +2847,7 @@ async fn a_path_in_a_view_that_isn_t_open_is_a_locked_projects() {
         let locked = [require_path(path), resolve_path(path).map(drop), seal_payload(path, "test", b"kept").map(drop), crate::private_io::of_path(path).map(drop),
             crate::private_io::of_output(&super::super::landing(path)).map(drop)];
         for (at, answer) in locked.into_iter().enumerate() { assert_eq!(code(answer).as_deref(), Some("project_locked"), "{at}: {what}"); }
-        assert!(crate::private_io::scope_for_project(&vault.id, path).is_err(), "{what}");
+        assert!(crate::private_io::scope_for_project(&super::super::Located::named(&vault.id, path)).is_err(), "{what}");
         let asked = path.to_str().unwrap();
         for (at, answer) in [location(&api, asked), super::super::named(&api, asked)].into_iter().enumerate() {
             assert_eq!(code(answer.map(drop)).as_deref(), Some("project_gone"), "{at}: {what}");

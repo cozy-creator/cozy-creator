@@ -46,7 +46,7 @@ pub(crate) async fn made(api: &Arc<Api>, folders: &[PathBuf]) -> Vec<String> {
         let made = reqwest::Client::new().post(&at).json(&serde_json::json!({"path": folder, "unencrypted": true})).send().await.unwrap();
         let made: serde_json::Value = made.json().await.unwrap();
         let id = made["id"].as_str().unwrap_or_else(|| panic!("no project: {made}")).to_owned();
-        crate::private_io::scope_for_project(&id, folder).unwrap();
+        crate::private_io::scope_for_project(&super::super::Located::named(&id, folder)).unwrap();
         ids.push(id);
     }
     serving.abort();

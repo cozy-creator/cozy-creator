@@ -78,7 +78,7 @@ async fn working(api: &Arc<Api>, root: &FsPath) -> Result<(String, crate::link::
     api.machines.local_up().await?;
     let link = api.calcifer.link("local").unwrap().expect("this computer's machine");
     let placed = crate::placement::verify_project_machine(api.calcifer.store(), &id, root, "local")?;
-    Ok((id.clone(), crate::private_io::execution_link(&id, root, &placed, &link).await?))
+    Ok((id.clone(), crate::private_io::execution_link(&Located::named(&id, root), &placed, &link).await?))
 }
 
 async fn sent(link: &crate::link::Link, said: &str) -> Result<(), crate::link::LinkError> {
@@ -732,6 +732,51 @@ async fn a_copy_on_its_way_to_where_a_project_was_is_left_alone() {
     assert_eq!(stands(&api, &moved, &going).1.as_deref(), Some("invalid_source"));
     assert_ne!(api.projects.open(&api, &root).unwrap().id, id);
     off(&api).await;
+}
+
+/// A run's driver has its turn in its project's folder only once that was moved, with a copy on its way there and the project open where it
+/// is: nothing is opened or written in the copy, and a file half copied there is nothing of the run's, which goes on with the project.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_driver_takes_nothing_from_a_copy_where_its_project_was() {
+    for half in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("late-driver-{half}");
+        let root = project(&temp.path().join("film"), &id);
+        let api = computer(temp.path());
+        working(&api, &root).await.unwrap();
+        let was = api.projects.open(&api, &root).unwrap();
+        let turn = api.calcifer.machine("local").unwrap().3.lock_owned().await;
+        let going = asked(&api, &root).await;
+        crate::lock(&api.calcifer.run_owners).insert(going.to_string(), Some(RunOwner::of(&was, &api.calcifer)));
+        let drivers = |many: usize| crate::lock(&api.calcifer.driving).get(&going).copied().unwrap_or_default() == many;
+        let gate = (0..).find_map(|_| { std::thread::yield_now(); vault::try_transition(&root) });
+        api.calcifer.drive(going.clone());
+        until(|| drivers(1)).await;
+        // It has looked where the project is, and waits for its turn there.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let moved = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::copy(moved.join(db::DB), root.join(db::DB)).unwrap();
+        if half { std::fs::write(root.join(::api::machine::LOCAL_PRIVATE_MARKER), "").unwrap(); }
+        let there = || std::fs::read_dir(&root).unwrap().map(|file| file.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let copied = there();
+        let mut heard = api.calcifer.subscribe();
+        assert_eq!(api.projects.open(&api, &moved).unwrap().id, id);
+        until(|| drivers(2)).await;
+        drop(gate);
+        until(|| drivers(1)).await;
+        assert_eq!(there(), copied, "{half}");
+        goes_on_in(&api, &moved, (turn, going.clone())).await;
+        let mut waited = vec![];
+        while let Ok((id, event)) = heard.try_recv() {
+            if let (true, ::api::calcifer::Event::Waiting { reason, .. }) = (id == going, event) { waited.push(reason); }
+        }
+        assert!(waited.iter().any(|reason| reason == crate::LET_GO), "{waited:?}");
+        off(&api).await;
+    }
 }
 
 const KILLED: &str = "COZY_KILLED_CALCIFER_FIXTURE";

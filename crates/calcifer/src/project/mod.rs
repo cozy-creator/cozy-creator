@@ -711,6 +711,27 @@ struct Lingering {
     until: Instant,
 }
 
+/// A project where it was opened, or as who asks for it names it. A plain one that's open is known by its `project.db`: once its folder
+/// was moved, what's at its path may be a copy with the same id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Located {
+    pub(crate) id: String,
+    pub(crate) root: PathBuf,
+    file: Option<(u64, u64)>,
+}
+
+impl Located {
+    pub(crate) fn named(id: &str, root: &FsPath) -> Self { Self { id: id.to_owned(), root: root.to_owned(), file: None } }
+
+    /// Whether the plain project is the one in `view`. Of one that's open, nothing there is opened to tell.
+    pub(crate) fn is_in(&self, view: &FsPath) -> bool {
+        match self.file {
+            Some(_) => db_file(view) == self.file,
+            None => vault::plain_project_id(view).as_ref() == Some(&self.id),
+        }
+    }
+}
+
 /// Which file `dir`'s project.db is: its device and inode. Elsewhere none: Windows can't delete a database a process has open.
 fn db_file(dir: &FsPath) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -1606,6 +1627,8 @@ fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
 impl Project {
     /// Whether its folder is where it's open: not deleted, nor moved, with a copy of it on its way there or not.
     fn in_place(&self) -> bool { self.root.exists() && (self.place.is_none() || db_file(&self.folder.dir) == self.db_file) }
+
+    fn located(&self) -> Located { Located { id: self.id.clone(), root: self.root.clone(), file: self.place.as_ref().and(self.db_file) } }
 
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
