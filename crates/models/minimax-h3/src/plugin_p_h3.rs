@@ -32,7 +32,7 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::mount_h3_vae_on_store;
-use crate::image_h3::pack_h3_image_condition_and_target_latents_with_prune;
+use crate::image_h3::{limited_reference_size, pack_h3_image_condition_and_target_latents_with_prune};
 use crate::p_h3_image::{
     PH3_IMAGE_AUDIO_DIM, PH3_IMAGE_DEFAULT_MEGAPIXELS, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
     PH3_IMAGE_DUMMY_AUDIO_ROWS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_NOISE_AUG,
@@ -212,19 +212,20 @@ pub fn resolve_ph3_target_canvas(
 }
 
 pub fn resolve_ph3_reference_vae_size(
-    upscale: bool,
-    ref_idx: usize,
+    is_upscaled: bool,
+    is_edit: bool,
     src_w: u32,
     src_h: u32,
     target_width: u32,
     target_height: u32,
     vae_grid: u32,
 ) -> strassen::Result<(u32, u32)> {
-    if upscale && ref_idx == 0 {
+    if is_upscaled {
         return Ok((target_width, target_height));
     }
     if vae_grid == PH3_IMAGE_GRID {
         size_in_range(src_w, src_h, PH3_IMAGE_PICTURE_MIN_PIXELS, PH3_IMAGE_PICTURE_MAX_PIXELS)
+            .and_then(|size| if is_edit { Ok(size) } else { limited_reference_size((src_w, src_h), size) })
             .map_err(|e| Error::Config(e.to_string()))
     } else {
         Ok(((src_w / vae_grid).max(1) * vae_grid, (src_h / vae_grid).max(1) * vae_grid))
@@ -481,8 +482,9 @@ async fn run_ph3_entrypoint<'r>(
         let (target_lat_h, target_lat_w) = validate_even_latent_grid(target_width, target_height, ratio, "p_h3_image")?;
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
+            let is_edit = idx == 0 && (norm.has_edit_target || norm.edit_frame.is_some());
             let (vw, vh) = resolve_ph3_reference_vae_size(
-                norm.upscale, idx, w, h, target_width, target_height, vae_grid,
+                norm.upscale && idx == 0, is_edit, w, h, target_width, target_height, vae_grid,
             )?;
             ref_vae_resized.push((vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?));
         }
@@ -919,6 +921,18 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
 #[cfg(test)]
 mod ph3_tap_tests {
     use super::*;
+
+    #[test]
+    fn a_reference_has_at_most_four_megapixels_and_the_edited_picture_up_to_eight() {
+        let size = |(w, h), is_upscaled, is_edit| {
+            resolve_ph3_reference_vae_size(is_upscaled, is_edit, w, h, 4096, 2048, PH3_IMAGE_GRID).unwrap()
+        };
+        assert_eq!(size((512, 512), false, false), (1024, 1024));
+        assert_eq!(size((2048, 2048), false, false), (2048, 2048));
+        assert_eq!(size((3840, 2160), false, false), (2720, 1536));
+        assert_eq!(size((3840, 2160), false, true), (3840, 2176));
+        assert_eq!(size((3840, 2160), true, false), (4096, 2048));
+    }
 
     #[test]
     fn p_h3_image_taps_match_mixed_block_and_final_norm_order() {
