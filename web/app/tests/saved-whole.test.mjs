@@ -70,9 +70,12 @@ const page = (name, kind, fields) => {
   store.attach(new Proxy({}, { get: () => () => undefined }))
   store.ports = { ...store.ports, readAgain() {}, readWhole() {}, onFirstRead() {} }
   store.applyCanvas({ [name]: { x: 0, y: 0 } })
-  const began = nextProjectOrder()
-  store.applyState({ id: "p", name: "p", assets: [{ name, kind, etag: "e1", versions: 0, prefixes: [], takes: [], making: [], fields }], queue: [], entities: [], heads: ["h1"], began, wholeBegan: began })
-  return { store, queue, sent }
+  const wholeBegan = nextProjectOrder()
+  const row = (etag, fields) => ({ name, kind, etag, versions: 0, prefixes: [], takes: [], making: [], fields })
+  store.applyState({ id: "p", name: "p", assets: [row("e1", fields)], queue: [], entities: [], heads: ["h1"], began: wholeBegan, wholeBegan })
+  /** The box as an event says it, at `heads`. */
+  const news = (heads, fields) => store.applyState({ id: "p", name: "p", assets: [row(heads, fields)], queue: [], entities: [], heads: ["h1"], headsOf: { [name]: [heads] }, began: nextProjectOrder(), wholeBegan })
+  return { store, queue, sent, news }
 }
 
 it("saves what a chat may call like any other field", async () => {
@@ -98,6 +101,33 @@ it("says what a photo was taken out of, and saves the next one onto what came of
   queue.shift().send(undefined, { action: "two" })
   await tick()
   assert.deepEqual(sent[1].body, { fields: { character: hero("<n3>", "<hat>") }, made_on: { character: ["h3"] } })
+})
+
+/** An event about a box just saved isn't shown before the box is read (cl-1724): what's shown is made on the heads of the save's answer, not on the event's. */
+it("takes out only what the person took out, with another writer's photo heard and not shown", async () => {
+  for (const heard of ["after the answer", "before the answer"]) {
+    const { store, queue, sent, news } = page("hero", "image", { character: hero("<n1>", "<n2>", "<n3>") })
+    // Calcifer's project at each of its heads, and a save as it merges it.
+    const at = { h1: hero("<n1>", "<n2>", "<n3>") }
+    const last = () => Object.keys(at).at(-1)
+    const write = (character) => { at[`h${Object.keys(at).length + 1}`] = character; return { name: "hero", etag: last(), heads: [last()], fields: { character } } }
+    const saved = ({ fields, made_on }) => write(mergeValue(() => false, "character", at[made_on.character[0]], fields.character, at[last()]))
+    const takeOut = async (photo, meanwhile = () => {}) => {
+      removeRaw(store, store.get("hero").id, photo)
+      const save = queue.shift(), said = save.send(undefined, { action: photo })
+      await tick()
+      const { body, answer } = sent.at(-1), answered = saved(body)
+      meanwhile()
+      answer(answered)
+      save.done(await said)
+    }
+    const theirs = () => { write(hero("<n2>", "<n3>", "<hat>")); news(last(), { character: at[last()] }) }
+    await takeOut("<n1>", heard === "before the answer" ? theirs : undefined)
+    if (heard === "after the answer") theirs()
+    await takeOut("<n2>")
+    assert.deepEqual(at[last()], hero("<n3>", "<hat>"), heard)
+    assert.deepEqual(store.valueOf("hero", "character"), hero("<n3>", "<hat>"), heard)
+  }
 })
 
 it("leaves the newest standing as the page goes with a save on its way", async () => {

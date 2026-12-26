@@ -5300,16 +5300,20 @@ export class CanvasStore {
     const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
     const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
+    const drawnOn = (field: string) => {
+      const base = this.typedFrom.get(id)?.get(field)
+      return base?.heads.length && field in saying.drawn ? base : undefined
+    }
+    /** What this changed of `said`, put onto what's `shown` of it here, or else onto the newest Calcifer said. */
+    const onto = (said: Record<string, unknown>, shown: Readonly<Record<string, unknown>> = {}) =>
+      Object.fromEntries(Object.entries(said).map(([field, value]) => {
+        const base = drawnOn(field)
+        return [field, base ? mergeValue(this.proseOf(id), field, saying.drawn[field], value, shown[field] ?? this.unsaid.get(id)?.get(field)?.full ?? base.value) : value]
+      }))
     const body = (): AssetPatch => {
-      const said = { ...this.goingOut(saying) }
-      const madeOn: Record<string, string[]> = {}
       const from = this.typedFrom.get(id)
-      for (const field of Object.keys(said)) {
-        const base = from?.get(field)
-        if (!base?.heads.length || !(field in saying.drawn)) continue
-        said[field] = mergeValue(this.proseOf(id), field, saying.drawn[field], said[field], this.unsaid.get(id)?.get(field)?.full ?? base.value)
-        madeOn[field] = base.heads
-      }
+      const said = onto(this.goingOut(saying))
+      const madeOn = Object.fromEntries(Object.keys(said).flatMap((field) => { const base = drawnOn(field); return base ? [[field, base.heads]] : [] }))
       const goes = this.goAll(id, said)
       for (const [field, sent] of Object.entries(goes ?? {})) if (from?.has(field)) from.get(field)!.sent = sent
       return { fields: goes, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}) }
@@ -5330,9 +5334,9 @@ export class CanvasStore {
         },
         gone: () => refused(new Error(`Box ${name} was deleted`)),
       })
-      const now = (sent: Readonly<Record<string, unknown>>) => Object.fromEntries(Object.entries(sent).map(([field, value]) => [field, field in fields ? fields[field] : value]))
-      this.changeWords(id, ({ sentFields }) => ({ sentFields: now(sentFields) }))
-      this.oweNames(id, fields, edit)
+      const now = onto(fields, sentFieldsOf(this.getById(id)))
+      this.changeWords(id, ({ sentFields }) => ({ sentFields: Object.fromEntries(Object.entries(sentFields).map(([field, value]) => [field, field in now ? now[field] : value])) }))
+      this.oweNames(id, now, edit)
     })
   }
 

@@ -653,6 +653,18 @@ describe("While a dropped file is on its way to Calcifer", () => {
     })
   }
 
+  it("leaves another writer's clip as the page goes while a file is still coming", async () => {
+    const { commit, save, clips } = await editing()
+    await commit(cut("<hero>", "<ref>"))
+    save(cut("<hero>", "<theirs>"))
+    await commit(cut({ clip: "<hero>", out: 50 }, "<ref>"))
+    await commit(cut({ clip: "<hero>", out: 40 }, "<ref>"))
+    assert.deepEqual(clips(), [{ clip: "<hero>", out: 40 }, { clip: "<theirs>" }])
+    store.leaving()
+    await settled()
+    assert.deepEqual(clips(), [{ clip: "<hero>", out: 40 }, { clip: "<theirs>" }])
+  })
+
   it("shows a cut whole while its files come one by one", async () => {
     placer.add([picture("one.png"), picture("two.png")], { x: 0, y: 500 })
     await settled()
