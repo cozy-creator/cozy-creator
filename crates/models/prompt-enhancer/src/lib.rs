@@ -363,18 +363,31 @@ pub mod ops {
         }
         let checkpoint = input.checkpoint.as_deref().map(str::trim).filter(|named| !named.is_empty())
             .unwrap_or_else(|| default_qwen4_checkpoint());
-        let mut best: Option<(divide::Divided, Vec<divide::Wrong>)> = None;
+        let envelope = |mut payload: Map<String, Value>, attempt: u32| {
+            payload.insert("seed".into(), attempt.into());
+            ChildCallEnvelope::new(Value::Object(payload)).with_models(build_child_model_override("model", checkpoint, &[]))
+        };
         let mut unread = String::new();
+        let mut course = None;
+        for attempt in 0..2 {
+            let reply = req.spawn(QWEN4_ASK_OP, envelope(divide::course_asked(&input.prompt, &input.segments, &input.pictures), attempt)).await?;
+            match check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string()).and_then(|()| divide::course(reply.raw_text())) {
+                Ok(read) => {
+                    course = Some(read);
+                    break;
+                }
+                Err(why) => unread = why,
+            }
+        }
+        let Some(course) = course else { return Err(refused(&unread)) };
+        let mut best: Option<(divide::Divided, Vec<divide::Wrong>)> = None;
         // One with something wrong is asked for once more, and told what. The better one goes.
         for attempt in 0..2 {
             let wrong = best.as_ref().map(|(_, wrong)| wrong.clone()).unwrap_or_default();
-            let mut payload = divide::asked(&input.prompt, &input.segments, &input.pictures, &wrong);
-            payload.insert("seed".into(), attempt.into());
-            let env = ChildCallEnvelope::new(Value::Object(payload))
-                .with_models(build_child_model_override("model", checkpoint, &[]));
-            let reply = req.spawn(QWEN4_ASK_OP, env).await?;
+            let payload = divide::asked(&input.prompt, &input.segments, &input.pictures, &course, &wrong);
+            let reply = req.spawn(QWEN4_ASK_OP, envelope(payload, attempt)).await?;
             let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
-                .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
+                .and_then(|()| divide::answered(reply.raw_text(), &course, &input.prompt, input.segments.len(), &input.pictures));
             match read {
                 Ok(read) if best.as_ref().is_none_or(|(_, had)| read.1.len() < had.len()) => best = Some(read),
                 Ok(_) => {}

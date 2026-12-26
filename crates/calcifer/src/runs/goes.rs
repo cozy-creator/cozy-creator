@@ -283,6 +283,22 @@ mod tests {
         assert_eq!((began(&unknown), began(&fresh)), (vec![None, None], vec![None, None]));
     }
 
+    /// Somebody from a picture who comes late isn't told of before, also where they stand first among the people. Where the camera stands is
+    /// told once: what a later go goes on from shows it.
+    #[test]
+    fn who_comes_late_and_where_the_camera_stands() {
+        let segment = |happens: &str, ends: &str| Segment { happens: happens.into(), ends: ends.into() };
+        let same = Same { people: vec!["<Tom>".into(), "the ginger cat: orange fur".into()], camera: "At eye level, the desk on the left".into(), ..Default::default() };
+        let segments = vec![segment("The ginger cat sleeps on a desk.", "The cat sits."), segment("<Tom> comes in.", "<Tom> stands at the desk."), segment("He strokes it.", "It purrs.")];
+        let mut goes = asked(json!({"duration_s": 40.0, "prompt": "a cat"}), true).unwrap();
+        assert!(goes.divided(Divided { same, segments, ..Default::default() }));
+        for (n, (tom, cat)) in [(false, true), (true, true), (true, true)].into_iter().enumerate() {
+            let words = goes.go(true).2;
+            assert_eq!((words.contains("<Tom>"), words.contains("orange fur"), words.contains("At eye level")), (tom, cat, n == 0), "go {n}: {words}");
+            goes.done(&outcome("film", 300 * (n as u32 + 1)), n as u32 + 1).unwrap();
+        }
+    }
+
     #[test]
     fn undivided_every_go_has_the_words_as_they_are() {
         let mut goes = asked(json!({"duration_s": 28.0, "prompt": "a fox runs"}), false).unwrap();

@@ -265,20 +265,23 @@ impl Goes {
 
     /// The words of the go in hand: what's the same in the whole shot, how the one before ended, and what happens in this one. Whoever
     /// isn't in it isn't described, or its model shows them all the same; whoever is only still there from the one before, it shows twice.
+    /// Where the camera stands is said once, at the beginning: a later go has the picture, and told of another it dissolves into that.
     fn told(&self) -> Option<String> {
         let divided = self.divided.as_ref()?;
         let (same, segment) = (&divided.same, divided.segments.get(self.made.len())?);
         let before = self.made.len().checked_sub(1).and_then(|last| divided.segments.get(last));
         let told = [segment.happens.as_str(), segment.ends.as_str()];
-        // The first is whom it's about, also where a segment only says "she".
-        let people: Vec<&String> = same.people.iter().enumerate().filter(|(n, who)| *n == 0 || speaks_of(&told, who)).map(|(_, who)| who).collect();
+        // Whom the first segment names first is whom it's about, also where a segment only says "she".
+        let opening = divided.segments.first().map_or("", |first| first.happens.as_str());
+        let about = same.people.iter().enumerate().filter_map(|(n, who)| Some((named_at(opening, who)?, n))).min().map_or(0, |(_, n)| n);
+        let people: Vec<&String> = same.people.iter().enumerate().filter(|(n, who)| *n == about || speaks_of(&told, who)).map(|(_, who)| who).collect();
         let of = |name: &str| match name {
             "on" => before.map_or(String::new(), |before| format!("{GOES_ON}{}", sentence(&before.ends))),
             "look" => sentence(&same.look),
             "people" => people.iter().map(|who| sentence(who)).collect(),
             "place" => sentence(&same.place),
             "light" => sentence(&same.light),
-            "camera" => sentence(&same.camera),
+            "camera" if before.is_none() => sentence(&same.camera),
             "sound" => sentence(&same.sound),
             "music" => sentence(&same.music),
             "happens" => sentence(&segment.happens),
@@ -430,7 +433,7 @@ pub fn heard(reference: &Value) -> bool {
 
 /// Whether `texts` name the one that `entry` of `Same::people` describes ("the baker: a stout man …", "<Amy>"). A word too many is better
 /// than somebody who changes their looks.
-fn speaks_of(texts: &[&str], entry: &str) -> bool {
+pub fn speaks_of(texts: &[&str], entry: &str) -> bool {
     const ARTICLES: [&str; 26] = [
         "the", "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem", "einen", "une", "les", "los", "las", "una", "uno", "unos", "unas", "gli", "uma",
         "het", "een", "and", "und",
@@ -441,6 +444,12 @@ fn speaks_of(texts: &[&str], entry: &str) -> bool {
     // As the word begins ("the watchmaker's"); within one where words aren't written apart.
     let has = |text: &str| telling.iter().any(|word| words(text).iter().any(|other| other.starts_with(word)) || !word.is_ascii() && text.contains(word.as_str()));
     telling.is_empty() || texts.iter().any(|text| has(&text.to_lowercase()))
+}
+
+/// Where in `text` the one that `entry` describes is named first, by its characters.
+fn named_at(text: &str, entry: &str) -> Option<usize> {
+    let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
+    ends.into_iter().find(|end| speaks_of(&[&text[..*end]], entry))
 }
 
 /// `text` as a sentence with a space after it; nothing of nothing.
