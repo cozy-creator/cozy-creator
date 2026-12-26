@@ -282,7 +282,7 @@ impl H3DitBlockSpec {
 
 /// Per-block KV cache execution mode for [`forward_h3_single_dit_block`].
 #[derive(Clone, Copy)]
-enum H3BlockKvMode<'g> {
+pub(crate) enum H3BlockKvMode<'g> {
     /// Standard full-sequence attention over `[0..s_r)`.
     None,
     /// Full-sequence attention returning post-RoPE `(K_U, V_U)` sliced at `[u_start..u_start+u_len)`.
@@ -382,7 +382,7 @@ fn forward_h3_swiglu_down<'g>(
 /// Shared single-block MiniMax-H3 DiT forward pass (`Ops<'g>`) used by both full-sequence
 /// [`forward_h3_dit_blocks`] and per-layer 3-tier [`strassen::KvCache`] denoising.
 #[allow(clippy::too_many_arguments)]
-fn forward_h3_single_dit_block<'g>(
+pub(crate) fn forward_h3_single_dit_block<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
@@ -711,7 +711,7 @@ pub fn forward_h3_dit_blocks<'g>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn project_h3_modality_velocity_f32<'g>(
+pub(crate) fn project_h3_modality_velocity_f32<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     hidden_rows: Value<'g>,
@@ -912,7 +912,7 @@ fn collect_target_output_spans(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pack_h3_ref2va_step_inputs<'g>(
+pub(crate) fn pack_h3_ref2va_step_inputs<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     pack_runs: &[H3PackRun],
