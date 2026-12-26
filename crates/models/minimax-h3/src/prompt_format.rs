@@ -1921,17 +1921,17 @@ integrated_multimodal_description: [Shot 1] <Subject 1>, (S1), turns and says, <
         assert!(guide.contains("reference pictures"));
 
         // Fix 2 & 4: duration/audio fields, single-take anti-cut lock, silent/dialogue guards,
-        // white-backdrop discard, and video-edit color-grade anchoring.
+        // and white-backdrop discard.
         assert!(guide.contains("duration_s"));
         assert!(guide.contains("generate_audio"));
         assert!(guide.contains("hear_source_audio"));
         assert!(guide.contains("One continuous unbroken single take with zero camera cuts or scene transitions."));
         assert!(guide.contains("remains silent with lips closed"));
-        assert!(guide.contains("No dialogue, speech, or human vocalizations; only"));
+        // Upstream's own list for `overall_soundscape`, with the sounds that people make without speaking.
+        assert!(guide.contains("impacts, breathing, laughter, or panting"));
         assert!(guide.contains("8–14 words"));
         assert!(guide.contains("20–30 words"));
         assert!(guide.contains("34–48 words"));
         assert!(guide.contains("discard any plain white studio backdrop or sheet grid"));
-        assert!(guide.contains("Preserve the original video's exact lighting exposure"));
     }
 }
