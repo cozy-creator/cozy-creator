@@ -230,18 +230,21 @@ export function FocusControlsRow({
   view,
   width,
   vm,
+  shots,
 }: {
   name: string
   view: NodeRecord
   width: number
   vm: CardViewModel
+  /** Its timeline is above: only a take that can be redone from a seam has a bar of its own. */
+  shots?: boolean
 }) {
   return (
     <>
-      {vm.plays && <Segments name={name} view={view} />}
+      {vm.plays && <Segments name={name} view={view} seamed={shots} />}
       {vm.showToolLine && <ToolLine name={name} view={view} width={width} />}
       {vm.showTakeDetails && <TakeDetails name={name} view={view} versionNumber={vm.inspectedVersion} />}
-      {vm.showShapeLine && <ShapeLine name={name} view={view} />}
+      {vm.showShapeLine && !shots && <ShapeLine name={name} view={view} />}
       {vm.refusedMessage && <div className="refused-line">{vm.refusedMessage}</div>}
     </>
   )

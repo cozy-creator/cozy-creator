@@ -79,8 +79,9 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
 
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked,
  *  and Redo from there. Only whole segments are redone, each continuing from the frames before it, so every later one goes again too.
- *  Segment 1 offers no redo: that's a new take. A take its tool said no seams of is one span. Above it, what the take went on from. */
-export function Segments({ name, view, inFrame = false }: { name: string; view: NodeRecord; inFrame?: boolean }) {
+ *  Segment 1 offers no redo: that's a new take. A take its tool said no seams of is one span, which `seamed` leaves out. Above it, what the
+ *  take went on from. */
+export function Segments({ name, view, inFrame = false, seamed = false }: { name: string; view: NodeRecord; inFrame?: boolean; seamed?: boolean }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const shown = shownOf(view)
@@ -114,6 +115,7 @@ export function Segments({ name, view, inFrame = false }: { name: string; view: 
   const own = of?.name === name
   const last = framesOf(shown, fps, length)
   const blocks = last ? segmentsOf(pickup && seams ? seams : [], last) : []
+  if (seamed && blocks.length < 2 && !of) return null
   const at = blocks.length ? Math.min(blocks.length - 1, segmentAt(frame, pickup && seams ? seams : [])) : 0
   const scale = last && room ? room / last : 0
   const scrub = (event: ReactPointerEvent<HTMLDivElement>) => {

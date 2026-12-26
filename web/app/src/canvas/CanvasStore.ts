@@ -850,7 +850,6 @@ export class CanvasStore {
         this.patchUiById(id, {
           here: undefined,
           hereWords: undefined,
-          timelineOpen: undefined,
           characterLook: undefined,
           characterDraft: undefined,
           characterPreview: undefined,
@@ -1606,7 +1605,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({
         ...cur,
         render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+        ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
       }))
       return created.draft
     }
@@ -1642,7 +1641,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
     }))
     return created.draft
   }
@@ -1660,7 +1659,6 @@ export class CanvasStore {
     if (!target) return
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     if (onDraft && curState.activeDraftId === draftId) {
-      if (rec.ui.timelineOpen) this.patchUiById(id, { timelineOpen: undefined })
       this.focusing = key
       return
     }
@@ -1678,7 +1676,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+      ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
     }))
   }
 
@@ -1708,7 +1706,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: true, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -1728,7 +1726,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
+            ui: { ...cur.ui, hereWords: undefined, viewed: undefined, continuing: undefined, continuingFps: undefined },
           }))
         } else {
           this.notify(key)
@@ -1754,7 +1752,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
-        timelineOpen: undefined,
         ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
       },
     }))
@@ -3220,7 +3217,6 @@ export class CanvasStore {
         ui: {
           ...cur.ui,
           hereWords: true,
-          timelineOpen: undefined,
           continuing: cut ? { take: `<${cur.localName}.${number}>`, out_frame: cut } : undefined,
           continuingFps: fps,
         },
@@ -3250,7 +3246,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
-        timelineOpen: undefined,
         continuing: { take: `<${mentionFrom(cur.localName, from, number)}>`, out_frame: end },
         continuingFps: fps,
       },
@@ -3298,7 +3293,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: words || undefined,
-        timelineOpen: undefined,
         viewed: undefined,
         ...(asset.fields?.character ? { characterDraft: false } : {}),
       },
@@ -4008,7 +4002,7 @@ export class CanvasStore {
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
-      ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
+      ...(backToDraft ? { hereWords: true } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)

@@ -34,7 +34,8 @@ import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { canHaveTakeDetails } from "./takeDetailsData"
 import { VideoEditor } from "./timeline/VideoEditor"
-import { videoView, VideoTimeline } from "./timeline/VideoTimeline"
+import { Shots } from "./timeline/Shots"
+import { type ShotsView, shotsView } from "./timeline/shotsView"
 
 /** A button on a card does its one thing, and a field takes the click: neither selects it. Only those: a click on the card's panels
  *  (its fields, its takes) goes on up, as a drawer open beside it closes on a click that began outside it (Paul's click-off rule). */
@@ -47,6 +48,8 @@ interface CardSurfaceRenderContext {
   readonly name: string
   readonly width: number
   readonly vm: CardViewModel
+  /** Its words are under its timeline then, not in its frame. */
+  readonly shots?: ShotsView["kind"]
   readonly renderInFrame: () => ReactNode
   readonly openDraft: () => void
   readonly toggleCrop: () => void
@@ -71,6 +74,7 @@ function renderMediaInFrame(
   ctx: CardSurfaceRenderContext,
   options: {
     readonly fitted?: boolean
+    readonly zooms?: boolean
     readonly full?: boolean
     readonly cropping?: boolean
     readonly under?: ReactNode
@@ -88,7 +92,7 @@ function renderMediaInFrame(
       aspect={vm.frameAspect}
       pixels={vm.framePixels}
       fitted={options.fitted ?? true}
-      zooms
+      zooms={options.zooms ?? true}
       full={options.full ?? false}
       cropping={options.cropping ?? false}
       under={options.under}
@@ -201,14 +205,15 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
   image_viewing: (_mode, ctx) => renderMediaInFrame(ctx),
   video_editing: (mode, ctx) =>
     renderMediaInFrame(ctx, {
+      zooms: ctx.shots !== "write",
       showLeadIn: mode.showLeadIn,
-      showCorner: ctx.vm.showCorner,
+      showCorner: ctx.vm.showCorner && ctx.shots !== "write",
       savedFramePill: ctx.vm.savedFramePill,
     }),
   video_playing: (mode, ctx) =>
     renderMediaInFrame(ctx, {
       full: mode.plays,
-      under: mode.plays ? <VideoTransport name={ctx.name} view={ctx.view} /> : undefined,
+      under: mode.plays || ctx.shots === "making" ? <VideoTransport name={ctx.name} view={ctx.view} /> : undefined,
     }),
   text_note: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
@@ -256,7 +261,6 @@ const CardBody = memo(function CardBody({
   const tools = useSignal(store.tools)
   useSignal(store.names)
   const [cropping, setCropping] = useState(false)
-  const [sourcePreviewFor, setSourcePreviewFor] = useState<string | null>(null)
   const { drafts: cardDrafts, activeDraftId } = useDraftTakes(name)
 
   // Its first text has taken the keys.
@@ -280,8 +284,6 @@ const CardBody = memo(function CardBody({
     inspectedTakeEligible,
   )
 
-  const timelineKey = `${name}:${showing ?? ""}:${shownSha ?? ""}:${view?.ui.timelineOpen ? 1 : 0}`
-
   useEffect(() => {
     if (showing !== undefined && unseen?.includes(showing)) store.markSeen(name, showing)
   }, [store, name, showing, unseen])
@@ -291,9 +293,6 @@ const CardBody = memo(function CardBody({
   useEffect(() => {
     setCropping(false)
   }, [name, showing, shownSha])
-  useEffect(() => {
-    setSourcePreviewFor(null)
-  }, [timelineKey])
 
   if (!view) return null
 
@@ -327,9 +326,7 @@ const CardBody = memo(function CardBody({
     hasRefs: focusRefs.length > 0,
   })
 
-  const inspectSource = sourcePreviewFor === timelineKey
-  const setInspectSource = (open: boolean) => setSourcePreviewFor(open ? timelineKey : null)
-  const timeline = videoView(view, vm.plays, inspectSource)
+  const shots = shotsView(view, tools, inspectedTake.data?.fields?.video_timeline)
 
   const applyEditFrame = (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => {
     const nextFields = buildApplyEditFramePatch({
@@ -369,8 +366,9 @@ const CardBody = memo(function CardBody({
     name,
     width,
     vm,
+    shots: shots?.kind,
     renderInFrame: () =>
-      vm.inFrameMode === "text_asset" ? (
+      shots?.kind === "write" ? null : vm.inFrameMode === "text_asset" ? (
         <TextAsset name={name} view={view} />
       ) : vm.inFrameMode === "in_frame" ? (
         <InFrame key={activeDraftId ?? "live"} name={name} view={view} />
@@ -399,7 +397,7 @@ const CardBody = memo(function CardBody({
 
   return (
     <div
-      className={timeline ? vm.cardClassName + " planning" : vm.cardClassName}
+      className={shots ? `${vm.cardClassName} has-shots` : vm.cardClassName}
       data-asset={view.localName}
       data-kind={vm.kind}
       data-attached={view.ui.attachedTo ? "true" : undefined}
@@ -407,7 +405,7 @@ const CardBody = memo(function CardBody({
       onClick={buttonsOnly}
     >
       <FocusReferences refs={focusRefs} />
-      {!timeline && vm.showFocusActions && (
+      {!shots && vm.showFocusActions && (
         <FocusActions
           view={view}
           name={name}
@@ -419,15 +417,12 @@ const CardBody = memo(function CardBody({
           actionsSlot={actionsSlot}
         />
       )}
-      {(!timeline || timeline.invalid || timeline.direct) && renderCardSurface(vm.surface, surfaceCtx)}
-      {timeline ? (
-        <VideoTimeline view={view} mode={timeline} onInspectSource={setInspectSource} />
-      ) : (
-        <FocusControlsRow name={name} view={view} width={width} vm={vm} />
-      )}
+      {renderCardSurface(vm.surface, surfaceCtx)}
+      {shots && <Shots name={name} view={view} shots={shots} slot={actionsSlot} />}
+      {shots?.kind !== "write" && <FocusControlsRow name={name} view={view} width={width} vm={vm} shots={Boolean(shots)} />}
       {vm.showTakesRail && <TakesRail view={view} name={name} width={width} />}
-      {timeline ? (
-        <div className="plan-status-area canvas-control">
+      {shots ? (
+        <div className="shots-status canvas-control">
           <SlowNotice name={name} view={view} />
           <Status view={view} name={name} />
         </div>

@@ -60,7 +60,8 @@ export function validPlan(input: unknown): input is VideoPlan {
   let end = 0
   for (const span of [...p.generate].sort((a, b) => a?.start - b?.start)) {
     if (!span || !frame(span.start) || span.start < end || !frame(span.end) || span.end <= span.start || span.end > p.frames
-      || typeof span.id !== "string" || !span.id.trim() || ids.has(span.id) || typeof span.prompt !== "string" || typeof span.cut !== "boolean") return false
+      || typeof span.id !== "string" || !span.id.trim() || ids.has(span.id) || typeof span.prompt !== "string" || typeof span.cut !== "boolean"
+      || (span.segments != null && !(Array.isArray(span.segments) && span.segments.every(part => part && frame(part.start) && frame(part.end) && part.start < part.end && typeof part.prompt === "string")))) return false
     ids.add(span.id)
     end = span.end
   }
@@ -94,23 +95,4 @@ export function initialPlan(take: SourceTake | undefined, seconds: number): Vide
   const frames = sourceFrames(take, seconds)
   const source = file ? { at: 0, in: 0, out: frames, sha256: digestOf(file), take_id: take?.takeId } : undefined
   return { version: 1, fps, frames, source, generate: [] }
-}
-
-export function spanAt(plan: VideoPlan, frame: number): GenerationSpan | undefined {
-  return plan.generate.find((s) => s.start <= frame && frame < s.end)
-}
-
-/** A cut or beat splits only Generate. In a gap the new span stops at the next edit. */
-export function splitAt(plan: VideoPlan, cursor: number, cut: boolean): { plan: VideoPlan; selected: string } {
-  const old = spanAt(plan, cursor)
-  if (old?.start === cursor) {
-    const generate = plan.generate.map((span) => span === old ? { ...span, cut } : span)
-    return { plan: { ...plan, generate }, selected: old.id }
-  }
-  const next = plan.generate.find((span) => span.start > cursor)
-  const id = crypto.randomUUID()
-  const added = { id, start: cursor, end: old?.end ?? next?.start ?? plan.frames, cut, prompt: "" }
-  const generate = plan.generate.map((span) => span === old ? { ...span, end: cursor } : span)
-  generate.splice(next ? plan.generate.indexOf(next) : generate.length, 0, added)
-  return { plan: { ...plan, generate }, selected: id }
 }

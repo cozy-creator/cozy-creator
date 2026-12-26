@@ -193,8 +193,6 @@ export interface NodeUiState {
   readonly characterPreview?: string
   readonly characterSheet?: "body" | "face"
   readonly seek?: { readonly at: number; readonly ask: number }
-  /** The expanded timeline is a local view of this node, never an authored edit. */
-  readonly timelineOpen?: boolean
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number

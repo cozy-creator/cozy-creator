@@ -92,7 +92,6 @@ function makeImageNode(hereWords) {
       editing: false,
       more: false,
       continuing: false,
-      timelineOpen: false,
       slowOpen: false,
       refused: "",
       queued: false,

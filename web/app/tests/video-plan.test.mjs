@@ -44,7 +44,7 @@ registerHooks({
   },
 })
 
-const { digestOf, initialPlan, rateOf, sourceFrames, spanAt, splitAt, validPlan } = await import(
+const { digestOf, initialPlan, rateOf, sourceFrames, validPlan } = await import(
   "../src/canvas/timeline/videoPlan.ts"
 )
 
@@ -68,7 +68,7 @@ function makeTake(overrides = {}) {
   }
 }
 
-describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
+describe("videoPlan: sourceFrames, initialPlan and validPlan", () => {
   it("prefers exact container frame count over rounded duration_ms", () => {
     assert.equal(sourceFrames(makeTake({ frames: 122, duration_ms: 5083, fps: 24 })), 122)
     assert.equal(sourceFrames(makeTake({ frames: undefined, duration_ms: 5083, fps: 24 })), 122)
@@ -107,20 +107,10 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
     )
   })
 
-  it("splits gaps up to the next span and toggles cut mode when splitting at a span start", () => {
-    const base = initialPlan(makeTake({ frames: 240 }), 10)
-    const first = splitAt(base, 120, true)
-    assert.equal(first.plan.generate.length, 1)
-    assert.deepEqual([first.plan.generate[0].start, first.plan.generate[0].end], [120, 240])
-
-    const earlier = splitAt(first.plan, 24, true)
-    assert.equal(earlier.plan.generate.length, 2)
-    assert.deepEqual([earlier.plan.generate[0].start, earlier.plan.generate[0].end], [24, 120])
-
-    const toggled = splitAt(earlier.plan, 24, false)
-    assert.equal(toggled.plan.generate.length, 2)
-    assert.equal(toggled.plan.generate[0].cut, false)
-    assert.equal(spanAt(toggled.plan, 24)?.id, toggled.selected)
-    assert.equal(spanAt(toggled.plan, 10), undefined)
+  it("takes a shot's parts, and refuses ones that aren't", () => {
+    const plan = (segments) => ({ version: 1, fps: { num: 24, den: 1 }, frames: 480, generate: [{ id: "a", start: 0, end: 480, cut: true, prompt: "a fox", segments }] })
+    assert.equal(validPlan(plan([{ start: 0, end: 240, prompt: "It walks." }, { start: 240, end: 480, prompt: "It stops." }])), true)
+    assert.equal(validPlan(plan([{ start: 0, end: 240 }])), false)
+    assert.equal(validPlan(plan("two")), false)
   })
 })
