@@ -8843,7 +8843,7 @@ mod step_sync_tests {
     #[test]
     fn room_is_made_once_and_only_where_all_of_it_fits() {
         let resolver = MemoryWeightResolver::new();
-        // On a card of 1 GiB.
+        // On a card of 8 GiB.
         let ask = |free: u64, wanted: u64| {
             let mut asked = Vec::new();
             let mut session = test_session();
@@ -8856,12 +8856,12 @@ mod step_sync_tests {
             drop(host);
             (room.unwrap(), asked)
         };
-        let (free, asked) = ask(1 << 30, 512 << 20);
+        let (free, asked) = ask(8 << 30, 512 << 20);
         assert!(free.on_card > 512 << 20 && free.now == free.on_card && asked.is_empty(), "{free:?}, {asked:?}");
         let (full, asked) = ask(100 << 20, 512 << 20);
         assert_eq!((full.on_card, full.in_ram), (free.on_card, free.in_ram), "what is free now doesn't count");
         assert!(full.now < 100 << 20 && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{full:?}, {asked:?}");
-        assert_eq!(ask(100 << 20, 1 << 30), (full, vec![]), "nothing leaves for what the card can't have");
+        assert_eq!(ask(100 << 20, 8 << 30), (full, vec![]), "nothing leaves for what the card can't have");
     }
 
     #[test]
