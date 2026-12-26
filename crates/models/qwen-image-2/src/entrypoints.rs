@@ -67,6 +67,9 @@ const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
 
 const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
+/// The most the picture to edit goes in at beside other references. At 1 MP small faces come out as other people; the
+/// canvas's own size shows nothing more and doubles the time at 4 MP.
+const QWEN2_EDITED_BESIDE_REFERENCES_MEGAPIXELS: f64 = 2.0;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
@@ -1298,7 +1301,13 @@ fn resolve_ref_dims(
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
     if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
-        // The picture to edit gets the canvas's area, however many references come with it.
+        let beside = ref_count > 1 && !upscale && !allow_outpaint_padding;
+        let limit = QWEN2_EDITED_BESIDE_REFERENCES_MEGAPIXELS;
+        let (canvas_w, canvas_h) = if beside && f64::from(canvas_w) * f64::from(canvas_h) > limit * strassen_media::BINARY_MEGAPIXEL {
+            QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", canvas_w, canvas_h, limit)?
+        } else {
+            (canvas_w, canvas_h)
+        };
         if let Some(ef) = edit_frame
             && !upscale
             && !allow_outpaint_padding
@@ -2861,8 +2870,12 @@ mod tests {
         (0.95..=1.05).contains(&share)
     }
 
+    fn up_to_two_megapixels(w: u32, h: u32) -> (u32, u32) {
+        if w * h > 2 << 20 { (2048, 1024) } else { (w, h) }
+    }
+
     #[test]
-    fn the_edited_picture_keeps_the_canvas_area_beside_references() {
+    fn the_edited_picture_has_the_canvas_area_up_to_two_megapixels_beside_references() {
         let crop = EditFrame::rect(0.0, 0.25, 1.0, 0.5);
         let outpaint = EditFrame::rect(-0.3, 0.0, 1.6, 1.0);
         for canvas in [(1024, 1024), (1664, 1248), (2048, 2048)] {
@@ -2870,11 +2883,14 @@ mod tests {
                 let dims = |idx, (w, h): (u32, u32), frame| {
                     resolve_ref_dims(false, true, frame, false, references, idx, w, h, canvas.0, canvas.1).unwrap()
                 };
-                assert_eq!(dims(0, canvas, None), canvas);
+                let area = if references > 1 { up_to_two_megapixels(canvas.0, canvas.1) } else { canvas };
                 for frame in [None, Some(crop), Some(outpaint)] {
                     let got = dims(0, (1000, 1600), frame);
-                    assert!(has_the_area_of(got, canvas), "{references} references, {frame:?}: {got:?} on {canvas:?}");
+                    assert!(has_the_area_of(got, area), "{references} references, {frame:?}: {got:?} on {canvas:?}");
                 }
+                let same_shape = dims(0, canvas, None);
+                assert!(has_the_area_of(same_shape, area));
+                assert!(references > 1 || same_shape == canvas);
                 for idx in 1..references {
                     assert!(has_the_area_of(dims(idx, (3000, 2000), None), (1024, 1024)));
                 }
@@ -2963,7 +2979,7 @@ mod tests {
             ref0.prep_width,
             ref0.prep_height
         );
-        assert!(has_the_area_of((ref0.prep_width, ref0.prep_height), (layout_4.width, layout_4.height)));
+        assert!(has_the_area_of((ref0.prep_width, ref0.prep_height), up_to_two_megapixels(layout_4.width, layout_4.height)));
         let interior_4 = layout_4.has_edit_target
             && is_pure_outpaint(
                 layout_4.edit_frame,
@@ -3154,7 +3170,7 @@ mod tests {
         );
         assert!(has_the_area_of(
             (ref0_crop.prep_width, ref0_crop.prep_height),
-            (layout_crop.width, layout_crop.height),
+            up_to_two_megapixels(layout_crop.width, layout_crop.height),
         ));
     }
 }
