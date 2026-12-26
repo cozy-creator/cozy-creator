@@ -533,6 +533,8 @@ mod streaming_policy_tests {
             by_segment: Default::default(),
             growing: Default::default(),
             outputs: Vec::new(),
+            leaving: Default::default(),
+            beside: 0,
             states: Vec::new(),
             nodes: Vec::new(),
             blocks,
