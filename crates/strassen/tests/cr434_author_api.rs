@@ -29,6 +29,7 @@ use std::thread::Thread;
 // or DispatchToken!).
 mod sample_pkg {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     pub const VIDEO_LATENT_SPACE: TensorSpace =

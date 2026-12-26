@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use serde_json::{Map, Value as Json};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 use strassen_model::native_llm::GGUF_VALUES;
 

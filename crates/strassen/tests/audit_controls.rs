@@ -30,6 +30,7 @@ use strassen::exec::adapter_cache::bake_int8_convrot_weight_bytes;
 use strassen::exec::executor::ExecError;
 use strassen::exec::graph::WeightEncoding;
 use strassen::exec::planner::HardwareBudget;
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::{Engine, SmArch};

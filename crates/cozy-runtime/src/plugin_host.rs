@@ -2091,9 +2091,9 @@ impl PluginHost {
                         strassen_model::Heard::Sign => return progress_sink.on_sign(),
                     };
                     let (part_kind, chunk) = match &delta.part {
-                        strassen::prelude::Part::Text(s) => ("text", s.as_str()),
-                        strassen::prelude::Part::Thinking(s) => ("thinking", s.as_str()),
-                        strassen::prelude::Part::ToolCall { .. } => return,
+                        strassen::llm::prelude::Part::Text(s) => ("text", s.as_str()),
+                        strassen::llm::prelude::Part::Thinking(s) => ("thinking", s.as_str()),
+                        strassen::llm::prelude::Part::ToolCall { .. } => return,
                     };
                     if chunk.is_empty() {
                         return;

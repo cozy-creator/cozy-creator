@@ -27,6 +27,7 @@ use std::thread::Thread;
 
 mod consumer_qwen_image_edit {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]
@@ -213,6 +214,7 @@ mod consumer_qwen_image_edit {
 
 mod consumer_klein_base {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]
@@ -670,6 +672,7 @@ mod consumer_workflow_only {
 
 mod consumer_routed_stateful {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]

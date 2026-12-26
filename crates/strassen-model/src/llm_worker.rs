@@ -37,7 +37,7 @@ use strassen::author::{
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::signs::LOOK_EVERY;
 use strassen::exec::{BakedWeightCache, compute_lora_set_digest};
-use strassen::prelude::TextDelta;
+use strassen::llm::prelude::TextDelta;
 use strassen::tokenizer::Tokenizer;
 
 use crate::entrypoint_pkg::{
@@ -1461,9 +1461,10 @@ mod tests {
 
     #[test]
     fn worker_llm_host_isolates_text_deltas_stream_items_and_authority_scoped_prefix_cache() {
-        use strassen::prelude::{
-            Attn, Cache, Causal, GenerateOptions, Kv, Lm, LmOut, Ops, Pos, Stream, Tokens, Toks,
+        use strassen::llm::prelude::{
+            Cache, GenerateOptions, Kv, Lm, LmOut, Pos, Stream, Toks,
         };
+        use strassen::prelude::{Attn, Causal, Ops, Tokens};
 
         fn tiny_stream_lm<'g>(
             o: &Ops<'g>,

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 /// Qwen3.8 states the reasoning effort in the system turn (its `chat_template.jinja`, verbatim).
