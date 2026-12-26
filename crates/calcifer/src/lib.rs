@@ -1703,7 +1703,9 @@ impl Calcifer {
             return false;
         }
         let kept_there = |input: &v1::InputFile| !row.inputs.iter().any(|(digest, _)| digest.to_string() == input.digest);
-        if row.spec.inputs.iter().any(kept_there) {
+        // Between two goes of one run, what the last one made comes here from the machine that made it first (`write_go`).
+        let owed = || self.with_run_store(id.as_str(), |store| store.outputs_to_export(id.as_str())).is_ok_and(|owed| !owed.is_empty());
+        if row.spec.inputs.iter().any(kept_there) || owed() {
             return false;
         }
         if row.state == State::Queued {
