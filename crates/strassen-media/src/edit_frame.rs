@@ -459,7 +459,8 @@ pub enum OutpaintFill {
 }
 
 /// Trial (cr-629): the seed's millions say what fills the added sides and whether the lock is on, the rest is the seed.
-/// 0 today's stretched edge; 1 the source alone as the reference; 2 white; 3 grey; 4 green; 5 green and 6 grey without the lock.
+/// 0 today's stretched edge; 1 the source alone as the reference; 2 white; 3 grey; 4 green; 5 green and 6 grey without the lock;
+/// 7 the source alone, at its place on the canvas.
 pub fn trial(seed: u64) -> (u64, OutpaintFill, u64) {
     let arm = seed / 1_000_000 % 10;
     let fill = match arm { 2 => OutpaintFill::White, 3 | 6 => OutpaintFill::NeutralGray, 4 | 5 => OutpaintFill::Green, _ => OutpaintFill::EdgeSmear };

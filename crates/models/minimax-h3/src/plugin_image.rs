@@ -353,7 +353,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
         let (arm, fill, trial_seed) = strassen_media::edit_frame::trial(effective_seed);
-        let source = (arm == 1 && interior_preserve).then(|| ref_decoded.first().cloned()).flatten();
+        let source = ((arm == 1 || arm == 7) && interior_preserve).then(|| ref_decoded.first().cloned()).flatten();
         let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
             let (mask, overlap) = apply_h3_edit_frame(
@@ -444,7 +444,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         // 3. Deterministic RNG draws & reference VAE encoding via `H3VaeEncoder`.
         req.check_cancelled()?;
         let mut rng = DeterministicNormalRng::new(trial_seed);
-        let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
+        let mut draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
             .map_err(|e| invalid_op("draw_h3_image_rng", e))?;
 
         let (mut ref_latents_owned, mut ref_even_grids) = (Vec::with_capacity(ref_vae_resized.len()), Vec::with_capacity(ref_vae_resized.len()));
@@ -466,7 +466,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
-        let mut placed = None;
+        let (mut placed, mut draws_first) = (None, None);
         if let Some((w, h, rgb)) = &padded {
             let grid = reference_latent_grid(*w, *h).map_err(|e| invalid_op("reference_latent_grid", e))?;
             let draws = draw_h3_image_rng(&mut DeterministicNormalRng::new(trial_seed + 1), &[grid], target_lat_h, target_lat_w)
@@ -477,7 +477,20 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             )
             .await
             .map_err(|e| e.into_author_error("h3_image_ref_encode"))?;
+            if arm == 7 && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect {
+                let part = |vals: &[f32]| -> Vec<f32> {
+                    let (h, w) = (lh as usize, lw as usize);
+                    let [x, y, pw, ph] = [ox, oy, ow, oh].map(|n| n as usize * 2);
+                    (0..vals.len() / (h * w)).flat_map(|c| (0..ph).flat_map(move |r| vals[c * h * w + (y + r) * w + x..][..pw].to_vec())).collect()
+                };
+                ref_latents_owned[0] = (oh * 2, ow * 2, part(&vals));
+                ref_even_grids[0] = (oh * 2, ow * 2);
+                draws_first = Some((oh * 2, ow * 2, part(&draws.reference_noise[0].2)));
+            }
             placed = Some((lh, lw, vals));
+        }
+        if let Some(first) = draws_first {
+            draws.reference_noise[0] = first;
         }
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
@@ -535,7 +548,19 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         .collect();
     let adaln_source = resolve_adaln_source(req, &cfg.dit, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
 
-    let packed_layout = build_h3_image_packed_layout(&token_tags, &ref_even_grids, target_lat_h, target_lat_w)
+    let mut specs: Vec<(u32, u32, Option<(u32, u32)>)> = ref_even_grids.iter().map(|&(h, w)| (h, w, None)).collect();
+    if strassen_media::edit_frame::trial(effective_seed).0 == 7
+        && let (Some(first), Some(spec), Some(ef)) = (layout.references.first(), specs.first_mut(), norm.edit_frame)
+    {
+        let src = vec![0u8; (first.src_width * first.src_height * 3) as usize];
+        if let Ok(p) = prepare_edit_frame(&src, first.src_width, first.src_height, &ef, target_width, target_height)
+            && let Some((x, y, w, h)) = strassen_media::overlap_patches(p.overlap_rect, vae_grid)
+            && (spec.0, spec.1) == (h * 2, w * 2)
+        {
+            spec.2 = Some((y, x));
+        }
+    }
+    let packed_layout = crate::image_h3::build_h3_image_packed_layout_with_offsets(&token_tags, &specs, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("build_h3_image_packed_layout", e))?;
     if packed_layout.reference_rows != ref_row_count {
         return Err(AuthorError::InvalidShape {

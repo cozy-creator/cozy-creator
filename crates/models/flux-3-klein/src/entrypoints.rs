@@ -60,7 +60,7 @@ pub use crate::layout::prepared_reference_dims;
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
     flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_text,
-    flux3_rope_tables, timestep_sinusoidal_host_tensor,
+    flux3_rope_tables_with_offsets, timestep_sinusoidal_host_tensor,
 };
 
 pub type KleinResolvedLayout = ImageDitResolvedLayout;
@@ -134,6 +134,26 @@ fn klein_standard_ref_rgba(
         (rgba.to_vec(), src_w, src_h)
     };
     Ok((buf, None, w, h))
+}
+
+/// Trial (cr-629), way 7: the first reference has its place on the canvas.
+fn trial_rope(
+    layout: &KleinResolvedLayout, patch_px: u32, rows: u32, cols: u32, txt: usize, grids: &[(u32, u32)], cfg: &Flux3KleinConfig,
+) -> strassen::prelude::Result<strassen::prelude::NdRopeTables> {
+    let mut specs: Vec<_> = grids.iter().map(|&(r, c)| (r, c, 0, 0)).collect();
+    if strassen_media::edit_frame::trial(layout.seed).0 == 7
+        && let (Some(first), Some(spec)) = (layout.references.first(), specs.first_mut())
+        && let Ok(Some(ef)) = layout.edit_frame_parsed("trial")
+    {
+        let src = vec![0u8; (first.src_width * first.src_height * 3) as usize];
+        if let Ok(p) = strassen_media::prepare_edit_frame(&src, first.src_width, first.src_height, &ef, layout.width, layout.height)
+            && let Some((x, y, w, h)) = strassen_media::overlap_patches(p.overlap_rect, patch_px)
+            && (spec.0, spec.1) == (h, w)
+        {
+            (spec.2, spec.3) = (y, x);
+        }
+    }
+    flux3_rope_tables_with_offsets(rows, cols, txt, &specs, cfg)
 }
 
 /// Canonical Qwen3-VL-4B chat prompt framing for FLUX.3 Klein.
@@ -475,6 +495,20 @@ async fn run_klein_entrypoint<'r>(
             }
             ref_grids = clean.grids;
         }
+        if arm == 7
+            && let Some((ox, oy, ow, oh)) = prep_refs.overlap_tok_rect
+            && let Some((ref t, rr, rc)) = primary_ref_latent
+        {
+            let ch = cfg.in_channels;
+            let [rr, rc, ox, oy, ow, oh] = [rr, rc, ox, oy, ow, oh].map(|n| n as usize);
+            ref_tensors[0] = req
+                .compute(t, |ops, x| {
+                    let x = ops.slice(ops.reshape(x, [rr, rc, ch])?, 0, oy, oh)?;
+                    ops.reshape(ops.slice(x, 1, ox, ow)?, [oh * ow, ch])
+                })
+                .await?;
+            ref_grids[0] = (oh as u32, ow as u32);
+        }
 
         let mut start_latent: Option<Tensor<'r>> = None;
         if let Some(ref init_id) = layout.init_artifact_id
@@ -575,11 +609,11 @@ async fn run_klein_entrypoint<'r>(
     let total_ref_tokens: usize = ref_grids.iter().map(|&(r, c)| (r as usize) * (c as usize)).sum();
 
     // 4. 4D interleaved RoPE tables + zero timestep embedding (deterministic CPU rebuild < 1 ms).
-    let rope_pos = flux3_rope_tables(rows, cols, pos_seq, &ref_grids, &cfg)?;
+    let rope_pos = trial_rope(layout, patch_px, rows, cols, pos_seq, &ref_grids, &cfg)?;
     let (cos_pos, sin_pos) = import_rope_pair(req, &rope_pos, DType::F32).await?;
     let neg_rope = match neg_pair.as_ref() {
         Some((_, n_seq)) if *n_seq != pos_seq => {
-            let rope_neg = flux3_rope_tables(rows, cols, *n_seq, &ref_grids, &cfg)?;
+            let rope_neg = trial_rope(layout, patch_px, rows, cols, *n_seq, &ref_grids, &cfg)?;
             Some(import_rope_pair(req, &rope_neg, DType::F32).await?)
         }
         Some(_) => Some((cos_pos.clone(), sin_pos.clone())),
@@ -1091,7 +1125,7 @@ mod tests {
         assert_eq!(padded_text_token_len(4096), 4096);
 
         let cfg = Flux3KleinConfig::distilled();
-        let rope = flux3_rope_tables(4, 4, 80, &[(2, 2)], &cfg).unwrap();
+        let rope = crate::model::flux3_rope_tables(4, 4, 80, &[(2, 2)], &cfg).unwrap();
         assert_eq!(rope.cos_host_tensor(DType::F32).unwrap().shape(), &[16 + 80 + 4, 64]);
 
         let dist_manifest =
