@@ -600,12 +600,24 @@ pub fn find_shot_cut_near(
 /// Decode an uncompressed RIFF/WAVE PCM16 (`format=1, 16-bit`) or IEEE float32 (`format=3, 32-bit`)
 /// mono or stereo WAV byte buffer into planar `(left, right)` `f32` channels in `[-1.0, 1.0]`.
 pub fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+    try_decode_wav_stereo_f32_at_rate(bytes, None, None)
+}
+
+/// Sample-rate-checked and optionally length-capped variant of [`try_decode_wav_stereo_f32`].
+/// Returns `None` if `expected_sample_rate` is `Some(sr)` and the WAV header's sample rate does
+/// not match `sr`, allowing callers to fall back to resampling decode cleanly.
+pub fn try_decode_wav_stereo_f32_at_rate(
+    bytes: &[u8],
+    expected_sample_rate: Option<u32>,
+    max_samples: Option<usize>,
+) -> Option<(Vec<f32>, Vec<f32>)> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
     }
     let mut pos = 12usize;
     let mut audio_fmt = 0u16;
     let mut channels = 0u16;
+    let mut sample_rate = 0u32;
     let mut bits_per_sample = 0u16;
     let mut pcm_data: Option<&[u8]> = None;
     while pos + 8 <= bytes.len() {
@@ -619,6 +631,8 @@ pub fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
         if id == b"fmt " && size >= 16 {
             audio_fmt = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().ok()?);
             channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().ok()?);
+            sample_rate =
+                u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().ok()?);
             bits_per_sample =
                 u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().ok()?);
         } else if id == b"data" {
@@ -630,12 +644,16 @@ pub fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
     if channels == 0 || channels > 2 {
         return None;
     }
+    if expected_sample_rate.is_some_and(|want| sample_rate != want) {
+        return None;
+    }
+    let cap = max_samples.unwrap_or(usize::MAX);
     let mut left = Vec::new();
     let mut right = Vec::new();
     match (audio_fmt, bits_per_sample) {
         (1, 16) => {
             let frame_bytes = (channels as usize) * 2;
-            for frame in data.chunks_exact(frame_bytes) {
+            for frame in data.chunks_exact(frame_bytes).take(cap) {
                 let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
                 let r = if channels == 2 {
                     i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
@@ -649,7 +667,7 @@ pub fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
         }
         (3, 32) => {
             let frame_bytes = (channels as usize) * 4;
-            for frame in data.chunks_exact(frame_bytes) {
+            for frame in data.chunks_exact(frame_bytes).take(cap) {
                 let l = f32::from_le_bytes(frame[0..4].try_into().ok()?);
                 let r = if channels == 2 {
                     f32::from_le_bytes(frame[4..8].try_into().ok()?)
@@ -1646,8 +1664,111 @@ impl Mp4StreamWriter {
     }
 }
 
+/// Probed audio stream summary for a video container or standalone audio file (WAV/MP3/FLAC/M4A/OGG).
+#[cfg(feature = "ffmpeg")]
+struct AudioSourceProbe {
+    has_audio: bool,
+    duration_secs: Option<f64>,
+    picture_from_s: f64,
+    audio_channels: Option<u16>,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl AudioSourceProbe {
+    /// The filter that makes the sound stereo. FFmpeg's own way plays a mono track 3 dB quieter.
+    fn to_stereo(&self) -> &'static str {
+        if self.audio_channels == Some(1) {
+            "pan=stereo|c0=c0|c1=c0"
+        } else {
+            "aformat=channel_layouts=stereo"
+        }
+    }
+}
+
+/// Probe an audio-bearing media file (video container or standalone audio file like WAV/MP3/FLAC/M4A/OGG)
+/// for audio presence, duration, video-start offset (ignoring embedded album art), and channel count.
+#[cfg(feature = "ffmpeg")]
+fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
+    validate_local_path_no_nul(path)?;
+    reject_if_symlink(path)?;
+    let file_arg = ffmpeg_file_arg(path)?;
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "--",
+        ])
+        .arg(&file_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| MediaError::Runtime(format!("failed to invoke ffprobe: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(MediaError::Runtime(format!(
+            "ffprobe failed on {} ({}): {}",
+            path.display(),
+            out.status,
+            stderr.trim()
+        )));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let streams = json["streams"]
+        .as_array()
+        .ok_or_else(|| MediaError::Runtime("ffprobe output missing streams array".into()))?;
+    let Some(audio) = streams
+        .iter()
+        .find(|s| s["codec_type"].as_str() == Some("audio"))
+    else {
+        return Ok(AudioSourceProbe {
+            has_audio: false,
+            duration_secs: None,
+            picture_from_s: 0.0,
+            audio_channels: None,
+        });
+    };
+    let video = streams.iter().find(|s| {
+        s["codec_type"].as_str() == Some("video")
+            && s["disposition"]["attached_pic"].as_i64() != Some(1)
+    });
+    let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
+    let picture_from_s = video
+        .and_then(starts)
+        .zip(starts(&json["format"]))
+        .map_or(0.0, |(picture, file)| (picture - file).max(0.0));
+    let duration_secs = audio["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| {
+            video.and_then(|v| v["duration"].as_str().and_then(|s| s.parse::<f64>().ok()))
+        })
+        .or_else(|| {
+            json["format"]["duration"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+        });
+    let audio_channels = audio["channels"]
+        .as_u64()
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| c > 0);
+    Ok(AudioSourceProbe {
+        has_audio: true,
+        duration_secs,
+        picture_from_s,
+        audio_channels,
+    })
+}
+
 /// Mux a video-only MP4 (`video_mp4_path`, stream-copied via `-c:v copy`) with the original audio
-/// track of `source_media_path` trimmed to `[start_s, start_s + duration_s)`.
+/// track of `source_media_path` (either a video container or a standalone audio file such as
+/// WAV/MP3/FLAC/M4A) trimmed to `[start_s, start_s + duration_s)`.
 ///
 /// Returns `Ok(false)` without creating `output_path` when `source_media_path` has no audio
 /// stream (silent source stays video-only) or `start_s` starts at/past the source duration.
@@ -1680,19 +1801,24 @@ pub fn mux_video_with_source_audio(
         )));
     }
 
-    let probe = Mp4Reader::probe(source_media_path)?;
-    if !probe.has_audio {
+    let AudioSourceProbe {
+        has_audio,
+        duration_secs: source_duration_secs,
+        picture_from_s,
+        ..
+    } = probe_audio_source(source_media_path)?;
+    if !has_audio {
         return Ok(false);
     }
     let clean_start = if start_s.is_finite() && start_s > 0.0 { start_s } else { 0.0 };
-    if probe.duration_secs.is_some_and(|d| d.is_finite() && clean_start >= d) {
+    if source_duration_secs.is_some_and(|d| d.is_finite() && clean_start >= d) {
         return Ok(false);
     }
 
     let vid_in_args = ffmpeg_input_args(video_mp4_path, false, true)?;
     let src_in_args = ffmpeg_input_args(source_media_path, false, true)?;
     let out_arg = ffmpeg_file_arg(output_path)?;
-    let seek_s = clean_start + probe.picture_from_s.max(0.0);
+    let seek_s = clean_start + picture_from_s.max(0.0);
 
     let mut audio_filters: Vec<String> = Vec::with_capacity(3);
     audio_filters.push("asetpts=PTS-STARTPTS".to_owned());
@@ -2414,7 +2540,7 @@ impl Mp4Reader {
                 "read_audio_stereo_f32 sample_rate must be positive".into(),
             ));
         }
-        let probe = Self::probe(path)?;
+        let probe = probe_audio_source(path)?;
         if !probe.has_audio {
             return Ok(DecodedAudioStereoF32 {
                 sample_rate,
@@ -2754,6 +2880,8 @@ mod tests {
         assert_eq!(wl.len(), 1);
         assert!((wl[0] - 0.5).abs() < 1e-4);
         assert!((wr[0] + 0.5).abs() < 1e-4);
+        assert!(try_decode_wav_stereo_f32_at_rate(&wav, Some(32000), Some(1)).is_some());
+        assert!(try_decode_wav_stereo_f32_at_rate(&wav, Some(48000), None).is_none());
     }
 
     #[cfg(feature = "ffmpeg")]
@@ -2927,5 +3055,57 @@ mod tests {
         assert!(sampled.iter().all(|f| f.width <= 32 && f.height <= 32) && ts.windows(2).all(|p| p[1] > p[0]));
         let cancelled = AtomicBool::new(true);
         assert!(Mp4Reader::sample_video_frames_rgb8(&orbit_path, Some(4.0), Some(2), Some(4), Some(32), None, Some(&cancelled)).is_err());
+
+        // 6. `mux_video_with_source_audio` works on standalone audio files (e.g. `<Audio 1>` WAV)
+        //    and returns Ok(false) on silent video sources without creating output.
+        let wav_path = dir.path().join("tone.wav");
+        let n_samples = 16_000usize;
+        let mut wav_bytes = Vec::with_capacity(44 + n_samples * 4);
+        let data_len = (n_samples * 4) as u32;
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&32_000u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&(32_000u32 * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_len.to_le_bytes());
+        for _ in 0..n_samples {
+            wav_bytes.extend_from_slice(&4000i16.to_le_bytes());
+            wav_bytes.extend_from_slice(&(-4000i16).to_le_bytes());
+        }
+        fs::write(&wav_path, &wav_bytes).unwrap();
+        let muxed_wav = dir.path().join("orbit_with_wav.mp4");
+        assert!(
+            mux_video_with_source_audio(
+                &orbit_path,
+                &wav_path,
+                &muxed_wav,
+                0.0,
+                0.5,
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        );
+        assert!(Mp4Reader::probe(&muxed_wav).unwrap().has_audio);
+        let silent_out = dir.path().join("still_silent.mp4");
+        assert!(
+            !mux_video_with_source_audio(
+                &orbit_path,
+                &orbit_path,
+                &silent_out,
+                0.0,
+                0.5,
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        );
+        assert!(!silent_out.exists());
     }
 }

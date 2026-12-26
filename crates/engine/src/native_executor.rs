@@ -132,6 +132,13 @@ impl NativeExecutor {
         matches!(self, Self::InProcessWasm { .. })
     }
 
+    pub(crate) fn wasm_module_mut(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::StrassenWasm { wasm_module, .. } | Self::InProcessWasm { wasm_module, .. } => Some(wasm_module),
+            Self::Strassen(_) | Self::StrassenMultiCall(_) => None,
+        }
+    }
+
     /// When this executor hosts a sandboxed `.wasm` module, returns `(wasm_module_path, sha256)`.
     pub(crate) fn wasm_module(&self) -> Option<(&Path, &str)> {
         match self {
@@ -1720,7 +1727,7 @@ mod tests {
         assert_eq!(pool.widths(qwen_gen_entry, &qwen_held.record, 0), vec![1]);
 
         // Even non-Strassen records stay single-GPU without runtime-advertised capabilities.
-        let mut multi_gpu_record = h3_held.record.clone();
+        let mut multi_gpu_record = (*h3_held.record).clone();
         multi_gpu_record.native_executor = None;
         assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 1);
         assert_eq!(pool.widths(upscale_entry, &multi_gpu_record, 0), vec![1]);

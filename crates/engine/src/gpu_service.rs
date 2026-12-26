@@ -235,7 +235,7 @@ pub(crate) struct Plan {
     /// The preparation: the construction, entrypoint and sources.
     pub id: String,
     /// What it builds, not which entrypoint names it, so entrypoints building the same models share
-    /// them: Runtime's Load/Invoke key and its measured figures' key.
+    /// them: Runtime's Load/Invoke key.
     #[serde(default)]
     pub construction: String,
     /// Its executors' key: unified by canonical native Strassen binary + degree for built-in
@@ -1337,8 +1337,6 @@ pub(crate) struct Pool {
     nvlinked: bool,
     /// Rich pairwise GPU interconnect topology probed once at startup via NVML.
     interconnect: api::machine::InterconnectClass,
-    /// Measured peaks, persisted per GPU model.
-    peaks: memory::Peaks,
     /// Woken by memory events and `NodeScheduler` snapshot changes.
     engine: std::sync::OnceLock<Weak<Engine>>,
     /// The host rule's watcher, while the pool lives.
@@ -1597,7 +1595,7 @@ fn exit_waitable(exact: &Exact) -> platform::signal::Waitable<'_> {
 
 struct Device {
     entry: String,
-    /// Its observed figures; None where the inventory does not name this GPU.
+    /// Its readings; None where the inventory does not name this GPU.
     memory: Option<Arc<memory::Gpu>>,
     /// What its executors hold and ask for. They and it meet here without any wire.
     #[cfg(target_os = "linux")]
@@ -1694,7 +1692,6 @@ impl Pool {
         let incarnation = crate::uuid::simple();
         crate::launch_identity::remove_stale_jit(root, &incarnation);
         remove_old_executor_roots(root);
-        let peaks = memory::Peaks::at(root.join("peaks"), notes.clone());
         let tenants = memory::Tenants::default();
         let devices: Vec<Device> = envelope
             .iter()
@@ -1715,8 +1712,6 @@ impl Pool {
                         entry,
                         &config.inventory,
                         config.gpu_memory_limit,
-                        &peaks,
-                        &notes,
                     )
                     .map(Arc::new),
                     #[cfg(target_os = "linux")]
@@ -1733,9 +1728,8 @@ impl Pool {
                 }
             })
             .collect();
-        let gpus = devices.iter().filter_map(|d| d.memory.clone()).collect();
         let running = memory::Running::default();
-        let host = memory::Host::watch(config.host.mode, gpus, running.clone(), &notes);
+        let host = memory::Host::watch(config.host.mode, running.clone(), &notes);
         let launcher = Arc::new(crate::child_launcher::ChildLauncher::new()?);
         let memo = if config.zero_trace {
             None
@@ -1856,28 +1850,15 @@ impl Pool {
         scheduler.files_room(files_room);
 
         let pool = Arc::new_cyclic(|pool: &Weak<Self>| {
-            let gpus = devices
-                .iter()
-                .filter_map(|d| d.memory.clone())
-                .map(memory::Source::Gpu);
-            let sources: Vec<memory::Source> =
-                gpus.chain(host.clone().map(memory::Source::Host)).collect();
-            let observations = pool.clone();
-            let woke = move |woke| match (observations.upgrade(), woke) {
-                (Some(pool), memory::Woke::Gpu) => pool.memory_changed(),
-                (Some(pool), memory::Woke::HostShort) => {
-                    if let Some(host) = &pool.host {
-                        pool.host_short(host);
+            let events = host.clone().and_then(|host| {
+                let (pool, watched) = (pool.clone(), Arc::clone(&host));
+                let short = move || {
+                    if let Some(pool) = pool.upgrade() {
+                        pool.host_short(&watched);
                     }
-                }
-                (None, _) => {}
-            };
-            let events = match sources.is_empty() {
-                true => None,
-                false => memory::react(sources, woke)
-                    .map_err(|error| tracing::warn!("memory: no memory observation events: {error}"))
-                    .ok(),
-            };
+                };
+                memory::react(host, short).map_err(|error| tracing::warn!("memory: no memory observation events: {error}")).ok()
+            });
             Self {
                 exits: std::sync::OnceLock::new(),
                 disk_watch: Mutex::new(None),
@@ -1897,7 +1878,6 @@ impl Pool {
                 ) && envelope.len() > 1,
                 interconnect: probed_interconnect,
                 devices,
-                peaks,
                 engine: Default::default(),
                 host,
                 events,
@@ -2002,28 +1982,6 @@ impl Pool {
                 Some((gpu.uuid.clone(), gpu.status(&self.tenants)?))
             })
             .collect()
-    }
-
-    /// A request's final measurements changed. Wake observations and persist high-water values.
-    fn memory_changed(&self) {
-        self.nudge_host();
-        if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
-            engine.notify_activity();
-        }
-        let gpus: Vec<_> = self
-            .devices
-            .iter()
-            .filter_map(|device| device.memory.as_deref())
-            .collect();
-        let models: BTreeSet<_> = gpus.iter().map(|gpu| gpu.model.as_str()).collect();
-        for model in models {
-            self.peaks.save(
-                model,
-                gpus.iter()
-                    .filter(|gpu| gpu.model == model)
-                    .map(|gpu| &gpu.figures),
-            );
-        }
     }
 
     /// The host is short of RAM: one idle holder of it goes. A shortage that nobody can relieve is logged once.
@@ -4899,7 +4857,13 @@ impl Pool {
                 let wasm_path = wasm_path.to_path_buf();
                 let wasm_sha256 = wasm_sha256.to_owned();
                 let pool = Arc::clone(self);
-                return engine.dispatch_managed(&record.id, 0, |engine, id| engine.staging(id).map(crate::execution::Spool), move |engine, id, spool| {
+                let (packages, module, sha256) = (Arc::clone(self.wasm_packages()), wasm_path.clone(), wasm_sha256.clone());
+                let takes = move |engine: &Arc<Engine>, id: &str| {
+                    // A project's own module is in its folder: kept compiled from here on. One that can't be is said as it runs.
+                    let _ = packages.get_or_compile(&module, &sha256, Default::default());
+                    engine.staging(id).map(crate::execution::Spool)
+                };
+                return engine.dispatch_managed(&record.id, 0, takes, move |engine, id, spool| {
                     let (_files, _runs) = (files, runs);
                     let result = spool.and_then(|spool| {
                         crate::wasm_exec::execute_in_process(&pool, &engine, &id, held, &wasm_path, &wasm_sha256, calls.as_ref(), spool)
@@ -5162,7 +5126,7 @@ impl Pool {
             .map(|s| s.actor.clone())
             .unwrap_or_default();
         let installed_for_actor = engine.installations(&actor).unwrap_or_default();
-        let interface_path = self.shared_interface_file(held)?;
+        let interface_path = held.interface_file()?;
         let wasm = held
             .record
             .native_executor
@@ -5331,28 +5295,7 @@ impl Pool {
             ),
         };
         let run_key = engine.run_key(id);
-        let ranks = gpus
-            .iter()
-            .map(|gpu| memory::Rank {
-                pid: primary_pid,
-                gpu: gpu.memory.as_ref().map_or_else(String::new, |m| m.uuid.clone()),
-            })
-            .collect();
-        let dispatched = Dispatched::new(
-            &self.devices,
-            run_key.clone(),
-            &plan.construction,
-            "-",
-            self.running.clone(),
-        );
-        self.running.start(
-            run_key.clone(),
-            memory::Call {
-                ranks,
-                package: plan.construction.clone(),
-                shape: "-".into(),
-            },
-        );
+        let _call = self.running.start(run_key.clone(), (!gpus.is_empty()).then_some(primary_pid));
         if !plan.slots.is_empty() {
             say(engine, id, &loading_models_stage(&plan.slots, start_ord, width));
         }
@@ -5618,7 +5561,6 @@ impl Pool {
             return Ok(PermanentGangStep::Done(None));
         }
 
-        dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
             let gpu_id = self
                 .gpu_ids
@@ -5667,7 +5609,6 @@ impl Pool {
         if let Some(needs) = self.waits_for_vram(engine, id, usual, &ordinals, 0, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
-        self.note_decisions(id, primary_pid, &lane_str, &reply);
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
         record_measurements(engine, id, plan, &reply, &used);
         crate::slowed::ran(engine, id, &used, replayed, true);
@@ -6103,7 +6044,7 @@ impl Pool {
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
         };
-        let interface_path = self.shared_interface_file(held)?;
+        let interface_path = held.interface_file()?;
         let wasm = held
             .record
             .native_executor
@@ -6335,25 +6276,9 @@ impl Pool {
             )?;
             return Ok(None);
         }
-        let prepared = command_ok(prepared)?;
-        let shape = shape(&prepared.features);
+        command_ok(prepared)?;
         let run_key = engine.run_key(id);
-        let dispatched = Dispatched::new(gpus, run_key.clone(), &construction, &shape, self.running.clone());
-        let ranks = gpus
-            .iter()
-            .map(|gpu| memory::Rank {
-                pid: worker.executor.birth.pid,
-                gpu: gpu.memory.as_ref().map_or_else(String::new, |m| m.uuid.clone()),
-            })
-            .collect();
-        self.running.start(
-            run_key.clone(),
-            memory::Call {
-                ranks,
-                package: construction.clone(),
-                shape: shape.clone(),
-            },
-        );
+        let _call = self.running.start(run_key.clone(), (!gpus.is_empty()).then_some(worker.executor.birth.pid));
         let document = held
             .record
             .app(&record.invocation.module)
@@ -6476,7 +6401,6 @@ impl Pool {
         drop(stoppable);
         engine.watch_previews(id, None);
         let reply = reply?;
-        dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
             if degree > 0 {
                 let before_loaded: BTreeSet<String> = worker.loaded.keys().cloned().collect();
@@ -6510,7 +6434,6 @@ impl Pool {
         if let Some(needs) = self.waits_for_vram(engine, id, usual, &ordinals, ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
-        self.note_decisions(id, worker.executor.birth.pid, &lane_str, &reply);
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
         record_measurements(engine, id, plan, &reply, &used);
         crate::slowed::ran(engine, id, &used, replayed, true);
@@ -6568,7 +6491,7 @@ impl Pool {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "prewarm yielded"));
         }
         if grant.has_permanent_workers() {
-            let interface_path = self.shared_interface_file(held)?;
+            let interface_path = held.interface_file()?;
             let store_root = self.store.root().to_string_lossy().into_owned();
             let rank_identities = grant.rank_identities();
             let manifests: Vec<String> = plan.selections().into_iter().map(|s| s.manifest).collect();
@@ -6815,36 +6738,6 @@ impl Pool {
             });
     }
 
-    fn nudge_host(&self) {
-        if let Some(host) = &self.host {
-            host.nudge();
-        }
-    }
-
-    fn note_decisions(&self, run: &str, pid: u32, gpus: &str, reply: &Frame) {
-        let decisions = reply
-            .memory
-            .as_ref()
-            .and_then(|stats| stats.get("decisions"))
-            .and_then(serde_json::Value::as_array);
-        for decision in decisions.into_iter().flatten() {
-            let mut line = serde_json::Map::from_iter([
-                ("event".to_string(), "decision".into()),
-                ("run".to_string(), run.into()),
-                ("pid".to_string(), pid.into()),
-                ("gpus".to_string(), gpus.into()),
-            ]);
-            line.extend(
-                decision
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, v)| (k.clone(), v.clone())),
-            );
-            self.notes.note(serde_json::Value::Object(line));
-        }
-    }
-
     fn display_pace_refs(&self, gpus: &[&Device]) -> Option<executor_api::DisplayPace> {
         let pace = self.config.display_pace?;
         let shown = gpus.iter().find(|gpu| {
@@ -6867,18 +6760,6 @@ impl Pool {
             pace.work_ms
         );
         Some(pace)
-    }
-
-    fn shared_interface_file(&self, held: &HeldGeneration) -> io::Result<PathBuf> {
-        let dir = self.root.join("interfaces");
-        fs::create_dir_all(&dir)?;
-        let key = format!("{}\0{}", held.record.identity, held.record.application);
-        let tag = &tensorfs::sha256::hex_digest(key.as_bytes())[..16];
-        let path = dir.join(format!("package-interface-{tag}.json"));
-        if !path.exists() {
-            fs::write(&path, serde_json::to_vec(&held.record.interface)?)?;
-        }
-        Ok(path)
     }
 
     #[cfg(test)]
@@ -7221,82 +7102,6 @@ fn executor_births(leader: &Birth) -> Vec<Birth> {
     let mut processes = platform::process::group_members(leader);
     processes.push(leader.clone());
     processes
-}
-
-/// A request's shape key: its normalized features (PrepareRequest's axes, in name order) as
-/// `axis=value` joined by `,`, with `%`, `,`, `=` and `|` escaped, so two feature sets never
-/// share a key and none splits the ledger's `<package>|<shape>`; `-` when it has none.
-fn shape(features: &BTreeMap<String, serde_json::Value>) -> String {
-    let escape = |text: &str| text.replace('%', "%25").replace(',', "%2C").replace('=', "%3D").replace('|', "%7C");
-    let value = |v: &serde_json::Value| v.as_u64().map_or_else(|| v.to_string(), |n| n.to_string());
-    let axes: Vec<String> = features.iter().map(|(axis, v)| format!("{}={}", escape(axis), escape(&value(v)))).collect();
-    match axes.is_empty() {
-        true => "-".into(),
-        false => axes.join(","),
-    }
-}
-
-/// A call's measurement keys on its lane's GPUs, and its host accounting until it ends.
-struct Dispatched<'a> {
-    gpus: &'a [Device],
-    key: RunKey,
-    running: memory::Running,
-}
-
-/// One GPU's row of an Invoke reply's `memory.varena`: its figures, never its trace.
-///
-/// Multi-rank array entries (`[{"gpu": 0, "stats": {"request": ..., "host": ...}}]`).
-#[derive(Deserialize)]
-struct GpuMeasurement {
-    gpu: i64,
-    #[serde(default)]
-    stats: RequestFigures,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RequestFigures {
-    request: String,
-    host: Option<u64>,
-}
-
-fn parse_varena_measurements(
-    value: &serde_json::Value,
-) -> Result<Vec<GpuMeasurement>, serde_json::Error> {
-    Vec::<GpuMeasurement>::deserialize(value)
-}
-
-impl<'a> Dispatched<'a> {
-    fn new(gpus: &'a [Device], key: RunKey, package: &str, shape: &str, running: memory::Running) -> Self {
-        gpus.iter().filter_map(|gpu| gpu.memory.as_ref()).for_each(|memory| memory.figures.dispatch(key.clone(), package, shape));
-        Self { gpus, key, running }
-    }
-
-    /// Each GPU's final figures from the settled Invoke reply (every rank's row), recorded
-    /// under the call's key before the key goes.
-    fn record(&self, reply: &Frame, inventory: &[crate::machine::receipt::Gpu]) {
-        let Some(value) = reply.memory.as_ref().and_then(|m| m.get("varena")) else { return };
-        let rows = match parse_varena_measurements(value) {
-            Ok(rows) => rows,
-            Err(error) => return tracing::warn!("memory: request {}'s final figures unread: {error}", self.key),
-        };
-        for gpu in self.gpus {
-            let Some(memory) = &gpu.memory else { continue };
-            let Some(index) = memory::row(&gpu.entry, inventory).map(|row| i64::from(row.device_index)) else { continue };
-            if let Some(host) = rows.iter().find(|row| row.gpu == index && row.stats.request == self.key.id).and_then(|row| row.stats.host) {
-                memory.figures.record_request(&self.key, host);
-            }
-        }
-    }
-}
-
-impl Drop for Dispatched<'_> {
-    fn drop(&mut self) {
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
-        for memory in self.gpus.iter().filter_map(|gpu| gpu.memory.as_ref()) {
-            memory.figures.undispatch(&self.key);
-        }
-    }
 }
 
 /// An error ends its executor; exact exit is observed before settlement.
@@ -8087,18 +7892,16 @@ fn entrypoint_declares_binary_output(entry: &serde_json::Value) -> bool {
     fields.iter().any(|field| type_is_binary(&field["type"]))
 }
 
-/// The call's memory: torch's high-water marks over the call and varena's record of the request
-/// kept whole as `stats`, as its executor measured them, and `driver`, each GPU's bytes in use as
-/// NVML read them from the call's start to its reply (the release gate's peak VRAM). None when
-/// nothing was measured.
+/// The call's memory: its executor's high-water marks over the call, and `driver`, each GPU's bytes in use as
+/// NVML read them from the call's start to its reply (the release gate's peak VRAM). None when nothing was measured.
 fn call_memory(reply: &Frame, driver: &[platform::gpu::Used]) -> Option<serde_json::Value> {
-    if reply.memory.is_none() && reply.metrics.is_none() && driver.is_empty() {
+    if reply.metrics.is_none() && driver.is_empty() {
         return None;
     }
     let metrics = reply.metrics.clone().unwrap_or_default();
     let known = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok()).map(serde_json::Value::from);
     let fields = [("peak_allocated_bytes", known(metrics.peak_vram_bytes)),
-        ("peak_reserved_bytes", known(metrics.peak_reserved_bytes)), ("stats", reply.memory.clone().map(serde_json::Value::Object)),
+        ("peak_reserved_bytes", known(metrics.peak_reserved_bytes)),
         ("driver", (!driver.is_empty()).then(|| serde_json::json!(driver)))];
     Some(fields.into_iter().filter_map(|(key, value)| Some((key.to_string(), value?))).collect())
 }
@@ -8800,28 +8603,6 @@ mod option_b_pool_tests {
     }
 
     #[test]
-    fn parse_varena_measurements_accepts_per_rank_array() {
-        // 1. Multi-rank array payload (legacy/torch per-rank figures)
-        let array_val = serde_json::json!([
-            {"gpu": 0, "stats": {"request": "req-1", "host": 4096}},
-            {"gpu": 1, "stats": {"request": "req-1"}}
-        ]);
-        let rows = parse_varena_measurements(&array_val).expect("parse array");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].gpu, 0);
-        assert_eq!(rows[0].stats.request, "req-1");
-        assert_eq!(rows[0].stats.host, Some(4096));
-        assert_eq!(rows[1].gpu, 1);
-        assert_eq!(rows[1].stats.host, None);
-
-        // 2. A lone object or primitive is not a per-rank array.
-        let object = serde_json::json!({"gpu": 0, "stats": {"request": "req-1"}});
-        assert!(parse_varena_measurements(&object).is_err());
-        let invalid = serde_json::json!("not-a-row-or-array");
-        assert!(parse_varena_measurements(&invalid).is_err());
-    }
-
-    #[test]
     fn selected_bytes_excludes_cpu_resident_ple_tensors() {
         use tensorfs::format::{Body, Component, Dtype, Header, Location, Tensor};
 
@@ -9158,7 +8939,7 @@ mod option_b_pool_tests {
     }
 
     #[test]
-    fn disk_stalled_and_figures_isolate_same_run_id_across_scopes() {
+    fn a_disk_stall_reaches_the_same_run_id_in_each_scope() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
         let mut cfg: GpuConfig =
@@ -9217,15 +8998,8 @@ mod option_b_pool_tests {
 
         let key_a = RunKey::new(Some("project:disk-a".into()), &rec_a.id);
         let key_b = RunKey::new(Some("project:disk-b".into()), &rec_b.id);
-        let call_a = memory::Call { ranks: vec![], package: "pkg-a".into(), shape: "s1".into() };
-        let call_b = memory::Call { ranks: vec![], package: "pkg-b".into(), shape: "s2".into() };
-
-        let dispatched_a =
-            Dispatched::new(&pool.devices, key_a.clone(), "pkg-a", "s1", pool.running.clone());
-        pool.running.start(key_a.clone(), call_a);
-        let dispatched_b =
-            Dispatched::new(&pool.devices, key_b.clone(), "pkg-b", "s2", pool.running.clone());
-        pool.running.start(key_b.clone(), call_b);
+        let call_a = pool.running.start(key_a, None);
+        let call_b = pool.running.start(key_b.clone(), None);
 
         assert_eq!(pool.running.lock().unwrap().len(), 2);
 
@@ -9245,16 +9019,10 @@ mod option_b_pool_tests {
             );
         }
 
-        // Dropping dispatched_a must not undispatch or drop dispatched_b's figures/running entry.
-        drop(dispatched_a);
-        assert_eq!(pool.running.lock().unwrap().len(), 1);
-        assert!(pool.running.lock().unwrap().contains_key(&key_b));
-        if let Some(mem) = &pool.devices[0].memory {
-            mem.figures.record_request(&key_b, 4096);
-            assert_eq!(mem.figures.host_peak("pkg-b", "s2"), Some(4096));
-            assert_eq!(mem.figures.host_peak("pkg-a", "s1"), None);
-        }
-        drop(dispatched_b);
+        // One's end leaves the other running.
+        drop(call_a);
+        assert_eq!(pool.running.lock().unwrap().keys().collect::<Vec<_>>(), [&key_b]);
+        drop(call_b);
         assert!(pool.running.lock().unwrap().is_empty());
 
         pool.stop().expect("stop pool");
@@ -10285,7 +10053,7 @@ mod option_b_pool_tests {
         let seen = Arc::clone(&computer);
         let host = memory::Host::watch_with(HostMode::Shared, &pool.notes, move || *seen.lock().unwrap()).expect("watch");
         let (short, watched) = (Arc::clone(&pool), Arc::clone(&host));
-        let events = memory::react(vec![memory::Source::Host(Arc::clone(&host))], move |_| short.host_short(&watched)).expect("react");
+        let events = memory::react(Arc::clone(&host), move || short.host_short(&watched)).expect("react");
         pool.scheduler().set_wake_callback(woken(Some(Arc::clone(&host)), Arc::downgrade(&engine)));
         let shortages = || {
             let log = fs::read_to_string(dir.path().join("store/logs/memory.log")).expect("memory log");

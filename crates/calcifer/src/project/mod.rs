@@ -35,6 +35,8 @@ mod rewrite_tests;
 #[cfg(test)]
 mod files_room_tests;
 #[cfg(test)]
+mod video_timeline_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -559,6 +561,7 @@ impl Projects {
         }))?;
         IDENTITIES.lock().expect("identities lock").insert(dir.to_owned(), (id.clone(), name));
         crate::events::project_opened(dir);
+        crate::runs::files::leave(&id, Some(dir));
         let mut open = self.open.lock().expect("projects lock");
         let file = db_file(dir);
         let project = match open.get(&id).and_then(Weak::upgrade)
@@ -754,6 +757,12 @@ pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db.
 fn let_go(api: &Api, ids: &[String]) -> Result<(), Error> {
     api.calcifer.store().projects_gone(ids).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    went(api, ids);
+    Ok(())
+}
+
+/// Projects `ids` aren't where their folders were: what Calcifer follows of them there goes, and the local machine is told.
+fn went(api: &Api, ids: &[String]) {
     for id in ids { left(api, id); }
     if let (Ok(Some(link)), Ok(runtime)) = (api.calcifer.link("local"), tokio::runtime::Handle::try_current()) {
         let ids = ids.to_vec();
@@ -763,7 +772,6 @@ fn let_go(api: &Api, ids: &[String]) -> Result<(), Error> {
             }
         });
     }
-    Ok(())
 }
 
 fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
@@ -875,13 +883,12 @@ fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     }
 }
 
-/// The files a run is `given`, each `(path, sha256)`, kept in its project unless they're there. What Calcifer holds in `uploads` is
-/// named by its content and linked; anything else is a person's file and is copied. Says what it couldn't keep.
-/// An encrypted project's transport uploads stay inside its mounted storage, never the shared plaintext CAS.
-pub(crate) fn private_upload_root(api: &Arc<Api>, named: &str) -> Result<Option<PathBuf>, Error> {
+/// The id of the project `named`, and the folder it's open in, which has the store its files are sent to. An encrypted project's uploads
+/// stay inside its mounted storage, never the shared plaintext CAS.
+pub(crate) fn private_upload_root(api: &Arc<Api>, named: &str) -> Result<(String, PathBuf), Error> {
     let project = api.projects.get(api, named).map_err(|e| e.0)?;
     project.require_view()?;
-    Ok(Some(project.folder.dir.clone()))
+    Ok((project.id.clone(), project.folder.dir.clone()))
 }
 
 /// A message set inside another sentence: without its closing period.
@@ -889,6 +896,8 @@ pub(crate) fn inner(said: &str) -> &str {
     said.trim_end_matches('.')
 }
 
+/// The files a run is `given`, each `(path, sha256)`, kept in its project unless they're there. What Calcifer holds in `uploads` is
+/// named by its content and linked; anything else is a person's file and is copied. Says what it couldn't keep.
 pub(crate) fn keep_given(project: &FsPath, given: &[(PathBuf, String)], uploads: &FsPath) -> Result<Vec<String>, Error> {
     let physical = vault::resolve_path(project)?;
     let folder = Folder::at(&physical);
@@ -1294,6 +1303,11 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),
     };
+    // Moved here by hand: its row says so in one write, before what's on its way to it hears that it left, and asks where it is.
+    let known = store.known_project(&id).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    if !encrypted && let Some(was) = known.filter(|was| was.path != logical && !vault::keeps_index(&was.path)) && store.project_moved(&was.path, &logical).is_ok() {
+        went(api, std::slice::from_ref(&id));
+    }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
     let name = unique_name(api, &id, dir, folder_name(&logical))?;
     if let Some((original, at)) = copy_of {
@@ -1353,6 +1367,7 @@ pub(crate) fn left(api: &Api, id: &str) {
         let known = left.entry(id.to_owned()).or_default();
         if moved.is_some() { *known = moved; }
     }
+    crate::runs::files::leave(id, None);
     api.calcifer.folder_moved(id);
     api.calcifer.retire_project(id);
 }
@@ -4056,18 +4071,9 @@ async fn retry(
     };
     // One that ended before its prompt was rewritten has that done now.
     let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
-    let mut retry_input = asked.input;
-    let rewriter = prompt.unwritten.map(|unwritten| {
-        if unwritten.has_explicit_field("edit_frame.preserve_interior")
-            && let Some(serde_json::Value::Object(ef)) = retry_input.get_mut("edit_frame")
-        {
-            ef.entry("preserve_interior".to_owned())
-                .or_insert(serde_json::Value::Bool(false));
-        }
-        unwritten.rewriting.mode.to_string()
-    });
+    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
     // Its input as it was bound: what its words named is in it already.
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(retry_input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
         let submitted = crate::runs::request_again(&api, &key, ask, prompt.asked).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
@@ -7135,25 +7141,13 @@ impl Walk {
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ep.inferred_params.keys().all(|k| {
-                                        !::api::param_inference::is_param_locked(
-                                            &callable,
-                                            k,
-                                            &explicit_fields,
-                                        )
-                                    })
+                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
                                 ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ep.inferred_params.keys().all(|k| {
-                                        !::api::param_inference::is_param_locked(
-                                            &callable,
-                                            k,
-                                            &explicit_fields,
-                                        )
-                                    })
+                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     };
                     if let Some(ep) = cached_ep {
@@ -8036,11 +8030,11 @@ impl Walk {
             }
             let draft = version.fields.as_ref().and_then(|fields| fields.get(format::VIDEO_TIMELINE))
                 .ok_or_else(|| Error::new(Kind::Validation, "video_span", "Missing frozen source timeline."))?;
-            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1)
-                .and_then(|file| file.path.as_ref()).filter(|file| file.is_file())
-                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
             let _access = vault::admit_work_blocking(&self.project)?.here();
-            let digest = video_timeline::finish(folder, draft, span, video.clone())?;
+            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1).and_then(|file| file.path.as_ref());
+            let video = video.map(|path| vault::resolve_path(path)).transpose()?.filter(|file| file.is_file())
+                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let digest = video_timeline::finish(folder, draft, span, video)?;
             version.seams = None;
             saved.insert("video".to_owned(), digest);
         }

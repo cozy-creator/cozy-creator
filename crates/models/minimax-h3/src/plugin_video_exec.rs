@@ -35,8 +35,8 @@ use strassen_media::mux::{
 };
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::{
-    center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
-    extract_stereo_audio_window,
+    center_crop_rgb8_frames, decode_audio_file_stereo_f32_max_seconds,
+    decode_video_file_resampled_rgb8, extract_stereo_audio_window,
 };
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{
@@ -76,7 +76,7 @@ use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
 };
 use crate::plugin_video_req::{
-    H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3AudioMode, H3GuideWindow, H3ReferenceInput, MediaSource,
+    H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
     MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
     build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
     h3_upscale_sparse_schedule, prepare_orbit_plan,
@@ -88,6 +88,7 @@ use crate::ref2va::{
     H3CondOptConfig, Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent,
     clip_canvas_size, pack_ref2va_noised_latents, within_ratio,
 };
+pub use crate::ref2va::trim_stereo_audio_latent_ticks;
 use crate::runner::{
     H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
     canonical_f32_bits, denoise_h3_ref2va_on_request, denoise_h3_ref2va_resumable_on_request,
@@ -1018,12 +1019,11 @@ async fn encode_h3_qwen3vl_on_request<'r>(
     for r in llm_refs {
         match r {
             TextEncodeRefMedia::Audio => {
+                // Qwen3-VL has no audio tower: `<Audio N>:` is text-only without `<__media__>`,
+                // matching `TextEncodeRefMedia::Video { has_audio: true }` below and
+                // `native_te_adapter.rs`.
                 audio_idx += 1;
                 formatted.push_str(&format!("<Audio {audio_idx}>: "));
-                media_items.push(req.stage_media(HostMedia::AudioPlaceholder {
-                    sample_rate: H3_AUDIO_SAMPLING_RATE,
-                    channels: 2,
-                })?);
             }
             TextEncodeRefMedia::Image(img) => {
                 pic_idx += 1;
@@ -1476,17 +1476,45 @@ pub(crate) fn decode_video_source(
 }
 
 fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
-    match src {
-        MediaSource::InlineAudio { left, right, .. } => Ok((left.clone(), right.clone())),
-        MediaSource::Ref { field, value } => Err(Error::Config(format!(
-            "input_not_staged: field `{field}` reference `{value}` was not staged"
-        ))),
-        MediaSource::Staged(path) => decode_audio_file_stereo_f32(path, H3_AUDIO_SAMPLING_RATE)
-            .map_err(|e| Error::Config(e.to_string())),
-        _ => Err(Error::Config(
-            "audio reference must be an audio file path or inline stereo PCM".into(),
-        )),
+    let max_seconds = f64::from(H3_MAX_DURATION_S);
+    let (left, right) = match src {
+        MediaSource::InlineAudio {
+            left,
+            right,
+            sample_rate,
+        } => {
+            if *sample_rate != H3_AUDIO_SAMPLING_RATE {
+                return Err(Error::Config(format!(
+                    "inline audio reference sample_rate ({sample_rate} Hz) must match MiniMax-H3 audio sample rate ({H3_AUDIO_SAMPLING_RATE} Hz)"
+                )));
+            }
+            let max_samples = (H3_MAX_DURATION_S as usize) * (H3_AUDIO_SAMPLING_RATE as usize);
+            let len = left.len().min(right.len()).min(max_samples);
+            (left[..len].to_vec(), right[..len].to_vec())
+        }
+        MediaSource::Ref { field, value } => {
+            return Err(Error::Config(format!(
+                "input_not_staged: field `{field}` reference `{value}` was not staged"
+            )));
+        }
+        MediaSource::Staged(path) => decode_audio_file_stereo_f32_max_seconds(
+            path,
+            H3_AUDIO_SAMPLING_RATE,
+            Some(max_seconds),
+        )
+        .map_err(|e| Error::Config(e.to_string()))?,
+        _ => {
+            return Err(Error::Config(
+                "audio reference must be an audio file path or inline stereo PCM".into(),
+            ));
+        }
+    };
+    if left.is_empty() || right.is_empty() {
+        return Err(Error::Config(
+            "audio reference decoded 0 audio samples".into(),
+        ));
     }
+    Ok((left, right))
 }
 
 fn decode_all_reference_media(
@@ -1741,39 +1769,26 @@ async fn finish_visual_condition_on_request(
     }
 }
 
-/// Trim trailing Conv1d / AAC-padding latent ticks evenly across BOTH stereo channels.
-pub fn trim_stereo_audio_latent_ticks(
-    rows: Vec<f32>,
-    a_channels: usize,
-    target_ticks: usize,
-) -> Vec<f32> {
-    let stereo_channels = H3_AUDIO_CHANNELS as usize;
-    if a_channels == 0 || stereo_channels == 0 {
-        return rows;
-    }
-    let stereo_stride = stereo_channels * a_channels;
-    if !rows.len().is_multiple_of(stereo_stride) {
-        return rows;
-    }
-    let src_ticks = rows.len() / stereo_stride;
-    if src_ticks <= target_ticks {
-        return rows;
-    }
-    let mut trimmed = Vec::with_capacity(stereo_channels * target_ticks * a_channels);
-    for ch in 0..stereo_channels {
-        let start = ch * src_ticks * a_channels;
-        trimmed.extend_from_slice(&rows[start..start + target_ticks * a_channels]);
-    }
-    trimmed
-}
-
 async fn encode_audio_condition_on_request(
     req: &mut Request<'_>,
-    cfg: &H3AudioVaeConfig,
+    meta: &H3VideoSessionMeta,
     left: &[f32],
     right: &[f32],
 ) -> AuthorResult<Vec<f32>> {
+    if !meta.has_audio_vae {
+        return Err(AuthorError::MissingWeight {
+            slot: H3_AUDIO_VAE_SLOT.into(),
+            key: "audio_vae".into(),
+        });
+    }
+    let cfg = &meta.audio_cfg;
     let n_samples = left.len().min(right.len());
+    if n_samples == 0 {
+        return Err(invalid_op(
+            "encode_audio_condition",
+            "cannot encode empty (0-sample) audio condition",
+        ));
+    }
     let hop = cfg.hop_length();
     let padded = n_samples.max(hop).div_ceil(hop) * hop;
     let ticks = padded / hop;
@@ -2054,7 +2069,8 @@ pub struct MinimaxH3ExecOutput {
     pub plate_mode: Option<PlateMode>,
     pub plate_adapter: Option<Value>,
     pub turbo: bool,
-    pub audio_mode: H3AudioMode,
+    pub hear_source_audio: bool,
+    pub generate_audio: bool,
     pub steps: usize,
     pub seed: u64,
     pub adapter_names: Vec<String>,
@@ -2118,6 +2134,10 @@ struct H3EncodedConditions {
     ref_entries: Vec<RefLayoutEntry>,
     owned_vis_conds: Vec<([usize; 5], Vec<f32>)>,
     owned_aud_conds: Vec<Vec<f32>>,
+    /// Clean (`t = 1.0`) target-aligned audio latents placed at `target_video[0]`'s exact
+    /// `rotary_time` via [`Ref2VaPackedPlan::apply_locked_target_audio`] for Q1 Exact Audio Lock
+    /// (`hear_source_audio=true, generate_audio=false` with `<Audio 1>` or `<Video 1>` audio).
+    owned_locked_audio: Option<Vec<f32>>,
     owned_guide: Option<H3EncodedGuide>,
     owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)>,
 }
@@ -2213,7 +2233,7 @@ fn prepare_or_resume_h3_inputs<'r>(
             decode_video_source(
                 src,
                 VideoFor::Guide(eff_req.width, eff_req.height),
-                eff_req.audio_mode.generates_audio(),
+                eff_req.should_encode_guide_audio(),
                 0.0,
                 frame_cap as usize,
             )
@@ -2285,7 +2305,7 @@ fn prepare_or_resume_h3_inputs<'r>(
             let source = decode_video_source(
                 src_vid,
                 VideoFor::Take(eff_req.width, eff_req.height),
-                true,
+                eff_req.generate_audio || eff_req.hear_source_audio,
                 source_from as f64 / f64::from(H3_FPS),
                 source_to - source_from,
             )?;
@@ -2433,7 +2453,7 @@ async fn prepare_and_encode_h3_conditions(
     ) -> AuthorResult<AVContext> {
         let (v_shape, v_lat) = finish_visual_condition_on_request(ctx_vid.visual, meta, req).await?;
         let carried_audio = if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
-            let raw = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
+            let raw = encode_audio_condition_on_request(req, meta, l, r).await?;
             let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
             Some(AVContextAudio {
                 shape: [a_data.len() / a_channels, a_channels],
@@ -2496,7 +2516,7 @@ async fn prepare_and_encode_h3_conditions(
                 decode_video_source(
                     src,
                     VideoFor::Guide(eff_req.width, eff_req.height),
-                    eff_req.audio_mode.generates_audio(),
+                    eff_req.should_encode_guide_audio(),
                     0.0,
                     frame_cap as usize,
                 )
@@ -2507,7 +2527,7 @@ async fn prepare_and_encode_h3_conditions(
         H3GuideWindow::resolve(
             eff_req.num_frames,
             Some(g.num_frames),
-            eff_req.audio_mode.generates_audio() && g.audio_stereo.is_some(),
+            eff_req.should_encode_guide_audio() && g.audio_stereo.is_some(),
         )
     });
     let effective_num_frames = if let Some(ref rexec) = retake_exec {
@@ -2536,7 +2556,7 @@ async fn prepare_and_encode_h3_conditions(
             let bytes = read_media_raw_bytes(&cont.source)?;
             let mut ctx_v3 = AVContext::decode_safetensors(&bytes)
                 .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?;
-            if !eff_req.audio_mode.generates_audio() {
+            if !cont.carry_audio || (!eff_req.generate_audio && !eff_req.hear_source_audio) {
                 ctx_v3.audio = None;
                 ctx_v3.audio_offset = Rational::new(0, 1).expect("0/1 rational");
             }
@@ -2561,11 +2581,11 @@ async fn prepare_and_encode_h3_conditions(
                 None,
                 Some(PreparedContextVideo {
                     visual,
-                    audio_pcm: extract_h3_audio_window_at_frame(
-                        &rexec.source.audio_stereo,
-                        p_end,
-                        true,
-                    ),
+                    audio_pcm: if eff_req.generate_audio || eff_req.hear_source_audio {
+                        extract_h3_audio_window_at_frame(&rexec.source.audio_stereo, p_end, true)
+                    } else {
+                        None
+                    },
                     provenance: "retake_prefix",
                 }),
             )
@@ -2576,10 +2596,12 @@ async fn prepare_and_encode_h3_conditions(
         {
             // Ending exactly at the pickup, wherever that falls between two of H3's frames.
             let before = ((pick.start_s * f64::from(H3_FPS) + 1e-3) as usize).clamp(1, CONTEXT_FRAMES[2] as usize);
+            let want_pickup_audio =
+                pick.carry_audio && (eff_req.generate_audio || eff_req.hear_source_audio);
             let decoded = decode_video_source(
                 take_video,
                 VideoFor::Take(eff_req.width, eff_req.height),
-                eff_req.audio_mode.generates_audio(),
+                want_pickup_audio,
                 (pick.start_s - before as f64 / f64::from(H3_FPS)).max(0.0),
                 before,
             )?;
@@ -2620,7 +2642,7 @@ async fn prepare_and_encode_h3_conditions(
                 None,
                 Some(PreparedContextVideo {
                     visual,
-                    audio_pcm: if eff_req.audio_mode.generates_audio() {
+                    audio_pcm: if want_pickup_audio {
                         extract_h3_audio_window_at_frame(&decoded.audio_stereo, end, true)
                     } else {
                         None
@@ -2651,11 +2673,11 @@ async fn prepare_and_encode_h3_conditions(
             )?;
             Some(PreparedContextVideo {
                 visual,
-                audio_pcm: extract_h3_audio_window_at_frame(
-                    &rexec.source.audio_stereo,
-                    s_start,
-                    false,
-                ),
+                audio_pcm: if eff_req.generate_audio || eff_req.hear_source_audio {
+                    extract_h3_audio_window_at_frame(&rexec.source.audio_stereo, s_start, false)
+                } else {
+                    None
+                },
                 provenance: "retake_suffix",
             })
         } else {
@@ -2790,10 +2812,13 @@ async fn prepare_and_encode_h3_conditions(
     let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
     let mut owned_vis_conds: Vec<([usize; 5], Vec<f32>)> = Vec::new();
     let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
+    let mut owned_locked_audio: Option<Vec<f32>> = None;
+    let guide_has_audio = prep_guide.as_ref().is_some_and(|g| g.audio_pcm.is_some());
+    let target_audio_ticks = audio_latent_num_frames(effective_num_frames) as usize;
 
     for (dr, prep_ref) in decoded_refs.iter().zip(prep_refs) {
         let aud_rows_vec = if let Some((ref l, ref r)) = dr.audio_stereo {
-            Some(encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?)
+            Some(encode_audio_condition_on_request(req, meta, l, r).await?)
         } else {
             None
         };
@@ -2825,6 +2850,20 @@ async fn prepare_and_encode_h3_conditions(
                 ));
                 owned_vis_conds.push((shape, latents));
                 if let Some(a) = aud_rows_vec {
+                    // Exact Audio Lock (Q1 Akatz): keep `<Video 1>`'s ref audio paired with its
+                    // reference frames AND prepend a target-trimmed locked copy at `target_video[0]`'s
+                    // exact `rotary_time` when neither `<Audio 1>` nor plate audio supplies the lock.
+                    if eff_req.preserves_source_audio()
+                        && owned_locked_audio.is_none()
+                        && !guide_has_audio
+                        && !eff_req.has_explicit_audio_ref()
+                    {
+                        owned_locked_audio = Some(trim_stereo_audio_latent_ticks(
+                            a.clone(),
+                            a_channels,
+                            target_audio_ticks,
+                        ));
+                    }
                     owned_aud_conds.push(a);
                 }
             }
@@ -2832,8 +2871,19 @@ async fn prepare_and_encode_h3_conditions(
                 let a = aud_rows_vec.ok_or_else(|| {
                     invalid_op("encode_audio_ref", "audio reference decoded with no audio samples")
                 })?;
-                ref_entries.push(RefLayoutEntry::audio(a.len() / a_channels));
-                owned_aud_conds.push(a);
+                if eff_req.preserves_source_audio() && owned_locked_audio.is_none() {
+                    // Exact Audio Lock (Q1 standalone `<Audio 1>`): trim to target render length
+                    // and place at `target_video[0]`'s exact `rotary_time` instead of an earlier
+                    // reference-prefix slot out of phase with the target video.
+                    owned_locked_audio = Some(trim_stereo_audio_latent_ticks(
+                        a,
+                        a_channels,
+                        target_audio_ticks,
+                    ));
+                } else {
+                    ref_entries.push(RefLayoutEntry::audio(a.len() / a_channels));
+                    owned_aud_conds.push(a);
+                }
             }
         }
     }
@@ -2859,7 +2909,7 @@ async fn prepare_and_encode_h3_conditions(
     let owned_guide = if let Some(g) = prep_guide {
         let (g_shape, g_lat) = finish_visual_condition_on_request(g.visual, meta, req).await?;
         let g_aud = if let Some((ref l, ref r)) = g.audio_pcm {
-            let enc = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
+            let enc = encode_audio_condition_on_request(req, meta, l, r).await?;
             Some(trim_stereo_audio_latent_ticks(
                 enc,
                 a_channels,
@@ -2911,6 +2961,7 @@ async fn prepare_and_encode_h3_conditions(
             ref_entries,
             owned_vis_conds,
             owned_aud_conds,
+            owned_locked_audio,
             owned_guide,
             owned_anchors,
         },
@@ -2945,7 +2996,7 @@ fn assemble_h3_denoise_plan<'r>(
         patch_u32,
         cfg.video_patch_dim() as usize,
         a_channels,
-        eff_req.audio_mode.generates_audio(),
+        eff_req.generate_audio,
     )
     .map_err(|e| invalid_op("Ref2VaPackedPlan::build_with_audio", e))?;
 
@@ -2988,6 +3039,11 @@ fn assemble_h3_denoise_plan<'r>(
         v_channels,
     )
     .map_err(|e| invalid_op("pack_ref2va_noised_latents", e))?;
+
+    if let Some(ref locked_audio) = conds.owned_locked_audio {
+        plan.apply_locked_target_audio(locked_audio)
+            .map_err(|e| invalid_op("apply_locked_target_audio", e))?;
+    }
 
     if guide_rows > 0 {
         plan.unprotect_guide(anchor_rows, guide_rows)
@@ -3141,7 +3197,7 @@ async fn decode_and_mux_h3_video_audio(
     }
 
     req.stage("decoding");
-    let generated_audio = if eff_req.audio_mode.generates_audio() && denoise_out.target_audio_rows > 0 {
+    let generated_audio = if eff_req.generate_audio && denoise_out.target_audio_rows > 0 {
         if !meta.has_audio_vae {
             return Err(AuthorError::MissingWeight {
                 slot: H3_AUDIO_VAE_SLOT.into(),
@@ -3248,7 +3304,7 @@ async fn decode_and_mux_h3_video_audio(
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
 
-    let prepared_mp4_path = if eff_req.audio_mode.preserves_original_audio()
+    let prepared_mp4_path = if eff_req.preserves_source_audio()
         && let Some(src_audio_path) = eff_req.original_audio_source()
     {
         let with_audio_path = work_dir.join("minimax-h3-original-audio.mp4");
@@ -3668,7 +3724,8 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     plate_mode: local.h3_req.plate,
                     plate_adapter: adapters.plate_adapter_receipt.clone(),
                     turbo: local.h3_req.turbo,
-                    audio_mode: local.h3_req.audio_mode,
+                    hear_source_audio: local.h3_req.hear_source_audio,
+                    generate_audio: local.h3_req.generate_audio,
                     steps: schedule.num_evaluations(),
                     seed: local.h3_req.seed,
                     adapter_names: adapters.applied_names.clone(),
@@ -3753,7 +3810,8 @@ pub fn emit_minimax_h3_video_on_request(
             ("num_frames".into(), json!(out.num_frames)),
             ("fps".into(), fps),
             ("turbo".into(), json!(out.turbo)),
-            ("audio".into(), json!(out.audio_mode.as_str())),
+            ("hear_source_audio".into(), json!(out.hear_source_audio)),
+            ("generate_audio".into(), json!(out.generate_audio)),
             ("steps".into(), json!(out.steps)),
         ]);
         if !out.seams.is_empty() { output_meta.insert("seams".into(), json!(out.seams)); }
@@ -4120,7 +4178,7 @@ async fn prepare_h3_upscale_on_request<'r>(
         .round().max(1.0) as usize;
     let silent_audio_rows = if meta.has_audio_vae {
         let zeros = vec![0.0_f32; silence_samples];
-        let raw = encode_audio_condition_on_request(req, &meta.audio_cfg, &zeros, &zeros).await?;
+        let raw = encode_audio_condition_on_request(req, meta, &zeros, &zeros).await?;
         trim_stereo_audio_latent_ticks(raw, a_channels, win_aud_latents)
     } else {
         vec![0.0_f32; 2 * win_aud_latents * a_channels]

@@ -34,6 +34,7 @@ use strassen::author::{
     LlmRuntimeStats, OperationRegistry, WeightSlot,
 };
 use strassen::engine::WarmCacheReclaimGuard;
+use strassen::exec::signs::LOOK_EVERY;
 use strassen::exec::{BakedWeightCache, compute_lora_set_digest};
 use strassen::prelude::TextDelta;
 use strassen::tokenizer::Tokenizer;
@@ -119,6 +120,13 @@ impl LlmWorkerJob {
             folder: None,
         }
     }
+}
+
+/// What a job says while it runs.
+pub enum Heard<'a> {
+    Words(&'a TextDelta),
+    /// It has no new words, but its card goes on ([`strassen::exec::signs`]): it loads, reads the prompt or writes what isn't shown yet.
+    Sign,
 }
 
 /// Terminal result returned by [`WorkerLlmHost::submit_and_stream`].
@@ -621,18 +629,20 @@ impl WorkerLlmHost {
     }
 
     /// Submit one `#[entrypoint]` LLM job to the cooperative worker and stream committed
-    /// [`TextDelta`] events live to `on_delta` on the caller's thread (ZERO worker blocking and
-    /// ZERO request-wide mutex!).
+    /// [`TextDelta`] events live to `told` on the caller's thread (ZERO worker blocking and
+    /// ZERO request-wide mutex!), and signs where words are long in coming.
     pub fn submit_and_stream<F>(
         &self,
         job: LlmWorkerJob,
-        mut on_delta: F,
+        mut told: F,
     ) -> Result<LlmWorkerOutcome>
     where
-        F: FnMut(&TextDelta),
+        F: FnMut(Heard<'_>),
     {
         let (delta_tx, delta_rx) = mpsc::channel::<TextDelta>();
         let (reply_tx, reply_rx) = mpsc::channel::<Result<LlmWorkerOutcome>>();
+        let signs = self.engine.signs();
+        let mut seen = signs.given();
         self.cmd_tx
             .send(WorkerCmd::Submit {
                 job,
@@ -642,9 +652,18 @@ impl WorkerLlmHost {
             .map_err(|_| ModelError::Execution("cozy-llm-worker thread has exited".into()))?;
 
         // `delta_tx` is dropped by the worker as soon as this task finishes/cancels/errors, so
-        // `delta_rx.recv()` wakes instantaneously per committed token and terminates cleanly.
-        while let Ok(delta) = delta_rx.recv() {
-            on_delta(&delta);
+        // the wait wakes instantaneously per committed token and terminates cleanly.
+        loop {
+            match delta_rx.recv_timeout(LOOK_EVERY) {
+                Ok(delta) => told(Heard::Words(&delta)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let given = signs.given();
+                    if given != std::mem::replace(&mut seen, given) {
+                        told(Heard::Sign);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
         reply_rx.recv().map_err(|_| {
             ModelError::Execution("cozy-llm-worker exited before replying to submitted job".into())
@@ -1553,14 +1572,14 @@ mod tests {
         let job_a = make_stream_job(1, "proj-A", 1);
         let th_a = std::thread::spawn(move || {
             let mut items = Vec::new();
-            let out = h_a.submit_and_stream(job_a, |d| items.push(d.item));
+            let out = h_a.submit_and_stream(job_a, |heard| if let Heard::Words(d) = heard { items.push(d.item) });
             (out, items)
         });
         let h_b = Arc::clone(&host);
         let job_b = make_stream_job(2, "proj-B", 2);
         let th_b = std::thread::spawn(move || {
             let mut items = Vec::new();
-            let out = h_b.submit_and_stream(job_b, |d| items.push(d.item));
+            let out = h_b.submit_and_stream(job_b, |heard| if let Heard::Words(d) = heard { items.push(d.item) });
             (out, items)
         });
 
@@ -1674,6 +1693,68 @@ mod tests {
             .expect("3rd task C must succeed cleanly");
         assert_eq!(out_c.raw_output["text"], "C:4");
         assert_eq!(host.active_requests(), 0);
+    }
+
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "slow_load", summary = "Loads two weights, each read only once the one before was heard of")]
+    struct SlowLoadInputs {
+        #[cozy(default = 2, range(1..=2))]
+        weights: u32,
+    }
+
+    #[entrypoint(package = "_/test-slow-load")]
+    async fn slow_load(req: &mut Request<'_>, args: SlowLoadInputs) -> AuthorResult<Value> {
+        let SlowLoadInputsFields { weights } = args.into_fields();
+        let heard = req.host_resource::<Mutex<mpsc::Receiver<()>>>("heard").unwrap();
+        for key in ["first", "second"].into_iter().take(weights as usize) {
+            let x = req.import(HostTensor::from_f32(&[1.0_f32; 8], [1, 8])?).await?;
+            let y = req.compute(&x, |ops, v| ops.linear(key, v, 8)).await?;
+            req.readback(&y).await?;
+            heard.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60)).expect("a loaded weight is heard of before the first word");
+        }
+        Ok(serde_json::json!(weights))
+    }
+
+    /// The reader goes on only once who waits has heard of the last weight, so this is a load of any length, without a word.
+    #[test]
+    fn a_chat_that_loads_is_heard_of() {
+        let store = Arc::new(CheckpointWeightStore::new());
+        for key in ["first.weight", "second.weight"] {
+            store.insert_f32("model", key, [8, 8], &[1.0; 64]).unwrap();
+        }
+        let host = WorkerLlmHost::open_mounted(Engine::cpu(SmArch::Sm120), None, store, "model", BTreeMap::new(), BTreeMap::new(), None).unwrap();
+        let mut registry = OperationRegistry::new();
+        registry.register(&SLOW_LOAD_REGISTRATION).unwrap();
+        let (hear, heard) = mpsc::channel::<()>();
+        let job = LlmWorkerJob {
+            request_id: 1,
+            package: "_/test-slow-load".into(),
+            entrypoint: "slow_load".into(),
+            expected_schema_hash: Some(SLOW_LOAD_REGISTRATION.schema_hash()),
+            payload: serde_json::json!({}),
+            decoded_input: None,
+            registry: Arc::new(registry),
+            authority_scope: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            loras: LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::from([("heard".to_owned(), Arc::new(Mutex::new(heard)) as Arc<dyn Any + Send + Sync>)]),
+            folder: None,
+        };
+        let mut signs = 0;
+        let out = host.submit_and_stream(job, |heard| match heard {
+            Heard::Words(_) => panic!("it says nothing"),
+            Heard::Sign => {
+                signs += 1;
+                let _ = hear.send(());
+            }
+        });
+        assert_eq!(out.unwrap().raw_output, serde_json::json!(2));
+        assert_eq!(signs, 2);
     }
 
     #[derive(ModelInputs)]

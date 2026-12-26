@@ -183,9 +183,8 @@ describe("cr-584: buildApplyEditFramePatch two-workflow serialization", () => {
       targetVersion: 1,
       currentValues: { prompt: "a cabin in the pines" },
     })
-    // xs-291: explicit `preserve_interior: false` from CropOverlay must be preserved so
-    // parameter inference never treats an explicit uncheck as unset.
-    assert.deepEqual(explicitUnlocked.edit_frame, { x: -0.25, y: 0, w: 1.5, h: 1, preserve_interior: false })
+    assert.deepEqual(explicitUnlocked.edit_frame, { x: -0.25, y: 0, w: 1.5, h: 1 })
+    assert.equal("preserve_interior" in explicitUnlocked.edit_frame, false)
   })
 
   it("defaults crop_edit_target (hereWords: true) to unlocked and respects explicit true override", () => {

@@ -129,7 +129,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
         native_project(&saved, &id);
         fs::write(saved.join("retained.txt"), b"sole good original").unwrap();
         let record = Conversion { root: root.clone(), staged: temp.path().join(format!(".cozy-vault-stage-{name}")),
-            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None };
+            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None, forms: false };
         let mut wrong = record.clone();
         wrong.key_id.push_str("-mismatch");
         save_conversion(&wrong).unwrap();
@@ -167,7 +167,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
     created.keybag.save(&staged.join(KEYBAG_FILE)).unwrap();
     fs::create_dir(staged.join(BACKING)).unwrap();
     save_conversion(&Conversion { root: root.clone(), staged: staged.clone(), saved: temp.path().join(".cozy-project-source-cancelled"),
-        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None }).unwrap();
+        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None, source_files: vec![], target_files: vec![], copied: false, switched: None, settled: None, forms: false }).unwrap();
     recover_conversion(&root).unwrap();
     assert_eq!(hash(&root.join(db::DB)).unwrap(), before);
     assert!(!staged.exists() && !receipt_path(&root).exists());
@@ -214,7 +214,7 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
         target_files: vec![],
         copied: false,
         switched: None,
-        settled: None,
+        settled: None, forms: false,
     }
 }
 
@@ -642,7 +642,7 @@ impl Replacing {
             root: root.clone(), staged: staged.clone(), saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source: true,
             source_id: Some(directory_id(&saved).unwrap()), root_id: Some(directory_id(&root).unwrap()), staged_id: Some(directory_id(&staged).unwrap()),
             ready: true, internal: true, source_key: rekeyed.then(|| first.keybag.info().key_id),
-            backing_id: Some(directory_id(&staged.join(BACKING)).unwrap()), verified: true, plain: None, source_files, target_files, copied: false, switched: None, settled: None,
+            backing_id: Some(directory_id(&staged.join(BACKING)).unwrap()), verified: true, plain: None, source_files, target_files, copied: false, switched: None, settled: None, forms: false,
         };
         save_conversion(&record).unwrap();
         Self { _home: home, api, id, root, view, record, created, rekeyed }
@@ -654,6 +654,38 @@ impl Replacing {
         save_conversion(&Conversion { verified: false, ..project.record.clone() }).unwrap();
         switch_storage(&project.record).unwrap();
         project.open();
+        project
+    }
+
+    /// Its folder with the project in both forms, as a backup copied over one from before a storage change has it.
+    fn both_forms(newer: &str) -> Self {
+        let project = Self::new(false);
+        let Conversion { staged, saved, .. } = &project.record;
+        move_children(staged, &project.root, &[]).unwrap();
+        for at in [staged, saved] { fs::remove_dir(at).unwrap(); }
+        fs::remove_file(receipt_path(&project.root)).unwrap();
+        fs::remove_file(project.view.join(TRANSITION_VERIFY)).unwrap();
+        let [plain, encrypted] = [&project.root, &project.view].map(|at| at.join(db::DB));
+        fs::copy(&plain, &encrypted).unwrap();
+        let named = |at: &FsPath, name: &str| db::set_identity(&mut db::open(at).unwrap(), at, &project.id, name, None).unwrap();
+        match newer {
+            "plain" => named(&plain, "edited since"),
+            "encrypted" => named(&encrypted, "edited since"),
+            // A file that was still on its machine has come since.
+            "a plain file" => {
+                db::open(&encrypted).unwrap().execute_batch("INSERT INTO lock_files VALUES ('00', '{}')").unwrap();
+                db::open(&plain).unwrap().execute_batch("UPDATE meta SET value = value + 1 WHERE key = 'seq'").unwrap();
+            }
+            // The list of the decryption it's from is still there.
+            "plain, listed" => {
+                named(&plain, "edited since");
+                let files: Files = listing(&project.root).into_iter().filter(|(path, _)| !path.starts_with(BACKING) && path != FsPath::new(KEYBAG_FILE)).collect();
+                save_snapshot(&project.root, &files).unwrap();
+            }
+            "each" => { named(&plain, "edited here"); named(&encrypted, "edited there"); }
+            "same" => {}
+            _ => fs::write(&plain, "no database").unwrap(),
+        }
         project
     }
 
@@ -2381,6 +2413,79 @@ async fn a_readable_copy_that_can_t_go_in_stays_and_says_why() {
     project.take_in();
     let told = status(&project.root).kept;
     assert!(project.aside().join("clip.mp4").is_file() && told[0].contains("is an unencrypted project with files of this one"), "{told:?}");
+}
+
+/// A folder can have the project twice, encrypted and not. The newer one opens, and the encrypted one if neither has all the other has.
+/// The other stays whole, wherever that stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_in_both_forms_opens_as_its_newer_version() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for newer in ["plain", "a plain file", "plain, listed", "encrypted", "each", "same", "unreadable"] {
+        // Stopped at each step once each way: a test has only so many files to open.
+        for after in if ["plain", "encrypted"].contains(&newer) { 0.. } else { 99.. } {
+            let project = Replacing::both_forms(newer);
+            let plain = newer.contains("plain");
+            let (root, base) = (&project.root, project.root.parent().unwrap());
+            let told = status(root).kept;
+            assert!(told.len() == 1 && told[0].contains("has the project twice"), "{newer}: {told:?}");
+            assert_eq!(status(root).state, "storage_update_required", "one of them can be read");
+            assert_eq!(plain_is_newer(root, &project.view).unwrap(), plain, "{newer}");
+            let database = fs::read(root.join(db::DB)).unwrap();
+            let sealed = contents(&root.join(BACKING));
+            let whole = |at: &FsPath| fs::read(at.join(db::DB)).is_ok_and(|held| held == database) && fs::read(at.join("clip.mp4")).is_ok_and(|held| held == CLIP);
+            let still_sealed = |at: &FsPath| at.join(KEYBAG_FILE).is_file() && contents(&at.join(BACKING)) == sealed;
+            let info = project.created.keybag.info();
+            let cut = stopped(after, || keep_form(root, &info, plain));
+            // As the next opening does.
+            recover_opening(root).unwrap();
+            if both_forms(root) { keep_form(root, &info, plain).unwrap(); }
+            if plain {
+                let aside = base.join("film-encrypted-copy");
+                assert!(whole(root) && !encrypted(root) && still_sealed(&aside) && !aside.join(db::DB).exists(), "{newer}, step {after}");
+                let told = status(root).kept;
+                assert!(told.len() == 1 && told[0].contains(aside.to_str().unwrap()) && told[0].contains("an earlier version of the project, still encrypted"), "{newer}, step {after}: {told:?}");
+            } else {
+                assert!(still_sealed(root) && !root.join(db::DB).exists(), "{newer}, step {after}");
+                project.open();
+                let told = project.unlock().unwrap().vault.kept;
+                assert!(told.len() == 1 && still_sealed(root), "{newer}, step {after}: {told:?}");
+                assert!(whole(&project.kept()), "{newer}, step {after}: {told:?}");
+            }
+            assert!(project.cleaned_up(), "{newer}, step {after}");
+            if !cut { break; }
+        }
+    }
+}
+
+/// If the encrypted version can't be read whole, neither is touched, and the answer says where the other is.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_in_both_forms_stays_if_its_encrypted_version_can_t_be_read() {
+    use std::os::unix::fs::FileExt as _;
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::both_forms("plain");
+    let database = project.view.join(db::DB);
+    let conn = db::open(&database).unwrap();
+    let page: u64 = conn.query_row("SELECT (rootpage - 1) * (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name = 'lock_files'", [], |row| row.get(0)).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+    fs::OpenOptions::new().write(true).open(&database).unwrap().write_all_at(&[0xff; 512], page).unwrap();
+    let refused = plain_is_newer(&project.root, &project.view).unwrap_err();
+    assert!(refused.message.contains("nothing was changed") && refused.message.contains(project.root.to_str().unwrap()), "{refused:?}");
+}
+
+/// Beside its original, the unencrypted version of the two opens too, as a copy with an id of its own. An encrypted one doesn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_unencrypted_version_opens_beside_its_original() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::both_forms("plain");
+    let original = project.root.with_file_name("original");
+    native_project(&original, &project.id);
+    project.api.calcifer.store().project_opened(&project.id, "film", &original, None, None).unwrap();
+    assert_eq!(refuse_beside_original(&project.api, &project.root, &project.id).unwrap_err().code, "vault_project_copy");
+    keep_form(&project.root, &project.created.keybag.info(), true).unwrap();
+    let opened = tokio::task::block_in_place(|| opened_as_itself(&project.api, &project.root)).unwrap();
+    assert!(opened.id != project.id && opened.root == project.root, "{}", opened.id);
 }
 
 /// The record of a project's copies comes with its folder, and so does what's in the project.

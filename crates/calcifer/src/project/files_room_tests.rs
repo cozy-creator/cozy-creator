@@ -16,7 +16,7 @@ const ZEROS: &str = "20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa11
 const ZEROS_8: &str = "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74";
 
 /// An encrypted project, and a rental called rental that has `room` for one run's files.
-fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project>, TestVault) {
+pub(super) fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project>, TestVault) {
     let api = build_test_api(root);
     let vault = open_test_vault(&api, root, "room", "a passphrase");
     let project = api.projects.open(&api, &vault.root).unwrap();

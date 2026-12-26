@@ -264,35 +264,15 @@ pub fn warp_affine_rgb_bilinear(
     Ok(RgbImage::new(dst_w, dst_h, out)?)
 }
 
-/// Result of aligning a detected face onto a canonical square crop via [`warp_face_align`].
-#[derive(Debug, Clone)]
-pub struct AlignedFace {
-    /// Warped aligned square face crop (`out_size × out_size`).
-    pub image: RgbImage,
-    /// Similarity transform mapping source canvas coordinates -> aligned crop coordinates.
-    pub forward: SimilarityTransform,
-    /// Analytical inverse transform mapping aligned crop coordinates -> source canvas coordinates.
-    pub inverse: SimilarityTransform,
-    /// Canonical destination 5-point landmarks inside `image`.
-    pub dst_landmarks: [[f64; 2]; 5],
-}
-
 /// Align a face defined by 5-point `landmarks` in `src` onto `template` at `out_size × out_size`.
 pub fn warp_face_align(
     src: &RgbImage,
     landmarks: &[[f32; 2]; 5],
     template: AlignTemplate,
     out_size: usize,
-) -> Result<AlignedFace> {
+) -> Result<RgbImage> {
     let dst_landmarks = template.landmarks_for_size(out_size)?;
     let src_landmarks = landmarks_f32_to_f64(landmarks);
     let forward = estimate_similarity_transform(&src_landmarks, &dst_landmarks)?;
-    let inverse = forward.inverse()?;
-    let image = warp_affine_rgb_bilinear(src, out_size, out_size, &forward)?;
-    Ok(AlignedFace {
-        image,
-        forward,
-        inverse,
-        dst_landmarks,
-    })
+    warp_affine_rgb_bilinear(src, out_size, out_size, &forward)
 }

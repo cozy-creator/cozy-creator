@@ -2,7 +2,7 @@
 //! one path: its plan (journaled when it binds models, else weightless) on the pool.
 use platform::process::Birth;
 use crate::{
-    catalog::Catalog,
+    catalog::{Catalog, HeldGeneration},
     execution::Engine,
     gpu_service::{Plan, Pool},
     journal::Execution,
@@ -12,7 +12,6 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::File,
     io,
     path::Path,
     sync::{Arc, Mutex},
@@ -47,7 +46,7 @@ pub(crate) struct Service {
     builtins: std::sync::RwLock<crate::registry::Builtins>,
     parallelism: usize,
     stopped: Mutex<bool>,
-    retained: Mutex<HashMap<RunKey, Arc<File>>>,
+    retained: Mutex<HashMap<RunKey, HeldGeneration>>,
     pool: Mutex<Option<Arc<Pool>>>,
     /// The child-call broker and weights grants.
     calls: Mutex<Option<Arc<crate::calls::Calls>>>,
@@ -223,14 +222,15 @@ impl Service {
         if !skip_startup_journal {
             service.engine.reconcile()?;
             // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
-            // Keep queued runs' generations alive, including a prior boot's.
+            // Keep queued runs' generations alive, including a prior boot's. An encrypted project's run finds its own once that opens.
             for record in service.engine.nonterminal(usize::MAX)? {
-                if let Ok(held) = service.catalog.resolve(&record.invocation.generation) {
+                let closed = record.invocation.local_private.as_ref().is_some_and(|project| !project.ordinary);
+                if let Some(held) = (!closed).then(|| service.catalog.resolve(&record.invocation.generation).ok()).flatten() {
                     service
                         .retained
                         .lock()
                         .unwrap()
-                        .insert(service.engine.run_key(&record.id), held.retention());
+                        .insert(service.engine.run_key(&record.id), held);
                 }
                 if let Some(pending) = record.held_outcome() {
                     for birth in pending.processes {
@@ -240,6 +240,10 @@ impl Service {
                     service.engine.end_orphan(birth)?;
                 }
             }
+            service.clear_unnamed_packages();
+        }
+        for old in ["gpu/interfaces", "execution/tmp/wasm-objects"] {
+            let _ = std::fs::remove_dir_all(root.join(old)); // nothing uses it
         }
         let owner = service.clone();
         let dispatch = std::thread::Builder::new()
@@ -394,6 +398,13 @@ impl Service {
         invocation.degree = call.degree;
         invocation.widths = call.widths;
         invocation.parent = call.parent;
+        // Before it's bound, as dispatch may take it at once.
+        let mut retained = self.retained.lock().unwrap();
+        // Waiting runs of a package share its record.
+        let shared = retained.values().find(|other| other.is(&held)).cloned();
+        let earlier = retained.insert(self.engine.run_key(id), shared.unwrap_or_else(|| held.clone()));
+        drop(retained);
+        drop((earlier, held));
         // A run doesn't fail because the journal can't take what it's bound to, or its known answer, just now: it says what it waits for,
         // and goes on once the journal takes a write. What other runs do meanwhile changes nothing, so it isn't woken by that.
         let bind = || self.engine.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone());
@@ -410,17 +421,30 @@ impl Service {
             std::thread::sleep(std::time::Duration::from_secs(1));
             bound = self.engine.writable(id).and_then(|()| bind());
         }
-        let record = bound?;
-        self.retain(&record, held.retention());
-        Ok(record)
+        bound
     }
-    fn retain(&self, record: &Execution, hold: Arc<File>) {
-        if !record.state.terminal() {
-            self.retained
-                .lock()
-                .unwrap()
-                .insert(self.engine.run_key(&record.id), hold);
+    /// Lets go of the packages of runs that have ended. One in a project's folder is closed by that project's own thread: a folder that
+    /// doesn't answer holds up no other run.
+    fn let_go_of_ended(&self) {
+        let mut ended: Vec<RunKey> = self.retained.lock().unwrap().keys().cloned().collect();
+        ended.retain(|key| match self.engine.state_in_scope(key) {
+            Ok(state) => state.terminal(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        });
+        let mut retained = self.retained.lock().unwrap();
+        let mut others = vec![];
+        for package in ended.iter().filter_map(|key| retained.remove(key)) {
+            match package.project.clone() {
+                Some(project) => self.engine.later_by(project, move || drop(package)),
+                None => others.push(package),
+            }
         }
+        drop(retained);
+    }
+    /// Before `project` closes: nothing holds a package in it for a run that has ended.
+    pub(crate) fn let_go_in(&self, project: &str) {
+        self.let_go_of_ended();
+        self.engine.caught_up(project);
     }
     /// An install or GPU configuration changed what can dispatch.
     pub(crate) fn changed_environment(&self) -> io::Result<()> {
@@ -428,7 +452,7 @@ impl Service {
         Ok(())
     }
     /// A package installed: updates reclaim accounting and notifies activity.
-    pub(crate) fn installed(&self, _held: &crate::catalog::HeldGeneration) {
+    pub(crate) fn installed(&self, _held: &HeldGeneration) {
         crate::reclaim::environments_changed();
         self.engine.notify_activity();
     }
@@ -525,13 +549,7 @@ impl Service {
                 errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
             });
         }
-        self.retained.lock().unwrap().retain(|key, _| {
-            match self.engine.state_in_scope(key) {
-                Ok(state) => !state.terminal(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            }
-        });
+        self.let_go_of_ended();
         errors.extend(self.dispatch_ready(&scopes).err());
         errors
     }
@@ -624,6 +642,29 @@ impl Service {
     fn letting(&self) -> (BTreeSet<u32>, BTreeMap<u32, crate::gpu_service::LoadedModels>) {
         let idle = self.pool().map(|pool| pool.idle_executors().into_iter().flat_map(|(pids, _)| pids).collect()).unwrap_or_default();
         (idle, self.pool().map(|pool| pool.executor_models()).unwrap_or_default())
+    }
+    /// Deletes projects' own packages that nothing here names any more. One that can't be deleted is the sweep's (`reclaim`).
+    fn clear_unnamed_packages(&self) {
+        let unnamed = || {
+            let named = self.engine.read_journal(|journal| Ok(&journal.shared_generations()? | &journal.unsettled_generations()?))?;
+            Ok::<_, io::Error>(&self.catalog.of_projects()? - &named)
+        };
+        let deleted = unnamed().and_then(|unnamed| each(unnamed, |own| crate::reclaim::remove_generation(self.catalog.root().join(own)).map(drop)));
+        if let Err(error) = deleted {
+            tracing::warn!("projects' own packages that nothing uses weren't all deleted: {}", crate::private_io::kind(&error));
+        }
+    }
+    /// Sees to it that the current encrypted project's own packages are in it, and nowhere else once that holds for each project that has them.
+    pub(crate) fn own_packages_in_project(&self, actor: &str) -> io::Result<()> {
+        let Some(packages) = crate::private_io::packages()? else { return Ok(()) };
+        let shared = self.catalog.of_projects()?;
+        each(self.engine.installations(actor)?.into_iter().map(|installed| installed.generation).filter(|own| shared.contains(own)), |own| {
+            self.catalog.copy_into(&packages, &own)?;
+            if self.engine.with_journal(|journal| journal.has_its_own(actor, &own))? {
+                crate::reclaim::remove_generation(self.catalog.root().join(&own))?;
+            }
+            Ok(())
+        })
     }
     /// `actor`'s installations `named` leave the journal, their warm set members and the GPU
     /// pool. Each environment no installation or unfinished run names any more is deleted,
@@ -1298,7 +1339,7 @@ impl Service {
         if !self.engine.files_in_memory() {
             return Ok(0);
         }
-        let (held, run) = (self.catalog.resolve(&record.invocation.generation)?, &record.invocation);
+        let (held, run) = (self.held(record)?, &record.invocation);
         let function = api::interface::entrypoint(&held.record.interface, &run.entrypoint);
         function.map_or(Ok(0), |function| self.engine.files_size(&record.id, function, &run.input, &run.inputs))
     }
@@ -1354,6 +1395,11 @@ impl Service {
         let Some((since, why)) = self.waits.lock().unwrap().remove(key).filter(|(_, why)| !why.is_empty()) else { return };
         tracing::info!(run = %record.id, "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
     }
+    /// The package `record` runs, as it was found when the run was prepared: dispatch asks no project's folder.
+    fn held(&self, record: &Execution) -> io::Result<HeldGeneration> {
+        let held = self.retained.lock().unwrap().get(&self.engine.run_key(&record.id)).cloned();
+        held.map_or_else(|| self.catalog.resolve(&record.invocation.generation), Ok)
+    }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
         crate::private_io::within(Engine::project_of(record)?, || self.plan_scoped(pool, record))
@@ -1378,7 +1424,7 @@ impl Service {
         record: &Execution,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<Offered> {
-        let held = match self.catalog.resolve(&record.invocation.generation) {
+        let held = match self.held(record) {
             Ok(held) => held,
             Err(error) => {
                 self.engine.refuse(
@@ -1424,7 +1470,7 @@ impl Service {
         record: &Execution,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<crate::gpu_service::Submitted>> {
-        let held = match self.catalog.resolve(&record.invocation.generation) {
+        let held = match self.held(record) {
             Ok(held) => held,
             Err(error) => {
                 self.engine.refuse(
@@ -1473,6 +1519,11 @@ const WAITS_FOR_ROOM: &str = "waiting for memory for its files";
 
 /// The most `free_executor_holds` waits for what busy executors let go to leave the store's holds.
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Does `act` for each of `all`, also after one fails; the last error.
+fn each<T>(all: impl IntoIterator<Item = T>, act: impl Fn(T) -> io::Result<()>) -> io::Result<()> {
+    all.into_iter().filter_map(|one| act(one).err()).last().map_or(Ok(()), Err)
+}
 
 /// What a waiting reason says without its counts (`52GB to download`, `215MB of 18GB`, `305 of 484 pieces`): its words.
 fn gist(why: &str) -> String {

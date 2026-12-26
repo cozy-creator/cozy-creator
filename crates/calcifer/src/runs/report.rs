@@ -67,8 +67,8 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::Deserialize
     Ok(T::deserialize(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
-/// Its executor's memory (Engine's `call_memory`): driver high-water marks and, under `stats`,
-/// the invoke reply's own `memory`: per GPU, Runtime's record beside its fill ceilings.
+/// Its executor's memory (Engine's `call_memory`): the driver's high-water marks, and `stats`, per GPU the runtime's record beside its fill
+/// ceilings. Only runs of the older runtimes have `stats`.
 /// This CLI projection reads the fields it displays, without loading an allocator.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]

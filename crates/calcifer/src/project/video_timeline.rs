@@ -159,7 +159,14 @@ pub(super) fn snapshot(
         let tool = t.trim().split('@').next().unwrap_or(t).trim().trim_start_matches("_/");
         matches!(tool, "minimax-h3/generate" | "minimax-h3/edit")
     }) {
-        for key in ["audio", "edit", "quality", "seed", "turbo"] {
+        for key in [
+            "edit",
+            "generate_audio",
+            "hear_source_audio",
+            "quality",
+            "seed",
+            "turbo",
+        ] {
             if let Some(v) = held.get(key).filter(|v| !v.is_null()) {
                 fields.retain(|(k, _)| k != key);
                 fields.push((key.to_owned(), v.clone()));

@@ -1,4 +1,4 @@
-//! Read-only CAS store and checkpoint reader (`tfs-315`).
+//! Read-only CAS store, and opening the checkpoints in it (`tfs-315`).
 //!
 //! Zero writes, zero GC, zero locks, zero HTTP, zero async runtime.
 //! Reads `<root>/{format, blobs/<aa>/<bb>/<sha256>, refs/<org>/<name>.json}` as well as plain
@@ -9,17 +9,14 @@ pub mod file;
 pub mod folder;
 pub mod records;
 
-pub use checkpoint::{
-    component_weights_fingerprint_header, Checkpoint, ObjectFetcher, Selection,
-    ValidatedCheckpointMeta, ValidatedComponentMeta,
-};
+pub use checkpoint::{component_weights_fingerprint_header, OpenedCheckpoint, Selection};
 
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::err::{Code, Refusal};
-use crate::format::{self, is_digest, Header, Model, ObjectRef, Tree};
+use crate::format::{self, is_digest, Header, ObjectRef, Tree};
 
 /// On-disk store format version number (`tensorfs.store/1`).
 pub const STORE_FORMAT: u32 = 1;
@@ -231,83 +228,46 @@ impl ReadOnlyStore {
         Ok(bytes)
     }
 
-    /// Read a model ref (`org/name`) from `refs/` without touching or locking disk.
-    pub fn get_ref(&self, name: &str) -> Result<Option<Model>> {
-        records::read_ref_in(&self.root, name)
-    }
-
-    /// List all valid model ref names under `refs/`.
-    pub fn list_refs(&self) -> Result<Vec<String>> {
-        records::list_refs_in(&self.root)
-    }
-
     /// Parse a commit [`Tree`] document by [`ObjectRef`].
     pub fn tree(&self, tree: &ObjectRef) -> Result<Tree> {
         Ok(Tree::from_json(&self.read_document(tree)?)?)
     }
 
-    /// Open a read-only [`Checkpoint`] by its `.cozytensors` header [`ObjectRef`] without
-    /// enforcing Strassen's closed [`crate::ExecLayout::validate_header`] allowlist.
+    /// Open the checkpoint whose `.cozytensors` header is `header`, with any encoding in it.
     ///
-    /// Intended for consumers with broader scheme support (`ggml.*` block types and decodable
-    /// schemes like `mxfp4`, `mxfp8`, `gptq.*`, `awq.*`, and `bnb.*`) that validate per-tensor on
-    /// load. Strassen weight loaders MUST continue using
-    /// [`Self::checkpoint`] / [`Self::open_canonical_checkpoint`].
-    pub fn checkpoint_unvalidated(&self, header: &ObjectRef) -> Result<Checkpoint> {
+    /// For readers of more schemes than Strassen's closed set (`ggml.*` block types, `mxfp4`,
+    /// `gptq.*`, `awq.*`, `bnb.*`), which check each tensor as they load it.
+    pub fn checkpoint_unvalidated(&self, header: &ObjectRef) -> Result<OpenedCheckpoint> {
         let parsed = Header::from_cbor(&self.read_document(header)?)?;
-        Ok(Checkpoint::from_store(
-            self.clone(),
-            header.clone(),
-            parsed,
-            Default::default(),
-        ))
+        Ok(OpenedCheckpoint::new(header.clone(), parsed, Default::default()))
     }
 
-    /// Open a read-only [`Checkpoint`] by its `.cozytensors` header [`ObjectRef`], enforcing
-    /// canonical [`crate::ExecLayout::validate_header`] fail-closed before returning (`tfs-315`).
-    pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
-        let ck = self.checkpoint_unvalidated(header)?;
-        ck.validate_canonical()?;
-        Ok(ck)
+    /// Open the checkpoint whose `.cozytensors` header is `header`; an encoding that Strassen
+    /// doesn't load is refused ([`OpenedCheckpoint::canonical`]).
+    pub fn checkpoint(&self, header: &ObjectRef) -> Result<OpenedCheckpoint> {
+        self.checkpoint_unvalidated(header)?.canonical()
     }
 
-    /// Open a read-only [`Checkpoint`] by header [`ObjectRef`] and strictly enforce
-    /// [`crate::ExecLayout::validate_header`] before returning (`tfs-315`, `tfs-316`).
-    pub fn open_canonical_checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
-        self.checkpoint(header)
-    }
-
-    /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`] without enforcing
-    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist (for broader-scheme
-    /// consumers).
-    pub fn at_checkpoint_unvalidated(&self, tree: &ObjectRef) -> Result<Checkpoint> {
+    /// Open the checkpoint of the commit `tree`, with any encoding in it.
+    pub fn at_checkpoint_unvalidated(&self, tree: &ObjectRef) -> Result<OpenedCheckpoint> {
         let parsed_tree = self.tree(tree)?;
-        let (_, header_ref) = parsed_tree.header()?;
-        let parsed_header = Header::from_cbor(&self.read_document(header_ref)?)?;
+        let (_, header) = parsed_tree.header()?;
+        let parsed = Header::from_cbor(&self.read_document(header)?)?;
         let repo_files = parsed_tree
             .repo_files()
             .map(|(p, r)| (p.to_owned(), r.clone()))
             .collect();
-        Ok(Checkpoint::from_store(
-            self.clone(),
-            header_ref.clone(),
-            parsed_header,
-            repo_files,
-        ))
+        Ok(OpenedCheckpoint::new(header.clone(), parsed, repo_files))
     }
 
-    /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`], enforcing
-    /// canonical [`crate::ExecLayout::validate_header`] fail-closed before returning (`tfs-315`).
-    pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<Checkpoint> {
-        let ck = self.at_checkpoint_unvalidated(tree)?;
-        ck.validate_canonical()?;
-        Ok(ck)
+    /// Open the checkpoint of the commit `tree`; an encoding that Strassen doesn't load is refused.
+    pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<OpenedCheckpoint> {
+        self.at_checkpoint_unvalidated(tree)?.canonical()
     }
 
-    /// Open a read-only [`Checkpoint`] by 64-hex-char digest (auto-detecting commit tree JSON
-    /// vs CBOR `.cozytensors` header) without enforcing Strassen's closed
-    /// [`crate::ExecLayout::validate_header`] allowlist (for broader-scheme consumers).
-    pub fn checkpoint_by_digest_unvalidated(&self, sha256: &str) -> Result<Checkpoint> {
+    /// Open a checkpoint by the digest of its commit tree (JSON) or its header (CBOR), with any
+    /// encoding in it.
+    pub fn checkpoint_by_digest_unvalidated(&self, sha256: &str) -> Result<OpenedCheckpoint> {
         let path = self.blob_path(sha256)?;
         let mut file = self.open_blob(sha256)?;
         let length = file.metadata().map_err(fail("stat", &path))?.len();
@@ -320,50 +280,93 @@ impl ReadOnlyStore {
         let mut bytes = Vec::with_capacity(length as usize);
         file.read_to_end(&mut bytes).map_err(fail("read", &path))?;
         drop(file);
+        let object = ObjectRef::new(sha256, bytes.len() as u64)?;
         if bytes.first() == Some(&b'{') && Tree::from_json(&bytes).is_ok() {
-            let tree_ref = ObjectRef::new(sha256, bytes.len() as u64)?;
-            return self.at_checkpoint_unvalidated(&tree_ref);
+            return self.at_checkpoint_unvalidated(&object);
         }
-        let header_ref = ObjectRef::new(sha256, bytes.len() as u64)?;
-        let parsed = Header::from_cbor(&bytes)?;
-        Ok(Checkpoint::from_store(
-            self.clone(),
-            header_ref,
-            parsed,
-            Default::default(),
-        ))
+        Ok(OpenedCheckpoint::new(object, Header::from_cbor(&bytes)?, Default::default()))
     }
 
-    /// Open a read-only [`Checkpoint`] by 64-hex-char digest (auto-detecting commit tree JSON
-    /// vs CBOR `.cozytensors` header), enforcing [`crate::ExecLayout::validate_header`] (`tfs-315`).
-    pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
-        let ck = self.checkpoint_by_digest_unvalidated(sha256)?;
-        ck.validate_canonical()?;
-        Ok(ck)
+    /// Open a checkpoint by the digest of its commit tree (JSON) or its header (CBOR); an encoding
+    /// that Strassen doesn't load is refused.
+    pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<OpenedCheckpoint> {
+        self.checkpoint_by_digest_unvalidated(sha256)?.canonical()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Metadata, Part, Tensor, Value};
+
+    fn write_blob(root: &Path, bytes: &[u8]) -> ObjectRef {
+        let object = ObjectRef::of(bytes);
+        let path = root.join("blobs").join(&object.sha256[..2]).join(&object.sha256[2..4]).join(&object.sha256);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        object
     }
 
-    /// Open a read-only in-memory checkpoint view (`header` CBOR + caller-owned small objects
-    /// `own`) backed by this store without writing any files or locks and without enforcing
-    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist.
-    pub fn view_unvalidated(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
-        let parsed = Header::from_cbor(header)?;
-        let own_map: std::collections::BTreeMap<String, std::sync::Arc<[u8]>> = own
-            .iter()
-            .map(|b| (ObjectRef::of(b).sha256, std::sync::Arc::from(b.as_slice())))
-            .collect();
-        Ok(Checkpoint::from_memory(
-            self.clone(),
-            ObjectRef::of(header),
-            parsed,
-            own_map,
-        ))
-    }
+    #[test]
+    fn every_way_to_open_refuses_an_encoding_outside_the_closed_set_unless_asked_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("format"), format!("{STORE_FORMAT_STR}\n")).unwrap();
+        let chunk = write_blob(dir.path(), &[0u8; 4096]);
+        let tokenizer = write_blob(dir.path(), b"{\"vocab\": 42}");
+        let header = Header::new(
+            vec![chunk],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "4", "LlamaForCausalLM"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "q3.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 256],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q3_k".into(),
+                            params: BTreeMap::from([("block_size".into(), Value::Int(256))]),
+                        },
+                        parts: vec![Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 1, 110], chunk: 0, offset: 0, length: 220 }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap()
+        .to_cbor()
+        .unwrap();
+        let object = write_blob(dir.path(), &header);
+        let tree = Tree::of("q3_k", object.clone(), &BTreeMap::from([("tokenizer.json".into(), tokenizer.clone())])).unwrap();
+        let tree = write_blob(dir.path(), &tree.to_json().unwrap());
 
-    /// Open a read-only in-memory checkpoint view (`header` CBOR + caller-owned small objects
-    /// `own`) backed by this store without writing any files or locks (`tfs-315`).
-    pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
-        let ck = self.view_unvalidated(header, own)?;
-        ck.validate_canonical()?;
-        Ok(ck)
+        let store = ReadOnlyStore::open(dir.path()).unwrap();
+        for refused in [
+            store.checkpoint(&object),
+            store.at_checkpoint(&tree),
+            store.checkpoint_by_digest(&object.sha256),
+            store.checkpoint_by_digest(&tree.sha256),
+            OpenedCheckpoint::of(&header).unwrap().canonical(),
+        ] {
+            assert!(refused.unwrap_err().to_string().contains("ggml.q3_k"));
+        }
+        for (opened, files) in [
+            (store.checkpoint_unvalidated(&object), 0),
+            (store.at_checkpoint_unvalidated(&tree), 1),
+            (store.checkpoint_by_digest_unvalidated(&object.sha256), 0),
+            (store.checkpoint_by_digest_unvalidated(&tree.sha256), 1),
+            (OpenedCheckpoint::of(&header), 0),
+        ] {
+            let opened = opened.unwrap();
+            assert_eq!(opened.id, object);
+            assert_eq!(opened.header.components()[0].name, "model");
+            assert_eq!(opened.repo_files.len(), files);
+        }
     }
 }

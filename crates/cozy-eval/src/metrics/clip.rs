@@ -220,23 +220,6 @@ pub struct ClipVisionConfig {
 }
 
 impl ClipVisionConfig {
-    /// OpenAI CLIP ViT-B/32 (`image_size=224`, `patch_size=32`, `hidden=768`, `12` layers, `QuickGELU`).
-    pub fn openai_vit_b_32() -> Self {
-        Self {
-            image_size: 224,
-            patch_size: 32,
-            num_channels: 3,
-            hidden_size: 768,
-            intermediate_size: 3072,
-            num_hidden_layers: 12,
-            num_attention_heads: 12,
-            layer_norm_eps: CLIP_LAYER_NORM_EPS,
-            activation: ClipActivation::QuickGelu,
-            with_projection: true,
-            projection_dim: 512,
-        }
-    }
-
     /// OpenAI CLIP ViT-L/14 (`image_size=224`, `patch_size=14`, `hidden=1024`, `24` layers, `QuickGELU`).
     pub fn openai_vit_l_14() -> Self {
         Self {
@@ -251,23 +234,6 @@ impl ClipVisionConfig {
             activation: ClipActivation::QuickGelu,
             with_projection: true,
             projection_dim: 768,
-        }
-    }
-
-    /// LAION OpenCLIP ViT-H/14 (`image_size=224`, `patch_size=14`, `hidden=1280`, `32` layers, `GELU(erf)`).
-    pub fn openclip_vit_h_14() -> Self {
-        Self {
-            image_size: 224,
-            patch_size: 14,
-            num_channels: 3,
-            hidden_size: 1280,
-            intermediate_size: 5120,
-            num_hidden_layers: 32,
-            num_attention_heads: 16,
-            layer_norm_eps: CLIP_LAYER_NORM_EPS,
-            activation: ClipActivation::GeluErf,
-            with_projection: true,
-            projection_dim: 1024,
         }
     }
 
@@ -333,11 +299,6 @@ impl ClipVisionConfig {
     #[inline]
     pub fn num_tokens(&self) -> usize {
         self.num_patches() + 1
-    }
-
-    #[inline]
-    pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
     }
 
     /// Infer [`ClipVisionConfig`] from a normalized safetensors tensor map (keys prefixed with
@@ -623,20 +584,6 @@ impl NativeClipScorer {
         Ok((pooled, features.next().transpose()?))
     }
 
-    /// Extract raw unnormalized CLIP vision feature vector (`visual_projection(post_layernorm(CLS))`,
-    /// falling back to `post_layernorm(CLS)` when `visual_projection` is absent), suitable for
-    /// CLIP-FID and CLIP-KID distribution metrics.
-    pub fn extract_image_features(&self, rgb: &RgbImage) -> Result<Vec<f64>> {
-        let (pooled, projected) = self.encode_image_raw(rgb)?;
-        Ok(projected.unwrap_or(pooled))
-    }
-
-    /// Extract L2-normalized CLIP vision pooled embedding (`post_layernorm(CLS)`).
-    pub fn encode_image_pooled(&self, rgb: &RgbImage) -> Result<Vec<f64>> {
-        let (pooled, _projected) = self.encode_image_raw(rgb)?;
-        l2_normalize_f64(&pooled)
-    }
-
     /// Extract L2-normalized CLIP vision projected embedding (`visual_projection(pooled)`, or
     /// `pooled` when the checkpoint has no separate `visual_projection`).
     pub fn encode_image_projected(&self, rgb: &RgbImage) -> Result<Vec<f64>> {
@@ -655,10 +602,6 @@ impl NativeClipScorer {
 }
 
 impl SubjectSimilarityScorer for NativeClipScorer {
-    fn name(&self) -> &str {
-        &self.label
-    }
-
     fn score_subject_pair(&self, reference: &RgbImage, candidate: &RgbImage) -> Result<f64> {
         self.clip_image_similarity(reference, candidate)
     }

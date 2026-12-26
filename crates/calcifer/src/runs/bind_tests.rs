@@ -993,4 +993,91 @@ async fn cl1453_fail_fast_rejects_num_images_batch_size_and_incompatible_field_s
     assert_eq!(ok.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
     assert_eq!(ok.payload["prompt"]["references"][0]["file"], json!(digest_a.to_string()));
     assert_eq!(ok.payload["prompt"]["references"][1]["file"], json!(digest_b.to_string()));
+
+    // 5. MiniMax-H3 prompt reference audio metadata (`use_audio`, `voice_owner`) passes Calcifer
+    //    bind validation cleanly (`cr-611`).
+    let h3_iface = api::builtins::find("minimax-h3")
+        .expect("minimax-h3")
+        .interface();
+    let h3_gen = h3_iface
+        .callables
+        .iter()
+        .find(|c| c.name == "generate")
+        .expect("minimax-h3/generate callable");
+    let digest_vid = api::ids::Digest::of(b"ref-vid-mp4");
+    let digest_aud = api::ids::Digest::of(b"ref-aud-wav");
+    let handle_img = api::ids::artifact_handle(&digest_a);
+    let handle_vid = api::ids::artifact_handle(&digest_vid);
+    let handle_aud = api::ids::artifact_handle(&digest_aud);
+    let h3_vid_res = crate::artifacts::ResolvedArtifact {
+        digest: digest_vid,
+        length: 64,
+        media_type: "video/mp4".into(),
+        project_id: None,
+        machine: Some("pod-a".into()),
+        run_id: None,
+        sent_id: None,
+        output: None,
+        lease_id: None,
+        local_path: None,
+    };
+    let h3_aud_res = crate::artifacts::ResolvedArtifact {
+        digest: digest_aud,
+        length: 64,
+        media_type: "audio/wav".into(),
+        project_id: None,
+        machine: Some("pod-a".into()),
+        run_id: None,
+        sent_id: None,
+        output: None,
+        lease_id: None,
+        local_path: None,
+    };
+    let h3_terms = Terms {
+        input: Some(
+            serde_json::from_value(json!({
+                "prompt": {
+                    "text": "<Hero> (S1) speaks in <Clip>.",
+                    "references": [
+                        { "key": "Hero", "type": "image", "file": "img_ref" },
+                        { "key": "Clip", "type": "video", "file": "vid_ref", "use_audio": true },
+                        { "key": "Voice", "type": "audio", "file": "aud_ref", "voice_owner": "Picture 1" }
+                    ]
+                },
+                "hear_source_audio": true,
+                "generate_audio": true
+            }))
+            .unwrap(),
+        ),
+        inputs: vec![],
+        input_text: None,
+        assets: vec![
+            FileTerm { name: Some("img_ref".into()), file: handle_img },
+            FileTerm { name: Some("vid_ref".into()), file: handle_vid },
+            FileTerm { name: Some("aud_ref".into()), file: handle_aud },
+        ],
+        fidelities: vec![],
+        loras: vec![],
+        key: "cr611-prompt-ref-audio".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips {
+            dir: dir.path().join("clips"),
+            home: platform::paths::Home::under(dir.path()),
+        },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![resolved_a.clone(), h3_vid_res, h3_aud_res]),
+    };
+    let h3_ok = bind(
+        "_/minimax-h3/generate",
+        None,
+        "",
+        &h3_iface,
+        h3_gen,
+        &h3_terms,
+    )
+    .await
+    .expect("H3 prompt reference use_audio & voice_owner must pass Calcifer bind");
+    assert_eq!(h3_ok.payload["prompt"]["references"][1]["use_audio"], json!(true));
+    assert_eq!(h3_ok.payload["prompt"]["references"][2]["voice_owner"], json!("Picture 1"));
 }

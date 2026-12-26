@@ -40,6 +40,8 @@ export interface ModelPromptReference {
   media: ModelMediaInput;
   role?: string | null;
   description?: string | null;
+  use_audio?: boolean;
+  voice_owner?: string | null;
 }
 
 /** Structured prompt object or plain text string. */
