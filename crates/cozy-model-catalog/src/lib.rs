@@ -786,4 +786,56 @@ mod tests {
             .collect();
         assert_eq!(primary_slots, vec!["model"]);
     }
+
+    #[test]
+    fn qwen_image_2_canvas_recommended_steps_and_strict_quant_recipes() {
+        let spec = &models::qwen_image_2::SPEC;
+        let canvas = spec.canvas.expect("qwen-image-2 canvas policy");
+        assert_eq!(
+            (canvas.grid, canvas.min_side, canvas.max_side, canvas.max_mp, canvas.default_mp),
+            (32, 64, 4096, 16.0, 4.0)
+        );
+        let rec = spec
+            .prompting
+            .recommended
+            .expect("qwen-image-2 recommended defaults");
+        assert_eq!(rec.steps, Some(40));
+
+        let recipe_names: Vec<&str> = spec.recipes.iter().map(|r| r.name).collect();
+        assert_eq!(recipe_names, ["int8", "w4a8"]);
+        for recipe in spec.recipes {
+            assert!(
+                recipe.calibrate.is_none(),
+                "qwen-image-2 recipe {} must not reference Python calibrator",
+                recipe.name
+            );
+            assert!(
+                recipe
+                    .plan
+                    .include
+                    .contains(&"text_encoder.blk.*.attn_[qkv].weight")
+                    && recipe
+                        .plan
+                        .include
+                        .contains(&"text_encoder.blk.*.attn_output.weight"),
+                "qwen-image-2 recipe {} must tighten TE attention include globs",
+                recipe.name
+            );
+            assert!(
+                !recipe
+                    .plan
+                    .include
+                    .contains(&"text_encoder.blk.*.attn_[qkvo]*.weight"),
+                "qwen-image-2 recipe {} must not use loose attn_[qkvo]* glob",
+                recipe.name
+            );
+        }
+        let quantize_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
+        let out_ids: Vec<&str> = quantize_ep
+            .weights_outputs
+            .iter()
+            .map(|w| w.output_id)
+            .collect();
+        assert_eq!(out_ids, ["int8", "w4a8"]);
+    }
 }

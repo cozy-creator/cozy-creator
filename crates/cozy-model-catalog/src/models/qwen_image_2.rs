@@ -223,7 +223,6 @@ const UPSCALE_SLOTS: &[SlotSpec] = &[
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
     weights_output("int8"),
-    weights_output("svdq-nvfp4"),
     weights_output("w4a8"),
 ];
 
@@ -272,7 +271,8 @@ const QWEN2_RECIPE_INCLUDE: &[&str] = &[
     "transformer.transformer_blocks.*.attn.to_[qkv].weight",
     "transformer.transformer_blocks.*.attn.to_out.0.weight",
     "transformer.transformer_blocks.*.img_mlp.*.weight",
-    "text_encoder.blk.*.attn_[qkvo]*.weight",
+    "text_encoder.blk.*.attn_[qkv].weight",
+    "text_encoder.blk.*.attn_output.weight",
     "text_encoder.blk.*.ffn_[gud]*.weight",
 ];
 
@@ -281,7 +281,6 @@ const fn qwen2_recipe(
     lane: &'static str,
     export: &'static str,
     fingerprint: &'static str,
-    calibrate: Option<&'static str>,
     encodings: &'static [(&'static str, &'static str)],
 ) -> RecipeSpec {
     RecipeSpec {
@@ -289,7 +288,7 @@ const fn qwen2_recipe(
         lane,
         export,
         fingerprint,
-        calibrate,
+        calibrate: None,
         model_class: "QwenImage21Model",
         component_use: &[("denoise", &["transformer"]), ("encode", &["text_encoder"])],
         plan: QuantizePlanSpec {
@@ -309,17 +308,12 @@ const RECIPES: &[RecipeSpec] = &[
     qwen2_recipe(
         "int8", "int8", "INT8",
         "sha256:d589f0eec53010fbf2be21dc31482a181c04386d203aeeb5f4fef314e589b0d4",
-        None, &[("text_encoder.*", "ggml.q8_0")],
-    ),
-    qwen2_recipe(
-        "svdq_nvfp4", "svdq-nvfp4", "SVDQ_NVFP4",
-        "", Some("qwen_image_2.quantize:calibrate"),
-        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "svdq.nvfp4")],
+        &[("text_encoder.*", "ggml.q8_0")],
     ),
     qwen2_recipe(
         "w4a8", "w4a8", "W4A8",
         "sha256:a7cd0d09bc38560b3c7d8dfc53ccb8fc7f3eeb5657b67145dd646d62aa69f62c",
-        None, &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "w4a8.convrot")],
+        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "w4a8.convrot")],
     ),
 ];
 
@@ -341,7 +335,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_SLOTS,
     parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
+    canvas: Some(CanvasPolicy { grid: 32, min_side: 64, max_side: 4096, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
@@ -350,7 +344,7 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: false,
         recommended: Some(RecommendedDefaultsSpec {
             cfg: None,
-            steps: Some(28),
+            steps: Some(40),
             megapixels: Some(4.0),
             aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
         }),

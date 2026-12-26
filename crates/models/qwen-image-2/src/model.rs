@@ -212,12 +212,9 @@ pub fn forward_prefix_embed<'g>(
 
     let (mods_flat, _) = compute_mods_flat(ops, t_zero_sin, cfg, false)?;
 
-    // Exact zero-center RMSNorm: (x / rms) * (1 + w) = rms_norm(x) + rms_norm_weighted(x, w).
+    // Fused FP32 zero-centered RMSNorm: (x / rms) * (1 + w) without BF16 cancellation.
     let txt = ops.sub("txt_in");
-    let txt_normed = txt.add(
-        txt.rms_norm("text_norm_unit", prompt_3d, eps)?,
-        txt.rms_norm_weighted("text_norm", prompt_3d, eps)?,
-    )?;
+    let txt_normed = txt.rms_norm_zero_centered("text_norm", prompt_3d, eps)?;
     let txt_proj = txt.linear(
         "out_layer",
         txt.gelu(txt.linear("in_layer", txt_normed, d)?)?,
@@ -345,9 +342,24 @@ pub fn forward_prefix<'g>(
     let (mut h, mods) = (embedded[0], slice_block_mods(ops, embedded[1], cfg)?);
     let mut kv = Vec::with_capacity(2 * cfg.num_layers);
     for idx in 0..cfg.num_layers {
-        let made = forward_prefix_block(ops, idx, h, mods, cos_prefix, sin_prefix, prefix_segments, true, cfg)?;
-        h = made[0];
-        kv.extend_from_slice(&made[1..]);
+        let compute_next_h = idx + 1 < cfg.num_layers;
+        let made = forward_prefix_block(
+            ops,
+            idx,
+            h,
+            mods,
+            cos_prefix,
+            sin_prefix,
+            prefix_segments,
+            compute_next_h,
+            cfg,
+        )?;
+        if compute_next_h {
+            h = made[0];
+            kv.extend_from_slice(&made[1..]);
+        } else {
+            kv.extend_from_slice(&made);
+        }
     }
     Ok(kv)
 }
@@ -565,4 +577,211 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
 
     let refs: Vec<&_> = graphs.iter().collect();
     derive_manifest_from_graphs(&refs, Some(WeightSlot::DEFAULT), is_quantizable_block_linear)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use strassen::SmArch;
+    use strassen::author::{CheckpointWeightStore, MemoryWeightResolver};
+    use strassen::diffusion::quantize_bf16;
+    use strassen::engine::Engine;
+    use strassen::exec::kernels::ExecTarget;
+    use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use strassen::exec::{ElementwiseOp, OpKind, bind_cuda_plan};
+    use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+    use super::*;
+
+    #[test]
+    fn forward_prefix_skips_dead_final_layer_q_attention_and_mlp() {
+        let mut cfg = QwenImage2Config::base_21();
+        cfg.num_layers = 4;
+        let (ctx_c, t_c, hd) = (
+            cfg.context_in_dim as usize,
+            cfg.timestep_embed_dim as usize,
+            cfg.attention_head_dim as usize,
+        );
+        let probe = Qwen2ManifestProbe;
+        let descs = [
+            ("p", TensorDesc::contiguous(vec![1, 8, ctx_c], DType::Bf16)),
+            ("t0", TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
+            ("cp", TensorDesc::contiguous(vec![8, hd / 2], DType::F32)),
+            ("sp", TensorDesc::contiguous(vec![8, hd / 2], DType::F32)),
+        ];
+        let runs = [PrefixScatterRun::Text { src_start: 0, len: 8 }];
+        let segs = [PrefixSegment { start: 0, end: 8, is_text: true }];
+        let graph = Ops::record_multi(&descs, &probe, |ops, ins| {
+            forward_prefix(ops, ins[0], None, ins[1], ins[2], ins[3], &runs, &segs, &cfg)
+        })
+        .expect("record forward_prefix");
+
+        assert_eq!(graph.outputs.len(), 2 * cfg.num_layers);
+
+        let manifest = derive_manifest_from_graphs(
+            &[&graph],
+            Some(WeightSlot::DEFAULT),
+            is_quantizable_block_linear,
+        )
+        .expect("derive manifest from forward_prefix");
+        let keys: BTreeSet<&str> = manifest.weights.iter().map(|w| w.key.as_str()).collect();
+
+        for layer in 0..(cfg.num_layers - 1) {
+            for suffix in [
+                "attn.to_q.weight",
+                "attn.to_k.weight",
+                "attn.to_v.weight",
+                "attn.norm_q.weight",
+                "attn.norm_k.weight",
+                "attn.to_out.0.weight",
+                "img_mlp.gate_layer.weight",
+                "img_mlp.proj.weight",
+                "img_mlp.out.weight",
+            ] {
+                let key = format!("transformer_blocks.{layer}.{suffix}");
+                assert!(keys.contains(key.as_str()), "non-final layer must use {key}");
+            }
+        }
+
+        let last = cfg.num_layers - 1;
+        for kept in ["attn.to_k.weight", "attn.to_v.weight", "attn.norm_k.weight"] {
+            let key = format!("transformer_blocks.{last}.{kept}");
+            assert!(keys.contains(key.as_str()), "final prefix layer must still emit KV via {key}");
+        }
+        for dead in [
+            "attn.to_q.weight",
+            "attn.norm_q.weight",
+            "attn.to_out.0.weight",
+            "img_mlp.gate_layer.weight",
+            "img_mlp.proj.weight",
+            "img_mlp.out.weight",
+        ] {
+            let key = format!("transformer_blocks.{last}.{dead}");
+            assert!(
+                !keys.contains(key.as_str()),
+                "final prefix layer must skip dead compute {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_prefix_embed_uses_fused_f32_zero_centered_text_norm_and_binds_on_sm89_and_sm120() {
+        let cfg = QwenImage2Config::base_21();
+        let (d, ctx_c, t_c) = (
+            cfg.hidden_dim() as usize,
+            cfg.context_in_dim as usize,
+            cfg.timestep_embed_dim as usize,
+        );
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "txt_in.text_norm.weight", vec![ctx_c]).unwrap();
+        r.insert_bf16("model", "txt_in.in_layer.weight", vec![d, ctx_c]).unwrap();
+        r.insert_bf16("model", "txt_in.out_layer.weight", vec![d, d]).unwrap();
+        r.insert_bf16("model", "time_text_embed.timestep_embedder.linear_1.weight", vec![d, t_c]).unwrap();
+        r.insert_bf16("model", "time_text_embed.timestep_embedder.linear_2.weight", vec![d, d]).unwrap();
+        r.insert_bf16("model", "modulation.1.weight", vec![4 * d, d]).unwrap();
+
+        let descs = [
+            ("p", TensorDesc::contiguous(vec![1, 16, ctx_c], DType::Bf16)),
+            ("t0", TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
+        ];
+        let runs = [PrefixScatterRun::Text { src_start: 0, len: 16 }];
+        let graph = Ops::record_multi(&descs, &r, |ops, ins| {
+            forward_prefix_embed(ops, ins[0], None, ins[1], &runs, &cfg)
+        })
+        .expect("record forward_prefix_embed");
+
+        let rms_nodes: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.op {
+                OpKind::RmsNorm { weight, zero_centered, .. } => Some((&n.name, weight, *zero_centered)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rms_nodes.len(), 1, "txt_in.text_norm must be a single fused RmsNorm op");
+        assert!(rms_nodes[0].2, "txt_in.text_norm must set zero_centered = true");
+        assert_eq!(
+            rms_nodes[0].1.as_ref().map(|w| w.key.as_str()),
+            Some("txt_in.text_norm.weight")
+        );
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, OpKind::Elementwise(ElementwiseOp::Add))),
+            "fused rms_norm_zero_centered must eliminate split BF16 Add"
+        );
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 2 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
+                .unwrap_or_else(|e| panic!("plan forward_prefix_embed on {target:?}: {e}"));
+            let plan = ladder.primary().expect("primary plan");
+            bind_cuda_plan(&graph, plan)
+                .unwrap_or_else(|e| panic!("bind_cuda_plan forward_prefix_embed on {target:?}: {e}"));
+        }
+
+        // Numerical accuracy proof on near-zero `(1 + w)` channels (`w = -0.99`, `-0.995`, `-1.02`)
+        // where split BF16 `bf16(x/rms) + bf16((x/rms)*w)` suffers up to ~46% cancellation error.
+        let weights_f32 = [-0.99_f32, -0.995, -1.02, -0.98, 0.0, 0.5, -1.5, 2.0];
+        let x_f32 = [1.35_f32, -2.1, 0.85, 3.2, -1.1, 0.75, -0.45, 1.9];
+        let dim = weights_f32.len();
+        let eps = cfg.eps;
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bf16("model", "txt_in.text_norm.weight", [dim], &weights_f32)
+            .unwrap();
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store)
+            .unwrap()
+            .with_default_slot("model");
+        let mut harness = LocalRunHarness::new();
+        let mut env = harness.env();
+        let got = host
+            .run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32_as(&x_f32, [1, 1, dim], DType::Bf16)?)
+                        .await?;
+                    let y = req
+                        .compute(&x, |ops, v| ops.sub("txt_in").rms_norm_zero_centered("text_norm", v, eps))
+                        .await?;
+                    req.readback(&y).await?.to_f32()
+                })
+            })
+            .unwrap();
+
+        let x_bf16: Vec<f32> = x_f32.iter().map(|&v| quantize_bf16(v)).collect();
+        let w_bf16: Vec<f32> = weights_f32.iter().map(|&v| quantize_bf16(v)).collect();
+        let mean_sq: f32 = x_bf16.iter().map(|&v| v * v).sum::<f32>() / (dim as f32);
+        let inv_rms = 1.0_f32 / (mean_sq + eps).sqrt();
+        for c in 0..dim {
+            let expected = quantize_bf16(x_bf16[c] * inv_rms * (1.0_f32 + w_bf16[c]));
+            assert_eq!(
+                got[c].to_bits(),
+                expected.to_bits(),
+                "channel {c} (w={}) must match exact FP32 zero-centered RMSNorm: got={} expected={}",
+                w_bf16[c],
+                got[c],
+                expected
+            );
+        }
+        // Confirm the old split BF16 formulation indeed had severe cancellation on `w = -0.99`.
+        let split_c0 = quantize_bf16(
+            quantize_bf16(x_bf16[0] * inv_rms) + quantize_bf16(x_bf16[0] * inv_rms * w_bf16[0]),
+        );
+        let rel_err_split = (split_c0 - got[0]).abs() / got[0].abs();
+        assert!(
+            rel_err_split > 0.15,
+            "expected >15% split BF16 cancellation on w=-0.99, got {rel_err_split:.3}"
+        );
+    }
 }
