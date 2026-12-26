@@ -1661,7 +1661,8 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                             ops, params.dit_cfg, &base_spec, xs[0], Some(xs[1]), st, static_v, cos_v, sin_v,
                             step_idx, None, None,
                         )?;
-                        Ok(vec![apply_flow_outpaint_velocity(ops, v_pred, xs[0], st, lb)?, a_pred])
+                        let v_pred = v_pred.map(|v| apply_flow_outpaint_velocity(ops, v, xs[0], st, lb)).transpose()?;
+                        Ok(vec![v_pred, a_pred])
                     })
                     .await?
                 {
