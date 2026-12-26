@@ -1966,6 +1966,8 @@ impl Engine {
     /// ended it.
     pub(crate) fn redeliver(&self, id: &str) -> io::Result<bool> {
         let key = self.run_key(id);
+        // Its next executor counts anew.
+        self.progress.lock().remove(&key);
         if let Some((is_starting, waiters)) = self.run_table.mutate(&key, |live| {
             let record = &mut live.record;
             if !matches!(record.state, State::Starting | State::Running)
@@ -6859,6 +6861,33 @@ pub(crate) mod tests {
         assert_eq!(after.completed_units, 396);
         assert_eq!(after.progress.as_deref(), Some(done_detail.as_str()));
         assert!(after.revision > rev_mid);
+    }
+
+    /// cr-634: a change of its record hid what a run had said until its next word.
+    #[test]
+    fn a_runs_count_stays_shown_when_its_record_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (record, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        let id = record.id.as_str();
+        assert!(engine.claim_for_test(id).unwrap());
+        engine.mark_owned_for_test(id, true);
+        let shown = || { let run = engine.get(id).unwrap(); (run.completed_units, run.progress.unwrap_or_default()) };
+        let said = (3, json!({"stage": "denoising", "position": 3, "total": 8}).to_string());
+        engine.observe_progress(id, said.0, said.1.clone()).unwrap();
+        assert_eq!(shown(), said);
+        engine.set_width(id, 2).unwrap();
+        engine.fetched(id, 1, 2).unwrap();
+        assert_eq!(shown(), said);
+        let next = (4, json!({"stage": "denoising", "position": 4, "total": 8}).to_string());
+        engine.observe_progress(id, next.0, next.1.clone()).unwrap();
+        assert_eq!(shown(), next);
+        // A run that begins anew on another executor counts from the start.
+        assert!(engine.redeliver(id).unwrap());
+        engine.observe_progress(id, 1, said.1.clone()).unwrap();
+        assert_eq!(shown().0, 1);
     }
 
     fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
