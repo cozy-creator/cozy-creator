@@ -57,6 +57,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
+import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { branch, chatField, endOf, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
@@ -3339,24 +3340,24 @@ export class CanvasStore {
   }
 
   /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again.
-   *  `returned`: what the functions `answer` called returned, with or without words. */
-  ask(name: string, words: string, answer: Turn | undefined, instead?: Turn, returned?: Returned[]) {
+   *  `returned`: what the functions `answer` called returned, with or without words. `pasted`: what of the words was. */
+  ask(name: string, words: string, answer: Turn | undefined, instead?: Turn, returned?: Returned[], pasted: Pasted = []) {
     const rec = this.get(name)
     if (!rec) return
     const take = newTakeId()
     const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
     const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
-    this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }] } })
+    this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end: take, sent: [...sent, { take, asked: { text: words, pasted: counted(pasted, words), returned }, after: answer?.id, at }] } })
     const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
-    this.run(name, { take, pickup, question: words, returned })
+    this.run(name, { take, pickup, question: words, pasted, returned })
   }
 
   /** Asks chat `name`'s `turn` again, where it was asked. */
-  async askAgain(name: string, turn: Turn, words?: string) {
+  async askAgain(name: string, turn: Turn, words?: string, pasted?: Pasted) {
     const said = words ?? (turn.asked?.cut ? await this.wordsOf(name, turn) : turn.asked?.text)
     const rec = this.get(name)
     if (!rec || said === undefined) return
-    this.ask(name, said, turnsOf(rec).find((held) => held.id === turn.after), turn, turn.asked?.returned)
+    this.ask(name, said, turnsOf(rec).find((held) => held.id === turn.after), turn, turn.asked?.returned, pasted ?? pastedOf({ text: said, pasted: turn.asked?.pasted }))
   }
 
   /** All of what `turn` asked: a read of the project holds only how a long question begins. */
@@ -3387,8 +3388,8 @@ export class CanvasStore {
     else this.cancelTake(name, { id: turn.id, run: turn.run })
   }
 
-  /** Puts `words` in line in chat `name`: Calcifer asks them once the turn or message `after` is done (cl-1743). */
-  lineUp(name: string, words: string, after: string | undefined) {
+  /** Puts `words` in line in chat `name`: Calcifer asks them once the turn or message `after` is done (cl-1743). `pasted`: what of them was. */
+  lineUp(name: string, words: string, after: string | undefined, pasted: Pasted = []) {
     this.acceptNames()
     const id = this.idOf(name)
     const project = this.projectId
@@ -3399,21 +3400,22 @@ export class CanvasStore {
       if (this.getById(id)) this.patchUiById(id, { chat: { ...chat, line: change(chat?.line ?? []) } })
     }
     const gone = () => line((all) => all.filter((one) => one.take !== take))
-    line((all) => [...all, { take, text: words, after }])
+    const said = { take, text: words, pasted: counted(pasted, words), after }
+    line((all) => [...all, said])
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.lineUp(project, served, { take, text: words, after, on: this.ports.machines() }, write),
+      send: (served, write) => this.client.lineUp(project, served, { ...said, on: this.ports.machines() }, write),
       gone,
       refused: (error) => {
         gone()
         if (error === CANCELED) return
-        this.writeAgain(id, words)
+        this.writeAgain(id, words, pasted)
         this.note(`Couldn't send that to ${name}`, error)
       },
     })
   }
 
   /** Changes message `take`, in line in chat `name`, or sends it on from turn `send.after`. */
-  changeMessage(name: string, take: string, change: { text?: string; send?: { after?: string } }) {
+  changeMessage(name: string, take: string, change: { text?: string; pasted?: Pasted; send?: { after?: string } }) {
     this.acceptNames()
     const rec = this.get(name)
     const project = this.projectId
@@ -3426,10 +3428,10 @@ export class CanvasStore {
       this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end } })
     }
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, send: change.send && { ...change.send, on: this.ports.machines() } }, write),
+      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: this.ports.machines() } }, write),
       refused: (error) => {
         if (error === CANCELED) return
-        if (change.text) this.writeAgain(id, change.text)
+        if (change.text) this.writeAgain(id, change.text, change.pasted)
         this.note(change.text ? "Couldn't change that message" : "Couldn't send that message", error)
       },
     })
@@ -3448,24 +3450,30 @@ export class CanvasStore {
   }
 
   /** All of message `take`: a read of the project holds only how a long one begins. */
-  async messageOf(name: string, message: MessageNow): Promise<string | undefined> {
-    if (!message.cut || !this.projectId) return message.text
+  async messageOf(name: string, message: MessageNow): Promise<MessageNow | undefined> {
+    if (!message.cut || !this.projectId) return message
     try {
-      return (await this.client.message(this.projectId, this.servedName(name), message.take)).text
+      return await this.client.message(this.projectId, this.servedName(name), message.take)
     } catch (error) {
       this.note("Couldn't read the whole message", error)
     }
   }
 
-  /** `words` that weren't sent are back where they were written, before what was written since. */
-  private writeAgain(id: NodeId, words: string) {
+  /** `words` that weren't sent are back where they were written, before what was written since, and what of them was `pasted` with them. */
+  private writeAgain(id: NodeId, words: string, pasted: Pasted = []) {
     const rec = this.getById(id)
     const field = rec && this.chatOf(rec.localName)?.field
     if (!field) return
     const { chat } = rec.ui
     const back = (since: string) => [words, since].filter((some) => some.trim()).join("\n\n")
-    if (chat?.editing) this.patchUiById(id, { chat: { ...chat, editing: { ...chat.editing, typed: back(chat.editing.typed) } } })
-    else this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
+    const before = words.trim() ? words.length + 2 : 0
+    const both = (since: Pasted = []): Pasted => [...pasted, ...since.map(([from, to]) => [from + before, to + before] as const)]
+    if (chat?.editing) {
+      this.patchUiById(id, { chat: { ...chat, editing: { ...chat.editing, typed: back(chat.editing.typed), pasted: both(chat.editing.pasted) } } })
+      return
+    }
+    this.patchUiById(id, { chat: { ...chat, pasted: both(chat?.pasted) } })
+    this.setDraft(rec.localName, field, back(String(valueIn(rec, field) ?? "")))
   }
 
   /** Says `said` to chat `name` as it works on the project. A refusal is said. */
@@ -3507,7 +3515,7 @@ export class CanvasStore {
     const { chat } = rec.ui
     const asked = chat?.sent?.find((one) => one.take === take)
     this.patchUiById(id, { chat: { ...chat, sent: chat?.sent?.filter((one) => one !== asked), ...(chat?.end === take && { end: asked?.after }) } })
-    this.writeAgain(id, question)
+    this.writeAgain(id, question, asked && pastedOf({ ...asked.asked, text: question }))
     this.note(`Couldn't ask ${rec.localName}`, error)
   }
 
@@ -3624,6 +3632,7 @@ export class CanvasStore {
             gpus: also.gpus,
             ...(also.agreed ? { agreed: also.agreed } : {}),
             question: asks.question,
+            ...(asks.question && also.pasted?.length ? { pasted: counted(pastedAfter(also.pasted, also.question!, asks.question), asks.question) } : {}),
             returned: also.returned,
           },
           write,
@@ -5051,7 +5060,7 @@ export class CanvasStore {
         // It waits for a computer to be picked: a question goes back where it was written if a file it names won't come.
         const { question, ...rest } = change(waiting) as Also
         const lost = waiting.question !== undefined && mentionsIn(question ?? "").length < mentionsIn(waiting.question).length
-        this.patchUiById(id, lost ? { waiting: undefined, newOpen: undefined } : { waiting: { ...rest, question } })
+        this.patchUiById(id, lost ? { waiting: undefined, newOpen: undefined } : { waiting: { ...rest, question, ...(waiting.pasted && { pasted: pastedAfter(waiting.pasted, waiting.question!, question!) }) } })
         if (lost) then.push(() => this.unasked(id, rest.take!, question ?? "", new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: "A file it names wasn't saved" })))
       }
       for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)

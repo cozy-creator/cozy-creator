@@ -383,6 +383,7 @@ mod tests {
             join: false,
             pickup: None,
             question: None,
+            pasted: vec![],
             character_look: None, video_span: None,
             returned: vec![],
             seeds: vec![],

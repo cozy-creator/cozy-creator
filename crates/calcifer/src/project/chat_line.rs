@@ -12,7 +12,7 @@ use std::{
 use api::{
     calcifer::{
         Event, On,
-        project::{MessageChange, MessageNow, MessageSay, Pickup, Returned},
+        project::{MessageChange, MessageNow, MessageSay, Pickup, Question, Returned},
     },
     error::{Error, Kind},
 };
@@ -48,6 +48,9 @@ pub(crate) struct Message {
     /// Its chat's box, by its id.
     pub of: String,
     pub text: String,
+    /// What of it was pasted (`Runs::pasted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// The turn it goes on from: an answer, there or under way, or a message before it, by its take. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
@@ -90,6 +93,7 @@ impl Message {
         MessageNow {
             take: self.key.clone(),
             text: self.text[..end].to_owned(),
+            pasted: self.pasted.clone(),
             cut: end < self.text.len(),
             after: self.after.clone(),
             held: self.goes == Goes::Held,
@@ -261,6 +265,7 @@ async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &
     let mut asked = runs(vec![name.to_owned()], 1, message.target.on.clone());
     asked.hub.clone_from(&message.target.hub);
     asked.question = Some(message.text.clone());
+    asked.pasted.clone_from(&message.pasted);
     asked.returned.clone_from(&message.returned);
     asked.takes = vec![message.key.clone()];
     asked.pickup = after.map(|after| Pickup { take: format!("<{name}.{after}>"), out_frame: 0 });
@@ -333,28 +338,29 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
     };
     project.folder.act(|| {
         let walk = project.folder.walk_now()?;
-        let mut asked: Vec<(&str, &str, String, Option<String>, Vec<Returned>, &Target)> = vec![];
+        let mut asked: Vec<(&str, &str, Question, Option<String>, &Target)> = vec![];
         for (key, pending) in walk.pending.iter().filter(|(_, pending)| !pending.stopped && !answered(pending.run)) {
             let (Some(turn), Some(question)) = (&pending.version.turn, chat::asked(&pending.version)) else { continue };
-            asked.push((pending.job_of(key), &pending.asset, question.text, turn.after.clone(), turn.returned.clone(), &pending.target));
+            asked.push((pending.job_of(key), &pending.asset, question, turn.after.clone(), &pending.target));
         }
         for ask in &walk.walk.asks {
             let Some(doc) = project.read_for(ask) else { continue };
             for take in &ask.takes {
                 let (Some(next), Some(i)) = (&take.chat, doc.find(&take.asset)) else { continue };
                 let text = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-                asked.push((&take.key, &take.asset, text, next.after.clone(), next.returned.clone(), &take.target));
+                let question = Question { text, cut: false, files: vec![], pasted: next.pasted.clone(), returned: next.returned.clone() };
+                asked.push((&take.key, &take.asset, question, next.after.clone(), &take.target));
             }
         }
         let mut kept: Vec<(&str, Message)> = vec![];
-        for (take, name, text, after, returned, target) in asked.into_iter().filter(|(_, _, text, _, returned, _)| !text.trim().is_empty() || !returned.is_empty()) {
+        for (take, name, Question { text, pasted, returned, .. }, after, target) in asked.into_iter().filter(|(_, _, question, ..)| !question.text.trim().is_empty() || !question.returned.is_empty()) {
             let Some(of) = project.folder.reading_boxes(|written| written.get(name).map(unseen::id_of))? else { continue };
             if walk.walk.messages.iter().any(|message| message.of == of && message.after == after && message.text == text) {
                 continue;
             }
             let on = target.on.iter().filter(|on| !matches!(on, On::New(_))).cloned().collect::<Vec<_>>();
             let target = Target { any: on.is_empty(), on, hub: target.hub.clone() };
-            kept.push((take, Message { key: new_key(), of, text, after, returned, target, goes: Goes::Held, failure: None }));
+            kept.push((take, Message { key: new_key(), of, text, pasted, after, returned, target, goes: Goes::Held, failure: None }));
         }
         project.folder.update_walk(|walk| {
             for message in &mut walk.walk.messages {
@@ -409,7 +415,7 @@ pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
     }
     let target = target(&api, said.on).map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
-    let mut message = Message { key: said.take, of: box_of(&project, &name).map_err(Refusal)?, text: said.text, after: said.after, returned: said.returned, target, goes: Goes::Next, failure: None };
+    let mut message = Message { key: said.take, of: box_of(&project, &name).map_err(Refusal)?, text: said.text, pasted: said.pasted, after: said.after, returned: said.returned, target, goes: Goes::Next, failure: None };
     let now = project.folder.act(|| {
         // Sent again, or taken back before it came.
         let there = project.canceled_ids.lock().expect("canceled lock").has(&message.key, 0) || {
@@ -446,7 +452,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, _, take)): Path<
 
 /// `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`.
 pub(super) async fn change(State(api): State<Arc<Api>>, Path((id, _, take)): Path<(String, String, String)>, body: Result<Bytes, BytesRejection>) -> Result<Json<Vec<MessageNow>>, Refusal> {
-    let MessageChange { text, send } = parse(&body?)?;
+    let MessageChange { text, pasted, send } = parse(&body?)?;
     let send = send.map(|send| Ok::<_, Error>((send.after, target(&api, send.on)?))).transpose().map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     let now = project.folder.act(|| {
@@ -462,7 +468,7 @@ pub(super) async fn change(State(api): State<Arc<Api>>, Path((id, _, take)): Pat
             }
             let Some(message) = walk.walk.messages.iter_mut().find(|message| message.key == take) else { return };
             if let Some(text) = text.filter(|text| empty(text, &message.returned).is_ok()) {
-                (message.text, message.failure) = (text, None);
+                (message.text, message.pasted, message.failure) = (text, pasted, None);
             }
             if let Some((after, target)) = send {
                 (message.after, message.target, message.goes, message.failure) = (after, target, Goes::Now, None);

@@ -1955,7 +1955,11 @@ basis?: string, };
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`: changes a message in line, or sends it, answered as `MessageSay` is.
  */
-export type MessageChange = { text?: string | null, send?: MessageSend | null, };
+export type MessageChange = { text?: string | null,
+/**
+ * What of `text` was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>, send?: MessageSend | null, };
 
 /**
  * A message in line in a chat (cl-1743): it's asked by itself once the answer before it is done.
@@ -1965,6 +1969,10 @@ export type MessageNow = {
  * The take that will answer it. A cancel of that take takes it back.
  */
 take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>,
 /**
  * `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
  */
@@ -1990,6 +1998,10 @@ export type MessageSay = {
  * The id its asker makes for the take that will answer it (`Runs::takes`).
  */
 take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>,
 /**
  * The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
  */
@@ -2870,6 +2882,10 @@ export type Question = { text: string,
  */
 cut?: boolean, files?: Array<string>,
 /**
+ * What of its text was pasted (`Runs::pasted`).
+ */
+pasted?: Array<[number, number]>,
+/**
  * What the calls of the answer it goes on from returned.
  */
 returned?: Array<Returned>, };
@@ -3551,6 +3567,11 @@ pickup?: Pickup | null,
  * What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
  */
 question?: string | null,
+/**
+ * What of `question` was pasted, each part as `[from, to)`: its model is told that it's no word of the person's. Counted in characters,
+ * a `<…>` as one, so that it still holds once a box it mentions is renamed.
+ */
+pasted?: Array<[number, number]>,
 /**
  * Prepare one Character Look in the project walker using this stable Look id.
  */

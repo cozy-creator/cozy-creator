@@ -1,4 +1,5 @@
 import type { ChatUi } from "../chat"
+import type { Pasted } from "../pasted"
 import { same } from "../words"
 import type { Agreed, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
@@ -38,6 +39,8 @@ export interface Also {
   readonly agreed?: Agreed
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string
+  /** What of it was pasted. */
+  readonly pasted?: Pasted
   /** What the calls of the answer in `pickup` returned. */
   readonly returned?: Returned[]
 }

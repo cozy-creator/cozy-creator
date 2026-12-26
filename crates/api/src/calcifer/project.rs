@@ -332,6 +332,9 @@ pub struct Question {
     pub cut: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What of its text was pasted (`Runs::pasted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// What the calls of the answer it goes on from returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
@@ -471,6 +474,9 @@ pub struct MessageNow {
     /// The take that will answer it. A cancel of that take takes it back.
     pub take: String,
     pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -492,6 +498,9 @@ pub struct MessageSay {
     /// The id its asker makes for the take that will answer it (`Runs::takes`).
     pub take: String,
     pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
@@ -508,6 +517,9 @@ pub struct MessageSay {
 pub struct MessageChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What of `text` was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send: Option<MessageSend>,
 }
@@ -1544,6 +1556,10 @@ pub struct Runs {
     /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// What of `question` was pasted, each part as `[from, to)`: its model is told that it's no word of the person's. Counted in characters,
+    /// a `<…>` as one, so that it still holds once a box it mentions is renamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
