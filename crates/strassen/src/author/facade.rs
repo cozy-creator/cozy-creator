@@ -1357,6 +1357,10 @@ pub trait RequestHost {
         UlyssesRankConfig::single()
     }
     fn weight_resolver(&self) -> &dyn WeightResolver;
+    /// What the card has beside the tensors there are and a run of `graph` with all it needs, if everything else leaves.
+    fn most_beside(&self, _graph: &OpGraph) -> AuthorResult<u64> {
+        Ok(u64::MAX)
+    }
     /// The room there is beside `graph` with all its weights on the card. If the card could have `wanted` bytes as well, models that nobody
     /// uses at the moment leave for them, once. Nothing runs. A host that knows no card has room for everything.
     fn room_beside(&mut self, _graph: &OpGraph, _wanted: u64) -> AuthorResult<RoomBeside> {
@@ -1662,7 +1666,7 @@ pub trait RequestHost {
     fn create_kv_cache(&mut self, _cfg: KvCacheConfig) -> AuthorResult<u64> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::create_kv_cache".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_write_layer(
@@ -1674,7 +1678,7 @@ pub trait RequestHost {
     ) -> AuthorResult<KvTier> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_write_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_append_layer(
@@ -1687,13 +1691,13 @@ pub trait RequestHost {
     ) -> AuthorResult<KvTier> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_append_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_prefetch_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_prefetch_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_read_layer(
@@ -1703,19 +1707,19 @@ pub trait RequestHost {
     ) -> AuthorResult<(HandleRecord, HandleRecord)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_read_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_clear_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_clear_layer".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_clear(&mut self, _cache_id: u64) -> AuthorResult<()> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_clear".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_layer_info(
@@ -1725,13 +1729,13 @@ pub trait RequestHost {
     ) -> AuthorResult<Option<KvLayerInfo>> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_layer_info".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn kv_cache_stats(&self, _cache_id: u64) -> AuthorResult<KvCacheStats> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::kv_cache_stats".into(),
-            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+            detail: "KvCache is not supported on this RequestHost".into(),
         })
     }
     fn destroy_kv_cache(&mut self, _cache_id: u64) {}
@@ -3280,6 +3284,16 @@ impl<'r> Request<'r> {
         Ok(place)
     }
 
+    /// What the card has beside the tensors there are and one run of `f` with its inputs, outputs and weights, if all else
+    /// leaves, in bytes. `f` returns all that the run will: an output keeps its place in the working memory to the end.
+    pub fn most_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], f: F) -> AuthorResult<u64>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Vec<Value<'g>>>,
+    {
+        let host = self.host.borrow();
+        host.most_beside(&Ops::record_multi_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
+    }
+
     fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>
     where
         F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
@@ -3289,11 +3303,10 @@ impl<'r> Request<'r> {
         host.room_beside(&graph, wanted)
     }
 
-    /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral
-    /// `DiskTier`) backed by Strassen's `DeviceTensorStore` and `varena::PinnedHostBudget`
-    /// (`cr-577`).
+    /// Create a request-scoped KV cache (on the card and in pinned host RAM) backed by Strassen's
+    /// `DeviceTensorStore` and `varena::PinnedHostBudget` (`cr-577`).
     ///
-    /// All VRAM, pinned host RAM, and ephemeral disk scratch files are reclaimed automatically
+    /// All VRAM and pinned host RAM are reclaimed automatically
     /// when the returned [`KvCache<'r>`] is dropped (including on error or panic unwind).
     pub fn create_kv_cache(&mut self, mut cfg: KvCacheConfig) -> AuthorResult<KvCache<'r>> {
         self.check_cancelled()?;
@@ -3301,9 +3314,6 @@ impl<'r> Request<'r> {
         let (cache_id, kv_drop_queue) = {
             let mut h = self.host.borrow_mut();
             h.reclaim_dropped_handles();
-            if cfg.disk_dir.is_none() {
-                cfg.disk_dir = h.work_dir();
-            }
             let cid = h.create_kv_cache(cfg.clone())?;
             (cid, h.kv_drop_queue())
         };
@@ -7027,12 +7037,13 @@ impl<'a> SessionRequestHost<'a> {
         id
     }
 
-    /// What `run` does with a cache. As long as the card has no room for it, others leave: idle scratch, then weights, those
-    /// needed last first.
+    /// What `run` does with a cache. As long as the card has no room for it, others leave if they `make_way`: idle scratch,
+    /// then weights, those needed last first.
     fn with_kv_cache<T>(
         &mut self,
         cache_id: u64,
         op: &str,
+        make_way: impl Fn(&KvCacheConfig) -> bool,
         mut run: impl FnMut(&mut TieredKvStore, &mut KvExecContext<'_>) -> Result<T, ExecError>,
     ) -> AuthorResult<T> {
         loop {
@@ -7041,10 +7052,13 @@ impl<'a> SessionRequestHost<'a> {
                 op: op.into(),
                 detail: format!("unknown kv cache {cache_id}"),
             })?;
+            let make_way = make_way(cache.config());
             let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
             let done = run(cache, &mut KvExecContext::from_engine(store, engine, headroom));
             let lacking = match &done {
-                Err(ExecError::OutOfMemory { requested_bytes, short, .. }) if short.memory == Memory::Gpu => *requested_bytes as usize,
+                Err(ExecError::OutOfMemory { requested_bytes, short, .. }) if make_way && short.memory == Memory::Gpu => {
+                    *requested_bytes as usize
+                }
                 _ => return done.map_err(AuthorError::Exec),
             };
             let backend = self.session.backend_mut();
@@ -7090,7 +7104,7 @@ impl Drop for SessionRequestHost<'_> {
         let kv_caches: Vec<TieredKvStore> = self.kv_caches.drain().map(|(_, c)| c).collect();
         for mut cache in kv_caches {
             let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
-            cache.release_all(store);
+            cache.clear(store);
         }
         let state_slots: Vec<StateSlotId> = self
             .states
@@ -7233,19 +7247,10 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_write_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
-        let cache = self
-            .kv_caches
-            .get_mut(&cache_id)
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "kv_cache_write_layer".into(),
-                detail: format!("unknown kv cache {cache_id}"),
-            })?;
-        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
-        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
-        cache
-            .write_layer(&mut ctx, layer, &k_dev, &v_dev)
-            .map_err(AuthorError::Exec)
+        let make_way = |config: &KvCacheConfig| config.vram_budget_without_ram.is_some();
+        self.with_kv_cache(cache_id, "kv_cache_write_layer", make_way, |cache, ctx| {
+            cache.write_layer(ctx, layer, &k_dev, &v_dev)
+        })
     }
 
     fn kv_cache_append_layer(
@@ -7305,9 +7310,9 @@ impl RequestHost for SessionRequestHost<'_> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let name = "kv_cache_read_layer";
-        let read = match self.with_kv_cache(cache_id, name, |cache, ctx| cache.read_on_card(ctx, layer)) {
+        let read = match self.with_kv_cache(cache_id, name, |_| true, |cache, ctx| cache.read_on_card(ctx, layer)) {
             Err(AuthorError::Exec(ExecError::OutOfMemory { .. })) => {
-                self.with_kv_cache(cache_id, name, |cache, ctx| cache.read_layer(ctx, layer))
+                self.with_kv_cache(cache_id, name, |_| true, |cache, ctx| cache.read_layer(ctx, layer))
             }
             read => read,
         };
@@ -7373,7 +7378,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn destroy_kv_cache(&mut self, cache_id: u64) {
         if let Some(mut cache) = self.kv_caches.remove(&cache_id) {
             let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
-            cache.release_all(store);
+            cache.clear(store);
         }
     }
 
@@ -7500,6 +7505,14 @@ impl RequestHost for SessionRequestHost<'_> {
             results.push(self.register_device_handle(dev_id));
         }
         Ok(Some(results))
+    }
+
+    fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64> {
+        let (whole, _) = self.session.whole_bytes(graph)?;
+        let cap = self.session.request_spec().hw_budget.effective_cap_bytes();
+        let backend = self.session.backend();
+        let most = backend.memory_limit().map_or(cap, |limit| limit.min(cap));
+        Ok(most.saturating_sub(whole.saturating_add(backend.tensor_store().resident_tensor_bytes())))
     }
 
     fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside> {
@@ -8872,6 +8885,48 @@ mod step_sync_tests {
         assert_eq!((full.on_card, full.in_ram), (free.on_card, free.in_ram), "what is free now doesn't count");
         assert!(full.now < 100 << 20 && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{full:?}, {asked:?}");
         assert_eq!(ask(100 << 20, 1 << 30), (full, vec![]), "nothing leaves for what the card can't have");
+    }
+
+    #[test]
+    fn weights_make_way_for_a_cache_after_idle_scratch_did() {
+        let store = crate::author::CheckpointWeightStore::new();
+        let layers = ["first", "second"];
+        for key in layers {
+            store.insert_f32("model", &format!("{key}.weight"), [64, 64], &[1.0; 4096]).unwrap();
+        }
+        let mut session = test_session();
+        session.backend_mut().set_retain_pinned_within_budget(true);
+        session.rebind_weights(Arc::new(store));
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            for key in layers {
+                let x = block_on(req.import(HostTensor::from_f32(&[1.0; 1024], [16, 64]).unwrap())).unwrap();
+                block_on(req.compute(&x, |ops, v| ops.linear(key, v, 64))).unwrap();
+            }
+        });
+        let backend = host.session().backend();
+        let weights = backend.resident_pinned_bytes();
+        // More scratch than the cache needs, and next to nothing is free.
+        assert!(weights == 2 * 4 * 4096 && backend.idle_scratch_bytes() > 2048);
+        let mut spec = host.session().request_spec().clone();
+        spec.hw_budget.vram_cap_bytes = Some(weights + 64);
+        host.session_mut().set_request_spec(spec);
+        let tier = with_request(&mut host, |req| {
+            let [k, v] = [1.0, 2.0].map(|x| {
+                block_on(req.import(HostTensor::from_f32_as(&[x; 256], [1, 16, 2, 8], DType::Bf16).unwrap())).unwrap()
+            });
+            let config = KvCacheConfig::new(1)
+                .with_storage_dtype(crate::exec::kv_cache::KvStorageDType::Fp8E4m3)
+                .with_vram_budget(0)
+                .with_host_budget(0)
+                .with_vram_budget_without_ram(1 << 20);
+            let mut cache = req.create_kv_cache(config).unwrap();
+            let tier = cache.write_layer(0, &k, &v).unwrap();
+            cache.read_layer(0).unwrap();
+            tier
+        });
+        assert_eq!(tier, KvTier::Vram);
+        assert_eq!(host.session().backend().resident_pinned_bytes(), weights / 2, "only as many as it takes");
     }
 
     #[test]

@@ -375,7 +375,7 @@ pub fn forward_step_embed<'g>(
 }
 
 /// Single-block target denoising pass consuming layer `idx`'s `(k_prefix, v_prefix)` streamed
-/// from 3-tier [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`].
+/// from [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`].
 #[allow(clippy::too_many_arguments)]
 pub fn forward_step_block<'g>(
     ops: &Ops<'g>,

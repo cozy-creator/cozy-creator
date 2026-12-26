@@ -522,9 +522,9 @@ pub(crate) enum H3ImageSampleOutcome {
     Paused(H3ImagePausedState),
 }
 
-/// Minimum conditioning reference token count required before engaging per-block 3-tier
+/// Minimum conditioning reference token count required before engaging per-block
 /// `strassen::KvCache` in `minimax-h3-image` and `p-h3-image` (`cr-612`). Tiny single-reference
-/// runs stay on the monolithic CUDA-graphed sampler; larger / multi-reference runs engage 3-tier
+/// runs stay on the monolithic CUDA-graphed sampler; larger / multi-reference runs engage
 /// FP8 KV caching. Configurable on [`H3ImageKvPolicy`] so unit tests can set `0`.
 pub(crate) const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 
@@ -532,21 +532,20 @@ pub(crate) const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 /// a pale second panel shone through under a menu that was to be kept (cr-612).
 const KEEPS_KV: bool = false;
 
-/// 3-tier [`strassen::KvCache`] conditioning-video prefix caching policy for `minimax-h3-image`
+/// [`strassen::KvCache`] conditioning-video prefix caching policy for `minimax-h3-image`
 /// and `p-h3-image` (`cr-612`):
 /// - `InferenceProfile::Exact`: disabled (100% unpruned + uncached bit-exact control).
-/// - `Quality` / `Fast`, where [`KEEPS_KV`]: FP8 E4M3FN 3-tier `KvCache` (`Auto` VRAM → PinnedHost → Disk) caching
+/// - `Quality` / `Fast`, where [`KEEPS_KV`]: FP8 E4M3FN `KvCache` (on the card or in RAM) caching
 ///   ONLY strictly step-invariant conditioning reference tokens `U = [text_len..text_len+cond_len)`
 ///   (constant `t = 0.999`) while keeping step-varying text `P = [0..text_len)` live, with one
 ///   mid-loop refresh at `total_steps / 2` (guarded to `< total_steps - 1`) to refresh Step-0
 ///   Gaussian-noise bidirectional attention.
-/// - `Aggressive`: same 3-tier FP8 `KvCache` with 0 mid-loop refreshes (`refresh_step = None`).
+/// - `Aggressive`: same FP8 `KvCache` with 0 mid-loop refreshes (`refresh_step = None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct H3ImageKvPolicy {
     pub(crate) enabled: bool,
     pub(crate) storage_dtype: KvStorageDType,
     pub(crate) policy: KvResidencyPolicy,
-    pub(crate) encrypt_disk: bool,
     pub(crate) min_cond_tokens: usize,
     pub(crate) refresh_step: Option<usize>,
 }
@@ -557,7 +556,6 @@ impl H3ImageKvPolicy {
             enabled: false,
             storage_dtype: KvStorageDType::Bf16,
             policy: KvResidencyPolicy::Auto,
-            encrypt_disk: false,
             min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
             refresh_step: None,
         }
@@ -574,7 +572,6 @@ impl H3ImageKvPolicy {
                 enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
-                encrypt_disk: false,
                 min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
                 refresh_step: mid_refresh,
             },
@@ -582,7 +579,6 @@ impl H3ImageKvPolicy {
                 enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
-                encrypt_disk: false,
                 min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
                 refresh_step: None,
             },
@@ -590,7 +586,6 @@ impl H3ImageKvPolicy {
                 enabled: KEEPS_KV,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::Auto,
-                encrypt_disk: false,
                 min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
                 refresh_step: mid_refresh,
             },
@@ -849,7 +844,6 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
         cfg.num_layers,
         params.kv_policy.storage_dtype,
         kv_policy,
-        params.kv_policy.encrypt_disk,
     );
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
 
@@ -1234,7 +1228,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     }
 
     let kv_stats = kv_cache.stats().ok();
-    // Release all Tier 0 VRAM / Tier 1 pinned host RAM / Tier 2 ephemeral disk files immediately
+    // Release all Tier 0 VRAM / Tier 1 pinned host RAM immediately
     // BEFORE latent readback and VAE decode.
     drop(kv_cache);
 
@@ -1249,11 +1243,10 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
         kv_storage = ?params.kv_policy.storage_dtype,
         vram_layers = kv_stats.as_ref().map_or(0, |s| s.vram_layers),
         host_layers = kv_stats.as_ref().map_or(0, |s| s.host_layers),
-        disk_layers = kv_stats.as_ref().map_or(0, |s| s.disk_layers),
         prefetch_hits = kv_stats.as_ref().map_or(0, |s| s.prefetch_hits),
         prefetch_misses = kv_stats.as_ref().map_or(0, |s| s.prefetch_misses),
         elapsed_ms = format_args!("{:.1}", t_run.elapsed().as_secs_f64() * 1000.0),
-        "H3-Image 3-tier KvCache denoising complete"
+        "H3-Image KvCache denoising complete"
     );
 
     let denoised_rows = req.readback(&cur_v).await?.to_f32()?;
@@ -1444,7 +1437,7 @@ pub(crate) async fn sample_h3_image_dit<'r>(
         fold_norm_weights,
     };
 
-    // 3-tier FP8/BF16 `strassen::KvCache` path (`cr-595` / `cr-612`): engaged on non-`Exact`
+    // FP8/BF16 `strassen::KvCache` path (`cr-595` / `cr-612`): engaged on non-`Exact`
     // profiles when sufficient step-invariant conditioning reference tokens
     // (`cond_len >= min_cond_tokens`) are present, >= 2 steps remain, AND `Request::place_kv_cache`
     // confirms the model's blocks fit beside the cache on the card (or in pinned host RAM).
@@ -2718,7 +2711,7 @@ mod tests {
 
         // 3. `KvCache` BF16 single-step Capture-vs-Reuse numerical parity (with LIVE text `p_len=1`
         //    and cached step-invariant `cond` `u_start=1, u_len=2`), multi-step uncached-vs-cached
-        //    parity (both `PddSingle` and `CoupledAudio`), 3-tier bit-exactness, `min_cond_tokens`
+        //    parity (both `PddSingle` and `CoupledAudio`), bit-exactness wherever the cache lies, `min_cond_tokens`
         //    gate fallback, and `cr-497` pause/resume with `ref_compressed_coords`!
         let mut dit_cfg = MinimaxH3Config::fl2va();
         dit_cfg.num_layers = 2;
@@ -2943,8 +2936,8 @@ mod tests {
         );
 
         // 3b. Multi-step uncached-vs-cached parity (with mid-loop refresh at `total_steps / 2`),
-        //     `min_cond_tokens` gate fallback, and 3-tier (`ForceVram`, `ForceHost`, `ForceDisk`
-        //     encrypted) bit-identical outputs on `PddSingle` (with `LatentEarly` outpaint)!
+        //     `min_cond_tokens` gate fallback, and bit-identical outputs on the card and in RAM (`ForceVram`, `ForceHost`)
+        //     on `PddSingle` (with `LatentEarly` outpaint)!
         let pdd_heads: Vec<(HostTensor, HostTensor)> = (0..H3_IMAGE_STEPS)
             .map(|s| {
                 (
@@ -3020,7 +3013,6 @@ mod tests {
                 enabled: true,
                 storage_dtype: KvStorageDType::Bf16,
                 policy: KvResidencyPolicy::ForceVram,
-                encrypt_disk: false,
                 min_cond_tokens: 0,
                 refresh_step: Some(H3_IMAGE_STEPS / 2),
             },
@@ -3034,17 +3026,15 @@ mod tests {
             h3_bf16_diff < 5e-2,
             "H3-Image multi-step BF16 KvCache (live text + mid refresh) must closely track uncached (max_diff={h3_bf16_diff})"
         );
-        let fp8_pol = |policy: KvResidencyPolicy, encrypt_disk: bool| H3ImageKvPolicy {
+        let fp8_pol = |policy: KvResidencyPolicy| H3ImageKvPolicy {
             enabled: true,
             storage_dtype: KvStorageDType::Fp8E4m3,
             policy,
-            encrypt_disk,
             min_cond_tokens: 0,
             refresh_step: Some(H3_IMAGE_STEPS / 2),
         };
-        let vram_out = run_h3_with_policy(&mut host, fp8_pol(KvResidencyPolicy::ForceVram, false));
-        let host_out = run_h3_with_policy(&mut host, fp8_pol(KvResidencyPolicy::ForceHost, false));
-        let disk_out = run_h3_with_policy(&mut host, fp8_pol(KvResidencyPolicy::ForceDisk, true));
+        let vram_out = run_h3_with_policy(&mut host, fp8_pol(KvResidencyPolicy::ForceVram));
+        let host_out = run_h3_with_policy(&mut host, fp8_pol(KvResidencyPolicy::ForceHost));
         let h3_fp8_diff = uncached_h3
             .iter()
             .zip(vram_out.iter())
@@ -3055,9 +3045,8 @@ mod tests {
             "H3-Image multi-step FP8 KvCache must closely track uncached (max_diff={h3_fp8_diff})"
         );
         assert_eq!(vram_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), host_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-        assert_eq!(vram_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), disk_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 
-        // 3c. `p-h3-image` CoupledAudio multi-step uncached-vs-cached parity + 3-tier bit-exactness!
+        // 3c. `p-h3-image` CoupledAudio multi-step uncached-vs-cached parity + bit-exactness wherever the cache lies!
         let ph3_ts = ph3_image_timesteps();
         let ph3_sigs = ph3_image_sigmas_f32();
         let mut ph3_all_ts = ph3_ts.to_vec();
@@ -3137,7 +3126,6 @@ mod tests {
                 enabled: true,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::ForceVram,
-                encrypt_disk: false,
                 min_cond_tokens: 0,
                 refresh_step: Some(PH3_IMAGE_STEPS / 2),
             },
@@ -3148,7 +3136,6 @@ mod tests {
                 enabled: true,
                 storage_dtype: KvStorageDType::Fp8E4m3,
                 policy: KvResidencyPolicy::ForceHost,
-                encrypt_disk: false,
                 min_cond_tokens: 0,
                 refresh_step: Some(PH3_IMAGE_STEPS / 2),
             },
@@ -3268,7 +3255,6 @@ mod tests {
                                 enabled: true,
                                 storage_dtype: KvStorageDType::Fp8E4m3,
                                 policy: KvResidencyPolicy::ForceVram,
-                                encrypt_disk: false,
                                 min_cond_tokens: 0,
                                 refresh_step: Some(H3_IMAGE_STEPS / 2),
                             },
@@ -3392,7 +3378,6 @@ mod tests {
                                     enabled: true,
                                     storage_dtype: KvStorageDType::Fp8E4m3,
                                     policy: KvResidencyPolicy::Auto,
-                                    encrypt_disk: false,
                                     min_cond_tokens: 0,
                                     refresh_step: Some(H3_IMAGE_STEPS / 2),
                                 },
